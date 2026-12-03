@@ -7,7 +7,7 @@ Sakti Code is a desktop coding agent built from scratch with **Electron** and **
 - **Product Truth**: [PRODUCT.md](PRODUCT.md)
 - **Design System**: [DESIGN.md](DESIGN.md)
 - **Approved UI Prototype**: [prototype/index.html](prototype/index.html)
-- **Session Handoff & Next Steps**: [HANDOFF.md](HANDOFF.md)
+- **Session Handoff & Next Steps**: [.agents/HANDOFF.md](.agents/HANDOFF.md)
 
 ## Core Architecture Rules
 - **Stack**: Electron + SolidJS v2 (latest 2.x).
