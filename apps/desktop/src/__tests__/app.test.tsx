@@ -11,10 +11,11 @@ describe(App, () => {
     flush();
   });
 
-  it("renders the 3-pane layout with sidebar, main content, and inspector", () => {
+  it("renders the 3-pane layout with the Chat view on load", () => {
     render(() => <App />);
 
-    expect(screen.getByRole("heading", { name: "Sakti Code" })).toBeTruthy();
+    expect(screen.getByRole("log", { name: "Chat" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Chat input" })).toBeTruthy();
     expect(screen.getByRole("complementary", { name: "Sidebar" })).toBeTruthy();
     expect(screen.getByRole("main")).toBeTruthy();
     expect(screen.getByRole("complementary", { name: "Inspector" })).toBeTruthy();
@@ -69,7 +70,7 @@ describe(App, () => {
 
     await fireEvent.click(apiBtn);
     expect(apiBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getAllByText("api-gateway").length).toBeGreaterThan(0);
+    expect(saktiBtn.getAttribute("aria-pressed")).toBe("false");
   });
 
   it("reflects the global memory mode in the Inspector Context view", async () => {

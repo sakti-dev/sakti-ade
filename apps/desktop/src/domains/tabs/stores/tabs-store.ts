@@ -44,6 +44,17 @@ const tabs = createMemo(() => scopeState(scopeKey()).tabs);
 
 const activeTabId = createMemo(() => scopeState(scopeKey()).activeTabId);
 
+const FILE_TAB_PREFIX = "file:";
+
+const fileTabId = (fileName: string): string => `${FILE_TAB_PREFIX}${fileName}`;
+
+const fileTabFileName = (tabId: string): string | null => {
+  if (!tabId.startsWith(FILE_TAB_PREFIX)) {
+    return null;
+  }
+  return tabId.slice(FILE_TAB_PREFIX.length);
+};
+
 const openTab = (title?: string): void => {
   flush(() => {
     const number = nextTabNumber();
@@ -57,6 +68,21 @@ const openTab = (title?: string): void => {
       tabs: [...state.tabs, tab],
       activeTabId: tab.id,
     }));
+  });
+};
+
+const openFileTab = (fileName: string): void => {
+  flush(() => {
+    const id = fileTabId(fileName);
+    updateScope((state) => {
+      if (state.tabs.some((tab) => tab.id === id)) {
+        return { ...state, activeTabId: id };
+      }
+      return {
+        tabs: [...state.tabs, { id, title: fileName, pinned: false }],
+        activeTabId: id,
+      };
+    });
   });
 };
 
@@ -97,4 +123,13 @@ const resetTabs = (): void => {
   });
 };
 
-export { activateTab, activeTabId, closeTab, openTab, resetTabs, tabs };
+export {
+  activateTab,
+  activeTabId,
+  closeTab,
+  fileTabFileName,
+  openFileTab,
+  openTab,
+  resetTabs,
+  tabs,
+};

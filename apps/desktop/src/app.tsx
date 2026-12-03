@@ -4,8 +4,8 @@ import type { ParentProps } from "solid-js";
 
 import { Inspector } from "./domains/inspector/components/inspector";
 import { ProjectDock } from "./domains/project/components/project-dock";
-import { activeProject } from "./domains/project/stores/project-store";
 import { SettingsButton } from "./domains/settings/components/settings-button";
+import { TabContent } from "./domains/tabs/components/tab-content";
 import { WorkspaceTabs } from "./domains/tabs/components/workspace-tabs";
 import { ArchivedMissions } from "./domains/workspace/components/archived-missions";
 import { WorkspaceSidebar } from "./domains/workspace/components/workspace-sidebar";
@@ -70,7 +70,7 @@ const Layout = (props: ParentProps) => {
           </aside>
         </Show>
 
-        <main class="min-w-0 flex-1 overflow-auto bg-[#141416] p-6">{props.children}</main>
+        <main class="min-w-0 flex-1 overflow-auto bg-[#141416]">{props.children}</main>
 
         <Show when={rightOpen()}>
           <aside
@@ -88,14 +88,7 @@ const Layout = (props: ParentProps) => {
   );
 };
 
-const Home = () => (
-  <div class="space-y-2">
-    <h1 class="text-lg font-semibold tracking-tight text-[#ececef]">Sakti Code</h1>
-    <p class="text-sm text-[#a1a1aa]">
-      Active project: <span class="text-[#ececef]">{activeProject().name}</span>
-    </p>
-  </div>
-);
+const Home = () => <TabContent />;
 
 const routes = defineRoutes([
   {

@@ -1,5 +1,6 @@
 import { For, Show, createSignal } from "solid-js";
 
+import { openFileTab } from "../../tabs/stores/tabs-store";
 import { FILE_TREE } from "../stores/inspector-store";
 
 const FilesPane = () => {
@@ -21,12 +22,15 @@ const FilesPane = () => {
       <ul aria-label="File tree" class="mt-2 space-y-0.5">
         <For each={visibleEntries()}>
           {(entry) => (
-            <li
-              class="truncate rounded-sm px-2 py-1 text-xs text-[#d4d4d8] hover:bg-[#222226]"
-              style={{ "padding-left": `${8 + entry.depth * 12}px` }}
-              title={entry.name}
-            >
-              {entry.name}
+            <li class="truncate" style={{ "padding-left": `${8 + entry.depth * 12}px` }}>
+              <button
+                class="w-full truncate rounded-sm px-2 py-1 text-left text-xs text-[#d4d4d8] hover:bg-[#222226]"
+                onClick={() => openFileTab(entry.name)}
+                title={entry.name}
+                type="button"
+              >
+                {entry.name}
+              </button>
             </li>
           )}
         </For>
