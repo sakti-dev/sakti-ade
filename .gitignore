@@ -1,0 +1,8 @@
+.gemini/
+.impeccable/config.local.json
+.impeccable/mocks/
+.impeccable/questions/
+.impeccable/review/
+node_modules/
+dist/
+out/
