@@ -29,7 +29,7 @@ export const Inspector = () => (
                 "rounded-md px-2 py-1 text-xs font-medium transition-colors",
                 isActive()
                   ? "bg-[#222226] text-[#ececef]"
-                  : "text-[#9ca3af] hover:bg-[#222226] hover:text-[#ececef]"
+                  : "text-[#9ca3af] hover:bg-[#222226] hover:text-[#ececef]",
               )}
               onClick={() => setActivePane(pane)}
               role="tab"

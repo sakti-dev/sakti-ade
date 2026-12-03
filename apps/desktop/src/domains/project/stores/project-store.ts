@@ -29,12 +29,10 @@ const DEFAULT_PROJECTS: Project[] = [
 ];
 
 const [projects] = createSignal<Project[]>(DEFAULT_PROJECTS);
-const [activeProjectId, setActiveProjectId] = createSignal<string>(
-  DEFAULT_PROJECTS[0].id
-);
+const [activeProjectId, setActiveProjectId] = createSignal<string>(DEFAULT_PROJECTS[0].id);
 
 const activeProject = createMemo(
-  () => projects().find((p) => p.id === activeProjectId()) ?? projects()[0]
+  () => projects().find((p) => p.id === activeProjectId()) ?? projects()[0],
 );
 
 export { activeProject, activeProjectId, projects, setActiveProjectId };

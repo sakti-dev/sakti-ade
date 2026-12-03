@@ -20,9 +20,7 @@ export interface ProjectWorkspaces {
   activeWorkspaceId: string;
 }
 
-export type ActiveWorkspace =
-  | { type: "plan" }
-  | { type: "mission"; mission: Mission };
+export type ActiveWorkspace = { type: "plan" } | { type: "mission"; mission: Mission };
 
 const SEED_MISSIONS: Mission[] = [
   {
@@ -62,7 +60,7 @@ const [workspacesByProject, setWorkspacesByProject] = createSignal<
 >({});
 
 const updateActiveProjectWorkspaces = (
-  update: (workspaces: ProjectWorkspaces) => ProjectWorkspaces
+  update: (workspaces: ProjectWorkspaces) => ProjectWorkspaces,
 ): void => {
   const projectId = activeProjectId();
   setWorkspacesByProject((prev) => {
@@ -78,9 +76,7 @@ const projectWorkspaces = createMemo(() => {
 
 const missions = createMemo(() => projectWorkspaces().missions);
 const archivedMissions = createMemo(() => projectWorkspaces().archived);
-const activeWorkspaceId = createMemo(
-  () => projectWorkspaces().activeWorkspaceId
-);
+const activeWorkspaceId = createMemo(() => projectWorkspaces().activeWorkspaceId);
 
 const activeWorkspace = createMemo<ActiveWorkspace>(() => {
   const id = activeWorkspaceId();
@@ -93,9 +89,7 @@ const activeWorkspace = createMemo<ActiveWorkspace>(() => {
 
 const setActiveWorkspaceId = (workspaceId: string): void => {
   flush(() => {
-    const known =
-      workspaceId === PLAN_WORKSPACE_ID ||
-      missions().some((m) => m.id === workspaceId);
+    const known = workspaceId === PLAN_WORKSPACE_ID || missions().some((m) => m.id === workspaceId);
     if (!known) {
       return;
     }
@@ -112,7 +106,7 @@ const addMission = (mission: Mission): void => {
       ...workspaces,
       missions: [...workspaces.missions, mission],
       activeWorkspaceId: mission.id,
-    }))
+    })),
   );
 };
 
@@ -131,7 +125,7 @@ const archiveMission = (missionId: string): void => {
             ? PLAN_WORKSPACE_ID
             : workspaces.activeWorkspaceId,
       };
-    })
+    }),
   );
 };
 

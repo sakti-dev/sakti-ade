@@ -27,7 +27,7 @@ const MissionItem = (props: { mission: Mission }) => {
           "flex min-w-0 flex-1 flex-col gap-1 rounded-md border px-2.5 py-2 text-left transition-colors",
           isActive()
             ? "border-[#34343b] bg-[#222226]"
-            : "border-transparent hover:border-[#27272c] hover:bg-[#2a2a2f]"
+            : "border-transparent hover:border-[#27272c] hover:bg-[#2a2a2f]",
         )}
         onClick={() => setActiveWorkspaceId(props.mission.id)}
         title={props.mission.goal}
@@ -38,19 +38,15 @@ const MissionItem = (props: { mission: Mission }) => {
             aria-hidden="true"
             class={cn(
               "h-1.5 w-1.5 shrink-0 rounded-full",
-              STATUS_DOT_CLASSES[props.mission.status]
+              STATUS_DOT_CLASSES[props.mission.status],
             )}
           />
-          <span class="truncate text-xs font-medium text-[#ececef]">
-            {props.mission.name}
-          </span>
+          <span class="truncate text-xs font-medium text-[#ececef]">{props.mission.name}</span>
         </span>
         <span class="line-clamp-2 text-[11px] leading-snug text-[#a1a1aa]">
           {props.mission.goal}
         </span>
-        <span class="font-mono text-[10.5px] text-[#9ca3af]">
-          {props.mission.branch}
-        </span>
+        <span class="font-mono text-[10.5px] text-[#9ca3af]">{props.mission.branch}</span>
       </button>
       <button
         aria-label={`Archive ${props.mission.name}`}
@@ -68,14 +64,12 @@ const MissionItem = (props: { mission: Mission }) => {
 export const WorkspaceSidebar = () => (
   <nav aria-label="Workspaces" class="flex flex-col">
     <button
-      aria-pressed={
-        activeWorkspaceId() === PLAN_WORKSPACE_ID ? "true" : "false"
-      }
+      aria-pressed={activeWorkspaceId() === PLAN_WORKSPACE_ID ? "true" : "false"}
       class={cn(
         "flex items-center justify-between rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
         activeWorkspaceId() === PLAN_WORKSPACE_ID
           ? "border-[#34343b] bg-[#222226] text-[#ececef]"
-          : "border-transparent text-[#a1a1aa] hover:bg-[#2a2a2f] hover:text-[#ececef]"
+          : "border-transparent text-[#a1a1aa] hover:bg-[#2a2a2f] hover:text-[#ececef]",
       )}
       onClick={() => setActiveWorkspaceId(PLAN_WORKSPACE_ID)}
       type="button"
@@ -89,9 +83,7 @@ export const WorkspaceSidebar = () => (
     </div>
 
     <div class="flex flex-col gap-1">
-      <For each={missions()}>
-        {(mission) => <MissionItem mission={mission} />}
-      </For>
+      <For each={missions()}>{(mission) => <MissionItem mission={mission} />}</For>
     </div>
 
     <Show when={missions().length === 0}>

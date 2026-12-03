@@ -20,9 +20,7 @@ describe(SettingsButton, () => {
 
     expect(screen.getByRole("region", { name: "Settings" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "Standard Memory" })).toBeTruthy();
-    expect(
-      screen.getByRole("radio", { name: "Observational Memory" })
-    ).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Observational Memory" })).toBeTruthy();
   });
 
   it("checks the current memory mode", async () => {

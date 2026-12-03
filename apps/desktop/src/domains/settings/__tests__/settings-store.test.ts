@@ -1,11 +1,7 @@
 import { flush } from "solid-js";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import {
-  MEMORY_MODE_LABELS,
-  memoryMode,
-  setMemoryMode,
-} from "../stores/settings-store";
+import { MEMORY_MODE_LABELS, memoryMode, setMemoryMode } from "../stores/settings-store";
 
 describe("settings store", () => {
   beforeEach(() => {

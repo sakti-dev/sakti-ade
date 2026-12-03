@@ -46,12 +46,8 @@ describe(Inspector, () => {
 
     const context = screen.getByLabelText("Context");
     expect(within(context).getByLabelText("Standard Memory")).toBeTruthy();
-    expect(
-      within(context).queryByRole("button", { name: "Standard Memory" })
-    ).toBeNull();
-    expect(
-      within(context).queryByRole("button", { name: "Observational Memory" })
-    ).toBeNull();
+    expect(within(context).queryByRole("button", { name: "Standard Memory" })).toBeNull();
+    expect(within(context).queryByRole("button", { name: "Observational Memory" })).toBeNull();
     expect(within(context).queryByLabelText("Memory mode")).toBeNull();
   });
 
@@ -66,12 +62,8 @@ describe(Inspector, () => {
     expect(within(context).getByLabelText("Observational Memory")).toBeTruthy();
     expect(within(context).getByText("MESSAGES")).toBeTruthy();
     expect(within(context).getByText("OBSERVATIONS")).toBeTruthy();
-    expect(
-      within(context).queryByRole("button", { name: "Standard Memory" })
-    ).toBeNull();
-    expect(
-      within(context).queryByRole("button", { name: "Observational Memory" })
-    ).toBeNull();
+    expect(within(context).queryByRole("button", { name: "Standard Memory" })).toBeNull();
+    expect(within(context).queryByRole("button", { name: "Observational Memory" })).toBeNull();
   });
 
   it("expands and collapses a payload entry", async () => {
@@ -90,8 +82,8 @@ describe(Inspector, () => {
     expect(payloadHead.getAttribute("aria-expanded")).toBe("true");
     expect(
       within(context).getByText(
-        '{"role":"system","content":"You are Sakti Code, a desktop coding agent..."}'
-      )
+        '{"role":"system","content":"You are Sakti Code, a desktop coding agent..."}',
+      ),
     ).toBeTruthy();
   });
 });

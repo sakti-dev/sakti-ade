@@ -15,6 +15,145 @@
   --accent-soft: rgba(37, 99, 235, 0.16);
 }
 
+.ws-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 100%;
+  min-width: 0;
+  padding-top: 6px;
+  overflow: hidden;
+}
+
+.ws-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  max-width: 220px;
+  cursor: pointer;
+  position: relative;
+  z-index: 1;
+}
+
+.ws-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ws-tab:hover::before,
+.ws-tab:hover::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  width: 10px;
+  height: 10px;
+  pointer-events: none;
+}
+
+.ws-tab:hover::before {
+  left: -10px;
+  background: radial-gradient(circle at 0 0, transparent 10px, var(--bg-hover) 10.5px);
+}
+
+.ws-tab:hover::after {
+  right: -10px;
+  background: radial-gradient(circle at 100% 0, transparent 10px, var(--bg-hover) 10.5px);
+}
+
+.ws-tab-active {
+  background: var(--bg-app);
+  border-color: var(--border);
+  color: var(--text-primary);
+  font-weight: 500;
+  margin-bottom: -1px;
+  padding-bottom: 1px;
+  z-index: 2;
+}
+
+.ws-tab-active::before,
+.ws-tab-active::after {
+  content: "";
+  position: absolute;
+  bottom: 1px;
+  width: 10px;
+  height: 10px;
+  pointer-events: none;
+}
+
+.ws-tab-active::before {
+  left: -11px;
+  border-bottom: 1px solid var(--border);
+  border-bottom-right-radius: 10px;
+  border-right: 1px solid var(--border);
+  box-shadow: 4px 4px 0 3px var(--bg-app);
+}
+
+.ws-tab-active::after {
+  right: -11px;
+  border-bottom: 1px solid var(--border);
+  border-bottom-left-radius: 10px;
+  border-left: 1px solid var(--border);
+  box-shadow: -4px 4px 0 3px var(--bg-app);
+}
+
+.ws-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-tab-close {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.ws-tab-close:hover {
+  background: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.ws-new-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  width: 22px;
+  margin-bottom: 6px;
+  margin-left: 2px;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.ws-new-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
 @layer base {
   html,
   body,
@@ -23,8 +162,7 @@
     margin: 0;
     background: var(--bg-app);
     color: var(--text-primary);
-    font-family:
-      -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     font-size: 13px;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;

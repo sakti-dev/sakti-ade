@@ -4,10 +4,10 @@
 
 **Blocked by:** 02: Workspace Sidebar (Plan, Missions & Archived)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Renders the 40px top header with Chrome-style **Tabs**
-- [ ] **Chat** is always the first, pinned, non-closable **Tab** in every **Workspace**
-- [ ] Extra **Tabs** can be activated and closed, and are scoped per active **Workspace**
-- [ ] Switching **Workspaces** preserves and restores each workspace's own **Tabs**
-- [ ] Covered by colocated `__tests__/` tests
+- [x] Renders the 40px top header with Chrome-style **Tabs**
+- [x] **Chat** is always the first, pinned, non-closable **Tab** in every **Workspace**
+- [x] Extra **Tabs** can be activated and closed, and are scoped per active **Workspace**
+- [x] Switching **Workspaces** preserves and restores each workspace's own **Tabs**
+- [x] Covered by colocated `__tests__/` tests

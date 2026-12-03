@@ -6,10 +6,7 @@ export const ArchivedMissions = () => {
   const [open, setOpen] = createSignal(false);
 
   return (
-    <section
-      aria-label="Archived missions"
-      class="border-t border-[#27272c] px-2 py-1.5"
-    >
+    <section aria-label="Archived missions" class="border-t border-[#27272c] px-2 py-1.5">
       <button
         aria-expanded={open() ? "true" : "false"}
         class="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium text-[#9ca3af] transition-colors hover:bg-[#2a2a2f] hover:text-[#a1a1aa]"

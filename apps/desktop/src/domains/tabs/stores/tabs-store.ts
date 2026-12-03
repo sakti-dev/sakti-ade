@@ -1,0 +1,100 @@
+import { createMemo, createSignal, flush } from "solid-js";
+
+import { activeProjectId } from "../../project/stores/project-store";
+import { activeWorkspaceId } from "../../workspace/stores/workspace-store";
+
+export const CHAT_TAB_ID = "chat";
+
+export interface Tab {
+  id: string;
+  title: string;
+  pinned: boolean;
+}
+
+interface WorkspaceTabsState {
+  tabs: Tab[];
+  activeTabId: string;
+}
+
+const CHAT_TAB: Tab = { id: CHAT_TAB_ID, title: "Chat", pinned: true };
+
+const createDefaultState = (): WorkspaceTabsState => ({
+  tabs: [CHAT_TAB],
+  activeTabId: CHAT_TAB_ID,
+});
+
+const defaultState = () => createDefaultState();
+
+const [tabsByScope, setTabsByScope] = createSignal<Record<string, WorkspaceTabsState>>({});
+const [nextTabNumber, setNextTabNumber] = createSignal(1);
+
+const scopeKey = createMemo(() => `${activeProjectId()}:${activeWorkspaceId()}`);
+
+const scopeState = (key: string): WorkspaceTabsState => tabsByScope()[key] ?? defaultState();
+
+const updateScope = (update: (state: WorkspaceTabsState) => WorkspaceTabsState): void => {
+  const key = scopeKey();
+  setTabsByScope((prev) => {
+    const current = prev[key] ?? defaultState();
+    return { ...prev, [key]: update(current) };
+  });
+};
+
+const tabs = createMemo(() => scopeState(scopeKey()).tabs);
+
+const activeTabId = createMemo(() => scopeState(scopeKey()).activeTabId);
+
+const openTab = (title?: string): void => {
+  flush(() => {
+    const number = nextTabNumber();
+    const tab: Tab = {
+      id: `tab-${number}`,
+      title: title ?? `Tab ${number}`,
+      pinned: false,
+    };
+    setNextTabNumber(number + 1);
+    updateScope((state) => ({
+      tabs: [...state.tabs, tab],
+      activeTabId: tab.id,
+    }));
+  });
+};
+
+const activateTab = (tabId: string): void => {
+  flush(() =>
+    updateScope((state) => {
+      if (!state.tabs.some((tab) => tab.id === tabId)) {
+        return state;
+      }
+      return { ...state, activeTabId: tabId };
+    }),
+  );
+};
+
+const closeTab = (tabId: string): void => {
+  flush(() =>
+    updateScope((state) => {
+      const index = state.tabs.findIndex((tab) => tab.id === tabId);
+      const closingTab = state.tabs[index];
+      // The pinned Chat tab is non-closable.
+      if (!closingTab || closingTab.pinned) {
+        return state;
+      }
+      const remaining = state.tabs.filter((tab) => tab.id !== tabId);
+      const fallback = remaining[index - 1] ?? remaining.at(-1);
+      return {
+        tabs: remaining,
+        activeTabId: state.activeTabId === tabId ? fallback.id : state.activeTabId,
+      };
+    }),
+  );
+};
+
+const resetTabs = (): void => {
+  flush(() => {
+    setTabsByScope({});
+    setNextTabNumber(1);
+  });
+};
+
+export { activateTab, activeTabId, closeTab, openTab, resetTabs, tabs };

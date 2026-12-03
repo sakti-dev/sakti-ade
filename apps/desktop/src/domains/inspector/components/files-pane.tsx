@@ -6,9 +6,7 @@ const FilesPane = () => {
   const [query, setQuery] = createSignal("");
   const normalizedQuery = () => query().trim().toLowerCase();
   const visibleEntries = () =>
-    FILE_TREE.filter((entry) =>
-      entry.name.toLowerCase().includes(normalizedQuery())
-    );
+    FILE_TREE.filter((entry) => entry.name.toLowerCase().includes(normalizedQuery()));
 
   return (
     <div>

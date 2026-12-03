@@ -12,9 +12,7 @@ import type { MemoryMode } from "../stores/settings-store";
 
 const MemoryModePicker = () => (
   <div>
-    <div class="text-[11px] font-medium tracking-wider text-[#9ca3af] uppercase">
-      Memory Mode
-    </div>
+    <div class="text-[11px] font-medium tracking-wider text-[#9ca3af] uppercase">Memory Mode</div>
     <fieldset class="mt-2">
       <legend class="sr-only">Memory mode</legend>
       <div class="flex gap-1 rounded-md border border-[#27272c] bg-[#141416] p-1">

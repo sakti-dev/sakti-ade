@@ -4,11 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { setActiveProjectId } from "../../project/stores/project-store";
 import { ArchivedMissions } from "../components/archived-missions";
 import { WorkspaceSidebar } from "../components/workspace-sidebar";
-import {
-  activeWorkspaceId,
-  PLAN_WORKSPACE_ID,
-  resetWorkspaces,
-} from "../stores/workspace-store";
+import { activeWorkspaceId, PLAN_WORKSPACE_ID, resetWorkspaces } from "../stores/workspace-store";
 
 describe(WorkspaceSidebar, () => {
   beforeEach(() => {
@@ -27,9 +23,7 @@ describe(WorkspaceSidebar, () => {
   it("lists active Missions below Plan with name, goal, and branch", () => {
     render(() => <WorkspaceSidebar />);
 
-    expect(
-      screen.getByRole("button", { name: /^Simplify session store/u })
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Simplify session store/u })).toBeTruthy();
     expect(screen.getByText("wt/session-store")).toBeTruthy();
     expect(screen.getByText(/Remove nested tab state/u)).toBeTruthy();
   });
@@ -85,20 +79,12 @@ describe(ArchivedMissions, () => {
       </>
     ));
 
-    await fireEvent.click(
-      screen.getByRole("button", { name: "Archive Solid v2 migration" })
-    );
+    await fireEvent.click(screen.getByRole("button", { name: "Archive Solid v2 migration" }));
 
-    expect(
-      screen.queryByRole("button", { name: /Solid v2 migration/u })
-    ).toBeNull();
-    expect(
-      screen.getByRole("button", { name: /Archived \(2\)/u })
-    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Solid v2 migration/u })).toBeNull();
+    expect(screen.getByRole("button", { name: /Archived \(2\)/u })).toBeTruthy();
 
-    await fireEvent.click(
-      screen.getByRole("button", { name: /Archived \(2\)/u })
-    );
+    await fireEvent.click(screen.getByRole("button", { name: /Archived \(2\)/u }));
     expect(screen.getByText("Solid v2 migration")).toBeTruthy();
   });
 });
