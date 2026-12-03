@@ -7,6 +7,7 @@ Sakti Code is a desktop coding agent built from scratch with **Electron** and **
 ## Authoritative References
 
 - **Product Truth**: [PRODUCT.md](PRODUCT.md)
+- **Domain Glossary**: [GLOSSARY.md](GLOSSARY.md)
 - **Design System**: [DESIGN.md](DESIGN.md)
 - **Approved UI Prototype**: [prototype/index.html](prototype/index.html)
 - **Session Handoff & Next Steps**: [.agents/references/HANDOFF.md](.agents/references/HANDOFF.md)
@@ -17,6 +18,15 @@ Sakti Code is a desktop coding agent built from scratch with **Electron** and **
 - **Toolchain**: Use **Vite+ (`vp`)** with `pnpm` (`vp check`, `vp check --fix`, `vp run ...`) for linting, formatting, and task execution.
 - **Folder Structure (DDD)**: Organize app code by domain (`src/domains/<domain>/` with colocated `components/`, `stores/`, `lib/`, and `__tests__/`), keeping cross-domain primitives in `src/shared/`.
 - **Testing**: Colocate tests in `__tests__/` directories right next to the code they test (e.g., `src/__tests__/app.test.tsx`, `src/domains/<domain>/__tests__/*.test.ts(x)`).
+
+## Orchestration Routing Rules
+
+When acting as the coordinator in Orca:
+1. Always use the Orca orchestration skill (`orca-ide skills get orchestration --full` if needed).
+2. Use `orca-ide` instead of `orca` for CLI commands on Linux.
+3. When spawning worker agents via `orca-ide orchestration worker-start`, ALWAYS pass `--agent mistral-vibe` unless explicitly instructed otherwise.
+4. Scope each worker task to an isolated git worktree with clear file boundaries and acceptance criteria.
+5. Review the worker's diff (`worker-read`) and release the worker (`worker-release`) before merging.
 - **UI Craft Bar**: Cursor and Linear—dark-first (`#141416` / `#1b1b1e` / `#18181b`), hairline `#27272c` borders, zero decorative clutter.
 - **Navigation Model**:
   - **Projects** sit in a centered horizontal dock at the bottom of the left sidebar (Zen Browser style).

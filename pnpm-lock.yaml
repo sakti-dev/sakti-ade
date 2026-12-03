@@ -41,6 +41,9 @@ importers:
       '@solidjs/web':
         specifier: ^2.0.4
         version: 2.0.4(solid-js@2.0.4)
+      lucide-solid:
+        specifier: ^1.87.0
+        version: 1.87.0(solid-js@2.0.4)
       solid-js:
         specifier: ^2.0.4
         version: 2.0.4
@@ -50,13 +53,13 @@ importers:
         version: 1.0.0-rc.2(@solidjs/web@2.0.4(solid-js@2.0.4))(solid-js@2.0.4)
       '@solidjs/vite-plugin':
         specifier: ^3.0.0
-        version: 3.0.1(@babel/core@7.29.17)(@solidjs/web@2.0.4(solid-js@2.0.4))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.19.4)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))))(solid-js@2.0.4)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))
+        version: 3.0.1(@babel/core@7.29.17)(@solidjs/web@2.0.4(solid-js@2.0.4))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))))(solid-js@2.0.4)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))
       '@tailwindcss/vite':
         specifier: ^4.1.0
         version: 4.3.5(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))
       '@testing-library/jest-dom':
         specifier: ^7.0.0
-        version: 7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.19.4)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)))
+        version: 7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)))
       '@types/node':
         specifier: ^22.15.0
         version: 22.20.7
@@ -83,7 +86,7 @@ importers:
         version: 8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)
       vitest:
         specifier: ^4.0.0
-        version: 4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.19.4)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))
+        version: 4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))
 
 packages:
 
@@ -2378,6 +2381,11 @@ packages:
     resolution: {integrity: sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA==}
     engines: {node: '>=10'}
 
+  lucide-solid@1.87.0:
+    resolution: {integrity: sha512-R+o8+fHsTk9SLrWnEjS/ctu5sY91136Plp4R7CgcZuXeECZg9CsNf4BBcrCB1l0xZAVMF7HxFXccwiAx93oWXQ==}
+    peerDependencies:
+      solid-js: ^1.4.7
+
   lz-string@1.5.0:
     resolution: {integrity: sha512-h5bgJWpxJNswbU7qCrV0tIKQCaS3blPDrqKWx+QxzuzL1zGUzij9XCWLrSLsJPu5t+eWA/ycetzYAO5IOMcWAQ==}
     hasBin: true
@@ -4105,7 +4113,7 @@ snapshots:
       '@testing-library/dom': 10.4.2
       solid-js: 2.0.4
 
-  '@solidjs/vite-plugin@3.0.1(@babel/core@7.29.17)(@solidjs/web@2.0.4(solid-js@2.0.4))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.19.4)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))))(solid-js@2.0.4)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))':
+  '@solidjs/vite-plugin@3.0.1(@babel/core@7.29.17)(@solidjs/web@2.0.4(solid-js@2.0.4))(@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))))(solid-js@2.0.4)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))':
     dependencies:
       '@ampproject/remapping': 2.3.0
       '@solidjs/compiler': 2.0.3
@@ -4117,7 +4125,7 @@ snapshots:
       vitefu: 1.1.4(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))
     optionalDependencies:
       '@babel/core': 7.29.17
-      '@testing-library/jest-dom': 7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.19.4)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)))
+      '@testing-library/jest-dom': 7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)))
 
   '@solidjs/web@2.0.4(solid-js@2.0.4)':
     dependencies:
@@ -4211,7 +4219,7 @@ snapshots:
       picocolors: 1.1.1
       pretty-format: 27.5.1
 
-  '@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.19.4)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)))':
+  '@testing-library/jest-dom@7.0.1(@testing-library/dom@10.4.2)(vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)))':
     dependencies:
       '@adobe/css-tools': 4.5.0
       '@testing-library/dom': 10.4.2
@@ -4221,7 +4229,7 @@ snapshots:
       picocolors: 1.1.1
       redent: 3.0.0
     optionalDependencies:
-      vitest: 4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.19.4)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))
+      vitest: 4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))
 
   '@testing-library/user-event@14.6.14(@testing-library/dom@10.4.2)':
     dependencies:
@@ -5451,6 +5459,10 @@ snapshots:
     dependencies:
       yallist: 4.0.0
 
+  lucide-solid@1.87.0(solid-js@2.0.4):
+    dependencies:
+      solid-js: 2.0.4
+
   lz-string@1.5.0: {}
 
   magic-string@0.30.21:
@@ -6246,7 +6258,7 @@ snapshots:
     optionalDependencies:
       vite: 8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)
 
-  vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2(@voidzero-dev/vite-plus-core@8.4.0(@types/node@24.19.4)(jiti@2.7.0)(tsrs@7.1.0-beta.tsrs7)(typescript@5.9.3)(yaml@2.9.1))(vitest@5.1.2))(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)):
+  vitest@4.1.12(@types/node@22.20.7)(@vitest/browser-preview@5.1.2)(@vitest/ui@5.1.2(vitest@5.1.2))(jsdom@26.1.0)(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1)):
     dependencies:
       '@vitest/expect': 4.1.12
       '@vitest/mocker': 4.1.12(vite@8.4.1(@types/node@22.20.7)(jiti@2.7.0)(yaml@2.9.1))

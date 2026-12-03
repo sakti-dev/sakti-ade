@@ -18,6 +18,7 @@
     "@electron-toolkit/utils": "^4.0.0",
     "@solidjs/router": "^2.0.1",
     "@solidjs/web": "^2.0.4",
+    "lucide-solid": "^1.87.0",
     "solid-js": "^2.0.4"
   },
   "devDependencies": {
