@@ -2,8 +2,12 @@ import { createRouter, defineRoutes, hashHistory } from "@solidjs/router";
 import { createSignal, Show } from "solid-js";
 import type { ParentProps } from "solid-js";
 
+import { Inspector } from "./domains/inspector/components/inspector";
 import { ProjectDock } from "./domains/project/components/project-dock";
 import { activeProject } from "./domains/project/stores/project-store";
+import { SettingsButton } from "./domains/settings/components/settings-button";
+import { ArchivedMissions } from "./domains/workspace/components/archived-missions";
+import { WorkspaceSidebar } from "./domains/workspace/components/workspace-sidebar";
 import { Button } from "./shared/ui/button";
 import {
   PanelLeftClose,
@@ -47,7 +51,8 @@ const Layout = (props: ParentProps) => {
           </span>
         </div>
 
-        <div class="flex h-full w-[276px] shrink-0 items-center justify-end border-l border-[#27272c] px-3">
+        <div class="relative flex h-full w-[276px] shrink-0 items-center justify-end gap-1 border-l border-[#27272c] px-2">
+          <SettingsButton />
           <Button
             aria-expanded={rightOpen() ? "true" : "false"}
             aria-label="Toggle right inspector"
@@ -72,14 +77,10 @@ const Layout = (props: ParentProps) => {
             aria-label="Sidebar"
             class="flex w-[232px] shrink-0 flex-col justify-between border-r border-[#27272c] bg-[#1b1b1e]"
           >
-            <div class="flex-1 overflow-y-auto p-3">
-              <div class="text-[11px] font-medium tracking-wider text-[#9ca3af] uppercase">
-                Workspace
-              </div>
-              <div class="mt-2 rounded-md border border-[#27272c] bg-[#222226] px-2.5 py-1.5 text-xs text-[#ececef]">
-                Plan (main)
-              </div>
+            <div class="flex-1 overflow-y-auto p-2">
+              <WorkspaceSidebar />
             </div>
+            <ArchivedMissions />
             <ProjectDock />
           </aside>
         </Show>
@@ -96,9 +97,7 @@ const Layout = (props: ParentProps) => {
             <div class="border-b border-[#27272c] px-3 py-2 text-xs font-medium text-[#a1a1aa]">
               Inspector
             </div>
-            <div class="flex-1 overflow-y-auto p-3 text-xs text-[#9ca3af]">
-              Files &amp; Context
-            </div>
+            <Inspector />
           </aside>
         </Show>
       </div>

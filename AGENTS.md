@@ -22,11 +22,13 @@ Sakti Code is a desktop coding agent built from scratch with **Electron** and **
 ## Orchestration Routing Rules
 
 When acting as the coordinator in Orca:
+
 1. Always use the Orca orchestration skill (`orca-ide skills get orchestration --full` if needed).
 2. Use `orca-ide` instead of `orca` for CLI commands on Linux.
 3. When spawning worker agents via `orca-ide orchestration worker-start`, ALWAYS pass `--agent mistral-vibe` unless explicitly instructed otherwise.
 4. Scope each worker task to an isolated git worktree with clear file boundaries and acceptance criteria.
 5. Review the worker's diff (`worker-read`) and release the worker (`worker-release`) before merging.
+
 - **UI Craft Bar**: Cursor and Linear—dark-first (`#141416` / `#1b1b1e` / `#18181b`), hairline `#27272c` borders, zero decorative clutter.
 - **Navigation Model**:
   - **Projects** sit in a centered horizontal dock at the bottom of the left sidebar (Zen Browser style).

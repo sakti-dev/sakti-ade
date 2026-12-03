@@ -1,9 +1,16 @@
-import { fireEvent, render, screen } from "@solidjs/testing-library";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen, within } from "@solidjs/testing-library";
+import { flush } from "solid-js";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { App } from "../app";
+import { setMemoryMode } from "../domains/settings/stores/settings-store";
 
 describe(App, () => {
+  afterEach(() => {
+    setMemoryMode("standard");
+    flush();
+  });
+
   it("renders the 3-pane layout with sidebar, main content, and inspector", () => {
     render(() => <App />);
 
@@ -69,5 +76,25 @@ describe(App, () => {
     await fireEvent.click(apiBtn);
     expect(apiBtn.getAttribute("aria-pressed")).toBe("true");
     expect(screen.getAllByText("api-gateway").length).toBeGreaterThan(0);
+  });
+
+  it("reflects the global memory mode in the Inspector Context view", async () => {
+    render(() => <App />);
+
+    await fireEvent.click(
+      within(screen.getByLabelText("Inspector")).getByRole("tab", {
+        name: "Context",
+      })
+    );
+    const context = screen.getByLabelText("Context");
+    expect(within(context).getByLabelText("Standard Memory")).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await fireEvent.click(
+      screen.getByRole("radio", { name: "Observational Memory" })
+    );
+
+    expect(within(context).getByLabelText("Observational Memory")).toBeTruthy();
+    expect(within(context).getByText("OBSERVATIONS")).toBeTruthy();
   });
 });
