@@ -36,4 +36,3 @@ A desktop coding agent built from scratch to replace the previous `sakti-code` i
 ## Brand Commitments
 
 - **Craft bar**: Must sit alongside **Cursor** and **Linear**—dark-first, keyboard-driven, razor-sharp hierarchy, zero decorative clutter.
-

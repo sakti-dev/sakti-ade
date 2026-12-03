@@ -1,0 +1,18 @@
+import path from "node:path";
+
+import solid from "@solidjs/vite-plugin";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  plugins: [solid()],
+  resolve: {
+    alias: {
+      "~": path.resolve(import.meta.dirname, "src"),
+    },
+  },
+  test: {
+    environment: "jsdom",
+    globals: true,
+    include: ["src/**/*.test.{ts,tsx}"],
+  },
+});

@@ -1,10 +1,12 @@
 # Design System — Sakti Code
 
 ## Visual Direction
+
 - **Mode**: Operate (desktop coding agent, dark-first).
 - **Craft Bar**: Cursor and Linear—razor-sharp `1px` hierarchy, zero decorative clutter, keyboard-first ergonomics.
 
 ## Color Palette
+
 - **Base Canvas (`--bg-app`)**: `#141416`
 - **Left Sidebar & Header (`--bg-sidebar`)**: `#1b1b1e`
 - **Right Inspector (`--bg-panel`)**: `#18181b`
@@ -22,10 +24,12 @@
   - Error / Deletion: `#ef4444`
 
 ## Typography
+
 - **UI Sans**: System stack (`-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`), `13px–13.5px` base, `1.5–1.65` line-height.
 - **Code & Tabular Data**: Monospace (`ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`), `11px–12px`, `font-variant-numeric: tabular-nums` for token counts, timings, and line numbers.
 
 ## Layout & Navigation
+
 - **Unified Top Header (`40px`)**:
   - Left (`232px`): App mark + `panel-left-close` / `panel-left-open` toggle.
   - Center (`1fr`): Chrome-style top-rounded tabs with inverted bottom-corner curves. First tab is always **Chat** (pinned, non-closable); additional worktree-scoped tabs (files, preview, terminal) open to its right.

@@ -1,0 +1,24 @@
+{
+  "name": "sakti-code-new",
+  "private": true,
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "check": "vp check",
+    "fix": "vp check --fix"
+  },
+  "devDependencies": {
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.96.0",
+    "turbo": "^2.5.0",
+    "typescript": "^5.8.0",
+    "ultracite": "8.3.2",
+    "vite-plus": "latest"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "packageManager": "pnpm@10.18.0"
+}
