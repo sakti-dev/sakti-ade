@@ -73,11 +73,17 @@ const createWindow = (args: readonly string[]): void => {
 };
 
 const resolveHarnessScriptPath = (): string => {
-  // Packaged: extraResources copy. Dev: resolve through the workspace package.
-  if (app.isPackaged) {
-    return path.join(process.resourcesPath, "harness/mock-acp-harness.mjs");
+  if (process.env.SAKTI_HARNESS) {
+    return process.env.SAKTI_HARNESS;
   }
-  return fileURLToPath(import.meta.resolve("@sakti-code/server/harness/mock-acp-harness.mjs"));
+  if (process.env.SAKTI_MOCK_HARNESS === "1") {
+    // Packaged: extraResources copy. Dev: resolve through the workspace package.
+    if (app.isPackaged) {
+      return path.join(process.resourcesPath, "harness/mock-acp-harness.mjs");
+    }
+    return fileURLToPath(import.meta.resolve("@sakti-code/server/harness/mock-acp-harness.mjs"));
+  }
+  return "vibe-acp";
 };
 
 app.on("window-all-closed", () => {

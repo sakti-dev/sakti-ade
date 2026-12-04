@@ -140,4 +140,6 @@ export const connect = (options: {
   });
 
 export const harnessCommand = (scriptPath: string): ChildProcess.Command =>
-  ChildProcess.make({})`${process.execPath} ${scriptPath}`;
+  scriptPath.endsWith(".ts") || scriptPath.endsWith(".js") || scriptPath.endsWith(".mjs")
+    ? ChildProcess.make({})`${process.execPath} ${scriptPath}`
+    : ChildProcess.make({})`${scriptPath}`;
