@@ -1,4 +1,4 @@
-import type { ServerEvent, WorkspaceStatus } from "@sakti-code/server";
+import type { ServerEvent, TurnSummaryDto, WorkspaceStatus } from "@sakti-code/server";
 import { createMemo, createSignal, flush } from "solid-js";
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import type { WsClient } from "~/shared/lib/ws-client";
@@ -151,6 +151,47 @@ const connectChatRuntime = (client: WsClient, baseUrl: string, token: string): v
   unsubscribeWs = client.onEvent(handleServerEvent);
 };
 
+const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
+  const textContent = dto.blocks
+    .filter((b) => b.kind === "text" && b.payload.kind === "text")
+    .map((b) => (b.payload.kind === "text" ? b.payload.text : ""))
+    .join("");
+
+  const summary: UIMessage | null =
+    textContent.length > 0
+      ? {
+          content: textContent,
+          id: `${dto.id}-summary`,
+          isStreaming: dto.status === "streaming",
+          parts: [{ type: "text", text: textContent }],
+          role: "assistant",
+          timestamp: Date.now(),
+        }
+      : null;
+
+  return {
+    endedAt: dto.status === "streaming" ? null : Date.now(),
+    error: dto.status === "error" ? "Turn failed" : null,
+    id: dto.id,
+    intermediateCount: 0,
+    intermediates: [],
+    intermediatesLoaded: true,
+    loadedMessageIds: [],
+    startedAt: Date.now(),
+    summary,
+    turnId: dto.id,
+    userMessage: {
+      content: dto.userText,
+      id: `${dto.id}-user`,
+      isStreaming: false,
+      parts: [{ type: "text", text: dto.userText }],
+      role: "user",
+      timestamp: Date.now(),
+    },
+    working: dto.status === "streaming",
+  };
+};
+
 const fetchTurnsPage = async (
   workspaceId: string,
   beforeSeq?: number,
@@ -170,11 +211,14 @@ const fetchTurnsPage = async (
     return { turns: [], nextBeforeSeq: null };
   }
   const data = (await res.json()) as {
-    turns?: Turn[];
+    turns?: (TurnSummaryDto | Turn)[];
     nextBeforeSeq?: number | null;
   };
+  const mapped = (data.turns ?? []).map((t) =>
+    "userText" in t ? turnSummaryDtoToTurn(t) : t,
+  );
   return {
-    turns: data.turns ?? [],
+    turns: mapped,
     nextBeforeSeq: data.nextBeforeSeq ?? null,
   };
 };
