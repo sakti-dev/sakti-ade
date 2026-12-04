@@ -42,6 +42,7 @@ export interface AcpConnection {
 export const connect = (options: {
   readonly command: ChildProcess.Command;
   readonly onNotification: (notification: AcpNotificationFrame) => Effect.Effect<void>;
+  readonly onRequest?: (method: string, params: unknown) => Effect.Effect<unknown>;
 }): Effect.Effect<
   AcpConnection,
   AcpConnectionError,
@@ -68,13 +69,28 @@ export const connect = (options: {
         }
       });
 
-    const handleLine = (line: string): Effect.Effect<void, AcpConnectionError> =>
+    const handleLine = (line: string): Effect.Effect<void, AcpConnectionError, Scope.Scope> =>
       Effect.gen(function* () {
         const frame = yield* Effect.try({
           try: () => JSON.parse(line) as JsonRpcFrame,
           catch: () => new AcpConnectionError({ message: "malformed harness frame" }),
         });
         if (frame.method !== undefined) {
+          if (frame.id !== undefined && frame.id !== null && options.onRequest) {
+            const reqId = frame.id;
+            yield* options.onRequest(frame.method, frame.params).pipe(
+              Effect.flatMap((result) => write({ jsonrpc: "2.0", id: reqId, result })),
+              Effect.catch(() =>
+                write({
+                  jsonrpc: "2.0",
+                  id: reqId,
+                  error: { code: -32000, message: "permission handler failed" },
+                }),
+              ),
+              Effect.forkScoped,
+            );
+            return;
+          }
           yield* options.onNotification({ method: frame.method, params: frame.params });
           return;
         }

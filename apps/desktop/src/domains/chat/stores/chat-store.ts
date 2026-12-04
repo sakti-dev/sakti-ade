@@ -7,6 +7,7 @@ import type { WsClient } from "~/shared/lib/ws-client";
 const chatLogger = createLogger({ domain: "CHAT", module: "chat-store" });
 import type { Turn, UIMessage } from "../types";
 import { createSessionStore } from "./session-store";
+import { enqueuePermission } from "./notification-queue-store";
 
 export type ChatRole = "user" | "agent";
 
@@ -178,6 +179,17 @@ const handleServerEvent = (event: ServerEvent): void => {
     } else if (payload.kind === "permission") {
       flush(() => {
         setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "needs_approval" }));
+      });
+      const approveOpt = payload.options[0]?.optionId ?? "allow";
+      const denyOpt = payload.options.find((o) => o.optionId.includes("reject") || o.optionId.includes("deny"))?.optionId ?? "deny";
+      enqueuePermission({
+        approveOptionId: approveOpt,
+        denyOptionId: denyOpt,
+        id: blockId,
+        missionName: event.workspaceId,
+        title: payload.title,
+        toolCallId: payload.toolCallId,
+        workspaceId: event.workspaceId,
       });
     }
   }

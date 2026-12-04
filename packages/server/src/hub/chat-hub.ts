@@ -1,4 +1,5 @@
-import { Context, Effect, Exit, Layer, Scope, Schema } from "effect";
+import { Context, Deferred, Effect, Exit, Layer, Scope, Schema } from "effect";
+import { randomUUID } from "node:crypto";
 import type { Socket, SocketError } from "effect/socket/Socket";
 import type { ChildProcessSpawner } from "effect/process";
 
@@ -82,6 +83,7 @@ export class ChatHub extends Context.Service<
         const subscribers = new Set<Subscriber>();
         const activeTurns = new Map<string, ActiveTurn>();
         const connections = new Map<string, AcpConnection>();
+        const pendingPermissions = new Map<string, Deferred.Deferred<string>>();
 
         const broadcast = (event: ServerEvent): Effect.Effect<void> =>
           Effect.forEach([...subscribers], (subscriber) => Effect.ignore(subscriber.send(event)), {
@@ -296,6 +298,40 @@ export class ChatHub extends Context.Service<
               command: harnessCommand(options.harnessScriptPath),
               onNotification: (notification) =>
                 handleNotification(workspaceId, notification.method, notification.params),
+              onRequest: (method, params) =>
+                Effect.gen(function* () {
+                  if (method !== "session/request_permission") {
+                    return {};
+                  }
+                  const p = params as {
+                    toolCall?: { toolCallId?: string; title?: string };
+                    options?: { optionId?: string; name?: string }[];
+                  };
+                  const permissionId = randomUUID();
+                  const deferred = yield* Deferred.make<string>();
+                  pendingPermissions.set(permissionId, deferred);
+                  const active = activeTurns.get(workspaceId);
+                  yield* broadcast({
+                    type: "acp.update",
+                    workspaceId,
+                    turnId: active?.turnId ?? "",
+                    seq: 0,
+                    blockId: permissionId,
+                    settled: false,
+                    payload: {
+                      kind: "permission",
+                      toolCallId: p.toolCall?.toolCallId ?? permissionId,
+                      title: p.toolCall?.title ?? "Permission requested",
+                      options: (p.options ?? []).map((o) => ({
+                        optionId: o.optionId ?? "allow",
+                        label: o.name ?? o.optionId ?? "Allow",
+                      })),
+                    },
+                  });
+                  const optionId = yield* Deferred.await(deferred);
+                  pendingPermissions.delete(permissionId);
+                  return { outcome: { outcome: "selected", optionId } };
+                }),
             }).pipe(
               Scope.provide(scope),
               Effect.catchTag("AcpConnectionError", (error) =>
@@ -399,8 +435,14 @@ export class ChatHub extends Context.Service<
                 yield* endTurn(command.workspaceId, active.turnId, "cancelled");
               });
             }
-            case "workspace.subscribe":
+            case "workspace.subscribe": {
+              return Effect.void;
+            }
             case "permission.reply": {
+              const deferred = pendingPermissions.get(command.permissionId);
+              if (deferred !== undefined) {
+                return Deferred.succeed(deferred, command.optionId).pipe(Effect.asVoid);
+              }
               return Effect.void;
             }
           }
