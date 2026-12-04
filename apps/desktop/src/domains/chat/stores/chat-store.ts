@@ -1,6 +1,9 @@
+import type { ServerEvent, WorkspaceStatus } from "@sakti-code/server";
 import { createMemo, createSignal, flush } from "solid-js";
-
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
+import type { WsClient } from "~/shared/lib/ws-client";
+import type { Turn, UIMessage } from "../types";
+import { createSessionStore } from "./session-store";
 
 export type ChatRole = "user" | "agent";
 
@@ -9,6 +12,9 @@ export interface ChatMessage {
   role: ChatRole;
   content: string;
 }
+
+const DRAFT_KEY_PREFIX = "sakti-code:draft:";
+const DEFAULT_PAGE_LIMIT = 50;
 
 const EXAMPLE_THREAD: ChatMessage[] = [
   {
@@ -25,20 +31,186 @@ const EXAMPLE_THREAD: ChatMessage[] = [
   },
 ];
 
-const [threadsByScope, setThreadsByScope] = createSignal<
-  Record<string, ChatMessage[]>
->({});
+// Active-only renderer RAM: only the currently active workspace's turns live here.
+const activeSessionStore = createSessionStore();
+
+const [threadsByScope, setThreadsByScope] = createSignal<Record<string, ChatMessage[]>>({});
 const [nextMessageNumber, setNextMessageNumber] = createSignal(1);
+const [workspaceStatus, setWorkspaceStatus] = createSignal<Record<string, WorkspaceStatus>>({});
+const [hasMoreTurns, setHasMoreTurns] = createSignal(false);
+const [oldestSeq, setOldestSeq] = createSignal<number | null>(null);
+
+let activeWsClient: WsClient | null = null;
+let activeBaseUrl = "";
+let activeToken = "";
+let unsubscribeWs: (() => void) | null = null;
 
 const scopeKey = createMemo(() => activeContextKey());
 
 const thread = createMemo(() => threadsByScope()[scopeKey()] ?? EXAMPLE_THREAD);
+
+const getDraft = (workspaceId: string): string => {
+  if (typeof localStorage === "undefined") {
+    return "";
+  }
+  return localStorage.getItem(`${DRAFT_KEY_PREFIX}${workspaceId}`) ?? "";
+};
+
+const setDraft = (workspaceId: string, text: string): void => {
+  if (typeof localStorage === "undefined") {
+    return;
+  }
+  const key = `${DRAFT_KEY_PREFIX}${workspaceId}`;
+  if (text.length === 0) {
+    localStorage.removeItem(key);
+  } else {
+    localStorage.setItem(key, text);
+  }
+};
+
+const handleServerEvent = (event: ServerEvent): void => {
+  if (event.type === "turn.ack") {
+    flush(() => {
+      setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "streaming" }));
+      if (event.workspaceId === scopeKey()) {
+        // Reconcile optimistic turnId on the latest live turn
+        const turns = activeSessionStore.store.turns;
+        const lastIdx = turns.length - 1;
+        if (lastIdx >= 0 && turns[lastIdx]?.turnId === null) {
+          activeSessionStore.setStore((s) => {
+            const t = s.turns[lastIdx];
+            if (t) {
+              t.turnId = event.turnId;
+              if (t.userMessage) {
+                t.userMessage.id = event.userBlockId;
+              }
+            }
+          });
+        }
+      }
+    });
+    return;
+  }
+
+  if (event.type === "turn.end") {
+    flush(() => {
+      setWorkspaceStatus((prev) => ({
+        ...prev,
+        [event.workspaceId]: "idle",
+      }));
+      if (event.workspaceId === scopeKey()) {
+        activeSessionStore.actions.finalizeTurn(Date.now());
+      }
+    });
+    return;
+  }
+
+  if (event.type === "acp.update" && event.workspaceId === scopeKey()) {
+    const { payload, blockId, settled } = event;
+    if (payload.kind === "text") {
+      if (!activeSessionStore.actions.getCurrentMessageId()) {
+        const msg: UIMessage = {
+          content: "",
+          id: blockId,
+          isStreaming: !settled,
+          parts: [],
+          role: "assistant",
+          timestamp: Date.now(),
+        };
+        activeSessionStore.actions.addAssistantMessage(msg);
+      }
+      activeSessionStore.actions.appendTextToken(blockId, payload.text);
+      if (settled) {
+        activeSessionStore.actions.finalizeMessage(blockId);
+      }
+    } else if (payload.kind === "thinking") {
+      activeSessionStore.actions.appendThinkingToken(blockId, payload.text);
+    } else if (payload.kind === "permission") {
+      flush(() => {
+        setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "needs_approval" }));
+      });
+    }
+  }
+};
+
+const connectChatRuntime = (client: WsClient, baseUrl: string, token: string): void => {
+  unsubscribeWs?.();
+  activeWsClient = client;
+  activeBaseUrl = baseUrl.replace(/\/$/, "");
+  activeToken = token;
+  unsubscribeWs = client.onEvent(handleServerEvent);
+};
+
+const fetchTurnsPage = async (
+  workspaceId: string,
+  beforeSeq?: number,
+): Promise<{ turns: Turn[]; nextBeforeSeq: number | null }> => {
+  if (!activeBaseUrl || typeof fetch === "undefined") {
+    return { turns: [], nextBeforeSeq: null };
+  }
+  const url = new URL(`${activeBaseUrl}/api/workspaces/${workspaceId}/turns`);
+  url.searchParams.set("limit", String(DEFAULT_PAGE_LIMIT));
+  if (beforeSeq !== undefined) {
+    url.searchParams.set("beforeSeq", String(beforeSeq));
+  }
+  const res = await fetch(url.toString(), {
+    headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : undefined,
+  });
+  if (!res.ok) {
+    return { turns: [], nextBeforeSeq: null };
+  }
+  const data = (await res.json()) as {
+    turns?: Turn[];
+    nextBeforeSeq?: number | null;
+  };
+  return {
+    turns: data.turns ?? [],
+    nextBeforeSeq: data.nextBeforeSeq ?? null,
+  };
+};
+
+const switchWorkspace = async (workspaceId: string): Promise<void> => {
+  // Evict previous workspace's turns from renderer RAM immediately.
+  activeSessionStore.actions.reset();
+  flush(() => {
+    setOldestSeq(null);
+    setHasMoreTurns(false);
+  });
+
+  activeWsClient?.subscribe(workspaceId);
+
+  const page = await fetchTurnsPage(workspaceId);
+  if (page.turns.length > 0) {
+    activeSessionStore.actions.loadTurns(page.turns);
+  }
+  flush(() => {
+    setOldestSeq(page.nextBeforeSeq);
+    setHasMoreTurns(page.nextBeforeSeq !== null);
+  });
+};
+
+const loadOlderTurns = async (workspaceId: string): Promise<void> => {
+  const cursor = oldestSeq();
+  if (cursor === null) {
+    return;
+  }
+  const page = await fetchTurnsPage(workspaceId, cursor);
+  if (page.turns.length > 0) {
+    const merged = [...page.turns, ...activeSessionStore.store.turns];
+    activeSessionStore.actions.loadTurns(merged);
+  }
+  flush(() => {
+    setOldestSeq(page.nextBeforeSeq);
+    setHasMoreTurns(page.nextBeforeSeq !== null);
+  });
+};
 
 const sendMessage = (content: string): void => {
   const trimmed = content.trim();
   if (trimmed.length === 0) {
     return;
   }
+  const key = scopeKey();
   flush(() => {
     const message: ChatMessage = {
       id: `msg-${nextMessageNumber()}`,
@@ -46,11 +218,25 @@ const sendMessage = (content: string): void => {
       content: trimmed,
     };
     setNextMessageNumber(nextMessageNumber() + 1);
-    const key = scopeKey();
     setThreadsByScope((prev) => {
       const current = prev[key] ?? EXAMPLE_THREAD;
       return { ...prev, [key]: [...current, message] };
     });
+
+    activeSessionStore.actions.startTurn({
+      content: trimmed,
+      id: message.id,
+      isStreaming: false,
+      parts: [{ type: "text", text: trimmed }],
+      role: "user",
+      timestamp: Date.now(),
+    });
+  });
+
+  activeWsClient?.send({
+    type: "chat.send",
+    workspaceId: key,
+    text: trimmed,
   });
 };
 
@@ -58,12 +244,14 @@ const resetChat = (): void => {
   flush(() => {
     setThreadsByScope({});
     setNextMessageNumber(1);
+    setWorkspaceStatus({});
+    setOldestSeq(null);
+    setHasMoreTurns(false);
   });
+  activeSessionStore.actions.reset();
 };
 
-const lastUserMessageForWorkspace = (
-  workspaceId: string
-): string | undefined => {
+const lastUserMessageForWorkspace = (workspaceId: string): string | undefined => {
   const key = `${workspaceId}`;
   const messages = threadsByScope()[key] ?? EXAMPLE_THREAD;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -74,4 +262,17 @@ const lastUserMessageForWorkspace = (
   return undefined;
 };
 
-export { lastUserMessageForWorkspace, resetChat, sendMessage, thread };
+export {
+  activeSessionStore,
+  connectChatRuntime,
+  getDraft,
+  hasMoreTurns,
+  lastUserMessageForWorkspace,
+  loadOlderTurns,
+  resetChat,
+  sendMessage,
+  setDraft,
+  switchWorkspace,
+  thread,
+  workspaceStatus,
+};
