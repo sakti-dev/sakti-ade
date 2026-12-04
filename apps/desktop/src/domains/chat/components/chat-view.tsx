@@ -128,7 +128,7 @@ const PermissionSelector = () => {
       >
         <FiShield size={13} />
       </button>
-      <PopoverContent class="slide-in-from-bottom-2 absolute bottom-full left-0 mb-2 w-48 p-1.5" open={open()}>
+      <PopoverContent class="absolute bottom-full left-0 mb-2 w-48 p-1.5" open={open()} side="top">
         <div class="flex flex-col gap-0.5">
           <For each={PERMISSION_OPTIONS}>
             {(opt) => {
