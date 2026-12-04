@@ -35,6 +35,13 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
+    "effect-ts": {
+      "commit": "0a7a0d984033fa6d6ff4ef2b50bdd9eb06a3a6c5",
+      "computedHash": "8bd81592595e46d0bf5ab2016c78358bf0ab8b93ac8bdeda74419e04736415fe",
+      "skillPath": "skills/effect-ts/SKILL.md",
+      "source": "joelhooks/effectts-skills",
+      "sourceType": "github"
+    },
     "grill-me": {
       "commit": "58af1d77d729302e277e034758973e42561a63f8",
       "computedHash": "ab1acb9fbd9eaee03da254abb8a8de228d1e7a07475fe959da4a5eefa34ea4b9",
