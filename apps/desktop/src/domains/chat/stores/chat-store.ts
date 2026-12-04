@@ -69,6 +69,11 @@ const setDraft = (workspaceId: string, text: string): void => {
 };
 
 const handleServerEvent = (event: ServerEvent): void => {
+  if (event.type === "server.error") {
+    console.error("[chat-store] server.error:", event.message);
+    return;
+  }
+
   if (event.type === "turn.ack") {
     flush(() => {
       setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "streaming" }));

@@ -1,4 +1,3 @@
-import { electronAPI } from "@electron-toolkit/preload";
 import { contextBridge } from "electron";
 
 interface SaktiRuntimeInfo {
@@ -22,11 +21,8 @@ const saktiRuntime: SaktiRuntimeInfo = {
 };
 
 if (process.contextIsolated) {
-  contextBridge.exposeInMainWorld("electron", electronAPI);
   contextBridge.exposeInMainWorld("saktiRuntime", saktiRuntime);
 } else {
-  // @ts-expect-error no window typing here
-  window.electron = electronAPI;
   // @ts-expect-error no window typing here
   window.saktiRuntime = saktiRuntime;
 }

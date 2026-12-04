@@ -228,6 +228,16 @@ export class HistoryStore extends Context.Service<
             runTx(sqlite, (): TurnCreated => {
               const turnId = randomUUID();
               const userBlockId = randomUUID();
+              sqlite
+                .prepare(
+                  "INSERT OR IGNORE INTO projects (id, name, root_path) VALUES ('default', 'Default', '.')",
+                )
+                .run();
+              sqlite
+                .prepare(
+                  "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name) VALUES (?, 'default', 'plan', ?)",
+                )
+                .run(workspaceId, workspaceId);
               const turnSeq = allocateSeq(workspaceId);
               sqlite
                 .prepare(

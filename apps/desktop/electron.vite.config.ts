@@ -19,6 +19,7 @@ export default defineConfig({
       externalizeDeps: false,
       rollupOptions: {
         input: path.resolve(import.meta.dirname, "electron/preload/index.ts"),
+        external: ["electron"],
         output: { format: "cjs", entryFileNames: "[name].cjs" },
       },
     },

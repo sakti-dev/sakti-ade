@@ -86,8 +86,10 @@ export function createWsClient(options: WsClientOptions): WsClient {
 
   const send = (command: ClientCommand): boolean => {
     if (!socket || socket.readyState !== WS.OPEN) {
+      console.warn("[ws] drop send (not open):", command.type);
       return false;
     }
+    console.info("[ws] send:", command.type);
     socket.send(JSON.stringify(command));
     return true;
   };
@@ -100,10 +102,13 @@ export function createWsClient(options: WsClientOptions): WsClient {
     clearReconnectTimer();
     setState("connecting");
 
-    const ws = new WS(buildWsUrl());
+    const url = buildWsUrl();
+    console.info("[ws] connecting:", url);
+    const ws = new WS(url);
     socket = ws;
 
     ws.addEventListener("open", () => {
+      console.info("[ws] open");
       reconnectAttempt = 0;
       setState("connected");
       if (activeWorkspaceId) {
@@ -114,6 +119,7 @@ export function createWsClient(options: WsClientOptions): WsClient {
     ws.addEventListener("message", (msgEvent) => {
       try {
         const parsed = JSON.parse(String(msgEvent.data)) as ServerEvent;
+        console.info("[ws] recv:", parsed.type);
         if (
           "workspaceId" in parsed &&
           typeof parsed.workspaceId === "string" &&

@@ -1,9 +1,11 @@
 import {
   createContext,
+  createEffect,
   onCleanup,
   type ParentComponent,
   useContext,
 } from "solid-js";
+import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import {
   activeSessionStore,
   connectChatRuntime,
@@ -49,6 +51,13 @@ export const ChatProvider: ParentComponent<ChatProviderProps> = (props) => {
     activeClient = client;
     connectChatRuntime(client, baseUrl, token);
   };
+
+  createEffect(
+    () => activeContextKey(),
+    (workspaceId) => {
+      void switchWorkspace(workspaceId);
+    },
+  );
 
   onCleanup(() => {
     activeClient?.disconnect();

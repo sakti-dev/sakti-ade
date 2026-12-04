@@ -2,7 +2,7 @@
   "name": "sakti-code-new",
   "private": true,
   "scripts": {
-    "dev": "turbo run dev",
+    "dev": "vp run --filter './packages/server' build && vp -C apps/desktop exec electron-vite build && vpr -C apps/desktop dev",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",

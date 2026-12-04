@@ -1,9 +1,32 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { electronApp, is, optimizer } from "@electron-toolkit/utils";
 import { BrowserWindow, app, shell } from "electron";
 import { startRuntimeAsync } from "@sakti-code/server";
+
+const logFilePath = path.resolve(import.meta.dirname, "../../../../.logs/desktop-dev.log");
+const writeDevLog = (level: string, ...args: unknown[]): void => {
+  try {
+    fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+    const line = `[${new Date().toISOString()}] [${level}] ${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}\n`;
+    fs.appendFileSync(logFilePath, line);
+  } catch {
+    // ignore logging errors
+  }
+};
+
+const origLog = console.log.bind(console);
+const origErr = console.error.bind(console);
+console.log = (...args: unknown[]) => {
+  writeDevLog("main:log", ...args);
+  origLog(...args);
+};
+console.error = (...args: unknown[]) => {
+  writeDevLog("main:err", ...args);
+  origErr(...args);
+};
 
 const runtimeArgs = (runtime: { httpUrl: string; wsUrl: string; token: string }): string[] => [
   `sakti-http-url=${runtime.httpUrl}`,
@@ -27,6 +50,10 @@ const createWindow = (args: readonly string[]): void => {
       nodeIntegration: false,
       additionalArguments: [...args],
     },
+  });
+
+  mainWindow.webContents.on("console-message", (_event, level, message) => {
+    writeDevLog(`renderer:${level}`, message);
   });
 
   mainWindow.on("ready-to-show", () => {

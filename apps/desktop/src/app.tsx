@@ -135,6 +135,7 @@ const getSaktiRuntime = (): SaktiRuntimeGlobal | undefined => {
 
 export const App = () => {
   const runtime = getSaktiRuntime();
+  console.info("[app] saktiRuntime:", runtime ? runtime.httpUrl : "missing");
   let wsClient: WsClient | undefined;
   if (runtime) {
     wsClient = createWsClient({
