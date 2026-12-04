@@ -1,12 +1,9 @@
-import { drizzle } from "drizzle-orm/better-sqlite3";
-import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
+import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import fs from "node:fs";
 import path from "node:path";
-import Database from "better-sqlite3";
+import { DatabaseSync } from "node:sqlite";
 
-import * as schema from "./schema.ts";
-
-export type Db = BetterSQLite3Database<typeof schema>;
+export type Db = NodeSQLiteDatabase;
 
 interface Migration {
   readonly id: number;
@@ -86,15 +83,15 @@ const MIGRATIONS: readonly Migration[] = [
 
 export interface OpenedDb {
   readonly db: Db;
-  readonly sqlite: Database.Database;
+  readonly sqlite: DatabaseSync;
 }
 
 export const openDb = (dbPath: string): OpenedDb => {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const sqlite = new Database(dbPath);
-  sqlite.pragma("journal_mode = WAL");
-  sqlite.pragma("synchronous = NORMAL");
-  sqlite.pragma("foreign_keys = ON");
+  const sqlite = new DatabaseSync(dbPath);
+  sqlite.exec("PRAGMA journal_mode = WAL;");
+  sqlite.exec("PRAGMA synchronous = NORMAL;");
+  sqlite.exec("PRAGMA foreign_keys = ON;");
 
   sqlite.exec(`CREATE TABLE IF NOT EXISTS _migrations (
     id INTEGER PRIMARY KEY,
@@ -112,13 +109,18 @@ export const openDb = (dbPath: string): OpenedDb => {
     if (applied.has(migration.id)) {
       continue;
     }
-    sqlite.transaction(() => {
+    sqlite.exec("BEGIN");
+    try {
       for (const statement of migration.statements) {
         sqlite.exec(statement);
       }
       markApplied.run(migration.id, migration.name);
-    })();
+      sqlite.exec("COMMIT");
+    } catch (error) {
+      sqlite.exec("ROLLBACK");
+      throw error;
+    }
   }
 
-  return { db: drizzle(sqlite, { schema }), sqlite };
+  return { db: drizzle({ client: sqlite }), sqlite };
 };

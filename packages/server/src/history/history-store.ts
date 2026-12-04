@@ -6,6 +6,18 @@ import { openDb } from "../db/db.ts";
 import { blocks, turns } from "../db/schema.ts";
 import type { BlockDto, BlockPayload, TurnSummaryDto } from "../protocol.ts";
 
+const runTx = <T>(sqlite: { exec: (sql: string) => void }, fn: () => T): T => {
+  sqlite.exec("BEGIN");
+  try {
+    const result = fn();
+    sqlite.exec("COMMIT");
+    return result;
+  } catch (error) {
+    sqlite.exec("ROLLBACK");
+    throw error;
+  }
+};
+
 export class HistoryError extends Schema.TaggedError<HistoryError>()("HistoryError", {
   message: Schema.String,
 }) {}
@@ -153,7 +165,7 @@ export class HistoryStore extends Context.Service<
           // between the 250ms ticks. Removal happens when a row settles.
           const rows = [...buffered.values()];
           yield* runDb(() => {
-            const writeAll = sqlite.transaction(() => {
+            runTx(sqlite, () => {
               for (const row of rows) {
                 upsertBlockStatement.run(
                   row.id,
@@ -166,7 +178,6 @@ export class HistoryStore extends Context.Service<
                 );
               }
             });
-            writeAll();
           });
         });
 
@@ -214,7 +225,7 @@ export class HistoryStore extends Context.Service<
           userText: string,
         ): Effect.Effect<TurnCreated, HistoryError> =>
           runDb(() =>
-            sqlite.transaction((): TurnCreated => {
+            runTx(sqlite, (): TurnCreated => {
               const turnId = randomUUID();
               const userBlockId = randomUUID();
               const turnSeq = allocateSeq(workspaceId);
@@ -236,7 +247,7 @@ export class HistoryStore extends Context.Service<
                   JSON.stringify({ kind: "text", text: userText } satisfies BlockPayload),
                 );
               return { turnId, turnSeq, userBlockId, userBlockSeq };
-            })(),
+            }),
           );
 
         const appendStreamingBlock = (
