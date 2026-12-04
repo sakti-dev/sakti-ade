@@ -104,6 +104,10 @@ const handleServerEvent = (event: ServerEvent): void => {
         [event.workspaceId]: "idle",
       }));
       if (event.workspaceId === scopeKey()) {
+        const currentMsgId = activeSessionStore.actions.getCurrentMessageId();
+        if (currentMsgId) {
+          activeSessionStore.actions.finalizeMessage(currentMsgId);
+        }
         activeSessionStore.actions.finalizeTurn(Date.now());
         activeSessionStore.actions.clearCurrentMessage();
       }

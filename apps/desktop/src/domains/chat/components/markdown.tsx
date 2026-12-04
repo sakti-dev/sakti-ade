@@ -11,7 +11,7 @@ export interface MarkdownProps {
 export const Markdown: Component<MarkdownProps> = (props) => {
   return (
     <div
-      class={`velomark-markdown max-w-none text-[0.95rem] ${props.class ?? ""}`.trim()}
+      class={`markdown-content max-w-none text-[0.95rem] ${props.class ?? ""}`.trim()}
       data-component="markdown"
     >
       <Show when={props.text}>

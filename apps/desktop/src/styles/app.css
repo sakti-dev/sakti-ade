@@ -1,5 +1,6 @@
 @import "@ui-sdk/core/layer.css";
 @import "tailwindcss";
+@import "@velomark/core/styles.css";
 
 :root {
   /* Light mode tokens (solid-ui compatible) */
