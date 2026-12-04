@@ -241,6 +241,35 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
       ? dto.blocks.slice(1)
       : dto.blocks;
 
+  const intermediateParts: Turn["intermediates"][number]["parts"] = [];
+  for (const b of assistantBlocks) {
+    if (b.payload.kind === "thinking") {
+      intermediateParts.push({ type: "thinking", text: b.payload.text });
+    } else if (b.payload.kind === "tool_call") {
+      intermediateParts.push({
+        type: "tool_call",
+        toolCallId: b.payload.toolCallId,
+        toolName: b.payload.title,
+        input: { title: b.payload.title },
+        status: b.payload.status === "completed" ? "done" : b.payload.status === "error" ? "error" : "running",
+      });
+    }
+  }
+
+  const intermediates: UIMessage[] =
+    intermediateParts.length > 0
+      ? [
+          {
+            content: "",
+            id: `${dto.id}-intermediates`,
+            isStreaming: false,
+            parts: intermediateParts,
+            role: "assistant",
+            timestamp: Date.now(),
+          },
+        ]
+      : [];
+
   const textContent = assistantBlocks
     .filter((b) => b.kind === "text" && b.payload.kind === "text")
     .map((b) => (b.payload.kind === "text" ? b.payload.text : ""))
@@ -263,8 +292,8 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
     error: dto.status === "error" ? "Turn failed" : null,
     id: dto.id,
     interrupted: dto.status === "interrupted",
-    intermediateCount: 0,
-    intermediates: [],
+    intermediateCount: intermediates.length,
+    intermediates,
     intermediatesLoaded: true,
     loadedMessageIds: [],
     startedAt: Date.now(),
