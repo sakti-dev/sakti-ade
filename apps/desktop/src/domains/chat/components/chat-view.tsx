@@ -1,4 +1,5 @@
 import { FiCheck, FiChevronDown, FiEdit3, FiLock, FiShield } from "solid-icons/fi";
+import { TbOutlineShieldExclamation } from "solid-icons/tb";
 import { createSignal, For, Show } from "solid-js";
 
 import {
@@ -108,7 +109,7 @@ const PermissionSelector = () => {
     if (id === "accept_edits") {
       return <FiEdit3 size={13} />;
     }
-    return <FiShield size={13} />;
+    return <TbOutlineShieldExclamation size={13} />;
   };
 
   return (
@@ -126,7 +127,9 @@ const PermissionSelector = () => {
         title="Permission mode"
         type="button"
       >
-        <FiShield size={13} />
+        <Show fallback={<FiShield size={13} />} when={permissionMode() === "full_access"}>
+          <TbOutlineShieldExclamation size={13} />
+        </Show>
       </button>
       <PopoverContent class="absolute bottom-full left-0 mb-2 w-48 p-1.5" open={open()} side="top">
         <div class="flex flex-col gap-0.5">
