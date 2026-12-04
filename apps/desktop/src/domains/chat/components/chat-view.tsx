@@ -149,11 +149,11 @@ const PermissionSelector = () => {
                   }}
                   type="button"
                 >
-                  <span class="w-2 text-center text-[10px]">
-                    {selected() ? "•" : ""}
-                  </span>
                   {renderIcon(opt.id)}
-                  <span>{opt.label}</span>
+                  <span class="flex-1">{opt.label}</span>
+                  <Show when={selected()}>
+                    <FiCheck size={12} />
+                  </Show>
                 </button>
               );
             }}
