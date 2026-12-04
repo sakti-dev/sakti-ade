@@ -89,6 +89,7 @@ export interface Turn {
   endedAt: number | null;
   error: string | null;
   id: string;
+  interrupted?: boolean;
   /** Intermediate assistant messages (thinking, tool calls, text). */
   intermediates: UIMessage[];
   /** Count of intermediate entries on the server (for the collapse badge). */

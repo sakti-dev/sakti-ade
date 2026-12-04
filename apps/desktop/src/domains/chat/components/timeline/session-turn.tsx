@@ -211,7 +211,11 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
             <div class="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" />
           </Show>
           <span>
-            {turn().endedAt === null ? "Working for " : "Worked for "}
+            {turn().endedAt === null
+              ? "Working for "
+              : turn().interrupted
+                ? "Interrupted after "
+                : "Worked for "}
             {durationLabel()}
           </span>
         </button>

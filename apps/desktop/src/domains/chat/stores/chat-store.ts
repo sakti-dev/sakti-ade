@@ -128,6 +128,18 @@ const handleServerEvent = (event: ServerEvent): void => {
           activeSessionStore.actions.finalizeMessage(currentMsgId);
         }
         activeSessionStore.actions.finalizeTurn(Date.now());
+        if (event.status === "interrupted" || event.status === "cancelled") {
+          const turns = activeSessionStore.store.turns;
+          const lastIdx = turns.length - 1;
+          if (lastIdx >= 0) {
+            activeSessionStore.setStore((s) => {
+              const t = s.turns[lastIdx];
+              if (t) {
+                t.interrupted = true;
+              }
+            });
+          }
+        }
         activeSessionStore.actions.clearCurrentMessage();
       }
     });
@@ -250,6 +262,7 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
     endedAt: dto.status === "streaming" ? null : Date.now(),
     error: dto.status === "error" ? "Turn failed" : null,
     id: dto.id,
+    interrupted: dto.status === "interrupted",
     intermediateCount: 0,
     intermediates: [],
     intermediatesLoaded: true,
