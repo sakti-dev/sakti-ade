@@ -6,7 +6,10 @@ import type { ParentProps } from "solid-js";
 import { TopRightQueues } from "./domains/chat/components/top-right-queues";
 import { ChatProvider } from "./domains/chat/stores/chat-context";
 import { switchWorkspace } from "./domains/chat/stores/chat-store";
+import { createLogger } from "./shared/lib/logger";
 import { createWsClient, type WsClient } from "./shared/lib/ws-client";
+
+const appLogger = createLogger({ domain: "UI", module: "app" });
 import { Inspector } from "./domains/inspector/components/inspector";
 import { ProjectDock } from "./domains/project/components/project-dock";
 import { SettingsButton } from "./domains/settings/components/settings-button";
@@ -135,7 +138,7 @@ const getSaktiRuntime = (): SaktiRuntimeGlobal | undefined => {
 
 export const App = () => {
   const runtime = getSaktiRuntime();
-  console.info("[app] saktiRuntime:", runtime ? runtime.httpUrl : "missing");
+  appLogger.info("sakti_runtime", { url: runtime ? runtime.httpUrl : "missing" });
   let wsClient: WsClient | undefined;
   if (runtime) {
     wsClient = createWsClient({
