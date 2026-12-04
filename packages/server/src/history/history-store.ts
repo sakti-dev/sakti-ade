@@ -107,6 +107,7 @@ export class HistoryStore extends Context.Service<
           catch: (error) =>
             new HistoryError({ message: `failed to open database: ${String(error)}` }),
         });
+        sqlite.exec("UPDATE turns SET status = 'interrupted' WHERE status = 'streaming'");
 
         // Buffered streaming rows, flushed to SQLite every ~250ms and
         // immediately on tool_call / permission / turn boundaries. Seqs are
