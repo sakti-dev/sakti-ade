@@ -43,3 +43,7 @@ A memory mode (configured in Settings) for explicit rules, facts, and project in
 ## Observational Memory
 
 A memory mode (configured in Settings) for automatically distilled session observations.
+
+## Harness
+
+An external coding agent runtime (such as Mistral Vibe or Antigravity) that Sakti Code communicates with over ACP to execute turns inside a **Workspace**.

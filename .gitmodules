@@ -1,0 +1,3 @@
+[submodule "vendor/velomark"]
+	path = vendor/velomark
+	url = https://github.com/sakti-dev/velomark.git

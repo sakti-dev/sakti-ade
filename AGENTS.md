@@ -14,7 +14,9 @@ Sakti Code is a desktop coding agent built from scratch with **Electron** and **
 
 ## Core Architecture Rules
 
-- **Stack**: Electron + SolidJS v2 (latest 2.x).
+- **Stack**: Electron + SolidJS v2 (latest 2.x) + Effect v4 (supervised in-process HTTP/WS server) + SQLite (`better-sqlite3` WAL + Drizzle) + ACP harnesses (`vibe-acp` first).
+- **Submodules**: `vendor/velomark` (SolidJS v2-migrated markdown renderer) wired via `pnpm-workspace.yaml`.
+- **ADRs**: See [docs/adr/0001-ade-owned-sqlite-history.md](docs/adr/0001-ade-owned-sqlite-history.md) and [docs/adr/0002-effect-server-websocket.md](docs/adr/0002-effect-server-websocket.md).
 - **Toolchain**: Use **Vite+ (`vp`)** with `pnpm` (`vp check`, `vp check --fix`, `vp run ...`) for linting, formatting, and task execution.
 - **Folder Structure (DDD)**: Organize app code by domain (`src/domains/<domain>/` with colocated `components/`, `stores/`, `lib/`, and `__tests__/`), keeping cross-domain primitives in `src/shared/`.
 - **Imports**: Use the `~/` tsconfig path alias (`~/domains/...`, `~/shared/...`) for cross-domain and `src/shared/` imports; use relative paths only for adjacent/same-domain files when closer.

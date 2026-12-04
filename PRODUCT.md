@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-Electron + SolidJS v2 (implementation deferred until design is settled)
+Electron + SolidJS v2 + Effect v4 (in-process HTTP/WS server) + SQLite (`better-sqlite3` + Drizzle) + ACP harnesses (Mistral Vibe first)
 
 ## Users
 
@@ -26,7 +26,9 @@ A desktop coding agent built from scratch to replace the previous `sakti-code` i
 ## Capabilities and Constraints
 
 - Must run as an Electron desktop app using SolidJS v2.
-- Specific workflows, panes, and feature scope are currently open and being shaped in the design phase.
+- **Multi-harness ACP runtime**: Communicate with external coding agent harnesses (starting with Mistral Vibe) over ACP, running multiple Missions in parallel.
+- **ADE-owned persistence**: Store canonical chat history, Mission state, and pending permissions in local SQLite (`userData`), keeping user repos free of runtime state (`.sakti/` is reserved for declarative skills/commands/agents).
+- **Non-blocking parallel UX**: Surface cross-workspace permission requests and force-close **Resume All** recovery in a non-blocking top-right queue.
 
 ## Product Principles
 
