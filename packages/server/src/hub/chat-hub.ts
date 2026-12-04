@@ -82,8 +82,15 @@ export class ChatHub extends Context.Service<
 
         const subscribers = new Set<Subscriber>();
         const activeTurns = new Map<string, ActiveTurn>();
+        interface PendingPermission {
+          readonly workspaceId: string;
+          readonly turnId: string;
+          readonly deferred: Deferred.Deferred<unknown>;
+          claimed: boolean;
+        }
+
         const connections = new Map<string, AcpConnection>();
-        const pendingPermissions = new Map<string, Deferred.Deferred<string>>();
+        const pendingPermissions = new Map<string, PendingPermission>();
 
         const broadcast = (event: ServerEvent): Effect.Effect<void> =>
           Effect.forEach([...subscribers], (subscriber) => Effect.ignore(subscriber.send(event)), {
@@ -303,18 +310,26 @@ export class ChatHub extends Context.Service<
                   if (method !== "session/request_permission") {
                     return {};
                   }
+                  const active = activeTurns.get(workspaceId);
+                  if (active === undefined) {
+                    return { outcome: { outcome: "cancelled" } };
+                  }
                   const p = params as {
                     toolCall?: { toolCallId?: string; title?: string };
                     options?: { optionId?: string; name?: string }[];
                   };
                   const permissionId = randomUUID();
-                  const deferred = yield* Deferred.make<string>();
-                  pendingPermissions.set(permissionId, deferred);
-                  const active = activeTurns.get(workspaceId);
+                  const deferred = yield* Deferred.make<unknown>();
+                  pendingPermissions.set(permissionId, {
+                    claimed: false,
+                    deferred,
+                    turnId: active.turnId,
+                    workspaceId,
+                  });
                   yield* broadcast({
                     type: "acp.update",
                     workspaceId,
-                    turnId: active?.turnId ?? "",
+                    turnId: active.turnId,
                     seq: 0,
                     blockId: permissionId,
                     settled: false,
@@ -328,9 +343,9 @@ export class ChatHub extends Context.Service<
                       })),
                     },
                   });
-                  const optionId = yield* Deferred.await(deferred);
+                  const reply = yield* Deferred.await(deferred);
                   pendingPermissions.delete(permissionId);
-                  return { outcome: { outcome: "selected", optionId } };
+                  return reply;
                 }),
             }).pipe(
               Scope.provide(scope),
@@ -356,6 +371,13 @@ export class ChatHub extends Context.Service<
             if (active !== undefined) {
               for (const open of active.openBlocks.values()) {
                 yield* Effect.orDie(historyStore.settleBlock(open.blockId));
+              }
+            }
+            for (const [permId, entry] of pendingPermissions.entries()) {
+              if (entry.workspaceId === workspaceId && !entry.claimed) {
+                entry.claimed = true;
+                pendingPermissions.delete(permId);
+                yield* Deferred.succeed(entry.deferred, { outcome: { outcome: "cancelled" } });
               }
             }
             yield* Effect.orDie(historyStore.completeTurn(turnId, status));
@@ -439,9 +461,12 @@ export class ChatHub extends Context.Service<
               return Effect.void;
             }
             case "permission.reply": {
-              const deferred = pendingPermissions.get(command.permissionId);
-              if (deferred !== undefined) {
-                return Deferred.succeed(deferred, command.optionId).pipe(Effect.asVoid);
+              const entry = pendingPermissions.get(command.permissionId);
+              if (entry !== undefined && !entry.claimed) {
+                entry.claimed = true;
+                return Deferred.succeed(entry.deferred, {
+                  outcome: { outcome: "selected", optionId: command.optionId },
+                }).pipe(Effect.asVoid);
               }
               return Effect.void;
             }
