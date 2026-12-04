@@ -10,6 +10,7 @@ import { createSessionStore } from "./session-store";
 import { enqueuePermission } from "./notification-queue-store";
 
 export type ChatRole = "user" | "agent";
+export type PermissionMode = "ask" | "accept_edits" | "full_access";
 
 export interface ChatMessage {
   id: string;
@@ -41,6 +42,20 @@ const activeSessionStore = createSessionStore();
 const [threadsByScope, setThreadsByScope] = createSignal<Record<string, ChatMessage[]>>({});
 const [nextMessageNumber, setNextMessageNumber] = createSignal(1);
 const [workspaceStatus, setWorkspaceStatus] = createSignal<Record<string, WorkspaceStatus>>({});
+const [permissionMode, setPermissionModeSignal] = createSignal<PermissionMode>(
+  (typeof localStorage !== "undefined" &&
+    (localStorage.getItem("sakti-code:permission-mode") as PermissionMode | null)) ||
+    "ask",
+);
+
+const setPermissionMode = (mode: PermissionMode): void => {
+  flush(() => {
+    setPermissionModeSignal(mode);
+  });
+  if (typeof localStorage !== "undefined") {
+    localStorage.setItem("sakti-code:permission-mode", mode);
+  }
+};
 const [hasMoreTurns, setHasMoreTurns] = createSignal(false);
 const [oldestSeq, setOldestSeq] = createSignal<number | null>(null);
 
@@ -393,9 +408,11 @@ export {
   hasMoreTurns,
   lastUserMessageForWorkspace,
   loadOlderTurns,
+  permissionMode,
   resetChat,
   sendMessage,
   setDraft,
+  setPermissionMode,
   switchWorkspace,
   thread,
   workspaceStatus,

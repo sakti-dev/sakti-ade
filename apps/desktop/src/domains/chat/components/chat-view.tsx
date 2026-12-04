@@ -1,4 +1,4 @@
-import { FiCheck, FiChevronDown } from "solid-icons/fi";
+import { FiCheck, FiChevronDown, FiEdit3, FiLock, FiShield } from "solid-icons/fi";
 import { createSignal, For, Show } from "solid-js";
 
 import {
@@ -13,8 +13,11 @@ import { Popover, PopoverContent } from "~/shared/ui/popover";
 import {
   activeSessionStore,
   getDraft,
+  permissionMode,
+  type PermissionMode,
   sendMessage,
   setDraft as persistDraft,
+  setPermissionMode,
 } from "../stores/chat-store";
 import { MessageTimeline } from "./message-timeline";
 
@@ -86,6 +89,81 @@ const ProfileSelector = () => {
   );
 };
 
+const PERMISSION_OPTIONS: readonly {
+  id: PermissionMode;
+  label: string;
+}[] = [
+  { id: "ask", label: "Ask for approval" },
+  { id: "accept_edits", label: "Accept edits" },
+  { id: "full_access", label: "Full access" },
+];
+
+const PermissionSelector = () => {
+  const [open, setOpen] = createSignal(false);
+
+  const renderIcon = (id: PermissionMode) => {
+    if (id === "ask") {
+      return <FiLock size={13} />;
+    }
+    if (id === "accept_edits") {
+      return <FiEdit3 size={13} />;
+    }
+    return <FiShield size={13} />;
+  };
+
+  return (
+    <Popover open={open()}>
+      <button
+        aria-expanded={open() ? "true" : "false"}
+        aria-label="Permission mode"
+        class={cn(
+          "hover:bg-accent inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md bg-transparent transition-colors",
+          permissionMode() === "full_access"
+            ? "text-amber-400"
+            : "text-muted-foreground hover:text-foreground",
+        )}
+        onClick={() => setOpen((prev) => !prev)}
+        title="Permission mode"
+        type="button"
+      >
+        <FiShield size={13} />
+      </button>
+      <PopoverContent class="bottom-full left-0 mb-2 w-48 p-1.5" open={open()}>
+        <div class="flex flex-col gap-0.5">
+          <For each={PERMISSION_OPTIONS}>
+            {(opt) => {
+              const selected = () => permissionMode() === opt.id;
+              return (
+                <button
+                  class={cn(
+                    "hover:bg-accent flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                    selected() && opt.id === "full_access"
+                      ? "font-medium text-amber-400"
+                      : selected()
+                        ? "text-foreground font-medium"
+                        : "text-muted-foreground",
+                  )}
+                  onClick={() => {
+                    setPermissionMode(opt.id);
+                    setOpen(false);
+                  }}
+                  type="button"
+                >
+                  <span class="w-2 text-center text-[10px]">
+                    {selected() ? "•" : ""}
+                  </span>
+                  {renderIcon(opt.id)}
+                  <span>{opt.label}</span>
+                </button>
+              );
+            }}
+          </For>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+};
+
 const Composer = () => {
   const [draft, setDraft] = createSignal(getDraft(activeContextKey()));
 
@@ -124,14 +202,17 @@ const Composer = () => {
           value={draft()}
         />
         <div class="flex items-center justify-between">
-          <button
-            aria-label="Attach"
-            class="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md bg-transparent text-sm"
-            title="Attach"
-            type="button"
-          >
-            +
-          </button>
+          <div class="flex items-center gap-1">
+            <button
+              aria-label="Attach"
+              class="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md bg-transparent text-sm"
+              title="Attach"
+              type="button"
+            >
+              +
+            </button>
+            <PermissionSelector />
+          </div>
           <div class="flex items-center gap-1.5">
             <ProfileSelector />
             <button
