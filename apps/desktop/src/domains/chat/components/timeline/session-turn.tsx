@@ -255,9 +255,11 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
           }}
         >
           <div class="min-h-0 overflow-hidden">
-            <div class="px-3 py-2 opacity-50 [overflow-anchor:none]">
-              <TimelineRenderer isStreaming={false} parts={intermediateParts()} />
-            </div>
+            <Show when={expanded()}>
+              <div class="px-3 py-2 opacity-50 [overflow-anchor:none]">
+                <TimelineRenderer isStreaming={false} parts={intermediateParts()} />
+              </div>
+            </Show>
           </div>
         </div>
 
