@@ -105,6 +105,7 @@ const handleServerEvent = (event: ServerEvent): void => {
       }));
       if (event.workspaceId === scopeKey()) {
         activeSessionStore.actions.finalizeTurn(Date.now());
+        activeSessionStore.actions.clearCurrentMessage();
       }
     });
     return;
