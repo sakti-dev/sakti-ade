@@ -1,6 +1,6 @@
 ---
 id: 02-effect-server-sqlite-tracer
-status: open
+status: done
 blocked_by: []
 spec: ../spec.md
 ---

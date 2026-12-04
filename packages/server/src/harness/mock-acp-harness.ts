@@ -1,0 +1,126 @@
+/**
+ * Mock ACP harness used by the ticket-02 tracer: a JSON-RPC stdio subprocess
+ * that speaks the subset of the ACP protocol the runtime consumes. Requests
+ * and notifications are newline-delimited JSON on stdin/stdout. This file is
+ * bundled by `vp pack` into `dist/` and spawned as a plain Node subprocess,
+ * so it must stay free of imports.
+ */
+
+const SESSION_ID = "mock-session-1";
+
+const send = (message: unknown): void => {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+};
+
+interface JsonRpcRequest {
+  id?: number;
+  method?: string;
+  params?: {
+    sessionId?: string;
+    prompt?: { type: string; text?: string }[];
+  };
+}
+
+const emitAgentText = (text: string): void => {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: SESSION_ID,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+      },
+    },
+  });
+};
+
+const emitToolCall = (toolCallId: string, title: string, status: string): void => {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: SESSION_ID,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId,
+        title,
+        kind: "read",
+        status,
+      },
+    },
+  });
+};
+
+const respondPrompt = (requestId: number, promptText: string): void => {
+  // Stream a few small text deltas so the buffered flush path is exercised.
+  emitAgentText("Echo: ");
+  emitAgentText(promptText);
+  // Tool calls flush immediately, never buffered.
+  emitToolCall("tool-1", `read ${promptText.length} chars`, "pending");
+  emitToolCall("tool-1", `read ${promptText.length} chars`, "completed");
+  send({
+    jsonrpc: "2.0",
+    id: requestId,
+    result: { stopReason: "end_turn" },
+  });
+};
+
+const handle = (message: JsonRpcRequest): void => {
+  const { id, method, params } = message;
+  switch (method) {
+    case "initialize": {
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: { protocolVersion: 1, authMethod: "none" },
+      });
+      return;
+    }
+    case "session/new":
+    case "session/load": {
+      send({ jsonrpc: "2.0", id, result: { sessionId: SESSION_ID } });
+      return;
+    }
+    case "session/prompt": {
+      const text = (params?.prompt ?? [])
+        .filter((block) => block.type === "text")
+        .map((block) => block.text ?? "")
+        .join(" ");
+      respondPrompt(id ?? 0, text);
+      return;
+    }
+    case "session/cancel": {
+      send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+      return;
+    }
+    default: {
+      if (id !== undefined) {
+        send({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `unknown method: ${String(method)}` },
+        });
+      }
+    }
+  }
+};
+
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) {
+    return;
+  }
+  try {
+    handle(JSON.parse(trimmed) as JsonRpcRequest);
+  } catch {
+    send({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "parse error" },
+    });
+  }
+});

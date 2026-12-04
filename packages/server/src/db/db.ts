@@ -1,0 +1,124 @@
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
+import fs from "node:fs";
+import path from "node:path";
+import Database from "better-sqlite3";
+
+import * as schema from "./schema.ts";
+
+export type Db = BetterSQLite3Database<typeof schema>;
+
+interface Migration {
+  readonly id: number;
+  readonly name: string;
+  readonly statements: readonly string[];
+}
+
+const MIGRATIONS: readonly Migration[] = [
+  {
+    id: 1,
+    name: "initial-history-schema",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      `CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('plan', 'mission')),
+        name TEXT NOT NULL,
+        branch TEXT,
+        worktree_path TEXT,
+        status TEXT NOT NULL DEFAULT 'todo'
+          CHECK (status IN ('todo', 'in_progress', 'in_review', 'done', 'archived')),
+        harness_id TEXT,
+        harness_session_id TEXT,
+        next_seq INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      `CREATE INDEX IF NOT EXISTS workspaces_project_idx ON workspaces(project_id)`,
+      `CREATE TABLE IF NOT EXISTS turns (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'streaming'
+          CHECK (status IN ('streaming', 'completed', 'interrupted', 'cancelled', 'error')),
+        harness_id TEXT,
+        harness_session_id TEXT,
+        user_text TEXT NOT NULL,
+        usage_json TEXT,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        completed_at TEXT
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS turns_workspace_seq_idx ON turns(workspace_id, seq)`,
+      `CREATE TABLE IF NOT EXISTS blocks (
+        id TEXT PRIMARY KEY,
+        turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('text', 'thinking', 'tool_call', 'diff', 'permission')),
+        content_json TEXT NOT NULL,
+        raw_payload_json TEXT,
+        status TEXT NOT NULL DEFAULT 'streaming' CHECK (status IN ('streaming', 'settled')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      `CREATE INDEX IF NOT EXISTS blocks_turn_seq_idx ON blocks(turn_id, seq)`,
+      `CREATE INDEX IF NOT EXISTS blocks_workspace_idx ON blocks(workspace_id)`,
+      `CREATE TABLE IF NOT EXISTS pending_permissions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        tool_call_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'resolved')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      `CREATE INDEX IF NOT EXISTS pending_permissions_status_idx ON pending_permissions(status)`,
+    ],
+  },
+];
+
+export interface OpenedDb {
+  readonly db: Db;
+  readonly sqlite: Database.Database;
+}
+
+export const openDb = (dbPath: string): OpenedDb => {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const sqlite = new Database(dbPath);
+  sqlite.pragma("journal_mode = WAL");
+  sqlite.pragma("synchronous = NORMAL");
+  sqlite.pragma("foreign_keys = ON");
+
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS _migrations (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+  )`);
+
+  const applied = new Set(
+    (sqlite.prepare("SELECT id FROM _migrations").all() as { id: number }[]).map((row) => row.id),
+  );
+
+  const markApplied = sqlite.prepare("INSERT INTO _migrations (id, name) VALUES (?, ?)");
+
+  for (const migration of MIGRATIONS) {
+    if (applied.has(migration.id)) {
+      continue;
+    }
+    sqlite.transaction(() => {
+      for (const statement of migration.statements) {
+        sqlite.exec(statement);
+      }
+      markApplied.run(migration.id, migration.name);
+    })();
+  }
+
+  return { db: drizzle(sqlite, { schema }), sqlite };
+};

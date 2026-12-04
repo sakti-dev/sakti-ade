@@ -1,9 +1,17 @@
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { electronApp, is, optimizer } from "@electron-toolkit/utils";
 import { BrowserWindow, app, shell } from "electron";
+import { startRuntimeAsync } from "@sakti-code/server";
 
-const createWindow = (): void => {
+const runtimeArgs = (runtime: { httpUrl: string; wsUrl: string; token: string }): string[] => [
+  `sakti-http-url=${runtime.httpUrl}`,
+  `sakti-ws-url=${runtime.wsUrl}`,
+  `sakti-token=${runtime.token}`,
+];
+
+const createWindow = (args: readonly string[]): void => {
   const mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -17,6 +25,7 @@ const createWindow = (): void => {
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
+      additionalArguments: [...args],
     },
   });
 
@@ -38,6 +47,16 @@ const createWindow = (): void => {
   }
 };
 
+const resolveHarnessScriptPath = (): string => {
+  // Packaged: extraResources copy. Dev: resolve through the workspace package.
+  if (process.resourcesPath !== undefined && process.resourcesPath.length > 0) {
+    return path.join(process.resourcesPath, "harness/mock-acp-harness.mjs");
+  }
+  return fileURLToPath(
+    import.meta.resolve("@sakti-code/server/harness/mock-acp-harness.mjs"),
+  );
+};
+
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {
     app.quit();
@@ -56,13 +75,26 @@ const main = async (): Promise<void> => {
     optimizer.watchWindowShortcuts(window);
   });
 
-  createWindow();
+  try {
+    const runtime = await startRuntimeAsync({
+      dbPath: path.join(app.getPath("userData"), "sakti-code.sqlite3"),
+      harnessScriptPath: resolveHarnessScriptPath(),
+    });
+    app.on("will-quit", () => {
+      void runtime.stop();
+    });
 
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
-  });
+    const args = runtimeArgs(runtime);
+    createWindow(args);
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow(args);
+      }
+    });
+  } catch (error) {
+    console.error("runtime failed to start:", error);
+    app.quit();
+  }
 };
 
 void main();
