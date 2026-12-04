@@ -6,6 +6,7 @@ import type { ParentProps } from "solid-js";
 import { TopRightQueues } from "./domains/chat/components/top-right-queues";
 import { ChatProvider } from "./domains/chat/stores/chat-context";
 import { switchWorkspace } from "./domains/chat/stores/chat-store";
+import { createWsClient, type WsClient } from "./shared/lib/ws-client";
 import { Inspector } from "./domains/inspector/components/inspector";
 import { ProjectDock } from "./domains/project/components/project-dock";
 import { SettingsButton } from "./domains/settings/components/settings-button";
@@ -119,23 +120,56 @@ const Router = createRouter({
   history: hashHistory(),
 });
 
-export const App = () => (
-  <SessionProvider>
-    <ChatProvider>
-      <Layout>
-        <Router />
-      </Layout>
-      <TopRightQueues
-        onOpenMission={(workspaceId) => {
-          void switchWorkspace(workspaceId);
-        }}
-        onPermissionReply={(_perm, _optionId) => {
-          // Wired to active WsClient permission.reply when runtime is connected
-        }}
-        onResumeAll={async (missions) => {
-          await Promise.all(missions.map((m) => switchWorkspace(m.workspaceId)));
-        }}
-      />
-    </ChatProvider>
-  </SessionProvider>
-);
+interface SaktiRuntimeGlobal {
+  readonly httpUrl: string;
+  readonly wsUrl: string;
+  readonly token: string;
+}
+
+const getSaktiRuntime = (): SaktiRuntimeGlobal | undefined => {
+  if (typeof window === "undefined") {
+    return undefined;
+  }
+  return (window as Window & { saktiRuntime?: SaktiRuntimeGlobal }).saktiRuntime;
+};
+
+export const App = () => {
+  const runtime = getSaktiRuntime();
+  let wsClient: WsClient | undefined;
+  if (runtime) {
+    wsClient = createWsClient({
+      baseUrl: runtime.httpUrl,
+      token: runtime.token,
+    });
+    wsClient.connect();
+  }
+
+  return (
+    <SessionProvider>
+      <ChatProvider
+        baseUrl={runtime?.httpUrl}
+        token={runtime?.token}
+        wsClient={wsClient}
+      >
+        <Layout>
+          <Router />
+        </Layout>
+        <TopRightQueues
+          onOpenMission={(workspaceId) => {
+            void switchWorkspace(workspaceId);
+          }}
+          onPermissionReply={(perm, optionId) => {
+            wsClient?.send({
+              optionId,
+              permissionId: perm.id,
+              type: "permission.reply",
+            });
+          }}
+          onResumeAll={async (missions) => {
+            await Promise.all(missions.map((m) => switchWorkspace(m.workspaceId)));
+          }}
+        />
+      </ChatProvider>
+    </SessionProvider>
+  );
+};
