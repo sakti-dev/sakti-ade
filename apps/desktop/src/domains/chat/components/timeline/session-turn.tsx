@@ -143,7 +143,7 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
     if (t.endedAt === null || t.error) {
       return false;
     }
-    return t.intermediates.length > 0 || t.intermediateCount > 0;
+    return t.intermediates.length > 0 || t.intermediateCount > 0 || Boolean(t.interrupted);
   });
 
   createEffect(
