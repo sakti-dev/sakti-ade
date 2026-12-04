@@ -1,5 +1,6 @@
 import { Deferred, Effect, Queue, Schema, Scope, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { resolveHarnessLaunchSpec } from "./launch-spec.ts";
 
 /**
  * A live ACP harness subprocess speaking newline-delimited JSON-RPC over
@@ -175,7 +176,9 @@ export const connect = (options: {
     return { prompt };
   });
 
-export const harnessCommand = (scriptPath: string): ChildProcess.Command =>
-  scriptPath.endsWith(".ts") || scriptPath.endsWith(".js") || scriptPath.endsWith(".mjs")
-    ? ChildProcess.make({})`${process.execPath} ${scriptPath}`
-    : ChildProcess.make({})`${scriptPath}`;
+export const harnessCommand = (scriptPath: string): ChildProcess.Command => {
+  const spec = resolveHarnessLaunchSpec(scriptPath);
+  return ChildProcess.make(spec.command, [...spec.args], {
+    ...(spec.env ? { env: spec.env } : {}),
+  });
+};
