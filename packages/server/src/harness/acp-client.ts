@@ -1,4 +1,4 @@
-import { Deferred, Effect, Schema, Scope, Stream } from "effect";
+import { Deferred, Effect, Queue, Schema, Scope, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 /**
@@ -106,9 +106,17 @@ export const connect = (options: {
       Effect.forkScoped,
     );
 
+    const stdinQueue = yield* Queue.unbounded<Uint8Array>();
+
+    yield* Stream.fromQueue(stdinQueue).pipe(
+      Stream.run(proc.stdin),
+      Effect.catchCause(() => failAllPending("harness stdin failed")),
+      Effect.forkScoped,
+    );
+
     const write = (frame: object): Effect.Effect<void, AcpConnectionError> =>
-      Stream.make(textEncoder.encode(`${JSON.stringify(frame)}\n`)).pipe(
-        Stream.run(proc.stdin),
+      Queue.offer(stdinQueue, textEncoder.encode(`${JSON.stringify(frame)}\n`)).pipe(
+        Effect.asVoid,
         Effect.mapError(
           () => new AcpConnectionError({ message: "failed to write to harness stdin" }),
         ),
@@ -124,10 +132,38 @@ export const connect = (options: {
         return yield* Deferred.await(deferred);
       });
 
+    let initialized = false;
+    let activeSessionId = "mock-session-1";
+
+    const ensureInitialized = (): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (initialized) {
+          return;
+        }
+        initialized = true;
+        const initResult = yield* request("initialize", {
+          protocolVersion: 1,
+          clientInfo: { name: "sakti-code", version: "0.1.0" },
+        }).pipe(Effect.option);
+        if (initResult._tag === "Some") {
+          const sessionResult = yield* request("session/new", {
+            cwd: process.cwd(),
+            mcpServers: [],
+          }).pipe(Effect.option);
+          if (
+            sessionResult._tag === "Some" &&
+            typeof (sessionResult.value as { sessionId?: unknown })?.sessionId === "string"
+          ) {
+            activeSessionId = (sessionResult.value as { sessionId: string }).sessionId;
+          }
+        }
+      });
+
     const prompt = (text: string): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
       Effect.gen(function* () {
+        yield* ensureInitialized();
         const result = yield* request("session/prompt", {
-          sessionId: "mock-session-1",
+          sessionId: activeSessionId,
           prompt: [{ type: "text", text }],
         });
         return yield* Effect.try({
