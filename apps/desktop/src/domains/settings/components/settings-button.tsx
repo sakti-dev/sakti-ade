@@ -1,21 +1,29 @@
-import { For, Show, createSignal } from "solid-js";
+import { FiSettings } from "solid-icons/fi";
+import { For, createSignal } from "solid-js";
 
-import { Button } from "../../../shared/ui/button";
-import { Gear } from "../../../shared/ui/icons";
+import { Button } from "~/shared/ui/button";
+import { Popover, PopoverContent } from "~/shared/ui/popover";
+
 import {
   MEMORY_MODES,
   MEMORY_MODE_LABELS,
+  THEME_MODES,
+  THEME_MODE_LABELS,
   memoryMode,
   setMemoryMode,
+  setThemeMode,
+  themeMode,
 } from "../stores/settings-store";
-import type { MemoryMode } from "../stores/settings-store";
+import type { MemoryMode, ThemeMode } from "../stores/settings-store";
 
 const MemoryModePicker = () => (
   <div>
-    <div class="text-[11px] font-medium tracking-wider text-[#9ca3af] uppercase">Memory Mode</div>
+    <div class="text-muted-foreground text-[11px] font-medium tracking-wider uppercase">
+      Memory Mode
+    </div>
     <fieldset class="mt-2">
       <legend class="sr-only">Memory mode</legend>
-      <div class="flex gap-1 rounded-md border border-[#27272c] bg-[#141416] p-1">
+      <div class="border-border bg-background flex gap-1 rounded-md border p-1">
         <For each={MEMORY_MODES}>
           {(mode: MemoryMode) => {
             const isChecked = () => memoryMode() === mode;
@@ -24,8 +32,8 @@ const MemoryModePicker = () => (
               <label
                 class={`flex-1 cursor-pointer rounded-sm px-2 py-1 text-center text-[11px] font-medium transition-colors ${
                   isChecked()
-                    ? "bg-[#27272c] text-[#ececef]"
-                    : "text-[#9ca3af] hover:bg-[#27272c] hover:text-[#ececef]"
+                    ? "bg-secondary text-foreground"
+                    : "text-muted-foreground hover:bg-secondary hover:text-foreground"
                 }`}
               >
                 <input
@@ -43,36 +51,80 @@ const MemoryModePicker = () => (
         </For>
       </div>
     </fieldset>
-    <p class="mt-2 text-[11px] leading-4 text-[#9ca3af]">
+    <p class="text-muted-foreground mt-2 text-[11px] leading-4">
       Applies to every Inspector Context view.
     </p>
   </div>
 );
 
-const SettingsPanel = (props: { onDismiss: () => void }) => (
-  <section
-    aria-label="Settings"
-    class="absolute top-[calc(100%+6px)] right-0 z-20 w-60 rounded-lg border border-[#27272c] bg-[#1b1b1e] p-3 shadow-lg"
-  >
-    <h2 class="text-xs font-semibold text-[#ececef]">Settings</h2>
-    <div class="mt-3">
-      <MemoryModePicker />
+const ThemeModePicker = () => (
+  <div>
+    <div class="text-muted-foreground text-[11px] font-medium tracking-wider uppercase">
+      Theme
     </div>
-    <button
-      class="mt-3 w-full cursor-pointer rounded-md border border-[#27272c] px-2 py-1 text-[11px] text-[#a1a1aa] hover:bg-[#27272c] hover:text-[#ececef]"
-      onClick={() => props.onDismiss()}
-      type="button"
-    >
-      Done
-    </button>
-  </section>
+    <fieldset class="mt-2">
+      <legend class="sr-only">Theme</legend>
+      <div class="border-border bg-background flex gap-1 rounded-md border p-1">
+        <For each={THEME_MODES}>
+          {(mode: ThemeMode) => {
+            const isChecked = () => themeMode() === mode;
+
+            return (
+              <label
+                class={`flex-1 cursor-pointer rounded-sm px-2 py-1 text-center text-[11px] font-medium transition-colors ${
+                  isChecked()
+                    ? "bg-secondary text-secondary-foreground"
+                    : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+                }`}
+              >
+                <input
+                  checked={isChecked()}
+                  class="sr-only"
+                  name="theme-mode"
+                  onChange={() => setThemeMode(mode)}
+                  type="radio"
+                  value={mode}
+                />
+                {THEME_MODE_LABELS[mode]}
+              </label>
+            );
+          }}
+        </For>
+      </div>
+    </fieldset>
+  </div>
+);
+
+const SettingsPanel = (props: { open: boolean; onDismiss: () => void }) => (
+  <PopoverContent
+    class="bg-muted absolute top-[calc(100%+6px)] right-0 z-20 w-60"
+    open={props.open}
+  >
+    <section aria-label="Settings">
+      <h2 class="text-foreground text-xs font-semibold">Settings</h2>
+      <div class="mt-3">
+        <ThemeModePicker />
+      </div>
+      <div class="mt-3">
+        <MemoryModePicker />
+      </div>
+      <Button
+        class="mt-3 w-full"
+        onClick={() => props.onDismiss()}
+        size="sm"
+        variant="outline"
+      >
+        Done
+      </Button>
+    </section>
+  </PopoverContent>
 );
 
 export const SettingsButton = () => {
   const [open, setOpen] = createSignal(false);
 
   return (
-    <div class="relative">
+    <Popover open={open()}>
       <Button
         aria-expanded={open() ? "true" : "false"}
         aria-label="Settings"
@@ -81,11 +133,9 @@ export const SettingsButton = () => {
         title="Settings"
         variant="ghost"
       >
-        <Gear class="h-4 w-4" />
+        <FiSettings size={16} />
       </Button>
-      <Show when={open()}>
-        <SettingsPanel onDismiss={() => setOpen(false)} />
-      </Show>
-    </div>
+      <SettingsPanel onDismiss={() => setOpen(false)} open={open()} />
+    </Popover>
   );
 };

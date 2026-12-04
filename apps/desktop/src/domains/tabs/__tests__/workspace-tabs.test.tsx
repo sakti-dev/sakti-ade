@@ -5,7 +5,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { WorkspaceTabs } from "../components/workspace-tabs";
 import { closeTab, openTab, resetTabs } from "../stores/tabs-store";
 
-const getTablist = () => screen.getByRole("tablist", { name: "Workspace tabs" });
+const getTablist = () =>
+  screen.getByRole("tablist", { name: "Workspace tabs" });
 
 describe(WorkspaceTabs, () => {
   beforeEach(() => {
@@ -21,13 +22,17 @@ describe(WorkspaceTabs, () => {
 
     expect(within(tabButtons[0]).getByText("Chat")).toBeTruthy();
     expect(tabButtons[0].getAttribute("aria-selected")).toBe("true");
-    expect(within(tablist).queryByRole("button", { name: "Close Chat" })).toBeNull();
+    expect(
+      within(tablist).queryByRole("button", { name: "Close Chat" })
+    ).toBeNull();
   });
 
   it("opens a tab via the new tab button and activates it", async () => {
     render(() => <WorkspaceTabs />);
 
-    await fireEvent.click(within(getTablist()).getByRole("button", { name: "New tab" }));
+    await fireEvent.click(
+      within(getTablist()).getByRole("button", { name: "New tab" })
+    );
 
     const tablist = getTablist();
     const tabButtons = within(tablist).getAllByRole("tab");
@@ -59,7 +64,9 @@ describe(WorkspaceTabs, () => {
     flush();
     render(() => <WorkspaceTabs />);
 
-    await fireEvent.click(within(getTablist()).getByRole("button", { name: "Close session.ts" }));
+    await fireEvent.click(
+      within(getTablist()).getByRole("button", { name: "Close session.ts" })
+    );
 
     const tabButtons = within(getTablist()).getAllByRole("tab");
     expect(tabButtons).toHaveLength(1);

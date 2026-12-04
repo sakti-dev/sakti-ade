@@ -1,93 +1,326 @@
-import { For, Show } from "solid-js";
+import {
+  FiAlertCircle,
+  FiCheckCircle,
+  FiChevronRight,
+  FiCircle,
+  FiClock,
+  FiCompass,
+  FiDisc,
+  FiPauseCircle,
+} from "solid-icons/fi";
+import { createSignal, For, Show } from "solid-js";
 
-import { cn } from "../../../shared/lib/cn";
+import { lastUserMessageForWorkspace } from "~/domains/chat/stores/chat-store";
+import { activeProjectId } from "~/domains/project/stores/project-store";
+import { cn } from "~/shared/lib/cn";
+import { createMachine } from "~/shared/lib/state-machine";
+import { computePopoverPosition, PopoverContent } from "~/shared/ui/popover";
+import type { PopoverPosition } from "~/shared/ui/popover";
+
 import {
   activeWorkspaceId,
-  archiveMission,
+  MISSION_STATUS_LABELS,
+  MISSION_STATUSES,
   missions,
   PLAN_WORKSPACE_ID,
   setActiveWorkspaceId,
 } from "../stores/workspace-store";
-import type { Mission, MissionStatus } from "../stores/workspace-store";
+import type {
+  AgentStatus,
+  Mission,
+  MissionStatus,
+} from "../stores/workspace-store";
+import { WorkingIndicator } from "./working-indicator";
 
-const STATUS_DOT_CLASSES: Record<MissionStatus, string> = {
-  running: "bg-[#22c55e]",
-  review: "bg-[#f59e0b]",
-  error: "bg-[#ef4444]",
+const AGENT_ICON_CLASSES: Record<AgentStatus, string> = {
+  idle: "text-success",
+  running: "text-success",
+  stopped: "text-muted-foreground",
+  error: "text-destructive",
 };
 
-const MissionItem = (props: { mission: Mission }) => {
+const AgentStatusIcon = (props: { status?: AgentStatus }) => {
+  const status = () => props.status ?? "idle";
+  const iconClass = () =>
+    cn("inline-flex shrink-0", AGENT_ICON_CLASSES[status()]);
+
+  if (status() === "running") {
+    return <WorkingIndicator />;
+  }
+  if (status() === "stopped") {
+    return (
+      <span aria-hidden="true" class={iconClass()}>
+        <FiPauseCircle size={12} />
+      </span>
+    );
+  }
+  if (status() === "error") {
+    return (
+      <span aria-hidden="true" class={iconClass()}>
+        <FiAlertCircle size={12} />
+      </span>
+    );
+  }
+  return (
+    <span aria-hidden="true" class={iconClass()}>
+      <FiCheckCircle size={12} />
+    </span>
+  );
+};
+
+const STATUS_ICON_CLASSES: Record<MissionStatus, string> = {
+  todo: "text-muted-foreground",
+  in_progress: "text-warning",
+  in_review: "text-primary",
+  done: "text-success",
+};
+
+const StatusIcon = (props: { status: MissionStatus; class?: string }) => {
+  const iconClass = () =>
+    cn("inline-flex shrink-0", STATUS_ICON_CLASSES[props.status], props.class);
+  if (props.status === "todo") {
+    return (
+      <span aria-hidden="true" class={iconClass()}>
+        <FiCircle size={13} />
+      </span>
+    );
+  }
+  if (props.status === "in_progress") {
+    return (
+      <span aria-hidden="true" class={iconClass()}>
+        <FiClock size={13} />
+      </span>
+    );
+  }
+  if (props.status === "in_review") {
+    return (
+      <span aria-hidden="true" class={iconClass()}>
+        <FiDisc size={13} />
+      </span>
+    );
+  }
+  return (
+    <span aria-hidden="true" class={iconClass()}>
+      <FiCheckCircle size={13} />
+    </span>
+  );
+};
+
+const MissionItem = (props: {
+  mission: Mission;
+  onHover: (mission: Mission | null, pos?: PopoverPosition) => void;
+}) => {
   const isActive = () => activeWorkspaceId() === props.mission.id;
+  const lastMessage = () =>
+    lastUserMessageForWorkspace(`${activeProjectId()}:${props.mission.id}`);
+
+  const handleEnter = (event: MouseEvent | FocusEvent) => {
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    props.onHover(props.mission, computePopoverPosition(rect));
+  };
 
   return (
-    <div class="group flex items-start gap-1">
+    <button
+      aria-pressed={isActive() ? "true" : "false"}
+      class={cn(
+        "flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left transition-colors",
+        isActive()
+          ? "border-input bg-secondary/80"
+          : "hover:bg-accent/60 border-transparent"
+      )}
+      onBlur={() => props.onHover(null)}
+      onClick={() => setActiveWorkspaceId(props.mission.id)}
+      onFocus={handleEnter}
+      onMouseEnter={handleEnter}
+      onMouseLeave={() => props.onHover(null)}
+      type="button"
+    >
+      <AgentStatusIcon status={props.mission.agentStatus} />
+      <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span class="text-foreground truncate text-xs font-medium">
+          {props.mission.name}
+        </span>
+        <span class="text-muted-foreground truncate font-mono text-[10.5px]">
+          {props.mission.branch}
+        </span>
+        <Show when={lastMessage()}>
+          {(message) => (
+            <span class="text-muted-foreground/80 truncate text-[11px]">
+              {message()}
+            </span>
+          )}
+        </Show>
+      </span>
+    </button>
+  );
+};
+
+const MissionCategoryGroup = (props: {
+  status: MissionStatus;
+  items: Mission[];
+  onHover: (mission: Mission | null, pos?: PopoverPosition) => void;
+}) => {
+  const [expanded, setExpanded] = createSignal(true);
+
+  return (
+    <div class="flex flex-col gap-1 pt-3">
       <button
-        aria-pressed={isActive() ? "true" : "false"}
-        class={cn(
-          "flex min-w-0 flex-1 flex-col gap-1 rounded-md border px-2.5 py-2 text-left transition-colors",
-          isActive()
-            ? "border-[#34343b] bg-[#222226]"
-            : "border-transparent hover:border-[#27272c] hover:bg-[#2a2a2f]",
-        )}
-        onClick={() => setActiveWorkspaceId(props.mission.id)}
-        title={props.mission.goal}
+        aria-expanded={expanded() ? "true" : "false"}
+        class="group text-foreground/90 hover:text-foreground flex items-center justify-between rounded px-1.5 py-1 text-left text-xs font-semibold transition-colors"
+        onClick={() => setExpanded((prev) => !prev)}
         type="button"
       >
         <span class="flex items-center gap-2">
-          <span
-            aria-hidden="true"
-            class={cn(
-              "h-1.5 w-1.5 shrink-0 rounded-full",
-              STATUS_DOT_CLASSES[props.mission.status],
+          <StatusIcon status={props.status} />
+          <span>{MISSION_STATUS_LABELS[props.status]}</span>
+        </span>
+        <span
+          aria-hidden="true"
+          class={cn(
+            "text-muted-foreground inline-flex opacity-0 transition-all group-hover:opacity-100",
+            expanded() && "rotate-90"
+          )}
+        >
+          <FiChevronRight size={13} />
+        </span>
+      </button>
+      <Show when={expanded()}>
+        <div class="flex flex-col gap-1">
+          <For each={props.items}>
+            {(mission) => (
+              <MissionItem mission={mission} onHover={props.onHover} />
             )}
-          />
-          <span class="truncate text-xs font-medium text-[#ececef]">{props.mission.name}</span>
-        </span>
-        <span class="line-clamp-2 text-[11px] leading-snug text-[#a1a1aa]">
-          {props.mission.goal}
-        </span>
-        <span class="font-mono text-[10.5px] text-[#9ca3af]">{props.mission.branch}</span>
-      </button>
-      <button
-        aria-label={`Archive ${props.mission.name}`}
-        class="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#9ca3af] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[#2a2a2f] hover:text-[#ececef] focus-visible:opacity-100"
-        onClick={() => archiveMission(props.mission.id)}
-        title={`Archive ${props.mission.name}`}
-        type="button"
-      >
-        ✕
-      </button>
+          </For>
+        </div>
+      </Show>
     </div>
   );
 };
 
-export const WorkspaceSidebar = () => (
-  <nav aria-label="Workspaces" class="flex flex-col">
-    <button
-      aria-pressed={activeWorkspaceId() === PLAN_WORKSPACE_ID ? "true" : "false"}
-      class={cn(
-        "flex items-center justify-between rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
-        activeWorkspaceId() === PLAN_WORKSPACE_ID
-          ? "border-[#34343b] bg-[#222226] text-[#ececef]"
-          : "border-transparent text-[#a1a1aa] hover:bg-[#2a2a2f] hover:text-[#ececef]",
-      )}
-      onClick={() => setActiveWorkspaceId(PLAN_WORKSPACE_ID)}
-      type="button"
-    >
-      <span>◆ Plan</span>
-      <span class="font-mono text-[10.5px] text-[#9ca3af]">main</span>
-    </button>
+const missionsForStatus = (status: MissionStatus) =>
+  missions().filter((mission) => mission.status === status);
 
-    <div class="flex items-center justify-between px-1 pt-4 pb-1 text-[11px] font-medium tracking-wider text-[#9ca3af] uppercase">
-      <span>Missions</span>
-    </div>
+export const WorkspaceSidebar = () => {
+  const popover = createMachine<
+    "closed" | "open",
+    { mission: Mission | null; pos: PopoverPosition },
+    { type: "OPEN"; mission: Mission; pos: PopoverPosition } | { type: "CLOSE" }
+  >({
+    initial: "closed",
+    initialValue: { mission: null, pos: {} },
+    states: {
+      closed: {
+        on: {
+          OPEN: (event) => ({
+            state: "open",
+            value: { mission: event.mission, pos: event.pos },
+          }),
+        },
+      },
+      open: {
+        on: {
+          OPEN: (event) => ({
+            state: "open",
+            value: { mission: event.mission, pos: event.pos },
+          }),
+          CLOSE: () => "closed",
+        },
+      },
+    },
+  });
 
-    <div class="flex flex-col gap-1">
-      <For each={missions()}>{(mission) => <MissionItem mission={mission} />}</For>
-    </div>
+  const handleHover = (mission: Mission | null, pos: PopoverPosition = {}) => {
+    if (mission) {
+      popover.send({ type: "OPEN", mission, pos });
+    } else {
+      popover.send({ type: "CLOSE" });
+    }
+  };
 
-    <Show when={missions().length === 0}>
-      <p class="px-2 text-[11px] text-[#9ca3af]">No active missions</p>
-    </Show>
-  </nav>
-);
+  return (
+    <nav aria-label="Workspaces" class="flex flex-col">
+      <button
+        aria-pressed={
+          activeWorkspaceId() === PLAN_WORKSPACE_ID ? "true" : "false"
+        }
+        class={cn(
+          "mb-1.5 flex flex-col gap-1.5 rounded-md border px-2.5 py-2 text-left transition-colors",
+          activeWorkspaceId() === PLAN_WORKSPACE_ID
+            ? "border-primary/40 bg-primary/10 text-foreground"
+            : "border-border/80 bg-secondary/40 text-foreground/90 hover:border-muted-foreground/40 hover:bg-secondary/70"
+        )}
+        onClick={() => setActiveWorkspaceId(PLAN_WORKSPACE_ID)}
+        type="button"
+      >
+        <div class="flex w-full items-center gap-1.5 text-xs font-semibold">
+          <span class="text-primary flex shrink-0 items-center">
+            <FiCompass aria-hidden="true" size={14} />
+          </span>
+          <span>Plan</span>
+        </div>
+        <span class="text-muted-foreground text-[11px]">
+          Main chat · Create missions
+        </span>
+      </button>
+
+      <div class="border-border/60 mt-1 border-t pt-2.5">
+        <div class="text-muted-foreground px-2 pb-1 text-[10.5px] font-medium tracking-wider uppercase">
+          Missions
+        </div>
+      </div>
+
+      <For each={MISSION_STATUSES}>
+        {(status) => (
+          <Show when={missionsForStatus(status).length > 0}>
+            <MissionCategoryGroup
+              items={missionsForStatus(status)}
+              onHover={handleHover}
+              status={status}
+            />
+          </Show>
+        )}
+      </For>
+
+      <Show when={missions().length === 0}>
+        <p class="text-muted-foreground px-2 pt-3 text-[11px]">
+          No active missions
+        </p>
+      </Show>
+
+      <PopoverContent
+        class="pointer-events-none fixed left-[238px] flex w-[280px] flex-col gap-2"
+        open={popover.state() === "open" && Boolean(popover.value().mission)}
+        role="tooltip"
+        side="right"
+        style={popover.value().pos}
+      >
+        <Show when={popover.value().mission}>
+          {(mission) => (
+            <>
+              <div class="text-foreground text-[13px] font-semibold">
+                {mission().name}
+              </div>
+              <div class="text-muted-foreground text-xs leading-relaxed">
+                {mission().goal}
+              </div>
+              <div class="border-border grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 border-t pt-2 text-[11.5px]">
+                <span class="text-muted-foreground">Worktree</span>
+                <span class="text-foreground font-mono">
+                  {mission().branch}
+                </span>
+                <span class="text-muted-foreground">Status</span>
+                <span class="text-foreground">
+                  {MISSION_STATUS_LABELS[mission().status]}
+                </span>
+                <span class="text-muted-foreground">Changes</span>
+                <span class="text-foreground font-mono">—</span>
+                <span class="text-muted-foreground">Updated</span>
+                <span class="text-foreground">Just now</span>
+              </div>
+            </>
+          )}
+        </Show>
+      </PopoverContent>
+    </nav>
+  );
+};

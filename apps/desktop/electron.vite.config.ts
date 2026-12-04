@@ -28,9 +28,11 @@ export default defineConfig({
     resolve: {
       alias: {
         "~": path.resolve(import.meta.dirname, "src"),
+        "solid-js/web": "@solidjs/web",
       },
     },
     plugins: [solid(), tailwindcss()],
+    optimizeDeps: { exclude: ["@ui-sdk/core"] },
     build: {
       rollupOptions: {
         input: path.resolve(import.meta.dirname, "src/index.html"),

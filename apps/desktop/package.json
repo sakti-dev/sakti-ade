@@ -6,7 +6,7 @@
   "type": "module",
   "main": "out/main/index.js",
   "scripts": {
-    "dev": "electron-vite dev",
+    "dev": "node scripts/dev.mjs",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
     "package": "electron-vite build && electron-builder",
@@ -16,9 +16,13 @@
   "dependencies": {
     "@electron-toolkit/preload": "^3.0.2",
     "@electron-toolkit/utils": "^4.0.0",
+    "@solid-primitives/transition-group": "^2.0.0",
     "@solidjs/router": "^2.0.1",
     "@solidjs/web": "^2.0.4",
+    "@ui-sdk/core": "0.1.0-beta.24",
+    "@ui-sdk/solid": "0.1.0-beta.24",
     "lucide-solid": "^1.87.0",
+    "solid-icons": "^2.0.0",
     "solid-js": "^2.0.4"
   },
   "devDependencies": {

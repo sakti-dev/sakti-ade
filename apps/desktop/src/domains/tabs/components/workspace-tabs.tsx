@@ -1,33 +1,62 @@
 import { For, Show } from "solid-js";
 
-import { cn } from "../../../shared/lib/cn";
-import { activateTab, activeTabId, closeTab, openTab, tabs } from "../stores/tabs-store";
+import { cn } from "~/shared/lib/cn";
+
+import "./workspace-tabs.css";
+
+import {
+  activateTab,
+  activeTabId,
+  closeTab,
+  openTab,
+  tabs,
+} from "../stores/tabs-store";
 import type { Tab } from "../stores/tabs-store";
 
 const TabItem = (props: { tab: Tab }) => {
   const isActive = () => activeTabId() === props.tab.id;
 
   return (
-    <div class="relative inline-flex">
+    <div
+      class="relative inline-flex"
+      role="presentation"
+      onAuxClick={(event) => {
+        if (event.button === 1 && !props.tab.pinned) {
+          event.preventDefault();
+          closeTab(props.tab.id);
+        }
+      }}
+      onMouseDown={(event) => {
+        if (event.button === 1 && !props.tab.pinned) {
+          event.preventDefault();
+        }
+      }}
+    >
       <button
         aria-selected={isActive() ? "true" : "false"}
-        class={cn("ws-tab", isActive() && "ws-tab-active")}
+        class={cn(
+          "ws-tab",
+          props.tab.pinned && "ws-tab-first",
+          isActive() && "ws-tab-active"
+        )}
         onClick={() => activateTab(props.tab.id)}
         role="tab"
-        title={props.tab.pinned ? `${props.tab.title} (pinned)` : props.tab.title}
+        title={
+          props.tab.pinned ? `${props.tab.title} (pinned)` : props.tab.title
+        }
         type="button"
       >
         <Show when={props.tab.pinned}>
-          <span aria-hidden="true" class="text-[10px] text-[#9ca3af]">
+          <span aria-hidden="true" class="text-muted-foreground text-[10px]">
             ◆
           </span>
         </Show>
-        <span class="ws-tab-title">{props.tab.title}</span>
+        <span class="truncate">{props.tab.title}</span>
       </button>
       <Show when={!props.tab.pinned}>
         <button
           aria-label={`Close ${props.tab.title}`}
-          class="ws-tab-close"
+          class="text-muted-foreground hover:bg-accent hover:text-foreground absolute top-1/2 right-1.5 z-10 inline-grid h-4 w-4 -translate-y-1/2 cursor-pointer place-items-center rounded-full text-[13px] leading-none transition-colors"
           onClick={() => closeTab(props.tab.id)}
           title={`Close ${props.tab.title}`}
           type="button"
@@ -40,11 +69,15 @@ const TabItem = (props: { tab: Tab }) => {
 };
 
 export const WorkspaceTabs = () => (
-  <div aria-label="Workspace tabs" class="ws-tabs flex-1" role="tablist">
+  <div
+    aria-label="Workspace tabs"
+    class="flex min-w-0 flex-1 items-end gap-2 self-stretch pt-[6px]"
+    role="tablist"
+  >
     <For each={tabs()}>{(tab) => <TabItem tab={tab} />}</For>
     <button
       aria-label="New tab"
-      class="ws-new-tab"
+      class="text-muted-foreground hover:bg-accent hover:text-foreground mb-1.5 ml-0.5 inline-flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded bg-transparent text-sm"
       onClick={() => openTab()}
       title="New Tab"
       type="button"

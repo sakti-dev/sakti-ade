@@ -1,7 +1,8 @@
 import { flush } from "solid-js";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { setActiveProjectId } from "../../project/stores/project-store";
+import { setActiveProjectId } from "~/domains/project/stores/project-store";
+
 import type { Mission } from "../stores/workspace-store";
 import {
   activeWorkspace,
@@ -20,7 +21,7 @@ const makeUniqueMission = (): Mission => ({
   name: "Unique mission",
   goal: "Only exists in the first project.",
   branch: "wt/unique",
-  status: "review",
+  status: "in_review",
 });
 
 describe("workspace store", () => {
@@ -82,7 +83,7 @@ describe("workspace store", () => {
       name: "New mission",
       goal: "Do the thing.",
       branch: "wt/new",
-      status: "running",
+      status: "in_progress",
     } as const;
 
     addMission(mission);

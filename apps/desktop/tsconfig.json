@@ -1,11 +1,13 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "moduleResolution": "bundler",
     "jsx": "preserve",
     "jsxImportSource": "@solidjs/web",
     "types": ["node", "vite/client"],
     "paths": {
-      "~/*": ["./src/*"]
+      "~/*": ["./src/*"],
+      "solid-icons/*": ["./node_modules/solid-icons/*/index.d.ts"]
     }
   },
   "include": ["src", "electron", "electron.vite.config.ts", "vitest.config.ts"]

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@solidjs/testing-library";
+import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -20,7 +20,9 @@ describe(SettingsButton, () => {
 
     expect(screen.getByRole("region", { name: "Settings" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "Standard Memory" })).toBeTruthy();
-    expect(screen.getByRole("radio", { name: "Observational Memory" })).toBeTruthy();
+    expect(
+      screen.getByRole("radio", { name: "Observational Memory" })
+    ).toBeTruthy();
   });
 
   it("checks the current memory mode", async () => {
@@ -58,6 +60,8 @@ describe(SettingsButton, () => {
     expect(screen.getByRole("region", { name: "Settings" })).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    expect(screen.queryByRole("region", { name: "Settings" })).toBeNull();
+    await waitFor(() => {
+      expect(screen.queryByRole("region", { name: "Settings" })).toBeNull();
+    });
   });
 });

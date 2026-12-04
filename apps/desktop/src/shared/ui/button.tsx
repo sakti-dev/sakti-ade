@@ -18,10 +18,11 @@ export type ButtonProps = ParentProps<{
 }>;
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
-  ghost: "bg-transparent text-[#a1a1aa] hover:bg-[#2a2a2f] hover:text-[#ececef]",
+  ghost:
+    "bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground",
   outline:
-    "border border-[#27272c] bg-[#141416] text-[#ececef] hover:border-[#34343b] hover:bg-[#222226]",
-  primary: "bg-[#2563eb] text-white hover:bg-[#1d4ed8]",
+    "border border-border bg-background text-foreground hover:border-input hover:bg-secondary",
+  primary: "bg-primary text-white hover:bg-primary/90",
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
@@ -35,10 +36,10 @@ export const Button = (props: ButtonProps) => (
     aria-expanded={props["aria-expanded"]}
     aria-label={props["aria-label"]}
     class={cn(
-      "inline-flex shrink-0 items-center justify-center rounded-md font-medium transition-colors focus-visible:ring-1 focus-visible:ring-[#2563eb] focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50",
+      "focus-visible:ring-ring inline-flex shrink-0 items-center justify-center rounded-md font-medium transition-colors focus-visible:ring-1 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50",
       VARIANT_CLASSES[props.variant ?? "ghost"],
       SIZE_CLASSES[props.size ?? "md"],
-      props.class,
+      props.class
     )}
     disabled={props.disabled}
     onClick={props.onClick}

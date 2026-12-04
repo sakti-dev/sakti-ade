@@ -6,15 +6,15 @@ A top-level codebase/repository registered in Sakti Code, accessible from the bo
 
 ## Plan
 
-The single pinned planning agent per **Project**, bound to the default (`main`) branch. Users talk to the **Plan** to design changes and spawn **Missions**.
+The single pinned routing/planning agent per **Project**, bound to the default (`main`) branch. Users talk to **Plan** to delegate requests and relevant context into **Missions**.
 
 ## Mission
 
-An isolated git worktree (and its associated agent) created from a **Plan** to execute a specific task.
+An isolated git worktree (and its associated agent) created from a **Plan** to execute a specific task. Its lifecycle progresses through **Todo** (`specify`), **In Progress** (`build` ↔ `verify` loop), **In Review** (`review`, manual human review that can return to **In Progress** if changes are requested), and **Done** (`done`).
 
 ## Archived
 
-A **Mission** that has been completed or dismissed and moved out of the active **Missions** list.
+A **Mission** that has been completed or dismissed and moved out of the active **Missions** list and Kanban board.
 
 ## Workspace
 

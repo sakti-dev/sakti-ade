@@ -18,8 +18,10 @@
         --text-muted: #9ca3af;
         --accent: #2563eb;
         --accent-soft: rgba(37, 99, 235, 0.16);
-        --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        --font-sans:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        --font-mono:
+          ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       }
 
       * {
@@ -635,11 +637,19 @@
       }
       .tab:not(.active):hover::before {
         left: -10px;
-        background: radial-gradient(circle at 0 0, transparent 10px, var(--bg-hover) 10.5px);
+        background: radial-gradient(
+          circle at 0 0,
+          transparent 10px,
+          var(--bg-hover) 10.5px
+        );
       }
       .tab:not(.active):hover::after {
         right: -10px;
-        background: radial-gradient(circle at 100% 0, transparent 10px, var(--bg-hover) 10.5px);
+        background: radial-gradient(
+          circle at 100% 0,
+          transparent 10px,
+          var(--bg-hover) 10.5px
+        );
       }
       .tab.active {
         background: var(--bg-app);
@@ -1328,7 +1338,11 @@
             <span class="tab-title">session.ts</span>
             <span class="tab-close">×</span>
           </div>
-          <button class="icon-btn" style="margin-bottom: 3px; margin-left: 2px" title="New Tab">
+          <button
+            class="icon-btn"
+            style="margin-bottom: 3px; margin-left: 2px"
+            title="New Tab"
+          >
             +
           </button>
         </div>
@@ -1376,7 +1390,13 @@
           <div class="missions-header">
             <span>Missions</span>
             <div style="display: flex; align-items: center; gap: 2px">
-              <button class="icon-btn" id="toggleBoardBtn" title="Missions Kanban Board">⊞</button>
+              <button
+                class="icon-btn"
+                id="toggleBoardBtn"
+                title="Missions Kanban Board"
+              >
+                ⊞
+              </button>
               <button class="icon-btn" title="New Mission (Worktree)">+</button>
             </div>
           </div>
@@ -1408,7 +1428,8 @@
                     .l {
                       fill: #22c55e;
                       opacity: 0;
-                      animation: icon-04-k 2200ms cubic-bezier(0.16, 1, 0.3, 1) infinite both;
+                      animation: icon-04-k 2200ms cubic-bezier(0.16, 1, 0.3, 1)
+                        infinite both;
                     }
                     @keyframes icon-04-k {
                       0% {
@@ -1520,7 +1541,8 @@
                 <span class="mission-name">Simplify session store</span>
               </div>
               <div class="mission-goal">
-                Remove nested tab state; map workspace directly to active session.
+                Remove nested tab state; map workspace directly to active
+                session.
               </div>
               <div class="mission-meta">
                 <span>wt/session</span>
@@ -1610,11 +1632,15 @@
             <div class="archived-list" id="archivedList">
               <button class="archived-item">
                 <span>Setup Tailwind v4</span>
-                <span style="font-family: var(--font-mono); font-size: 10.5px">merged</span>
+                <span style="font-family: var(--font-mono); font-size: 10.5px"
+                  >merged</span
+                >
               </button>
               <button class="archived-item">
                 <span>Initial Vite scaffold</span>
-                <span style="font-family: var(--font-mono); font-size: 10.5px">merged</span>
+                <span style="font-family: var(--font-mono); font-size: 10.5px"
+                  >merged</span
+                >
               </button>
             </div>
           </div>
@@ -1623,17 +1649,23 @@
             <div class="pop-title" id="popTitle"></div>
             <div class="pop-goal" id="popGoal"></div>
             <div class="pop-grid">
-              <span class="pop-k">Worktree</span><span class="pop-v" id="popBranch"></span>
-              <span class="pop-k">Status</span><span class="pop-v" id="popStatus"></span>
-              <span class="pop-k">Changes</span><span class="pop-v" id="popDiff"></span>
-              <span class="pop-k">Updated</span><span class="pop-v" id="popUpdated"></span>
+              <span class="pop-k">Worktree</span
+              ><span class="pop-v" id="popBranch"></span>
+              <span class="pop-k">Status</span
+              ><span class="pop-v" id="popStatus"></span>
+              <span class="pop-k">Changes</span
+              ><span class="pop-v" id="popDiff"></span>
+              <span class="pop-k">Updated</span
+              ><span class="pop-v" id="popUpdated"></span>
             </div>
           </div>
 
           <div class="project-dock">
             <div class="project-strip">
               <button class="proj-pill" title="sakti-pos">SP</button>
-              <button class="proj-pill active" title="sakti-code-new">SC</button>
+              <button class="proj-pill active" title="sakti-code-new">
+                SC
+              </button>
               <button class="icon-btn" title="Add Project">+</button>
             </div>
           </div>
@@ -1649,18 +1681,23 @@
           <div class="stream" id="stream">
             <div class="stream-inner" id="streamInner">
               <div class="msg-user">
-                Simplify the session store so each workspace only tracks active threads without
-                nested tab state.
+                Simplify the session store so each workspace only tracks active
+                threads without nested tab state.
               </div>
 
               <div class="msg-agent">
-                <button class="worked-toggle" id="workedToggle">Worked for 14s ›</button>
+                <button class="worked-toggle" id="workedToggle">
+                  Worked for 14s ›
+                </button>
                 <div class="agent-prose">
                   Removed the nested tab hierarchy in
-                  <code>src/stores/session.ts</code>. Each workspace now maps directly to its active
-                  session ID, cutting store subscriptions in half.
+                  <code>src/stores/session.ts</code>. Each workspace now maps
+                  directly to its active session ID, cutting store subscriptions
+                  in half.
                 </div>
-                <button class="tool-summary">Ran 1 command and used 2 tools ⌄</button>
+                <button class="tool-summary">
+                  Ran 1 command and used 2 tools ⌄
+                </button>
                 <div class="code-card">
                   <div class="code-card-header">
                     <span>src/stores/session.ts</span>
@@ -1679,44 +1716,63 @@
 
           <div class="kanban-view" id="kanbanView">
             <div class="kanban-col">
-              <div class="kanban-col-head"><span>Queued</span><span>1</span></div>
+              <div class="kanban-col-head">
+                <span>Queued</span><span>1</span>
+              </div>
               <div class="kanban-card">
                 <div class="kanban-card-title">Solid v2 migration</div>
                 <div class="kanban-card-goal">
                   Upgrade reactive stores and async resources to SolidJS 2.0.
                 </div>
-                <div class="kanban-card-meta"><span>wt/solid-v2</span><span>0 files</span></div>
+                <div class="kanban-card-meta">
+                  <span>wt/solid-v2</span><span>0 files</span>
+                </div>
               </div>
             </div>
             <div class="kanban-col">
-              <div class="kanban-col-head"><span>Running</span><span>1</span></div>
+              <div class="kanban-col-head">
+                <span>Running</span><span>1</span>
+              </div>
               <div class="kanban-card">
                 <div class="kanban-card-title">Simplify session store</div>
                 <div class="kanban-card-goal">
-                  Remove nested tab state; map workspace directly to active session.
+                  Remove nested tab state; map workspace directly to active
+                  session.
                 </div>
-                <div class="kanban-card-meta"><span>wt/session</span><span>2 files</span></div>
+                <div class="kanban-card-meta">
+                  <span>wt/session</span><span>2 files</span>
+                </div>
               </div>
             </div>
             <div class="kanban-col">
-              <div class="kanban-col-head"><span>Review</span><span>1</span></div>
+              <div class="kanban-col-head">
+                <span>Review</span><span>1</span>
+              </div>
               <div class="kanban-card">
                 <div class="kanban-card-title">Electron IPC bridge</div>
                 <div class="kanban-card-goal">
                   Typed worktree, git status, and PTY channels over preload.
                 </div>
-                <div class="kanban-card-meta"><span>wt/ipc</span><span>4 files</span></div>
+                <div class="kanban-card-meta">
+                  <span>wt/ipc</span><span>4 files</span>
+                </div>
               </div>
             </div>
             <div class="kanban-col">
-              <div class="kanban-col-head"><span>Merged</span><span>2</span></div>
+              <div class="kanban-col-head">
+                <span>Merged</span><span>2</span>
+              </div>
               <div class="kanban-card">
                 <div class="kanban-card-title">Setup Tailwind v4</div>
-                <div class="kanban-card-meta"><span>merged</span><span>1h ago</span></div>
+                <div class="kanban-card-meta">
+                  <span>merged</span><span>1h ago</span>
+                </div>
               </div>
               <div class="kanban-card">
                 <div class="kanban-card-title">Initial Vite scaffold</div>
-                <div class="kanban-card-meta"><span>merged</span><span>3h ago</span></div>
+                <div class="kanban-card-meta">
+                  <span>merged</span><span>3h ago</span>
+                </div>
               </div>
             </div>
           </div>
@@ -1735,7 +1791,9 @@
                 </div>
                 <div class="composer-right">
                   <button class="model-select">Gemini 4 Hydrogen Low ⌄</button>
-                  <button class="send-circle" id="sendBtn" title="Send (⌘↵)">↑</button>
+                  <button class="send-circle" id="sendBtn" title="Send (⌘↵)">
+                    ↑
+                  </button>
                 </div>
               </div>
             </div>
@@ -1763,7 +1821,11 @@
               </svg>
               <span>Files</span>
             </button>
-            <button class="right-tab-btn" id="tabContextBtn" title="Context & Tokens">
+            <button
+              class="right-tab-btn"
+              id="tabContextBtn"
+              title="Context & Tokens"
+            >
               <svg
                 width="14"
                 height="14"
@@ -1789,7 +1851,11 @@
             </div>
 
             <div class="filter-wrap">
-              <input class="search-input" type="text" placeholder="Find files" />
+              <input
+                class="search-input"
+                type="text"
+                placeholder="Find files"
+              />
             </div>
 
             <div class="file-tree">
@@ -1797,7 +1863,10 @@
               <div class="tree-row">› .gemini</div>
               <div class="tree-row">› .impeccable</div>
               <div class="tree-row">› prototype</div>
-              <div class="tree-row" style="padding-left: 20px; color: var(--text-primary)">
+              <div
+                class="tree-row"
+                style="padding-left: 20px; color: var(--text-primary)"
+              >
                 PRODUCT.md
               </div>
             </div>
@@ -1818,7 +1887,10 @@
                   <span class="token-pct">9.2% used</span>
                   <span class="token-sub">18,420 / 200k</span>
                 </div>
-                <div class="token-bar" title="System 4% · User 2% · Assistant/Tools 3.2%">
+                <div
+                  class="token-bar"
+                  title="System 4% · User 2% · Assistant/Tools 3.2%"
+                >
                   <div class="token-seg-sys"></div>
                   <div class="token-seg-user"></div>
                   <div class="token-seg-ast"></div>
@@ -1833,10 +1905,13 @@
                       <span class="payload-role sys">SYSTEM</span>
                       <span class="payload-tok">8,000 tok ›</span>
                     </div>
-                    <div class="payload-preview">You are Sakti Code, a desktop coding agent...</div>
+                    <div class="payload-preview">
+                      You are Sakti Code, a desktop coding agent...
+                    </div>
                   </button>
                   <div class="payload-body">
-                    {"role":"system","content":"You are Sakti Code, a desktop coding agent..."}
+                    {"role":"system","content":"You are Sakti Code, a desktop
+                    coding agent..."}
                   </div>
                 </div>
 
@@ -1848,12 +1923,14 @@
                       <span class="payload-tok">4,020 tok ›</span>
                     </div>
                     <div class="payload-preview">
-                      Simplify the session store so each workspace only tracks active threads...
+                      Simplify the session store so each workspace only tracks
+                      active threads...
                     </div>
                   </button>
                   <div class="payload-body">
-                    {"role":"user","content":"Simplify the session store so each workspace only
-                    tracks active threads without nested tab state."}
+                    {"role":"user","content":"Simplify the session store so each
+                    workspace only tracks active threads without nested tab
+                    state."}
                   </div>
                 </div>
 
@@ -1863,10 +1940,13 @@
                       <span class="payload-role tool">TOOL · EDIT</span>
                       <span class="payload-tok">2,140 tok ⌄</span>
                     </div>
-                    <div class="payload-preview">src/stores/session.ts (+1 / -2)</div>
+                    <div class="payload-preview">
+                      src/stores/session.ts (+1 / -2)
+                    </div>
                   </button>
                   <div class="payload-body">
-                    {"tool":"edit_file","path":"src/stores/session.ts","diff":"+1 / -2"}
+                    {"tool":"edit_file","path":"src/stores/session.ts","diff":"+1
+                    / -2"}
                   </div>
                 </div>
 
@@ -1877,12 +1957,13 @@
                       <span class="payload-tok">4,260 tok ›</span>
                     </div>
                     <div class="payload-preview">
-                      Removed the nested tab hierarchy in src/stores/session.ts...
+                      Removed the nested tab hierarchy in
+                      src/stores/session.ts...
                     </div>
                   </button>
                   <div class="payload-body">
-                    {"role":"assistant","content":"Removed the nested tab hierarchy in
-                    src/stores/session.ts..."}
+                    {"role":"assistant","content":"Removed the nested tab
+                    hierarchy in src/stores/session.ts..."}
                   </div>
                 </div>
               </div>
@@ -1895,13 +1976,24 @@
                 <div class="obs-bars">
                   <div class="obs-col">
                     <span class="obs-label">MESSAGES</span>
-                    <div class="token-bar" title="System 18% · User 14% · Assistant/Tools 19%">
+                    <div
+                      class="token-bar"
+                      title="System 18% · User 14% · Assistant/Tools 19%"
+                    >
                       <div style="background: #6366f1; width: 18%"></div>
                       <div style="background: #3b82f6; width: 14%"></div>
                       <div style="background: #22c55e; width: 19%"></div>
                     </div>
-                    <div style="display: flex; justify-content: space-between; align-items: center">
-                      <span class="token-sub" style="color: var(--text-primary); font-weight: 600"
+                    <div
+                      style="
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                      "
+                    >
+                      <span
+                        class="token-sub"
+                        style="color: var(--text-primary); font-weight: 600"
                         >51%</span
                       >
                       <span class="token-sub">15.2k / 30k</span>
@@ -1912,8 +2004,16 @@
                     <div class="token-bar">
                       <div style="background: #10b981; width: 45%"></div>
                     </div>
-                    <div style="display: flex; justify-content: space-between; align-items: center">
-                      <span class="token-sub" style="color: var(--text-primary); font-weight: 600"
+                    <div
+                      style="
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                      "
+                    >
+                      <span
+                        class="token-sub"
+                        style="color: var(--text-primary); font-weight: 600"
                         >45%</span
                       >
                       <span class="token-sub">17.9k / 40k</span>
@@ -1930,10 +2030,13 @@
                       <span class="payload-role sys">SYSTEM</span>
                       <span class="payload-tok">8,000 tok ›</span>
                     </div>
-                    <div class="payload-preview">You are Sakti Code, a desktop coding agent...</div>
+                    <div class="payload-preview">
+                      You are Sakti Code, a desktop coding agent...
+                    </div>
                   </button>
                   <div class="payload-body">
-                    {"role":"system","content":"You are Sakti Code, a desktop coding agent..."}
+                    {"role":"system","content":"You are Sakti Code, a desktop
+                    coding agent..."}
                   </div>
                 </div>
 
@@ -1941,17 +2044,21 @@
                 <div class="payload-item open">
                   <button class="payload-head">
                     <div class="payload-head-top">
-                      <span class="payload-role obs">OBSERVATION · 4 TURNS</span>
+                      <span class="payload-role obs"
+                        >OBSERVATION · 4 TURNS</span
+                      >
                       <span class="payload-tok">1,840 tok ⌄</span>
                     </div>
                     <div class="payload-preview">
-                      Compacted: IPC bridge setup, preload types, and initial store audit...
+                      Compacted: IPC bridge setup, preload types, and initial
+                      store audit...
                     </div>
                   </button>
                   <div class="payload-body">
-                    • 02:14 — User requested typed IPC channels for worktree &amp; PTY. • 02:15 —
-                    Assistant inspected packages/server &amp; preload; added typed invoke/on
-                    wrappers. • 02:18 — User reported stale tab state in workspace-layout.tsx.
+                    • 02:14 — User requested typed IPC channels for worktree
+                    &amp; PTY. • 02:15 — Assistant inspected packages/server
+                    &amp; preload; added typed invoke/on wrappers. • 02:18 —
+                    User reported stale tab state in workspace-layout.tsx.
                   </div>
                 </div>
 
@@ -1962,12 +2069,14 @@
                       <span class="payload-tok">4,020 tok ›</span>
                     </div>
                     <div class="payload-preview">
-                      Simplify the session store so each workspace only tracks active threads...
+                      Simplify the session store so each workspace only tracks
+                      active threads...
                     </div>
                   </button>
                   <div class="payload-body">
-                    {"role":"user","content":"Simplify the session store so each workspace only
-                    tracks active threads without nested tab state."}
+                    {"role":"user","content":"Simplify the session store so each
+                    workspace only tracks active threads without nested tab
+                    state."}
                   </div>
                 </div>
 
@@ -1977,10 +2086,13 @@
                       <span class="payload-role tool">TOOL · EDIT</span>
                       <span class="payload-tok">2,140 tok ›</span>
                     </div>
-                    <div class="payload-preview">src/stores/session.ts (+1 / -2)</div>
+                    <div class="payload-preview">
+                      src/stores/session.ts (+1 / -2)
+                    </div>
                   </button>
                   <div class="payload-body">
-                    {"tool":"edit_file","path":"src/stores/session.ts","diff":"+1 / -2"}
+                    {"tool":"edit_file","path":"src/stores/session.ts","diff":"+1
+                    / -2"}
                   </div>
                 </div>
 
@@ -1991,12 +2103,13 @@
                       <span class="payload-tok">4,260 tok ›</span>
                     </div>
                     <div class="payload-preview">
-                      Removed the nested tab hierarchy in src/stores/session.ts...
+                      Removed the nested tab hierarchy in
+                      src/stores/session.ts...
                     </div>
                   </button>
                   <div class="payload-body">
-                    {"role":"assistant","content":"Removed the nested tab hierarchy in
-                    src/stores/session.ts..."}
+                    {"role":"assistant","content":"Removed the nested tab
+                    hierarchy in src/stores/session.ts..."}
                   </div>
                 </div>
               </div>
@@ -2073,10 +2186,13 @@
           const rect = item.getBoundingClientRect();
           document.getElementById("popTitle").textContent = item.dataset.title;
           document.getElementById("popGoal").textContent = item.dataset.goal;
-          document.getElementById("popBranch").textContent = item.dataset.branch;
-          document.getElementById("popStatus").textContent = item.dataset.status;
+          document.getElementById("popBranch").textContent =
+            item.dataset.branch;
+          document.getElementById("popStatus").textContent =
+            item.dataset.status;
           document.getElementById("popDiff").textContent = item.dataset.diff;
-          document.getElementById("popUpdated").textContent = item.dataset.updated;
+          document.getElementById("popUpdated").textContent =
+            item.dataset.updated;
           popover.style.top = `${Math.min(rect.top, window.innerHeight - 190)}px`;
           popover.classList.add("visible");
         });

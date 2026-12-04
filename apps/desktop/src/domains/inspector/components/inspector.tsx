@@ -1,6 +1,7 @@
 import { For, Show } from "solid-js";
 
-import { cn } from "../../../shared/lib/cn";
+import { cn } from "~/shared/lib/cn";
+
 import {
   INSPECTOR_PANES,
   INSPECTOR_PANE_LABELS,
@@ -15,7 +16,7 @@ export const Inspector = () => (
   <>
     <div
       aria-label="Inspector panes"
-      class="flex gap-1 border-b border-[#27272c] px-2 py-1.5"
+      class="border-border flex gap-1 border-b px-2 py-1.5"
       role="tablist"
     >
       <For each={INSPECTOR_PANES}>
@@ -28,8 +29,8 @@ export const Inspector = () => (
               class={cn(
                 "rounded-md px-2 py-1 text-xs font-medium transition-colors",
                 isActive()
-                  ? "bg-[#222226] text-[#ececef]"
-                  : "text-[#9ca3af] hover:bg-[#222226] hover:text-[#ececef]",
+                  ? "bg-secondary text-foreground"
+                  : "text-muted-foreground hover:bg-secondary hover:text-foreground"
               )}
               onClick={() => setActivePane(pane)}
               role="tab"

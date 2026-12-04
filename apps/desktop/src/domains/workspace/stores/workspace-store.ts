@@ -1,10 +1,26 @@
 import { createMemo, createSignal, flush } from "solid-js";
 
-import { activeProjectId } from "../../project/stores/project-store";
+import { activeProjectId } from "~/domains/project/stores/project-store";
 
 export const PLAN_WORKSPACE_ID = "plan";
 
-export type MissionStatus = "running" | "review" | "error";
+export const MISSION_STATUSES = [
+  "todo",
+  "in_progress",
+  "in_review",
+  "done",
+] as const;
+
+export type MissionStatus = (typeof MISSION_STATUSES)[number];
+
+export const MISSION_STATUS_LABELS: Record<MissionStatus, string> = {
+  todo: "Todo",
+  in_progress: "In Progress",
+  in_review: "In Review",
+  done: "Done",
+};
+
+export type AgentStatus = "idle" | "running" | "stopped" | "error";
 
 export interface Mission {
   id: string;
@@ -12,6 +28,7 @@ export interface Mission {
   goal: string;
   branch: string;
   status: MissionStatus;
+  agentStatus?: AgentStatus;
 }
 
 export interface ProjectWorkspaces {
@@ -20,7 +37,9 @@ export interface ProjectWorkspaces {
   activeWorkspaceId: string;
 }
 
-export type ActiveWorkspace = { type: "plan" } | { type: "mission"; mission: Mission };
+export type ActiveWorkspace =
+  | { type: "plan" }
+  | { type: "mission"; mission: Mission };
 
 const SEED_MISSIONS: Mission[] = [
   {
@@ -28,14 +47,15 @@ const SEED_MISSIONS: Mission[] = [
     name: "Simplify session store",
     goal: "Remove nested tab state so each workspace maps directly to its active session ID.",
     branch: "wt/session-store",
-    status: "running",
+    status: "in_progress",
+    agentStatus: "running",
   },
   {
     id: "mission-solid-v2",
     name: "Solid v2 migration",
     goal: "Convert remaining v1 reactivity patterns to solid-js 2.x APIs.",
     branch: "wt/solid-v2",
-    status: "review",
+    status: "in_review",
   },
 ];
 
@@ -45,7 +65,7 @@ const SEED_ARCHIVED: Mission[] = [
     name: "Setup Tailwind v4",
     goal: "Wire the Tailwind v4 Vite plugin and design tokens.",
     branch: "wt/tailwind-v4",
-    status: "review",
+    status: "in_review",
   },
 ];
 
@@ -60,7 +80,7 @@ const [workspacesByProject, setWorkspacesByProject] = createSignal<
 >({});
 
 const updateActiveProjectWorkspaces = (
-  update: (workspaces: ProjectWorkspaces) => ProjectWorkspaces,
+  update: (workspaces: ProjectWorkspaces) => ProjectWorkspaces
 ): void => {
   const projectId = activeProjectId();
   setWorkspacesByProject((prev) => {
@@ -76,7 +96,9 @@ const projectWorkspaces = createMemo(() => {
 
 const missions = createMemo(() => projectWorkspaces().missions);
 const archivedMissions = createMemo(() => projectWorkspaces().archived);
-const activeWorkspaceId = createMemo(() => projectWorkspaces().activeWorkspaceId);
+const activeWorkspaceId = createMemo(
+  () => projectWorkspaces().activeWorkspaceId
+);
 
 const activeWorkspace = createMemo<ActiveWorkspace>(() => {
   const id = activeWorkspaceId();
@@ -89,7 +111,9 @@ const activeWorkspace = createMemo<ActiveWorkspace>(() => {
 
 const setActiveWorkspaceId = (workspaceId: string): void => {
   flush(() => {
-    const known = workspaceId === PLAN_WORKSPACE_ID || missions().some((m) => m.id === workspaceId);
+    const known =
+      workspaceId === PLAN_WORKSPACE_ID ||
+      missions().some((m) => m.id === workspaceId);
     if (!known) {
       return;
     }
@@ -106,7 +130,7 @@ const addMission = (mission: Mission): void => {
       ...workspaces,
       missions: [...workspaces.missions, mission],
       activeWorkspaceId: mission.id,
-    })),
+    }))
   );
 };
 
@@ -125,7 +149,7 @@ const archiveMission = (missionId: string): void => {
             ? PLAN_WORKSPACE_ID
             : workspaces.activeWorkspaceId,
       };
-    }),
+    })
   );
 };
 
@@ -135,12 +159,47 @@ const resetWorkspaces = (): void => {
   });
 };
 
+const activeContextKey = () => `${activeProjectId()}:${activeWorkspaceId()}`;
+
+const activeWorkspaceByProject = createMemo((): Record<string, string> => {
+  const result: Record<string, string> = {};
+  for (const [projectId, state] of Object.entries(workspacesByProject())) {
+    result[projectId] = state.activeWorkspaceId;
+  }
+  return result;
+});
+
+const hydrateActiveWorkspaces = (map: Record<string, string>): void => {
+  flush(() => {
+    setWorkspacesByProject((prev) => {
+      const next = { ...prev };
+      for (const [projectId, workspaceId] of Object.entries(map)) {
+        if (typeof workspaceId !== "string") {
+          continue;
+        }
+        const workspaces = next[projectId] ?? createProjectWorkspaces();
+        const exists =
+          workspaceId === PLAN_WORKSPACE_ID ||
+          workspaces.missions.some((m) => m.id === workspaceId);
+        next[projectId] = {
+          ...workspaces,
+          activeWorkspaceId: exists ? workspaceId : PLAN_WORKSPACE_ID,
+        };
+      }
+      return next;
+    });
+  });
+};
+
 export {
+  activeContextKey,
   activeWorkspace,
+  activeWorkspaceByProject,
   activeWorkspaceId,
   addMission,
   archivedMissions,
   archiveMission,
+  hydrateActiveWorkspaces,
   missions,
   resetWorkspaces,
   setActiveWorkspaceId,

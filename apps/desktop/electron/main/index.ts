@@ -9,7 +9,7 @@ const createWindow = (): void => {
     height: 900,
     minWidth: 960,
     minHeight: 600,
-    show: false,
+    show: true,
     backgroundColor: "#141416",
     autoHideMenuBar: true,
     webPreferences: {
@@ -32,7 +32,9 @@ const createWindow = (): void => {
   if (is.dev && process.env["ELECTRON_RENDERER_URL"]) {
     mainWindow.loadURL(process.env["ELECTRON_RENDERER_URL"]);
   } else {
-    mainWindow.loadFile(path.join(import.meta.dirname, "../renderer/index.html"));
+    mainWindow.loadFile(
+      path.join(import.meta.dirname, "../renderer/index.html")
+    );
   }
 };
 
@@ -42,17 +44,25 @@ app.on("window-all-closed", () => {
   }
 });
 
-await app.whenReady();
-electronApp.setAppUserModelId("dev.sakti.code");
+// Do not use top-level `await app.whenReady()` here: in an ESM main process,
+// top-level await suspends module evaluation before Electron's
+// module-load-complete signal, so whenReady never resolves and no window
+// ever opens. Same deadlock with plain CJS wrappers; async callback is safe.
+const main = async (): Promise<void> => {
+  await app.whenReady();
+  electronApp.setAppUserModelId("dev.sakti.code");
 
-app.on("browser-window-created", (_, window) => {
-  optimizer.watchWindowShortcuts(window);
-});
+  app.on("browser-window-created", (_, window) => {
+    optimizer.watchWindowShortcuts(window);
+  });
 
-createWindow();
+  createWindow();
 
-app.on("activate", () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-  }
-});
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+};
+
+void main();

@@ -161,6 +161,13 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
+    "ui-sdk": {
+      "commit": "0bb3e628d3175bd6a6b41bdadb85ea48f01486dc",
+      "computedHash": "1528778f4a86bf0550a44ccb18d69b2ecbbaef0f6ca528e5a23bbd77f2a7c87e",
+      "skillPath": "packages/core/skills/ui-sdk/SKILL.md",
+      "source": "vercel-labs/ui",
+      "sourceType": "github"
+    },
     "ultracite": {
       "commit": "f20c7465f610bd6eaa1cc77451ac34ef6ad2d61c",
       "computedHash": "30a634141d0b85e8d149811e80c98e045d28ddbd132217f38f461c6aaacf2951",

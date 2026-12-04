@@ -17,7 +17,10 @@ Sakti Code is a desktop coding agent built from scratch with **Electron** and **
 - **Stack**: Electron + SolidJS v2 (latest 2.x).
 - **Toolchain**: Use **Vite+ (`vp`)** with `pnpm` (`vp check`, `vp check --fix`, `vp run ...`) for linting, formatting, and task execution.
 - **Folder Structure (DDD)**: Organize app code by domain (`src/domains/<domain>/` with colocated `components/`, `stores/`, `lib/`, and `__tests__/`), keeping cross-domain primitives in `src/shared/`.
+- **Imports**: Use the `~/` tsconfig path alias (`~/domains/...`, `~/shared/...`) for cross-domain and `src/shared/` imports; use relative paths only for adjacent/same-domain files when closer.
 - **Testing**: Colocate tests in `__tests__/` directories right next to the code they test (e.g., `src/__tests__/app.test.tsx`, `src/domains/<domain>/__tests__/*.test.ts(x)`).
+- **Visual Verification**: Use `orca-cli` (embedded browser) or `orca-computer-use` (native Electron window) to inspect and verify UI/CSS changes directly instead of guessing.
+- **ui-sdk**: Before using `ui-sdk`, follow the `ui-sdk` skill if it's installed, and read `node_modules/@ui-sdk/solid/docs/llms.txt`. To build a new component, also search `node_modules/@ui-sdk/solid/docs/core.md` by heading, and read `rendering.md` next to it.
 
 ## Orchestration Routing Rules
 

@@ -1,8 +1,12 @@
 import { flush } from "solid-js";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { setActiveProjectId } from "../../project/stores/project-store";
-import { missions, setActiveWorkspaceId } from "../../workspace/stores/workspace-store";
+import { setActiveProjectId } from "~/domains/project/stores/project-store";
+import {
+  missions,
+  setActiveWorkspaceId,
+} from "~/domains/workspace/stores/workspace-store";
+
 import {
   activateTab,
   activeTabId,
@@ -23,7 +27,9 @@ describe("tabs store", () => {
   });
 
   it("starts every workspace with Chat as the pinned first tab", () => {
-    expect(tabs()).toStrictEqual([{ id: CHAT_TAB_ID, title: "Chat", pinned: true }]);
+    expect(tabs()).toStrictEqual([
+      { id: CHAT_TAB_ID, title: "Chat", pinned: true },
+    ]);
     expect(activeTabId()).toBe(CHAT_TAB_ID);
   });
 
@@ -37,7 +43,10 @@ describe("tabs store", () => {
   it("opens a tab and activates it", () => {
     openTab("session.ts");
 
-    expect(tabs().map((tab) => tab.title)).toStrictEqual(["Chat", "session.ts"]);
+    expect(tabs().map((tab) => tab.title)).toStrictEqual([
+      "Chat",
+      "session.ts",
+    ]);
     expect(activeTabId()).toBe(tabs()[1].id);
   });
 
@@ -77,7 +86,10 @@ describe("tabs store", () => {
 
     closeTab(app.id);
 
-    expect(tabs().map((tab) => tab.title)).toStrictEqual(["Chat", "session.ts"]);
+    expect(tabs().map((tab) => tab.title)).toStrictEqual([
+      "Chat",
+      "session.ts",
+    ]);
     expect(activeTabId()).toBe(session.id);
   });
 
@@ -102,7 +114,10 @@ describe("tabs store", () => {
     expect(activeTabId()).toBe(CHAT_TAB_ID);
 
     openTab("mission-brief.md");
-    expect(tabs().map((tab) => tab.title)).toStrictEqual(["Chat", "mission-brief.md"]);
+    expect(tabs().map((tab) => tab.title)).toStrictEqual([
+      "Chat",
+      "mission-brief.md",
+    ]);
   });
 
   it("restores each workspace's tabs and active tab when switching back", () => {
@@ -117,12 +132,18 @@ describe("tabs store", () => {
 
     setActiveWorkspaceId("plan");
     flush();
-    expect(tabs().map((tab) => tab.id)).toStrictEqual([CHAT_TAB_ID, planSessionTab.id]);
+    expect(tabs().map((tab) => tab.id)).toStrictEqual([
+      CHAT_TAB_ID,
+      planSessionTab.id,
+    ]);
     expect(activeTabId()).toBe(planSessionTab.id);
 
     setActiveWorkspaceId(mission.id);
     flush();
-    expect(tabs().map((tab) => tab.id)).toStrictEqual([CHAT_TAB_ID, missionTab.id]);
+    expect(tabs().map((tab) => tab.id)).toStrictEqual([
+      CHAT_TAB_ID,
+      missionTab.id,
+    ]);
     expect(activeTabId()).toBe(missionTab.id);
   });
 
@@ -136,6 +157,9 @@ describe("tabs store", () => {
 
     setActiveProjectId("sakti-code");
     flush();
-    expect(tabs().map((tab) => tab.title)).toStrictEqual(["Chat", "sakti-file.ts"]);
+    expect(tabs().map((tab) => tab.title)).toStrictEqual([
+      "Chat",
+      "sakti-file.ts",
+    ]);
   });
 });

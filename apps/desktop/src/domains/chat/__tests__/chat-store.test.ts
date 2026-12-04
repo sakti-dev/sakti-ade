@@ -1,12 +1,13 @@
 import { flush } from "solid-js";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { setActiveProjectId } from "../../project/stores/project-store";
+import { setActiveProjectId } from "~/domains/project/stores/project-store";
 import {
   PLAN_WORKSPACE_ID,
   missions,
   setActiveWorkspaceId,
-} from "../../workspace/stores/workspace-store";
+} from "~/domains/workspace/stores/workspace-store";
+
 import { resetChat, sendMessage, thread } from "../stores/chat-store";
 
 describe("chat store", () => {
@@ -72,7 +73,9 @@ describe("chat store", () => {
 
     const otherProjectThread = thread();
     expect(
-      otherProjectThread.some((message) => message.content === "Only in sakti-code"),
+      otherProjectThread.some(
+        (message) => message.content === "Only in sakti-code"
+      )
     ).toBeFalsy();
   });
 });

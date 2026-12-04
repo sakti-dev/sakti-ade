@@ -1,10 +1,15 @@
 import { fireEvent, render, screen } from "@solidjs/testing-library";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { setActiveProjectId } from "../../project/stores/project-store";
+import { setActiveProjectId } from "~/domains/project/stores/project-store";
+
 import { ArchivedMissions } from "../components/archived-missions";
 import { WorkspaceSidebar } from "../components/workspace-sidebar";
-import { activeWorkspaceId, PLAN_WORKSPACE_ID, resetWorkspaces } from "../stores/workspace-store";
+import {
+  activeWorkspaceId,
+  PLAN_WORKSPACE_ID,
+  resetWorkspaces,
+} from "../stores/workspace-store";
 
 describe(WorkspaceSidebar, () => {
   beforeEach(() => {
@@ -12,20 +17,20 @@ describe(WorkspaceSidebar, () => {
     setActiveProjectId("sakti-code");
   });
 
-  it("renders the pinned Plan entry with the main branch badge, active by default", () => {
+  it("renders the pinned Plan entry, active by default", () => {
     render(() => <WorkspaceSidebar />);
 
     const plan = screen.getByRole("button", { name: /Plan/u });
     expect(plan.getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByText("main")).toBeTruthy();
   });
 
   it("lists active Missions below Plan with name, goal, and branch", () => {
     render(() => <WorkspaceSidebar />);
 
-    expect(screen.getByRole("button", { name: /^Simplify session store/u })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /^Simplify session store/u })
+    ).toBeTruthy();
     expect(screen.getByText("wt/session-store")).toBeTruthy();
-    expect(screen.getByText(/Remove nested tab state/u)).toBeTruthy();
   });
 
   it("switches the active workspace when clicking Plan or a Mission", async () => {
@@ -71,20 +76,33 @@ describe(ArchivedMissions, () => {
     expect(screen.getByText("wt/tailwind-v4")).toBeTruthy();
   });
 
-  it("moves an archived mission out of Missions via its archive action", async () => {
-    render(() => (
-      <>
-        <WorkspaceSidebar />
-        <ArchivedMissions />
-      </>
-    ));
+  it("shows a mission popover on hover and hides it on mouse leave", async () => {
+    render(() => <WorkspaceSidebar />);
 
-    await fireEvent.click(screen.getByRole("button", { name: "Archive Solid v2 migration" }));
+    const missionBtn = screen.getByRole("button", {
+      name: /Solid v2 migration/u,
+    });
+    await fireEvent.mouseEnter(missionBtn);
 
-    expect(screen.queryByRole("button", { name: /Solid v2 migration/u })).toBeNull();
-    expect(screen.getByRole("button", { name: /Archived \(2\)/u })).toBeTruthy();
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip.textContent).toContain("Solid v2 migration");
+    expect(tooltip.textContent).toContain("wt/solid-v2");
 
-    await fireEvent.click(screen.getByRole("button", { name: /Archived \(2\)/u }));
-    expect(screen.getByText("Solid v2 migration")).toBeTruthy();
+    await fireEvent.mouseLeave(missionBtn);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("groups missions by kanban status, hides empty categories, and toggles accordions", async () => {
+    render(() => <WorkspaceSidebar />);
+
+    expect(screen.getByRole("button", { name: /In Progress/u })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /In Review/u })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Todo/u })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Done/u })).toBeNull();
+
+    await fireEvent.click(screen.getByRole("button", { name: /In Progress/u }));
+    expect(
+      screen.queryByRole("button", { name: /Simplify session store/u })
+    ).toBeNull();
   });
 });

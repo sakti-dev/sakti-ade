@@ -18,7 +18,9 @@ describe(App, () => {
     expect(screen.getByRole("textbox", { name: "Chat input" })).toBeTruthy();
     expect(screen.getByRole("complementary", { name: "Sidebar" })).toBeTruthy();
     expect(screen.getByRole("main")).toBeTruthy();
-    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeTruthy();
+    expect(
+      screen.getByRole("complementary", { name: "Inspector" })
+    ).toBeTruthy();
   });
 
   it("collapses and expands the left sidebar via its panel toggle", async () => {
@@ -49,11 +51,15 @@ describe(App, () => {
     expect(rightToggle.getAttribute("aria-expanded")).toBe("true");
 
     await fireEvent.click(rightToggle);
-    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    expect(
+      screen.queryByRole("complementary", { name: "Inspector" })
+    ).toBeNull();
     expect(rightToggle.getAttribute("aria-expanded")).toBe("false");
 
     await fireEvent.click(rightToggle);
-    expect(screen.getByRole("complementary", { name: "Inspector" })).toBeTruthy();
+    expect(
+      screen.getByRole("complementary", { name: "Inspector" })
+    ).toBeTruthy();
     expect(rightToggle.getAttribute("aria-expanded")).toBe("true");
   });
 
@@ -79,13 +85,15 @@ describe(App, () => {
     await fireEvent.click(
       within(screen.getByLabelText("Inspector")).getByRole("tab", {
         name: "Context",
-      }),
+      })
     );
     const context = screen.getByLabelText("Context");
     expect(within(context).getByLabelText("Standard Memory")).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    await fireEvent.click(screen.getByRole("radio", { name: "Observational Memory" }));
+    await fireEvent.click(
+      screen.getByRole("radio", { name: "Observational Memory" })
+    );
 
     expect(within(context).getByLabelText("Observational Memory")).toBeTruthy();
     expect(within(context).getByText("OBSERVATIONS")).toBeTruthy();

@@ -1,7 +1,6 @@
 import { createMemo, createSignal, flush } from "solid-js";
 
-import { activeProjectId } from "../../project/stores/project-store";
-import { activeWorkspaceId } from "../../workspace/stores/workspace-store";
+import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 
 export type ChatRole = "user" | "agent";
 
@@ -26,10 +25,12 @@ const EXAMPLE_THREAD: ChatMessage[] = [
   },
 ];
 
-const [threadsByScope, setThreadsByScope] = createSignal<Record<string, ChatMessage[]>>({});
+const [threadsByScope, setThreadsByScope] = createSignal<
+  Record<string, ChatMessage[]>
+>({});
 const [nextMessageNumber, setNextMessageNumber] = createSignal(1);
 
-const scopeKey = createMemo(() => `${activeProjectId()}:${activeWorkspaceId()}`);
+const scopeKey = createMemo(() => activeContextKey());
 
 const thread = createMemo(() => threadsByScope()[scopeKey()] ?? EXAMPLE_THREAD);
 
@@ -60,4 +61,17 @@ const resetChat = (): void => {
   });
 };
 
-export { resetChat, sendMessage, thread };
+const lastUserMessageForWorkspace = (
+  workspaceId: string
+): string | undefined => {
+  const key = `${workspaceId}`;
+  const messages = threadsByScope()[key] ?? EXAMPLE_THREAD;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") {
+      return messages[i]?.content;
+    }
+  }
+  return undefined;
+};
+
+export { lastUserMessageForWorkspace, resetChat, sendMessage, thread };

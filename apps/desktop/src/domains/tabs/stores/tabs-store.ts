@@ -1,7 +1,6 @@
 import { createMemo, createSignal, flush } from "solid-js";
 
-import { activeProjectId } from "../../project/stores/project-store";
-import { activeWorkspaceId } from "../../workspace/stores/workspace-store";
+import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 
 export const CHAT_TAB_ID = "chat";
 
@@ -11,7 +10,7 @@ export interface Tab {
   pinned: boolean;
 }
 
-interface WorkspaceTabsState {
+export interface WorkspaceTabsState {
   tabs: Tab[];
   activeTabId: string;
 }
@@ -25,14 +24,19 @@ const createDefaultState = (): WorkspaceTabsState => ({
 
 const defaultState = () => createDefaultState();
 
-const [tabsByScope, setTabsByScope] = createSignal<Record<string, WorkspaceTabsState>>({});
+const [tabsByScope, setTabsByScope] = createSignal<
+  Record<string, WorkspaceTabsState>
+>({});
 const [nextTabNumber, setNextTabNumber] = createSignal(1);
 
-const scopeKey = createMemo(() => `${activeProjectId()}:${activeWorkspaceId()}`);
+const scopeKey = createMemo(() => activeContextKey());
 
-const scopeState = (key: string): WorkspaceTabsState => tabsByScope()[key] ?? defaultState();
+const scopeState = (key: string): WorkspaceTabsState =>
+  tabsByScope()[key] ?? defaultState();
 
-const updateScope = (update: (state: WorkspaceTabsState) => WorkspaceTabsState): void => {
+const updateScope = (
+  update: (state: WorkspaceTabsState) => WorkspaceTabsState
+): void => {
   const key = scopeKey();
   setTabsByScope((prev) => {
     const current = prev[key] ?? defaultState();
@@ -93,7 +97,7 @@ const activateTab = (tabId: string): void => {
         return state;
       }
       return { ...state, activeTabId: tabId };
-    }),
+    })
   );
 };
 
@@ -110,9 +114,10 @@ const closeTab = (tabId: string): void => {
       const fallback = remaining[index - 1] ?? remaining.at(-1);
       return {
         tabs: remaining,
-        activeTabId: state.activeTabId === tabId ? fallback.id : state.activeTabId,
+        activeTabId:
+          state.activeTabId === tabId ? fallback.id : state.activeTabId,
       };
-    }),
+    })
   );
 };
 
@@ -123,13 +128,32 @@ const resetTabs = (): void => {
   });
 };
 
+const hydrateTabsState = (
+  storedTabs: Record<string, WorkspaceTabsState>,
+  storedNextTabNumber?: number
+): void => {
+  flush(() => {
+    setTabsByScope(storedTabs);
+    if (
+      typeof storedNextTabNumber === "number" &&
+      Number.isFinite(storedNextTabNumber) &&
+      storedNextTabNumber >= 1
+    ) {
+      setNextTabNumber(storedNextTabNumber);
+    }
+  });
+};
+
 export {
   activateTab,
   activeTabId,
   closeTab,
   fileTabFileName,
+  hydrateTabsState,
+  nextTabNumber,
   openFileTab,
   openTab,
   resetTabs,
   tabs,
+  tabsByScope,
 };
