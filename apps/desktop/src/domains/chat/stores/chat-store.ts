@@ -1,7 +1,10 @@
 import type { ServerEvent, TurnSummaryDto, WorkspaceStatus } from "@sakti-code/server";
 import { createMemo, createSignal, flush } from "solid-js";
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
+import { createLogger } from "~/shared/lib/logger";
 import type { WsClient } from "~/shared/lib/ws-client";
+
+const chatLogger = createLogger({ domain: "CHAT", module: "chat-store" });
 import type { Turn, UIMessage } from "../types";
 import { createSessionStore } from "./session-store";
 
@@ -70,7 +73,7 @@ const setDraft = (workspaceId: string, text: string): void => {
 
 const handleServerEvent = (event: ServerEvent): void => {
   if (event.type === "server.error") {
-    console.error("[chat-store] server.error:", event.message);
+    chatLogger.error("server_error", event.message, { workspaceId: event.workspaceId });
     return;
   }
 
@@ -210,7 +213,7 @@ const fetchTurnsPage = async (
   try {
     const res = await fetch(url.toString());
     if (!res.ok) {
-      console.warn("[chat-store] fetchTurnsPage failed:", workspaceId, res.status);
+      chatLogger.warn("fetch_turns_failed", { status: res.status, workspaceId });
       return { turns: [], nextBeforeSeq: null };
     }
     const data = (await res.json()) as {
@@ -220,13 +223,13 @@ const fetchTurnsPage = async (
     const mapped = (data.turns ?? []).map((t) =>
       "userText" in t ? turnSummaryDtoToTurn(t) : t,
     );
-    console.info("[chat-store] fetchTurnsPage:", workspaceId, "status:", res.status, "count:", mapped.length);
+    chatLogger.info("fetch_turns", { count: mapped.length, status: res.status, workspaceId });
     return {
       turns: mapped,
       nextBeforeSeq: data.nextBeforeSeq ?? null,
     };
   } catch (error) {
-    console.error("[chat-store] fetchTurnsPage error:", error);
+    chatLogger.error("fetch_turns_error", error, { workspaceId });
     return { turns: [], nextBeforeSeq: null };
   }
 };

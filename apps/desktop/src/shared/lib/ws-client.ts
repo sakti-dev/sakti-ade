@@ -1,4 +1,7 @@
 import type { ClientCommand, ServerEvent } from "@sakti-code/server";
+import { createLogger } from "./logger";
+
+const wsLogger = createLogger({ domain: "WS", module: "ws-client" });
 
 export type WsConnectionState = "disconnected" | "connecting" | "connected";
 
@@ -86,10 +89,10 @@ export function createWsClient(options: WsClientOptions): WsClient {
 
   const send = (command: ClientCommand): boolean => {
     if (!socket || socket.readyState !== WS.OPEN) {
-      console.warn("[ws] drop send (not open):", command.type);
+      wsLogger.warn("drop_send_not_open", { commandType: command.type });
       return false;
     }
-    console.info("[ws] send:", command.type);
+    wsLogger.debug("send", { commandType: command.type });
     socket.send(JSON.stringify(command));
     return true;
   };
@@ -103,12 +106,12 @@ export function createWsClient(options: WsClientOptions): WsClient {
     setState("connecting");
 
     const url = buildWsUrl();
-    console.info("[ws] connecting:", url);
+    wsLogger.info("connecting", { url });
     const ws = new WS(url);
     socket = ws;
 
     ws.addEventListener("open", () => {
-      console.info("[ws] open");
+      wsLogger.info("open");
       reconnectAttempt = 0;
       setState("connected");
       if (activeWorkspaceId) {
@@ -119,7 +122,7 @@ export function createWsClient(options: WsClientOptions): WsClient {
     ws.addEventListener("message", (msgEvent) => {
       try {
         const parsed = JSON.parse(String(msgEvent.data)) as ServerEvent;
-        console.info("[ws] recv:", parsed.type);
+        wsLogger.debug("recv", { eventType: parsed.type });
         if (
           "workspaceId" in parsed &&
           typeof parsed.workspaceId === "string" &&

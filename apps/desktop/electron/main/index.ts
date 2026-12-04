@@ -6,12 +6,15 @@ import { electronApp, is, optimizer } from "@electron-toolkit/utils";
 import { BrowserWindow, app, shell } from "electron";
 import { startRuntimeAsync } from "@sakti-code/server";
 
-const logFilePath = path.resolve(import.meta.dirname, "../../../../.logs/desktop-dev.log");
-const writeDevLog = (level: string, ...args: unknown[]): void => {
+const logsDir = path.resolve(import.meta.dirname, "../../../../.logs");
+const serverLogPath = path.join(logsDir, "server.log");
+const uiLogPath = path.join(logsDir, "ui.log");
+
+const appendLog = (filePath: string, level: string, ...args: unknown[]): void => {
   try {
-    fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+    fs.mkdirSync(logsDir, { recursive: true });
     const line = `[${new Date().toISOString()}] [${level}] ${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}\n`;
-    fs.appendFileSync(logFilePath, line);
+    fs.appendFileSync(filePath, line);
   } catch {
     // ignore logging errors
   }
@@ -20,11 +23,11 @@ const writeDevLog = (level: string, ...args: unknown[]): void => {
 const origLog = console.log.bind(console);
 const origErr = console.error.bind(console);
 console.log = (...args: unknown[]) => {
-  writeDevLog("main:log", ...args);
+  appendLog(serverLogPath, "info", ...args);
   origLog(...args);
 };
 console.error = (...args: unknown[]) => {
-  writeDevLog("main:err", ...args);
+  appendLog(serverLogPath, "error", ...args);
   origErr(...args);
 };
 
@@ -53,7 +56,7 @@ const createWindow = (args: readonly string[]): void => {
   });
 
   mainWindow.webContents.on("console-message", (_event, level, message) => {
-    writeDevLog(`renderer:${level}`, message);
+    appendLog(uiLogPath, `renderer:${level}`, message);
   });
 
   mainWindow.on("ready-to-show", () => {
