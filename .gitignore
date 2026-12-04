@@ -1,5 +1,5 @@
-.gemini/
-.agents/skills
+.gemini/*
+!.gemini/skills
 .impeccable/config.local.json
 .impeccable/mocks/
 .impeccable/questions/
