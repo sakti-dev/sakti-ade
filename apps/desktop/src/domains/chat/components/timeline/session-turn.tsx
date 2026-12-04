@@ -90,10 +90,6 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
     (endedAt, prevEndedAt) => {
       if (endedAt !== null && prevEndedAt === null) {
         setExpanded(false);
-        const tid = turn().turnId;
-        if (tid) {
-          actions.evictIntermediates(tid);
-        }
       }
     },
     { defer: true },
@@ -109,13 +105,6 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
       msgCount: turn().intermediates.length + (turn().summary ? 1 : 0),
     });
     setExpanded(!wasExpanded);
-    if (tid) {
-      if (!wasExpanded) {
-        void actions.loadIntermediates(tid, []);
-      } else {
-        actions.evictIntermediates(tid);
-      }
-    }
   };
 
   // Re-measure the virtual list when this turn's message count changes

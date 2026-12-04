@@ -1,5 +1,8 @@
+import { fireEvent, render } from "@solidjs/testing-library";
 import type { ServerEvent } from "@sakti-code/server";
+import { flush } from "solid-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { SessionTurn } from "../components/timeline/session-turn";
 import {
   activeSessionStore,
   connectChatRuntime,
@@ -129,5 +132,68 @@ describe("chat-store runtime & active-only RAM", () => {
 
     setDraft("ws-a", "");
     expect(getDraft("ws-a")).toBe("");
+  });
+
+  it("renders persisted thinking and tool_call blocks inside SessionTurn when expanded", async () => {
+    const mock = createMockWsClient();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        json: async () => ({
+          nextBeforeSeq: null,
+          turns: [
+            {
+              blocks: [
+                {
+                  id: "b1",
+                  kind: "text",
+                  payload: { kind: "text", text: "list files in this repo" },
+                  seq: 52,
+                  status: "settled",
+                },
+                {
+                  id: "b2",
+                  kind: "thinking",
+                  payload: { kind: "thinking", text: "The user wants files listed." },
+                  seq: 53,
+                  status: "streaming",
+                },
+                {
+                  id: "b3",
+                  kind: "tool_call",
+                  payload: {
+                    kind: "tool_call",
+                    status: "pending",
+                    title: "bash: ls /home/eekrain/CODE/sakti-code-new",
+                    toolCallId: "tc-1",
+                    toolKind: "other",
+                  },
+                  seq: 54,
+                  status: "streaming",
+                },
+              ],
+              id: "turn-51",
+              seq: 51,
+              status: "interrupted",
+              userText: "list files in this repo",
+            },
+          ],
+        }),
+        ok: true,
+      }),
+    );
+
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+    await switchWorkspace("ws-db");
+
+    const { container, getByText } = render(() =>
+      SessionTurn({ sessionId: "ws-db", turn: () => activeSessionStore.store.turns[0]! }),
+    );
+
+    fireEvent.click(getByText(/Interrupted after/));
+    flush();
+
+    expect(container.querySelector('[data-component="timeline-renderer"]')?.children.length).toBeGreaterThan(0);
+    vi.unstubAllGlobals();
   });
 });
