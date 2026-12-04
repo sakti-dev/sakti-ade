@@ -11,7 +11,7 @@ import {
 import type { VirtualListItem } from "../lib/create-virtual-list";
 import { createVirtualList } from "../lib/create-virtual-list";
 import type { Turn } from "../types";
-import { Markdown } from "./markdown";
+import { SessionTurn } from "./timeline/session-turn";
 
 export interface MessageTimelineProps {
   class?: string;
@@ -126,22 +126,12 @@ export const MessageTimeline: Component<MessageTimelineProps> = (props) => {
                     {(i) => (
                       <Show when={props.turns()[i().index]}>
                         {(turn) => (
-                          <div class="space-y-3" data-turn-id={turn().id}>
-                            <Show when={turn().userMessage}>
-                              {(userMsg) => (
-                                <div class="rounded-lg bg-zinc-800/60 px-3 py-2 text-sm text-zinc-100">
-                                  {userMsg().content}
-                                </div>
-                              )}
-                            </Show>
-                            <Show when={turn().summary}>
-                              {(summary) => (
-                                <Markdown
-                                  isStreaming={summary().isStreaming}
-                                  text={summary().content}
-                                />
-                              )}
-                            </Show>
+                          <div data-turn-id={turn().id}>
+                            <SessionTurn
+                              onHeightChanged={virtual.bumpMeasure}
+                              sessionId={props.sessionId}
+                              turn={turn}
+                            />
                           </div>
                         )}
                       </Show>
