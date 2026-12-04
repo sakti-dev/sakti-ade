@@ -340,6 +340,7 @@ export class ChatHub extends Context.Service<
             {
               onFailure: (error: ChatHubError | AcpConnectionError) =>
                 Effect.gen(function* () {
+                  connections.delete(workspaceId);
                   yield* broadcast({
                     type: "server.error",
                     workspaceId,
