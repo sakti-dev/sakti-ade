@@ -4,6 +4,7 @@ import { createSignal, Show } from "solid-js";
 import type { ParentProps } from "solid-js";
 
 import { TopRightQueues } from "./domains/chat/components/top-right-queues";
+import { ChatProvider } from "./domains/chat/stores/chat-context";
 import { switchWorkspace } from "./domains/chat/stores/chat-store";
 import { Inspector } from "./domains/inspector/components/inspector";
 import { ProjectDock } from "./domains/project/components/project-dock";
@@ -120,19 +121,21 @@ const Router = createRouter({
 
 export const App = () => (
   <SessionProvider>
-    <Layout>
-      <Router />
-    </Layout>
-    <TopRightQueues
-      onOpenMission={(workspaceId) => {
-        void switchWorkspace(workspaceId);
-      }}
-      onPermissionReply={(_perm, _optionId) => {
-        // Wired to active WsClient permission.reply when runtime is connected
-      }}
-      onResumeAll={async (missions) => {
-        await Promise.all(missions.map((m) => switchWorkspace(m.workspaceId)));
-      }}
-    />
+    <ChatProvider>
+      <Layout>
+        <Router />
+      </Layout>
+      <TopRightQueues
+        onOpenMission={(workspaceId) => {
+          void switchWorkspace(workspaceId);
+        }}
+        onPermissionReply={(_perm, _optionId) => {
+          // Wired to active WsClient permission.reply when runtime is connected
+        }}
+        onResumeAll={async (missions) => {
+          await Promise.all(missions.map((m) => switchWorkspace(m.workspaceId)));
+        }}
+      />
+    </ChatProvider>
   </SessionProvider>
 );

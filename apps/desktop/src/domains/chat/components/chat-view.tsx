@@ -6,45 +6,17 @@ import {
   DEFAULT_PROFILES,
   setActiveProfileId,
 } from "~/domains/settings/stores/settings-store";
+import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import { cn } from "~/shared/lib/cn";
 import { Popover, PopoverContent } from "~/shared/ui/popover";
 
-import { sendMessage, thread } from "../stores/chat-store";
-import type { ChatMessage } from "../stores/chat-store";
-
-const UserMessage = (props: { message: ChatMessage }) => (
-  <div class="border-border bg-secondary text-foreground max-w-[78%] self-end rounded-[10px] border px-3.5 py-2.5 text-[13.5px] leading-relaxed">
-    {props.message.content}
-  </div>
-);
-
-const AgentMessage = (props: { message: ChatMessage }) => (
-  <div class="flex flex-col gap-2.5">
-    <div class="text-foreground text-[13.5px] leading-[1.65]">
-      {props.message.content}
-    </div>
-  </div>
-);
-
-const MessageList = () => (
-  <div
-    aria-label="Chat"
-    class="min-h-0 flex-1 overflow-y-auto px-6 py-7"
-    role="log"
-  >
-    <div class="mx-auto flex max-w-[720px] flex-col gap-6">
-      <For each={thread()}>
-        {(message) =>
-          message.role === "user" ? (
-            <UserMessage message={message} />
-          ) : (
-            <AgentMessage message={message} />
-          )
-        }
-      </For>
-    </div>
-  </div>
-);
+import {
+  activeSessionStore,
+  getDraft,
+  sendMessage,
+  setDraft as persistDraft,
+} from "../stores/chat-store";
+import { MessageTimeline } from "./message-timeline";
 
 const ProfileSelector = () => {
   const [open, setOpen] = createSignal(false);
@@ -115,7 +87,12 @@ const ProfileSelector = () => {
 };
 
 const Composer = () => {
-  const [draft, setDraft] = createSignal("");
+  const [draft, setDraft] = createSignal(getDraft(activeContextKey()));
+
+  const updateDraft = (value: string): void => {
+    setDraft(value);
+    persistDraft(activeContextKey(), value);
+  };
 
   const canSend = () => draft().trim().length > 0;
 
@@ -124,7 +101,7 @@ const Composer = () => {
       return;
     }
     sendMessage(draft());
-    setDraft("");
+    updateDraft("");
   };
 
   const handleKeyDown = (event: KeyboardEvent): void => {
@@ -140,7 +117,7 @@ const Composer = () => {
         <textarea
           aria-label="Chat input"
           class="text-foreground placeholder:text-muted-foreground max-h-[140px] min-h-[22px] w-full resize-none border-none bg-transparent text-[13.5px] outline-none"
-          onInput={(event) => setDraft(event.currentTarget.value)}
+          onInput={(event) => updateDraft(event.currentTarget.value)}
           onKeyDown={handleKeyDown}
           placeholder="Ask anything, @ to mention files, / for commands"
           rows="1"
@@ -176,7 +153,11 @@ const Composer = () => {
 
 export const ChatView = () => (
   <div class="flex h-full min-h-0 flex-col">
-    <MessageList />
+    <MessageTimeline
+      class="min-h-0 flex-1 px-6 py-7"
+      sessionId={activeContextKey()}
+      turns={() => activeSessionStore.store.turns}
+    />
     <Composer />
   </div>
 );

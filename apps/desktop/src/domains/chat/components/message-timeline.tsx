@@ -56,9 +56,11 @@ export const MessageTimeline: Component<MessageTimelineProps> = (props) => {
       const updateWidth = () => setContainerWidth(el.clientWidth);
       updateWidth();
 
-      const widthObserver = new ResizeObserver(updateWidth);
-      widthObserver.observe(el);
-      onCleanup(() => widthObserver.disconnect());
+      if (typeof ResizeObserver !== "undefined") {
+        const widthObserver = new ResizeObserver(updateWidth);
+        widthObserver.observe(el);
+        onCleanup(() => widthObserver.disconnect());
+      }
 
       if (props.turns().length > 0) {
         virtual.scrollToBottom();
@@ -76,6 +78,7 @@ export const MessageTimeline: Component<MessageTimelineProps> = (props) => {
 
   return (
     <div
+      aria-label="Chat"
       aria-live="polite"
       class={`flex-1 overflow-y-auto ${props.class ?? ""}`.trim()}
       ref={virtual.setScrollElement}

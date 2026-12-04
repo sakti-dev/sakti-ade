@@ -5,6 +5,11 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { ChatView } from "../components/chat-view";
 import { resetChat } from "../stores/chat-store";
 
+Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+  configurable: true,
+  value: 600,
+});
+
 const getLog = () => screen.getByRole("log", { name: "Chat" });
 
 describe(ChatView, () => {
@@ -13,10 +18,10 @@ describe(ChatView, () => {
     flush();
   });
 
-  it("renders the example conversation thread", () => {
+  it("renders the empty timeline state initially", () => {
     render(() => <ChatView />);
 
-    expect(getLog().textContent).toContain("Simplify the session store");
+    expect(getLog().textContent).toContain("No messages yet. Start a conversation!");
   });
 
   it("sends a typed message and clears the input", async () => {
