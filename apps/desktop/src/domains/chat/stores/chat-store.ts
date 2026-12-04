@@ -199,28 +199,36 @@ const fetchTurnsPage = async (
   if (!activeBaseUrl || typeof fetch === "undefined") {
     return { turns: [], nextBeforeSeq: null };
   }
-  const url = new URL(`${activeBaseUrl}/api/workspaces/${workspaceId}/turns`);
+  const url = new URL(`${activeBaseUrl}/workspaces/${encodeURIComponent(workspaceId)}/turns`);
   url.searchParams.set("limit", String(DEFAULT_PAGE_LIMIT));
+  if (activeToken) {
+    url.searchParams.set("token", activeToken);
+  }
   if (beforeSeq !== undefined) {
     url.searchParams.set("beforeSeq", String(beforeSeq));
   }
-  const res = await fetch(url.toString(), {
-    headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : undefined,
-  });
-  if (!res.ok) {
+  try {
+    const res = await fetch(url.toString());
+    if (!res.ok) {
+      console.warn("[chat-store] fetchTurnsPage failed:", workspaceId, res.status);
+      return { turns: [], nextBeforeSeq: null };
+    }
+    const data = (await res.json()) as {
+      turns?: (TurnSummaryDto | Turn)[];
+      nextBeforeSeq?: number | null;
+    };
+    const mapped = (data.turns ?? []).map((t) =>
+      "userText" in t ? turnSummaryDtoToTurn(t) : t,
+    );
+    console.info("[chat-store] fetchTurnsPage:", workspaceId, "status:", res.status, "count:", mapped.length);
+    return {
+      turns: mapped,
+      nextBeforeSeq: data.nextBeforeSeq ?? null,
+    };
+  } catch (error) {
+    console.error("[chat-store] fetchTurnsPage error:", error);
     return { turns: [], nextBeforeSeq: null };
   }
-  const data = (await res.json()) as {
-    turns?: (TurnSummaryDto | Turn)[];
-    nextBeforeSeq?: number | null;
-  };
-  const mapped = (data.turns ?? []).map((t) =>
-    "userText" in t ? turnSummaryDtoToTurn(t) : t,
-  );
-  return {
-    turns: mapped,
-    nextBeforeSeq: data.nextBeforeSeq ?? null,
-  };
 };
 
 const switchWorkspace = async (workspaceId: string): Promise<void> => {

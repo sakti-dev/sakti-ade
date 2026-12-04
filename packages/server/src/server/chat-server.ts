@@ -69,8 +69,16 @@ export const handleHttpRequest = (
 > =>
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
+    if (request.method === "OPTIONS") {
+      return HttpServerResponse.empty({ status: 204 }).pipe(
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+        HttpServerResponse.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type"),
+      );
+    }
     if (!isAuthorized(request, options.token)) {
-      return HttpServerResponse.jsonUnsafe({ error: "unauthorized" }, { status: 401 });
+      return HttpServerResponse.jsonUnsafe({ error: "unauthorized" }, { status: 401 }).pipe(
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+      );
     }
     const url = new URL(request.url, "http://localhost");
 
@@ -98,10 +106,14 @@ export const handleHttpRequest = (
         beforeSeq: query.beforeSeq,
         limit: query.limit,
       });
-      return HttpServerResponse.jsonUnsafe({ turns });
+      return HttpServerResponse.jsonUnsafe({ turns }).pipe(
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+      );
     }
 
-    return HttpServerResponse.text("not found", { status: 404 });
+    return HttpServerResponse.text("not found", { status: 404 }).pipe(
+      HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+    );
   });
 
 export const nodeHttpServerLayer: Layer.Layer<HttpServer.HttpServer, ServeError> =

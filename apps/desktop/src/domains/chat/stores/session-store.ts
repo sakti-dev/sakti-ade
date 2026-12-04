@@ -535,6 +535,7 @@ export function createSessionStore(): SessionStore {
       setStore((s) => {
         s.turns = turns;
       });
+      flush();
       reindexAll();
     },
 
