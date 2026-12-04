@@ -360,4 +360,97 @@ describe("chat-store runtime & active-only RAM", () => {
 
     expect(getByText("harness process exited")).toBeTruthy();
   });
+
+  it("switches blockId cleanly from thinking/tool_call to final text and resolves bash tool title", () => {
+    const mock = createMockWsClient();
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+
+    sendMessage("list files in this repo");
+    mock.emit({
+      seq: 1,
+      timestamp: 1000,
+      turnId: "turn-live-1",
+      type: "turn.ack",
+      userBlockId: "block-user-1",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "block-think-1",
+      payload: { kind: "thinking", text: "Let me list files." },
+      seq: 2,
+      settled: false,
+      turnId: "turn-live-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "block-tool-1",
+      payload: {
+        kind: "tool_call",
+        status: "pending",
+        title: "bash: ls /repo",
+        toolCallId: "tc-live-1",
+        toolKind: "command",
+      },
+      seq: 3,
+      settled: false,
+      turnId: "turn-live-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "block-tool-1",
+      payload: {
+        kind: "tool_call",
+        status: "completed",
+        title: "bash: ls /repo",
+        toolCallId: "tc-live-1",
+        toolKind: "command",
+      },
+      seq: 4,
+      settled: true,
+      turnId: "turn-live-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "block-text-1",
+      payload: { kind: "text", text: "Here is the directory list." },
+      seq: 5,
+      settled: false,
+      turnId: "turn-live-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      seq: 6,
+      status: "completed",
+      timestamp: 5000,
+      turnId: "turn-live-1",
+      type: "turn.end",
+      workspaceId: "sakti-code:plan",
+    });
+    flush();
+
+    const turn = activeSessionStore.store.turns[0];
+    if (!turn) {
+      throw new Error("live turn missing");
+    }
+    expect(turn.summary?.content).toBe("Here is the directory list.");
+    expect(turn.intermediates.length).toBe(1);
+
+    const { container, getByText } = render(() =>
+      SessionTurn({
+        sessionId: "sakti-code:plan",
+        turn: () => activeSessionStore.store.turns[0] ?? turn,
+      })
+    );
+
+    expect(getByText("Here is the directory list.")).toBeTruthy();
+    fireEvent.click(getByText(/Worked for 4s/u));
+    flush();
+    const toolRows = container.querySelectorAll('[data-slot="summary-main"]');
+    expect(toolRows).toHaveLength(1);
+    expect(toolRows[0]?.textContent).toBe("Executed: ls /repo");
+  });
 });

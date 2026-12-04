@@ -1,4 +1,5 @@
 import { createStore, flush, reconcile } from "solid-js";
+
 import type {
   MessagePart,
   OmWindowState,
@@ -56,7 +57,12 @@ export interface SessionStoreData {
 export interface SessionActions {
   addAssistantMessage: (msg: UIMessage) => void;
   addOmMarker: (msgId: string, marker: OmMarkerInput) => void;
-  addToolCall: (msgId: string, toolCallId: string, toolName: string, input: unknown) => void;
+  addToolCall: (
+    msgId: string,
+    toolCallId: string,
+    toolName: string,
+    input: unknown
+  ) => void;
   appendTextToken: (msgId: string, delta: string) => void;
   appendThinkingToken: (msgId: string, delta: string) => void;
   clearCurrentMessage: () => void;
@@ -67,7 +73,7 @@ export interface SessionActions {
     toolCallId: string,
     result: string,
     isError?: boolean,
-    details?: unknown,
+    details?: unknown
   ) => void;
   evictIntermediates: (turnId: string) => void;
   finalizeMessage: (msgId: string, usage?: UIMessage["usage"]) => void;
@@ -87,7 +93,11 @@ export interface SessionActions {
   setPendingTransition: (ask: PendingTransition) => void;
   setRetry: (retry: RetryState | null) => void;
   startTurn: (userMessage: UIMessage | null, startedAt?: number) => void;
-  updateOmMarker: (msgId: string, cycleId: string, updates: Partial<OmMarkerInput>) => void;
+  updateOmMarker: (
+    msgId: string,
+    cycleId: string,
+    updates: Partial<OmMarkerInput>
+  ) => void;
   updateOmStatus: (status: OmWindowState) => void;
   wasLastUserMessage: (text: string) => boolean;
 }
@@ -119,7 +129,12 @@ export function createSessionStore(): SessionStore {
 
   const msgLocation = new Map<string, MsgLocation>();
 
-  function indexMessage(msgId: string, turnIdx: number, msgIdx: number, inSummary: boolean): void {
+  function indexMessage(
+    msgId: string,
+    turnIdx: number,
+    msgIdx: number,
+    inSummary: boolean
+  ): void {
     msgLocation.set(msgId, { inSummary, msgIdx, turnIdx });
   }
 
@@ -143,7 +158,9 @@ export function createSessionStore(): SessionStore {
   function getMsg(loc: MsgLocation): UIMessage | undefined {
     const turn = store.turns[loc.turnIdx];
     if (!turn) return undefined;
-    return loc.inSummary ? (turn.summary ?? undefined) : turn.intermediates[loc.msgIdx];
+    return loc.inSummary
+      ? (turn.summary ?? undefined)
+      : turn.intermediates[loc.msgIdx];
   }
 
   /** Mutate a message in-place via SolidJS v2 store producer. */
@@ -156,10 +173,14 @@ export function createSessionStore(): SessionStore {
         fn(msg);
       }
     });
+    flush();
   }
 
   /** Replace the parts array on a message. */
-  function setMsgParts(loc: MsgLocation, fn: (prev: MessagePart[]) => MessagePart[]): void {
+  function setMsgParts(
+    loc: MsgLocation,
+    fn: (prev: MessagePart[]) => MessagePart[]
+  ): void {
     setStore((s) => {
       const turn = s.turns[loc.turnIdx];
       if (!turn) return;
@@ -174,7 +195,7 @@ export function createSessionStore(): SessionStore {
   function setMsgField<K extends keyof UIMessage>(
     loc: MsgLocation,
     field: K,
-    value: UIMessage[K],
+    value: UIMessage[K]
   ): void {
     setStore((s) => {
       const turn = s.turns[loc.turnIdx];
@@ -237,6 +258,7 @@ export function createSessionStore(): SessionStore {
         s.streaming.currentMessageId = msg.id;
         s.streaming.phase = "writing";
       });
+      flush();
     },
 
     appendTextToken(msgId, delta) {
@@ -359,7 +381,11 @@ export function createSessionStore(): SessionStore {
         return;
       }
       setMsgParts(loc, (prev) => {
-        if (prev.some((p) => p.type === "om_marker" && p.cycleId === marker.cycleId)) {
+        if (
+          prev.some(
+            (p) => p.type === "om_marker" && p.cycleId === marker.cycleId
+          )
+        ) {
           return prev;
         }
         return [...prev, { type: "om_marker", ...marker } as MessagePart];
@@ -372,7 +398,9 @@ export function createSessionStore(): SessionStore {
         return;
       }
       setMsgParts(loc, (prev) => {
-        const idx = prev.findIndex((p) => p.type === "om_marker" && p.cycleId === cycleId);
+        const idx = prev.findIndex(
+          (p) => p.type === "om_marker" && p.cycleId === cycleId
+        );
         if (idx < 0) {
           return prev;
         }
@@ -425,6 +453,7 @@ export function createSessionStore(): SessionStore {
           t.working = false;
         }
       });
+      flush();
     },
 
     setError(msgId, error) {
@@ -471,6 +500,7 @@ export function createSessionStore(): SessionStore {
       setStore((s) => {
         s.streaming.currentMessageId = null;
       });
+      flush();
     },
 
     getCurrentMessageId() {
@@ -503,6 +533,7 @@ export function createSessionStore(): SessionStore {
       setStore((s) => {
         s.streaming.currentMessageId = msgId;
       });
+      flush();
     },
 
     setCurrentTool(toolName: string) {

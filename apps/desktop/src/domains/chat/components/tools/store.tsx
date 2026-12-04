@@ -22,7 +22,10 @@ export interface ToolDescriptor {
 
 export const TOOL_ICON_CLASS = "h-4 w-4 shrink-0 text-muted-foreground";
 
-const entries = new Map<string, { canonical: string; descriptor: ToolDescriptor }>();
+const entries = new Map<
+  string,
+  { canonical: string; descriptor: ToolDescriptor }
+>();
 
 // ---- generic fallback (self-contained; for unknown / legacy tools) ----
 function humanize(name: string): string {
@@ -30,7 +33,13 @@ function humanize(name: string): string {
 }
 
 function extractTargetPath(args: Record<string, unknown>): string | undefined {
-  for (const key of ["filePath", "path", "dirPath", "AbsolutePath", "TargetFile"]) {
+  for (const key of [
+    "filePath",
+    "path",
+    "dirPath",
+    "AbsolutePath",
+    "TargetFile",
+  ]) {
     const v = args[key];
     if (typeof v === "string" && v.length > 0) return v;
   }
@@ -53,6 +62,9 @@ const genericDescriptor: ToolDescriptor = {
     if (typeof command === "string" && command.length > 0) {
       return `${name}: ${command.length > 60 ? `${command.slice(0, 57)}...` : command}`;
     }
+    if (typeof args.title === "string" && args.title.length > 0) {
+      return args.title;
+    }
     return `Used ${name}`;
   },
 };
@@ -60,7 +72,8 @@ const genericDescriptor: ToolDescriptor = {
 // ---- mechanics ----
 export function registerTool(descriptor: ToolDescriptor): void {
   const [canonical] = descriptor.names;
-  if (!canonical) throw new Error("ToolDescriptor.names requires a canonical name");
+  if (!canonical)
+    throw new Error("ToolDescriptor.names requires a canonical name");
   for (const name of descriptor.names) {
     entries.set(name, { canonical, descriptor });
   }

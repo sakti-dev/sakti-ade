@@ -219,6 +219,181 @@ const handleServerError = (
   });
 };
 
+const TOOL_TITLE_ALIAS: Record<string, { toolName: string; argKey: string }> = {
+  bash: { argKey: "command", toolName: "bash" },
+  edit: { argKey: "filePath", toolName: "edit" },
+  find: { argKey: "pattern", toolName: "find" },
+  find_files: { argKey: "pattern", toolName: "find" },
+  grep: { argKey: "pattern", toolName: "grep" },
+  read: { argKey: "filePath", toolName: "read" },
+  read_file: { argKey: "filePath", toolName: "read" },
+  run_command: { argKey: "command", toolName: "bash" },
+  search_replace: { argKey: "filePath", toolName: "edit" },
+  shell: { argKey: "command", toolName: "bash" },
+  write: { argKey: "filePath", toolName: "write" },
+  write_file: { argKey: "filePath", toolName: "write" },
+};
+
+const TOOL_KIND_FALLBACK: Record<string, { toolName: string; argKey: string }> =
+  {
+    command: { argKey: "command", toolName: "bash" },
+    edit: { argKey: "filePath", toolName: "edit" },
+    read: { argKey: "filePath", toolName: "read" },
+  };
+
+const resolveToolPresentation = (
+  toolKind: string,
+  title: string
+): { toolName: string; input: Record<string, unknown> } => {
+  const colonIdx = title.indexOf(":");
+  const prefix =
+    colonIdx > 0 ? title.slice(0, colonIdx).trim().toLowerCase() : "";
+  const rest = colonIdx > 0 ? title.slice(colonIdx + 1).trim() : title;
+  const spec = TOOL_TITLE_ALIAS[prefix] ?? TOOL_KIND_FALLBACK[toolKind];
+  if (spec) {
+    return {
+      input: { ...(rest ? { [spec.argKey]: rest } : {}), title },
+      toolName: spec.toolName,
+    };
+  }
+  return {
+    input: { title },
+    toolName: prefix || toolKind || "unknown",
+  };
+};
+
+const ensureAssistantMessage = (
+  blockId: string,
+  isStreaming: boolean,
+  splitOnNewBlock = false
+): string => {
+  const currentMsgId = activeSessionStore.actions.getCurrentMessageId();
+  if (currentMsgId && (!splitOnNewBlock || currentMsgId === blockId)) {
+    return currentMsgId;
+  }
+  if (currentMsgId && splitOnNewBlock) {
+    activeSessionStore.actions.finalizeMessage(currentMsgId);
+  }
+  activeSessionStore.actions.addAssistantMessage({
+    content: "",
+    id: blockId,
+    isStreaming,
+    parts: [],
+    role: "assistant",
+    timestamp: Date.now(),
+  });
+  return blockId;
+};
+
+const updateLiveToolCall = (
+  msgId: string,
+  payload: Extract<
+    Extract<ServerEvent, { type: "acp.update" }>["payload"],
+    { kind: "tool_call" }
+  >
+): void => {
+  const resolved = resolveToolPresentation(payload.toolKind, payload.title);
+  const turn = activeSessionStore.store.turns.at(-1);
+  const existingMsg =
+    turn?.summary?.id === msgId
+      ? turn.summary
+      : turn?.intermediates.find((m) => m.id === msgId);
+  const existingPart = existingMsg?.parts.find(
+    (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
+  );
+
+  if (!existingPart) {
+    activeSessionStore.actions.addToolCall(
+      msgId,
+      payload.toolCallId,
+      resolved.toolName,
+      resolved.input
+    );
+  } else if (payload.title.length > 0) {
+    activeSessionStore.setStore((s) => {
+      const t = s.turns.at(-1);
+      const msg =
+        t?.summary?.id === msgId
+          ? t.summary
+          : t?.intermediates.find((m) => m.id === msgId);
+      const part = msg?.parts.find(
+        (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
+      );
+      if (part && part.type === "tool_call") {
+        part.toolName = resolved.toolName;
+        part.input = resolved.input;
+      }
+    });
+  }
+
+  if (payload.status !== "pending") {
+    activeSessionStore.actions.completeToolCall(
+      msgId,
+      payload.toolCallId,
+      payload.title,
+      payload.status === "error"
+    );
+  }
+};
+
+const handleAcpUpdate = (
+  event: Extract<ServerEvent, { type: "acp.update" }>
+): void => {
+  const { payload, blockId, settled } = event;
+  if (payload.kind === "text") {
+    ensureAssistantMessage(blockId, !settled, true);
+    activeSessionStore.actions.appendTextToken(blockId, payload.text);
+    if (settled) {
+      activeSessionStore.actions.finalizeMessage(blockId);
+    }
+    return;
+  }
+  if (payload.kind === "thinking") {
+    const msgId = ensureAssistantMessage(blockId, !settled);
+    activeSessionStore.actions.appendThinkingToken(msgId, payload.text);
+    return;
+  }
+  if (payload.kind === "tool_call") {
+    chatLogger.info("acp_tool_call", {
+      status: payload.status,
+      title: payload.title,
+      toolCallId: payload.toolCallId,
+      toolKind: payload.toolKind,
+    });
+    const msgId = ensureAssistantMessage(blockId, true);
+    updateLiveToolCall(msgId, payload);
+    return;
+  }
+  if (payload.kind === "permission") {
+    chatLogger.info("acp_permission", {
+      permissionId: blockId,
+      title: payload.title,
+      toolCallId: payload.toolCallId,
+      workspaceId: event.workspaceId,
+    });
+    flush(() => {
+      setWorkspaceStatus((prev) => ({
+        ...prev,
+        [event.workspaceId]: "needs_approval",
+      }));
+    });
+    const approveOpt = payload.options[0]?.optionId ?? "allow";
+    const denyOpt =
+      payload.options.find(
+        (o) => o.optionId.includes("reject") || o.optionId.includes("deny")
+      )?.optionId ?? "deny";
+    enqueuePermission({
+      approveOptionId: approveOpt,
+      denyOptionId: denyOpt,
+      id: blockId,
+      missionName: event.workspaceId,
+      title: payload.title,
+      toolCallId: payload.toolCallId,
+      workspaceId: event.workspaceId,
+    });
+  }
+};
+
 const handleServerEvent = (event: ServerEvent): void => {
   if (event.type === "server.error") {
     handleServerError(event);
@@ -242,84 +417,7 @@ const handleServerEvent = (event: ServerEvent): void => {
   }
 
   if (event.type === "acp.update" && isActiveScope) {
-    const { payload, blockId, settled } = event;
-    if (payload.kind === "text") {
-      if (!activeSessionStore.actions.getCurrentMessageId()) {
-        const msg: UIMessage = {
-          content: "",
-          id: blockId,
-          isStreaming: !settled,
-          parts: [],
-          role: "assistant",
-          timestamp: Date.now(),
-        };
-        activeSessionStore.actions.addAssistantMessage(msg);
-      }
-      activeSessionStore.actions.appendTextToken(blockId, payload.text);
-      if (settled) {
-        activeSessionStore.actions.finalizeMessage(blockId);
-      }
-    } else if (payload.kind === "thinking") {
-      if (!activeSessionStore.actions.getCurrentMessageId()) {
-        activeSessionStore.actions.addAssistantMessage({
-          content: "",
-          id: blockId,
-          isStreaming: !settled,
-          parts: [],
-          role: "assistant",
-          timestamp: Date.now(),
-        });
-      }
-      activeSessionStore.actions.appendThinkingToken(blockId, payload.text);
-    } else if (payload.kind === "tool_call") {
-      const msgId = activeSessionStore.actions.getCurrentMessageId() ?? blockId;
-      if (!activeSessionStore.actions.getCurrentMessageId()) {
-        activeSessionStore.actions.addAssistantMessage({
-          content: "",
-          id: msgId,
-          isStreaming: true,
-          parts: [],
-          role: "assistant",
-          timestamp: Date.now(),
-        });
-      }
-      if (payload.status === "pending") {
-        activeSessionStore.actions.addToolCall(
-          msgId,
-          payload.toolCallId,
-          payload.toolKind,
-          { title: payload.title }
-        );
-      } else {
-        activeSessionStore.actions.completeToolCall(
-          msgId,
-          payload.toolCallId,
-          payload.title,
-          payload.status === "error"
-        );
-      }
-    } else if (payload.kind === "permission") {
-      flush(() => {
-        setWorkspaceStatus((prev) => ({
-          ...prev,
-          [event.workspaceId]: "needs_approval",
-        }));
-      });
-      const approveOpt = payload.options[0]?.optionId ?? "allow";
-      const denyOpt =
-        payload.options.find(
-          (o) => o.optionId.includes("reject") || o.optionId.includes("deny")
-        )?.optionId ?? "deny";
-      enqueuePermission({
-        approveOptionId: approveOpt,
-        denyOptionId: denyOpt,
-        id: blockId,
-        missionName: event.workspaceId,
-        title: payload.title,
-        toolCallId: payload.toolCallId,
-        workspaceId: event.workspaceId,
-      });
-    }
+    handleAcpUpdate(event);
   }
 };
 
@@ -375,11 +473,15 @@ const summarizeAssistantBlocks = (
     if (b.payload.kind === "thinking") {
       intermediateParts.push(toThinkingPart(b, blockCreatedAt, blockUpdatedAt));
     } else if (b.payload.kind === "tool_call") {
+      const resolved = resolveToolPresentation(
+        b.payload.toolKind,
+        b.payload.title
+      );
       intermediateParts.push({
-        input: { title: b.payload.title },
+        input: resolved.input,
         status: TOOL_STATUS_MAP[b.payload.status],
         toolCallId: b.payload.toolCallId,
-        toolName: b.payload.title,
+        toolName: resolved.toolName,
         type: "tool_call",
       });
     } else if (b.kind === "text" && b.payload.kind === "text") {

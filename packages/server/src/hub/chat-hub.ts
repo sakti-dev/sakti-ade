@@ -30,6 +30,13 @@ interface ActiveTurn {
     "text" | "thinking",
     { readonly blockId: string; readonly seq: number }
   >;
+  readonly toolCalls: Map<
+    string,
+    {
+      readonly title: string;
+      readonly toolKind: "read" | "edit" | "command" | "other";
+    }
+  >;
 }
 
 interface AcpUpdateFrame {
@@ -57,11 +64,31 @@ const asAcpToolStatus = (
   return "pending";
 };
 
+const TOOL_KIND_MAP: Record<string, "read" | "edit" | "command"> = {
+  bash: "command",
+  command: "command",
+  edit: "edit",
+  execute: "command",
+  find: "read",
+  grep: "read",
+  read: "read",
+  read_file: "read",
+  search: "read",
+  search_replace: "edit",
+  shell: "command",
+  write_file: "edit",
+};
+
 const asToolKind = (
-  kind: string | undefined
+  kind: string | undefined,
+  title?: string
 ): "read" | "edit" | "command" | "other" => {
-  if (kind === "read" || kind === "edit" || kind === "command") {
-    return kind;
+  if (kind && kind in TOOL_KIND_MAP) {
+    return TOOL_KIND_MAP[kind];
+  }
+  const prefix = title?.split(":")[0]?.trim().toLowerCase();
+  if (prefix && prefix in TOOL_KIND_MAP) {
+    return TOOL_KIND_MAP[prefix];
   }
   return "other";
 };
@@ -197,13 +224,30 @@ export class ChatHub extends Context.Service<
             if (update.toolCallId === undefined) {
               return;
             }
+            const prev = active.toolCalls.get(update.toolCallId);
+            const title =
+              update.title !== undefined && update.title.length > 0
+                ? update.title
+                : (prev?.title ?? "");
+            const toolKind =
+              update.kind !== undefined
+                ? asToolKind(update.kind, title)
+                : (prev?.toolKind ?? asToolKind(undefined, title));
+            active.toolCalls.set(update.toolCallId, { title, toolKind });
             const payload: Extract<BlockPayload, { kind: "tool_call" }> = {
               kind: "tool_call",
               toolCallId: update.toolCallId,
-              title: update.title ?? "",
-              toolKind: asToolKind(update.kind),
+              title,
+              toolKind,
               status: asAcpToolStatus(update.status),
             };
+            console.log("[chat-hub] tool_call", {
+              workspaceId,
+              toolCallId: payload.toolCallId,
+              title: payload.title,
+              toolKind: payload.toolKind,
+              status: payload.status,
+            });
             const written = yield* Effect.orDie(
               historyStore.upsertToolBlock(
                 workspaceId,
@@ -397,6 +441,14 @@ export class ChatHub extends Context.Service<
                     turnId: active.turnId,
                     workspaceId,
                   });
+                  console.log("[chat-hub] permission.request", {
+                    workspaceId,
+                    turnId: active.turnId,
+                    permissionId,
+                    toolCallId: p.toolCall?.toolCallId ?? permissionId,
+                    title: p.toolCall?.title ?? "Permission requested",
+                    options: (p.options ?? []).map((o) => o.optionId),
+                  });
                   yield* broadcast({
                     type: "acp.update",
                     workspaceId,
@@ -533,6 +585,7 @@ export class ChatHub extends Context.Service<
                 activeTurns.set(command.workspaceId, {
                   turnId: created.turnId,
                   openBlocks: new Map(),
+                  toolCalls: new Map(),
                 });
                 yield* broadcast({
                   type: "turn.ack",
@@ -568,11 +621,27 @@ export class ChatHub extends Context.Service<
             }
             case "permission.reply": {
               const entry = pendingPermissions.get(command.permissionId);
+              console.log("[chat-hub] permission.reply", {
+                permissionId: command.permissionId,
+                optionId: command.optionId,
+                found: entry !== undefined,
+                claimed: entry?.claimed ?? false,
+              });
               if (entry !== undefined && !entry.claimed) {
                 entry.claimed = true;
-                return Deferred.succeed(entry.deferred, {
-                  outcome: { outcome: "selected", optionId: command.optionId },
-                }).pipe(Effect.asVoid);
+                return Effect.gen(function* () {
+                  yield* Deferred.succeed(entry.deferred, {
+                    outcome: {
+                      outcome: "selected",
+                      optionId: command.optionId,
+                    },
+                  });
+                  yield* broadcast({
+                    type: "workspace.status",
+                    workspaceId: entry.workspaceId,
+                    status: "streaming",
+                  });
+                });
               }
               return Effect.void;
             }
