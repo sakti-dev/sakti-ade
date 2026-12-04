@@ -1,5 +1,6 @@
 import { Deferred, Effect, Queue, Schema, Scope, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
 import { resolveHarnessLaunchSpec } from "./launch-spec.ts";
 
 /**
@@ -19,7 +20,7 @@ export interface AcpPromptResult {
 
 export class AcpConnectionError extends Schema.TaggedError<AcpConnectionError>()(
   "AcpConnectionError",
-  { message: Schema.String },
+  { message: Schema.String }
 ) {}
 
 interface JsonRpcFrame {
@@ -36,13 +37,45 @@ const PromptResultSchema = Schema.Struct({ stopReason: Schema.String });
 const textEncoder = new TextEncoder();
 
 export interface AcpConnection {
-  readonly prompt: (text: string) => Effect.Effect<AcpPromptResult, AcpConnectionError>;
+  readonly prompt: (
+    text: string
+  ) => Effect.Effect<AcpPromptResult, AcpConnectionError>;
 }
+
+const attachStderrLogger = (
+  stderr: ChildProcessSpawner.ChildProcessHandle["stderr"]
+): Effect.Effect<() => string, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const lines: string[] = [];
+    yield* stderr
+      .pipe(
+        Stream.decodeText(),
+        Stream.splitLines,
+        Stream.runForEach((line) =>
+          Effect.sync(() => {
+            if (line.trim().length > 0) {
+              lines.push(line);
+              if (lines.length > 20) {
+                lines.shift();
+              }
+              console.error("[acp-client:stderr]", line);
+            }
+          })
+        )
+      )
+      .pipe(Effect.ignore, Effect.forkScoped);
+    return () => (lines.length > 0 ? `: ${lines.slice(-3).join(" | ")}` : "");
+  });
 
 export const connect = (options: {
   readonly command: ChildProcess.Command;
-  readonly onNotification: (notification: AcpNotificationFrame) => Effect.Effect<void>;
-  readonly onRequest?: (method: string, params: unknown) => Effect.Effect<unknown>;
+  readonly onNotification: (
+    notification: AcpNotificationFrame
+  ) => Effect.Effect<void>;
+  readonly onRequest?: (
+    method: string,
+    params: unknown
+  ) => Effect.Effect<unknown>;
 }): Effect.Effect<
   AcpConnection,
   AcpConnectionError,
@@ -54,44 +87,64 @@ export const connect = (options: {
       .spawn(options.command)
       .pipe(
         Effect.catchTag("PlatformError", (error) =>
-          Effect.fail(new AcpConnectionError({ message: error.message })),
-        ),
+          Effect.fail(new AcpConnectionError({ message: error.message }))
+        )
       );
 
-    const pending = new Map<number, Deferred.Deferred<unknown, AcpConnectionError>>();
+    const stderrTail = yield* attachStderrLogger(proc.stderr);
+
+    const pending = new Map<
+      number,
+      Deferred.Deferred<unknown, AcpConnectionError>
+    >();
     let nextRequestId = 1;
 
     const failAllPending = (message: string): Effect.Effect<void> =>
       Effect.sync(() => {
         for (const [id, deferred] of pending.entries()) {
           pending.delete(id);
-          Deferred.doneUnsafe(deferred, Effect.fail(new AcpConnectionError({ message })));
+          Deferred.doneUnsafe(
+            deferred,
+            Effect.fail(new AcpConnectionError({ message }))
+          );
         }
       });
 
-    const handleLine = (line: string): Effect.Effect<void, AcpConnectionError, Scope.Scope> =>
+    const handleLine = (
+      line: string
+    ): Effect.Effect<void, AcpConnectionError, Scope.Scope> =>
       Effect.gen(function* () {
         const frame = yield* Effect.try({
           try: () => JSON.parse(line) as JsonRpcFrame,
-          catch: () => new AcpConnectionError({ message: "malformed harness frame" }),
+          catch: () =>
+            new AcpConnectionError({ message: "malformed harness frame" }),
         });
         if (frame.method !== undefined) {
-          if (frame.id !== undefined && frame.id !== null && options.onRequest) {
+          if (
+            frame.id !== undefined &&
+            frame.id !== null &&
+            options.onRequest
+          ) {
             const reqId = frame.id;
             yield* options.onRequest(frame.method, frame.params).pipe(
-              Effect.flatMap((result) => write({ jsonrpc: "2.0", id: reqId, result })),
+              Effect.flatMap((result) =>
+                write({ jsonrpc: "2.0", id: reqId, result })
+              ),
               Effect.catch(() =>
                 write({
                   jsonrpc: "2.0",
                   id: reqId,
                   error: { code: -32000, message: "permission handler failed" },
-                }),
+                })
               ),
-              Effect.forkScoped,
+              Effect.forkScoped
             );
             return;
           }
-          yield* options.onNotification({ method: frame.method, params: frame.params });
+          yield* options.onNotification({
+            method: frame.method,
+            params: frame.params,
+          });
           return;
         }
         if (typeof frame.id === "number") {
@@ -103,7 +156,9 @@ export const connect = (options: {
           if (frame.error !== undefined) {
             Deferred.doneUnsafe(
               deferred,
-              Effect.fail(new AcpConnectionError({ message: frame.error.message })),
+              Effect.fail(
+                new AcpConnectionError({ message: frame.error.message })
+              )
             );
           } else {
             Deferred.doneUnsafe(deferred, Effect.succeed(frame.result));
@@ -112,15 +167,29 @@ export const connect = (options: {
       });
 
     yield* proc.stdout
-      .pipe(Stream.decodeText(), Stream.splitLines, Stream.runForEach(handleLine))
       .pipe(
-        Effect.catchCause(() => failAllPending("harness stdout failed")),
-        Effect.forkScoped,
+        Stream.decodeText(),
+        Stream.splitLines,
+        Stream.runForEach(handleLine)
+      )
+      .pipe(
+        Effect.catchCause((cause) => {
+          console.error("[acp-client] stdout failed", String(cause));
+          return failAllPending("harness stdout failed");
+        }),
+        Effect.forkScoped
       );
 
     yield* proc.exitCode.pipe(
-      Effect.flatMap(() => failAllPending("harness process exited")),
-      Effect.forkScoped,
+      Effect.flatMap((code) => {
+        console.error("[acp-client] harness process exited", {
+          exitCode: code,
+        });
+        return failAllPending(
+          `harness process exited (code ${String(code)})${stderrTail()}`
+        );
+      }),
+      Effect.forkScoped
     );
 
     const stdinQueue = yield* Queue.unbounded<Uint8Array>();
@@ -128,18 +197,27 @@ export const connect = (options: {
     yield* Stream.fromQueue(stdinQueue).pipe(
       Stream.run(proc.stdin),
       Effect.catchCause(() => failAllPending("harness stdin failed")),
-      Effect.forkScoped,
+      Effect.forkScoped
     );
 
     const write = (frame: object): Effect.Effect<void, AcpConnectionError> =>
-      Queue.offer(stdinQueue, textEncoder.encode(`${JSON.stringify(frame)}\n`)).pipe(
+      Queue.offer(
+        stdinQueue,
+        textEncoder.encode(`${JSON.stringify(frame)}\n`)
+      ).pipe(
         Effect.asVoid,
         Effect.mapError(
-          () => new AcpConnectionError({ message: "failed to write to harness stdin" }),
-        ),
+          () =>
+            new AcpConnectionError({
+              message: "failed to write to harness stdin",
+            })
+        )
       );
 
-    const request = (method: string, params: unknown): Effect.Effect<unknown, AcpConnectionError> =>
+    const request = (
+      method: string,
+      params: unknown
+    ): Effect.Effect<unknown, AcpConnectionError> =>
       Effect.gen(function* () {
         const id = nextRequestId;
         nextRequestId += 1;
@@ -169,14 +247,18 @@ export const connect = (options: {
           }).pipe(Effect.option);
           if (
             sessionResult._tag === "Some" &&
-            typeof (sessionResult.value as { sessionId?: unknown })?.sessionId === "string"
+            typeof (sessionResult.value as { sessionId?: unknown })
+              ?.sessionId === "string"
           ) {
-            activeSessionId = (sessionResult.value as { sessionId: string }).sessionId;
+            activeSessionId = (sessionResult.value as { sessionId: string })
+              .sessionId;
           }
         }
       });
 
-    const prompt = (text: string): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
+    const prompt = (
+      text: string
+    ): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
       Effect.gen(function* () {
         yield* ensureInitialized();
         const result = yield* request("session/prompt", {
@@ -184,8 +266,12 @@ export const connect = (options: {
           prompt: [{ type: "text", text }],
         });
         return yield* Effect.try({
-          try: () => Schema.decodeUnknownSync(PromptResultSchema)(result) as AcpPromptResult,
-          catch: () => new AcpConnectionError({ message: "invalid prompt result" }),
+          try: () =>
+            Schema.decodeUnknownSync(PromptResultSchema)(
+              result
+            ) as AcpPromptResult,
+          catch: () =>
+            new AcpConnectionError({ message: "invalid prompt result" }),
         });
       });
 
@@ -194,6 +280,10 @@ export const connect = (options: {
 
 export const harnessCommand = (scriptPath: string): ChildProcess.Command => {
   const spec = resolveHarnessLaunchSpec(scriptPath);
+  console.log("[acp-client] spawning harness", {
+    command: spec.command,
+    args: spec.args,
+  });
   return ChildProcess.make(spec.command, [...spec.args], {
     ...(spec.env ? { env: spec.env } : {}),
   });

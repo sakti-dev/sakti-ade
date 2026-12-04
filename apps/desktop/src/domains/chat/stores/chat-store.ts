@@ -146,6 +146,10 @@ const handleTurnAck = (
         }
       }
     });
+    chatLogger.info("turn_ack", {
+      turnId: event.turnId,
+      workspaceId: event.workspaceId,
+    });
   });
 };
 
@@ -177,17 +181,47 @@ const handleTurnEnd = (
         if (event.status === "interrupted" || event.status === "cancelled") {
           t.interrupted = true;
         }
+        if (event.status === "error" && !t.error) {
+          t.error = "Turn failed";
+        }
       });
     }
     activeSessionStore.actions.clearCurrentMessage();
+    chatLogger.info("turn_end", {
+      endedAt,
+      status: event.status,
+      turnId: event.turnId,
+      workspaceId: event.workspaceId,
+    });
+  });
+};
+
+const handleServerError = (
+  event: Extract<ServerEvent, { type: "server.error" }>
+): void => {
+  chatLogger.error("server_error", event.message, {
+    workspaceId: event.workspaceId,
+  });
+  if (event.workspaceId !== scopeKey()) {
+    return;
+  }
+  const lastIdx = activeSessionStore.store.turns.length - 1;
+  if (lastIdx < 0) {
+    return;
+  }
+  flush(() => {
+    activeSessionStore.setStore((s) => {
+      const t = s.turns[lastIdx];
+      if (t && t.endedAt === null) {
+        t.error = event.message;
+      }
+    });
   });
 };
 
 const handleServerEvent = (event: ServerEvent): void => {
   if (event.type === "server.error") {
-    chatLogger.error("server_error", event.message, {
-      workspaceId: event.workspaceId,
-    });
+    handleServerError(event);
     return;
   }
 
@@ -550,6 +584,11 @@ const sendMessage = (content: string): void => {
       role: "user",
       timestamp: Date.now(),
     });
+  });
+
+  chatLogger.info("send_message", {
+    turnsCount: activeSessionStore.store.turns.length,
+    workspaceId: key,
   });
 
   activeWsClient?.send({

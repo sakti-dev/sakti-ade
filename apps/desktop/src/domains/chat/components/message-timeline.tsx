@@ -8,6 +8,7 @@ import {
   onCleanup,
   Show,
 } from "solid-js";
+
 import type { VirtualListItem } from "../lib/create-virtual-list";
 import { createVirtualList } from "../lib/create-virtual-list";
 import type { Turn } from "../types";
@@ -28,7 +29,9 @@ export const MessageTimeline: Component<MessageTimelineProps> = (props) => {
   const virtual = createVirtualList<Turn>({
     follow: { threshold: 150 },
     estimateSize: (turn) =>
-      props.estimateSize ? props.estimateSize(turn, containerWidth()) : DEFAULT_ESTIMATED_TURN_HEIGHT,
+      props.estimateSize
+        ? props.estimateSize(turn, containerWidth())
+        : DEFAULT_ESTIMATED_TURN_HEIGHT,
     getItemKey: (turn) => turn.id,
     items: props.turns,
     overscan: 4,
@@ -56,10 +59,10 @@ export const MessageTimeline: Component<MessageTimelineProps> = (props) => {
       const updateWidth = () => setContainerWidth(el.clientWidth);
       updateWidth();
 
+      let widthObserver: ResizeObserver | undefined;
       if (typeof ResizeObserver !== "undefined") {
-        const widthObserver = new ResizeObserver(updateWidth);
+        widthObserver = new ResizeObserver(updateWidth);
         widthObserver.observe(el);
-        onCleanup(() => widthObserver.disconnect());
       }
 
       if (props.turns().length > 0) {
@@ -73,7 +76,9 @@ export const MessageTimeline: Component<MessageTimelineProps> = (props) => {
           })
           .catch(() => {});
       }
-    },
+
+      return () => widthObserver?.disconnect();
+    }
   );
 
   return (
@@ -86,7 +91,7 @@ export const MessageTimeline: Component<MessageTimelineProps> = (props) => {
     >
       <Show
         fallback={
-          <div class="p-4 text-center text-muted-foreground text-sm">
+          <div class="text-muted-foreground p-4 text-center text-sm">
             No messages yet. Start a conversation!
           </div>
         }
@@ -145,4 +150,4 @@ export const MessageTimeline: Component<MessageTimelineProps> = (props) => {
       </Show>
     </div>
   );
-}
+};

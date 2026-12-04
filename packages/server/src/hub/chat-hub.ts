@@ -455,6 +455,7 @@ export class ChatHub extends Context.Service<
             }
             yield* Effect.orDie(historyStore.completeTurn(turnId, status));
             activeTurns.delete(workspaceId);
+            console.log("[chat-hub] turn.end", { workspaceId, turnId, status });
             yield* broadcast({
               type: "turn.end",
               workspaceId,
@@ -486,6 +487,11 @@ export class ChatHub extends Context.Service<
             {
               onFailure: (error: ChatHubError | AcpConnectionError) =>
                 Effect.gen(function* () {
+                  console.error("[chat-hub] runTurn failed", {
+                    workspaceId,
+                    turnId,
+                    error: error.message,
+                  });
                   connections.delete(workspaceId);
                   yield* broadcast({
                     type: "server.error",
@@ -519,6 +525,11 @@ export class ChatHub extends Context.Service<
                 const created = yield* Effect.orDie(
                   historyStore.createTurn(command.workspaceId, command.text)
                 );
+                console.log("[chat-hub] chat.send", {
+                  workspaceId: command.workspaceId,
+                  turnId: created.turnId,
+                  seq: created.turnSeq,
+                });
                 activeTurns.set(command.workspaceId, {
                   turnId: created.turnId,
                   openBlocks: new Map(),

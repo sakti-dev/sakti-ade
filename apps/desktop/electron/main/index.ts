@@ -1,16 +1,21 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { electronApp, is, optimizer } from "@electron-toolkit/utils";
-import { BrowserWindow, app, shell } from "electron";
 import { startRuntimeAsync } from "@sakti-code/server";
+import { BrowserWindow, app, shell } from "electron";
 
 const logsDir = path.resolve(import.meta.dirname, "../../../../.logs");
 const serverLogPath = path.join(logsDir, "server.log");
 const uiLogPath = path.join(logsDir, "ui.log");
 
-const appendLog = (filePath: string, level: string, ...args: unknown[]): void => {
+const appendLog = (
+  filePath: string,
+  level: string,
+  ...args: unknown[]
+): void => {
   try {
     fs.mkdirSync(logsDir, { recursive: true });
     const line = `[${new Date().toISOString()}] [${level}] ${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}\n`;
@@ -31,7 +36,11 @@ console.error = (...args: unknown[]) => {
   origErr(...args);
 };
 
-const runtimeArgs = (runtime: { httpUrl: string; wsUrl: string; token: string }): string[] => [
+const runtimeArgs = (runtime: {
+  httpUrl: string;
+  wsUrl: string;
+  token: string;
+}): string[] => [
   `sakti-http-url=${runtime.httpUrl}`,
   `sakti-ws-url=${runtime.wsUrl}`,
   `sakti-token=${runtime.token}`,
@@ -71,7 +80,9 @@ const createWindow = (args: readonly string[]): void => {
   if (is.dev && process.env["ELECTRON_RENDERER_URL"]) {
     mainWindow.loadURL(process.env["ELECTRON_RENDERER_URL"]);
   } else {
-    mainWindow.loadFile(path.join(import.meta.dirname, "../renderer/index.html"));
+    mainWindow.loadFile(
+      path.join(import.meta.dirname, "../renderer/index.html")
+    );
   }
 };
 
@@ -84,7 +95,14 @@ const resolveHarnessScriptPath = (): string => {
     if (app.isPackaged) {
       return path.join(process.resourcesPath, "harness/mock-acp-harness.mjs");
     }
-    return fileURLToPath(import.meta.resolve("@sakti-code/server/harness/mock-acp-harness.mjs"));
+    return fileURLToPath(
+      import.meta.resolve("@sakti-code/server/harness/mock-acp-harness.mjs")
+    );
+  }
+  // Prefer uv-installed mistral-vibe (~/.local/bin/vibe-acp) over older system/nix builds on PATH.
+  const uvVibeAcp = path.join(os.homedir(), ".local", "bin", "vibe-acp");
+  if (fs.existsSync(uvVibeAcp)) {
+    return uvVibeAcp;
   }
   return "vibe-acp";
 };
@@ -108,9 +126,15 @@ const main = async (): Promise<void> => {
   });
 
   try {
+    const harnessScriptPath = resolveHarnessScriptPath();
+    console.log("[electron-main] starting runtime", { harnessScriptPath });
     const runtime = await startRuntimeAsync({
       dbPath: path.join(app.getPath("userData"), "sakti-code.sqlite3"),
-      harnessScriptPath: resolveHarnessScriptPath(),
+      harnessScriptPath,
+    });
+    console.log("[electron-main] runtime started", {
+      httpUrl: runtime.httpUrl,
+      wsUrl: runtime.wsUrl,
     });
     app.on("will-quit", () => {
       void runtime.stop();

@@ -324,4 +324,40 @@ describe("chat-store runtime & active-only RAM", () => {
     expect(getByText(/Worked for 9s/u)).toBeTruthy();
     vi.unstubAllGlobals();
   });
+
+  it("renders 'Working for' header on live send and renders server.error when harness exits", () => {
+    const mock = createMockWsClient();
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+
+    sendMessage("try list the dirs");
+    const liveTurn = activeSessionStore.store.turns[0];
+    if (!liveTurn) {
+      throw new Error("live turn missing");
+    }
+
+    const { getByText } = render(() =>
+      SessionTurn({
+        sessionId: "sakti-code:plan",
+        turn: () => activeSessionStore.store.turns[0] ?? liveTurn,
+      })
+    );
+
+    expect(getByText(/Working for/u)).toBeTruthy();
+
+    mock.emit({
+      message: "harness process exited",
+      type: "server.error",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      seq: 2,
+      status: "error",
+      turnId: "turn-err-1",
+      type: "turn.end",
+      workspaceId: "sakti-code:plan",
+    });
+    flush();
+
+    expect(getByText("harness process exited")).toBeTruthy();
+  });
 });
