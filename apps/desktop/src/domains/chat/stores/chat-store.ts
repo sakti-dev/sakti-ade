@@ -137,7 +137,44 @@ const handleServerEvent = (event: ServerEvent): void => {
         activeSessionStore.actions.finalizeMessage(blockId);
       }
     } else if (payload.kind === "thinking") {
+      if (!activeSessionStore.actions.getCurrentMessageId()) {
+        activeSessionStore.actions.addAssistantMessage({
+          content: "",
+          id: blockId,
+          isStreaming: !settled,
+          parts: [],
+          role: "assistant",
+          timestamp: Date.now(),
+        });
+      }
       activeSessionStore.actions.appendThinkingToken(blockId, payload.text);
+    } else if (payload.kind === "tool_call") {
+      const msgId = activeSessionStore.actions.getCurrentMessageId() ?? blockId;
+      if (!activeSessionStore.actions.getCurrentMessageId()) {
+        activeSessionStore.actions.addAssistantMessage({
+          content: "",
+          id: msgId,
+          isStreaming: true,
+          parts: [],
+          role: "assistant",
+          timestamp: Date.now(),
+        });
+      }
+      if (payload.status === "pending") {
+        activeSessionStore.actions.addToolCall(
+          msgId,
+          payload.toolCallId,
+          payload.toolKind,
+          { title: payload.title },
+        );
+      } else {
+        activeSessionStore.actions.completeToolCall(
+          msgId,
+          payload.toolCallId,
+          payload.title,
+          payload.status === "error",
+        );
+      }
     } else if (payload.kind === "permission") {
       flush(() => {
         setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "needs_approval" }));
@@ -155,7 +192,17 @@ const connectChatRuntime = (client: WsClient, baseUrl: string, token: string): v
 };
 
 const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
-  const textContent = dto.blocks
+  // The first block persisted by createTurn is the user prompt block itself;
+  // exclude it from the assistant summary so the user text isn't echoed twice.
+  const assistantBlocks =
+    dto.blocks.length > 0 &&
+    dto.blocks[0]?.kind === "text" &&
+    dto.blocks[0]?.payload.kind === "text" &&
+    dto.blocks[0].payload.text === dto.userText
+      ? dto.blocks.slice(1)
+      : dto.blocks;
+
+  const textContent = assistantBlocks
     .filter((b) => b.kind === "text" && b.payload.kind === "text")
     .map((b) => (b.payload.kind === "text" ? b.payload.text : ""))
     .join("");

@@ -84,7 +84,7 @@ function renderTimelineItem(
     // (same as om) sits in the icon column for visual consistency
     // with the other steps; the trailing answer (isLast) gets no connector.
     return (
-      <TimelineStep icon={<FiCircle size={14} />} isLast={isLast()}>
+      <TimelineStep icon={null} isLast={isLast()}>
         <div class="pb-1">
           <Markdown
             class="prose-p:m-0"
@@ -101,7 +101,7 @@ function renderTimelineItem(
   // too and render nothing, since no component is registered for "empty".)
   if (part.type === "om_marker") {
     return (
-      <TimelineStep icon={<FiCircle size={14} />} isLast={isLast()}>
+      <TimelineStep icon={null} isLast={isLast()}>
         <Part isStreaming={resolvePartStreaming(part, isStreaming())} part={part} />
       </TimelineStep>
     );
