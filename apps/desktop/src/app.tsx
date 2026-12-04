@@ -3,6 +3,8 @@ import { FiSidebar } from "solid-icons/fi";
 import { createSignal, Show } from "solid-js";
 import type { ParentProps } from "solid-js";
 
+import { TopRightQueues } from "./domains/chat/components/top-right-queues";
+import { switchWorkspace } from "./domains/chat/stores/chat-store";
 import { Inspector } from "./domains/inspector/components/inspector";
 import { ProjectDock } from "./domains/project/components/project-dock";
 import { SettingsButton } from "./domains/settings/components/settings-button";
@@ -121,5 +123,16 @@ export const App = () => (
     <Layout>
       <Router />
     </Layout>
+    <TopRightQueues
+      onOpenMission={(workspaceId) => {
+        void switchWorkspace(workspaceId);
+      }}
+      onPermissionReply={(_perm, _optionId) => {
+        // Wired to active WsClient permission.reply when runtime is connected
+      }}
+      onResumeAll={async (missions) => {
+        await Promise.all(missions.map((m) => switchWorkspace(m.workspaceId)));
+      }}
+    />
   </SessionProvider>
 );
