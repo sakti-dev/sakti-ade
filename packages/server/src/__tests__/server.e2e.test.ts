@@ -1,21 +1,32 @@
-import { Effect, Exit, Scope } from "effect";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+import { Effect, Exit, Scope } from "effect";
 import { describe, expect, it } from "vite-plus/test";
 
-import { startRuntime } from "../runtime.ts";
 import type { ServerEvent } from "../protocol.ts";
+import { startRuntime } from "../runtime.ts";
 
-const HARNESS_SCRIPT_PATH = path.resolve(import.meta.dirname, "../harness/mock-acp-harness.ts");
+const HARNESS_SCRIPT_PATH = path.resolve(
+  import.meta.dirname,
+  "../harness/mock-acp-harness.ts"
+);
 
-const waitFor = async <T>(promise: Promise<T>, label: string, timeoutMs = 10_000): Promise<T> => {
+const waitFor = async <T>(
+  promise: Promise<T>,
+  label: string,
+  timeoutMs = 10_000
+): Promise<T> => {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), timeoutMs);
+        timer = setTimeout(
+          () => reject(new Error(`timed out waiting for ${label}`)),
+          timeoutMs
+        );
       }),
     ]);
   } finally {
@@ -26,7 +37,9 @@ const waitFor = async <T>(promise: Promise<T>, label: string, timeoutMs = 10_000
 const waitForOpen = (ws: WebSocket): Promise<void> =>
   new Promise((resolve, reject) => {
     ws.addEventListener("open", () => resolve(), { once: true });
-    ws.addEventListener("error", () => reject(new Error("ws open failed")), { once: true });
+    ws.addEventListener("error", () => reject(new Error("ws open failed")), {
+      once: true,
+    });
   });
 
 describe("chat server end-to-end tracer", () => {
@@ -39,7 +52,7 @@ describe("chat server end-to-end tracer", () => {
         dbPath: path.join(dir, "history.sqlite3"),
         harnessScriptPath: HARNESS_SCRIPT_PATH,
         token: "test-token",
-      }).pipe(Scope.provide(scope)),
+      }).pipe(Scope.provide(scope))
     );
 
     const workspaceId = "ws-plan-1";
@@ -51,11 +64,13 @@ describe("chat server end-to-end tracer", () => {
         workspaceId,
         workspaceKind: "plan",
         workspaceName: "Plan",
-      }),
+      })
     );
 
     try {
-      const unauthorized = await fetch(`${runtime.httpUrl}/workspaces/${workspaceId}/turns`);
+      const unauthorized = await fetch(
+        `${runtime.httpUrl}/workspaces/${workspaceId}/turns`
+      );
       expect(unauthorized.status).toBe(401);
 
       const health = await fetch(`${runtime.httpUrl}/health?token=test-token`);
@@ -76,11 +91,15 @@ describe("chat server end-to-end tracer", () => {
       });
 
       ws.send(
-        JSON.stringify({ type: "chat.send", workspaceId, text: "hello world" } satisfies {
+        JSON.stringify({
+          type: "chat.send",
+          workspaceId,
+          text: "hello world",
+        } satisfies {
           type: "chat.send";
           workspaceId: string;
           text: string;
-        }),
+        })
       );
       await waitFor(ended, "turn.end");
 
@@ -89,12 +108,12 @@ describe("chat server end-to-end tracer", () => {
       const updates = events.filter((event) => event.type === "acp.update");
       expect(updates.length).toBeGreaterThan(0);
       const textChunks = updates.filter(
-        (event) => event.type === "acp.update" && event.payload.kind === "text",
+        (event) => event.type === "acp.update" && event.payload.kind === "text"
       );
       expect(textChunks.length).toBeGreaterThanOrEqual(2);
 
       const history = await fetch(
-        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`,
+        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`
       );
       expect(history.ok).toBe(true);
       const body = (await history.json()) as { turns: unknown };
@@ -103,19 +122,38 @@ describe("chat server end-to-end tracer", () => {
         seq: number;
         status: string;
         userText: string;
-        blocks: { id: string; seq: number; kind: string; payload: Record<string, unknown> }[];
+        createdAt: string;
+        completedAt: string | null;
+        blocks: {
+          id: string;
+          seq: number;
+          kind: string;
+          payload: Record<string, unknown>;
+          createdAt?: string;
+          updatedAt?: string;
+        }[];
       }[];
       expect(turns.length).toBe(1);
       expect(turns[0].status).toBe("completed");
       expect(turns[0].userText).toBe("hello world");
-      const textBlock = turns[0].blocks.filter((block) => block.kind === "text").at(-1);
+      expect(Date.parse(turns[0].createdAt)).toBeGreaterThan(0);
+      expect(turns[0].completedAt).not.toBeNull();
+      const completedAtMs = Date.parse(turns[0].completedAt ?? "");
+      expect(completedAtMs).toBeGreaterThanOrEqual(
+        Date.parse(turns[0].createdAt)
+      );
+      const textBlock = turns[0].blocks
+        .filter((block) => block.kind === "text")
+        .at(-1);
       expect(textBlock).toBeDefined();
       const textPayload = textBlock?.payload;
       if (textPayload === undefined || textPayload.kind !== "text") {
         throw new Error("agent text block missing");
       }
       expect(textPayload.text).toBe("Echo: hello world");
-      const toolBlock = turns[0].blocks.find((block) => block.kind === "tool_call");
+      const toolBlock = turns[0].blocks.find(
+        (block) => block.kind === "tool_call"
+      );
       expect(toolBlock).toBeDefined();
       const toolPayload = toolBlock?.payload;
       if (toolPayload === undefined || toolPayload.kind !== "tool_call") {
@@ -134,13 +172,19 @@ describe("chat server end-to-end tracer", () => {
           }
         });
       });
-      ws.send(JSON.stringify({ type: "chat.send", workspaceId, text: "second prompt" }));
+      ws.send(
+        JSON.stringify({
+          type: "chat.send",
+          workspaceId,
+          text: "second prompt",
+        })
+      );
       await waitFor(ended2, "second turn.end");
       const secondAck = events2.find((event) => event.type === "turn.ack");
       expect(secondAck).toBeDefined();
 
       const page1 = await fetch(
-        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&beforeSeq=${secondAck?.seq}&token=test-token`,
+        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&beforeSeq=${secondAck?.seq}&token=test-token`
       );
       const page1Body = (await page1.json()) as {
         turns: { seq: number; userText: string }[];

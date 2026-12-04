@@ -1,7 +1,8 @@
-import { Context, Deferred, Effect, Exit, Layer, Scope, Schema } from "effect";
 import { randomUUID } from "node:crypto";
-import type { Socket, SocketError } from "effect/socket/Socket";
+
+import { Context, Deferred, Effect, Exit, Layer, Scope, Schema } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
+import type { Socket, SocketError } from "effect/socket/Socket";
 
 import {
   connect,
@@ -12,9 +13,12 @@ import {
 import { HistoryStore } from "../history/history-store.ts";
 import type { BlockPayload, ClientCommand, ServerEvent } from "../protocol.ts";
 
-export class ChatHubError extends Schema.TaggedError<ChatHubError>()("ChatHubError", {
-  message: Schema.String,
-}) {}
+export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
+  "ChatHubError",
+  {
+    message: Schema.String,
+  }
+) {}
 
 interface Subscriber {
   readonly send: (event: ServerEvent) => Effect.Effect<void, unknown>;
@@ -22,7 +26,10 @@ interface Subscriber {
 
 interface ActiveTurn {
   readonly turnId: string;
-  readonly openBlocks: Map<"text" | "thinking", { readonly blockId: string; readonly seq: number }>;
+  readonly openBlocks: Map<
+    "text" | "thinking",
+    { readonly blockId: string; readonly seq: number }
+  >;
 }
 
 interface AcpUpdateFrame {
@@ -38,7 +45,9 @@ interface AcpUpdateFrame {
   }[];
 }
 
-const asAcpToolStatus = (status: string | undefined): "pending" | "completed" | "error" => {
+const asAcpToolStatus = (
+  status: string | undefined
+): "pending" | "completed" | "error" => {
   if (status === "completed") {
     return "completed";
   }
@@ -48,7 +57,9 @@ const asAcpToolStatus = (status: string | undefined): "pending" | "completed" | 
   return "pending";
 };
 
-const asToolKind = (kind: string | undefined): "read" | "edit" | "command" | "other" => {
+const asToolKind = (
+  kind: string | undefined
+): "read" | "edit" | "command" | "other" => {
   if (kind === "read" || kind === "edit" || kind === "command") {
     return kind;
   }
@@ -58,20 +69,30 @@ const asToolKind = (kind: string | undefined): "read" | "edit" | "command" | "ot
 export class ChatHub extends Context.Service<
   ChatHub,
   {
-    readonly subscribe: (subscriber: Subscriber) => Effect.Effect<void, never, Scope.Scope>;
+    readonly subscribe: (
+      subscriber: Subscriber
+    ) => Effect.Effect<void, never, Scope.Scope>;
     readonly registerConnection: (
       socket: Socket,
-      readCommand: (chunk: string | Uint8Array) => ClientCommand | undefined,
-    ) => Effect.Effect<void, SocketError, ChildProcessSpawner.ChildProcessSpawner>;
+      readCommand: (chunk: string | Uint8Array) => ClientCommand | undefined
+    ) => Effect.Effect<
+      void,
+      SocketError,
+      ChildProcessSpawner.ChildProcessSpawner
+    >;
     readonly broadcast: (event: ServerEvent) => Effect.Effect<void>;
     readonly handleCommand: (
-      command: ClientCommand,
+      command: ClientCommand
     ) => Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner>;
   }
 >()("@sakti/ChatHub") {
   static readonly layer = (options: {
     readonly harnessScriptPath: string;
-  }): Layer.Layer<ChatHub, never, HistoryStore | ChildProcessSpawner.ChildProcessSpawner> =>
+  }): Layer.Layer<
+    ChatHub,
+    never,
+    HistoryStore | ChildProcessSpawner.ChildProcessSpawner
+  > =>
     Layer.effect(
       ChatHub,
       Effect.gen(function* () {
@@ -93,11 +114,17 @@ export class ChatHub extends Context.Service<
         const pendingPermissions = new Map<string, PendingPermission>();
 
         const broadcast = (event: ServerEvent): Effect.Effect<void> =>
-          Effect.forEach([...subscribers], (subscriber) => Effect.ignore(subscriber.send(event)), {
-            discard: true,
-          });
+          Effect.forEach(
+            [...subscribers],
+            (subscriber) => Effect.ignore(subscriber.send(event)),
+            {
+              discard: true,
+            }
+          );
 
-        const subscribe = (subscriber: Subscriber): Effect.Effect<void, never, Scope.Scope> =>
+        const subscribe = (
+          subscriber: Subscriber
+        ): Effect.Effect<void, never, Scope.Scope> =>
           Effect.acquireRelease(
             Effect.sync(() => {
               subscribers.add(subscriber);
@@ -105,27 +132,37 @@ export class ChatHub extends Context.Service<
             () =>
               Effect.sync(() => {
                 subscribers.delete(subscriber);
-              }),
+              })
           );
 
         const handleChunk = (
           workspaceId: string,
           active: ActiveTurn,
           kind: "text" | "thinking",
-          text: string,
+          text: string
         ): Effect.Effect<void> =>
           Effect.gen(function* () {
             if (text.length === 0) {
               return;
             }
             const payload: BlockPayload =
-              kind === "text" ? { kind: "text", text } : { kind: "thinking", text };
+              kind === "text"
+                ? { kind: "text", text }
+                : { kind: "thinking", text };
             const open = active.openBlocks.get(kind);
             if (open === undefined) {
               const written = yield* Effect.orDie(
-                historyStore.appendStreamingBlock(workspaceId, active.turnId, kind, payload),
+                historyStore.appendStreamingBlock(
+                  workspaceId,
+                  active.turnId,
+                  kind,
+                  payload
+                )
               );
-              active.openBlocks.set(kind, { blockId: written.blockId, seq: written.seq });
+              active.openBlocks.set(kind, {
+                blockId: written.blockId,
+                seq: written.seq,
+              });
               yield* broadcast({
                 type: "acp.update",
                 workspaceId,
@@ -137,7 +174,9 @@ export class ChatHub extends Context.Service<
               });
               return;
             }
-            yield* Effect.orDie(historyStore.appendToStreamingBlock(open.blockId, payload));
+            yield* Effect.orDie(
+              historyStore.appendToStreamingBlock(open.blockId, payload)
+            );
             yield* broadcast({
               type: "acp.update",
               workspaceId,
@@ -152,7 +191,7 @@ export class ChatHub extends Context.Service<
         const handleToolCall = (
           workspaceId: string,
           active: ActiveTurn,
-          update: AcpUpdateFrame,
+          update: AcpUpdateFrame
         ): Effect.Effect<void> =>
           Effect.gen(function* () {
             if (update.toolCallId === undefined) {
@@ -166,7 +205,12 @@ export class ChatHub extends Context.Service<
               status: asAcpToolStatus(update.status),
             };
             const written = yield* Effect.orDie(
-              historyStore.upsertToolBlock(workspaceId, active.turnId, update.toolCallId, payload),
+              historyStore.upsertToolBlock(
+                workspaceId,
+                active.turnId,
+                update.toolCallId,
+                payload
+              )
             );
             yield* broadcast({
               type: "acp.update",
@@ -182,7 +226,7 @@ export class ChatHub extends Context.Service<
         const handlePermissionRequest = (
           workspaceId: string,
           active: ActiveTurn,
-          update: AcpUpdateFrame,
+          update: AcpUpdateFrame
         ): Effect.Effect<void> =>
           Effect.gen(function* () {
             const permissionOptions = (update.options ?? []).map((option) => ({
@@ -196,7 +240,7 @@ export class ChatHub extends Context.Service<
                 toolCallId: update.toolCallId ?? "",
                 title: update.title ?? "Permission required",
                 options: permissionOptions,
-              }),
+              })
             );
             yield* broadcast({
               type: "permission.request",
@@ -206,13 +250,17 @@ export class ChatHub extends Context.Service<
               title: update.title ?? "Permission required",
               options: permissionOptions,
             });
-            yield* broadcast({ type: "workspace.status", workspaceId, status: "needs_approval" });
+            yield* broadcast({
+              type: "workspace.status",
+              workspaceId,
+              status: "needs_approval",
+            });
           });
 
         const handleNotification = (
           workspaceId: string,
           method: string,
-          params: unknown,
+          params: unknown
         ): Effect.Effect<void> => {
           if (method !== "session/update") {
             return Effect.void;
@@ -221,16 +269,27 @@ export class ChatHub extends Context.Service<
           if (active === undefined) {
             return Effect.void;
           }
-          const update = (params as { update?: AcpUpdateFrame } | undefined)?.update;
+          const update = (params as { update?: AcpUpdateFrame } | undefined)
+            ?.update;
           if (update === undefined) {
             return Effect.void;
           }
           switch (update.sessionUpdate) {
             case "agent_message_chunk": {
-              return handleChunk(workspaceId, active, "text", update.content?.text ?? "");
+              return handleChunk(
+                workspaceId,
+                active,
+                "text",
+                update.content?.text ?? ""
+              );
             }
             case "agent_thought_chunk": {
-              return handleChunk(workspaceId, active, "thinking", update.content?.text ?? "");
+              return handleChunk(
+                workspaceId,
+                active,
+                "thinking",
+                update.content?.text ?? ""
+              );
             }
             case "tool_call":
             case "tool_call_update": {
@@ -252,8 +311,12 @@ export class ChatHub extends Context.Service<
         // so they outlive the request and die with the server.
         const registerConnection = (
           socket: Socket,
-          readCommand: (chunk: string | Uint8Array) => ClientCommand | undefined,
-        ): Effect.Effect<void, SocketError, ChildProcessSpawner.ChildProcessSpawner> =>
+          readCommand: (chunk: string | Uint8Array) => ClientCommand | undefined
+        ): Effect.Effect<
+          void,
+          SocketError,
+          ChildProcessSpawner.ChildProcessSpawner
+        > =>
           Effect.gen(function* () {
             const reader = yield* socket.reader.pipe(Scope.provide(hubScope));
             const writer = yield* socket.writer.pipe(Scope.provide(hubScope));
@@ -269,7 +332,7 @@ export class ChatHub extends Context.Service<
                 () =>
                   Effect.sync(() => {
                     subscribers.delete(subscriber);
-                  }),
+                  })
               );
               const pump: Effect.Effect<
                 void,
@@ -285,16 +348,20 @@ export class ChatHub extends Context.Service<
                         yield* handleCommand(command);
                       }
                     }),
-                  { discard: true },
-                ).pipe(Effect.andThen(pump)),
+                  { discard: true }
+                ).pipe(Effect.andThen(pump))
               );
               yield* pump.pipe(Effect.forkIn(hubScope));
             }).pipe(Scope.provide(hubScope));
           });
 
         const getOrCreateConnection = (
-          workspaceId: string,
-        ): Effect.Effect<AcpConnection, ChatHubError, ChildProcessSpawner.ChildProcessSpawner> =>
+          workspaceId: string
+        ): Effect.Effect<
+          AcpConnection,
+          ChatHubError,
+          ChildProcessSpawner.ChildProcessSpawner
+        > =>
           Effect.gen(function* () {
             const existing = connections.get(workspaceId);
             if (existing !== undefined) {
@@ -304,7 +371,11 @@ export class ChatHub extends Context.Service<
             const connection = yield* connect({
               command: harnessCommand(options.harnessScriptPath),
               onNotification: (notification) =>
-                handleNotification(workspaceId, notification.method, notification.params),
+                handleNotification(
+                  workspaceId,
+                  notification.method,
+                  notification.params
+                ),
               onRequest: (method, params) =>
                 Effect.gen(function* () {
                   if (method !== "session/request_permission") {
@@ -354,8 +425,8 @@ export class ChatHub extends Context.Service<
                   yield* Scope.close(scope, Exit.void);
                   connections.delete(workspaceId);
                   return yield* new ChatHubError({ message: error.message });
-                }),
-              ),
+                })
+              )
             );
             connections.set(workspaceId, connection);
             return connection;
@@ -364,7 +435,7 @@ export class ChatHub extends Context.Service<
         const endTurn = (
           workspaceId: string,
           turnId: string,
-          status: "completed" | "interrupted" | "cancelled" | "error",
+          status: "completed" | "interrupted" | "cancelled" | "error"
         ): Effect.Effect<void> =>
           Effect.gen(function* () {
             const active = activeTurns.get(workspaceId);
@@ -377,23 +448,40 @@ export class ChatHub extends Context.Service<
               if (entry.workspaceId === workspaceId && !entry.claimed) {
                 entry.claimed = true;
                 pendingPermissions.delete(permId);
-                yield* Deferred.succeed(entry.deferred, { outcome: { outcome: "cancelled" } });
+                yield* Deferred.succeed(entry.deferred, {
+                  outcome: { outcome: "cancelled" },
+                });
               }
             }
             yield* Effect.orDie(historyStore.completeTurn(turnId, status));
             activeTurns.delete(workspaceId);
-            yield* broadcast({ type: "turn.end", workspaceId, turnId, seq: 0, status });
-            yield* broadcast({ type: "workspace.status", workspaceId, status: "idle" });
+            yield* broadcast({
+              type: "turn.end",
+              workspaceId,
+              turnId,
+              seq: 0,
+              status,
+              timestamp: Date.now(),
+            });
+            yield* broadcast({
+              type: "workspace.status",
+              workspaceId,
+              status: "idle",
+            });
           });
 
         const runTurn = (
           workspaceId: string,
           turnId: string,
-          text: string,
-        ): Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner> =>
+          text: string
+        ): Effect.Effect<
+          void,
+          never,
+          ChildProcessSpawner.ChildProcessSpawner
+        > =>
           Effect.matchEffect(
             Effect.flatMap(getOrCreateConnection(workspaceId), (connection) =>
-              connection.prompt(text),
+              connection.prompt(text)
             ),
             {
               onFailure: (error: ChatHubError | AcpConnectionError) =>
@@ -407,12 +495,16 @@ export class ChatHub extends Context.Service<
                   yield* endTurn(workspaceId, turnId, "error");
                 }),
               onSuccess: () => endTurn(workspaceId, turnId, "completed"),
-            },
+            }
           );
 
         const handleCommand = (
-          command: ClientCommand,
-        ): Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner> => {
+          command: ClientCommand
+        ): Effect.Effect<
+          void,
+          never,
+          ChildProcessSpawner.ChildProcessSpawner
+        > => {
           switch (command.type) {
             case "chat.send": {
               return Effect.gen(function* () {
@@ -425,7 +517,7 @@ export class ChatHub extends Context.Service<
                   return;
                 }
                 const created = yield* Effect.orDie(
-                  historyStore.createTurn(command.workspaceId, command.text),
+                  historyStore.createTurn(command.workspaceId, command.text)
                 );
                 activeTurns.set(command.workspaceId, {
                   turnId: created.turnId,
@@ -437,15 +529,18 @@ export class ChatHub extends Context.Service<
                   turnId: created.turnId,
                   seq: created.turnSeq,
                   userBlockId: created.userBlockId,
+                  timestamp: created.createdAt,
                 });
                 yield* broadcast({
                   type: "workspace.status",
                   workspaceId: command.workspaceId,
                   status: "streaming",
                 });
-                yield* runTurn(command.workspaceId, created.turnId, command.text).pipe(
-                  Effect.forkIn(hubScope),
-                );
+                yield* runTurn(
+                  command.workspaceId,
+                  created.turnId,
+                  command.text
+                ).pipe(Effect.forkIn(hubScope));
               });
             }
             case "chat.cancel": {
@@ -474,6 +569,6 @@ export class ChatHub extends Context.Service<
         };
 
         return { subscribe, registerConnection, broadcast, handleCommand };
-      }),
+      })
     );
 }

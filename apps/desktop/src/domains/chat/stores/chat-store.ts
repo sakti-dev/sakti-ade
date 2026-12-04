@@ -1,13 +1,18 @@
-import type { ServerEvent, TurnSummaryDto, WorkspaceStatus } from "@sakti-code/server";
+import type {
+  ServerEvent,
+  TurnSummaryDto,
+  WorkspaceStatus,
+} from "@sakti-code/server";
 import { createMemo, createSignal, flush } from "solid-js";
+
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import { createLogger } from "~/shared/lib/logger";
 import type { WsClient } from "~/shared/lib/ws-client";
 
 const chatLogger = createLogger({ domain: "CHAT", module: "chat-store" });
 import type { Turn, UIMessage } from "../types";
-import { createSessionStore } from "./session-store";
 import { enqueuePermission } from "./notification-queue-store";
+import { createSessionStore } from "./session-store";
 
 export type ChatRole = "user" | "agent";
 export type PermissionMode = "ask" | "accept_edits" | "full_access";
@@ -20,6 +25,21 @@ export interface ChatMessage {
 
 const DRAFT_KEY_PREFIX = "sakti-code:draft:";
 const DEFAULT_PAGE_LIMIT = 50;
+const SQLITE_UTC_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+const parseServerTimestamp = (
+  value: string | null | undefined
+): number | null => {
+  if (!value) {
+    return null;
+  }
+  const normalized = SQLITE_UTC_DATETIME_RE.test(value)
+    ? `${value.replace(" ", "T")}Z`
+    : value;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+};
 
 const EXAMPLE_THREAD: ChatMessage[] = [
   {
@@ -39,13 +59,19 @@ const EXAMPLE_THREAD: ChatMessage[] = [
 // Active-only renderer RAM: only the currently active workspace's turns live here.
 const activeSessionStore = createSessionStore();
 
-const [threadsByScope, setThreadsByScope] = createSignal<Record<string, ChatMessage[]>>({});
+const [threadsByScope, setThreadsByScope] = createSignal<
+  Record<string, ChatMessage[]>
+>({});
 const [nextMessageNumber, setNextMessageNumber] = createSignal(1);
-const [workspaceStatus, setWorkspaceStatus] = createSignal<Record<string, WorkspaceStatus>>({});
+const [workspaceStatus, setWorkspaceStatus] = createSignal<
+  Record<string, WorkspaceStatus>
+>({});
 const [permissionMode, setPermissionModeSignal] = createSignal<PermissionMode>(
   (typeof localStorage !== "undefined" &&
-    (localStorage.getItem("sakti-code:permission-mode") as PermissionMode | null)) ||
-    "ask",
+    (localStorage.getItem(
+      "sakti-code:permission-mode"
+    ) as PermissionMode | null)) ||
+    "ask"
 );
 
 const setPermissionMode = (mode: PermissionMode): void => {
@@ -87,66 +113,101 @@ const setDraft = (workspaceId: string, text: string): void => {
   }
 };
 
-const handleServerEvent = (event: ServerEvent): void => {
-  if (event.type === "server.error") {
-    chatLogger.error("server_error", event.message, { workspaceId: event.workspaceId });
-    return;
-  }
-
-  if (event.type === "turn.ack") {
-    flush(() => {
-      setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "streaming" }));
-      if (event.workspaceId === scopeKey()) {
-        // Reconcile optimistic turnId on the latest live turn
-        const turns = activeSessionStore.store.turns;
-        const lastIdx = turns.length - 1;
-        if (lastIdx >= 0 && turns[lastIdx]?.turnId === null) {
-          activeSessionStore.setStore((s) => {
-            const t = s.turns[lastIdx];
-            if (t) {
-              t.turnId = event.turnId;
-              if (t.userMessage) {
-                t.userMessage.id = event.userBlockId;
-              }
-            }
-          });
+const handleTurnAck = (
+  event: Extract<ServerEvent, { type: "turn.ack" }>,
+  isActiveScope: boolean
+): void => {
+  flush(() => {
+    setWorkspaceStatus((prev) => ({
+      ...prev,
+      [event.workspaceId]: "streaming",
+    }));
+    if (!isActiveScope) {
+      return;
+    }
+    const turns = activeSessionStore.store.turns;
+    const lastIdx = turns.length - 1;
+    if (lastIdx < 0 || turns[lastIdx]?.turnId !== null) {
+      return;
+    }
+    activeSessionStore.setStore((s) => {
+      const t = s.turns[lastIdx];
+      if (!t) {
+        return;
+      }
+      t.turnId = event.turnId;
+      if (event.timestamp !== undefined) {
+        t.startedAt = event.timestamp;
+      }
+      if (t.userMessage) {
+        t.userMessage.id = event.userBlockId;
+        if (event.timestamp !== undefined) {
+          t.userMessage.timestamp = event.timestamp;
         }
       }
     });
+  });
+};
+
+const handleTurnEnd = (
+  event: Extract<ServerEvent, { type: "turn.end" }>,
+  isActiveScope: boolean
+): void => {
+  flush(() => {
+    setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "idle" }));
+    if (!isActiveScope) {
+      return;
+    }
+    const currentMsgId = activeSessionStore.actions.getCurrentMessageId();
+    if (currentMsgId) {
+      activeSessionStore.actions.finalizeMessage(currentMsgId);
+    }
+    const endedAt = event.timestamp ?? Date.now();
+    activeSessionStore.actions.finalizeTurn(endedAt);
+    const lastIdx = activeSessionStore.store.turns.length - 1;
+    if (lastIdx >= 0) {
+      activeSessionStore.setStore((s) => {
+        const t = s.turns[lastIdx];
+        if (!t) {
+          return;
+        }
+        if (t.summary) {
+          t.summary.timestamp = endedAt;
+        }
+        if (event.status === "interrupted" || event.status === "cancelled") {
+          t.interrupted = true;
+        }
+      });
+    }
+    activeSessionStore.actions.clearCurrentMessage();
+  });
+};
+
+const handleServerEvent = (event: ServerEvent): void => {
+  if (event.type === "server.error") {
+    chatLogger.error("server_error", event.message, {
+      workspaceId: event.workspaceId,
+    });
+    return;
+  }
+
+  if (event.type === "server.ready") {
+    return;
+  }
+
+  const isActiveScope = event.workspaceId === scopeKey();
+
+  if (event.type === "turn.ack") {
+    handleTurnAck(event, isActiveScope);
     return;
   }
 
   if (event.type === "turn.end") {
-    flush(() => {
-      setWorkspaceStatus((prev) => ({
-        ...prev,
-        [event.workspaceId]: "idle",
-      }));
-      if (event.workspaceId === scopeKey()) {
-        const currentMsgId = activeSessionStore.actions.getCurrentMessageId();
-        if (currentMsgId) {
-          activeSessionStore.actions.finalizeMessage(currentMsgId);
-        }
-        activeSessionStore.actions.finalizeTurn(Date.now());
-        if (event.status === "interrupted" || event.status === "cancelled") {
-          const turns = activeSessionStore.store.turns;
-          const lastIdx = turns.length - 1;
-          if (lastIdx >= 0) {
-            activeSessionStore.setStore((s) => {
-              const t = s.turns[lastIdx];
-              if (t) {
-                t.interrupted = true;
-              }
-            });
-          }
-        }
-        activeSessionStore.actions.clearCurrentMessage();
-      }
-    });
+    handleTurnEnd(event, isActiveScope);
     return;
   }
 
-  if (event.type === "acp.update" && event.workspaceId === scopeKey()) {
+  if (event.type === "acp.update" && isActiveScope) {
     const { payload, blockId, settled } = event;
     if (payload.kind === "text") {
       if (!activeSessionStore.actions.getCurrentMessageId()) {
@@ -193,22 +254,28 @@ const handleServerEvent = (event: ServerEvent): void => {
           msgId,
           payload.toolCallId,
           payload.toolKind,
-          { title: payload.title },
+          { title: payload.title }
         );
       } else {
         activeSessionStore.actions.completeToolCall(
           msgId,
           payload.toolCallId,
           payload.title,
-          payload.status === "error",
+          payload.status === "error"
         );
       }
     } else if (payload.kind === "permission") {
       flush(() => {
-        setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "needs_approval" }));
+        setWorkspaceStatus((prev) => ({
+          ...prev,
+          [event.workspaceId]: "needs_approval",
+        }));
       });
       const approveOpt = payload.options[0]?.optionId ?? "allow";
-      const denyOpt = payload.options.find((o) => o.optionId.includes("reject") || o.optionId.includes("deny"))?.optionId ?? "deny";
+      const denyOpt =
+        payload.options.find(
+          (o) => o.optionId.includes("reject") || o.optionId.includes("deny")
+        )?.optionId ?? "deny";
       enqueuePermission({
         approveOptionId: approveOpt,
         denyOptionId: denyOpt,
@@ -222,7 +289,11 @@ const handleServerEvent = (event: ServerEvent): void => {
   }
 };
 
-const connectChatRuntime = (client: WsClient, baseUrl: string, token: string): void => {
+const connectChatRuntime = (
+  client: WsClient,
+  baseUrl: string,
+  token: string
+): void => {
   unsubscribeWs?.();
   activeWsClient = client;
   activeBaseUrl = baseUrl.replace(/\/$/, "");
@@ -230,31 +301,94 @@ const connectChatRuntime = (client: WsClient, baseUrl: string, token: string): v
   unsubscribeWs = client.onEvent(handleServerEvent);
 };
 
+const TOOL_STATUS_MAP = {
+  completed: "done",
+  error: "error",
+  pending: "running",
+} as const;
+
+const toThinkingPart = (
+  b: TurnSummaryDto["blocks"][number],
+  blockCreatedAt: number | null,
+  blockUpdatedAt: number | null
+) => ({
+  endedAt:
+    b.status === "settled"
+      ? (blockUpdatedAt ?? blockCreatedAt ?? undefined)
+      : undefined,
+  startedAt: blockCreatedAt ?? undefined,
+  text: b.payload.kind === "thinking" ? b.payload.text : "",
+  type: "thinking" as const,
+});
+
+const summarizeAssistantBlocks = (
+  assistantBlocks: TurnSummaryDto["blocks"]
+) => {
+  const intermediateParts: Turn["intermediates"][number]["parts"] = [];
+  const textChunks: string[] = [];
+  let lastBlockCreatedAt: number | null = null;
+  let lastTextTimestamp: number | null = null;
+
+  for (const b of assistantBlocks) {
+    const blockCreatedAt = parseServerTimestamp(b.createdAt);
+    const blockUpdatedAt = parseServerTimestamp(b.updatedAt);
+    if (blockCreatedAt !== null) {
+      lastBlockCreatedAt = Math.max(
+        lastBlockCreatedAt ?? blockCreatedAt,
+        blockCreatedAt
+      );
+    }
+    if (b.payload.kind === "thinking") {
+      intermediateParts.push(toThinkingPart(b, blockCreatedAt, blockUpdatedAt));
+    } else if (b.payload.kind === "tool_call") {
+      intermediateParts.push({
+        input: { title: b.payload.title },
+        status: TOOL_STATUS_MAP[b.payload.status],
+        toolCallId: b.payload.toolCallId,
+        toolName: b.payload.title,
+        type: "tool_call",
+      });
+    } else if (b.kind === "text" && b.payload.kind === "text") {
+      textChunks.push(b.payload.text);
+      lastTextTimestamp = blockUpdatedAt ?? blockCreatedAt ?? lastTextTimestamp;
+    }
+  }
+
+  return {
+    intermediateParts,
+    lastBlockCreatedAt,
+    lastTextTimestamp,
+    textContent: textChunks.join(""),
+  };
+};
+
 const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
   // The first block persisted by createTurn is the user prompt block itself;
   // exclude it from the assistant summary so the user text isn't echoed twice.
-  const assistantBlocks =
-    dto.blocks.length > 0 &&
-    dto.blocks[0]?.kind === "text" &&
-    dto.blocks[0]?.payload.kind === "text" &&
-    dto.blocks[0].payload.text === dto.userText
-      ? dto.blocks.slice(1)
-      : dto.blocks;
+  const firstBlock = dto.blocks[0];
+  const isEchoedUserPrompt =
+    firstBlock?.kind === "text" &&
+    firstBlock.payload.kind === "text" &&
+    firstBlock.payload.text === dto.userText;
+  const assistantBlocks = isEchoedUserPrompt ? dto.blocks.slice(1) : dto.blocks;
 
-  const intermediateParts: Turn["intermediates"][number]["parts"] = [];
-  for (const b of assistantBlocks) {
-    if (b.payload.kind === "thinking") {
-      intermediateParts.push({ type: "thinking", text: b.payload.text });
-    } else if (b.payload.kind === "tool_call") {
-      intermediateParts.push({
-        type: "tool_call",
-        toolCallId: b.payload.toolCallId,
-        toolName: b.payload.title,
-        input: { title: b.payload.title },
-        status: b.payload.status === "completed" ? "done" : b.payload.status === "error" ? "error" : "running",
-      });
-    }
-  }
+  const startedAt = parseServerTimestamp(dto.createdAt) ?? Date.now();
+  const {
+    intermediateParts,
+    lastBlockCreatedAt,
+    lastTextTimestamp,
+    textContent,
+  } = summarizeAssistantBlocks(assistantBlocks);
+
+  const fallbackEndedAt =
+    lastBlockCreatedAt !== null
+      ? Math.max(startedAt, lastBlockCreatedAt)
+      : startedAt;
+  const endedAt =
+    dto.status === "streaming"
+      ? null
+      : (parseServerTimestamp(dto.completedAt) ?? fallbackEndedAt);
+  const summaryTimestamp = endedAt ?? lastTextTimestamp ?? startedAt;
 
   const intermediates: UIMessage[] =
     intermediateParts.length > 0
@@ -265,15 +399,10 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
             isStreaming: false,
             parts: intermediateParts,
             role: "assistant",
-            timestamp: Date.now(),
+            timestamp: startedAt,
           },
         ]
       : [];
-
-  const textContent = assistantBlocks
-    .filter((b) => b.kind === "text" && b.payload.kind === "text")
-    .map((b) => (b.payload.kind === "text" ? b.payload.text : ""))
-    .join("");
 
   const summary: UIMessage | null =
     textContent.length > 0
@@ -283,12 +412,12 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
           isStreaming: dto.status === "streaming",
           parts: [{ type: "text", text: textContent }],
           role: "assistant",
-          timestamp: Date.now(),
+          timestamp: summaryTimestamp,
         }
       : null;
 
   return {
-    endedAt: dto.status === "streaming" ? null : Date.now(),
+    endedAt,
     error: dto.status === "error" ? "Turn failed" : null,
     id: dto.id,
     interrupted: dto.status === "interrupted",
@@ -296,7 +425,7 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
     intermediates,
     intermediatesLoaded: true,
     loadedMessageIds: [],
-    startedAt: Date.now(),
+    startedAt,
     summary,
     turnId: dto.id,
     userMessage: {
@@ -305,7 +434,7 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
       isStreaming: false,
       parts: [{ type: "text", text: dto.userText }],
       role: "user",
-      timestamp: Date.now(),
+      timestamp: startedAt,
     },
     working: dto.status === "streaming",
   };
@@ -313,12 +442,14 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
 
 const fetchTurnsPage = async (
   workspaceId: string,
-  beforeSeq?: number,
+  beforeSeq?: number
 ): Promise<{ turns: Turn[]; nextBeforeSeq: number | null }> => {
   if (!activeBaseUrl || typeof fetch === "undefined") {
     return { turns: [], nextBeforeSeq: null };
   }
-  const url = new URL(`${activeBaseUrl}/workspaces/${encodeURIComponent(workspaceId)}/turns`);
+  const url = new URL(
+    `${activeBaseUrl}/workspaces/${encodeURIComponent(workspaceId)}/turns`
+  );
   url.searchParams.set("limit", String(DEFAULT_PAGE_LIMIT));
   if (activeToken) {
     url.searchParams.set("token", activeToken);
@@ -329,7 +460,10 @@ const fetchTurnsPage = async (
   try {
     const res = await fetch(url.toString());
     if (!res.ok) {
-      chatLogger.warn("fetch_turns_failed", { status: res.status, workspaceId });
+      chatLogger.warn("fetch_turns_failed", {
+        status: res.status,
+        workspaceId,
+      });
       return { turns: [], nextBeforeSeq: null };
     }
     const data = (await res.json()) as {
@@ -337,9 +471,13 @@ const fetchTurnsPage = async (
       nextBeforeSeq?: number | null;
     };
     const mapped = (data.turns ?? []).map((t) =>
-      "userText" in t ? turnSummaryDtoToTurn(t) : t,
+      "userText" in t ? turnSummaryDtoToTurn(t) : t
     );
-    chatLogger.info("fetch_turns", { count: mapped.length, status: res.status, workspaceId });
+    chatLogger.info("fetch_turns", {
+      count: mapped.length,
+      status: res.status,
+      workspaceId,
+    });
     return {
       turns: mapped,
       nextBeforeSeq: data.nextBeforeSeq ?? null,
@@ -432,7 +570,9 @@ const resetChat = (): void => {
   activeSessionStore.actions.reset();
 };
 
-const lastUserMessageForWorkspace = (workspaceId: string): string | undefined => {
+const lastUserMessageForWorkspace = (
+  workspaceId: string
+): string | undefined => {
   const key = `${workspaceId}`;
   const messages = threadsByScope()[key] ?? EXAMPLE_THREAD;
   for (let i = messages.length - 1; i >= 0; i -= 1) {

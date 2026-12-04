@@ -1,6 +1,7 @@
-import { Context, Effect, Layer, Schema } from "effect";
-import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
+
+import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
+import { Context, Effect, Layer, Schema } from "effect";
 
 import { openDb } from "../db/db.ts";
 import { blocks, turns } from "../db/schema.ts";
@@ -18,9 +19,14 @@ const runTx = <T>(sqlite: { exec: (sql: string) => void }, fn: () => T): T => {
   }
 };
 
-export class HistoryError extends Schema.TaggedError<HistoryError>()("HistoryError", {
-  message: Schema.String,
-}) {}
+export class HistoryError extends Schema.TaggedError<HistoryError>()(
+  "HistoryError",
+  {
+    message: Schema.String,
+  }
+) {}
+
+const nowIso = (): string => new Date().toISOString();
 
 interface BufferedBlockRow {
   readonly id: string;
@@ -30,6 +36,8 @@ interface BufferedBlockRow {
   content: BlockPayload;
   status: "streaming" | "settled";
   readonly seq: number;
+  readonly createdAt: string;
+  updatedAt: string;
 }
 
 export interface TurnCreated {
@@ -37,6 +45,7 @@ export interface TurnCreated {
   readonly turnSeq: number;
   readonly userBlockId: string;
   readonly userBlockSeq: number;
+  readonly createdAt: number;
 }
 
 export interface BlockWritten {
@@ -59,37 +68,45 @@ export class HistoryStore extends Context.Service<
     }) => Effect.Effect<void, HistoryError>;
     readonly createTurn: (
       workspaceId: string,
-      userText: string,
+      userText: string
     ) => Effect.Effect<TurnCreated, HistoryError>;
     readonly appendStreamingBlock: (
       workspaceId: string,
       turnId: string,
       kind: "text" | "thinking",
-      payload: BlockPayload,
+      payload: BlockPayload
     ) => Effect.Effect<BlockWritten, HistoryError>;
     readonly appendToStreamingBlock: (
       blockId: string,
-      payload: BlockPayload,
+      payload: BlockPayload
     ) => Effect.Effect<void, HistoryError>;
-    readonly settleBlock: (blockId: string) => Effect.Effect<void, HistoryError>;
+    readonly settleBlock: (
+      blockId: string
+    ) => Effect.Effect<void, HistoryError>;
     readonly upsertToolBlock: (
       workspaceId: string,
       turnId: string,
       toolCallId: string,
-      payload: Extract<BlockPayload, { kind: "tool_call" }>,
+      payload: Extract<BlockPayload, { kind: "tool_call" }>
     ) => Effect.Effect<BlockWritten, HistoryError>;
     readonly createPendingPermission: (input: {
       readonly workspaceId: string;
       readonly turnId: string;
       readonly toolCallId: string;
       readonly title: string;
-      readonly options: readonly { readonly optionId: string; readonly label: string }[];
+      readonly options: readonly {
+        readonly optionId: string;
+        readonly label: string;
+      }[];
     }) => Effect.Effect<string, HistoryError>;
     readonly completeTurn: (
       turnId: string,
-      status: "completed" | "interrupted" | "cancelled" | "error",
+      status: "completed" | "interrupted" | "cancelled" | "error"
     ) => Effect.Effect<void, HistoryError>;
-    readonly markInterruptedTurns: () => Effect.Effect<readonly string[], HistoryError>;
+    readonly markInterruptedTurns: () => Effect.Effect<
+      readonly string[],
+      HistoryError
+    >;
     readonly listTurns: (input: {
       readonly workspaceId: string;
       readonly beforeSeq?: number | undefined;
@@ -98,16 +115,24 @@ export class HistoryStore extends Context.Service<
     readonly flush: Effect.Effect<void, HistoryError>;
   }
 >()("@sakti/HistoryStore") {
-  static readonly layer = (dbPath: string): Layer.Layer<HistoryStore, HistoryError> =>
+  static readonly layer = (
+    dbPath: string
+  ): Layer.Layer<HistoryStore, HistoryError> =>
     Layer.effect(
       HistoryStore,
       Effect.gen(function* () {
         const { db, sqlite } = yield* Effect.try({
           try: () => openDb(dbPath),
           catch: (error) =>
-            new HistoryError({ message: `failed to open database: ${String(error)}` }),
+            new HistoryError({
+              message: `failed to open database: ${String(error)}`,
+            }),
         });
-        sqlite.exec("UPDATE turns SET status = 'interrupted' WHERE status = 'streaming'");
+        sqlite
+          .prepare(
+            "UPDATE turns SET status = 'interrupted', completed_at = ? WHERE status = 'streaming'"
+          )
+          .run(nowIso());
 
         // Buffered streaming rows, flushed to SQLite every ~250ms and
         // immediately on tool_call / permission / turn boundaries. Seqs are
@@ -135,9 +160,9 @@ export class HistoryStore extends Context.Service<
           nextSeqCache.set(workspaceId, seq + 1);
           sqlite
             .prepare(
-              "UPDATE workspaces SET next_seq = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+              "UPDATE workspaces SET next_seq = ?, updated_at = ? WHERE id = ?"
             )
-            .run(seq + 1, workspaceId);
+            .run(seq + 1, nowIso(), workspaceId);
           return seq;
         };
 
@@ -145,16 +170,18 @@ export class HistoryStore extends Context.Service<
           Effect.try({
             try: operation,
             catch: (error) =>
-              new HistoryError({ message: `database operation failed: ${String(error)}` }),
+              new HistoryError({
+                message: `database operation failed: ${String(error)}`,
+              }),
           });
 
         const upsertBlockStatement = sqlite.prepare(
-          `INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, raw_payload_json, status)
-           VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+          `INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, raw_payload_json, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              content_json = excluded.content_json,
              status = excluded.status,
-             updated_at = CURRENT_TIMESTAMP`,
+             updated_at = excluded.updated_at`
         );
 
         const flush = Effect.gen(function* () {
@@ -176,6 +203,8 @@ export class HistoryStore extends Context.Service<
                   row.kind,
                   JSON.stringify(row.content),
                   row.status,
+                  row.createdAt,
+                  row.updatedAt
                 );
               }
             });
@@ -190,8 +219,8 @@ export class HistoryStore extends Context.Service<
                 Effect.catchIf(
                   flush,
                   () => true,
-                  () => Effect.void,
-                ),
+                  () => Effect.void
+                )
               );
             }, FLUSH_INTERVAL_MS);
             return timer;
@@ -199,7 +228,7 @@ export class HistoryStore extends Context.Service<
           (timer) =>
             Effect.sync(() => {
               clearInterval(timer);
-            }),
+            })
         );
 
         const seedWorkspace = (input: {
@@ -212,18 +241,25 @@ export class HistoryStore extends Context.Service<
         }): Effect.Effect<void, HistoryError> =>
           runDb(() => {
             sqlite
-              .prepare("INSERT OR IGNORE INTO projects (id, name, root_path) VALUES (?, ?, ?)")
+              .prepare(
+                "INSERT OR IGNORE INTO projects (id, name, root_path) VALUES (?, ?, ?)"
+              )
               .run(input.projectId, input.projectName, input.projectRootPath);
             sqlite
               .prepare(
-                "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name) VALUES (?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name) VALUES (?, ?, ?, ?)"
               )
-              .run(input.workspaceId, input.projectId, input.workspaceKind, input.workspaceName);
+              .run(
+                input.workspaceId,
+                input.projectId,
+                input.workspaceKind,
+                input.workspaceName
+              );
           });
 
         const createTurn = (
           workspaceId: string,
-          userText: string,
+          userText: string
         ): Effect.Effect<TurnCreated, HistoryError> =>
           runDb(() =>
             runTx(sqlite, (): TurnCreated => {
@@ -231,45 +267,59 @@ export class HistoryStore extends Context.Service<
               const userBlockId = randomUUID();
               sqlite
                 .prepare(
-                  "INSERT OR IGNORE INTO projects (id, name, root_path) VALUES ('default', 'Default', '.')",
+                  "INSERT OR IGNORE INTO projects (id, name, root_path) VALUES ('default', 'Default', '.')"
                 )
                 .run();
               sqlite
                 .prepare(
-                  "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name) VALUES (?, 'default', 'plan', ?)",
+                  "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name) VALUES (?, 'default', 'plan', ?)"
                 )
                 .run(workspaceId, workspaceId);
+              const createdAtMs = Date.now();
+              const createdAtIso = new Date(createdAtMs).toISOString();
               const turnSeq = allocateSeq(workspaceId);
               sqlite
                 .prepare(
-                  "INSERT INTO turns (id, workspace_id, seq, status, user_text) VALUES (?, ?, ?, 'streaming', ?)",
+                  "INSERT INTO turns (id, workspace_id, seq, status, user_text, created_at) VALUES (?, ?, ?, 'streaming', ?, ?)"
                 )
-                .run(turnId, workspaceId, turnSeq, userText);
+                .run(turnId, workspaceId, turnSeq, userText, createdAtIso);
               const userBlockSeq = allocateSeq(workspaceId);
               sqlite
                 .prepare(
-                  "INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, status) VALUES (?, ?, ?, ?, 'text', ?, 'settled')",
+                  "INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'text', ?, 'settled', ?, ?)"
                 )
                 .run(
                   userBlockId,
                   turnId,
                   workspaceId,
                   userBlockSeq,
-                  JSON.stringify({ kind: "text", text: userText } satisfies BlockPayload),
+                  JSON.stringify({
+                    kind: "text",
+                    text: userText,
+                  } satisfies BlockPayload),
+                  createdAtIso,
+                  createdAtIso
                 );
-              return { turnId, turnSeq, userBlockId, userBlockSeq };
-            }),
+              return {
+                turnId,
+                turnSeq,
+                userBlockId,
+                userBlockSeq,
+                createdAt: createdAtMs,
+              };
+            })
           );
 
         const appendStreamingBlock = (
           workspaceId: string,
           turnId: string,
           kind: "text" | "thinking",
-          payload: BlockPayload,
+          payload: BlockPayload
         ): Effect.Effect<BlockWritten, HistoryError> =>
           Effect.sync(() => {
             const blockId = randomUUID();
             const seq = allocateSeq(workspaceId);
+            const now = nowIso();
             buffered.set(blockId, {
               id: blockId,
               turnId,
@@ -278,13 +328,15 @@ export class HistoryStore extends Context.Service<
               content: payload,
               status: "streaming",
               seq,
+              createdAt: now,
+              updatedAt: now,
             });
             return { blockId, seq };
           });
 
         const appendToStreamingBlock = (
           blockId: string,
-          payload: BlockPayload,
+          payload: BlockPayload
         ): Effect.Effect<void, HistoryError> =>
           Effect.sync(() => {
             const row = buffered.get(blockId);
@@ -292,17 +344,31 @@ export class HistoryStore extends Context.Service<
               return;
             }
             if (row.content.kind === "text" && payload.kind === "text") {
-              row.content = { kind: "text", text: row.content.text + payload.text };
-            } else if (row.content.kind === "thinking" && payload.kind === "thinking") {
-              row.content = { kind: "thinking", text: row.content.text + payload.text };
+              row.content = {
+                kind: "text",
+                text: row.content.text + payload.text,
+              };
+              row.updatedAt = nowIso();
+            } else if (
+              row.content.kind === "thinking" &&
+              payload.kind === "thinking"
+            ) {
+              row.content = {
+                kind: "thinking",
+                text: row.content.text + payload.text,
+              };
+              row.updatedAt = nowIso();
             }
           });
 
-        const settleBlock = (blockId: string): Effect.Effect<void, HistoryError> =>
+        const settleBlock = (
+          blockId: string
+        ): Effect.Effect<void, HistoryError> =>
           Effect.gen(function* () {
             const row = buffered.get(blockId);
             if (row !== undefined) {
               row.status = "settled";
+              row.updatedAt = nowIso();
             }
             yield* flush;
             buffered.delete(blockId);
@@ -312,16 +378,18 @@ export class HistoryStore extends Context.Service<
           workspaceId: string,
           turnId: string,
           toolCallId: string,
-          payload: Extract<BlockPayload, { kind: "tool_call" }>,
+          payload: Extract<BlockPayload, { kind: "tool_call" }>
         ): Effect.Effect<BlockWritten, HistoryError> =>
           Effect.gen(function* () {
             const existing = toolBlockIds.get(toolCallId);
             const settled = payload.status !== "pending";
+            const now = nowIso();
             if (existing !== undefined) {
               const row = buffered.get(existing);
               if (row !== undefined) {
                 row.content = payload;
                 row.status = settled ? "settled" : "streaming";
+                row.updatedAt = now;
                 yield* flush;
                 if (settled) {
                   buffered.delete(existing);
@@ -332,9 +400,14 @@ export class HistoryStore extends Context.Service<
               yield* runDb(() => {
                 sqlite
                   .prepare(
-                    "UPDATE blocks SET content_json = ?, status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    "UPDATE blocks SET content_json = ?, status = ?, updated_at = ? WHERE id = ?"
                   )
-                  .run(JSON.stringify(payload), settled ? "settled" : "streaming", existing);
+                  .run(
+                    JSON.stringify(payload),
+                    settled ? "settled" : "streaming",
+                    now,
+                    existing
+                  );
               });
               return { blockId: existing, seq: 0 };
             }
@@ -349,6 +422,8 @@ export class HistoryStore extends Context.Service<
               content: payload,
               status: settled ? "settled" : "streaming",
               seq,
+              createdAt: now,
+              updatedAt: now,
             });
             yield* flush;
             if (settled) {
@@ -362,14 +437,17 @@ export class HistoryStore extends Context.Service<
           readonly turnId: string;
           readonly toolCallId: string;
           readonly title: string;
-          readonly options: readonly { readonly optionId: string; readonly label: string }[];
+          readonly options: readonly {
+            readonly optionId: string;
+            readonly label: string;
+          }[];
         }): Effect.Effect<string, HistoryError> =>
           Effect.gen(function* () {
             const permissionId = randomUUID();
             yield* runDb(() => {
               sqlite
                 .prepare(
-                  "INSERT INTO pending_permissions (id, workspace_id, turn_id, tool_call_id, title, options_json) VALUES (?, ?, ?, ?, ?, ?)",
+                  "INSERT INTO pending_permissions (id, workspace_id, turn_id, tool_call_id, title, options_json) VALUES (?, ?, ?, ?, ?, ?)"
                 )
                 .run(
                   permissionId,
@@ -377,7 +455,7 @@ export class HistoryStore extends Context.Service<
                   input.turnId,
                   input.toolCallId,
                   input.title,
-                  JSON.stringify(input.options),
+                  JSON.stringify(input.options)
                 );
             });
             return permissionId;
@@ -385,29 +463,32 @@ export class HistoryStore extends Context.Service<
 
         const completeTurn = (
           turnId: string,
-          status: "completed" | "interrupted" | "cancelled" | "error",
+          status: "completed" | "interrupted" | "cancelled" | "error"
         ): Effect.Effect<void, HistoryError> =>
           Effect.gen(function* () {
             yield* flush;
             yield* runDb(() => {
               sqlite
                 .prepare(
-                  "UPDATE turns SET status = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?",
+                  "UPDATE turns SET status = ?, completed_at = ? WHERE id = ?"
                 )
-                .run(status, turnId);
+                .run(status, nowIso(), turnId);
             });
           });
 
-        const markInterruptedTurns = (): Effect.Effect<readonly string[], HistoryError> =>
+        const markInterruptedTurns = (): Effect.Effect<
+          readonly string[],
+          HistoryError
+        > =>
           runDb(() => {
             const rows = sqlite
               .prepare("SELECT id FROM turns WHERE status = 'streaming'")
               .all() as { id: string }[];
             sqlite
               .prepare(
-                "UPDATE turns SET status = 'interrupted', completed_at = CURRENT_TIMESTAMP WHERE status = 'streaming'",
+                "UPDATE turns SET status = 'interrupted', completed_at = ? WHERE status = 'streaming'"
               )
-              .run();
+              .run(nowIso());
             return rows.map((row) => row.id);
           });
 
@@ -417,6 +498,8 @@ export class HistoryStore extends Context.Service<
           kind: row.kind as BlockPayload["kind"],
           payload: JSON.parse(row.contentJson) as BlockPayload,
           status: row.status as BlockDto["status"],
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
         });
 
         const listTurns = (input: {
@@ -433,12 +516,14 @@ export class HistoryStore extends Context.Service<
                 .where(
                   and(
                     eq(turns.workspaceId, input.workspaceId),
-                    input.beforeSeq !== undefined ? lt(turns.seq, input.beforeSeq) : undefined,
-                  ),
+                    input.beforeSeq !== undefined
+                      ? lt(turns.seq, input.beforeSeq)
+                      : undefined
+                  )
                 )
                 .orderBy(desc(turns.seq))
                 .limit(input.limit)
-                .all(),
+                .all()
             );
             if (turnRows.length === 0) {
               return [];
@@ -450,11 +535,11 @@ export class HistoryStore extends Context.Service<
                 .where(
                   inArray(
                     blocks.turnId,
-                    turnRows.map((row) => row.id),
-                  ),
+                    turnRows.map((row) => row.id)
+                  )
                 )
                 .orderBy(asc(blocks.seq))
-                .all(),
+                .all()
             );
             const blocksByTurn = new Map<string, BlockDto[]>();
             for (const row of blockRows) {
@@ -469,6 +554,7 @@ export class HistoryStore extends Context.Service<
                 status: row.status as TurnSummaryDto["status"],
                 userText: row.userText,
                 createdAt: row.createdAt,
+                completedAt: row.completedAt ?? null,
                 blocks: blocksByTurn.get(row.id) ?? [],
               }))
               .reverse();
@@ -487,6 +573,6 @@ export class HistoryStore extends Context.Service<
           listTurns,
           flush,
         };
-      }),
+      })
     );
 }

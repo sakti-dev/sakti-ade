@@ -1,7 +1,10 @@
-import { fireEvent, render } from "@solidjs/testing-library";
 import type { ServerEvent } from "@sakti-code/server";
+import { fireEvent, render } from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { WsClient } from "~/shared/lib/ws-client";
+
 import { SessionTurn } from "../components/timeline/session-turn";
 import {
   activeSessionStore,
@@ -15,7 +18,6 @@ import {
   switchWorkspace,
   workspaceStatus,
 } from "../stores/chat-store";
-import type { WsClient } from "~/shared/lib/ws-client";
 
 const createMockWsClient = () => {
   const listeners = new Set<(event: ServerEvent) => void>();
@@ -69,14 +71,44 @@ describe("chat-store runtime & active-only RAM", () => {
       .mockResolvedValueOnce({
         json: async () => ({
           nextBeforeSeq: 10,
-          turns: [{ id: "t-new", intermediates: [], intermediateCount: 0, intermediatesLoaded: false, loadedMessageIds: [], summary: null, turnId: "t-new", startedAt: 2, endedAt: 3, error: null, userMessage: null, working: false }],
+          turns: [
+            {
+              id: "t-new",
+              intermediates: [],
+              intermediateCount: 0,
+              intermediatesLoaded: false,
+              loadedMessageIds: [],
+              summary: null,
+              turnId: "t-new",
+              startedAt: 2,
+              endedAt: 3,
+              error: null,
+              userMessage: null,
+              working: false,
+            },
+          ],
         }),
         ok: true,
       })
       .mockResolvedValueOnce({
         json: async () => ({
           nextBeforeSeq: null,
-          turns: [{ id: "t-old", intermediates: [], intermediateCount: 0, intermediatesLoaded: false, loadedMessageIds: [], summary: null, turnId: "t-old", startedAt: 1, endedAt: 2, error: null, userMessage: null, working: false }],
+          turns: [
+            {
+              id: "t-old",
+              intermediates: [],
+              intermediateCount: 0,
+              intermediatesLoaded: false,
+              loadedMessageIds: [],
+              summary: null,
+              turnId: "t-old",
+              startedAt: 1,
+              endedAt: 2,
+              error: null,
+              userMessage: null,
+              working: false,
+            },
+          ],
         }),
         ok: true,
       });
@@ -92,7 +124,10 @@ describe("chat-store runtime & active-only RAM", () => {
     expect(hasMoreTurns()).toBe(true);
 
     await loadOlderTurns("ws-2");
-    expect(activeSessionStore.store.turns.map((t) => t.id)).toEqual(["t-old", "t-new"]);
+    expect(activeSessionStore.store.turns.map((t) => t.id)).toEqual([
+      "t-old",
+      "t-new",
+    ]);
     expect(hasMoreTurns()).toBe(false);
 
     vi.unstubAllGlobals();
@@ -145,20 +180,28 @@ describe("chat-store runtime & active-only RAM", () => {
             {
               blocks: [
                 {
+                  createdAt: "2026-12-04 16:13:12",
                   id: "b1",
                   kind: "text",
                   payload: { kind: "text", text: "list files in this repo" },
                   seq: 52,
                   status: "settled",
+                  updatedAt: "2026-12-04 16:13:12",
                 },
                 {
+                  createdAt: "2026-12-04 16:13:19",
                   id: "b2",
                   kind: "thinking",
-                  payload: { kind: "thinking", text: "The user wants files listed." },
+                  payload: {
+                    kind: "thinking",
+                    text: "The user wants files listed.",
+                  },
                   seq: 53,
                   status: "streaming",
+                  updatedAt: "2026-12-04 20:51:41",
                 },
                 {
+                  createdAt: "2026-12-04 16:13:19",
                   id: "b3",
                   kind: "tool_call",
                   payload: {
@@ -170,8 +213,11 @@ describe("chat-store runtime & active-only RAM", () => {
                   },
                   seq: 54,
                   status: "streaming",
+                  updatedAt: "2026-12-04 20:51:41",
                 },
               ],
+              completedAt: null,
+              createdAt: "2026-12-04 16:13:12",
               id: "turn-51",
               seq: 51,
               status: "interrupted",
@@ -180,20 +226,102 @@ describe("chat-store runtime & active-only RAM", () => {
           ],
         }),
         ok: true,
-      }),
+      })
     );
 
     connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
     await switchWorkspace("ws-db");
 
     const { container, getByText } = render(() =>
-      SessionTurn({ sessionId: "ws-db", turn: () => activeSessionStore.store.turns[0]! }),
+      SessionTurn({
+        sessionId: "ws-db",
+        turn: () => activeSessionStore.store.turns[0]!,
+      })
     );
 
-    fireEvent.click(getByText(/Interrupted after/));
+    fireEvent.click(getByText(/Interrupted after 7s/u));
     flush();
 
-    expect(container.querySelector('[data-component="timeline-renderer"]')?.children.length).toBeGreaterThan(0);
+    expect(activeSessionStore.store.turns[0]?.userMessage?.timestamp).toBe(
+      Date.UTC(2026, 11, 4, 16, 13, 12)
+    );
+    expect(
+      container.querySelector('[data-component="timeline-renderer"]')?.children
+        .length
+    ).toBeGreaterThan(0);
+    vi.unstubAllGlobals();
+  });
+
+  it("parses SQLite UTC timestamps and completedAt for persisted turn durations and footers", async () => {
+    const mock = createMockWsClient();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        json: async () => ({
+          nextBeforeSeq: null,
+          turns: [
+            {
+              blocks: [
+                {
+                  createdAt: "2026-12-04 15:33:17",
+                  id: "b1",
+                  kind: "text",
+                  payload: { kind: "text", text: "hi" },
+                  seq: 48,
+                  status: "settled",
+                  updatedAt: "2026-12-04 15:33:17",
+                },
+                {
+                  createdAt: "2026-12-04 15:33:19",
+                  id: "b2",
+                  kind: "thinking",
+                  payload: { kind: "thinking", text: "Thinking deeply" },
+                  seq: 49,
+                  status: "settled",
+                  updatedAt: "2026-12-04 15:33:26",
+                },
+                {
+                  createdAt: "2026-12-04 15:33:19",
+                  id: "b3",
+                  kind: "text",
+                  payload: { kind: "text", text: "Hello!" },
+                  seq: 50,
+                  status: "settled",
+                  updatedAt: "2026-12-04 15:33:26",
+                },
+              ],
+              completedAt: "2026-12-04 15:33:26",
+              createdAt: "2026-12-04 15:33:17",
+              id: "turn-47",
+              seq: 47,
+              status: "completed",
+              userText: "hi",
+            },
+          ],
+        }),
+        ok: true,
+      })
+    );
+
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+    await switchWorkspace("ws-db-utc");
+
+    const turn = activeSessionStore.store.turns[0];
+    if (!turn) {
+      throw new Error("turn missing");
+    }
+    expect(turn.startedAt).toBe(Date.UTC(2026, 11, 4, 15, 33, 17));
+    expect(turn.endedAt).toBe(Date.UTC(2026, 11, 4, 15, 33, 26));
+    expect(turn.userMessage?.timestamp).toBe(Date.UTC(2026, 11, 4, 15, 33, 17));
+    expect(turn.summary?.timestamp).toBe(Date.UTC(2026, 11, 4, 15, 33, 26));
+
+    const { getByText } = render(() =>
+      SessionTurn({
+        sessionId: "ws-db-utc",
+        turn: () => activeSessionStore.store.turns[0] ?? turn,
+      })
+    );
+    expect(getByText(/Worked for 9s/u)).toBeTruthy();
     vi.unstubAllGlobals();
   });
 });

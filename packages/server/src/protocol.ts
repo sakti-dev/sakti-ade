@@ -4,7 +4,11 @@
  * side only serves paginated history reads.
  */
 
-export type WorkspaceStatus = "idle" | "streaming" | "interrupted" | "needs_approval";
+export type WorkspaceStatus =
+  | "idle"
+  | "streaming"
+  | "interrupted"
+  | "needs_approval";
 
 export interface ChatSendCommand {
   readonly type: "chat.send";
@@ -40,6 +44,7 @@ export interface TurnAckEvent {
   readonly turnId: string;
   readonly seq: number;
   readonly userBlockId: string;
+  readonly timestamp?: number;
 }
 
 export interface BlockPayloadText {
@@ -102,6 +107,7 @@ export interface TurnEndEvent {
   readonly turnId: string;
   readonly seq: number;
   readonly status: "completed" | "interrupted" | "cancelled" | "error";
+  readonly timestamp?: number;
 }
 
 export interface WorkspaceStatusEvent {
@@ -145,9 +151,15 @@ export type ServerEvent =
 export interface TurnSummaryDto {
   readonly id: string;
   readonly seq: number;
-  readonly status: "streaming" | "completed" | "interrupted" | "cancelled" | "error";
+  readonly status:
+    | "streaming"
+    | "completed"
+    | "interrupted"
+    | "cancelled"
+    | "error";
   readonly userText: string;
   readonly createdAt: string;
+  readonly completedAt: string | null;
   readonly blocks: readonly BlockDto[];
 }
 
@@ -157,6 +169,8 @@ export interface BlockDto {
   readonly kind: BlockPayload["kind"];
   readonly payload: BlockPayload;
   readonly status: "streaming" | "settled";
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
 }
 
 export interface WorkspaceSummaryDto {
