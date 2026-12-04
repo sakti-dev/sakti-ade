@@ -41,20 +41,16 @@ const createWindow = (args: readonly string[]): void => {
   if (is.dev && process.env["ELECTRON_RENDERER_URL"]) {
     mainWindow.loadURL(process.env["ELECTRON_RENDERER_URL"]);
   } else {
-    mainWindow.loadFile(
-      path.join(import.meta.dirname, "../renderer/index.html")
-    );
+    mainWindow.loadFile(path.join(import.meta.dirname, "../renderer/index.html"));
   }
 };
 
 const resolveHarnessScriptPath = (): string => {
   // Packaged: extraResources copy. Dev: resolve through the workspace package.
-  if (process.resourcesPath !== undefined && process.resourcesPath.length > 0) {
+  if (app.isPackaged) {
     return path.join(process.resourcesPath, "harness/mock-acp-harness.mjs");
   }
-  return fileURLToPath(
-    import.meta.resolve("@sakti-code/server/harness/mock-acp-harness.mjs"),
-  );
+  return fileURLToPath(import.meta.resolve("@sakti-code/server/harness/mock-acp-harness.mjs"));
 };
 
 app.on("window-all-closed", () => {

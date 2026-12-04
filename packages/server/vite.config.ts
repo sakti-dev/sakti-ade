@@ -1,6 +1,12 @@
 import { defineConfig } from "vite-plus";
 
 export default defineConfig({
+  lint: {
+    options: {
+      typeAware: true,
+      typeCheck: true,
+    },
+  },
   pack: {
     // The mock harness is bundled as a standalone entry so it can be spawned
     // as a plain Node subprocess from the packaged app.
