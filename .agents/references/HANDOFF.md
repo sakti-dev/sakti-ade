@@ -1,22 +1,45 @@
-# Handoff
+# Session Handoff (2026-12-07)
 
-## Completed
+## Current Repo State
 
-- Initialized Turborepo + `pnpm` + **Electron** + **SolidJS v2** (`2.0.4`, `@solidjs/web`, `@solidjs/router@2.0.1`, `@solidjs/vite-plugin@3.0.0`) + **TailwindCSS v4** + **Vitest** (`@solidjs/testing-library@1.0.0-rc.2`).
-- Configured **Vite+ (`vp`)** and **Ultracite v8** (`oxlint` + `oxfmt`) with DDD folder structure (`src/domains/<domain>/`) and colocated `__tests__/`.
-- Locked ubiquitous language in [GLOSSARY.md](GLOSSARY.md) and updated [AGENTS.md](AGENTS.md) with **Orchestration Routing Rules** (`orca-ide`, `--agent mistral-vibe`).
-- Implemented all 6 desktop-UI tracer tickets (app shell, workspace sidebar, settings/inspector context, workspace-scoped tabs, chat view shell, inspector files/tabs) plus ui-sdk popover animations, sidebar polish, and session persistence.
-- Charted the **ACP Runtime** Wayfinder map ([.scratch/acp-runtime/map.md](.scratch/acp-runtime/map.md)), published [spec.md](.scratch/acp-runtime/spec.md) and 6 tickets in [.scratch/acp-runtime/tickets/](.scratch/acp-runtime/tickets/).
-- Locked ADRs: [0001 ADE-owned SQLite history](docs/adr/0001-ade-owned-sqlite-history.md), [0002 Effect server WebSocket](docs/adr/0002-effect-server-websocket.md).
-- **ACP Ticket 01 done**: `vendor/velomark` git submodule (sakti-dev/velomark, `pnpm-workspace.yaml` wired), `@velomark/*` migrated to SolidJS v2 and bumped to `2.0.0` (peer `solid-js ^2.0.0` / `@solidjs/web ^2.0.4`). All 258 velomark tests pass; `vp check` clean. Velomark commits are **local only — push `sakti-dev/velomark` when ready**.
-- **ACP Ticket 02 done**: new workspace package `packages/server` (`@sakti-code/server`, built with `vp pack`): Effect **4.2.0** runtime (`Context.Service` class-style keys, data-first combinators + `.pipe(dual)`, `Scope.provide`/`forkIn`, `effect/process` `ChildProcessSpawner`), Drizzle + `better-sqlite3` (WAL) with the 5-table schema in `src/db/`, `HistoryStore` (250 ms buffered flush, in-memory per-workspace seq cursor), `ChatHub` (turn fibers forked onto the hub scope via `forkIn`), real HTTP (`GET /health`, `GET /workspaces/:id/turns?beforeSeq=&limit=`, token via query or `Bearer`) + WS (`/ws?token=`, handshake happens on `socket.reader` acquisition — must be synchronous in the handler!), mock ACP harness (`src/harness/mock-acp-harness.ts`, bundled to `dist/harness/`), Electron main + preload handoff (`startRuntimeAsync`, `additionalArguments`, `window.saktiRuntime`). E2E vitest drives real HTTP + real `WebSocket` against temp SQLite.
+- **Branch / HEAD**: `main` through `23a4aec` (building on `.scratch/sakti-v1-completion` tickets 01–08 at `2577b20`).
+- **Recently Landed Commits (`e1bf4b0`, `23a4aec`)**:
+  1. **Turborepo -> Vite+ migration**: Removed `turbo.json`; configured native Vite+ task caching and package dependency ordering in `vite.config.ts`, `apps/desktop/vite.config.ts`, `package.json`, `apps/desktop/package.json`, `.gitignore`, and `pnpm-workspace.yaml` (pinning `vite@*` to `@voidzero-dev/vite-plus-core@8.4.0`).
+  2. **Dev CORS preflight fix**: Updated `OPTIONS` `Access-Control-Allow-Methods` / headers in `packages/server/src/server/chat-server.ts` so `PUT`/`DELETE` mutations succeed from `http://localhost:5173`.
+  3. **Orca-aligned Profile sync, null hydration & session continuity** (`packages/server/src/hub/settings-surface.ts`, `packages/server/src/hub/chat-hub.ts`, `packages/server/src/history/history-store.ts`, `apps/desktop/src/domains/settings/`):
+     - `NULL`-harness workspaces inherit the active Profile's role on open/hydration (`resolveInitialWorkspaceHarness`, `hydrateWorkspaceState`).
+     - Profile updates and activations sync idle non-overridden workspaces immediately and stage busy ones in `pendingProfileSync` until `endTurn` settles (`syncFollowingWorkspaces`).
+     - Idle harness switches clear incompatible `model_id`/`thinking_level` prefs, replay cached `harness_settings.catalog_json` options immediately, and preserve the outgoing `harnessSessionId` in `previousSessionByWorkspace` so idle `A -> B -> A` switch-backs restore the native session without context loss.
+  4. **Deferred first-chat `"Switched from X to Y"` divider** (`packages/server/src/protocol.ts`, `packages/server/src/history/history-store.ts`, `packages/server/src/hub/chat-hub.ts`, `apps/desktop/src/domains/chat/stores/session-store.ts`, `apps/desktop/src/domains/chat/stores/chat-store.ts`):
+     - No divider is written or emitted on dropdown selection or Profile sync.
+     - Inside `attemptTurn`'s `!alreadyOpened` path (only after `ensureSession` + `setWorkspaceSession` succeed), `emitDeferredSwitchNotice` calls `recordHarnessSwitchNoticeBeforeTurn` to splice `"Switched from <From> to <To>"` ahead of `targetTurnId` when a prior non-notice turn exists with a different `harness_id`.
+     - SQLite shifts `turns.seq` via two-phase negation (respecting unique `(workspace_id, seq)`) and `blocks.seq`; `buildHandoffSummary` excludes notice-only turns.
+     - Live WS broadcasts `acp.update` with `beforeTurnId: targetTurnId`, which `handleAcpUpdate` -> `addNoticeBeforeTurn` splices immediately before the active user turn and reindexes `msgLocation`.
+  5. **Knowledge base & ADR updates**: Added [docs/adr/0003-profile-sync-and-harness-handoff.md](docs/adr/0003-profile-sync-and-harness-handoff.md) and updated [AGENTS.md](AGENTS.md), [docs/adr/0001-ade-owned-sqlite-history.md](docs/adr/0001-ade-owned-sqlite-history.md), and this handoff doc.
 
-## Next Step (in a fresh Orca session with `ORCA_TERMINAL_HANDLE`)
+## Last Verified Checks
 
-1. Implement ACP runtime ticket **03** — port chat state (`session-store`, `token-batcher`, virtual list, message timeline) from `/home/eekrain/CODE/sakti-code` 1:1 into SolidJS v2 under `apps/desktop/src/domains/chat/` ([.scratch/acp-runtime/tickets/03-port-chat-state-solid-v2.md](.scratch/acp-runtime/tickets/03-port-chat-state-solid-v2.md), unblocked). Then **05** (vibe-acp adapter), **04** (wire chat WS), **06** (permission/resume queues).
-2. Per ticket: flip `status: done` in the ticket file inside the implementing commit; append closed decision tickets to the map.
-3. Known quirks:
-   - `vibe-acp` fails at import on this machine (`AcpMcpServer` import error in `agent-client-protocol` 0.10.1) — relevant for ticket 05 live testing.
-   - `vendor/velomark` standalone `pnpm install` fails (upstream dep rot: its lockfile pins `vite-plus@1.9.0` needing unpublished `@vitest/utils@5.1.2`, and `@shikijs/types@4.6.0` doesn't exist). Tests must run via the parent workspace (`pnpm -w run test`), which passes 7/7.
-   - Effect 4.2.0 API notes: `Schema.TaggedError` (not `TaggedErrorClass`), `Context.Service<Self, Shape>()("id")` two-stage call for class keys, `Effect.exit` tags are `"Success" | "Failure"`, `Effect.match` handlers are pure (use `matchEffect` for effectful branches), no `Effect.pipe`/`Effect.either`, `Scope.provide(scope)`, `Effect.forkIn(scope)`.
-   - Repo-wide `pnpm -w run check` (vp check) flags ~117 pre-existing formatting drifts — per-package `vp check` is clean; treat repo-wide fix as a separate chore, not per-ticket.
+Run right after the final code/test edits:
+
+- `pnpm exec oxfmt --check` on all edited source/test/doc files: passed
+- `pnpm typecheck` (`7/7` tasks): passed
+- `pnpm build`: passed
+- `pnpm test` (`11/11` tasks):
+  - `@sakti-code/server`: `12` test files, `87` tests passed
+  - `@sakti-code/desktop`: `53` test files, `296` tests passed
+  - `@velomark/core` (`22` files / `213`), `@velomark/math` (`1` / `11`), `@velomark/mermaid` (`1` / `12`), `@velomark/code` (`1` / `22`): passed
+- `ripwire . --quality-delta`: `0` dead-code findings; only pre-existing `short-horizon-churn` notices on `ChatHub`/`ChatHub.layer`.
+
+## Recommended Next Actions for Incoming Agent
+
+1. **Live Electron runtime verification** (automated suite uses `mock-acp-harness.ts`; real UI/runtime smoke tests against live `agy` and `vibe-acp` binaries have not been re-run since these fixes):
+   - Launch dev Electron app and test `#/settings` Profile updates (`PUT /settings/profiles/:id`), Plan/Mission dropdown switches, `A -> B -> A` toggles, and real first-chat `"Switched from X to Y"` rendering before/after reload.
+2. **Remaining workspace / product items**:
+   - Push local `vendor/velomark` submodule commits to `sakti-dev/velomark` when requested.
+   - Check Observational Memory support or post-ticket-08 features with the user once live verification is complete.
+
+## Quick Reference & Gotchas
+
+- Read [AGENTS.md](AGENTS.md) and [docs/adr/0003-profile-sync-and-harness-handoff.md](docs/adr/0003-profile-sync-and-harness-handoff.md) before modifying Profiles, harnesses, ACP sessions, or notices.
+- Use **Vite+ (`vp`)** (`pnpm typecheck`, `pnpm build`, `pnpm test`), never `turbo`; run `vendor/velomark` tests from workspace root rather than standalone `pnpm install` inside the submodule.
+- Use `orca-ide` (`--agent mistral-vibe`) for worker orchestration if spawning Orca workers, and run `ripwire . --quality-delta` before declaring work complete.

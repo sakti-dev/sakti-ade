@@ -8,6 +8,7 @@
 Sakti Code is an Agentic Development Environment (ADE) that communicates with multiple external **Harnesses** (starting with Mistral Vibe and Antigravity, plus a future custom harness) over ACP. Users can run multiple **Missions** in parallel, switch harnesses per **Workspace**, and force-close/reopen the desktop app.
 
 We needed to decide:
+
 1. Whether the ADE or each Harness owns the canonical chat history and Mission state.
 2. Where that state is persisted.
 
@@ -17,7 +18,7 @@ We needed to decide:
 2. **SQLite in Electron `userData`**: Persist Projects, Missions, turns/blocks, and pending permission requests in a local SQLite database inside Electron's `userData` directory.
 3. **Clean repositories**: Repo-local `.sakti/` directories are reserved strictly for declarative configuration (skills, commands, agents) and never for runtime chat/mission state.
 4. **UI session split**: Lightweight UI state (active project, open tabs per workspace) remains in `localStorage` (`SessionProvider`).
-5. **Resume & handoff**: On reopen with the same harness, attempt ACP `session/load` with `harnessSessionId`; if unsupported, expired, or switching to a different harness, start `session/new` and inject a compact handoff from SQLite. Incomplete turns from a force-close are marked `interrupted` and surfaced via a non-blocking top-right **Resume All** toast.
+5. **Resume & handoff**: On reopen with the same harness, attempt ACP `session/load` with `harnessSessionId`; if unsupported, expired, or switching to a different harness, start `session/new` and inject a compact handoff from SQLite. Switch timeline dividers (`Switched from X to Y`) defer until `session/new` opens on the new harness, while idle `A -> B -> A` toggles preserve the prior native session (see [0003 Profile Sync and Harness Handoff](0003-profile-sync-and-harness-handoff.md)). Incomplete turns from a force-close are marked `interrupted` and surfaced via a non-blocking top-right **Resume All** toast.
 
 ## Consequences
 

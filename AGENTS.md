@@ -14,10 +14,11 @@ Sakti Code is a desktop coding agent built from scratch with **Electron** and **
 
 ## Core Architecture Rules
 
-- **Stack**: Electron + SolidJS v2 (latest 2.x) + Effect v4 (supervised in-process HTTP/WS server) + SQLite (`better-sqlite3` WAL + Drizzle) + ACP harnesses (`vibe-acp` first).
+- **Stack**: Electron + SolidJS v2 (latest 2.x) + Effect v4 (supervised in-process HTTP/WS server) + SQLite (`better-sqlite3` WAL + Drizzle) + ACP harnesses (`vibe-acp`, `antigravity`).
 - **Submodules**: `vendor/velomark` (SolidJS v2-migrated markdown renderer) wired via `pnpm-workspace.yaml`.
-- **ADRs**: See [docs/adr/0001-ade-owned-sqlite-history.md](docs/adr/0001-ade-owned-sqlite-history.md) and [docs/adr/0002-effect-server-websocket.md](docs/adr/0002-effect-server-websocket.md).
-- **Toolchain**: Use **Vite+ (`vp`)** with `pnpm` (`vp check`, `vp check --fix`, `vp run ...`) for formatting, linting, type-checking, and task execution.
+- **ADRs**: See [docs/adr/0001-ade-owned-sqlite-history.md](docs/adr/0001-ade-owned-sqlite-history.md) (ADE-owned history), [docs/adr/0002-effect-server-websocket.md](docs/adr/0002-effect-server-websocket.md) (Effect WS server), and read [docs/adr/0003-profile-sync-and-harness-handoff.md](docs/adr/0003-profile-sync-and-harness-handoff.md) when modifying harnesses, Profiles, ACP sessions, handoff summaries, or timeline dividers.
+- **Toolchain**: Use **Vite+ (`vp`)** with `pnpm` (`vp check`, `vp check --fix`, `pnpm typecheck`, `pnpm build`, `pnpm test` via root [vite.config.ts](vite.config.ts) `run.cache` and [apps/desktop/vite.config.ts](apps/desktop/vite.config.ts) `dependsOn`); keep `vite@*` pinned to `@voidzero-dev/vite-plus-core@8.4.0` in [pnpm-workspace.yaml](pnpm-workspace.yaml) instead of Turborepo.
+- **HTTP & Dev CORS**: Electron dev serves the renderer on `http://localhost:5173` against `@sakti-code/server` on `127.0.0.1:<ephemeral>`. Whenever adding HTTP methods or headers in `packages/server/src/server/chat-server.ts`, include them in `OPTIONS` preflight `Access-Control-Allow-Methods` / `Access-Control-Allow-Headers` (`PUT`/`DELETE` mutations fail preflight silently otherwise).
 - **Folder Structure (DDD)**: Organize app code by domain (`src/domains/<domain>/` with colocated `components/`, `stores/`, `lib/`, and `__tests__/`), keeping cross-domain primitives in `src/shared/`.
 - **Imports**: Use the `~/` tsconfig path alias (`~/domains/...`, `~/shared/...`) for cross-domain and `src/shared/` imports; use relative paths only for adjacent/same-domain files when closer.
 - **Testing**: Colocate tests in `__tests__/` directories right next to the code they test (e.g., `src/__tests__/app.test.tsx`, `src/domains/<domain>/__tests__/*.test.ts(x)`).
