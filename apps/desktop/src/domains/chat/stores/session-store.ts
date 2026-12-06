@@ -64,6 +64,11 @@ export interface SessionStoreData {
 export interface SessionActions {
   addAssistantMessage: (msg: UIMessage) => void;
   addNotice: (notice: NoticeInput) => void;
+  addNoticeBeforeTurn: (
+    beforeTurnId: string,
+    notice: NoticeInput,
+    turnId?: string
+  ) => void;
   addOmMarker: (msgId: string, marker: OmMarkerInput) => void;
   addToolCall: (
     msgId: string,
@@ -124,6 +129,22 @@ interface MsgLocation {
   /** Index into intermediates[]. Ignored when inSummary is true. */
   msgIdx: number;
 }
+
+const toNoticePart = (notice: NoticeInput): MessagePart => ({
+  type: "notice",
+  tone: notice.tone,
+  label: notice.label,
+  ...(notice.detail !== undefined ? { detail: notice.detail } : {}),
+});
+
+const makeNoticeMessage = (id: string, part: MessagePart): UIMessage => ({
+  content: "",
+  id,
+  isStreaming: false,
+  parts: [part],
+  role: "assistant",
+  timestamp: Date.now(),
+});
 
 export function createSessionStore(): SessionStore {
   const [store, setStore] = createStore<SessionStoreData>({
@@ -274,12 +295,7 @@ export function createSessionStore(): SessionStore {
       if (turnIdx < 0) {
         return;
       }
-      const part: MessagePart = {
-        type: "notice",
-        tone: notice.tone,
-        label: notice.label,
-        ...(notice.detail !== undefined ? { detail: notice.detail } : {}),
-      };
+      const part = toNoticePart(notice);
       let noticeId: string | null = null;
       setStore((s) => {
         const t = s.turns[turnIdx];
@@ -292,18 +308,41 @@ export function createSessionStore(): SessionStore {
           return;
         }
         noticeId = `notice-${crypto.randomUUID()}`;
-        t.summary = {
-          content: "",
-          id: noticeId,
-          isStreaming: false,
-          parts: [part],
-          role: "assistant",
-          timestamp: Date.now(),
-        };
+        t.summary = makeNoticeMessage(noticeId, part);
       });
       if (noticeId !== null) {
         indexMessage(noticeId, turnIdx, 0, true);
       }
+      flush();
+    },
+
+    addNoticeBeforeTurn(beforeTurnId, notice, turnId) {
+      const part = toNoticePart(notice);
+      const noticeMsg = makeNoticeMessage(
+        `notice-${crypto.randomUUID()}`,
+        part
+      );
+      const now = Date.now();
+      const dividerTurn: Turn = {
+        endedAt: now,
+        error: null,
+        id: turnId ?? crypto.randomUUID(),
+        intermediateCount: 0,
+        intermediates: [],
+        intermediatesLoaded: false,
+        loadedMessageIds: [],
+        summary: noticeMsg,
+        startedAt: now,
+        turnId: turnId ?? null,
+        userMessage: null,
+        working: false,
+      };
+      setStore((s) => {
+        const idx = s.turns.findIndex((t) => t.turnId === beforeTurnId);
+        const insertAt = idx >= 0 ? idx : Math.max(0, s.turns.length - 1);
+        s.turns.splice(insertAt, 0, dividerTurn);
+      });
+      reindexAll();
       flush();
     },
 

@@ -45,6 +45,7 @@ import {
 import {
   createHarnessRegistry,
   type CreateHarnessRegistryOptions,
+  type HarnessRegistry,
 } from "../harness/harness-registry.ts";
 import {
   HistoryStore,
@@ -106,7 +107,11 @@ import {
   mergeMissionBranch,
   renameMissionBranch,
 } from "../worktree/worktree-manager.ts";
-import { createSettingsSurface } from "./settings-surface.ts";
+import {
+  cachedOptionsForHarness,
+  createSettingsSurface,
+  resolveInitialWorkspaceHarness,
+} from "./settings-surface.ts";
 
 export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
   "ChatHubError",
@@ -449,6 +454,85 @@ const createOverrideTracker = (
     }),
 });
 
+/**
+ * Switches an idle workspace's harness while preserving the outgoing harness's
+ * native session id for an accidental `A -> B -> A` switch-back before a turn
+ * runs on `B`.
+ */
+const createWorkspaceHarnessSwitcher =
+  (deps: {
+    readonly historyStore: Context.Service.Shape<typeof HistoryStore>;
+    readonly harnesses: HarnessRegistry;
+    readonly recycleConnection: (workspaceId: string) => Effect.Effect<void>;
+    readonly harnessByWorkspace: Map<string, AcpHarnessId>;
+    readonly configByWorkspace: Map<string, readonly ConfigOptionDto[]>;
+    readonly timelines: Map<string, AcpContextTimeline>;
+    readonly initializedSessions: Set<string>;
+    readonly previousSessionByWorkspace: Map<
+      string,
+      { readonly harnessId: AcpHarnessId; readonly harnessSessionId: string }
+    >;
+  }) =>
+  (
+    workspaceId: string,
+    nextHarnessId: AcpHarnessId,
+    options?: { readonly clearPrefs?: boolean | undefined }
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const {
+        configByWorkspace,
+        harnessByWorkspace,
+        harnesses,
+        historyStore,
+        initializedSessions,
+        previousSessionByWorkspace,
+        recycleConnection,
+        timelines,
+      } = deps;
+      const currentSession = yield* Effect.orDie(
+        historyStore.getWorkspaceSession(workspaceId)
+      );
+      yield* recycleConnection(workspaceId);
+      harnessByWorkspace.set(workspaceId, nextHarnessId);
+      configByWorkspace.delete(workspaceId);
+      timelines.delete(workspaceId);
+      initializedSessions.delete(workspaceId);
+
+      const stashed = previousSessionByWorkspace.get(workspaceId);
+      let restoredSessionId: string | null = null;
+      if (stashed !== undefined && stashed.harnessId === nextHarnessId) {
+        restoredSessionId = stashed.harnessSessionId;
+        previousSessionByWorkspace.delete(workspaceId);
+      } else if (
+        stashed === undefined &&
+        currentSession?.harnessId != null &&
+        currentSession.harnessSessionId != null
+      ) {
+        previousSessionByWorkspace.set(workspaceId, {
+          harnessId: harnesses.normalize(currentSession.harnessId),
+          harnessSessionId: currentSession.harnessSessionId,
+        });
+      }
+
+      yield* Effect.orDie(
+        historyStore.setWorkspaceSession({
+          harnessId: nextHarnessId,
+          harnessSessionId: restoredSessionId,
+          workspaceId,
+        })
+      );
+      if (options?.clearPrefs === true) {
+        yield* Effect.orDie(
+          historyStore.setWorkspaceRoleConfig({
+            harnessId: nextHarnessId,
+            modelId: null,
+            thinkingLevel: null,
+            workspaceId,
+          })
+        );
+      }
+    });
+
 export class ChatHub extends Context.Service<
   ChatHub,
   {
@@ -656,6 +740,18 @@ export class ChatHub extends Context.Service<
         // A `full_access` -> restricted downgrade must recycle only that
         // workspace's subprocess, and only once its in-flight turn unwinds.
         const pendingRecycles = new Set<string>();
+        // Like Orca's staged `pendingProviderSwitch`: a Profile update or
+        // activation while a turn streams waits until the turn goes idle.
+        const pendingProfileSync = new Set<string>();
+        // Preserves the outgoing harness's native session id across an idle
+        // A -> B -> A switch-back before any turn opens a session on B.
+        const previousSessionByWorkspace = new Map<
+          string,
+          {
+            readonly harnessId: AcpHarnessId;
+            readonly harnessSessionId: string;
+          }
+        >();
         // Concurrent steering (`promptSteers` dialects): the workspace keeps its
         // active turn while a second `session/prompt` runs alongside it. The
         // steered turn is registered here until it is promoted (the active
@@ -704,7 +800,15 @@ export class ChatHub extends Context.Service<
             const session = yield* Effect.orDie(
               historyStore.getWorkspaceSession(workspaceId)
             );
-            const harnessId = harnesses.normalize(session?.harnessId ?? null);
+            const harnessId =
+              session?.harnessId != null
+                ? harnesses.normalize(session.harnessId)
+                : yield* resolveInitialWorkspaceHarness({
+                    harnesses,
+                    historyStore,
+                    overridesProfileFor,
+                    workspaceId,
+                  });
             harnessByWorkspace.set(workspaceId, harnessId);
             if (!permissionModeByWorkspace.has(workspaceId)) {
               const stored = yield* Effect.orDie(
@@ -1572,10 +1676,15 @@ export class ChatHub extends Context.Service<
               historyStore.getWorkspaceConfig(workspaceId)
             );
             const harnessId = harnessIdFor(workspaceId);
+            const cachedOptions = yield* cachedOptionsForHarness(
+              historyStore,
+              harnessId,
+              prefs
+            );
             yield* broadcast({
               type: "workspace.config",
               workspaceId,
-              configOptions: [],
+              configOptions: cachedOptions,
               harnessId,
               promptSteers: harnesses.dialect(harnessId).promptSteers,
               selected: {
@@ -1645,6 +1754,23 @@ export class ChatHub extends Context.Service<
          * live through ACP `session/set_config_option` instead of restarting
          * the subprocess.
          */
+        const switchWorkspaceHarnessState = createWorkspaceHarnessSwitcher({
+          configByWorkspace,
+          harnessByWorkspace,
+          harnesses,
+          historyStore,
+          initializedSessions,
+          previousSessionByWorkspace,
+          recycleConnection,
+          timelines,
+        });
+
+        /**
+         * Applies one role slot of the active Profile to a workspace. When the
+         * harness stays the same and a session is already running, pushes the
+         * new model/thinking live through ACP `session/set_config_option`
+         * instead of restarting the subprocess.
+         */
         const applyRoleConfig = (
           workspaceId: string,
           roleId: ProfileRoleId
@@ -1661,18 +1787,7 @@ export class ChatHub extends Context.Service<
               // Cross-harness handoff: tear down ONLY this workspace's
               // subprocess, keep every historical turn's provenance, and let
               // the next `session/new` seed the new harness from SQLite.
-              yield* recycleConnection(workspaceId);
-              harnessByWorkspace.set(workspaceId, harnessId);
-              configByWorkspace.delete(workspaceId);
-              timelines.delete(workspaceId);
-              initializedSessions.delete(workspaceId);
-              yield* Effect.orDie(
-                historyStore.setWorkspaceSession({
-                  harnessId,
-                  harnessSessionId: null,
-                  workspaceId,
-                })
-              );
+              yield* switchWorkspaceHarnessState(workspaceId, harnessId);
             }
             yield* Effect.orDie(
               historyStore.setWorkspaceRoleConfig({
@@ -1935,6 +2050,9 @@ export class ChatHub extends Context.Service<
             if (pendingRecycles.delete(workspaceId)) {
               yield* recycleConnection(workspaceId);
             }
+            if (pendingProfileSync.delete(workspaceId)) {
+              yield* settings.syncWorkspaceToActiveProfile(workspaceId);
+            }
             if (status !== "completed") {
               if (pendingReviews.delete(workspaceId)) {
                 yield* Effect.orDie(
@@ -1977,6 +2095,42 @@ export class ChatHub extends Context.Service<
             }
             yield* emitQueueUpdated(workspaceId);
             yield* Effect.forkIn(hubScope)(startTurn(workspaceId, head.text));
+          });
+
+        const emitDeferredSwitchNotice = (
+          workspaceId: string,
+          targetTurnId: string,
+          harnessId: string
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const divider = yield* Effect.orDie(
+              historyStore.recordHarnessSwitchNoticeBeforeTurn({
+                workspaceId,
+                targetTurnId,
+                toHarnessId: harnessId,
+                labelForHarness: (id) => harnesses.descriptor(id).label,
+              })
+            );
+            if (divider === null) {
+              return;
+            }
+            console.log("[chat-hub] harness.switched", {
+              workspaceId,
+              from: divider.fromHarnessId,
+              to: harnessId,
+              turnId: divider.turnId,
+              beforeTurnId: targetTurnId,
+            });
+            yield* broadcast({
+              type: "acp.update",
+              workspaceId,
+              turnId: divider.turnId,
+              beforeTurnId: targetTurnId,
+              seq: divider.seq,
+              blockId: divider.blockId,
+              settled: true,
+              payload: divider.payload,
+            });
           });
 
         /**
@@ -2042,6 +2196,7 @@ export class ChatHub extends Context.Service<
 
             if (!alreadyOpened) {
               initializedSessions.add(workspaceId);
+              previousSessionByWorkspace.delete(workspaceId);
               yield* Effect.orDie(
                 historyStore.setWorkspaceSession({
                   workspaceId,
@@ -2049,6 +2204,7 @@ export class ChatHub extends Context.Service<
                   harnessSessionId: session.sessionId,
                 })
               );
+              yield* emitDeferredSwitchNotice(workspaceId, turnId, harnessId);
               // Publish live configOptions, applying persisted preferences
               // via `session/set_config_option` before the prompt runs.
               yield* applySessionConfigOptions(
@@ -3167,9 +3323,15 @@ export class ChatHub extends Context.Service<
 
         const settings = createSettingsSurface({
           applyRoleConfig,
+          emitWorkspaceConfigSnapshot,
           harnessIdFor,
           harnesses,
+          hasActiveTurn: (workspaceId) => activeTurns.has(workspaceId),
           historyStore,
+          overridesProfileFor,
+          stageProfileSync: (workspaceId) => {
+            pendingProfileSync.add(workspaceId);
+          },
         });
 
         const handleCommand = (
@@ -3389,51 +3551,17 @@ export class ChatHub extends Context.Service<
                 }
                 // ADR 0001 handoff: tear down ONLY this workspace's subprocess.
                 // Existing `turns`/`blocks` keep their original harness
-                // provenance; only the workspace pointer + session reset.
-                yield* recycleConnection(workspaceId);
-                harnessByWorkspace.set(workspaceId, harnessId);
+                // provenance; only the workspace pointer + session reset. The
+                // timeline divider is deferred until the first turn actually
+                // opens on the new harness (`attemptTurn`).
+                yield* switchWorkspaceHarnessState(workspaceId, harnessId, {
+                  clearPrefs: true,
+                });
                 yield* setOverridesProfile(workspaceId, true);
-                yield* Effect.orDie(
-                  historyStore.setWorkspaceSession({
-                    harnessId,
-                    harnessSessionId: null,
-                    workspaceId,
-                  })
-                );
-                // The next harness publishes its own config options snapshot.
-                configByWorkspace.delete(workspaceId);
-                timelines.delete(workspaceId);
-                initializedSessions.delete(workspaceId);
-                const label = harnesses.descriptor(harnessId).label;
-                const divider = yield* Effect.orDie(
-                  historyStore.appendWorkspaceNotice({
-                    harnessId,
-                    workspaceId,
-                    payload: {
-                      kind: "notice",
-                      label: `Switched harness to ${label}`,
-                      tone: "info",
-                    },
-                  })
-                );
-                console.log("[chat-hub] harness.switched", {
+                console.log("[chat-hub] harness.selected", {
                   workspaceId,
                   from: previous,
                   to: harnessId,
-                  turnId: divider.turnId,
-                });
-                yield* broadcast({
-                  type: "acp.update",
-                  workspaceId,
-                  turnId: divider.turnId,
-                  seq: divider.seq,
-                  blockId: divider.blockId,
-                  settled: true,
-                  payload: {
-                    kind: "notice",
-                    label: `Switched harness to ${label}`,
-                    tone: "info",
-                  },
                 });
                 yield* emitWorkspaceConfigSnapshot(workspaceId);
               });
@@ -3589,12 +3717,9 @@ export class ChatHub extends Context.Service<
           settingsProfiles: settings.settingsProfiles,
           createProfile: (input) =>
             Effect.orDie(historyStore.createProfile(input)),
-          updateProfile: (input) =>
-            Effect.orDie(historyStore.updateProfile(input)),
-          deleteProfile: (profileId) =>
-            Effect.orDie(historyStore.deleteProfile(profileId)),
-          setActiveProfile: (profileId) =>
-            Effect.orDie(historyStore.setActiveProfileId(profileId)),
+          updateProfile: settings.updateProfile,
+          deleteProfile: settings.deleteProfile,
+          setActiveProfile: settings.setActiveProfile,
           setHarnessBinaryPath: settings.setHarnessBinaryPath,
           discoverHarness: settings.discoverHarness,
           applyPlanProfileDefaults: settings.applyPlanProfileDefaults,

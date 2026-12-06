@@ -575,6 +575,10 @@ export const handleHttpRequest = (
       return HttpServerResponse.empty({ status: 204 }).pipe(
         HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
         HttpServerResponse.setHeader(
+          "Access-Control-Allow-Methods",
+          "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+        ),
+        HttpServerResponse.setHeader(
           "Access-Control-Allow-Headers",
           "Authorization, Content-Type, X-Sakti-Token, X-Sakti-Workspace-Id, Mcp-Session-Id, Mcp-Protocol-Version"
         )

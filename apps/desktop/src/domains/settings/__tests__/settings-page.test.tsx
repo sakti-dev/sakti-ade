@@ -352,10 +352,27 @@ describe(SettingsPage, () => {
     await waitFor(() => {
       expect(server.calls).toContain("PUT /settings/profiles/balanced");
     });
+    await waitFor(() => {
+      expect(planModel.value).toBe("mistral-small");
+    });
     const balanced = server.profiles.find(
       (profile) => profile.id === "balanced"
     );
     expect(balanced?.roles.plan.modelId).toBe("mistral-small");
+
+    // Switching the role's harness clears the previous harness's model/thinking.
+    const planHarness = screen.getByLabelText(
+      "Plan harness"
+    ) as HTMLSelectElement;
+    await fireEvent.change(planHarness, { target: { value: "antigravity" } });
+    await waitFor(() => {
+      const updated = server.profiles.find(
+        (profile) => profile.id === "balanced"
+      );
+      expect(updated?.roles.plan.harnessId).toBe("antigravity");
+      expect(updated?.roles.plan.modelId).toBeNull();
+      expect(updated?.roles.plan.thinkingLevel).toBeNull();
+    });
 
     // Selecting another profile moves the active pointer.
     await fireEvent.click(screen.getByTestId("profile-select-deep"));

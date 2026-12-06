@@ -638,12 +638,21 @@ const handleAcpUpdate = (
 ): void => {
   const { payload, blockId, settled } = event;
   if (payload.kind === "notice") {
-    // Durable divider (e.g. `/compact` result): one subtle centered line.
-    activeSessionStore.actions.addNotice({
+    // Durable divider (`Switched from X to Y` or `/compact` result).
+    const notice = {
       tone: payload.tone,
       label: payload.label,
       ...(payload.detail !== undefined ? { detail: payload.detail } : {}),
-    });
+    };
+    if (event.beforeTurnId !== undefined) {
+      activeSessionStore.actions.addNoticeBeforeTurn(
+        event.beforeTurnId,
+        notice,
+        event.turnId
+      );
+    } else {
+      activeSessionStore.actions.addNotice(notice);
+    }
     return;
   }
   if (payload.kind === "text") {

@@ -248,16 +248,23 @@ export class HistoryStore extends Context.Service<
       HistoryError
     >;
     /**
-     * Appends a standalone notice turn (no prompt, no assistant reply) so a
-     * timeline divider such as `Switched harness to ...` survives reloads.
+     * Inserts a `Switched from X to Y` notice turn immediately before
+     * `targetTurnId` when the workspace has an earlier non-notice turn whose
+     * harness differs from `toHarnessId`. Returns null on empty workspaces or
+     * same-harness turns.
      */
-    readonly appendWorkspaceNotice: (input: {
+    readonly recordHarnessSwitchNoticeBeforeTurn: (input: {
       readonly workspaceId: string;
-      readonly payload: Extract<BlockPayload, { kind: "notice" }>;
-      /** Harness the divider belongs to (the one being switched to). */
-      readonly harnessId?: string | undefined;
+      readonly targetTurnId: string;
+      readonly toHarnessId: string;
+      readonly labelForHarness: (harnessId: string) => string;
     }) => Effect.Effect<
-      BlockWritten & { readonly turnId: string },
+      | (BlockWritten & {
+          readonly turnId: string;
+          readonly fromHarnessId: string;
+          readonly payload: Extract<BlockPayload, { kind: "notice" }>;
+        })
+      | null,
       HistoryError
     >;
     /** Persisted model/thinking preferences; null when the id is unknown. */
@@ -1007,55 +1014,135 @@ export class HistoryStore extends Context.Service<
             return overrides;
           });
 
-        /**
-         * Standalone divider turn: the harness switch writes one durable
-         * notice with no prompt echo, so reloads show the same centered
-         * divider the live event produced.
-         */
-        const appendWorkspaceNotice = (input: {
+        const insertNoticeTurn = (input: {
           readonly workspaceId: string;
+          readonly turnSeq: number;
+          readonly blockSeq: number;
           readonly payload: Extract<BlockPayload, { kind: "notice" }>;
           readonly harnessId?: string | undefined;
+        }): BlockWritten & { readonly turnId: string } => {
+          const turnId = randomUUID();
+          const blockId = randomUUID();
+          const createdAt = nowIso();
+          sqlite
+            .prepare(
+              "INSERT INTO turns (id, workspace_id, seq, status, harness_id, user_text, created_at, completed_at) VALUES (?, ?, ?, 'completed', ?, ?, ?, ?)"
+            )
+            .run(
+              turnId,
+              input.workspaceId,
+              input.turnSeq,
+              input.harnessId ?? null,
+              input.payload.label,
+              createdAt,
+              createdAt
+            );
+          sqlite
+            .prepare(
+              "INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'notice', ?, 'settled', ?, ?)"
+            )
+            .run(
+              blockId,
+              turnId,
+              input.workspaceId,
+              input.blockSeq,
+              JSON.stringify(input.payload),
+              createdAt,
+              createdAt
+            );
+          return { blockId, seq: input.blockSeq, turnId };
+        };
+
+        const recordHarnessSwitchNoticeBeforeTurn = (input: {
+          readonly workspaceId: string;
+          readonly targetTurnId: string;
+          readonly toHarnessId: string;
+          readonly labelForHarness: (harnessId: string) => string;
         }): Effect.Effect<
-          BlockWritten & { readonly turnId: string },
+          | (BlockWritten & {
+              readonly turnId: string;
+              readonly fromHarnessId: string;
+              readonly payload: Extract<BlockPayload, { kind: "notice" }>;
+            })
+          | null,
           HistoryError
         > =>
-          runDb(() =>
-            runTx(sqlite, () => {
-              const turnId = randomUUID();
-              const blockId = randomUUID();
-              const createdAt = nowIso();
-              const turnSeq = allocateSeq(input.workspaceId);
-              sqlite
-                .prepare(
-                  "INSERT INTO turns (id, workspace_id, seq, status, harness_id, user_text, created_at, completed_at) VALUES (?, ?, ?, 'completed', ?, ?, ?, ?)"
-                )
-                .run(
-                  turnId,
-                  input.workspaceId,
-                  turnSeq,
-                  input.harnessId ?? null,
-                  input.payload.label,
-                  createdAt,
-                  createdAt
-                );
-              const seq = allocateSeq(input.workspaceId);
-              sqlite
-                .prepare(
-                  "INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'notice', ?, 'settled', ?, ?)"
-                )
-                .run(
-                  blockId,
-                  turnId,
-                  input.workspaceId,
-                  seq,
-                  JSON.stringify(input.payload),
-                  createdAt,
-                  createdAt
-                );
-              return { blockId, seq, turnId };
-            })
-          );
+          Effect.gen(function* () {
+            yield* flush;
+            return yield* runDb(() =>
+              runTx(sqlite, () => {
+                const targetRow = sqlite
+                  .prepare(
+                    "SELECT seq FROM turns WHERE id = ? AND workspace_id = ?"
+                  )
+                  .get(input.targetTurnId, input.workspaceId) as
+                  | { seq: number }
+                  | undefined;
+                if (targetRow === undefined) {
+                  return null;
+                }
+                const prevRow = sqlite
+                  .prepare(
+                    `SELECT harness_id FROM turns
+                     WHERE workspace_id = ?
+                       AND seq < ?
+                       AND harness_id IS NOT NULL
+                       AND EXISTS (
+                         SELECT 1 FROM blocks b
+                         WHERE b.turn_id = turns.id AND b.kind != 'notice'
+                       )
+                     ORDER BY seq DESC
+                     LIMIT 1`
+                  )
+                  .get(input.workspaceId, targetRow.seq) as
+                  | { harness_id: string }
+                  | undefined;
+                if (
+                  prevRow === undefined ||
+                  prevRow.harness_id === input.toHarnessId
+                ) {
+                  return null;
+                }
+                // Advance next_seq by 2 before shifting rows >= targetRow.seq so
+                // future allocations remain strictly greater than all existing seqs.
+                allocateSeq(input.workspaceId);
+                allocateSeq(input.workspaceId);
+                // Two-phase negation avoids colliding on unique (workspace_id, seq).
+                sqlite
+                  .prepare(
+                    "UPDATE turns SET seq = -(seq + 2) WHERE workspace_id = ? AND seq >= ?"
+                  )
+                  .run(input.workspaceId, targetRow.seq);
+                sqlite
+                  .prepare(
+                    "UPDATE turns SET seq = -seq WHERE workspace_id = ? AND seq < 0"
+                  )
+                  .run(input.workspaceId);
+                sqlite
+                  .prepare(
+                    "UPDATE blocks SET seq = seq + 2 WHERE workspace_id = ? AND seq >= ?"
+                  )
+                  .run(input.workspaceId, targetRow.seq);
+                const payload: Extract<BlockPayload, { kind: "notice" }> = {
+                  kind: "notice",
+                  label: `Switched from ${input.labelForHarness(prevRow.harness_id)} to ${input.labelForHarness(input.toHarnessId)}`,
+                  tone: "info",
+                };
+                const written = insertNoticeTurn({
+                  workspaceId: input.workspaceId,
+                  turnSeq: targetRow.seq,
+                  blockSeq: targetRow.seq + 1,
+                  payload,
+                  harnessId: input.toHarnessId,
+                });
+                return {
+                  ...written,
+                  fromHarnessId: prevRow.harness_id,
+                  payload,
+                };
+              })
+            );
+          });
 
         const CONFIG_COLUMN_BY_ID: Record<string, string> = {
           model: "model_id",
@@ -1174,6 +1261,10 @@ export class HistoryStore extends Context.Service<
                   .prepare(
                     `SELECT id, user_text FROM turns
                    WHERE workspace_id = ? AND id != ?
+                     AND EXISTS (
+                       SELECT 1 FROM blocks b
+                       WHERE b.turn_id = turns.id AND b.kind != 'notice'
+                     )
                    ORDER BY seq DESC
                    LIMIT ?`
                   )
@@ -1747,7 +1838,7 @@ export class HistoryStore extends Context.Service<
           getWorkspacePermissionMode,
           setWorkspacePermissionMode,
           harnessBinaryOverrides,
-          appendWorkspaceNotice,
+          recordHarnessSwitchNoticeBeforeTurn,
           // Profiles / app settings / harness settings share one SQLite repo
           // (`history/profiles-store.ts`) so this layer stays a thin shell.
           listProfiles: () => runDb(() => profileStore.listProfiles()),

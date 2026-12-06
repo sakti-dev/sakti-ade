@@ -215,7 +215,12 @@ const RoleRow = (props: {
             apply(null);
             return;
           }
-          apply({ ...config(), harnessId });
+          const current = config();
+          if (harnessId !== current.harnessId) {
+            apply({ harnessId, modelId: null, thinkingLevel: null });
+            return;
+          }
+          apply({ ...current, harnessId });
         }}
         value={inherited() ? "" : config().harnessId}
       >

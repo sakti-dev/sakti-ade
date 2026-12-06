@@ -173,6 +173,11 @@ export const updateProfileRole = async (
   if (updated === null) {
     return;
   }
+  flush(() => {
+    setProfiles((prev) =>
+      prev.map((item) => (item.id === updated.id ? updated : item))
+    );
+  });
   await refreshProfiles();
 };
 

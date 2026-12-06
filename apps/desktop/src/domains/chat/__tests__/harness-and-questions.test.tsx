@@ -13,6 +13,7 @@ import {
   promptSteers,
   refreshHarnesses,
   resetChat,
+  sendMessage,
   signInRequired,
   workspaceHarnessId,
 } from "../stores/chat-store";
@@ -306,5 +307,113 @@ describe("harness selector and antigravity interactions", () => {
     await flush();
     expect(signInRequired()).toBe(false);
     expect(screen.queryByTestId("sign-in-banner")).toBeNull();
+  });
+
+  it("renders a deferred 'Switched from X to Y' notice above the new turn instead of below it", async () => {
+    const mock = createMockWsClient();
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+    mock.emit(configEvent("vibe-acp", false));
+    render(() => <ChatView />);
+
+    sendMessage("first-question-token");
+    mock.emit({
+      type: "turn.ack",
+      workspaceId: SCOPE,
+      turnId: "t-1",
+      seq: 1,
+      userBlockId: "u-1",
+    });
+    mock.emit({
+      type: "acp.update",
+      workspaceId: SCOPE,
+      turnId: "t-1",
+      seq: 2,
+      blockId: "b-asst-1",
+      settled: true,
+      payload: {
+        kind: "text",
+        text: "first-reply-token",
+      },
+    });
+    mock.emit({
+      type: "turn.end",
+      workspaceId: SCOPE,
+      turnId: "t-1",
+      seq: 3,
+      status: "completed",
+    });
+    await flush();
+
+    // Switch harness and start turn t-2: the server emits the handoff divider
+    // with `beforeTurnId: "t-2"` right after `t-2` starts.
+    mock.emit(configEvent("antigravity", true));
+    sendMessage("second-question-token");
+    mock.emit({
+      type: "turn.ack",
+      workspaceId: SCOPE,
+      turnId: "t-2",
+      seq: 3,
+      userBlockId: "u-2",
+    });
+    mock.emit({
+      type: "acp.update",
+      workspaceId: SCOPE,
+      turnId: "notice-t-2",
+      beforeTurnId: "t-2",
+      seq: 4,
+      blockId: "b-notice-1",
+      settled: true,
+      payload: {
+        kind: "notice",
+        tone: "info",
+        label: "Switched from Mistral Vibe to Antigravity",
+      },
+    });
+    mock.emit({
+      type: "acp.update",
+      workspaceId: SCOPE,
+      turnId: "t-2",
+      seq: 5,
+      blockId: "b-asst-2",
+      settled: true,
+      payload: {
+        kind: "text",
+        text: "second-reply-token",
+      },
+    });
+    mock.emit({
+      type: "turn.end",
+      workspaceId: SCOPE,
+      turnId: "t-2",
+      seq: 6,
+      status: "completed",
+    });
+    await flush();
+
+    const firstReply = screen.getByText("first-reply-token");
+    const divider = screen.getByTestId("timeline-notice");
+    const secondQuestion = screen.getByText("second-question-token");
+    const secondReply = screen.getByText("second-reply-token");
+    expect(divider.textContent).toContain(
+      "Switched from Mistral Vibe to Antigravity"
+    );
+    expect(
+      Boolean(
+        firstReply.compareDocumentPosition(divider) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true);
+    expect(
+      Boolean(
+        divider.compareDocumentPosition(secondQuestion) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true);
+    expect(
+      Boolean(
+        secondQuestion.compareDocumentPosition(secondReply) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    ).toBe(true);
   });
 });

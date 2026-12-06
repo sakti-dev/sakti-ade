@@ -255,6 +255,12 @@ export interface AcpUpdateEvent {
   readonly type: "acp.update";
   readonly workspaceId: string;
   readonly turnId: string;
+  /**
+   * When present on a standalone notice block, the renderer splices the
+   * notice turn immediately before `beforeTurnId` instead of attaching it to
+   * the active turn (used for `Switched from X to Y` handoff dividers).
+   */
+  readonly beforeTurnId?: string;
   readonly seq: number;
   readonly blockId: string;
   readonly payload: BlockPayload;

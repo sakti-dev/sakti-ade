@@ -1093,3 +1093,391 @@ describe("Adversarial Review role", () => {
     }
   });
 });
+
+describe("CORS preflight for settings and workspace mutations", () => {
+  it("allows PUT and DELETE preflight requests from cross-origin desktop dev server", async () => {
+    const dir = makeTempDir("sakti-cors-");
+    const runtime = await startTestRuntime(dir, "cors");
+    try {
+      await Promise.all(
+        ["PUT", "DELETE"].map(async (method) => {
+          const preflight = await fetch(
+            `${runtime.httpUrl}/settings/profiles/balanced`,
+            {
+              headers: {
+                "access-control-request-headers": "authorization,content-type",
+                "access-control-request-method": method,
+                origin: "http://localhost:5173",
+              },
+              method: "OPTIONS",
+            }
+          );
+          expect(preflight.status).toBe(204);
+          const allowMethods = preflight.headers.get(
+            "access-control-allow-methods"
+          );
+          expect(allowMethods).toBeTruthy();
+          expect(
+            allowMethods?.split(",").map((entry) => entry.trim().toUpperCase())
+          ).toContain(method);
+          const allowHeaders = preflight.headers.get(
+            "access-control-allow-headers"
+          );
+          expect(allowHeaders?.toLowerCase()).toContain("authorization");
+          expect(allowHeaders?.toLowerCase()).toContain("content-type");
+        })
+      );
+    } finally {
+      await runtime.stop();
+      fs.rmSync(dir, { force: true, recursive: true });
+    }
+  });
+});
+
+describe("Active Profile sync, null hydration, and switch-back continuity", () => {
+  it("hydrates null-harness workspaces from the active Profile and syncs non-overridden workspaces on update/activation", async () => {
+    const dir = makeTempDir("sakti-profile-sync-");
+    const runtime = await startTestRuntime(dir, "profile-sync");
+    const ws = await openWs(runtime.httpUrl);
+    const collector = collectEvents(ws);
+    try {
+      const root = makeProjectRepo(dir);
+      const project = await registerProject(runtime.httpUrl, root);
+      const planId = `${project.id}:plan`;
+
+      // Seed a workspace whose harness_id is still NULL (e.g. created before
+      // Profile hydration or migrated from older SQLite state).
+      const nullWorkspaceId = "ws-null-harness";
+      await seedPlanWorkspace(runtime, nullWorkspaceId);
+
+      ws.send(
+        JSON.stringify({ type: "workspace.subscribe", workspaceId: planId })
+      );
+      await waitFor(
+        () =>
+          configs(collector).some(
+            (event) =>
+              event.workspaceId === planId && event.harnessId === "vibe-acp"
+          ),
+        "initial balanced vibe-acp config"
+      );
+
+      // Update the active `balanced` Profile (`plan` + `specify` -> antigravity).
+      const putRes = await jsonRequest<{ profile: ProfileDto }>(
+        runtime.httpUrl,
+        "/settings/profiles/balanced",
+        {
+          body: JSON.stringify({
+            roles: profileRoles({
+              build: "vibe-acp",
+              plan: "antigravity",
+              review: "vibe-acp",
+              specify: "antigravity",
+            }),
+          }),
+          headers: { "content-type": "application/json" },
+          method: "PUT",
+        }
+      );
+      expect(putRes.status).toBe(200);
+
+      // Existing idle non-overridden Plan workspace switches immediately.
+      await waitFor(
+        () =>
+          configs(collector).some(
+            (event) =>
+              event.workspaceId === planId && event.harnessId === "antigravity"
+          ),
+        "balanced update switches open plan workspace to antigravity"
+      );
+
+      // Subscribing to a NULL-harness workspace hydrates directly onto the
+      // active Profile (`antigravity`), never defaulting blindly to `vibe-acp`.
+      ws.send(
+        JSON.stringify({
+          type: "workspace.subscribe",
+          workspaceId: nullWorkspaceId,
+        })
+      );
+      await waitFor(
+        () =>
+          configs(collector).some(
+            (event) =>
+              event.workspaceId === nullWorkspaceId &&
+              event.harnessId === "antigravity"
+          ),
+        "null-harness workspace hydrates from balanced antigravity role"
+      );
+
+      // Pin `nullWorkspaceId` manually to `vibe-acp`, then switch active
+      // Profile to `deep` (`plan` = `vibe-acp`) and back to `fast` (`plan` = `antigravity`).
+      ws.send(
+        JSON.stringify({
+          harnessId: "vibe-acp",
+          type: "workspace.setHarness",
+          workspaceId: nullWorkspaceId,
+        })
+      );
+      await waitFor(
+        () =>
+          configs(collector).some(
+            (event) =>
+              event.workspaceId === nullWorkspaceId &&
+              event.overridesProfile === true &&
+              event.harnessId === "vibe-acp"
+          ),
+        "manual pin on nullWorkspaceId"
+      );
+
+      // Switch active Profile to Deep (`plan: vibe-acp`): non-overridden `planId` follows!
+      await activateProfile(runtime.httpUrl, "deep");
+      await waitFor(
+        () =>
+          configs(collector).at(-1)?.workspaceId === planId &&
+          configs(collector).at(-1)?.harnessId === "vibe-acp",
+        "activating deep switches non-overridden planId back to vibe-acp"
+      );
+
+      // Switch active Profile to Fast (`plan: antigravity`): `planId` follows, pinned stays pinned.
+      await activateProfile(runtime.httpUrl, "fast");
+      await waitFor(
+        () =>
+          configs(collector).some(
+            (event) =>
+              event.workspaceId === planId &&
+              event.harnessId === "antigravity" &&
+              configs(collector).indexOf(event) >
+                configs(collector).findIndex(
+                  (e) => e.workspaceId === planId && e.harnessId === "vibe-acp"
+                )
+          ),
+        "activating fast switches planId to antigravity"
+      );
+      expect(
+        (
+          await Effect.runPromise(
+            runtime.historyStore.getWorkspaceSession(nullWorkspaceId)
+          )
+        )?.harnessId
+      ).toBe("vibe-acp");
+    } finally {
+      ws.close();
+      await runtime.stop();
+      fs.rmSync(dir, { force: true, recursive: true });
+    }
+  });
+
+  it("clears incompatible model prefs, replays cached catalog, and restores native session on idle A->B->A switch-back", async () => {
+    const dir = makeTempDir("sakti-switch-continuity-");
+    const runtime = await startTestRuntime(dir, "switch-continuity");
+    const ws = await openWs(runtime.httpUrl);
+    const collector = collectEvents(ws);
+    try {
+      const workspaceId = "ws-continuity";
+      await seedPlanWorkspace(runtime, workspaceId);
+
+      // Pre-populate cached Antigravity catalog (`discoverHarness`).
+      await discoverHarness(runtime.httpUrl, "antigravity");
+
+      // Open a real Vibe session (`mock-session-1`) and set a Vibe model pref.
+      ws.send(JSON.stringify({ type: "workspace.subscribe", workspaceId }));
+      const turnDone = collector.next(
+        (event) =>
+          event.type === "turn.end" && event.workspaceId === workspaceId,
+        "initial vibe turn"
+      );
+      ws.send(
+        JSON.stringify({ text: "hello vibe", type: "chat.send", workspaceId })
+      );
+      await turnDone;
+      ws.send(
+        JSON.stringify({
+          configId: "model",
+          type: "workspace.setConfig",
+          value: "mistral-small",
+          workspaceId,
+        })
+      );
+      await waitFor(
+        () =>
+          configs(collector).some(
+            (event) => event.selected.modelId === "mistral-small"
+          ),
+        "vibe model selected"
+      );
+      const vibeSessionBefore = await Effect.runPromise(
+        runtime.historyStore.getWorkspaceSession(workspaceId)
+      );
+      expect(vibeSessionBefore?.harnessSessionId).toBeTruthy();
+
+      // Switch to Antigravity: incompatible Vibe modelId must clear, and
+      // cached Antigravity configOptions should be available right away.
+      const beforeSwitchCount = configs(collector).length;
+      ws.send(
+        JSON.stringify({
+          harnessId: "antigravity",
+          type: "workspace.setHarness",
+          workspaceId,
+        })
+      );
+      await waitFor(
+        () =>
+          configs(collector)
+            .slice(beforeSwitchCount)
+            .some(
+              (event) =>
+                event.workspaceId === workspaceId &&
+                event.harnessId === "antigravity"
+            ),
+        "switched to antigravity"
+      );
+      const agyConfig = configs(collector)
+        .slice(beforeSwitchCount)
+        .find((event) => event.harnessId === "antigravity");
+      expect(agyConfig?.selected.modelId).toBeUndefined();
+      expect(agyConfig?.configOptions.some((o) => o.id === "model")).toBe(true);
+
+      // Switch straight back to Vibe before sending a turn on Antigravity:
+      // original native Vibe sessionId must be restored!
+      const beforeBackCount = configs(collector).length;
+      ws.send(
+        JSON.stringify({
+          harnessId: "vibe-acp",
+          type: "workspace.setHarness",
+          workspaceId,
+        })
+      );
+      await waitFor(
+        () =>
+          configs(collector)
+            .slice(beforeBackCount)
+            .some(
+              (event) =>
+                event.workspaceId === workspaceId &&
+                event.harnessId === "vibe-acp"
+            ),
+        "switched back to vibe-acp"
+      );
+      const restoredSession = await Effect.runPromise(
+        runtime.historyStore.getWorkspaceSession(workspaceId)
+      );
+      expect(restoredSession?.harnessId).toBe("vibe-acp");
+      expect(restoredSession?.harnessSessionId).toBe(
+        vibeSessionBefore?.harnessSessionId
+      );
+      expect(
+        collector.events.some(
+          (event) =>
+            event.type === "acp.update" && event.payload.kind === "notice"
+        )
+      ).toBe(false);
+
+      // Sending a turn on vibe-acp after an idle A -> B -> A toggle does not emit a divider.
+      const secondTurnDone = waitFor(
+        () =>
+          collector.events.filter((event) => event.type === "turn.end")
+            .length >= 2,
+        "second turn on vibe completes"
+      );
+      ws.send(
+        JSON.stringify({ text: "hello again", type: "chat.send", workspaceId })
+      );
+      await secondTurnDone;
+      expect(
+        collector.events.some(
+          (event) =>
+            event.type === "acp.update" && event.payload.kind === "notice"
+        )
+      ).toBe(false);
+
+      // Re-attach to the Profile (`resetToProfile`), update the active Profile's plan role
+      // to Antigravity (no notice emitted while idle), and verify the divider splices right
+      // before the next prompt.
+      const beforeResetCount = configs(collector).length;
+      ws.send(
+        JSON.stringify({ type: "workspace.resetToProfile", workspaceId })
+      );
+      await waitFor(
+        () =>
+          configs(collector)
+            .slice(beforeResetCount)
+            .some(
+              (event) =>
+                event.workspaceId === workspaceId && !event.overridesProfile
+            ),
+        "workspace re-attached to active profile"
+      );
+      const updateRes = await jsonRequest<{ profile: ProfileDto }>(
+        runtime.httpUrl,
+        "/settings/profiles/balanced",
+        {
+          body: JSON.stringify({
+            roles: profileRoles({
+              build: "vibe-acp",
+              plan: "antigravity",
+              review: "vibe-acp",
+              specify: "antigravity",
+            }),
+          }),
+          headers: { "content-type": "application/json" },
+          method: "PUT",
+        }
+      );
+      expect(updateRes.status).toBe(200);
+      await waitFor(
+        () => configs(collector).slice(-1)[0]?.harnessId === "antigravity",
+        "profile update switches idle plan workspace to antigravity"
+      );
+      expect(
+        collector.events.some(
+          (event) =>
+            event.type === "acp.update" && event.payload.kind === "notice"
+        )
+      ).toBe(false);
+
+      const thirdTurnDone = waitFor(
+        () =>
+          collector.events.filter((event) => event.type === "turn.end")
+            .length >= 3,
+        "third turn on antigravity completes"
+      );
+      ws.send(
+        JSON.stringify({
+          text: "after profile switch",
+          type: "chat.send",
+          workspaceId,
+        })
+      );
+      await thirdTurnDone;
+
+      const noticeEvents = collector.events.filter(
+        (event) =>
+          event.type === "acp.update" && event.payload.kind === "notice"
+      );
+      expect(noticeEvents).toHaveLength(1);
+      expect(noticeEvents[0]).toMatchObject({
+        payload: {
+          kind: "notice",
+          label: "Switched from Mistral Vibe to Antigravity",
+        },
+        type: "acp.update",
+      });
+
+      const turnsData = (await (
+        await fetch(`${runtime.httpUrl}/workspaces/${workspaceId}/turns`, {
+          headers: AUTH,
+        })
+      ).json()) as { turns: TurnSummaryDto[] };
+      expect(turnsData.turns.map((turn) => turn.userText)).toStrictEqual([
+        "hello vibe",
+        "hello again",
+        "Switched from Mistral Vibe to Antigravity",
+        "after profile switch",
+      ]);
+    } finally {
+      ws.close();
+      await runtime.stop();
+      fs.rmSync(dir, { force: true, recursive: true });
+    }
+  });
+});

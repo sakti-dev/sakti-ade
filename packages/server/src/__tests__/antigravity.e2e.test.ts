@@ -256,9 +256,8 @@ describe("Antigravity harness end-to-end", () => {
 
       await switchHarness(ws, events, workspaceId, "antigravity");
       expect(lastConfigOf(events)?.promptSteers).toBe(true);
-      expect(noticeLabelsOf(events)).toContain(
-        "Switched harness to Antigravity"
-      );
+      // Handoff hasn't occurred while idle, so no switch divider is emitted yet.
+      expect(noticeLabelsOf(events)).toStrictEqual([]);
       const switched = await Effect.runPromise(
         runtime.historyStore.getWorkspaceSession(workspaceId)
       );
@@ -266,12 +265,40 @@ describe("Antigravity harness end-to-end", () => {
       expect(switched?.harnessSessionId).toBeNull();
 
       // The new harness's `session/new` receives the handoff through
-      // `_meta.antigravity.systemPrompt.append`, not a prompt prefix.
+      // `_meta.antigravity.systemPrompt.append`, not a prompt prefix, and the
+      // `Switched from X to Y` divider is recorded right before that turn.
       await sendAndWaitForTurn(ws, events, workspaceId, "meta_probe");
       const metaText = textOf(events);
       expect(metaText).toContain("SYSTEM_PROMPT_APPEND:");
       expect(metaText).toContain("remember alpha");
       expect(metaText).not.toContain("Previous conversation context");
+      expect(noticeLabelsOf(events)).toStrictEqual([
+        "Switched from Mistral Vibe to Antigravity",
+      ]);
+
+      const metaTurnAck = [...events]
+        .reverse()
+        .find((event) => event.type === "turn.ack");
+      const switchNoticeEvent = events.find(
+        (event) =>
+          event.type === "acp.update" && event.payload.kind === "notice"
+      );
+      expect(switchNoticeEvent).toMatchObject({
+        beforeTurnId:
+          metaTurnAck?.type === "turn.ack" ? metaTurnAck.turnId : "",
+        type: "acp.update",
+      });
+
+      const turnsResponse = (await (
+        await fetch(
+          `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`
+        )
+      ).json()) as { turns: { userText: string }[] };
+      expect(turnsResponse.turns.map((turn) => turn.userText)).toStrictEqual([
+        "remember alpha",
+        "Switched from Mistral Vibe to Antigravity",
+        "meta_probe",
+      ]);
 
       const harnesses = readTurnHarnesses(
         path.join(runtimeInput.dir, "agy-switch.sqlite3"),
@@ -558,8 +585,8 @@ describe("Antigravity harness end-to-end", () => {
           `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`
         )
       ).json()) as { turns: { status: string; userText: string }[] };
-      // Both prompts are their own completed turns; the first is the harness
-      // switch divider written by `workspace.setHarness`.
+      // Both prompts are their own completed turns (no pre-chat switch divider
+      // is emitted when switching harnesses on an empty workspace).
       expect(
         turns.turns.slice(-2).map((turn) => [turn.userText, turn.status])
       ).toStrictEqual([
