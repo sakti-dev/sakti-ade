@@ -1,7 +1,8 @@
-import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+
+import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 
 export type Db = NodeSQLiteDatabase;
 
@@ -79,6 +80,21 @@ const MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX IF NOT EXISTS pending_permissions_status_idx ON pending_permissions(status)`,
     ],
   },
+  {
+    id: 2,
+    name: "queued-messages",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS queued_messages (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS queued_messages_workspace_position_idx
+        ON queued_messages(workspace_id, position)`,
+    ],
+  },
 ];
 
 export interface OpenedDb {
@@ -100,10 +116,14 @@ export const openDb = (dbPath: string): OpenedDb => {
   )`);
 
   const applied = new Set(
-    (sqlite.prepare("SELECT id FROM _migrations").all() as { id: number }[]).map((row) => row.id),
+    (
+      sqlite.prepare("SELECT id FROM _migrations").all() as { id: number }[]
+    ).map((row) => row.id)
   );
 
-  const markApplied = sqlite.prepare("INSERT INTO _migrations (id, name) VALUES (?, ?)");
+  const markApplied = sqlite.prepare(
+    "INSERT INTO _migrations (id, name) VALUES (?, ?)"
+  );
 
   for (const migration of MIGRATIONS) {
     if (applied.has(migration.id)) {

@@ -5,8 +5,14 @@ import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
 import { Context, Effect, Layer, Schema } from "effect";
 
 import { openDb } from "../db/db.ts";
-import { blocks, turns } from "../db/schema.ts";
-import type { BlockDto, BlockPayload, TurnSummaryDto } from "../protocol.ts";
+import { blocks, queuedMessages, turns } from "../db/schema.ts";
+import type {
+  BlockDto,
+  BlockPayload,
+  InterruptedWorkspaceDto,
+  QueuedMessageDto,
+  TurnSummaryDto,
+} from "../protocol.ts";
 
 const runTx = <T>(sqlite: { exec: (sql: string) => void }, fn: () => T): T => {
   sqlite.exec("BEGIN");
@@ -141,6 +147,30 @@ export class HistoryStore extends Context.Service<
       excludeTurnId: string,
       limit?: number
     ) => Effect.Effect<string | null, HistoryError>;
+    readonly enqueueQueuedMessage: (input: {
+      readonly workspaceId: string;
+      readonly text: string;
+    }) => Effect.Effect<QueuedMessageDto, HistoryError>;
+    readonly listQueuedMessages: (
+      workspaceId: string
+    ) => Effect.Effect<readonly QueuedMessageDto[], HistoryError>;
+    /** Returns the message's workspace id, or null when the id is unknown. */
+    readonly editQueuedMessage: (input: {
+      readonly messageId: string;
+      readonly text: string;
+    }) => Effect.Effect<string | null, HistoryError>;
+    /** Returns the message's workspace id, or null when the id is unknown. */
+    readonly deleteQueuedMessage: (
+      messageId: string
+    ) => Effect.Effect<string | null, HistoryError>;
+    readonly takeQueuedMessage: (
+      workspaceId: string,
+      messageId?: string
+    ) => Effect.Effect<QueuedMessageDto | null, HistoryError>;
+    readonly listInterruptedWorkspaces: () => Effect.Effect<
+      readonly InterruptedWorkspaceDto[],
+      HistoryError
+    >;
     readonly flush: Effect.Effect<void, HistoryError>;
   }
 >()("@sakti/HistoryStore") {
@@ -746,6 +776,175 @@ export class HistoryStore extends Context.Service<
             return formatted.slice(formatted.length - MAX_HANDOFF_CHARS);
           });
 
+        const toQueuedMessageDto = (
+          row: typeof queuedMessages.$inferSelect
+        ): QueuedMessageDto => ({
+          id: row.id,
+          workspaceId: row.workspaceId,
+          position: row.position,
+          text: row.text,
+          createdAt: row.createdAt,
+        });
+
+        const resequenceQueue = (workspaceId: string): void => {
+          const rows = sqlite
+            .prepare(
+              "SELECT id FROM queued_messages WHERE workspace_id = ? ORDER BY position"
+            )
+            .all(workspaceId) as { id: string }[];
+          for (const [idx, row] of rows.entries()) {
+            sqlite
+              .prepare("UPDATE queued_messages SET position = ? WHERE id = ?")
+              .run(idx + 1, row.id);
+          }
+        };
+
+        const enqueueQueuedMessage = (input: {
+          readonly workspaceId: string;
+          readonly text: string;
+        }): Effect.Effect<QueuedMessageDto, HistoryError> =>
+          runDb(() =>
+            runTx(sqlite, (): QueuedMessageDto => {
+              const id = randomUUID();
+              const maxRow = sqlite
+                .prepare(
+                  "SELECT MAX(position) AS max_position FROM queued_messages WHERE workspace_id = ?"
+                )
+                .get(input.workspaceId) as
+                | { max_position: number | null }
+                | undefined;
+              const position = (maxRow?.max_position ?? 0) + 1;
+              const now = nowIso();
+              sqlite
+                .prepare(
+                  "INSERT INTO queued_messages (id, workspace_id, position, text, created_at) VALUES (?, ?, ?, ?, ?)"
+                )
+                .run(id, input.workspaceId, position, input.text, now);
+              return {
+                id,
+                workspaceId: input.workspaceId,
+                position,
+                text: input.text,
+                createdAt: now,
+              };
+            })
+          );
+
+        const listQueuedMessages = (
+          workspaceId: string
+        ): Effect.Effect<readonly QueuedMessageDto[], HistoryError> =>
+          runDb(() =>
+            db
+              .select()
+              .from(queuedMessages)
+              .where(eq(queuedMessages.workspaceId, workspaceId))
+              .orderBy(asc(queuedMessages.position))
+              .all()
+              .map(toQueuedMessageDto)
+          );
+
+        const editQueuedMessage = (input: {
+          readonly messageId: string;
+          readonly text: string;
+        }): Effect.Effect<string | null, HistoryError> =>
+          runDb(() => {
+            const result = sqlite
+              .prepare(
+                "UPDATE queued_messages SET text = ? WHERE id = ? RETURNING workspace_id"
+              )
+              .get(input.text, input.messageId) as
+              | { workspace_id: string }
+              | undefined;
+            return result?.workspace_id ?? null;
+          });
+
+        const deleteQueuedMessage = (
+          messageId: string
+        ): Effect.Effect<string | null, HistoryError> =>
+          runDb(() =>
+            runTx(sqlite, (): string | null => {
+              const row = sqlite
+                .prepare(
+                  "SELECT workspace_id, position FROM queued_messages WHERE id = ?"
+                )
+                .get(messageId) as
+                | { workspace_id: string; position: number }
+                | undefined;
+              if (row === undefined) {
+                return null;
+              }
+              sqlite
+                .prepare("DELETE FROM queued_messages WHERE id = ?")
+                .run(messageId);
+              resequenceQueue(row.workspace_id);
+              return row.workspace_id;
+            })
+          );
+
+        const takeQueuedMessage = (
+          workspaceId: string,
+          messageId?: string
+        ): Effect.Effect<QueuedMessageDto | null, HistoryError> =>
+          runDb(() =>
+            runTx(sqlite, (): QueuedMessageDto | null => {
+              const row = (
+                messageId === undefined
+                  ? sqlite
+                      .prepare(
+                        "SELECT * FROM queued_messages WHERE workspace_id = ? ORDER BY position LIMIT 1"
+                      )
+                      .get(workspaceId)
+                  : sqlite
+                      .prepare(
+                        "SELECT * FROM queued_messages WHERE workspace_id = ? AND id = ?"
+                      )
+                      .get(workspaceId, messageId)
+              ) as typeof queuedMessages.$inferSelect | undefined;
+              if (row === undefined) {
+                return null;
+              }
+              sqlite
+                .prepare("DELETE FROM queued_messages WHERE id = ?")
+                .run(row.id);
+              resequenceQueue(workspaceId);
+              return toQueuedMessageDto(row);
+            })
+          );
+
+        const listInterruptedWorkspaces = (): Effect.Effect<
+          readonly InterruptedWorkspaceDto[],
+          HistoryError
+        > =>
+          runDb(() => {
+            const rows = sqlite
+              .prepare(
+                `SELECT t.id AS turn_id, t.workspace_id, t.seq, t.user_text, w.name AS workspace_name
+                 FROM turns t
+                 JOIN workspaces w ON w.id = t.workspace_id
+                 JOIN (
+                   SELECT workspace_id, MAX(seq) AS max_seq
+                   FROM turns
+                   GROUP BY workspace_id
+                 ) latest ON latest.workspace_id = t.workspace_id AND latest.max_seq = t.seq
+                 WHERE t.status = 'interrupted'
+                 ORDER BY t.seq`
+              )
+              .all() as {
+              turn_id: string;
+              workspace_id: string;
+              seq: number;
+              user_text: string;
+              workspace_name: string;
+            }[];
+            return rows.map((row) => ({
+              turnId: row.turn_id,
+              workspaceId: row.workspace_id,
+              seq: row.seq,
+              userText: row.user_text,
+              workspaceName: row.workspace_name,
+            }));
+          });
+
         return {
           seedWorkspace,
           createTurn,
@@ -761,6 +960,12 @@ export class HistoryStore extends Context.Service<
           setWorkspaceSession,
           setTurnHarnessSession,
           buildHandoffSummary,
+          enqueueQueuedMessage,
+          listQueuedMessages,
+          editQueuedMessage,
+          deleteQueuedMessage,
+          takeQueuedMessage,
+          listInterruptedWorkspaces,
           flush,
         };
       })

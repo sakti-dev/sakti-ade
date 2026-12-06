@@ -1,4 +1,5 @@
 import type {
+  QueuedMessageDto,
   ServerEvent,
   TurnSummaryDto,
   WorkspaceStatus,
@@ -15,7 +16,9 @@ import type { Turn, UIMessage } from "../types";
 import {
   enqueuePermission,
   type QueuedPermission,
+  permissionQueue,
   removePermission,
+  setInterrupted,
 } from "./notification-queue-store";
 import { createSessionStore } from "./session-store";
 
@@ -89,6 +92,13 @@ const setPermissionMode = (mode: PermissionMode): void => {
 };
 const [hasMoreTurns, setHasMoreTurns] = createSignal(false);
 const [oldestSeq, setOldestSeq] = createSignal<number | null>(null);
+const [queuedMessagesByWorkspace, setQueuedMessagesByWorkspace] = createSignal<
+  Record<string, readonly QueuedMessageDto[]>
+>({});
+
+/** True while the workspace is mid-turn (Stop button, queue-on-Enter). */
+const isActiveTurnStatus = (status: WorkspaceStatus | undefined): boolean =>
+  status === "streaming" || status === "needs_approval";
 
 let activeWsClient: WsClient | null = null;
 let activeBaseUrl = "";
@@ -98,6 +108,10 @@ let unsubscribeWs: (() => void) | null = null;
 const scopeKey = createMemo(() => activeContextKey());
 
 const thread = createMemo(() => threadsByScope()[scopeKey()] ?? EXAMPLE_THREAD);
+
+const queuedPrompts = createMemo(
+  () => queuedMessagesByWorkspace()[scopeKey()] ?? []
+);
 
 const getDraft = (workspaceId: string): string => {
   if (typeof localStorage === "undefined") {
@@ -133,6 +147,36 @@ const handleTurnAck = (
     const turns = activeSessionStore.store.turns;
     const lastIdx = turns.length - 1;
     if (lastIdx < 0 || turns[lastIdx]?.turnId !== null) {
+      // Server-initiated turn (auto-drain, steer, workspace.resume): no
+      // optimistic turn was pre-created, so open one from the ack payload.
+      const userText = event.userText ?? "";
+      activeSessionStore.actions.startTurn(
+        {
+          content: userText,
+          id: event.userBlockId,
+          isStreaming: false,
+          parts: [{ type: "text", text: userText }],
+          role: "user",
+          timestamp: event.timestamp ?? Date.now(),
+        },
+        event.timestamp
+      );
+      const createdIdx = activeSessionStore.store.turns.length - 1;
+      activeSessionStore.setStore((s) => {
+        const t = s.turns[createdIdx];
+        if (!t) {
+          return;
+        }
+        t.turnId = event.turnId;
+        if (event.timestamp !== undefined) {
+          t.startedAt = event.timestamp;
+        }
+      });
+      chatLogger.info("turn_ack", {
+        source: "server_initiated",
+        turnId: event.turnId,
+        workspaceId: event.workspaceId,
+      });
       return;
     }
     activeSessionStore.setStore((s) => {
@@ -169,6 +213,13 @@ const handleTurnEnd = (
 ): void => {
   flush(() => {
     setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "idle" }));
+    // The server settles every pending permission for the workspace on turn
+    // end (cancelled outcome), so drop any still-visible permission cards.
+    for (const perm of permissionQueue()) {
+      if (perm.workspaceId === event.workspaceId) {
+        removePermission(perm.id);
+      }
+    }
     if (!isActiveScope) {
       return;
     }
@@ -496,6 +547,45 @@ const handleAcpUpdate = (
   }
 };
 
+const handleQueueUpdated = (
+  event: Extract<ServerEvent, { type: "queue.updated" }>
+): void => {
+  flush(() => {
+    setQueuedMessagesByWorkspace((prev) => ({
+      ...prev,
+      [event.workspaceId]: [...event.messages],
+    }));
+  });
+};
+
+const handleInterruptedSummary = (
+  event: Extract<ServerEvent, { type: "interrupted.summary" }>
+): void => {
+  flush(() => {
+    setWorkspaceStatus((prev) => {
+      const next = { ...prev };
+      const interruptedIds = new Set(
+        event.workspaces.map((w) => w.workspaceId)
+      );
+      for (const id of Object.keys(next)) {
+        if (next[id] === "interrupted" && !interruptedIds.has(id)) {
+          next[id] = "idle";
+        }
+      }
+      for (const workspace of event.workspaces) {
+        next[workspace.workspaceId] = "interrupted";
+      }
+      return next;
+    });
+  });
+  setInterrupted(
+    event.workspaces.map((w) => ({
+      turnId: w.turnId,
+      workspaceId: w.workspaceId,
+    }))
+  );
+};
+
 const handleServerEvent = (event: ServerEvent): void => {
   if (event.type === "server.error") {
     handleServerError(event);
@@ -503,6 +593,16 @@ const handleServerEvent = (event: ServerEvent): void => {
   }
 
   if (event.type === "server.ready") {
+    return;
+  }
+
+  if (event.type === "queue.updated") {
+    handleQueueUpdated(event);
+    return;
+  }
+
+  if (event.type === "interrupted.summary") {
+    handleInterruptedSummary(event);
     return;
   }
 
@@ -783,6 +883,17 @@ const sendMessage = (content: string): void => {
     return;
   }
   const key = scopeKey();
+  if (isActiveTurnStatus(workspaceStatus()[key])) {
+    // Mid-turn: hand the message to the server-owned follow-up queue instead
+    // of sending; the server drains it after the turn completes.
+    chatLogger.info("queue_message", { workspaceId: key });
+    activeWsClient?.send({
+      text: trimmed,
+      type: "chat.queue",
+      workspaceId: key,
+    });
+    return;
+  }
   flush(() => {
     const message: ChatMessage = {
       id: `msg-${nextMessageNumber()}`,
@@ -824,8 +935,35 @@ const resetChat = (): void => {
     setWorkspaceStatus({});
     setOldestSeq(null);
     setHasMoreTurns(false);
+    setQueuedMessagesByWorkspace({});
   });
   activeSessionStore.actions.reset();
+};
+
+const cancelTurn = (): void => {
+  const key = scopeKey();
+  chatLogger.info("cancel_turn", { workspaceId: key });
+  activeWsClient?.send({ type: "chat.cancel", workspaceId: key });
+};
+
+const steerQueuedMessage = (messageId?: string): void => {
+  const key = scopeKey();
+  chatLogger.info("steer_message", { messageId, workspaceId: key });
+  activeWsClient?.send({
+    ...(messageId !== undefined ? { messageId } : {}),
+    type: "chat.steer",
+    workspaceId: key,
+  });
+};
+
+const removeQueuedMessage = (messageId: string): void => {
+  chatLogger.info("queue_delete", { messageId });
+  activeWsClient?.send({ messageId, type: "chat.queueDelete" });
+};
+
+const resumeInterruptedWorkspaces = (): void => {
+  chatLogger.info("resume_all", {});
+  activeWsClient?.send({ type: "workspace.resume" });
 };
 
 const lastUserMessageForWorkspace = (
@@ -866,17 +1004,23 @@ const replyPermission = (
 
 export {
   activeSessionStore,
+  cancelTurn,
   connectChatRuntime,
   getDraft,
   hasMoreTurns,
+  isActiveTurnStatus,
   lastUserMessageForWorkspace,
   loadOlderTurns,
   permissionMode,
+  queuedPrompts,
+  removeQueuedMessage,
   replyPermission,
   resetChat,
+  resumeInterruptedWorkspaces,
   sendMessage,
   setDraft,
   setPermissionMode,
+  steerQueuedMessage,
   switchWorkspace,
   thread,
   workspaceStatus,

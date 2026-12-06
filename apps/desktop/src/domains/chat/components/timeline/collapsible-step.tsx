@@ -1,6 +1,8 @@
+import type { JSX } from "@solidjs/web";
 import { TbOutlineChevronRight } from "solid-icons/tb";
 import { type Component, Show } from "solid-js";
-import type { JSX } from "@solidjs/web";
+
+import { cn } from "~/shared/lib/cn";
 
 export interface CollapsibleStepProps {
   children: JSX.Element;
@@ -18,17 +20,21 @@ export const CollapsibleStep: Component<CollapsibleStepProps> = (props) => {
   return (
     <div data-component="collapsible-step">
       <button
-        class="flex cursor-pointer items-center gap-1 pb-1 text-left text-muted-foreground"
+        class="text-muted-foreground flex cursor-pointer items-center gap-1 pb-1 text-left"
         data-slot="collapsible-trigger"
         onClick={props.onToggle}
         type="button"
       >
         <span class="flex-1">{props.label}</span>
-        <TbOutlineChevronRight
-          size={14}
-          
+        <span
+          class={cn(
+            "inline-flex transition-transform duration-150",
+            props.expanded && "rotate-90"
+          )}
           data-slot="collapsible-chevron"
-        />
+        >
+          <TbOutlineChevronRight size={14} />
+        </span>
       </button>
       <div
         class="grid transition-[grid-template-rows] duration-200 ease-in-out"

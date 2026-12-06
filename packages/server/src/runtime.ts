@@ -1,16 +1,17 @@
+import http from "node:http";
+
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodePath from "@effect/platform-node/NodePath";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 import { HttpServer } from "effect/http";
 import { ServeError } from "effect/http/HttpServerError";
-import { HistoryError } from "./history/history-store.ts";
-import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import http from "node:http";
-import { handleHttpRequest, makeToken } from "./server/chat-server.ts";
 
+import { HistoryError } from "./history/history-store.ts";
 import { HistoryStore } from "./history/history-store.ts";
 import { ChatHub } from "./hub/chat-hub.ts";
+import { handleHttpRequest, makeToken } from "./server/chat-server.ts";
 
 export interface RuntimeHandle {
   readonly port: number;
@@ -24,10 +25,12 @@ export interface RuntimeOptions {
   readonly dbPath: string;
   readonly harnessScriptPath: string;
   readonly token?: string | undefined;
+  /** Graceful-cancel unwind timeout; defaults to ~3s per spec. */
+  readonly cancelUnwindTimeoutMs?: number | undefined;
 }
 
 export const startRuntime = (
-  options: RuntimeOptions,
+  options: RuntimeOptions
 ): Effect.Effect<RuntimeHandle, HistoryError | ServeError, Scope.Scope> =>
   Effect.gen(function* () {
     const token = options.token ?? makeToken();
@@ -36,13 +39,20 @@ export const startRuntime = (
         NodeHttpServer.layer(() => http.createServer(), {
           port: 0,
           host: "127.0.0.1",
-        }),
+        })
       ),
-      Layer.provideMerge(ChatHub.layer({ harnessScriptPath: options.harnessScriptPath })),
+      Layer.provideMerge(
+        ChatHub.layer({
+          harnessScriptPath: options.harnessScriptPath,
+          ...(options.cancelUnwindTimeoutMs !== undefined
+            ? { cancelUnwindTimeoutMs: options.cancelUnwindTimeoutMs }
+            : {}),
+        })
+      ),
       Layer.provideMerge(HistoryStore.layer(options.dbPath)),
       Layer.provideMerge(NodeChildProcessSpawner.layer),
       Layer.provideMerge(NodeFileSystem.layer),
-      Layer.provideMerge(NodePath.layer),
+      Layer.provideMerge(NodePath.layer)
     );
     const context = yield* Layer.build(layer);
     const server = Context.get(context, HttpServer.HttpServer);
@@ -63,13 +73,14 @@ export const startRuntime = (
  * in a manually-owned scope that stays open until `stop` is called.
  */
 export const startRuntimeAsync = (
-  options: RuntimeOptions,
+  options: RuntimeOptions
 ): Promise<RuntimeHandle & { readonly stop: () => Promise<void> }> =>
   Effect.gen(function* () {
     const scope = yield* Scope.make();
     const handle = yield* startRuntime(options).pipe(Scope.provide(scope));
     return {
       ...handle,
-      stop: (): Promise<void> => Effect.runPromise(Scope.close(scope, Exit.void)),
+      stop: (): Promise<void> =>
+        Effect.runPromise(Scope.close(scope, Exit.void)),
     };
   }).pipe(Effect.runPromise);

@@ -1,5 +1,11 @@
 import { sql } from "drizzle-orm";
-import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import {
+  index,
+  integer,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
 
 /**
  * Normalized ADE-owned history schema. `content_json` keeps the typed block
@@ -42,7 +48,7 @@ export const workspaces = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [index("workspaces_project_idx").on(table.projectId)],
+  (table) => [index("workspaces_project_idx").on(table.projectId)]
 );
 
 export const turns = sqliteTable(
@@ -67,7 +73,9 @@ export const turns = sqliteTable(
       .default(sql`(CURRENT_TIMESTAMP)`),
     completedAt: text("completed_at"),
   },
-  (table) => [uniqueIndex("turns_workspace_seq_idx").on(table.workspaceId, table.seq)],
+  (table) => [
+    uniqueIndex("turns_workspace_seq_idx").on(table.workspaceId, table.seq),
+  ]
 );
 
 export const blocks = sqliteTable(
@@ -99,7 +107,7 @@ export const blocks = sqliteTable(
   (table) => [
     index("blocks_turn_seq_idx").on(table.turnId, table.seq),
     index("blocks_workspace_idx").on(table.workspaceId),
-  ],
+  ]
 );
 
 export const pendingPermissions = sqliteTable(
@@ -122,5 +130,30 @@ export const pendingPermissions = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [index("pending_permissions_status_idx").on(table.status)],
+  (table) => [index("pending_permissions_status_idx").on(table.status)]
+);
+
+/**
+ * Durable server-owned follow-up queue. Messages enqueue while a workspace is
+ * streaming and drain (head first) only after a turn completes.
+ */
+export const queuedMessages = sqliteTable(
+  "queued_messages",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    position: integer("position").notNull(),
+    text: text("text").notNull(),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    uniqueIndex("queued_messages_workspace_position_idx").on(
+      table.workspaceId,
+      table.position
+    ),
+  ]
 );

@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
 
-import { Context, Deferred, Effect, Exit, Layer, Scope, Schema } from "effect";
+import {
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Layer,
+  Scope,
+  Schema,
+} from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 import type { Socket, SocketError } from "effect/socket/Socket";
 
@@ -15,6 +24,7 @@ import type {
   AcpToolKind,
   BlockPayload,
   ClientCommand,
+  InterruptedWorkspaceDto,
   ServerEvent,
 } from "../protocol.ts";
 
@@ -25,17 +35,31 @@ export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
   }
 ) {}
 
+/** Default wait for an in-flight `session/prompt` to unwind after cancel. */
+const DEFAULT_CANCEL_UNWIND_TIMEOUT_MS = 3000;
+
+const CONTINUATION_PROMPT_MAX_CHARS = 500;
+
+/**
+ * Compact prompt sent to a workspace whose latest turn ended `interrupted`
+ * when it is resumed (single new turn; the harness side replays session state
+ * via `session/load` or a fresh session + SQLite handoff).
+ */
+const buildContinuationPrompt = (info: InterruptedWorkspaceDto): string =>
+  `The previous turn was interrupted by an application restart before it completed. Continue the original request from where it stopped without repeating completed work. Original request: ${info.userText.slice(0, CONTINUATION_PROMPT_MAX_CHARS)}`;
+
 interface Subscriber {
   readonly send: (event: ServerEvent) => Effect.Effect<void, unknown>;
 }
 
 interface ActiveTurn {
-  readonly turnId: string;
-  readonly openBlocks: Map<
+  turnId: string;
+  cancelRequested: boolean;
+  openBlocks: Map<
     "text" | "thinking",
     { readonly blockId: string; readonly seq: number }
   >;
-  readonly toolCalls: Map<string, Extract<BlockPayload, { kind: "tool_call" }>>;
+  toolCalls: Map<string, Extract<BlockPayload, { kind: "tool_call" }>>;
 }
 
 interface AcpToolLocation {
@@ -233,6 +257,7 @@ export class ChatHub extends Context.Service<
 >()("@sakti/ChatHub") {
   static readonly layer = (options: {
     readonly harnessScriptPath: string;
+    readonly cancelUnwindTimeoutMs?: number | undefined;
   }): Layer.Layer<
     ChatHub,
     never,
@@ -257,9 +282,20 @@ export class ChatHub extends Context.Service<
         }
 
         const connections = new Map<string, AcpConnection>();
+        const connectionScopes = new Map<string, Scope.Closeable>();
         const pendingPermissions = new Map<string, PendingPermission>();
         const reattachingWorkspaces = new Set<string>();
         const initializedSessions = new Set<string>();
+        // One deferred per in-flight `session/prompt`, keyed by turnId and
+        // resolved when that turn's prompt unwinds (success or failure).
+        // `unwindingByWorkspace` tracks the per-workspace turnId whose prompt
+        // has not yet unwound, so a replacement turn (cancel + immediate
+        // re-send) can wait for — or recycle — the harness before prompting
+        // instead of interleaving prompts or tripping the old watchdog.
+        const unwinds = new Map<string, Deferred.Deferred<void>>();
+        const unwindingByWorkspace = new Map<string, string>();
+        const cancelUnwindTimeoutMs =
+          options.cancelUnwindTimeoutMs ?? DEFAULT_CANCEL_UNWIND_TIMEOUT_MS;
         const HARNESS_ID = "vibe-acp";
 
         const broadcast = (event: ServerEvent): Effect.Effect<void> =>
@@ -523,6 +559,9 @@ export class ChatHub extends Context.Service<
                 ).pipe(Effect.andThen(pump))
               );
               yield* pump.pipe(Effect.forkIn(hubScope));
+              // On every connect, surface workspaces whose latest turn ended
+              // `interrupted` so clients can offer Resume All.
+              yield* emitInterruptedSummary();
             }).pipe(Scope.provide(hubScope));
           });
 
@@ -640,14 +679,92 @@ export class ChatHub extends Context.Service<
               )
             );
             connections.set(workspaceId, connection);
+            connectionScopes.set(workspaceId, scope);
             return connection;
+          });
+
+        /**
+         * Kills a workspace's ACP subprocess and forgets its warm state so the
+         * next turn spawns a fresh harness. Used when a cancelled
+         * `session/prompt` fails to unwind in time or a prompt fails. Also
+         * releases the stuck turn's unwind waiters: a recycled harness can
+         * never answer its prompt, so awaited turns must stop blocking.
+         */
+        const recycleConnection = (workspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const stuckTurnId = unwindingByWorkspace.get(workspaceId);
+            if (stuckTurnId !== undefined) {
+              unwindingByWorkspace.delete(workspaceId);
+              const stuck = unwinds.get(stuckTurnId);
+              if (stuck !== undefined) {
+                unwinds.delete(stuckTurnId);
+                yield* Deferred.succeed(stuck, undefined).pipe(Effect.asVoid);
+              }
+            }
+            const scope = connectionScopes.get(workspaceId);
+            connectionScopes.delete(workspaceId);
+            connections.delete(workspaceId);
+            initializedSessions.delete(workspaceId);
+            reattachingWorkspaces.delete(workspaceId);
+            if (scope !== undefined) {
+              yield* Effect.ignore(Scope.close(scope, Exit.void));
+            }
+            console.log("[chat-hub] connection.recycled", { workspaceId });
+          });
+
+        const emitQueueUpdated = (workspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const messages = yield* Effect.orDie(
+              historyStore.listQueuedMessages(workspaceId)
+            );
+            yield* broadcast({ type: "queue.updated", workspaceId, messages });
+          });
+
+        const emitInterruptedSummary = (): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const workspaces = yield* Effect.orDie(
+              historyStore.listInterruptedWorkspaces()
+            );
+            if (workspaces.length > 0) {
+              console.log(
+                "[chat-hub] interrupted.summary",
+                workspaces.map((w) => w.workspaceId)
+              );
+            }
+            yield* broadcast({ type: "interrupted.summary", workspaces });
+            for (const workspace of workspaces) {
+              yield* broadcast({
+                type: "workspace.status",
+                workspaceId: workspace.workspaceId,
+                status: "interrupted",
+              });
+            }
+          });
+
+        const signalUnwind = (
+          workspaceId: string,
+          turnId: string
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const unwind = unwinds.get(turnId);
+            if (unwind !== undefined) {
+              unwinds.delete(turnId);
+              yield* Deferred.succeed(unwind, undefined).pipe(Effect.asVoid);
+            }
+            if (unwindingByWorkspace.get(workspaceId) === turnId) {
+              unwindingByWorkspace.delete(workspaceId);
+            }
           });
 
         const endTurn = (
           workspaceId: string,
           turnId: string,
           status: "completed" | "interrupted" | "cancelled" | "error"
-        ): Effect.Effect<void> =>
+        ): Effect.Effect<
+          void,
+          never,
+          ChildProcessSpawner.ChildProcessSpawner
+        > =>
           Effect.gen(function* () {
             const active = activeTurns.get(workspaceId);
             if (active !== undefined) {
@@ -680,6 +797,19 @@ export class ChatHub extends Context.Service<
               workspaceId,
               status: "idle",
             });
+            if (status !== "completed") {
+              return;
+            }
+            // Auto-drain: the next queued follow-up becomes the next turn.
+            // Cancelled / interrupted / errored turns leave the queue paused.
+            const head = yield* Effect.orDie(
+              historyStore.takeQueuedMessage(workspaceId)
+            );
+            if (head === null) {
+              return;
+            }
+            yield* emitQueueUpdated(workspaceId);
+            yield* Effect.forkIn(hubScope)(startTurn(workspaceId, head.text));
           });
 
         const runTurn = (
@@ -693,6 +823,17 @@ export class ChatHub extends Context.Service<
         > =>
           Effect.matchEffect(
             Effect.gen(function* () {
+              // A prior turn's `session/prompt` may still be unwinding on a
+              // reused harness (cancel + immediate re-send): wait for it,
+              // recycling the connection when it misses the timeout, so the
+              // new prompt never interleaves with the old one.
+              const priorTurnId = unwindingByWorkspace.get(workspaceId);
+              if (priorTurnId !== undefined && priorTurnId !== turnId) {
+                const unwound = yield* awaitUnwindTurn(priorTurnId);
+                if (!unwound) {
+                  yield* recycleConnection(workspaceId);
+                }
+              }
               const connection = yield* getOrCreateConnection(workspaceId);
               const alreadyOpened = initializedSessions.has(workspaceId);
               const session = yield* connection.ensureSession();
@@ -732,39 +873,190 @@ export class ChatHub extends Context.Service<
                     historyStore.buildHandoffSummary(workspaceId, turnId)
                   );
                   if (handoff !== null) {
-                    console.log("[chat-hub] session.handoff_injected", {
+                    console.log("[chat-hub] handoff_injected", {
                       workspaceId,
                       turnId,
                       handoffLength: handoff.length,
                     });
-                    promptText = `Previous conversation context (restored from local history after harness session reset):\n${handoff}\n\nCurrent user message:\n${text}`;
+                    promptText = `Previous conversation context (restored after harness session reset):\n${handoff}\n\nCurrent user message:\n${text}`;
                   }
                 }
               }
 
+              if (unwinds.get(turnId) === undefined) {
+                // Turn settled (or its connection was recycled) before the
+                // prompt even started.
+                return yield* new ChatHubError({
+                  message: "turn settled before prompt started",
+                });
+              }
+              unwindingByWorkspace.set(workspaceId, turnId);
               return yield* connection.prompt(promptText);
             }),
             {
               onFailure: (error: ChatHubError | AcpConnectionError) =>
                 Effect.gen(function* () {
+                  yield* signalUnwind(workspaceId, turnId);
                   console.error("[chat-hub] runTurn failed", {
                     workspaceId,
                     turnId,
                     error: error.message,
                   });
-                  connections.delete(workspaceId);
-                  initializedSessions.delete(workspaceId);
-                  reattachingWorkspaces.delete(workspaceId);
-                  yield* broadcast({
-                    type: "server.error",
-                    workspaceId,
-                    message: error.message,
-                  });
-                  yield* endTurn(workspaceId, turnId, "error");
+                  const stillActive = activeTurns.get(workspaceId);
+                  if (
+                    stillActive !== undefined &&
+                    stillActive.turnId === turnId
+                  ) {
+                    yield* broadcast({
+                      type: "server.error",
+                      workspaceId,
+                      message: error.message,
+                    });
+                    yield* endTurn(workspaceId, turnId, "error");
+                  }
+                  // The connection is in an unknown state after a failed
+                  // prompt: drop it so the next turn spawns a fresh harness.
+                  yield* recycleConnection(workspaceId);
                 }),
-              onSuccess: () => endTurn(workspaceId, turnId, "completed"),
+              onSuccess: (result) =>
+                Effect.gen(function* () {
+                  yield* signalUnwind(workspaceId, turnId);
+                  const stillActive = activeTurns.get(workspaceId);
+                  if (
+                    stillActive === undefined ||
+                    stillActive.turnId !== turnId
+                  ) {
+                    // Cancelled before the harness unwound: turn already
+                    // recorded as cancelled, never overwritten to completed.
+                    return;
+                  }
+                  yield* endTurn(
+                    workspaceId,
+                    turnId,
+                    result.stopReason === "cancelled"
+                      ? "cancelled"
+                      : "completed"
+                  );
+                }),
             }
           );
+
+        const startTurn = (
+          workspaceId: string,
+          text: string
+        ): Effect.Effect<
+          void,
+          never,
+          ChildProcessSpawner.ChildProcessSpawner
+        > =>
+          Effect.gen(function* () {
+            if (activeTurns.has(workspaceId)) {
+              yield* broadcast({
+                type: "server.error",
+                workspaceId,
+                message: "workspace already has an active turn",
+              });
+              return;
+            }
+            const created = yield* Effect.orDie(
+              historyStore.createTurn(workspaceId, text)
+            );
+            // Register the unwind signal before the turn becomes visible so a
+            // cancel racing the prompt start still gets a watchdog target.
+            const unwind = yield* Deferred.make<void>();
+            unwinds.set(created.turnId, unwind);
+            console.log("[chat-hub] chat.send", {
+              workspaceId,
+              turnId: created.turnId,
+              seq: created.turnSeq,
+            });
+            activeTurns.set(workspaceId, {
+              turnId: created.turnId,
+              cancelRequested: false,
+              openBlocks: new Map(),
+              toolCalls: new Map(),
+            });
+            yield* broadcast({
+              type: "turn.ack",
+              workspaceId,
+              turnId: created.turnId,
+              seq: created.turnSeq,
+              userBlockId: created.userBlockId,
+              timestamp: created.createdAt,
+              userText: text,
+            });
+            yield* broadcast({
+              type: "workspace.status",
+              workspaceId,
+              status: "streaming",
+            });
+            yield* Effect.forkIn(hubScope)(
+              runTurn(workspaceId, created.turnId, text)
+            );
+          });
+
+        /**
+         * Raced against the unwind deferred of a specific turn: resolves
+         * `true` when that turn's prompt unwound in time, `false` once the
+         * timeout elapsed. Watching by turnId keeps a stale watchdog from
+         * resolving against a replacement turn's unwind.
+         */
+        const awaitUnwindTurn = (turnId: string): Effect.Effect<boolean> =>
+          Effect.gen(function* () {
+            const unwind = unwinds.get(turnId);
+            if (unwind === undefined) {
+              return true;
+            }
+            return yield* Effect.race(
+              Effect.as(Deferred.await(unwind), true),
+              Effect.as(
+                Effect.sleep(Duration.millis(cancelUnwindTimeoutMs)),
+                false
+              )
+            );
+          });
+
+        /**
+         * Graceful cancel: notify the agent (`session/cancel` notification,
+         * subprocess stays alive), settle the turn as `cancelled`, and fork a
+         * watchdog that recycles the harness if `session/prompt` never
+         * unwinds. Returns the cancelled turn's id, or null when the
+         * workspace had no cancellable turn.
+         */
+        const requestCancel = (
+          workspaceId: string
+        ): Effect.Effect<
+          string | null,
+          never,
+          ChildProcessSpawner.ChildProcessSpawner
+        > =>
+          Effect.gen(function* () {
+            const active = activeTurns.get(workspaceId);
+            if (active === undefined || active.cancelRequested) {
+              return null;
+            }
+            active.cancelRequested = true;
+            const connection = connections.get(workspaceId);
+            if (connection !== undefined) {
+              yield* Effect.ignore(connection.cancel());
+            }
+            console.log("[chat-hub] chat.cancel", {
+              workspaceId,
+              turnId: active.turnId,
+            });
+            yield* endTurn(workspaceId, active.turnId, "cancelled");
+            // The watchdog watches only this turn's unwind, so a replacement
+            // turn's prompt can never be cut short by it.
+            yield* Effect.forkIn(hubScope)(
+              Effect.gen(function* () {
+                const unwound = yield* awaitUnwindTurn(active.turnId);
+                if (!unwound) {
+                  yield* recycleConnection(workspaceId);
+                }
+              })
+            );
+            return active.turnId;
+          });
 
         const handleCommand = (
           command: ClientCommand
@@ -775,56 +1067,113 @@ export class ChatHub extends Context.Service<
         > => {
           switch (command.type) {
             case "chat.send": {
+              return startTurn(command.workspaceId, command.text);
+            }
+            case "chat.queue": {
               return Effect.gen(function* () {
-                if (activeTurns.has(command.workspaceId)) {
-                  yield* broadcast({
-                    type: "server.error",
-                    workspaceId: command.workspaceId,
-                    message: "workspace already has an active turn",
-                  });
+                if (!activeTurns.has(command.workspaceId)) {
+                  // Idle workspace: leaving the message in the durable queue
+                  // would strand it until some later turn, so run it now.
+                  yield* startTurn(command.workspaceId, command.text);
                   return;
                 }
-                const created = yield* Effect.orDie(
-                  historyStore.createTurn(command.workspaceId, command.text)
+                yield* Effect.orDie(
+                  historyStore.enqueueQueuedMessage({
+                    workspaceId: command.workspaceId,
+                    text: command.text,
+                  })
                 );
-                console.log("[chat-hub] chat.send", {
-                  workspaceId: command.workspaceId,
-                  turnId: created.turnId,
-                  seq: created.turnSeq,
-                });
-                activeTurns.set(command.workspaceId, {
-                  turnId: created.turnId,
-                  openBlocks: new Map(),
-                  toolCalls: new Map(),
-                });
-                yield* broadcast({
-                  type: "turn.ack",
-                  workspaceId: command.workspaceId,
-                  turnId: created.turnId,
-                  seq: created.turnSeq,
-                  userBlockId: created.userBlockId,
-                  timestamp: created.createdAt,
-                });
-                yield* broadcast({
-                  type: "workspace.status",
-                  workspaceId: command.workspaceId,
-                  status: "streaming",
-                });
-                yield* runTurn(
-                  command.workspaceId,
-                  created.turnId,
-                  command.text
-                ).pipe(Effect.forkIn(hubScope));
+                yield* emitQueueUpdated(command.workspaceId);
+              });
+            }
+            case "chat.steer": {
+              return Effect.gen(function* () {
+                // Pop the steered message first so a concurrent auto-drain
+                // cannot double-take it, then gracefully cancel the live turn
+                // and run the steered text once that turn's prompt unwound.
+                const steered = yield* Effect.orDie(
+                  historyStore.takeQueuedMessage(
+                    command.workspaceId,
+                    command.messageId
+                  )
+                );
+                yield* emitQueueUpdated(command.workspaceId);
+                if (steered === null) {
+                  return;
+                }
+                const cancelledTurnId = yield* requestCancel(
+                  command.workspaceId
+                );
+                if (cancelledTurnId !== null) {
+                  const unwound = yield* awaitUnwindTurn(cancelledTurnId);
+                  if (!unwound) {
+                    // Hung prompt: recycle so the steered turn gets a fresh,
+                    // responsive harness instead of queueing behind it.
+                    yield* recycleConnection(command.workspaceId);
+                  }
+                }
+                yield* startTurn(command.workspaceId, steered.text);
+              });
+            }
+            case "chat.queueEdit": {
+              return Effect.gen(function* () {
+                const workspaceId = yield* Effect.orDie(
+                  historyStore.editQueuedMessage({
+                    messageId: command.messageId,
+                    text: command.text,
+                  })
+                );
+                if (workspaceId === null) {
+                  return;
+                }
+                yield* emitQueueUpdated(workspaceId);
+              });
+            }
+            case "chat.queueDelete": {
+              return Effect.gen(function* () {
+                const workspaceId = yield* Effect.orDie(
+                  historyStore.deleteQueuedMessage(command.messageId)
+                );
+                if (workspaceId === null) {
+                  return;
+                }
+                yield* emitQueueUpdated(workspaceId);
+              });
+            }
+            case "workspace.resume": {
+              return Effect.gen(function* () {
+                const interrupted = yield* Effect.orDie(
+                  historyStore.listInterruptedWorkspaces()
+                );
+                const targets =
+                  command.workspaceIds === undefined
+                    ? interrupted
+                    : interrupted.filter((w) =>
+                        command.workspaceIds?.includes(w.workspaceId)
+                      );
+                console.log(
+                  "[chat-hub] workspace.resume",
+                  targets.map((w) => w.workspaceId)
+                );
+                yield* Effect.forEach(
+                  targets,
+                  (info) =>
+                    Effect.gen(function* () {
+                      if (activeTurns.has(info.workspaceId)) {
+                        return;
+                      }
+                      yield* startTurn(
+                        info.workspaceId,
+                        buildContinuationPrompt(info)
+                      );
+                    }),
+                  { concurrency: "unbounded", discard: true }
+                );
+                yield* emitInterruptedSummary();
               });
             }
             case "chat.cancel": {
-              return Effect.gen(function* () {
-                const active = activeTurns.get(command.workspaceId);
-                if (active === undefined) {
-                  return;
-                }
-                yield* endTurn(command.workspaceId, active.turnId, "cancelled");
-              });
+              return requestCancel(command.workspaceId).pipe(Effect.asVoid);
             }
             case "workspace.subscribe": {
               return Effect.gen(function* () {
@@ -858,6 +1207,9 @@ export class ChatHub extends Context.Service<
                     });
                   }
                 }
+                // Queue + interruption state replay for reconnecting clients.
+                yield* emitQueueUpdated(command.workspaceId);
+                yield* emitInterruptedSummary();
               });
             }
             case "permission.reply": {
@@ -888,6 +1240,10 @@ export class ChatHub extends Context.Service<
             }
           }
         };
+
+        // Announce interrupted workspaces at startup (no-op until the first
+        // client connects; re-emitted on every WS connect and subscribe).
+        yield* Effect.forkIn(hubScope)(emitInterruptedSummary());
 
         return { subscribe, registerConnection, broadcast, handleCommand };
       })

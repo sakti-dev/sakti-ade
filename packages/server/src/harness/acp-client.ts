@@ -48,6 +48,12 @@ export interface AcpConnection {
   readonly prompt: (
     text: string
   ) => Effect.Effect<AcpPromptResult, AcpConnectionError>;
+  /**
+   * Graceful cancellation: notifies the agent via the ACP `session/cancel`
+   * notification without killing the warm subprocess. The in-flight
+   * `session/prompt` request then unwinds on its own.
+   */
+  readonly cancel: () => Effect.Effect<void, AcpConnectionError>;
 }
 
 const attachStderrLogger = (
@@ -279,7 +285,20 @@ export const connect = (options: {
         });
       });
 
-    return { ensureSession, prompt };
+    const cancel = (): Effect.Effect<void, AcpConnectionError> => {
+      const session = startedSession;
+      if (session === null) {
+        return Effect.void;
+      }
+      // ACP `session/cancel` is a client→agent notification: no id, no reply.
+      return write({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: session.sessionId },
+      });
+    };
+
+    return { ensureSession, prompt, cancel };
   });
 
 export const harnessCommand = (scriptPath: string): ChildProcess.Command => {

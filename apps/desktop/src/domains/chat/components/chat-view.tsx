@@ -20,13 +20,19 @@ import { Popover, PopoverContent } from "~/shared/ui/popover";
 
 import {
   activeSessionStore,
+  cancelTurn,
   getDraft,
+  isActiveTurnStatus,
   permissionMode,
   type PermissionMode,
+  queuedPrompts,
+  removeQueuedMessage,
   replyPermission,
   sendMessage,
   setDraft as persistDraft,
   setPermissionMode,
+  steerQueuedMessage,
+  workspaceStatus,
 } from "../stores/chat-store";
 import { permissionQueue } from "../stores/notification-queue-store";
 import { MessageTimeline } from "./message-timeline";
@@ -183,6 +189,68 @@ const PermissionSelector = () => {
   );
 };
 
+const QueuedPrompts = (props: { onEdit: (text: string) => void }) => (
+  <Show when={queuedPrompts().length > 0}>
+    <ul
+      aria-label="Queued prompts"
+      class="mx-auto flex w-full max-w-[720px] flex-col gap-1.5"
+      data-testid="queued-prompts"
+    >
+      <For each={queuedPrompts()}>
+        {(message, index) => (
+          <li
+            class="border-border bg-card flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
+            data-message-id={message.id}
+            data-testid="queued-prompt"
+          >
+            <span class="text-muted-foreground shrink-0 tabular-nums">
+              {index() + 1}
+            </span>
+            <span
+              class="text-foreground min-w-0 flex-1 truncate"
+              title={message.text}
+            >
+              {message.text}
+            </span>
+            <div class="flex shrink-0 items-center gap-1">
+              <button
+                class="text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer rounded px-2 py-0.5 font-medium transition-colors"
+                data-testid="steer-queued"
+                onClick={() => steerQueuedMessage(message.id)}
+                title={
+                  index() === 0 ? "Interrupt & send (⌘⇧↵)" : "Interrupt & send"
+                }
+                type="button"
+              >
+                Interrupt &amp; send
+              </button>
+              <button
+                class="text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer rounded px-2 py-0.5 transition-colors"
+                data-testid="edit-queued"
+                onClick={() => {
+                  props.onEdit(message.text);
+                  removeQueuedMessage(message.id);
+                }}
+                type="button"
+              >
+                Edit
+              </button>
+              <button
+                class="text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer rounded px-2 py-0.5 transition-colors"
+                data-testid="remove-queued"
+                onClick={() => removeQueuedMessage(message.id)}
+                type="button"
+              >
+                Remove
+              </button>
+            </div>
+          </li>
+        )}
+      </For>
+    </ul>
+  </Show>
+);
+
 const Composer = () => {
   const [draft, setDraft] = createSignal(getDraft(activeContextKey()));
 
@@ -204,13 +272,29 @@ const Composer = () => {
   const handleKeyDown = (event: KeyboardEvent): void => {
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
+      if (event.shiftKey) {
+        // ⌘⇧↵ steers the head queued message (Interrupt & send).
+        const head = queuedPrompts()[0];
+        if (head !== undefined) {
+          steerQueuedMessage(head.id);
+        }
+        return;
+      }
+      submit();
+      return;
+    }
+    // Plain Enter sends when idle and queues when streaming; Shift+Enter
+    // keeps the default textarea newline behavior.
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
       submit();
     }
   };
 
   return (
     <div class="px-6 pt-2.5 pb-4">
-      <div class="border-input bg-muted focus-within:border-muted-foreground mx-auto flex max-w-[720px] flex-col gap-2.5 rounded-xl border px-3.5 pt-3 pb-2.5">
+      <QueuedPrompts onEdit={updateDraft} />
+      <div class="border-input bg-muted focus-within:border-muted-foreground mx-auto mt-1.5 flex max-w-[720px] flex-col gap-2.5 rounded-xl border px-3.5 pt-3 pb-2.5">
         <textarea
           aria-label="Chat input"
           class="text-foreground placeholder:text-muted-foreground max-h-[140px] min-h-[22px] w-full resize-none border-none bg-transparent text-[13.5px] outline-none"
@@ -234,16 +318,32 @@ const Composer = () => {
           </div>
           <div class="flex items-center gap-1.5">
             <ProfileSelector />
-            <button
-              aria-label="Send message"
-              class="bg-primary hover:not-disabled:bg-primary/90 disabled:bg-secondary disabled:text-muted-foreground inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-full text-sm text-white disabled:cursor-default"
-              disabled={!canSend()}
-              onClick={submit}
-              title="Send (⌘↵)"
-              type="button"
+            <Show
+              fallback={
+                <button
+                  aria-label="Send message"
+                  class="bg-primary hover:not-disabled:bg-primary/90 disabled:bg-secondary disabled:text-muted-foreground inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-full text-sm text-white disabled:cursor-default"
+                  disabled={!canSend()}
+                  onClick={submit}
+                  title="Send (↵)"
+                  type="button"
+                >
+                  ↑
+                </button>
+              }
+              when={isActiveTurnStatus(workspaceStatus()[activeContextKey()])}
             >
-              ↑
-            </button>
+              <button
+                aria-label="Stop turn"
+                class="inline-flex h-[26px] w-[26px] cursor-pointer items-center justify-center rounded-full bg-red-500 text-[11px] text-white hover:not-disabled:bg-red-400"
+                data-testid="stop-turn"
+                onClick={cancelTurn}
+                title="Stop (■)"
+                type="button"
+              >
+                ■
+              </button>
+            </Show>
           </div>
         </div>
       </div>

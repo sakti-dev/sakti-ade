@@ -7,6 +7,7 @@ import { TopRightQueues } from "./domains/chat/components/top-right-queues";
 import { ChatProvider } from "./domains/chat/stores/chat-context";
 import {
   replyPermission,
+  resumeInterruptedWorkspaces,
   switchWorkspace,
 } from "./domains/chat/stores/chat-store";
 import { createLogger } from "./shared/lib/logger";
@@ -171,10 +172,10 @@ export const App = () => {
           onPermissionReply={(perm, optionId) => {
             replyPermission(perm, optionId);
           }}
-          onResumeAll={async (missions) => {
-            await Promise.all(
-              missions.map((m) => switchWorkspace(m.workspaceId))
-            );
+          onResumeAll={async () => {
+            // Server reopens every interrupted workspace in parallel
+            // (session/load or session/new + SQLite handoff).
+            resumeInterruptedWorkspaces();
           }}
         />
       </ChatProvider>

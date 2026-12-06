@@ -20,6 +20,7 @@
   "scripts": {
     "build": "vp pack",
     "test": "vp test",
+    "typecheck": "tsc --noEmit",
     "check": "vp check"
   },
   "dependencies": {

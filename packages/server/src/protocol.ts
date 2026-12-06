@@ -21,6 +21,36 @@ export interface ChatCancelCommand {
   readonly workspaceId: string;
 }
 
+export interface ChatQueueCommand {
+  readonly type: "chat.queue";
+  readonly workspaceId: string;
+  readonly text: string;
+}
+
+export interface ChatSteerCommand {
+  readonly type: "chat.steer";
+  readonly workspaceId: string;
+  /** Steers this queued message; defaults to the head of the queue. */
+  readonly messageId?: string;
+}
+
+export interface ChatQueueEditCommand {
+  readonly type: "chat.queueEdit";
+  readonly messageId: string;
+  readonly text: string;
+}
+
+export interface ChatQueueDeleteCommand {
+  readonly type: "chat.queueDelete";
+  readonly messageId: string;
+}
+
+export interface WorkspaceResumeCommand {
+  readonly type: "workspace.resume";
+  /** Resumes these workspaces; defaults to every interrupted workspace. */
+  readonly workspaceIds?: readonly string[];
+}
+
 export interface WorkspaceSubscribeCommand {
   readonly type: "workspace.subscribe";
   readonly workspaceId: string;
@@ -35,7 +65,12 @@ export interface PermissionReplyCommand {
 export type ClientCommand =
   | ChatSendCommand
   | ChatCancelCommand
+  | ChatQueueCommand
+  | ChatSteerCommand
+  | ChatQueueEditCommand
+  | ChatQueueDeleteCommand
   | WorkspaceSubscribeCommand
+  | WorkspaceResumeCommand
   | PermissionReplyCommand;
 
 export interface TurnAckEvent {
@@ -45,6 +80,12 @@ export interface TurnAckEvent {
   readonly seq: number;
   readonly userBlockId: string;
   readonly timestamp?: number;
+  /**
+   * Prompt text of the turn. Always present from the current server; lets
+   * clients open a turn for server-initiated prompts (auto-drain, steer,
+   * `workspace.resume`) that had no optimistic local turn to bind to.
+   */
+  readonly userText?: string;
 }
 
 export interface BlockPayloadText {
@@ -159,6 +200,38 @@ export interface ServerReadyEvent {
   readonly subscribedWorkspaces: readonly string[];
 }
 
+export interface QueuedMessageDto {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly position: number;
+  readonly text: string;
+  readonly createdAt: string;
+}
+
+/** Full queue snapshot for one workspace, emitted on change and on subscribe. */
+export interface QueueUpdatedEvent {
+  readonly type: "queue.updated";
+  readonly workspaceId: string;
+  readonly messages: readonly QueuedMessageDto[];
+}
+
+export interface InterruptedWorkspaceDto {
+  readonly workspaceId: string;
+  readonly workspaceName: string;
+  readonly turnId: string;
+  readonly seq: number;
+  readonly userText: string;
+}
+
+/**
+ * Snapshot of workspaces whose latest turn ended `interrupted`, emitted on
+ * connect/startup and refreshed (possibly empty) after `workspace.resume`.
+ */
+export interface InterruptedSummaryEvent {
+  readonly type: "interrupted.summary";
+  readonly workspaces: readonly InterruptedWorkspaceDto[];
+}
+
 export type ServerEvent =
   | TurnAckEvent
   | AcpUpdateEvent
@@ -166,7 +239,9 @@ export type ServerEvent =
   | WorkspaceStatusEvent
   | PermissionRequestEvent
   | ServerErrorEvent
-  | ServerReadyEvent;
+  | ServerReadyEvent
+  | QueueUpdatedEvent
+  | InterruptedSummaryEvent;
 
 export interface TurnSummaryDto {
   readonly id: string;
@@ -210,7 +285,12 @@ export const isClientCommand = (value: unknown): value is ClientCommand => {
   return (
     type === "chat.send" ||
     type === "chat.cancel" ||
+    type === "chat.queue" ||
+    type === "chat.steer" ||
+    type === "chat.queueEdit" ||
+    type === "chat.queueDelete" ||
     type === "workspace.subscribe" ||
+    type === "workspace.resume" ||
     type === "permission.reply"
   );
 };

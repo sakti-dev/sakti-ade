@@ -70,10 +70,71 @@ const emitToolCall = (
   });
 };
 
+// In-process prompt counter: a recycled subprocess would restart at 1, so
+// tests can tell warm (unchanged) from recycled connections apart.
+let promptCount = 0;
+let cancelWaiters: Array<(verdict: "cancelled") => void> = [];
+
+const waitForCancelOr = (timeoutMs: number): Promise<"cancelled" | "timeout"> =>
+  new Promise((resolve) => {
+    let settled = false;
+    const finish = (verdict: "cancelled" | "timeout"): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cancelWaiters = cancelWaiters.filter((w) => w !== waiter);
+      clearTimeout(timer);
+      resolve(verdict);
+    };
+    const waiter = (): void => finish("cancelled");
+    const timer = setTimeout(() => finish("timeout"), timeoutMs);
+    cancelWaiters.push(waiter);
+  });
+
 const respondPrompt = async (
   requestId: number,
   promptText: string
 ): Promise<void> => {
+  promptCount += 1;
+  if (promptText.includes("count-prompts")) {
+    emitAgentText(`count-${promptCount}`);
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("hang")) {
+    // Never answers the prompt request, even after cancel: exercises the
+    // server's unwind-timeout recycle fallback.
+    return;
+  }
+  if (promptText.includes("wait-for-cancel")) {
+    emitAgentText("working until cancelled");
+    const verdict = await waitForCancelOr(5000);
+    if (verdict === "cancelled") {
+      send({
+        jsonrpc: "2.0",
+        id: requestId,
+        result: { stopReason: "cancelled" },
+      });
+      return;
+    }
+    emitAgentText("finished anyway");
+    send({
+      jsonrpc: "2.0",
+      id: requestId,
+      result: { stopReason: "end_turn" },
+    });
+    return;
+  }
+  if (promptText.includes("slow_prompt")) {
+    // Streams a first delta, pauses so tests can enqueue while streaming,
+    // then finishes normally.
+    emitAgentText("slow start ");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    emitAgentText("slow finish");
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
   if (promptText.includes("multi_step")) {
     send({
       jsonrpc: "2.0",
@@ -214,7 +275,12 @@ const handle = (message: JsonRpcMessage): void => {
       return;
     }
     case "session/cancel": {
-      send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+      // Wake any prompt that is waiting for a cancellation; the mock's prompt
+      // then settles with stopReason "cancelled". Sent as a notification (no
+      // id) per the ACP spec, so no response frame is required.
+      for (const waiter of cancelWaiters.splice(0)) {
+        waiter("cancelled");
+      }
       return;
     }
     default: {
