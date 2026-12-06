@@ -198,4 +198,128 @@ describe("chat server end-to-end tracer", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("replays pending permission requests on workspace.subscribe and resumes on permission.reply", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-server-perm-"));
+    const scope = Effect.runSync(Scope.make());
+
+    const runtime = await Effect.runPromise(
+      startRuntime({
+        dbPath: path.join(dir, "history.sqlite3"),
+        harnessScriptPath: HARNESS_SCRIPT_PATH,
+        token: "test-token",
+      }).pipe(Scope.provide(scope))
+    );
+
+    const workspaceId = "ws-perm-1";
+    await Effect.runPromise(
+      runtime.historyStore.seedWorkspace({
+        projectId: "project-1",
+        projectName: "Sakti Code",
+        projectRootPath: "/tmp/sakti",
+        workspaceId,
+        workspaceKind: "plan",
+        workspaceName: "Plan",
+      })
+    );
+
+    try {
+      const ws1 = new WebSocket(`${runtime.wsUrl}?token=test-token`);
+      await waitForOpen(ws1);
+
+      let initialPermissionId = "";
+      const gotPermission = new Promise<{
+        blockId: string;
+        title: string;
+      }>((resolve) => {
+        ws1.addEventListener("message", (message) => {
+          const event = JSON.parse(String(message.data)) as ServerEvent;
+          if (
+            event.type === "acp.update" &&
+            event.payload.kind === "permission"
+          ) {
+            initialPermissionId = event.blockId;
+            resolve({
+              blockId: event.blockId,
+              title: event.payload.title,
+            });
+          }
+        });
+      });
+
+      ws1.send(
+        JSON.stringify({
+          type: "chat.send",
+          workspaceId,
+          text: "needs_permission",
+        })
+      );
+
+      const firstPerm = await waitFor(gotPermission, "initial permission");
+      expect(firstPerm.title).toBe("Running ls");
+
+      // Simulate reconnect / page refresh with a second WS subscribing to the workspace.
+      const ws2 = new WebSocket(`${runtime.wsUrl}?token=test-token`);
+      await waitForOpen(ws2);
+
+      const replayedEvents: ServerEvent[] = [];
+      const gotReplayAndEnd = new Promise<void>((resolve) => {
+        let sawReplayPerm = false;
+        let sawNeedsApproval = false;
+        ws2.addEventListener("message", (message) => {
+          const event = JSON.parse(String(message.data)) as ServerEvent;
+          replayedEvents.push(event);
+          if (
+            event.type === "acp.update" &&
+            event.payload.kind === "permission" &&
+            event.blockId === initialPermissionId
+          ) {
+            sawReplayPerm = true;
+            expect(event.payload.title).toBe("Running ls");
+          }
+          if (
+            event.type === "workspace.status" &&
+            event.status === "needs_approval"
+          ) {
+            sawNeedsApproval = true;
+          }
+          if (sawReplayPerm && sawNeedsApproval) {
+            ws2.send(
+              JSON.stringify({
+                type: "permission.reply",
+                permissionId: initialPermissionId,
+                optionId: "allow_once",
+              })
+            );
+          }
+          if (event.type === "turn.end" && event.status === "completed") {
+            resolve();
+          }
+        });
+      });
+
+      ws2.send(
+        JSON.stringify({
+          type: "workspace.subscribe",
+          workspaceId,
+        })
+      );
+
+      await waitFor(gotReplayAndEnd, "replayed permission + turn.end");
+      expect(
+        replayedEvents.some(
+          (e) =>
+            e.type === "acp.update" &&
+            e.payload.kind === "permission" &&
+            e.blockId === initialPermissionId
+        )
+      ).toBe(true);
+
+      ws1.close();
+      ws2.close();
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

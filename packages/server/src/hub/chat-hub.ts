@@ -251,6 +251,7 @@ export class ChatHub extends Context.Service<
         interface PendingPermission {
           readonly workspaceId: string;
           readonly turnId: string;
+          readonly payload: Extract<BlockPayload, { kind: "permission" }>;
           readonly deferred: Deferred.Deferred<unknown>;
           claimed: boolean;
         }
@@ -545,10 +546,23 @@ export class ChatHub extends Context.Service<
                         ? knownTool.title
                         : "Permission requested";
                   const permissionId = randomUUID();
+                  const permissionPayload: Extract<
+                    BlockPayload,
+                    { kind: "permission" }
+                  > = {
+                    kind: "permission",
+                    toolCallId: toolCallId || permissionId,
+                    title: resolvedTitle,
+                    options: (p.options ?? []).map((o) => ({
+                      optionId: o.optionId ?? "allow",
+                      label: o.name ?? o.optionId ?? "Allow",
+                    })),
+                  };
                   const deferred = yield* Deferred.make<unknown>();
                   pendingPermissions.set(permissionId, {
                     claimed: false,
                     deferred,
+                    payload: permissionPayload,
                     turnId: active.turnId,
                     workspaceId,
                   });
@@ -556,7 +570,7 @@ export class ChatHub extends Context.Service<
                     workspaceId,
                     turnId: active.turnId,
                     permissionId,
-                    toolCallId: toolCallId || permissionId,
+                    toolCallId: permissionPayload.toolCallId,
                     title: resolvedTitle,
                     options: (p.options ?? []).map((o) => o.optionId),
                   });
@@ -567,15 +581,12 @@ export class ChatHub extends Context.Service<
                     seq: 0,
                     blockId: permissionId,
                     settled: false,
-                    payload: {
-                      kind: "permission",
-                      toolCallId: toolCallId || permissionId,
-                      title: resolvedTitle,
-                      options: (p.options ?? []).map((o) => ({
-                        optionId: o.optionId ?? "allow",
-                        label: o.name ?? o.optionId ?? "Allow",
-                      })),
-                    },
+                    payload: permissionPayload,
+                  });
+                  yield* broadcast({
+                    type: "workspace.status",
+                    workspaceId,
+                    status: "needs_approval",
                   });
                   const reply = yield* Deferred.await(deferred);
                   pendingPermissions.delete(permissionId);
@@ -728,7 +739,38 @@ export class ChatHub extends Context.Service<
               });
             }
             case "workspace.subscribe": {
-              return Effect.void;
+              return Effect.gen(function* () {
+                for (const [
+                  permissionId,
+                  entry,
+                ] of pendingPermissions.entries()) {
+                  if (
+                    !entry.claimed &&
+                    entry.workspaceId === command.workspaceId
+                  ) {
+                    console.log("[chat-hub] permission.replay", {
+                      workspaceId: entry.workspaceId,
+                      turnId: entry.turnId,
+                      permissionId,
+                      toolCallId: entry.payload.toolCallId,
+                    });
+                    yield* broadcast({
+                      type: "acp.update",
+                      workspaceId: entry.workspaceId,
+                      turnId: entry.turnId,
+                      seq: 0,
+                      blockId: permissionId,
+                      settled: false,
+                      payload: entry.payload,
+                    });
+                    yield* broadcast({
+                      type: "workspace.status",
+                      workspaceId: entry.workspaceId,
+                      status: "needs_approval",
+                    });
+                  }
+                }
+              });
             }
             case "permission.reply": {
               const entry = pendingPermissions.get(command.permissionId);

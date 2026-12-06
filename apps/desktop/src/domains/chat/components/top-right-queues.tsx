@@ -1,4 +1,6 @@
-import { type Component, For, Show } from "solid-js";
+import { type Component, createEffect, For, Show } from "solid-js";
+
+import { createLogger } from "~/shared/lib/logger";
 
 import {
   clearInterrupted,
@@ -18,6 +20,22 @@ export interface TopRightQueuesProps {
 }
 
 export const TopRightQueues: Component<TopRightQueuesProps> = (props) => {
+  const log = createLogger({ domain: "CHAT", module: "TopRightQueues" });
+
+  createEffect(
+    () =>
+      permissionQueue().map((p) => ({
+        id: p.id,
+        title: p.title,
+        workspaceId: p.workspaceId,
+      })),
+    (items) => {
+      if (items.length > 0) {
+        log.info("render_permissions", { count: items.length, items });
+      }
+    }
+  );
+
   const showResumeToast = () =>
     interruptedMissions().length > 0 && !resumeToastDismissed();
 

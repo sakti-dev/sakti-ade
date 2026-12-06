@@ -6,7 +6,7 @@ import {
   FiShield,
 } from "solid-icons/fi";
 import { TbOutlineShieldExclamation } from "solid-icons/tb";
-import { createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 
 import {
   activeProfile,
@@ -15,6 +15,7 @@ import {
 } from "~/domains/settings/stores/settings-store";
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import { cn } from "~/shared/lib/cn";
+import { createLogger } from "~/shared/lib/logger";
 import { Popover, PopoverContent } from "~/shared/ui/popover";
 
 import {
@@ -251,8 +252,29 @@ const Composer = () => {
 };
 
 const ActivePermissionBanner = () => {
+  const log = createLogger({
+    domain: "CHAT",
+    module: "ActivePermissionBanner",
+  });
   const activePermissions = () =>
     permissionQueue().filter((p) => p.workspaceId === activeContextKey());
+
+  createEffect(
+    () => ({
+      activeWorkspace: activeContextKey(),
+      totalQueued: permissionQueue().length,
+      matching: activePermissions().map((p) => ({
+        id: p.id,
+        title: p.title,
+        workspaceId: p.workspaceId,
+      })),
+    }),
+    (state) => {
+      if (state.totalQueued > 0) {
+        log.info("permission_banner_state", state);
+      }
+    }
+  );
 
   return (
     <Show when={activePermissions().length > 0}>

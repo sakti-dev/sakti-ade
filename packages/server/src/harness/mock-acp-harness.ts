@@ -12,14 +12,25 @@ const send = (message: unknown): void => {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 };
 
-interface JsonRpcRequest {
+interface JsonRpcMessage {
   id?: number;
   method?: string;
   params?: {
     sessionId?: string;
     prompt?: { type: string; text?: string }[];
   };
+  result?: unknown;
 }
+
+const pendingResponses = new Map<number, (result: unknown) => void>();
+let nextOutboundId = 1000;
+
+const sendRequest = (method: string, params: unknown): Promise<unknown> =>
+  new Promise((resolve) => {
+    const id = nextOutboundId++;
+    pendingResponses.set(id, resolve);
+    send({ jsonrpc: "2.0", id, method, params });
+  });
 
 const emitAgentText = (text: string): void => {
   send({
@@ -35,7 +46,11 @@ const emitAgentText = (text: string): void => {
   });
 };
 
-const emitToolCall = (toolCallId: string, title: string, status: string): void => {
+const emitToolCall = (
+  toolCallId: string,
+  title: string,
+  status: string
+): void => {
   send({
     jsonrpc: "2.0",
     method: "session/update",
@@ -52,7 +67,35 @@ const emitToolCall = (toolCallId: string, title: string, status: string): void =
   });
 };
 
-const respondPrompt = (requestId: number, promptText: string): void => {
+const respondPrompt = async (
+  requestId: number,
+  promptText: string
+): Promise<void> => {
+  if (promptText.includes("needs_permission")) {
+    emitToolCall("tool-perm-1", "Running ls", "pending");
+    await sendRequest("session/request_permission", {
+      sessionId: SESSION_ID,
+      toolCall: { toolCallId: "tool-perm-1" },
+      options: [
+        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+        {
+          optionId: "allow_always",
+          name: "Allow always",
+          kind: "allow_always",
+        },
+        { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+      ],
+    });
+    emitToolCall("tool-perm-1", "Running ls", "completed");
+    emitAgentText("Approved and done");
+    send({
+      jsonrpc: "2.0",
+      id: requestId,
+      result: { stopReason: "end_turn" },
+    });
+    return;
+  }
+
   // Stream a few small text deltas so the buffered flush path is exercised.
   emitAgentText("Echo: ");
   emitAgentText(promptText);
@@ -66,8 +109,16 @@ const respondPrompt = (requestId: number, promptText: string): void => {
   });
 };
 
-const handle = (message: JsonRpcRequest): void => {
-  const { id, method, params } = message;
+const handle = (message: JsonRpcMessage): void => {
+  const { id, method, params, result } = message;
+  if (method === undefined && id !== undefined) {
+    const resolver = pendingResponses.get(id);
+    if (resolver !== undefined) {
+      pendingResponses.delete(id);
+      resolver(result);
+    }
+    return;
+  }
   switch (method) {
     case "initialize": {
       send({
@@ -87,7 +138,7 @@ const handle = (message: JsonRpcRequest): void => {
         .filter((block) => block.type === "text")
         .map((block) => block.text ?? "")
         .join(" ");
-      respondPrompt(id ?? 0, text);
+      void respondPrompt(id ?? 0, text);
       return;
     }
     case "session/cancel": {
@@ -115,7 +166,7 @@ rl.on("line", (line) => {
     return;
   }
   try {
-    handle(JSON.parse(trimmed) as JsonRpcRequest);
+    handle(JSON.parse(trimmed) as JsonRpcMessage);
   } catch {
     send({
       jsonrpc: "2.0",

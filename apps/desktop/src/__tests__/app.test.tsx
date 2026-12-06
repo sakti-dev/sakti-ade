@@ -98,4 +98,29 @@ describe(App, () => {
     expect(within(context).getByLabelText("Observational Memory")).toBeTruthy();
     expect(within(context).getByText("OBSERVATIONS")).toBeTruthy();
   });
+
+  it("renders TopRightQueues and ActivePermissionBanner when a permission is enqueued after mount", async () => {
+    const { enqueuePermission, resetNotificationQueues } =
+      await import("../domains/chat/stores/notification-queue-store");
+    resetNotificationQueues();
+    render(() => <App />);
+
+    enqueuePermission({
+      approveOptionId: "allow_once",
+      denyOptionId: "reject_once",
+      id: "perm-app-1",
+      missionName: "sakti-code:plan",
+      title: "bash: ls /repo",
+      toolCallId: "tc-app-1",
+      workspaceId: "sakti-code:plan",
+    });
+
+    expect(screen.getAllByText("bash: ls /repo").length).toBeGreaterThanOrEqual(
+      1
+    );
+    expect(
+      screen.getAllByRole("button", { name: "Approve" }).length
+    ).toBeGreaterThanOrEqual(1);
+    resetNotificationQueues();
+  });
 });
