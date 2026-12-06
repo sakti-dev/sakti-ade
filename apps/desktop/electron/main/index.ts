@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { electronApp, is, optimizer } from "@electron-toolkit/utils";
 import { startRuntimeAsync } from "@sakti-code/server";
-import { BrowserWindow, app, shell } from "electron";
+import { BrowserWindow, app, dialog, ipcMain, shell } from "electron";
 
 const logsDir = path.resolve(import.meta.dirname, "../../../../.logs");
 const serverLogPath = path.join(logsDir, "server.log");
@@ -117,9 +117,25 @@ app.on("window-all-closed", () => {
 // top-level await suspends module evaluation before Electron's
 // module-load-complete signal, so whenReady never resolves and no window
 // ever opens. Same deadlock with plain CJS wrappers; async callback is safe.
+const PICK_FOLDER_CHANNEL = "sakti:pick-folder";
+
+/** Native directory picker for the project dock's "+" button. */
+const registerFolderPicker = (): void => {
+  ipcMain.handle(PICK_FOLDER_CHANNEL, async () => {
+    const result = await dialog.showOpenDialog({
+      properties: ["openDirectory"],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return null;
+    }
+    return result.filePaths[0] ?? null;
+  });
+};
+
 const main = async (): Promise<void> => {
   await app.whenReady();
   electronApp.setAppUserModelId("dev.sakti.code");
+  registerFolderPicker();
 
   app.on("browser-window-created", (_, window) => {
     optimizer.watchWindowShortcuts(window);

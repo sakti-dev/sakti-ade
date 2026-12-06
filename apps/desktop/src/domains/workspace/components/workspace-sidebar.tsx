@@ -11,7 +11,6 @@ import {
 import { createSignal, For, Show } from "solid-js";
 
 import { lastUserMessageForWorkspace } from "~/domains/chat/stores/chat-store";
-import { activeProjectId } from "~/domains/project/stores/project-store";
 import { cn } from "~/shared/lib/cn";
 import { createMachine } from "~/shared/lib/state-machine";
 import { computePopoverPosition, PopoverContent } from "~/shared/ui/popover";
@@ -22,7 +21,7 @@ import {
   MISSION_STATUS_LABELS,
   MISSION_STATUSES,
   missions,
-  PLAN_WORKSPACE_ID,
+  planWorkspaceId,
   setActiveWorkspaceId,
 } from "../stores/workspace-store";
 import type {
@@ -111,8 +110,7 @@ const MissionItem = (props: {
   onHover: (mission: Mission | null, pos?: PopoverPosition) => void;
 }) => {
   const isActive = () => activeWorkspaceId() === props.mission.id;
-  const lastMessage = () =>
-    lastUserMessageForWorkspace(`${activeProjectId()}:${props.mission.id}`);
+  const lastMessage = () => lastUserMessageForWorkspace(props.mission.id);
 
   const handleEnter = (event: MouseEvent | FocusEvent) => {
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
@@ -241,15 +239,15 @@ export const WorkspaceSidebar = () => {
     <nav aria-label="Workspaces" class="flex flex-col">
       <button
         aria-pressed={
-          activeWorkspaceId() === PLAN_WORKSPACE_ID ? "true" : "false"
+          activeWorkspaceId() === planWorkspaceId() ? "true" : "false"
         }
         class={cn(
           "mb-1.5 flex flex-col gap-1.5 rounded-md border px-2.5 py-2 text-left transition-colors",
-          activeWorkspaceId() === PLAN_WORKSPACE_ID
+          activeWorkspaceId() === planWorkspaceId()
             ? "border-primary/40 bg-primary/10 text-foreground"
             : "border-border/80 bg-secondary/40 text-foreground/90 hover:border-muted-foreground/40 hover:bg-secondary/70"
         )}
-        onClick={() => setActiveWorkspaceId(PLAN_WORKSPACE_ID)}
+        onClick={() => setActiveWorkspaceId(planWorkspaceId())}
         type="button"
       >
         <div class="flex w-full items-center gap-1.5 text-xs font-semibold">

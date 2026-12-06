@@ -95,6 +95,19 @@ const MIGRATIONS: readonly Migration[] = [
         ON queued_messages(workspace_id, position)`,
     ],
   },
+  {
+    id: 3,
+    name: "projects-default-branch-unique-root",
+    statements: [
+      "ALTER TABLE projects ADD COLUMN default_branch TEXT",
+      "ALTER TABLE projects ADD COLUMN updated_at TEXT",
+      "UPDATE projects SET updated_at = created_at WHERE updated_at IS NULL",
+      // Registered roots are unique: keep the oldest row per root_path.
+      `DELETE FROM projects
+       WHERE rowid NOT IN (SELECT MIN(rowid) FROM projects GROUP BY root_path)`,
+      "CREATE UNIQUE INDEX IF NOT EXISTS projects_root_path_idx ON projects(root_path)",
+    ],
+  },
 ];
 
 export interface OpenedDb {

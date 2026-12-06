@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setActiveProjectId } from "~/domains/project/stores/project-store";
 import {
-  PLAN_WORKSPACE_ID,
+  planWorkspaceIdFor,
   setActiveWorkspaceId,
 } from "~/domains/workspace/stores/workspace-store";
 import type { WsClient } from "~/shared/lib/ws-client";
@@ -95,7 +95,7 @@ describe("chat queue / steer / cancel / resume controls", () => {
     resetChat();
     resetNotificationQueues();
     setActiveProjectId("sakti-code");
-    setActiveWorkspaceId(PLAN_WORKSPACE_ID);
+    setActiveWorkspaceId(planWorkspaceIdFor("sakti-code"));
     flush();
   });
 

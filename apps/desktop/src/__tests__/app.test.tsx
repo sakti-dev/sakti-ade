@@ -1,11 +1,60 @@
+import type { WorkspaceRowDto } from "@sakti-code/server";
 import { fireEvent, render, screen, within } from "@solidjs/testing-library";
 import { flush } from "solid-js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "../app";
+import { setProjects } from "../domains/project/stores/project-store";
 import { setMemoryMode } from "../domains/settings/stores/settings-store";
+import { setProjectWorkspaces } from "../domains/workspace/stores/workspace-store";
+
+const planRow = (
+  projectId: string,
+  name: string,
+  path: string
+): WorkspaceRowDto => ({
+  branch: null,
+  id: `${projectId}:plan`,
+  kind: "plan",
+  name: "Plan",
+  projectId,
+  status: "todo",
+  worktreePath: path,
+});
+
+/** Server-synced seed: projects arrive from GET /projects in the real app. */
+const seedProjects = (): void => {
+  flush(() => {
+    setProjects([
+      {
+        defaultBranch: null,
+        id: "sakti-code",
+        initials: "SC",
+        name: "sakti-code-new",
+        path: "~/CODE/sakti-code-new",
+      },
+      {
+        defaultBranch: null,
+        id: "api-gateway",
+        initials: "AG",
+        name: "api-gateway",
+        path: "~/CODE/api-gateway",
+      },
+    ]);
+    setProjectWorkspaces("sakti-code", [
+      planRow("sakti-code", "sakti-code-new", "~/CODE/sakti-code-new"),
+    ]);
+    setProjectWorkspaces("api-gateway", [
+      planRow("api-gateway", "api-gateway", "~/CODE/api-gateway"),
+    ]);
+  });
+};
 
 describe(App, () => {
+  beforeEach(() => {
+    seedProjects();
+  });
+
   afterEach(() => {
     setMemoryMode("standard");
     flush();

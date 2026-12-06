@@ -3,8 +3,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import { setActiveProjectId } from "~/domains/project/stores/project-store";
 import {
-  PLAN_WORKSPACE_ID,
+  addMission,
   missions,
+  planWorkspaceIdFor,
+  resetWorkspaces,
   setActiveWorkspaceId,
 } from "~/domains/workspace/stores/workspace-store";
 
@@ -13,8 +15,9 @@ import { resetChat, sendMessage, thread } from "../stores/chat-store";
 describe("chat store", () => {
   beforeEach(() => {
     resetChat();
+    resetWorkspaces();
     setActiveProjectId("sakti-code");
-    setActiveWorkspaceId(PLAN_WORKSPACE_ID);
+    setActiveWorkspaceId(planWorkspaceIdFor("sakti-code"));
     // Solid 2 commits store updates on a microtask; flush so reads see them.
     flush();
   });
@@ -51,18 +54,24 @@ describe("chat store", () => {
   it("keeps threads scoped per workspace", () => {
     sendMessage("For the Plan workspace");
 
-    const [mission] = missions();
-    setActiveWorkspaceId(mission.id);
+    const mission = {
+      branch: "wt/test",
+      id: "sakti-code:mission-test",
+      name: "Test mission",
+      status: "todo" as const,
+    };
+    addMission(mission);
     flush();
 
     const missionThread = thread();
     expect(missionThread.at(-1)?.content).not.toBe("For the Plan workspace");
 
-    setActiveWorkspaceId(PLAN_WORKSPACE_ID);
+    setActiveWorkspaceId(planWorkspaceIdFor("sakti-code"));
     flush();
 
     const planThread = thread();
     expect(planThread.at(-1)?.content).toBe("For the Plan workspace");
+    expect(missions().some((m) => m.id === mission.id)).toBeTruthy();
   });
 
   it("keeps threads scoped per project", () => {

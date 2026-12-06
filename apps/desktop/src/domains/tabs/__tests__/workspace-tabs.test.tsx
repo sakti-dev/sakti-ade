@@ -1,16 +1,55 @@
-import { fireEvent, render, screen, within } from "@solidjs/testing-library";
+import type { WorkspaceRowDto } from "@sakti-code/server";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@solidjs/testing-library";
 import { flush } from "solid-js";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { setActiveProjectId } from "~/domains/project/stores/project-store";
+import {
+  setActiveWorkspaceId,
+  setProjectWorkspaces,
+} from "~/domains/workspace/stores/workspace-store";
 
 import { WorkspaceTabs } from "../components/workspace-tabs";
-import { closeTab, openTab, resetTabs } from "../stores/tabs-store";
+import { closeTab, openTab, resetTabs, tabs } from "../stores/tabs-store";
+
+const controlScriptMock = vi.hoisted(() => vi.fn());
+const fetchScriptsMock = vi.hoisted(() => vi.fn());
+
+vi.mock("~/shared/lib/server-api", () => ({
+  controlScript: (...args: unknown[]) => controlScriptMock(...args),
+  fetchWorkspaceScripts: (...args: unknown[]) => fetchScriptsMock(...args),
+}));
+
+const WS = "sakti-code:plan";
+
+const planRow: WorkspaceRowDto = {
+  branch: null,
+  id: WS,
+  kind: "plan",
+  name: "Plan",
+  projectId: "sakti-code",
+  status: "todo",
+  worktreePath: "/tmp/sakti",
+};
 
 const getTablist = () =>
   screen.getByRole("tablist", { name: "Workspace tabs" });
 
 describe(WorkspaceTabs, () => {
   beforeEach(() => {
+    controlScriptMock.mockReset();
+    fetchScriptsMock.mockReset();
+    fetchScriptsMock.mockResolvedValue(null);
     resetTabs();
+    setProjectWorkspaces("sakti-code", [planRow]);
+    setActiveProjectId("sakti-code");
+    setActiveWorkspaceId(WS);
     flush();
   });
 
@@ -83,5 +122,58 @@ describe(WorkspaceTabs, () => {
     flush();
 
     expect(within(getTablist()).getAllByRole("tab")).toHaveLength(1);
+  });
+
+  it("hides the Run menu when the workspace declares no scripts", async () => {
+    render(() => <WorkspaceTabs />);
+
+    await Promise.resolve();
+    flush();
+
+    expect(screen.queryByRole("button", { name: /Run scripts/ })).toBeNull();
+  });
+
+  it("lists .sakti/scripts.json entries and opens a runner tab on launch", async () => {
+    fetchScriptsMock.mockResolvedValue({
+      scripts: [
+        { command: "pnpm dev", name: "server" },
+        { command: "pnpm check", name: "check" },
+      ],
+      states: [{ script: "server", state: "idle" }],
+      workspaceId: WS,
+    });
+    controlScriptMock.mockResolvedValue({ script: "server", state: "running" });
+
+    render(() => <WorkspaceTabs />);
+
+    // refreshScripts resolves after the initial effect flush.
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Run scripts/ })).toBeTruthy();
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: /Run scripts/ }));
+
+    const menu = screen.getByRole("menu", { name: "Run scripts menu" });
+    expect(within(menu).getByText("server")).toBeTruthy();
+    expect(within(menu).getByText("check")).toBeTruthy();
+
+    await fireEvent.click(
+      within(menu).getByRole("menuitem", { name: /server/ })
+    );
+
+    // Launching opens the dedicated runner tab and starts the process.
+    await waitFor(() => {
+      expect(
+        within(getTablist()).getByRole("tab", { name: "server" })
+      ).toBeTruthy();
+    });
+    expect(
+      within(getTablist())
+        .getByRole("tab", { name: "server" })
+        .getAttribute("aria-selected")
+    ).toBe("true");
+    await waitFor(() => {
+      expect(controlScriptMock).toHaveBeenCalledWith(WS, "server", "start");
+    });
   });
 });

@@ -24,6 +24,7 @@ import {
   permissionQueue,
   resetNotificationQueues,
 } from "../stores/notification-queue-store";
+import { seedActiveChatScope } from "./seed-active-scope";
 
 const createMockWsClient = () => {
   const listeners = new Set<(event: ServerEvent) => void>();
@@ -70,6 +71,7 @@ describe("chat-store runtime & active-only RAM", () => {
     if (typeof localStorage !== "undefined") {
       localStorage.clear();
     }
+    seedActiveChatScope();
   });
 
   it("evicts previous workspace turns on switchWorkspace and loads latest 50 + beforeSeq", async () => {

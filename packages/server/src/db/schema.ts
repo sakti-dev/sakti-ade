@@ -13,14 +13,22 @@ import {
  * harnesses and debugging without schema churn.
  */
 
-export const projects = sqliteTable("projects", {
-  id: text("id").primaryKey(),
-  name: text("name").notNull(),
-  rootPath: text("root_path").notNull(),
-  createdAt: text("created_at")
-    .notNull()
-    .default(sql`(CURRENT_TIMESTAMP)`),
-});
+export const projects = sqliteTable(
+  "projects",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    rootPath: text("root_path").notNull(),
+    defaultBranch: text("default_branch"),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+    // Nullable in the database: the column is added by migration 3 via
+    // ALTER TABLE, which cannot attach a CURRENT_TIMESTAMP default.
+    updatedAt: text("updated_at"),
+  },
+  (table) => [uniqueIndex("projects_root_path_idx").on(table.rootPath)]
+);
 
 export const workspaces = sqliteTable(
   "workspaces",

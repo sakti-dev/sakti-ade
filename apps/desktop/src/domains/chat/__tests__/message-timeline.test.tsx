@@ -1,6 +1,7 @@
 import { render } from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
+
 import { MessageTimeline } from "../components/message-timeline";
 import { createSessionStore } from "../stores/session-store";
 import type { UIMessage } from "../types";
@@ -52,7 +53,9 @@ describe("MessageTimeline", () => {
       <MessageTimeline sessionId="s1" turns={() => store.turns} />
     ));
 
-    const firstTurnEl = container.querySelector('[data-turn-id="u1"]') ?? container.querySelector("[data-turn-id]");
+    const firstTurnEl =
+      container.querySelector('[data-turn-id="u1"]') ??
+      container.querySelector("[data-turn-id]");
     expect(firstTurnEl).not.toBeNull();
     expect(container.textContent).toContain("First question");
     expect(container.textContent).toContain("Settled answer");
@@ -70,12 +73,18 @@ describe("MessageTimeline", () => {
     expect(container.textContent).toContain("Streaming delta");
 
     // The settled first turn DOM node should be the exact same reference
-    const firstTurnElAfter = container.querySelector(`[data-turn-id="${store.turns[0]!.id}"]`);
+    const firstTurnElAfter = container.querySelector(
+      `[data-turn-id="${store.turns[0]!.id}"]`
+    );
     expect(firstTurnElAfter).toBe(firstTurnEl);
 
     // Its Velomark/Markdown child node should also be the exact same DOM node (0 remounts)
-    const firstMarkdownEl = firstTurnEl?.querySelector('[data-component="markdown"]');
+    const firstMarkdownEl = firstTurnEl?.querySelector(
+      '[data-component="markdown"]'
+    );
     expect(firstMarkdownEl).not.toBeNull();
-    expect(firstTurnElAfter?.querySelector('[data-component="markdown"]')).toBe(firstMarkdownEl);
+    expect(firstTurnElAfter?.querySelector('[data-component="markdown"]')).toBe(
+      firstMarkdownEl
+    );
   });
 });

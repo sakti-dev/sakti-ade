@@ -1,10 +1,17 @@
-import { contextBridge } from "electron";
+import { contextBridge, ipcRenderer } from "electron";
 
 interface SaktiRuntimeInfo {
   readonly httpUrl: string;
   readonly wsUrl: string;
   readonly token: string;
 }
+
+/** Mirrors `SaktiDesktopBridge` in `src/shared/lib/desktop-bridge.ts`. */
+interface SaktiDesktopBridge {
+  pickFolder: () => Promise<string | null>;
+}
+
+const PICK_FOLDER_CHANNEL = "sakti:pick-folder";
 
 const readArg = (prefix: string): string => {
   const entry = process.argv.find((arg) => arg.startsWith(`${prefix}=`));
@@ -20,9 +27,15 @@ const saktiRuntime: SaktiRuntimeInfo = {
   token: readArg("sakti-token"),
 };
 
+const saktiDesktop: SaktiDesktopBridge = {
+  pickFolder: () =>
+    ipcRenderer.invoke(PICK_FOLDER_CHANNEL) as Promise<string | null>,
+};
+
 if (process.contextIsolated) {
   contextBridge.exposeInMainWorld("saktiRuntime", saktiRuntime);
+  contextBridge.exposeInMainWorld("saktiDesktop", saktiDesktop);
 } else {
-  // @ts-expect-error no window typing here
   window.saktiRuntime = saktiRuntime;
+  window.saktiDesktop = saktiDesktop;
 }

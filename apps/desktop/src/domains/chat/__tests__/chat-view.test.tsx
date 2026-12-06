@@ -12,6 +12,7 @@ import {
   sendMessage,
 } from "../stores/chat-store";
 import { resetNotificationQueues } from "../stores/notification-queue-store";
+import { seedActiveChatScope } from "./seed-active-scope";
 
 Object.defineProperty(HTMLElement.prototype, "clientHeight", {
   configurable: true,
@@ -64,7 +65,7 @@ describe(ChatView, () => {
   beforeEach(() => {
     resetChat();
     resetNotificationQueues();
-    flush();
+    seedActiveChatScope();
   });
 
   it("renders the empty timeline state initially", () => {

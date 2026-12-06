@@ -12,6 +12,7 @@ import {
   tabs,
 } from "../stores/tabs-store";
 import type { Tab } from "../stores/tabs-store";
+import { RunMenu } from "./run-menu";
 
 const TabItem = (props: { tab: Tab }) => {
   const isActive = () => activeTabId() === props.tab.id;
@@ -84,5 +85,6 @@ export const WorkspaceTabs = () => (
     >
       +
     </button>
+    <RunMenu />
   </div>
 );

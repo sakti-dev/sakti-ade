@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   activeProjectId,
   setActiveProjectId,
+  setProjects,
 } from "~/domains/project/stores/project-store";
 import {
   activeProfileId,
@@ -21,7 +22,7 @@ import {
 import {
   activeWorkspaceId,
   addMission,
-  PLAN_WORKSPACE_ID,
+  planWorkspaceId,
   resetWorkspaces,
   setActiveWorkspaceId,
 } from "~/domains/workspace/stores/workspace-store";
@@ -33,6 +34,16 @@ import {
 describe(SessionProvider, () => {
   beforeEach(() => {
     window.localStorage.clear();
+    // Server-synced projects: hydrate-time validation checks against these.
+    setProjects([
+      {
+        defaultBranch: null,
+        initials: "SC",
+        id: "sakti-code",
+        name: "sakti-code",
+        path: "~/CODE/sakti-code-new",
+      },
+    ]);
     setActiveProjectId("sakti-code");
     resetWorkspaces();
     resetTabs();
@@ -74,7 +85,7 @@ describe(SessionProvider, () => {
       memoryMode: "observational",
       activeProfileId: "deep",
     });
-    expect(parsed.tabsByScope[`sakti-code:${missionId}`].tabs).toHaveLength(2);
+    expect(parsed.tabsByScope[missionId].tabs).toHaveLength(2);
   });
 
   it("hydrates saved session state on mount", async () => {
@@ -94,7 +105,7 @@ describe(SessionProvider, () => {
         activeProjectId: "sakti-code",
         activeWorkspaceByProject: { "sakti-code": missionId },
         tabsByScope: {
-          [`sakti-code:${missionId}`]: {
+          [missionId]: {
             tabs: [
               { id: "chat", title: "Chat", pinned: true },
               { id: "file:README.md", title: "README.md", pinned: false },
@@ -139,7 +150,7 @@ describe(SessionProvider, () => {
 
     await Promise.resolve();
     expect(activeProjectId()).toBe("sakti-code");
-    expect(activeWorkspaceId()).toBe(PLAN_WORKSPACE_ID);
+    expect(activeWorkspaceId()).toBe(planWorkspaceId());
 
     window.localStorage.setItem(
       SESSION_STORAGE_KEY,
@@ -157,7 +168,8 @@ describe(SessionProvider, () => {
     ));
 
     await Promise.resolve();
+    // Unknown stored ids fall back to the project's Plan workspace.
     expect(activeProjectId()).toBe("sakti-code");
-    expect(activeWorkspaceId()).toBe(PLAN_WORKSPACE_ID);
+    expect(activeWorkspaceId()).toBe(planWorkspaceId());
   });
 });

@@ -7,11 +7,11 @@ import {
   setActiveProjectId,
 } from "~/domains/project/stores/project-store";
 import {
-  activeProfileId,
   MEMORY_MODES,
+  memoryMode,
+  activeProfileId,
   setActiveProfileId,
   setMemoryMode,
-  memoryMode,
 } from "~/domains/settings/stores/settings-store";
 import type { MemoryMode } from "~/domains/settings/stores/settings-store";
 import {
@@ -68,9 +68,13 @@ const writeStoredSession = (snapshot: SessionSnapshot): void => {
 };
 
 const applyStoredSession = (stored: Partial<SessionSnapshot>): void => {
+  // Projects may not be synced yet on boot (empty list): apply the stored id
+  // verbatim then. Once projects are known, unknown ids are rejected and the
+  // store falls back to the first project.
   if (
-    stored.activeProjectId &&
-    projects().some((project) => project.id === stored.activeProjectId)
+    stored.activeProjectId !== undefined &&
+    (projects().length === 0 ||
+      projects().some((project) => project.id === stored.activeProjectId))
   ) {
     setActiveProjectId(stored.activeProjectId);
   }

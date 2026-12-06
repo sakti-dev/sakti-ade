@@ -10,6 +10,8 @@ import {
   resumeInterruptedWorkspaces,
   switchWorkspace,
 } from "./domains/chat/stores/chat-store";
+import { OnboardingBanner } from "./domains/project/components/onboarding-banner";
+import { initializeDesktopRuntime } from "./domains/project/lib/runtime-sync";
 import { createLogger } from "./shared/lib/logger";
 import { createWsClient, type WsClient } from "./shared/lib/ws-client";
 
@@ -113,7 +115,14 @@ const Layout = (props: ParentProps) => {
   );
 };
 
-const Home = () => <TabContent />;
+const Home = () => (
+  <div class="flex h-full flex-col">
+    <OnboardingBanner />
+    <div class="min-h-0 flex-1">
+      <TabContent />
+    </div>
+  </div>
+);
 
 const routes = defineRoutes([
   {
@@ -153,6 +162,12 @@ export const App = () => {
       token: runtime.token,
     });
     wsClient.connect();
+    // Typed HTTP config + project sync + WS routing for script runners and
+    // onboarding re-checks.
+    initializeDesktopRuntime(
+      { baseUrl: runtime.httpUrl, token: runtime.token },
+      wsClient
+    );
   }
 
   return (

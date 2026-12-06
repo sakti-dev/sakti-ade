@@ -241,7 +241,9 @@ export type ServerEvent =
   | ServerErrorEvent
   | ServerReadyEvent
   | QueueUpdatedEvent
-  | InterruptedSummaryEvent;
+  | InterruptedSummaryEvent
+  | ScriptOutputEvent
+  | ScriptStatusEvent;
 
 export interface TurnSummaryDto {
   readonly id: string;
@@ -275,6 +277,81 @@ export interface WorkspaceSummaryDto {
   readonly name: string;
   readonly status: WorkspaceStatus;
   readonly nextSeq: number;
+}
+
+/** Persisted project row (`projects` table), served over HTTP. */
+export interface ProjectDto {
+  readonly id: string;
+  readonly name: string;
+  readonly rootPath: string;
+  readonly defaultBranch: string | null;
+  readonly createdAt: string;
+  /** Null for rows written before migration 3 (legacy seed rows). */
+  readonly updatedAt: string | null;
+}
+
+/** Persisted workspace row (`workspaces` table), served over HTTP. */
+export interface WorkspaceRowDto {
+  readonly id: string;
+  readonly projectId: string;
+  readonly kind: "plan" | "mission";
+  readonly name: string;
+  readonly status: "todo" | "in_progress" | "in_review" | "done" | "archived";
+  readonly branch: string | null;
+  readonly worktreePath: string | null;
+}
+
+export type ProjectWithWorkspacesDto = ProjectDto & {
+  readonly workspaces: readonly WorkspaceRowDto[];
+};
+
+/** One named entry declared in a workspace's `.sakti/scripts.json`. */
+export interface ScriptLaunchDto {
+  readonly name: string;
+  readonly command: string;
+  /** Optional subdirectory of the workspace cwd to run in. */
+  readonly cwd?: string;
+}
+
+export type ScriptState = "idle" | "running" | "exited";
+
+export interface ScriptStateDto {
+  readonly script: string;
+  readonly state: ScriptState;
+  readonly exitCode?: number;
+}
+
+export interface WorkspaceScriptsDto {
+  readonly workspaceId: string;
+  readonly scripts: readonly ScriptLaunchDto[];
+  readonly states: readonly ScriptStateDto[];
+}
+
+/**
+ * Onboarding inspection of a workspace directory: which v1 onboarding
+ * artifacts already exist and which scripts are declared.
+ */
+export interface OnboardingStatusDto {
+  readonly hasGitCommit: boolean;
+  readonly hasAgentsMd: boolean;
+  readonly hasSaktiDir: boolean;
+  readonly scripts: readonly ScriptLaunchDto[];
+}
+
+export interface ScriptOutputEvent {
+  readonly type: "script.output";
+  readonly workspaceId: string;
+  readonly script: string;
+  readonly data: string;
+  readonly stream: "stdout" | "stderr";
+}
+
+export interface ScriptStatusEvent {
+  readonly type: "script.status";
+  readonly workspaceId: string;
+  readonly script: string;
+  readonly state: ScriptState;
+  readonly exitCode?: number;
 }
 
 export const isClientCommand = (value: unknown): value is ClientCommand => {

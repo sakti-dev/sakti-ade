@@ -1,9 +1,9 @@
+import type { WorkspaceRowDto } from "@sakti-code/server";
 import { flush } from "solid-js";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { setActiveProjectId } from "~/domains/project/stores/project-store";
 
-import type { Mission } from "../stores/workspace-store";
 import {
   activeWorkspace,
   activeWorkspaceId,
@@ -11,110 +11,181 @@ import {
   archivedMissions,
   archiveMission,
   missions,
-  PLAN_WORKSPACE_ID,
+  planWorkspaceId,
   resetWorkspaces,
   setActiveWorkspaceId,
+  setProjectWorkspaces,
 } from "../stores/workspace-store";
 
-const makeUniqueMission = (): Mission => ({
-  id: "mission-unique",
-  name: "Unique mission",
-  goal: "Only exists in the first project.",
-  branch: "wt/unique",
-  status: "in_review",
+const planRow = (projectId: string): WorkspaceRowDto => ({
+  branch: null,
+  id: `${projectId}:plan`,
+  kind: "plan",
+  name: "Plan",
+  projectId,
+  status: "todo",
+  worktreePath: `/tmp/${projectId}`,
+});
+
+const missionRow = (
+  projectId: string,
+  id: string,
+  status: WorkspaceRowDto["status"] = "in_progress"
+): WorkspaceRowDto => ({
+  branch: `sakti/${id}`,
+  id,
+  kind: "mission",
+  name: id,
+  projectId,
+  status,
+  worktreePath: `/tmp/${projectId}/worktrees/${id}`,
 });
 
 describe("workspace store", () => {
   beforeEach(() => {
     resetWorkspaces();
+    setProjectWorkspaces("sakti-code", [planRow("sakti-code")]);
     setActiveProjectId("sakti-code");
     // Solid 2 commits signal writes on a microtask; flush so reads see them.
     flush();
   });
 
-  it("starts with the pinned Plan workspace active and missions below it", () => {
-    expect(activeWorkspaceId()).toBe(PLAN_WORKSPACE_ID);
+  it("starts with the server-synced Plan workspace pinned and active", () => {
+    expect(activeWorkspaceId()).toBe("sakti-code:plan");
     expect(activeWorkspace()).toStrictEqual({ type: "plan" });
-    expect(missions().length).toBeGreaterThan(0);
-    expect(archivedMissions().length).toBeGreaterThan(0);
+    expect(missions()).toStrictEqual([]);
+    expect(archivedMissions()).toStrictEqual([]);
   });
 
-  it("switches the active workspace between Plan and a Mission", () => {
-    const [mission] = missions();
+  it("falls back to the composed plan id before the server sync lands", () => {
+    setActiveProjectId("api-gateway");
+    flush();
+    expect(planWorkspaceId()).toBe("api-gateway:plan");
+    expect(activeWorkspaceId()).toBe("api-gateway:plan");
+  });
 
-    setActiveWorkspaceId(mission.id);
-    expect(activeWorkspaceId()).toBe(mission.id);
-    expect(activeWorkspace()).toStrictEqual({ type: "mission", mission });
+  it("hydrates mission workspaces from the server and activates the plan by default", () => {
+    setProjectWorkspaces("sakti-code", [
+      planRow("sakti-code"),
+      missionRow("sakti-code", "sakti-code:mission-1"),
+    ]);
+    flush();
 
-    setActiveWorkspaceId(PLAN_WORKSPACE_ID);
-    expect(activeWorkspaceId()).toBe(PLAN_WORKSPACE_ID);
+    expect(missions().map((m) => m.id)).toStrictEqual(["sakti-code:mission-1"]);
+    expect(activeWorkspaceId()).toBe("sakti-code:plan");
+  });
+
+  it("switches between Plan and mission workspaces by server id", () => {
+    setProjectWorkspaces("sakti-code", [
+      planRow("sakti-code"),
+      missionRow("sakti-code", "sakti-code:mission-1"),
+    ]);
+    flush();
+
+    setActiveWorkspaceId("sakti-code:mission-1");
+    expect(activeWorkspaceId()).toBe("sakti-code:mission-1");
+    expect(activeWorkspace()).toStrictEqual({
+      mission: missions()[0],
+      type: "mission",
+    });
+
+    setActiveWorkspaceId("sakti-code:plan");
     expect(activeWorkspace()).toStrictEqual({ type: "plan" });
   });
 
   it("ignores unknown workspace ids", () => {
-    setActiveWorkspaceId("mission-does-not-exist");
-    expect(activeWorkspaceId()).toBe(PLAN_WORKSPACE_ID);
+    setActiveWorkspaceId("sakti-code:does-not-exist");
+    flush();
+    expect(activeWorkspaceId()).toBe("sakti-code:plan");
   });
 
-  it("archives a mission, moving it from Missions to Archived", () => {
-    const [mission] = missions();
+  it("archives a server mission into Archived and falls back to Plan", () => {
+    setProjectWorkspaces("sakti-code", [
+      planRow("sakti-code"),
+      missionRow("sakti-code", "sakti-code:mission-1"),
+      missionRow("sakti-code", "sakti-code:mission-2"),
+    ]);
+    flush();
+    setActiveWorkspaceId("sakti-code:mission-1");
 
-    setActiveWorkspaceId(mission.id);
-    archiveMission(mission.id);
+    archiveMission("sakti-code:mission-1");
 
-    expect(missions().some((m) => m.id === mission.id)).toBeFalsy();
-    expect(archivedMissions().some((m) => m.id === mission.id)).toBeTruthy();
-    // Archiving the active mission falls back to the pinned Plan.
-    expect(activeWorkspaceId()).toBe(PLAN_WORKSPACE_ID);
+    expect(missions().map((m) => m.id)).toStrictEqual(["sakti-code:mission-2"]);
+    expect(archivedMissions().map((m) => m.id)).toStrictEqual([
+      "sakti-code:mission-1",
+    ]);
+    expect(activeWorkspaceId()).toBe("sakti-code:plan");
   });
 
-  it("keeps the active workspace when archiving a background mission", () => {
-    const [active, background] = missions();
+  it("keeps the active mission when a background mission is archived", () => {
+    setProjectWorkspaces("sakti-code", [
+      planRow("sakti-code"),
+      missionRow("sakti-code", "sakti-code:mission-1"),
+      missionRow("sakti-code", "sakti-code:mission-2"),
+    ]);
+    flush();
+    setActiveWorkspaceId("sakti-code:mission-1");
 
-    setActiveWorkspaceId(active.id);
-    archiveMission(background.id);
+    archiveMission("sakti-code:mission-2");
 
-    expect(activeWorkspaceId()).toBe(active.id);
+    expect(activeWorkspaceId()).toBe("sakti-code:mission-1");
   });
 
-  it("adds a mission and activates it", () => {
-    const mission = {
-      id: "mission-new",
-      name: "New mission",
-      goal: "Do the thing.",
+  it("adds a local mission and activates it", () => {
+    addMission({
       branch: "wt/new",
+      id: "sakti-code:mission-new",
+      name: "New mission",
       status: "in_progress",
-    } as const;
+    });
+    flush();
 
-    addMission(mission);
-
-    expect(missions().some((m) => m.id === mission.id)).toBeTruthy();
-    expect(activeWorkspace()).toStrictEqual({ type: "mission", mission });
+    expect(missions().map((m) => m.id)).toStrictEqual([
+      "sakti-code:mission-new",
+    ]);
+    expect(activeWorkspace()).toStrictEqual({
+      mission: missions()[0],
+      type: "mission",
+    });
   });
 
-  it("isolates workspace data per project", () => {
-    const unique = makeUniqueMission();
-    addMission(unique);
+  it("isolates workspaces per project and restores active selections", () => {
+    setProjectWorkspaces("sakti-code", [
+      planRow("sakti-code"),
+      missionRow("sakti-code", "sakti-code:mission-1"),
+    ]);
+    setActiveWorkspaceId("sakti-code:mission-1");
+    flush();
 
     setActiveProjectId("api-gateway");
     flush();
-    expect(activeWorkspaceId()).toBe(PLAN_WORKSPACE_ID);
-    expect(missions().some((m) => m.id === unique.id)).toBeFalsy();
-    expect(archivedMissions()).toHaveLength(1);
-  });
-
-  it("restores project workspace state when switching back", () => {
-    const unique = makeUniqueMission();
-    addMission(unique);
-
-    setActiveProjectId("api-gateway");
-    flush();
-    archiveMission(missions()[0].id);
+    expect(activeWorkspaceId()).toBe("api-gateway:plan");
+    expect(missions()).toStrictEqual([]);
 
     setActiveProjectId("sakti-code");
     flush();
-    expect(activeWorkspaceId()).toBe(unique.id);
-    expect(missions().some((m) => m.id === unique.id)).toBeTruthy();
-    expect(archivedMissions()).toHaveLength(1);
+    expect(activeWorkspaceId()).toBe("sakti-code:mission-1");
+  });
+
+  it("keeps a still-valid active id when the server re-syncs", () => {
+    setProjectWorkspaces("sakti-code", [
+      planRow("sakti-code"),
+      missionRow("sakti-code", "sakti-code:mission-1"),
+    ]);
+    setActiveWorkspaceId("sakti-code:mission-1");
+    flush();
+
+    // Re-sync with the same mission: active id preserved.
+    setProjectWorkspaces("sakti-code", [
+      planRow("sakti-code"),
+      missionRow("sakti-code", "sakti-code:mission-1"),
+    ]);
+    flush();
+    expect(activeWorkspaceId()).toBe("sakti-code:mission-1");
+
+    // Mission gone after a re-sync: falls back to Plan.
+    setProjectWorkspaces("sakti-code", [planRow("sakti-code")]);
+    flush();
+    expect(activeWorkspaceId()).toBe("sakti-code:plan");
   });
 });

@@ -49,6 +49,7 @@ const tabs = createMemo(() => scopeState(scopeKey()).tabs);
 const activeTabId = createMemo(() => scopeState(scopeKey()).activeTabId);
 
 const FILE_TAB_PREFIX = "file:";
+const SCRIPT_TAB_PREFIX = "script:";
 
 const fileTabId = (fileName: string): string => `${FILE_TAB_PREFIX}${fileName}`;
 
@@ -57,6 +58,33 @@ const fileTabFileName = (tabId: string): string | null => {
     return null;
   }
   return tabId.slice(FILE_TAB_PREFIX.length);
+};
+
+const scriptTabId = (scriptName: string): string =>
+  `${SCRIPT_TAB_PREFIX}${scriptName}`;
+
+const scriptTabScriptName = (tabId: string): string | null => {
+  if (!tabId.startsWith(SCRIPT_TAB_PREFIX)) {
+    return null;
+  }
+  return tabId.slice(SCRIPT_TAB_PREFIX.length);
+};
+
+/** Opens (or activates) the dedicated runner tab for a named script. */
+const openScriptTab = (scriptName: string): void => {
+  flush(() => {
+    const id = scriptTabId(scriptName);
+    updateScope((state) => {
+      const existing = state.tabs.find((tab) => tab.id === id);
+      if (existing) {
+        return { ...state, activeTabId: id };
+      }
+      return {
+        tabs: [...state.tabs, { id, pinned: false, title: scriptName }],
+        activeTabId: id,
+      };
+    });
+  });
 };
 
 const openTab = (title?: string): void => {
@@ -152,8 +180,10 @@ export {
   hydrateTabsState,
   nextTabNumber,
   openFileTab,
+  openScriptTab,
   openTab,
   resetTabs,
+  scriptTabScriptName,
   tabs,
   tabsByScope,
 };

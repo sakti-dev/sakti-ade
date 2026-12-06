@@ -11,6 +11,7 @@ import { ServeError } from "effect/http/HttpServerError";
 import { HistoryError } from "./history/history-store.ts";
 import { HistoryStore } from "./history/history-store.ts";
 import { ChatHub } from "./hub/chat-hub.ts";
+import { ScriptRunner } from "./scripts/script-runner.ts";
 import { handleHttpRequest, makeToken } from "./server/chat-server.ts";
 
 export interface RuntimeHandle {
@@ -49,6 +50,7 @@ export const startRuntime = (
             : {}),
         })
       ),
+      Layer.provideMerge(ScriptRunner.layer),
       Layer.provideMerge(HistoryStore.layer(options.dbPath)),
       Layer.provideMerge(NodeChildProcessSpawner.layer),
       Layer.provideMerge(NodeFileSystem.layer),
@@ -57,6 +59,13 @@ export const startRuntime = (
     const context = yield* Layer.build(layer);
     const server = Context.get(context, HttpServer.HttpServer);
     const historyStore = Context.get(context, HistoryStore);
+    const chatHub = Context.get(context, ChatHub);
+    const scriptRunner = Context.get(context, ScriptRunner);
+    // Script lifecycle/output events ride the same WS broadcast as chat
+    // events; the renderer filters by workspace and script name.
+    scriptRunner.onEvent((event) => {
+      void Effect.runPromise(chatHub.broadcast(event)).catch(() => {});
+    });
     const address = server.address;
     const port = address._tag === "UnixPathAddress" ? 0 : address.port;
     return {

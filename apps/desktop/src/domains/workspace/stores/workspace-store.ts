@@ -1,78 +1,68 @@
+import type { WorkspaceRowDto } from "@sakti-code/server";
 import { createMemo, createSignal, flush } from "solid-js";
 
 import { activeProjectId } from "~/domains/project/stores/project-store";
 
-export const PLAN_WORKSPACE_ID = "plan";
+export type MissionStatus = "todo" | "in_progress" | "in_review" | "done";
+export type WorkspaceRowStatus = MissionStatus | "archived";
 
-export const MISSION_STATUSES = [
+export const MISSION_STATUSES: readonly MissionStatus[] = [
   "todo",
   "in_progress",
   "in_review",
   "done",
-] as const;
-
-export type MissionStatus = (typeof MISSION_STATUSES)[number];
+];
 
 export const MISSION_STATUS_LABELS: Record<MissionStatus, string> = {
-  todo: "Todo",
   in_progress: "In Progress",
   in_review: "In Review",
+  todo: "Todo",
   done: "Done",
 };
 
 export type AgentStatus = "idle" | "running" | "stopped" | "error";
 
 export interface Mission {
+  /** Server workspace id — also the chat context key for this workspace. */
   id: string;
   name: string;
-  goal: string;
-  branch: string;
+  branch: string | null;
   status: MissionStatus;
+  goal?: string;
   agentStatus?: AgentStatus;
-}
-
-export interface ProjectWorkspaces {
-  missions: Mission[];
-  archived: Mission[];
-  activeWorkspaceId: string;
+  worktreePath?: string | null;
 }
 
 export type ActiveWorkspace =
   | { type: "plan" }
   | { type: "mission"; mission: Mission };
 
-const SEED_MISSIONS: Mission[] = [
-  {
-    id: "mission-session-store",
-    name: "Simplify session store",
-    goal: "Remove nested tab state so each workspace maps directly to its active session ID.",
-    branch: "wt/session-store",
-    status: "in_progress",
-    agentStatus: "running",
-  },
-  {
-    id: "mission-solid-v2",
-    name: "Solid v2 migration",
-    goal: "Convert remaining v1 reactivity patterns to solid-js 2.x APIs.",
-    branch: "wt/solid-v2",
-    status: "in_review",
-  },
-];
+export interface ProjectWorkspaces {
+  /** Server workspace id of the pinned Plan workspace. */
+  planWorkspaceId: string;
+  missions: Mission[];
+  archived: Mission[];
+  /** Verbatim selection; resolved against missions/plan when read. */
+  activeWorkspaceId: string | null;
+}
 
-const SEED_ARCHIVED: Mission[] = [
-  {
-    id: "mission-tailwind-v4",
-    name: "Setup Tailwind v4",
-    goal: "Wire the Tailwind v4 Vite plugin and design tokens.",
-    branch: "wt/tailwind-v4",
-    status: "in_review",
-  },
-];
+/** The server auto-creates `<projectId>:plan` for every registered project. */
+export const planWorkspaceIdFor = (projectId: string): string =>
+  `${projectId}:plan`;
 
-const createProjectWorkspaces = (): ProjectWorkspaces => ({
-  missions: [...SEED_MISSIONS],
-  archived: [...SEED_ARCHIVED],
-  activeWorkspaceId: PLAN_WORKSPACE_ID,
+const toMission = (row: WorkspaceRowDto): Mission => ({
+  branch: row.branch,
+  id: row.id,
+  name: row.name,
+  ...(row.worktreePath === null ? {} : { worktreePath: row.worktreePath }),
+  status: row.status === "archived" ? "done" : row.status,
+});
+
+const defaultState = (projectId: string): ProjectWorkspaces => ({
+  activeWorkspaceId: null,
+  archived: [],
+  missions: [],
+  planWorkspaceId: planWorkspaceIdFor(projectId),
 });
 
 const [workspacesByProject, setWorkspacesByProject] = createSignal<
@@ -84,39 +74,52 @@ const updateActiveProjectWorkspaces = (
 ): void => {
   const projectId = activeProjectId();
   setWorkspacesByProject((prev) => {
-    const current = prev[projectId] ?? createProjectWorkspaces();
+    const current = prev[projectId] ?? defaultState(projectId);
     return { ...prev, [projectId]: update(current) };
   });
 };
 
-const projectWorkspaces = createMemo(() => {
-  const stored = workspacesByProject()[activeProjectId()];
-  return stored ?? createProjectWorkspaces();
+const projectWorkspaces = createMemo<ProjectWorkspaces>(() => {
+  const projectId = activeProjectId();
+  return workspacesByProject()[projectId] ?? defaultState(projectId);
 });
+
+const planWorkspaceId = createMemo(() => projectWorkspaces().planWorkspaceId);
+
+const resolveActiveWorkspaceId = (state: ProjectWorkspaces): string => {
+  const id = state.activeWorkspaceId;
+  if (
+    id !== null &&
+    (id === state.planWorkspaceId ||
+      state.missions.some((mission) => mission.id === id) ||
+      state.archived.some((mission) => mission.id === id))
+  ) {
+    return id;
+  }
+  return state.planWorkspaceId;
+};
 
 const missions = createMemo(() => projectWorkspaces().missions);
 const archivedMissions = createMemo(() => projectWorkspaces().archived);
-const activeWorkspaceId = createMemo(
-  () => projectWorkspaces().activeWorkspaceId
+
+const activeWorkspaceId = createMemo(() =>
+  resolveActiveWorkspaceId(projectWorkspaces())
 );
 
 const activeWorkspace = createMemo<ActiveWorkspace>(() => {
-  const id = activeWorkspaceId();
-  if (id === PLAN_WORKSPACE_ID) {
+  const state = projectWorkspaces();
+  const id = resolveActiveWorkspaceId(state);
+  if (id === state.planWorkspaceId) {
     return { type: "plan" };
   }
-  const mission = missions().find((m) => m.id === id);
+  const mission = [...state.missions, ...state.archived].find(
+    (candidate) => candidate.id === id
+  );
   return mission ? { type: "mission", mission } : { type: "plan" };
 });
 
 const setActiveWorkspaceId = (workspaceId: string): void => {
   flush(() => {
-    const known =
-      workspaceId === PLAN_WORKSPACE_ID ||
-      missions().some((m) => m.id === workspaceId);
-    if (!known) {
-      return;
-    }
     updateActiveProjectWorkspaces((workspaces) => ({
       ...workspaces,
       activeWorkspaceId: workspaceId,
@@ -125,32 +128,64 @@ const setActiveWorkspaceId = (workspaceId: string): void => {
 };
 
 const addMission = (mission: Mission): void => {
-  flush(() =>
+  flush(() => {
     updateActiveProjectWorkspaces((workspaces) => ({
       ...workspaces,
       missions: [...workspaces.missions, mission],
       activeWorkspaceId: mission.id,
-    }))
-  );
+    }));
+  });
 };
 
 const archiveMission = (missionId: string): void => {
-  flush(() =>
+  flush(() => {
     updateActiveProjectWorkspaces((workspaces) => {
       const mission = workspaces.missions.find((m) => m.id === missionId);
       if (!mission) {
         return workspaces;
       }
       return {
+        ...workspaces,
         missions: workspaces.missions.filter((m) => m.id !== missionId),
         archived: [...workspaces.archived, mission],
         activeWorkspaceId:
           workspaces.activeWorkspaceId === missionId
-            ? PLAN_WORKSPACE_ID
+            ? null
             : workspaces.activeWorkspaceId,
       };
-    })
+    });
+  });
+};
+
+/** Applies the server's workspaces for one project, keeping a still-valid active id. */
+const setProjectWorkspaces = (
+  projectId: string,
+  rows: readonly WorkspaceRowDto[]
+): void => {
+  const plan = rows.find((row) => row.kind === "plan");
+  const missionRows = rows.filter(
+    (row) => row.kind === "mission" && row.status !== "archived"
   );
+  const archivedRows = rows.filter((row) => row.status === "archived");
+  const planId = plan?.id ?? planWorkspaceIdFor(projectId);
+  setWorkspacesByProject((prev) => {
+    const current = prev[projectId];
+    const active = current?.activeWorkspaceId ?? null;
+    const stillValid =
+      active !== null &&
+      (active === planId ||
+        missionRows.some((row) => row.id === active) ||
+        archivedRows.some((row) => row.id === active));
+    return {
+      ...prev,
+      [projectId]: {
+        activeWorkspaceId: stillValid ? active : planId,
+        archived: archivedRows.map(toMission),
+        missions: missionRows.map(toMission),
+        planWorkspaceId: planId,
+      },
+    };
+  });
 };
 
 const resetWorkspaces = (): void => {
@@ -159,48 +194,50 @@ const resetWorkspaces = (): void => {
   });
 };
 
-const activeContextKey = () => `${activeProjectId()}:${activeWorkspaceId()}`;
-
-const activeWorkspaceByProject = createMemo((): Record<string, string> => {
+const activeWorkspaceByProject = createMemo<Record<string, string>>(() => {
   const result: Record<string, string> = {};
   for (const [projectId, state] of Object.entries(workspacesByProject())) {
-    result[projectId] = state.activeWorkspaceId;
+    result[projectId] = resolveActiveWorkspaceId(state);
   }
   return result;
 });
 
+/** Applies a persisted session's active workspace ids (verbatim). */
 const hydrateActiveWorkspaces = (map: Record<string, string>): void => {
   flush(() => {
     setWorkspacesByProject((prev) => {
       const next = { ...prev };
       for (const [projectId, workspaceId] of Object.entries(map)) {
-        if (typeof workspaceId !== "string") {
+        if (typeof workspaceId !== "string" || workspaceId.length === 0) {
           continue;
         }
-        const workspaces = next[projectId] ?? createProjectWorkspaces();
-        const exists =
-          workspaceId === PLAN_WORKSPACE_ID ||
-          workspaces.missions.some((m) => m.id === workspaceId);
-        next[projectId] = {
-          ...workspaces,
-          activeWorkspaceId: exists ? workspaceId : PLAN_WORKSPACE_ID,
-        };
+        const state = next[projectId] ?? defaultState(projectId);
+        next[projectId] = { ...state, activeWorkspaceId: workspaceId };
       }
       return next;
     });
   });
 };
 
+/**
+ * Chat context key: the server workspace id of the active workspace. Plan
+ * ids follow the server contract `<projectId>:plan` so they resolve before
+ * the first server sync lands.
+ */
+const activeContextKey = (): string => activeWorkspaceId();
+
 export {
   activeContextKey,
   activeWorkspace,
-  activeWorkspaceByProject,
   activeWorkspaceId,
+  activeWorkspaceByProject,
   addMission,
   archivedMissions,
   archiveMission,
   hydrateActiveWorkspaces,
   missions,
+  planWorkspaceId,
   resetWorkspaces,
   setActiveWorkspaceId,
+  setProjectWorkspaces,
 };

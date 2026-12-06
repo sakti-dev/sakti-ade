@@ -5,13 +5,22 @@ import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
 import { Context, Effect, Layer, Schema } from "effect";
 
 import { openDb } from "../db/db.ts";
-import { blocks, queuedMessages, turns } from "../db/schema.ts";
+import {
+  blocks,
+  projects,
+  queuedMessages,
+  turns,
+  workspaces,
+} from "../db/schema.ts";
 import type {
   BlockDto,
   BlockPayload,
   InterruptedWorkspaceDto,
+  ProjectDto,
+  ProjectWithWorkspacesDto,
   QueuedMessageDto,
   TurnSummaryDto,
+  WorkspaceRowDto,
 } from "../protocol.ts";
 
 const runTx = <T>(sqlite: { exec: (sql: string) => void }, fn: () => T): T => {
@@ -66,6 +75,18 @@ export interface WorkspaceSessionInfo {
   readonly harnessId: string | null;
   readonly harnessSessionId: string | null;
 }
+
+/** Where a workspace runs on disk plus its project/kind classification. */
+export interface WorkspaceLocation {
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly kind: "plan" | "mission";
+  readonly cwd: string;
+}
+
+/** Id of the auto-created Plan workspace for a project. */
+export const planWorkspaceId = (projectId: string): string =>
+  `${projectId}:plan`;
 
 const MAX_HANDOFF_CHARS = 3000;
 const DEFAULT_HANDOFF_TURNS = 6;
@@ -171,6 +192,26 @@ export class HistoryStore extends Context.Service<
       readonly InterruptedWorkspaceDto[],
       HistoryError
     >;
+    readonly listProjects: () => Effect.Effect<
+      readonly ProjectWithWorkspacesDto[],
+      HistoryError
+    >;
+    readonly getProjectByRootPath: (
+      rootPath: string
+    ) => Effect.Effect<ProjectWithWorkspacesDto | null, HistoryError>;
+    readonly createProject: (input: {
+      readonly rootPath: string;
+      readonly name?: string | undefined;
+      readonly defaultBranch?: string | null | undefined;
+    }) => Effect.Effect<ProjectWithWorkspacesDto, HistoryError>;
+    /** Deletes a project (workspaces cascade) and returns its workspace ids. */
+    readonly deleteProject: (
+      projectId: string
+    ) => Effect.Effect<readonly string[], HistoryError>;
+    /** Resolves a workspace's disk location; null when the id is unknown. */
+    readonly getWorkspaceLocation: (
+      workspaceId: string
+    ) => Effect.Effect<WorkspaceLocation | null, HistoryError>;
     readonly flush: Effect.Effect<void, HistoryError>;
   }
 >()("@sakti/HistoryStore") {
@@ -299,11 +340,17 @@ export class HistoryStore extends Context.Service<
           readonly workspaceName: string;
         }): Effect.Effect<void, HistoryError> =>
           runDb(() => {
+            const now = nowIso();
             sqlite
               .prepare(
-                "INSERT OR IGNORE INTO projects (id, name, root_path) VALUES (?, ?, ?)"
+                "INSERT OR IGNORE INTO projects (id, name, root_path, updated_at) VALUES (?, ?, ?, ?)"
               )
-              .run(input.projectId, input.projectName, input.projectRootPath);
+              .run(
+                input.projectId,
+                input.projectName,
+                input.projectRootPath,
+                now
+              );
             sqlite
               .prepare(
                 "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name) VALUES (?, ?, ?, ?)"
@@ -945,6 +992,194 @@ export class HistoryStore extends Context.Service<
             }));
           });
 
+        const toProjectDto = (
+          row: typeof projects.$inferSelect
+        ): ProjectDto => ({
+          id: row.id,
+          name: row.name,
+          rootPath: row.rootPath,
+          defaultBranch: row.defaultBranch ?? null,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+        });
+
+        const toWorkspaceRowDto = (
+          row: typeof workspaces.$inferSelect
+        ): WorkspaceRowDto => ({
+          id: row.id,
+          projectId: row.projectId,
+          kind: row.kind,
+          name: row.name,
+          status: row.status,
+          branch: row.branch ?? null,
+          worktreePath: row.worktreePath ?? null,
+        });
+
+        const workspacesByProject = (): Map<string, WorkspaceRowDto[]> => {
+          const rows = db
+            .select()
+            .from(workspaces)
+            .orderBy(asc(workspaces.createdAt))
+            .all();
+          const grouped = new Map<string, WorkspaceRowDto[]>();
+          for (const row of rows) {
+            const list = grouped.get(row.projectId) ?? [];
+            list.push(toWorkspaceRowDto(row));
+            grouped.set(row.projectId, list);
+          }
+          return grouped;
+        };
+
+        const readProject = (
+          row: typeof projects.$inferSelect
+        ): ProjectWithWorkspacesDto => ({
+          ...toProjectDto(row),
+          workspaces: workspacesByProject().get(row.id) ?? [],
+        });
+
+        const listProjects = (): Effect.Effect<
+          readonly ProjectWithWorkspacesDto[],
+          HistoryError
+        > =>
+          runDb(() =>
+            db
+              .select()
+              .from(projects)
+              .orderBy(asc(projects.createdAt))
+              .all()
+              .map(readProject)
+          );
+
+        const getProjectByRootPath = (
+          rootPath: string
+        ): Effect.Effect<ProjectWithWorkspacesDto | null, HistoryError> =>
+          runDb(() => {
+            const row = db
+              .select()
+              .from(projects)
+              .where(eq(projects.rootPath, rootPath))
+              .get();
+            return row === undefined ? null : readProject(row);
+          });
+
+        // Project ids slug the registered folder name; collisions get -2, -3…
+        const slugifyProjectId = (candidate: string): string =>
+          candidate
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/gu, "-")
+            .replace(/^-+|-+$/gu, "")
+            .slice(0, 48) || "project";
+
+        const allocateProjectId = (base: string): string => {
+          let candidate = base;
+          let suffix = 1;
+          while (
+            sqlite
+              .prepare("SELECT 1 FROM projects WHERE id = ?")
+              .get(candidate) !== undefined
+          ) {
+            suffix += 1;
+            candidate = `${base}-${suffix}`;
+          }
+          return candidate;
+        };
+
+        const createProject = (input: {
+          readonly rootPath: string;
+          readonly name?: string | undefined;
+          readonly defaultBranch?: string | null | undefined;
+        }): Effect.Effect<ProjectWithWorkspacesDto, HistoryError> =>
+          runDb(() =>
+            runTx(sqlite, (): ProjectWithWorkspacesDto => {
+              const existing = sqlite
+                .prepare("SELECT * FROM projects WHERE root_path = ?")
+                .get(input.rootPath) as
+                | typeof projects.$inferSelect
+                | undefined;
+              if (existing !== undefined) {
+                return readProject(existing);
+              }
+              const id = allocateProjectId(
+                slugifyProjectId(input.name ?? path.basename(input.rootPath))
+              );
+              const now = nowIso();
+              sqlite
+                .prepare(
+                  "INSERT INTO projects (id, name, root_path, default_branch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+                )
+                .run(
+                  id,
+                  input.name?.trim() || path.basename(input.rootPath),
+                  input.rootPath,
+                  input.defaultBranch ?? null,
+                  now,
+                  now
+                );
+              // Every project starts with its pinned Plan workspace rooted at
+              // the project folder itself.
+              sqlite
+                .prepare(
+                  "INSERT INTO workspaces (id, project_id, kind, name, worktree_path) VALUES (?, ?, 'plan', 'Plan', ?)"
+                )
+                .run(planWorkspaceId(id), id, input.rootPath);
+              const row = db
+                .select()
+                .from(projects)
+                .where(eq(projects.id, id))
+                .get();
+              if (!row) {
+                throw new Error(`project ${id} vanished after insert`);
+              }
+              return readProject(row);
+            })
+          );
+
+        const deleteProject = (
+          projectId: string
+        ): Effect.Effect<readonly string[], HistoryError> =>
+          runDb(() =>
+            runTx(sqlite, (): readonly string[] => {
+              const rows = sqlite
+                .prepare("SELECT id FROM workspaces WHERE project_id = ?")
+                .all(projectId) as { id: string }[];
+              const result = sqlite
+                .prepare("DELETE FROM projects WHERE id = ?")
+                .run(projectId);
+              return result.changes === 0 ? [] : rows.map((row) => row.id);
+            })
+          );
+
+        const getWorkspaceLocation = (
+          workspaceId: string
+        ): Effect.Effect<WorkspaceLocation | null, HistoryError> =>
+          runDb(() => {
+            const row = sqlite
+              .prepare(
+                `SELECT w.id, w.project_id, w.kind, w.worktree_path, p.root_path
+                 FROM workspaces w
+                 LEFT JOIN projects p ON p.id = w.project_id
+                 WHERE w.id = ?`
+              )
+              .get(workspaceId) as
+              | {
+                  id: string;
+                  project_id: string;
+                  kind: "plan" | "mission";
+                  worktree_path: string | null;
+                  root_path: string | null;
+                }
+              | undefined;
+            if (row === undefined) {
+              return null;
+            }
+            return {
+              workspaceId: row.id,
+              projectId: row.project_id,
+              kind: row.kind,
+              cwd: resolveWorkspaceCwd(row.worktree_path, row.root_path),
+            };
+          });
+
         return {
           seedWorkspace,
           createTurn,
@@ -966,6 +1201,11 @@ export class HistoryStore extends Context.Service<
           deleteQueuedMessage,
           takeQueuedMessage,
           listInterruptedWorkspaces,
+          listProjects,
+          getProjectByRootPath,
+          createProject,
+          deleteProject,
+          getWorkspaceLocation,
           flush,
         };
       })

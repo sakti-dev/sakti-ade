@@ -4,27 +4,29 @@ import { ChatView } from "~/domains/chat/components/chat-view";
 
 import type { Tab } from "../stores/tabs-store";
 import {
-  CHAT_TAB_ID,
   activeTabId,
+  CHAT_TAB_ID,
   fileTabFileName,
+  scriptTabScriptName,
   tabs,
 } from "../stores/tabs-store";
+import { ScriptRunnerView } from "./script-runner-view";
 
 interface FileTabInfo {
-  tab: Tab;
   fileName: string;
+  tab: Tab;
 }
 
 const fileTabInfo = (
   tabId: string,
-  workspaceTabs: Tab[]
+  workspaceTabs: readonly Tab[]
 ): FileTabInfo | null => {
   const tab = workspaceTabs.find((candidate) => candidate.id === tabId);
   if (!tab) {
     return null;
   }
   const fileName = fileTabFileName(tab.id);
-  return fileName === null ? null : { tab, fileName };
+  return fileName === null ? null : { fileName, tab };
 };
 
 const GenericTabPlaceholder = () => (
@@ -41,9 +43,14 @@ const GenericTabPlaceholder = () => (
 const NonFileTabContent = () => (
   <Show
     fallback={<GenericTabPlaceholder />}
-    when={activeTabId() === CHAT_TAB_ID}
+    when={
+      activeTabId() === CHAT_TAB_ID ||
+      scriptTabScriptName(activeTabId()) !== null
+    }
   >
-    <ChatView />
+    <Show fallback={<ChatView />} when={scriptTabScriptName(activeTabId())}>
+      {(scriptName) => <ScriptRunnerView scriptName={scriptName()} />}
+    </Show>
   </Show>
 );
 
