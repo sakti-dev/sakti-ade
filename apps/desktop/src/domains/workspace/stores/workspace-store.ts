@@ -1,7 +1,15 @@
-import type { WorkspaceRowDto } from "@sakti-code/server";
+import type {
+  MissionApprovalDto,
+  MissionPhase,
+  WorkspaceRowDto,
+} from "@sakti-code/server";
 import { createMemo, createSignal, flush } from "solid-js";
 
 import { activeProjectId } from "~/domains/project/stores/project-store";
+import {
+  runMissionAction,
+  type MissionActionRoute,
+} from "~/shared/lib/server-api";
 
 export type MissionStatus = "todo" | "in_progress" | "in_review" | "done";
 export type WorkspaceRowStatus = MissionStatus | "archived";
@@ -31,6 +39,12 @@ export interface Mission {
   goal?: string;
   agentStatus?: AgentStatus;
   worktreePath?: string | null;
+  /** Lifecycle phase; `specify` covers the Approve to Build gate. */
+  phase: MissionPhase;
+  specSummary: string | null;
+  reviewRound: number;
+  /** Non-null while the Mission is paused at Approve to Build. */
+  approval: MissionApprovalDto | null;
 }
 
 export type ActiveWorkspace =
@@ -51,9 +65,14 @@ export const planWorkspaceIdFor = (projectId: string): string =>
   `${projectId}:plan`;
 
 const toMission = (row: WorkspaceRowDto): Mission => ({
+  approval: row.pendingApproval,
   branch: row.branch,
   id: row.id,
   name: row.name,
+  phase: row.phase,
+  reviewRound: row.reviewRound,
+  specSummary: row.specSummary,
+  ...(row.goal === null ? {} : { goal: row.goal }),
   ...(row.worktreePath === null ? {} : { worktreePath: row.worktreePath }),
   status: row.status === "archived" ? "done" : row.status,
 });
@@ -188,9 +207,139 @@ const setProjectWorkspaces = (
   });
 };
 
+/** Per-Mission inline feedback: merge conflicts and action failures. */
+export interface MissionFeedback {
+  readonly message: string;
+  readonly tone: "error" | "conflict";
+}
+
+const [missionFeedbackByWorkspace, setMissionFeedbackByWorkspace] =
+  createSignal<Record<string, MissionFeedback>>({});
+
+const [pendingMissionAction, setPendingMissionAction] = createSignal<
+  Record<string, MissionActionRoute | null>
+>({});
+
+const missionFeedbackFor = (missionId: string): MissionFeedback | undefined =>
+  missionFeedbackByWorkspace()[missionId];
+
+const isMissionActionPending = (missionId: string): boolean =>
+  pendingMissionAction()[missionId] != null;
+
+const clearMissionFeedback = (missionId: string): void => {
+  flush(() => {
+    setMissionFeedbackByWorkspace((prev) => {
+      if (prev[missionId] === undefined) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[missionId];
+      return next;
+    });
+  });
+};
+
+const setMissionFeedback = (
+  missionId: string,
+  feedback: MissionFeedback | null
+): void => {
+  flush(() => {
+    setMissionFeedbackByWorkspace((prev) => {
+      const next = { ...prev };
+      if (feedback === null) {
+        delete next[missionId];
+      } else {
+        next[missionId] = feedback;
+      }
+      return next;
+    });
+  });
+};
+
+/**
+ * Merges one server Mission row into the store: advancing phases keeps the
+ * same id, and an archived row moves from Missions to the archived list.
+ */
+const applyMissionRow = (row: WorkspaceRowDto): void => {
+  const mission = toMission(row);
+  const archived = row.status === "archived";
+  flush(() => {
+    updateActiveProjectWorkspaces((workspaces) => {
+      const kept = workspaces.missions.filter((m) => m.id !== mission.id);
+      const keptArchived = workspaces.archived.filter(
+        (m) => m.id !== mission.id
+      );
+      const activeWasMission = workspaces.activeWorkspaceId === mission.id;
+      return {
+        ...workspaces,
+        activeWorkspaceId:
+          archived && activeWasMission
+            ? workspaces.planWorkspaceId
+            : workspaces.activeWorkspaceId,
+        archived: archived ? [...keptArchived, mission] : keptArchived,
+        missions: archived ? kept : [...kept, mission],
+      };
+    });
+  });
+};
+
+const setMissionActionPending = (
+  missionId: string,
+  route: MissionActionRoute | null
+): void => {
+  flush(() => {
+    setPendingMissionAction((prev) => ({ ...prev, [missionId]: route }));
+  });
+};
+
+/**
+ * Runs one Mission lifecycle action against the server and reconciles the
+ * returned row. Conflicts keep the Mission `in_review` and surface inline;
+ * failures surface the server's message instead of silently doing nothing.
+ */
+const performMissionAction = async (
+  missionId: string,
+  route: MissionActionRoute
+): Promise<void> => {
+  clearMissionFeedback(missionId);
+  setMissionActionPending(missionId, route);
+  try {
+    const result = await runMissionAction(missionId, route);
+    if (result.mission !== null) {
+      applyMissionRow(result.mission);
+    }
+    if (result.conflict !== null) {
+      setMissionFeedback(missionId, {
+        message: result.conflict.message,
+        tone: "conflict",
+      });
+      return;
+    }
+    if (result.error !== null) {
+      setMissionFeedback(missionId, { message: result.error, tone: "error" });
+    }
+  } finally {
+    setMissionActionPending(missionId, null);
+  }
+};
+
+const approveMissionBuild = (missionId: string): Promise<void> =>
+  performMissionAction(missionId, "approve-build");
+
+const completeMissionMerge = (missionId: string): Promise<void> =>
+  performMissionAction(missionId, "complete-merge");
+
+const markMissionDone = (missionId: string): Promise<void> =>
+  performMissionAction(missionId, "mark-done");
+
+const archiveMissionOnServer = (missionId: string): Promise<void> =>
+  performMissionAction(missionId, "archive");
+
 const resetWorkspaces = (): void => {
   flush(() => {
     setWorkspacesByProject({});
+    setMissionFeedbackByWorkspace({});
+    setPendingMissionAction({});
   });
 };
 
@@ -229,12 +378,20 @@ const activeContextKey = (): string => activeWorkspaceId();
 export {
   activeContextKey,
   activeWorkspace,
-  activeWorkspaceId,
   activeWorkspaceByProject,
+  activeWorkspaceId,
   addMission,
+  applyMissionRow,
+  approveMissionBuild,
   archivedMissions,
   archiveMission,
+  archiveMissionOnServer,
+  clearMissionFeedback,
+  completeMissionMerge,
   hydrateActiveWorkspaces,
+  isMissionActionPending,
+  markMissionDone,
+  missionFeedbackFor,
   missions,
   planWorkspaceId,
   resetWorkspaces,

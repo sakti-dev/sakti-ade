@@ -21,11 +21,15 @@ interface JsonRpcMessage {
     prompt?: { type: string; text?: string }[];
     configId?: string;
     value?: string;
+    mcpServers?: readonly unknown[];
   };
   result?: unknown;
 }
 
 let activeSessionId = SESSION_ID;
+// Mirrors the `mcpServers` advertised on `session/new` so tests can assert the
+// built-in Sakti `/mcp` server (url + scoping headers) reached the harness.
+let sessionMcpServers: readonly unknown[] = [];
 
 // Live session config state, mirrored back in every configOptions payload and
 // mutated by `session/set_config_option`.
@@ -171,6 +175,37 @@ const respondPrompt = async (
   promptText: string
 ): Promise<void> => {
   promptCount += 1;
+  if (promptText.includes("mcp_probe")) {
+    emitAgentText(`MCP_SERVERS: ${JSON.stringify(sessionMcpServers)}`);
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("Adversarial Review agent")) {
+    // Mission review turns are scripted by markers carried in the spec
+    // summary: `mock_review:pass`, `mock_review:issues`, or
+    // `mock_review:issues-then-pass` (issues on round 1 only).
+    const issuesFirst =
+      promptText.includes("mock_review:issues-then-pass") &&
+      promptText.includes("Review round 1 of");
+    const pass =
+      !issuesFirst &&
+      (promptText.includes("mock_review:pass") ||
+        promptText.includes("mock_review:issues-then-pass"));
+    // `SESSION_PROMPT_COUNT` proves the review ran on a fresh subprocess
+    // (a recycled harness restarts its prompt counter at 1).
+    const stamp = `\nSESSION_PROMPT_COUNT:${promptCount}`;
+    if (pass) {
+      emitAgentText(
+        `Reviewed the spec, diff, and worktree.${stamp}\nREVIEW_VERDICT: PASS`
+      );
+    } else {
+      emitAgentText(
+        `Reviewed the spec, diff, and worktree.${stamp}\nREVIEW_VERDICT: ISSUES\n1. src/app.ts:42 drops the error path.\n2. Missing regression test for the new branch.`
+      );
+    }
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
   if (promptText.includes("count-prompts")) {
     emitAgentText(`count-${promptCount}`);
     emitUsageUpdate(1000 + promptCount * 100, 8000);
@@ -220,9 +255,10 @@ const respondPrompt = async (
     send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
     return;
   }
-  if (promptText.includes("hang")) {
+  if (/\bhang\b/u.test(promptText)) {
     // Never answers the prompt request, even after cancel: exercises the
-    // server's unwind-timeout recycle fallback.
+    // server's unwind-timeout recycle fallback. Word-bounded so ordinary
+    // prose such as "change" does not look like a hang directive.
     return;
   }
   if (promptText.includes("wait-for-cancel")) {
@@ -347,6 +383,9 @@ const handle = (message: JsonRpcMessage): void => {
     }
     case "session/new": {
       activeSessionId = SESSION_ID;
+      sessionMcpServers = Array.isArray(params?.mcpServers)
+        ? (params?.mcpServers ?? [])
+        : [];
       send({
         jsonrpc: "2.0",
         id,

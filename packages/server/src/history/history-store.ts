@@ -16,6 +16,8 @@ import type {
   BlockDto,
   BlockPayload,
   InterruptedWorkspaceDto,
+  MissionApprovalDto,
+  MissionPhase,
   ProjectDto,
   ProjectWithWorkspacesDto,
   QueuedMessageDto,
@@ -97,6 +99,55 @@ export interface WorkspaceConfigPrefs {
 
 const MAX_HANDOFF_CHARS = 3000;
 const DEFAULT_HANDOFF_TURNS = 6;
+
+/** Decodes the persisted Approve to Build gate; malformed JSON reads empty. */
+const parseApproval = (raw: string | null): MissionApprovalDto | null => {
+  if (raw === null) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<MissionApprovalDto>;
+    if (
+      parsed.kind !== "approve_build" ||
+      typeof parsed.specSummary !== "string"
+    ) {
+      return null;
+    }
+    return {
+      branchName: parsed.branchName ?? null,
+      kind: "approve_build",
+      requestedAt: parsed.requestedAt ?? "",
+      specSummary: parsed.specSummary,
+    };
+  } catch {
+    return null;
+  }
+};
+
+/** Fields a Mission lifecycle transition may change on one workspace row. */
+export interface MissionRowUpdate {
+  readonly workspaceId: string;
+  readonly status?: "todo" | "in_progress" | "in_review" | "done" | "archived";
+  readonly phase?: MissionPhase;
+  readonly branch?: string | null;
+  readonly worktreePath?: string | null;
+  readonly specSummary?: string | null;
+  readonly reviewRound?: number;
+  /** `null` clears the gate; `undefined` leaves it untouched. */
+  readonly pendingApproval?: MissionApprovalDto | null;
+}
+
+export interface MissionRowCreate {
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly name: string;
+  readonly branch: string;
+  readonly baseBranch: string;
+  readonly worktreePath: string;
+  readonly goal: string;
+  readonly status: "todo" | "in_progress" | "in_review" | "done" | "archived";
+  readonly phase: MissionPhase;
+}
 
 const FLUSH_INTERVAL_MS = 250;
 
@@ -239,6 +290,26 @@ export class HistoryStore extends Context.Service<
     readonly getWorkspaceLocation: (
       workspaceId: string
     ) => Effect.Effect<WorkspaceLocation | null, HistoryError>;
+    /** One persisted workspace row (Mission fields included). */
+    readonly getWorkspaceRow: (
+      workspaceId: string
+    ) => Effect.Effect<WorkspaceRowDto | null, HistoryError>;
+    /** All workspaces of one project ordered by creation. */
+    readonly listProjectWorkspaces: (
+      projectId: string
+    ) => Effect.Effect<readonly WorkspaceRowDto[], HistoryError>;
+    /** Persists a new Mission worktree row and returns it. */
+    readonly createMissionRow: (
+      input: MissionRowCreate
+    ) => Effect.Effect<WorkspaceRowDto, HistoryError>;
+    /** Applies a Mission lifecycle transition; null when the id is unknown. */
+    readonly updateMissionRow: (
+      input: MissionRowUpdate
+    ) => Effect.Effect<WorkspaceRowDto | null, HistoryError>;
+    /** One project row by id; null when the id is unknown. */
+    readonly getProjectById: (
+      projectId: string
+    ) => Effect.Effect<ProjectWithWorkspacesDto | null, HistoryError>;
     readonly flush: Effect.Effect<void, HistoryError>;
   }
 >()("@sakti/HistoryStore") {
@@ -380,13 +451,14 @@ export class HistoryStore extends Context.Service<
               );
             sqlite
               .prepare(
-                "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name) VALUES (?, ?, ?, ?)"
+                "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name, phase) VALUES (?, ?, ?, ?, ?)"
               )
               .run(
                 input.workspaceId,
                 input.projectId,
                 input.workspaceKind,
-                input.workspaceName
+                input.workspaceName,
+                input.workspaceKind === "plan" ? "done" : "specify"
               );
           });
 
@@ -1117,6 +1189,12 @@ export class HistoryStore extends Context.Service<
           status: row.status,
           branch: row.branch ?? null,
           worktreePath: row.worktreePath ?? null,
+          phase: row.phase,
+          baseBranch: row.baseBranch ?? null,
+          goal: row.goal ?? null,
+          specSummary: row.specSummary ?? null,
+          reviewRound: row.reviewRound,
+          pendingApproval: parseApproval(row.pendingApprovalJson),
         });
 
         const workspacesByProject = (): Map<string, WorkspaceRowDto[]> => {
@@ -1223,7 +1301,7 @@ export class HistoryStore extends Context.Service<
               // the project folder itself.
               sqlite
                 .prepare(
-                  "INSERT INTO workspaces (id, project_id, kind, name, worktree_path) VALUES (?, ?, 'plan', 'Plan', ?)"
+                  "INSERT INTO workspaces (id, project_id, kind, name, worktree_path, phase) VALUES (?, ?, 'plan', 'Plan', ?, 'done')"
                 )
                 .run(planWorkspaceId(id), id, input.rootPath);
               const row = db
@@ -1284,6 +1362,131 @@ export class HistoryStore extends Context.Service<
             };
           });
 
+        // Drizzle maps snake_case columns onto the camelCase schema fields;
+        // raw `DatabaseSync` rows would silently read `undefined` here.
+        const selectWorkspace = (workspaceId: string) =>
+          db
+            .select()
+            .from(workspaces)
+            .where(eq(workspaces.id, workspaceId))
+            .get();
+
+        const getWorkspaceRow = (
+          workspaceId: string
+        ): Effect.Effect<WorkspaceRowDto | null, HistoryError> =>
+          runDb(() => {
+            const row = selectWorkspace(workspaceId);
+            return row === undefined ? null : toWorkspaceRowDto(row);
+          });
+
+        const listProjectWorkspaces = (
+          projectId: string
+        ): Effect.Effect<readonly WorkspaceRowDto[], HistoryError> =>
+          runDb(
+            () =>
+              workspacesByProject().get(projectId) ?? ([] as WorkspaceRowDto[])
+          );
+
+        const createMissionRow = (
+          input: MissionRowCreate
+        ): Effect.Effect<WorkspaceRowDto, HistoryError> =>
+          runDb(() =>
+            runTx(sqlite, (): WorkspaceRowDto => {
+              const now = nowIso();
+              sqlite
+                .prepare(
+                  `INSERT INTO workspaces
+                     (id, project_id, kind, name, branch, base_branch, worktree_path,
+                      status, phase, goal, review_round, created_at, updated_at)
+                   VALUES (?, ?, 'mission', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+                )
+                .run(
+                  input.workspaceId,
+                  input.projectId,
+                  input.name,
+                  input.branch,
+                  input.baseBranch,
+                  input.worktreePath,
+                  input.status,
+                  input.phase,
+                  input.goal,
+                  now,
+                  now
+                );
+              const row = selectWorkspace(input.workspaceId);
+              if (row === undefined) {
+                throw new Error(`workspace ${input.workspaceId} vanished`);
+              }
+              return toWorkspaceRowDto(row);
+            })
+          );
+
+        const updateMissionRow = (
+          input: MissionRowUpdate
+        ): Effect.Effect<WorkspaceRowDto | null, HistoryError> =>
+          runDb(() =>
+            runTx(sqlite, (): WorkspaceRowDto | null => {
+              const assignments: string[] = [];
+              const values: (string | number | null)[] = [];
+              const assign = (
+                column: string,
+                value: string | number | null
+              ): void => {
+                assignments.push(`${column} = ?`);
+                values.push(value);
+              };
+              if (input.status !== undefined) {
+                assign("status", input.status);
+              }
+              if (input.phase !== undefined) {
+                assign("phase", input.phase);
+              }
+              if (input.branch !== undefined) {
+                assign("branch", input.branch);
+              }
+              if (input.worktreePath !== undefined) {
+                assign("worktree_path", input.worktreePath);
+              }
+              if (input.specSummary !== undefined) {
+                assign("spec_summary", input.specSummary);
+              }
+              if (input.reviewRound !== undefined) {
+                assign("review_round", input.reviewRound);
+              }
+              if (input.pendingApproval !== undefined) {
+                assign(
+                  "pending_approval_json",
+                  input.pendingApproval === null
+                    ? null
+                    : JSON.stringify(input.pendingApproval)
+                );
+              }
+              assign("updated_at", nowIso());
+              const result = sqlite
+                .prepare(
+                  `UPDATE workspaces SET ${assignments.join(", ")} WHERE id = ?`
+                )
+                .run(...values, input.workspaceId);
+              if (result.changes === 0) {
+                return null;
+              }
+              const row = selectWorkspace(input.workspaceId);
+              return row === undefined ? null : toWorkspaceRowDto(row);
+            })
+          );
+
+        const getProjectById = (
+          projectId: string
+        ): Effect.Effect<ProjectWithWorkspacesDto | null, HistoryError> =>
+          runDb(() => {
+            const row = db
+              .select()
+              .from(projects)
+              .where(eq(projects.id, projectId))
+              .get();
+            return row === undefined ? null : readProject(row);
+          });
+
         return {
           seedWorkspace,
           createTurn,
@@ -1313,6 +1516,11 @@ export class HistoryStore extends Context.Service<
           createProject,
           deleteProject,
           getWorkspaceLocation,
+          getWorkspaceRow,
+          listProjectWorkspaces,
+          createMissionRow,
+          updateMissionRow,
+          getProjectById,
           flush,
         };
       })

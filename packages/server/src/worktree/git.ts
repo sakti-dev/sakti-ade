@@ -1,0 +1,97 @@
+import { execFileSync } from "node:child_process";
+
+/**
+ * Thin, synchronous git seam used by the Mission worktree manager. Every
+ * helper degrades to a boolean/`null` instead of throwing so callers can map
+ * git failures onto structured Mission errors.
+ */
+
+const DEFAULT_GIT_TIMEOUT_MS = 15_000;
+
+export interface GitOutcome {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export const runGit = (
+  cwd: string,
+  args: readonly string[],
+  timeoutMs: number = DEFAULT_GIT_TIMEOUT_MS
+): GitOutcome => {
+  try {
+    const stdout = execFileSync("git", [...args], {
+      cwd,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: timeoutMs,
+    });
+    return { ok: true, stderr: "", stdout };
+  } catch (error) {
+    const failure = error as {
+      readonly stderr?: string | Buffer;
+      readonly stdout?: string | Buffer;
+      readonly message?: string;
+    };
+    const stderr =
+      typeof failure.stderr === "string"
+        ? failure.stderr
+        : (failure.stderr?.toString("utf-8") ??
+          failure.message ??
+          "git failed");
+    const stdout =
+      typeof failure.stdout === "string"
+        ? failure.stdout
+        : (failure.stdout?.toString("utf-8") ?? "");
+    return { ok: false, stderr: stderr.trim(), stdout };
+  }
+};
+
+/** True when `dir` is inside a git work tree at all (HEAD may be missing). */
+export const isGitRepository = (dir: string): boolean =>
+  runGit(dir, ["rev-parse", "--git-dir"]).ok;
+
+/** True when `dir` is a git repository with at least one commit. */
+export const isGitRepositoryWithHead = (dir: string): boolean =>
+  runGit(dir, ["rev-parse", "--verify", "HEAD"]).ok;
+
+/** Currently checked-out branch, or `null` on a detached HEAD. */
+export const resolveCurrentBranch = (dir: string): string | null => {
+  const result = runGit(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (!result.ok) {
+    return null;
+  }
+  const branch = result.stdout.trim();
+  return branch.length === 0 || branch === "HEAD" ? null : branch;
+};
+
+/** True when the working tree has no staged or unstaged changes. */
+export const hasCleanWorktree = (dir: string): boolean => {
+  const result = runGit(dir, ["status", "--porcelain"]);
+  return result.ok && result.stdout.trim().length === 0;
+};
+
+export const branchExists = (dir: string, branch: string): boolean =>
+  runGit(dir, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
+
+/** Paths left unmerged by a conflicted merge (empty when none). */
+export const listUnmergedPaths = (dir: string): readonly string[] => {
+  const result = runGit(dir, ["diff", "--name-only", "--diff-filter=U"]);
+  if (!result.ok) {
+    return [];
+  }
+  return result.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+};
+
+/** Diff `from..to` for the Adversarial Review prompt; empty when it fails. */
+export const readRangeDiff = (
+  dir: string,
+  from: string,
+  to: string
+): string => {
+  const result = runGit(dir, ["diff", `${from}..${to}`]);
+  return result.ok ? result.stdout : "";
+};

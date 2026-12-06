@@ -62,10 +62,14 @@ describe(SessionProvider, () => {
 
     const missionId = "test-mission";
     addMission({
+      approval: null,
+      branch: "feat/test",
+      goal: "Test persistence",
       id: missionId,
       name: "Test Mission",
-      goal: "Test persistence",
-      branch: "feat/test",
+      phase: "specify",
+      reviewRound: 0,
+      specSummary: null,
       status: "todo",
     });
     setActiveWorkspaceId(missionId);
@@ -91,10 +95,14 @@ describe(SessionProvider, () => {
   it("hydrates saved session state on mount", async () => {
     const missionId = "hydrate-mission";
     addMission({
+      approval: null,
+      branch: "feat/hydrate",
+      goal: "Test hydration",
       id: missionId,
       name: "Hydrate Mission",
-      goal: "Test hydration",
-      branch: "feat/hydrate",
+      phase: "specify",
+      reviewRound: 0,
+      specSummary: null,
       status: "todo",
     });
 

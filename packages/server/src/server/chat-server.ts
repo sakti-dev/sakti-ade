@@ -12,7 +12,9 @@ import type { SocketError } from "effect/socket/Socket";
 
 import { HistoryError, HistoryStore } from "../history/history-store.ts";
 import { ChatHub } from "../hub/chat-hub.ts";
-import type { ClientCommand } from "../protocol.ts";
+import { handleMcpMessage, toMcpHttpResponse } from "../mcp/mcp-server.ts";
+import type { MissionError } from "../mission/mission-service.ts";
+import type { ClientCommand, MissionAction } from "../protocol.ts";
 import { isClientCommand } from "../protocol.ts";
 import { ScriptRunner, ScriptRunnerError } from "../scripts/script-runner.ts";
 import { inspectOnboarding } from "../workspace/onboarding.ts";
@@ -51,6 +53,36 @@ const chunkToCommand = (
 };
 
 const DEFAULT_HISTORY_LIMIT = 50;
+
+const MISSION_ACTION_ROUTES: Record<
+  string,
+  { readonly action: MissionAction; readonly route: string }
+> = {
+  "approve-build": { action: "approve_build", route: "approve-build" },
+  "complete-merge": { action: "complete_merge", route: "complete-merge" },
+  "mark-done": { action: "mark_done", route: "mark-done" },
+  archive: { action: "archive", route: "archive" },
+};
+
+const missionErrorStatus = (error: MissionError): number => {
+  switch (error.code) {
+    case "unknown_workspace":
+    case "unknown_mission":
+      return 404;
+    case "invalid_input":
+      return 400;
+    case "not_a_git_repository":
+    case "worktree_creation_failed":
+    case "merge_failed":
+      return 422;
+    case "invalid_transition":
+    case "wrong_workspace_kind":
+    case "mission_archived":
+      return 409;
+    default:
+      return 500;
+  }
+};
 
 const notFoundResponse = (
   message: string
@@ -173,17 +205,87 @@ export const handleHttpRequest = (
         HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
         HttpServerResponse.setHeader(
           "Access-Control-Allow-Headers",
-          "Authorization, Content-Type"
+          "Authorization, Content-Type, X-Sakti-Token, X-Sakti-Workspace-Id, Mcp-Session-Id, Mcp-Protocol-Version"
         )
       );
     }
+    const url = new URL(request.url, "http://localhost");
+
+    // Streamable HTTP `/mcp`: harnesses authenticate with `x-sakti-token`
+    // (Bearer also accepted) and scope every call with
+    // `x-sakti-workspace-id`, so one endpoint serves Plan and Missions with
+    // strictly different tool surfaces.
+    if (url.pathname === "/mcp") {
+      const headerToken = request.headers["x-sakti-token"];
+      const mcpAuthorized =
+        headerToken === options.token ||
+        request.headers["authorization"] === `Bearer ${options.token}`;
+      if (!mcpAuthorized) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            error: { code: -32_001, message: "unauthorized" },
+            id: null,
+            jsonrpc: "2.0",
+          },
+          { status: 401 }
+        ).pipe(
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        );
+      }
+      if (request.method !== "POST") {
+        return HttpServerResponse.text("method not allowed", {
+          status: 405,
+        }).pipe(
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        );
+      }
+      const workspaceId = request.headers["x-sakti-workspace-id"] ?? "";
+      const historyStore = yield* HistoryStore;
+      const location =
+        workspaceId.length === 0
+          ? null
+          : yield* historyStore.getWorkspaceLocation(workspaceId);
+      if (location === null) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            error: {
+              code: -32_002,
+              message: "missing or unknown x-sakti-workspace-id header",
+            },
+            id: null,
+            jsonrpc: "2.0",
+          },
+          { status: 400 }
+        ).pipe(
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        );
+      }
+      const body = yield* request.json.pipe(
+        Effect.catch(() => Effect.succeed(undefined))
+      );
+      const hub = yield* ChatHub;
+      const reply = yield* handleMcpMessage({
+        executor: hub.missionTools,
+        kind: location.kind,
+        message: body,
+        workspaceId,
+      });
+      const response = toMcpHttpResponse(reply);
+      return (
+        response.body === undefined
+          ? HttpServerResponse.empty({ status: response.status })
+          : HttpServerResponse.jsonUnsafe(response.body, {
+              status: response.status,
+            })
+      ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+    }
+
     if (!isAuthorized(request, options.token)) {
       return HttpServerResponse.jsonUnsafe(
         { error: "unauthorized" },
         { status: 401 }
       ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
     }
-    const url = new URL(request.url, "http://localhost");
 
     if (url.pathname === "/health") {
       return HttpServerResponse.jsonUnsafe({ ok: true });
@@ -325,6 +427,59 @@ export const handleHttpRequest = (
             )
           ),
       });
+    }
+
+    const missionActionMatch =
+      /^\/workspaces\/([^/]+)\/(approve-build|complete-merge|mark-done|archive)$/u.exec(
+        url.pathname
+      );
+    if (missionActionMatch !== null && request.method === "POST") {
+      const hub = yield* ChatHub;
+      const workspaceId = decodeURIComponent(missionActionMatch[1] ?? "");
+      const route = MISSION_ACTION_ROUTES[missionActionMatch[2] ?? ""];
+      if (route === undefined) {
+        return notFoundResponse(`unknown mission action: ${url.pathname}`);
+      }
+      return yield* Effect.matchEffect(
+        hub.missionAction(workspaceId, route.action),
+        {
+          onFailure: (error: MissionError) =>
+            Effect.succeed(
+              HttpServerResponse.jsonUnsafe(
+                {
+                  error: { code: error.code, message: error.message },
+                },
+                { status: missionErrorStatus(error) }
+              ).pipe(
+                HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+              )
+            ),
+          onSuccess: (outcome) =>
+            Effect.succeed(
+              HttpServerResponse.jsonUnsafe({
+                conflict: outcome.conflict ?? null,
+                mission: outcome.mission,
+              }).pipe(
+                HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+              )
+            ),
+        }
+      );
+    }
+
+    const missionReadMatch = /^\/workspaces\/([^/]+)\/mission$/u.exec(
+      url.pathname
+    );
+    if (missionReadMatch !== null && request.method === "GET") {
+      const hub = yield* ChatHub;
+      const workspaceId = decodeURIComponent(missionReadMatch[1] ?? "");
+      const mission = yield* hub.getMissionRow(workspaceId);
+      if (mission === null) {
+        return notFoundResponse(`unknown workspace: ${workspaceId}`);
+      }
+      return HttpServerResponse.jsonUnsafe({ mission }).pipe(
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+      );
     }
 
     return HttpServerResponse.text("not found", { status: 404 }).pipe(

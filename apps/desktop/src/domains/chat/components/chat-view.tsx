@@ -9,6 +9,7 @@ import {
 import { TbOutlineShieldExclamation } from "solid-icons/tb";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 
+import { MissionActions } from "~/domains/workspace/components/mission-actions";
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import { cn } from "~/shared/lib/cn";
 import { createLogger } from "~/shared/lib/logger";
@@ -600,6 +601,7 @@ export const ChatView = () => (
       sessionId={activeContextKey()}
       turns={() => activeSessionStore.store.turns}
     />
+    <MissionActions />
     <ActivePermissionBanner />
     <Composer />
   </div>

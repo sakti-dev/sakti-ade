@@ -55,9 +55,13 @@ describe("chat store", () => {
     sendMessage("For the Plan workspace");
 
     const mission = {
+      approval: null,
       branch: "wt/test",
       id: "sakti-code:mission-test",
       name: "Test mission",
+      phase: "specify" as const,
+      reviewRound: 0,
+      specSummary: null,
       status: "todo" as const,
     };
     addMission(mission);

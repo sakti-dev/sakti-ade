@@ -23,6 +23,34 @@ export {
   readScriptsConfig,
 } from "./scripts/scripts-config.ts";
 export { inspectOnboarding } from "./workspace/onboarding.ts";
+export {
+  MAX_REVIEW_ROUNDS,
+  parseReviewVerdict,
+  REVIEW_VERDICT_ISSUES,
+  REVIEW_VERDICT_PASS,
+} from "./mission/mission-prompts.ts";
+export { MissionError, missionError } from "./mission/mission-service.ts";
+export type {
+  CreateMissionInput,
+  McpWorkspaceKind,
+  MissionActionOutcome,
+  MissionToolExecutor,
+  TransitionMissionInput,
+} from "./mission/mission-service.ts";
+export { findTool, toolsForKind } from "./mcp/tools.ts";
+export type { McpToolDefinition } from "./mcp/tools.ts";
+export {
+  handleMcpMessage,
+  MCP_PROTOCOL_VERSION,
+  toMcpHttpResponse,
+} from "./mcp/mcp-server.ts";
+export {
+  archiveMissionWorktree,
+  createMissionWorktree,
+  mergeMissionBranch,
+  missionSlug,
+  renameMissionBranch,
+} from "./worktree/worktree-manager.ts";
 export { handleHttpRequest, makeToken } from "./server/chat-server.ts";
 export { startRuntime, startRuntimeAsync } from "./runtime.ts";
 export type { RuntimeHandle, RuntimeOptions } from "./runtime.ts";

@@ -1,4 +1,5 @@
 import http from "node:http";
+import path from "node:path";
 
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
@@ -19,6 +20,7 @@ export interface RuntimeHandle {
   readonly token: string;
   readonly httpUrl: string;
   readonly wsUrl: string;
+  readonly worktreesRoot: string;
   readonly historyStore: Context.Service.Shape<typeof HistoryStore>;
 }
 
@@ -26,6 +28,11 @@ export interface RuntimeOptions {
   readonly dbPath: string;
   readonly harnessScriptPath: string;
   readonly token?: string | undefined;
+  /**
+   * Root for managed Mission worktrees. Defaults to `<db dir>/worktrees` so
+   * Electron `userData` and temp-dir tests stay fully isolated.
+   */
+  readonly worktreesRoot?: string | undefined;
   /** Graceful-cancel unwind timeout; defaults to ~3s per spec. */
   readonly cancelUnwindTimeoutMs?: number | undefined;
   /**
@@ -40,6 +47,13 @@ export const startRuntime = (
 ): Effect.Effect<RuntimeHandle, HistoryError | ServeError, Scope.Scope> =>
   Effect.gen(function* () {
     const token = options.token ?? makeToken();
+    const worktreesRoot =
+      options.worktreesRoot ??
+      path.join(path.dirname(options.dbPath), "worktrees");
+    // The listening port is only known after the layer is built, while the
+    // ACP `session/new` mcpServers list is read lazily at first turn: a
+    // mutable endpoint holder bridges the two without rebuilding layers.
+    const mcpEndpoint = { httpUrl: "" };
     const layer = HttpServer.serve(handleHttpRequest({ token })).pipe(
       Layer.provideMerge(
         NodeHttpServer.layer(() => http.createServer(), {
@@ -50,6 +64,21 @@ export const startRuntime = (
       Layer.provideMerge(
         ChatHub.layer({
           harnessScriptPath: options.harnessScriptPath,
+          worktreesRoot,
+          mcpServersFor: (workspaceId) =>
+            mcpEndpoint.httpUrl.length === 0
+              ? []
+              : [
+                  {
+                    type: "http",
+                    name: "sakti",
+                    url: `${mcpEndpoint.httpUrl}/mcp`,
+                    headers: [
+                      { name: "x-sakti-token", value: token },
+                      { name: "x-sakti-workspace-id", value: workspaceId },
+                    ],
+                  },
+                ],
           ...(options.cancelUnwindTimeoutMs !== undefined
             ? { cancelUnwindTimeoutMs: options.cancelUnwindTimeoutMs }
             : {}),
@@ -76,11 +105,13 @@ export const startRuntime = (
     });
     const address = server.address;
     const port = address._tag === "UnixPathAddress" ? 0 : address.port;
+    mcpEndpoint.httpUrl = `http://127.0.0.1:${port}`;
     return {
       port,
       token,
       httpUrl: `http://127.0.0.1:${port}`,
       wsUrl: `ws://127.0.0.1:${port}/ws`,
+      worktreesRoot,
       historyStore,
     };
   });

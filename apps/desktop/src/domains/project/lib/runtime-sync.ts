@@ -73,6 +73,11 @@ export const initializeDesktopRuntime = (
       void refreshOnboarding(id);
       void refreshScripts(id);
     }
+    // Mission create/gate/phase/merge/archive changes land in SQLite first:
+    // re-read `/projects` so the sidebar, archived list, and chat stay synced.
+    if (event.type === "projects.changed") {
+      void syncProjectsFromServer();
+    }
   });
   void syncProjectsFromServer();
 };

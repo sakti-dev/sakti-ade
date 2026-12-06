@@ -5,6 +5,7 @@ import type { ConfigOptionDto } from "../protocol.ts";
 import { extractConfigOptions } from "./acp-config-options.ts";
 import {
   setupAcpSession,
+  type AcpMcpServer,
   type AcpSessionStarted,
 } from "./acp-session-setup.ts";
 import { resolveHarnessLaunchSpec } from "./launch-spec.ts";
@@ -95,6 +96,8 @@ export const connect = (options: {
   readonly command: ChildProcess.Command;
   readonly cwd?: string | undefined;
   readonly savedSessionId?: string | null | undefined;
+  /** Built-in `/mcp` servers handed to `session/new` (role-scoped). */
+  readonly mcpServers?: readonly AcpMcpServer[] | undefined;
   readonly onAttachChange?: ((attaching: boolean) => void) | undefined;
   readonly onNotification: (
     notification: AcpNotificationFrame
@@ -268,6 +271,9 @@ export const connect = (options: {
         const started = yield* setupAcpSession({
           cwd,
           savedSessionId: options.savedSessionId,
+          ...(options.mcpServers === undefined
+            ? {}
+            : { mcpServers: options.mcpServers }),
           request,
           errorMessage: (error) => error.message,
           onAttachChange: options.onAttachChange,

@@ -35,9 +35,26 @@ export interface AcpInitializeResult {
   };
 }
 
+/**
+ * One MCP server the harness should connect to for this session. Sakti passes
+ * its own Streamable HTTP `/mcp` endpoint so Plan can delegate Missions and a
+ * Mission can report its own lifecycle transitions.
+ */
+export interface AcpMcpServer {
+  readonly type: "http";
+  readonly name: string;
+  readonly url: string;
+  readonly headers: readonly {
+    readonly name: string;
+    readonly value: string;
+  }[];
+}
+
 export interface AcpSetupOptions<E> {
   readonly cwd: string;
   readonly savedSessionId?: string | null | undefined;
+  /** MCP servers advertised on `session/new` / restored sessions. */
+  readonly mcpServers?: readonly AcpMcpServer[] | undefined;
   readonly request: (
     method: string,
     params: unknown
@@ -91,6 +108,7 @@ const tryOpenSavedSession = <E>(options: {
   readonly sessionId: string;
   readonly cwd: string;
   readonly supportsList: boolean;
+  readonly mcpServers: readonly AcpMcpServer[];
   readonly request: AcpSetupOptions<E>["request"];
   readonly errorMessage: AcpSetupOptions<E>["errorMessage"];
   readonly onAttachChange?: ((attaching: boolean) => void) | undefined;
@@ -123,7 +141,7 @@ const tryOpenSavedSession = <E>(options: {
             .request(options.method, {
               sessionId: options.sessionId,
               cwd: targetCwd,
-              mcpServers: [],
+              mcpServers: [...options.mcpServers],
             })
             .pipe(
               Effect.match({
@@ -178,6 +196,7 @@ export const setupAcpSession = <E>(
   options: AcpSetupOptions<E>
 ): Effect.Effect<AcpSessionStarted, E> =>
   Effect.gen(function* () {
+    const mcpServers = options.mcpServers ?? [];
     const initRaw = yield* options.request("initialize", {
       protocolVersion: 1,
       clientInfo: { name: "sakti-code", version: "0.1.0" },
@@ -200,6 +219,7 @@ export const setupAcpSession = <E>(
           method,
           sessionId: options.savedSessionId,
           cwd: options.cwd,
+          mcpServers,
           supportsList,
           request: options.request,
           errorMessage: options.errorMessage,
@@ -221,7 +241,7 @@ export const setupAcpSession = <E>(
 
     const sessionResult = yield* options.request("session/new", {
       cwd: options.cwd,
-      mcpServers: [],
+      mcpServers: [...mcpServers],
     });
     const sessionIdValue = (
       sessionResult as { sessionId?: unknown } | undefined

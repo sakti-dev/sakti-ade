@@ -139,6 +139,25 @@ const MIGRATIONS: readonly Migration[] = [
       "CREATE INDEX IF NOT EXISTS blocks_workspace_idx ON blocks(workspace_id)",
     ],
   },
+  {
+    id: 5,
+    name: "mission-phase-worktree-and-approval-gate",
+    statements: [
+      // Mission lifecycle columns. `phase` drives the specify/build/review/
+      // done state machine independently of the coarse review status, and
+      // `pending_approval_json` persists the inline Approve to Build gate so
+      // it replays on subscribe/reconnect instead of living only in memory.
+      "ALTER TABLE workspaces ADD COLUMN phase TEXT NOT NULL DEFAULT 'specify'",
+      "ALTER TABLE workspaces ADD COLUMN base_branch TEXT",
+      "ALTER TABLE workspaces ADD COLUMN goal TEXT",
+      "ALTER TABLE workspaces ADD COLUMN spec_summary TEXT",
+      "ALTER TABLE workspaces ADD COLUMN review_round INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE workspaces ADD COLUMN pending_approval_json TEXT",
+      // Plan workspaces are already running: they never go through the
+      // mission phases, so park them at the terminal phase.
+      "UPDATE workspaces SET phase = 'done' WHERE kind = 'plan'",
+    ],
+  },
 ];
 
 export interface OpenedDb {

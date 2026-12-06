@@ -48,6 +48,19 @@ export const workspaces = sqliteTable(
       .default("todo"),
     harnessId: text("harness_id"),
     harnessSessionId: text("harness_session_id"),
+    /** Mission lifecycle phase (`specify` → `build` → `review` → `done`). */
+    phase: text("phase", {
+      enum: ["specify", "build", "review", "done"],
+    })
+      .notNull()
+      .default("specify"),
+    /** Branch the Mission worktree merges back into (usually `main`). */
+    baseBranch: text("base_branch"),
+    goal: text("goal"),
+    specSummary: text("spec_summary"),
+    reviewRound: integer("review_round").notNull().default(0),
+    /** Serialized Approve to Build gate, replayed on reconnect. */
+    pendingApprovalJson: text("pending_approval_json"),
     /** Persisted composer preference applied on the next session open. */
     modelId: text("model_id"),
     thinkingLevel: text("thinking_level"),

@@ -10,7 +10,7 @@ import {
   Scope,
   Schema,
 } from "effect";
-import type { ChildProcessSpawner } from "effect/process";
+import { ChildProcessSpawner } from "effect/process";
 import type { Socket, SocketError } from "effect/socket/Socket";
 
 import {
@@ -25,13 +25,37 @@ import {
   selectedFromConfigOptions,
   withConfigValue,
 } from "../harness/acp-config-options.ts";
-import type { AcpSessionStarted } from "../harness/acp-session-setup.ts";
+import type {
+  AcpMcpServer,
+  AcpSessionStarted,
+} from "../harness/acp-session-setup.ts";
 import {
   AcpContextTimeline,
   toUsageEvent,
   type AcpContextUsage,
 } from "../harness/context-timeline.ts";
-import { HistoryStore } from "../history/history-store.ts";
+import {
+  HistoryStore,
+  type MissionRowCreate,
+} from "../history/history-store.ts";
+import {
+  buildBuildPrompt,
+  buildConflictRecoveryPrompt,
+  buildReviewPrompt,
+  buildSpecifyPrompt,
+  extractReviewFindings,
+  MAX_REVIEW_ROUNDS,
+  parseReviewVerdict,
+  type MissionPromptContext,
+} from "../mission/mission-prompts.ts";
+import {
+  missionError,
+  type CreateMissionInput,
+  type MissionActionOutcome,
+  type MissionError,
+  type MissionToolExecutor,
+  type TransitionMissionInput,
+} from "../mission/mission-service.ts";
 import type {
   AcpToolKind,
   BlockPayload,
@@ -39,8 +63,22 @@ import type {
   ClientCommand,
   ConfigOptionDto,
   InterruptedWorkspaceDto,
+  MissionAction,
+  MissionApprovalDto,
+  MissionChangeReason,
+  MissionConflictDto,
+  ProjectWithWorkspacesDto,
   ServerEvent,
+  WorkspaceRowDto,
 } from "../protocol.ts";
+import { ScriptRunner } from "../scripts/script-runner.ts";
+import { readRangeDiff } from "../worktree/git.ts";
+import {
+  archiveMissionWorktree,
+  createMissionWorktree,
+  mergeMissionBranch,
+  renameMissionBranch,
+} from "../worktree/worktree-manager.ts";
 
 export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
   "ChatHubError",
@@ -68,12 +106,19 @@ const isCompactionRequest = (text: string): boolean => {
   return trimmed === "/compact" || trimmed.startsWith("/compact ");
 };
 
+/** Project row as returned by `HistoryStore.getProjectById`. */
+type ProjectRow = ProjectWithWorkspacesDto;
+
 interface Subscriber {
   readonly send: (event: ServerEvent) => Effect.Effect<void, unknown>;
 }
 
 interface ActiveTurn {
   turnId: string;
+  /** Role brief of the Mission lifecycle turn this run belongs to. */
+  missionStep?: "review" | undefined;
+  /** Streamed agent text, used to read the Adversarial Review verdict. */
+  transcript: string;
   cancelRequested: boolean;
   /** `/compact` turn: raw compaction chunks collapse into one notice block. */
   absorbCompaction: boolean;
@@ -285,10 +330,31 @@ export class ChatHub extends Context.Service<
     readonly handleCommand: (
       command: ClientCommand
     ) => Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner>;
+    /** `/mcp` tool surface: Plan delegates, Mission reports its lifecycle. */
+    readonly missionTools: MissionToolExecutor;
+    /** Desktop Mission actions (approve, merge, mark done, archive). */
+    readonly missionAction: (
+      workspaceId: string,
+      action: MissionAction
+    ) => Effect.Effect<
+      MissionActionOutcome,
+      MissionError,
+      ChildProcessSpawner.ChildProcessSpawner
+    >;
+    /** Mission row for HTTP/MCP reads; null when the id is unknown. */
+    readonly getMissionRow: (
+      workspaceId: string
+    ) => Effect.Effect<WorkspaceRowDto | null>;
   }
 >()("@sakti/ChatHub") {
   static readonly layer = (options: {
     readonly harnessScriptPath: string;
+    /** Root for managed Mission worktrees (`<userData>/worktrees`). */
+    readonly worktreesRoot: string;
+    /** Built-in `/mcp` server advertised on ACP `session/new`. */
+    readonly mcpServersFor?:
+      | ((workspaceId: string) => readonly AcpMcpServer[])
+      | undefined;
     readonly cancelUnwindTimeoutMs?: number | undefined;
     /**
      * Dialect hook (Ticket 05, `agy`): drop pre-compaction `usage_update`
@@ -299,12 +365,16 @@ export class ChatHub extends Context.Service<
   }): Layer.Layer<
     ChatHub,
     never,
-    HistoryStore | ChildProcessSpawner.ChildProcessSpawner
+    HistoryStore | ScriptRunner | ChildProcessSpawner.ChildProcessSpawner
   > =>
     Layer.effect(
       ChatHub,
       Effect.gen(function* () {
         const historyStore = yield* HistoryStore;
+        const scriptRunner = yield* ScriptRunner;
+        // Captured so Mission helpers can fork turns without leaking the
+        // spawner requirement into the `/mcp` transport signature.
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         // Turn fibers outlive the WS request that spawned them: fork onto the
         // hub's own layer scope, torn down only when the layer closes.
         const hubScope = yield* Scope.Scope;
@@ -324,6 +394,11 @@ export class ChatHub extends Context.Service<
         const pendingPermissions = new Map<string, PendingPermission>();
         const reattachingWorkspaces = new Set<string>();
         const initializedSessions = new Set<string>();
+        // When `build` calls `/mcp transition_mission({ to: "review" })`
+        // inside its own active turn, defer launching the fresh review session
+        // until that build turn unwinds in `endTurn` instead of killing it
+        // mid-HTTP response.
+        const pendingReviews = new Set<string>();
         // One deferred per in-flight `session/prompt`, keyed by turnId and
         // resolved when that turn's prompt unwinds (success or failure).
         // `unwindingByWorkspace` tracks the per-workspace turnId whose prompt
@@ -386,6 +461,10 @@ export class ChatHub extends Context.Service<
           Effect.gen(function* () {
             if (text.length === 0) {
               return;
+            }
+            if (kind === "text") {
+              // Mission review turns are judged by their streamed text.
+              active.transcript += text;
             }
             const otherKind = kind === "text" ? "thinking" : "text";
             yield* settleOpenBlock(active, otherKind);
@@ -648,6 +727,7 @@ export class ChatHub extends Context.Service<
               command: harnessCommand(options.harnessScriptPath),
               cwd: sessionInfo?.cwd,
               savedSessionId: sessionInfo?.harnessSessionId,
+              mcpServers: options.mcpServersFor?.(workspaceId) ?? [],
               onAttachChange: (attaching) => {
                 if (attaching) {
                   reattachingWorkspaces.add(workspaceId);
@@ -1105,6 +1185,8 @@ export class ChatHub extends Context.Service<
               }
             }
             yield* Effect.orDie(historyStore.completeTurn(turnId, status));
+            const transcript = active?.transcript ?? "";
+            const missionStep = active?.missionStep;
             activeTurns.delete(workspaceId);
             console.log("[chat-hub] turn.end", { workspaceId, turnId, status });
             yield* broadcast({
@@ -1121,6 +1203,35 @@ export class ChatHub extends Context.Service<
               status: "idle",
             });
             if (status !== "completed") {
+              if (pendingReviews.delete(workspaceId)) {
+                yield* Effect.orDie(
+                  historyStore.updateMissionRow({
+                    phase: "build",
+                    workspaceId,
+                  })
+                );
+              }
+              return;
+            }
+            if (pendingReviews.delete(workspaceId)) {
+              const row = yield* Effect.orDie(
+                historyStore.getWorkspaceRow(workspaceId)
+              );
+              const project =
+                row === null
+                  ? null
+                  : yield* Effect.orDie(
+                      historyStore.getProjectById(row.projectId)
+                    );
+              if (row !== null && project !== null) {
+                yield* Effect.ignore(launchReviewTurn(row, project));
+                return;
+              }
+            }
+            // A Mission review turn owns what happens next: advance to
+            // In Review, or loop the findings back into a build turn.
+            if (missionStep === "review") {
+              yield* finishReviewTurn(workspaceId, transcript);
               return;
             }
             // Auto-drain: the next queued follow-up becomes the next turn.
@@ -1138,7 +1249,8 @@ export class ChatHub extends Context.Service<
         const runTurn = (
           workspaceId: string,
           turnId: string,
-          text: string
+          text: string,
+          turnOptions?: { readonly suppressHandoff?: boolean | undefined }
         ): Effect.Effect<
           void,
           never,
@@ -1205,7 +1317,10 @@ export class ChatHub extends Context.Service<
                     ? { restoreError: session.restoreError }
                     : {}),
                 });
-                if (session.kind === "new") {
+                if (
+                  session.kind === "new" &&
+                  turnOptions?.suppressHandoff !== true
+                ) {
                   const handoff = yield* Effect.orDie(
                     historyStore.buildHandoffSummary(workspaceId, turnId)
                   );
@@ -1286,7 +1401,12 @@ export class ChatHub extends Context.Service<
 
         const startTurn = (
           workspaceId: string,
-          text: string
+          text: string,
+          turnOptions?: {
+            readonly missionStep?: "review" | undefined;
+            /** Mission lifecycle turns must not inherit build conversation. */
+            readonly suppressHandoff?: boolean | undefined;
+          }
         ): Effect.Effect<
           void,
           never,
@@ -1315,6 +1435,10 @@ export class ChatHub extends Context.Service<
             });
             activeTurns.set(workspaceId, {
               turnId: created.turnId,
+              transcript: "",
+              ...(turnOptions?.missionStep === undefined
+                ? {}
+                : { missionStep: turnOptions.missionStep }),
               cancelRequested: false,
               absorbCompaction: isCompactionRequest(text),
               compactionNoticeWritten: false,
@@ -1336,7 +1460,7 @@ export class ChatHub extends Context.Service<
               status: "streaming",
             });
             yield* Effect.forkIn(hubScope)(
-              runTurn(workspaceId, created.turnId, text)
+              runTurn(workspaceId, created.turnId, text, turnOptions)
             );
           });
 
@@ -1402,6 +1526,656 @@ export class ChatHub extends Context.Service<
             );
             return active.turnId;
           });
+
+        // -----------------------------------------------------------------
+        // Mission lifecycle: Plan delegates over authenticated `/mcp`, the
+        // Approve to Build gate pauses before building, review runs in a
+        // fresh zero-history session, and merge/archive stay deterministic.
+        // -----------------------------------------------------------------
+
+        /** Re-provides the spawner so mission helpers stay env-free. */
+        const withSpawner = <A, E>(
+          effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>
+        ): Effect.Effect<A, E> =>
+          effect.pipe(
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              spawner
+            )
+          );
+
+        const broadcastProjectsChanged = (
+          projectId: string,
+          reason: MissionChangeReason,
+          workspaceId?: string
+        ): Effect.Effect<void> =>
+          broadcast({
+            type: "projects.changed",
+            projectId,
+            reason,
+            ...(workspaceId === undefined ? {} : { workspaceId }),
+          });
+
+        const requireWorkspaceRow = (
+          workspaceId: string
+        ): Effect.Effect<WorkspaceRowDto, MissionError> =>
+          Effect.gen(function* () {
+            const row = yield* Effect.orDie(
+              historyStore.getWorkspaceRow(workspaceId)
+            );
+            if (row === null) {
+              return yield* missionError(
+                "unknown_workspace",
+                `unknown workspace: ${workspaceId}`
+              );
+            }
+            return row;
+          });
+
+        const requireProject = (
+          row: WorkspaceRowDto
+        ): Effect.Effect<ProjectRow, MissionError> =>
+          Effect.gen(function* () {
+            const project = yield* Effect.orDie(
+              historyStore.getProjectById(row.projectId)
+            );
+            if (project === null) {
+              return yield* missionError(
+                "unknown_workspace",
+                `unknown project: ${row.projectId}`
+              );
+            }
+            return project;
+          });
+
+        const requireMission = (
+          workspaceId: string
+        ): Effect.Effect<WorkspaceRowDto, MissionError> =>
+          Effect.gen(function* () {
+            const row = yield* requireWorkspaceRow(workspaceId);
+            if (row.kind !== "mission") {
+              return yield* missionError(
+                "wrong_workspace_kind",
+                `${workspaceId} is not a Mission`
+              );
+            }
+            if (row.status === "archived") {
+              return yield* missionError(
+                "mission_archived",
+                `${workspaceId} is archived`
+              );
+            }
+            return row;
+          });
+
+        /** Prompt framing for one Mission row (never null for missions). */
+        const missionPromptContext = (
+          row: WorkspaceRowDto,
+          baseBranch: string
+        ): MissionPromptContext => ({
+          baseBranch,
+          branchName: row.branch,
+          goal: row.goal ?? row.name,
+          name: row.name,
+          specSummary: row.specSummary,
+          worktreePath: row.worktreePath,
+        });
+
+        const applyMissionUpdate = (
+          input: Parameters<typeof historyStore.updateMissionRow>[0]
+        ): Effect.Effect<WorkspaceRowDto, MissionError> =>
+          Effect.gen(function* () {
+            const updated = yield* Effect.orDie(
+              historyStore.updateMissionRow(input)
+            );
+            if (updated === null) {
+              return yield* missionError(
+                "unknown_mission",
+                `unknown mission: ${input.workspaceId}`
+              );
+            }
+            return updated;
+          });
+
+        const startMissionTurn = (
+          workspaceId: string,
+          prompt: string
+        ): Effect.Effect<void> =>
+          Effect.forkIn(hubScope)(
+            withSpawner(startTurn(workspaceId, prompt))
+          ).pipe(Effect.asVoid);
+
+        /** Branch name for a Mission rename request, normalized to `sakti/*`. */
+        const toMissionBranch = (candidate: string): string => {
+          const trimmed = candidate.trim();
+          const withoutPrefix = trimmed.startsWith("sakti/")
+            ? trimmed.slice("sakti/".length)
+            : trimmed;
+          const slug = withoutPrefix
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/gu, "-")
+            .replace(/^-+|-+$/gu, "")
+            .slice(0, 48);
+          return `sakti/${slug.length > 0 ? slug : "mission"}`;
+        };
+
+        const missionWorkspaceId = (
+          projectId: string,
+          slug: string,
+          rows: readonly WorkspaceRowDto[]
+        ): string => {
+          const base = `${projectId}:${slug}`;
+          let candidate = base;
+          let suffix = 1;
+          while (rows.some((row) => row.id === candidate)) {
+            suffix += 1;
+            candidate = `${base}-${suffix}`;
+          }
+          return candidate;
+        };
+
+        /**
+         * Plan → Mission: validates git HEAD, allocates a managed worktree,
+         * persists the Mission (`todo`/`specify`), then immediately starts the
+         * `specify` turn in parallel so delegation is not serialized.
+         */
+        const createMission = (
+          planWorkspaceId: string,
+          input: CreateMissionInput
+        ): Effect.Effect<WorkspaceRowDto, MissionError> =>
+          Effect.gen(function* () {
+            const plan = yield* requireWorkspaceRow(planWorkspaceId);
+            if (plan.kind !== "plan") {
+              return yield* missionError(
+                "wrong_workspace_kind",
+                "create_mission is only available to a Plan workspace"
+              );
+            }
+            const project = yield* requireProject(plan);
+            const rows = yield* Effect.orDie(
+              historyStore.listProjectWorkspaces(project.id)
+            );
+            const missions = rows.filter((row) => row.kind === "mission");
+            const created = createMissionWorktree({
+              baseBranch: project.defaultBranch,
+              missionName: input.name,
+              projectId: project.id,
+              projectRootPath: project.rootPath,
+              takenBranches: missions
+                .map((row) => row.branch)
+                .filter((branch): branch is string => branch !== null),
+              takenSlugs: missions.map((row) =>
+                row.id.split(":").slice(1).join(":")
+              ),
+              worktreesRoot: options.worktreesRoot,
+            });
+            if (!created.ok) {
+              const code =
+                created.reason === "not_git_repo" ||
+                created.reason === "no_head"
+                  ? "not_a_git_repository"
+                  : "worktree_creation_failed";
+              return yield* missionError(code, created.message);
+            }
+
+            const workspaceId = missionWorkspaceId(
+              project.id,
+              created.slug,
+              rows
+            );
+            const createInput: MissionRowCreate = {
+              baseBranch: created.baseBranch,
+              branch: created.branch,
+              goal: input.goal,
+              name: input.name,
+              phase: "specify",
+              projectId: project.id,
+              status: "todo",
+              workspaceId,
+              worktreePath: created.worktreePath,
+            };
+            const row = yield* Effect.orDie(
+              historyStore.createMissionRow(createInput)
+            );
+            yield* broadcastProjectsChanged(
+              project.id,
+              "mission_created",
+              workspaceId
+            );
+            yield* startMissionTurn(
+              workspaceId,
+              buildSpecifyPrompt(missionPromptContext(row, created.baseBranch))
+            );
+            return row;
+          });
+
+        /** Fresh, zero-history review session: only spec + diff + worktree. */
+        const launchReviewTurn = (
+          row: WorkspaceRowDto,
+          project: ProjectRow
+        ): Effect.Effect<void, MissionError> =>
+          Effect.gen(function* () {
+            const baseBranch =
+              row.baseBranch ?? project.defaultBranch ?? "main";
+            const diff =
+              row.worktreePath === null
+                ? ""
+                : readRangeDiff(row.worktreePath, baseBranch, "HEAD");
+            const prompt = buildReviewPrompt({
+              diff,
+              maxRounds: MAX_REVIEW_ROUNDS,
+              round: row.reviewRound + 1,
+              specSummary: row.specSummary,
+              worktreePath: row.worktreePath,
+            });
+            // Drop the warm build subprocess and its stored session so the
+            // reviewer cannot inherit the builder's assumptions.
+            yield* recycleConnection(row.id);
+            yield* Effect.orDie(
+              historyStore.setWorkspaceSession({
+                harnessId: HARNESS_ID,
+                harnessSessionId: null,
+                workspaceId: row.id,
+              })
+            );
+            yield* Effect.forkIn(hubScope)(
+              withSpawner(
+                startTurn(row.id, prompt, {
+                  missionStep: "review",
+                  suppressHandoff: true,
+                })
+              )
+            ).pipe(Effect.asVoid);
+          });
+
+        /**
+         * Mission → build (`specSummary`) or → review. `build` only records the
+         * spec and opens the Approve to Build gate; `review` starts the fresh
+         * adversarial session immediately.
+         */
+        const transitionMission = (
+          workspaceId: string,
+          input: TransitionMissionInput
+        ): Effect.Effect<WorkspaceRowDto, MissionError> =>
+          Effect.gen(function* () {
+            const row = yield* requireMission(workspaceId);
+            if (row.status === "done") {
+              return yield* missionError(
+                "invalid_transition",
+                "this Mission is already done"
+              );
+            }
+            const project = yield* requireProject(row);
+
+            if (input.to === "build") {
+              if (row.phase !== "specify") {
+                return yield* missionError(
+                  "invalid_transition",
+                  `Mission is already in ${row.phase}`
+                );
+              }
+              if (row.pendingApproval !== null) {
+                return yield* missionError(
+                  "invalid_transition",
+                  "Mission is already awaiting Approve to Build"
+                );
+              }
+              const specSummary =
+                input.specSummary?.trim() ??
+                (row.specSummary === null ? "" : row.specSummary);
+              if (specSummary.length === 0) {
+                return yield* missionError(
+                  "invalid_input",
+                  'transition_mission({ to: "build" }) requires specSummary'
+                );
+              }
+              let branch = row.branch;
+              if (input.branchName !== undefined) {
+                const next = toMissionBranch(input.branchName);
+                const renamed = renameMissionBranch({
+                  from: row.branch,
+                  to: next,
+                  worktreePath: row.worktreePath ?? project.rootPath,
+                });
+                if (!renamed.ok) {
+                  return yield* missionError(
+                    "worktree_creation_failed",
+                    renamed.message ?? "branch rename failed"
+                  );
+                }
+                branch = next;
+              }
+              const approval: MissionApprovalDto = {
+                branchName: branch,
+                kind: "approve_build",
+                requestedAt: new Date().toISOString(),
+                specSummary,
+              };
+              const updated = yield* applyMissionUpdate({
+                branch,
+                pendingApproval: approval,
+                specSummary,
+                workspaceId,
+              });
+              yield* broadcastProjectsChanged(
+                updated.projectId,
+                "mission_updated",
+                workspaceId
+              );
+              return updated;
+            }
+
+            if (row.phase !== "build") {
+              return yield* missionError(
+                "invalid_transition",
+                `transition_mission({ to: "review" }) requires the build phase (currently ${row.phase})`
+              );
+            }
+            const reviewing = yield* applyMissionUpdate({
+              phase: "review",
+              workspaceId,
+            });
+            yield* broadcastProjectsChanged(
+              reviewing.projectId,
+              "mission_updated",
+              workspaceId
+            );
+            if (activeTurns.has(workspaceId)) {
+              pendingReviews.add(workspaceId);
+            } else {
+              yield* launchReviewTurn(reviewing, project);
+            }
+            return reviewing;
+          });
+
+        /**
+         * Runs after a review turn settles: a clean pass advances to
+         * **In Review**, findings loop back into `build` (bounded to
+         * `MAX_REVIEW_ROUNDS`), and a capped Mission is handed to the user.
+         */
+        const finishReviewTurn = (
+          workspaceId: string,
+          transcript: string
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const row = yield* Effect.orDie(
+              historyStore.getWorkspaceRow(workspaceId)
+            );
+            if (row === null || row.kind !== "mission") {
+              return;
+            }
+            const project = yield* Effect.orDie(
+              historyStore.getProjectById(row.projectId)
+            );
+            const baseBranch =
+              row.baseBranch ?? project?.defaultBranch ?? "main";
+            const round = row.reviewRound + 1;
+            const verdict = parseReviewVerdict(transcript);
+            const findings = extractReviewFindings(transcript);
+            console.log("[chat-hub] mission.review", {
+              verdict,
+              round,
+              workspaceId,
+            });
+
+            if (verdict === "pass" || round >= MAX_REVIEW_ROUNDS) {
+              const updated = yield* Effect.orDie(
+                historyStore.updateMissionRow({
+                  pendingApproval: null,
+                  phase: "review",
+                  reviewRound: round,
+                  status: "in_review",
+                  workspaceId,
+                })
+              );
+              yield* broadcastProjectsChanged(
+                row.projectId,
+                "mission_updated",
+                workspaceId
+              );
+              yield* broadcast({
+                type: "workspace.status",
+                workspaceId,
+                status: "idle",
+              });
+              if (updated === null) {
+                return;
+              }
+              return;
+            }
+
+            const updated = yield* Effect.orDie(
+              historyStore.updateMissionRow({
+                phase: "build",
+                reviewRound: round,
+                workspaceId,
+              })
+            );
+            yield* broadcastProjectsChanged(
+              row.projectId,
+              "mission_updated",
+              workspaceId
+            );
+            if (updated === null) {
+              return;
+            }
+            yield* startMissionTurn(
+              workspaceId,
+              buildBuildPrompt(
+                missionPromptContext(updated, baseBranch),
+                findings
+              )
+            );
+          });
+
+        /** Approve to Build: clears the gate and launches the build turn. */
+        const approveBuild = (
+          workspaceId: string
+        ): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* () {
+            const row = yield* requireMission(workspaceId);
+            const approval = row.pendingApproval;
+            if (approval === null) {
+              return yield* missionError(
+                "invalid_transition",
+                "this Mission is not waiting for Approve to Build"
+              );
+            }
+            const project = yield* requireProject(row);
+            const updated = yield* applyMissionUpdate({
+              pendingApproval: null,
+              phase: "build",
+              specSummary: approval.specSummary,
+              status: "in_progress",
+              workspaceId,
+            });
+            yield* broadcastProjectsChanged(
+              updated.projectId,
+              "mission_updated",
+              workspaceId
+            );
+            const baseBranch =
+              updated.baseBranch ?? project.defaultBranch ?? "main";
+            yield* startMissionTurn(
+              workspaceId,
+              buildBuildPrompt(missionPromptContext(updated, baseBranch))
+            );
+            return { mission: updated };
+          });
+
+        /**
+         * In Review → Done. A clean `git merge --no-ff` removes the worktree;
+         * a conflict leaves `main` pristine (`merge --abort` already ran),
+         * keeps the Mission `in_review`, and starts one recovery turn inside
+         * the worktree before the user retries.
+         */
+        const completeMerge = (
+          workspaceId: string
+        ): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* () {
+            const row = yield* requireMission(workspaceId);
+            if (row.status !== "in_review") {
+              return yield* missionError(
+                "invalid_transition",
+                "only an In Review Mission can be merged"
+              );
+            }
+            if (row.branch === null) {
+              return yield* missionError(
+                "merge_failed",
+                "this Mission has no branch to merge"
+              );
+            }
+            const project = yield* requireProject(row);
+            const merged = mergeMissionBranch({
+              branch: row.branch,
+              projectRootPath: project.rootPath,
+            });
+
+            if (merged.ok) {
+              if (row.worktreePath !== null) {
+                archiveMissionWorktree({
+                  projectRootPath: project.rootPath,
+                  worktreePath: row.worktreePath,
+                });
+              }
+              yield* scriptRunner.killWorkspace(workspaceId);
+              const updated = yield* applyMissionUpdate({
+                pendingApproval: null,
+                phase: "done",
+                status: "done",
+                worktreePath: null,
+                workspaceId,
+              });
+              yield* broadcastProjectsChanged(
+                updated.projectId,
+                "mission_merged",
+                workspaceId
+              );
+              return { mission: updated };
+            }
+
+            const conflict: MissionConflictDto = {
+              conflicts: merged.conflicts,
+              message: merged.message,
+            };
+            // `main` is pristine again; stay in review so the retry is safe.
+            const updated = yield* applyMissionUpdate({
+              phase: "review",
+              status: "in_review",
+              workspaceId,
+            });
+            yield* broadcastProjectsChanged(
+              updated.projectId,
+              "mission_updated",
+              workspaceId
+            );
+            yield* broadcast({
+              message: conflict.message,
+              type: "server.error",
+              workspaceId,
+            });
+            if (row.worktreePath !== null) {
+              yield* startMissionTurn(
+                workspaceId,
+                buildConflictRecoveryPrompt({
+                  baseBranch: row.baseBranch ?? project.defaultBranch ?? "main",
+                  branchName: row.branch,
+                  conflicts: conflict.conflicts,
+                  worktreePath: row.worktreePath,
+                })
+              );
+            }
+            return { conflict, mission: updated };
+          });
+
+        /** Mark Done without merging (external-PR workflow); keeps worktree. */
+        const markDone = (
+          workspaceId: string
+        ): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* () {
+            const row = yield* requireMission(workspaceId);
+            const updated = yield* applyMissionUpdate({
+              pendingApproval: null,
+              phase: "done",
+              status: "done",
+              workspaceId,
+            });
+            yield* broadcastProjectsChanged(
+              updated.projectId,
+              "mission_updated",
+              workspaceId
+            );
+            return { mission: updated };
+          });
+
+        /** Archive: frees worktree disk, keeps branch ref + transcript. */
+        const archiveMission = (
+          workspaceId: string
+        ): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* () {
+            const row = yield* requireMission(workspaceId);
+            const project = yield* requireProject(row);
+            yield* scriptRunner.killWorkspace(workspaceId);
+            if (row.worktreePath !== null) {
+              archiveMissionWorktree({
+                projectRootPath: project.rootPath,
+                worktreePath: row.worktreePath,
+              });
+            }
+            const updated = yield* applyMissionUpdate({
+              pendingApproval: null,
+              status: "archived",
+              worktreePath: null,
+              workspaceId,
+            });
+            yield* broadcastProjectsChanged(
+              updated.projectId,
+              "mission_archived",
+              workspaceId
+            );
+            return { mission: updated };
+          });
+
+        const missionAction = (
+          workspaceId: string,
+          action: MissionAction
+        ): Effect.Effect<MissionActionOutcome, MissionError> => {
+          switch (action) {
+            case "approve_build":
+              return approveBuild(workspaceId);
+            case "complete_merge":
+              return completeMerge(workspaceId);
+            case "mark_done":
+              return markDone(workspaceId);
+            case "archive":
+              return archiveMission(workspaceId);
+          }
+        };
+
+        const missionTools: MissionToolExecutor = {
+          createMission,
+          getMission: (workspaceId, missionId) =>
+            Effect.gen(function* () {
+              yield* requireWorkspaceRow(workspaceId);
+              const row = yield* Effect.orDie(
+                historyStore.getWorkspaceRow(missionId)
+              );
+              return row !== null && row.kind === "mission" ? row : null;
+            }),
+          listMissions: (planWorkspaceId) =>
+            Effect.gen(function* () {
+              const plan = yield* requireWorkspaceRow(planWorkspaceId);
+              return yield* Effect.orDie(
+                historyStore.listProjectWorkspaces(plan.projectId)
+              ).pipe(
+                Effect.map((rows) =>
+                  rows.filter((row) => row.kind === "mission")
+                )
+              );
+            }),
+          transitionMission,
+        };
 
         const handleCommand = (
           command: ClientCommand
@@ -1607,6 +2381,34 @@ export class ChatHub extends Context.Service<
                 yield* emitInterruptedSummary();
               });
             }
+            case "mission.action": {
+              return Effect.gen(function* () {
+                const outcome = yield* missionAction(
+                  command.workspaceId,
+                  command.action
+                ).pipe(
+                  Effect.catch((error: MissionError) =>
+                    Effect.gen(function* () {
+                      console.warn("[chat-hub] mission.action failed", {
+                        action: command.action,
+                        code: error.code,
+                        workspaceId: command.workspaceId,
+                      });
+                      yield* broadcast({
+                        type: "server.error",
+                        workspaceId: command.workspaceId,
+                        message: error.message,
+                      });
+                      return null;
+                    })
+                  )
+                );
+                if (outcome === null) {
+                  return;
+                }
+                yield* emitWorkspaceConfigSnapshot(command.workspaceId);
+              });
+            }
             case "permission.reply": {
               const entry = pendingPermissions.get(command.permissionId);
               console.log("[chat-hub] permission.reply", {
@@ -1640,7 +2442,16 @@ export class ChatHub extends Context.Service<
         // client connects; re-emitted on every WS connect and subscribe).
         yield* Effect.forkIn(hubScope)(emitInterruptedSummary());
 
-        return { subscribe, registerConnection, broadcast, handleCommand };
+        return {
+          subscribe,
+          registerConnection,
+          broadcast,
+          handleCommand,
+          getMissionRow: (workspaceId: string) =>
+            Effect.orDie(historyStore.getWorkspaceRow(workspaceId)),
+          missionAction,
+          missionTools,
+        };
       })
     );
 }

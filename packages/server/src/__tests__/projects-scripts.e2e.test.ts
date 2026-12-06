@@ -205,11 +205,17 @@ describe("projects HTTP CRUD", () => {
       expect(created.project.updatedAt).not.toBeNull();
       expect(created.project.workspaces).toStrictEqual([
         {
+          baseBranch: null,
           branch: null,
+          goal: null,
           id: "my-app:plan",
           kind: "plan",
           name: "Plan",
+          pendingApproval: null,
+          phase: "done",
           projectId: "my-app",
+          reviewRound: 0,
+          specSummary: null,
           status: "todo",
           worktreePath: root,
         },

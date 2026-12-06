@@ -21,6 +21,12 @@ const planRow = (projectId: string): WorkspaceRowDto => ({
   branch: null,
   id: `${projectId}:plan`,
   kind: "plan",
+  baseBranch: null,
+  goal: null,
+  pendingApproval: null,
+  phase: "done",
+  reviewRound: 0,
+  specSummary: null,
   name: "Plan",
   projectId,
   status: "todo",
@@ -35,6 +41,12 @@ const missionRow = (
   branch: `sakti/${id}`,
   id,
   kind: "mission",
+  baseBranch: "main",
+  goal: null,
+  pendingApproval: null,
+  phase: "specify",
+  reviewRound: 0,
+  specSummary: null,
   name: id,
   projectId,
   status,
@@ -133,9 +145,13 @@ describe("workspace store", () => {
 
   it("adds a local mission and activates it", () => {
     addMission({
+      approval: null,
       branch: "wt/new",
       id: "sakti-code:mission-new",
       name: "New mission",
+      phase: "build",
+      reviewRound: 0,
+      specSummary: null,
       status: "in_progress",
     });
     flush();

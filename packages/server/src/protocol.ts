@@ -75,6 +75,23 @@ export interface PermissionReplyCommand {
   readonly optionId: string;
 }
 
+/** Mission lifecycle action triggered from the desktop UI. */
+export type MissionAction =
+  | "approve_build"
+  | "complete_merge"
+  | "mark_done"
+  | "archive";
+
+/**
+ * Mission action command; mirrors the `POST /workspaces/:id/*` HTTP routes so
+ * the renderer can use whichever transport is already open.
+ */
+export interface MissionActionCommand {
+  readonly type: "mission.action";
+  readonly workspaceId: string;
+  readonly action: MissionAction;
+}
+
 export type ClientCommand =
   | ChatSendCommand
   | ChatCancelCommand
@@ -85,6 +102,7 @@ export type ClientCommand =
   | WorkspaceSubscribeCommand
   | WorkspaceSetConfigCommand
   | WorkspaceResumeCommand
+  | MissionActionCommand
   | PermissionReplyCommand;
 
 export interface TurnAckEvent {
@@ -321,6 +339,7 @@ export type ServerEvent =
   | InterruptedSummaryEvent
   | WorkspaceConfigEvent
   | WorkspaceUsageEvent
+  | ProjectsChangedEvent
   | ScriptOutputEvent
   | ScriptStatusEvent;
 
@@ -349,6 +368,29 @@ export interface BlockDto {
   readonly updatedAt?: string;
 }
 
+/**
+ * Mission lifecycle phase. `specify` covers Todo + the **Approve to Build**
+ * gate, `build`/`review` are In Progress, and `done` covers Done/Archived.
+ */
+export type MissionPhase = "specify" | "build" | "review" | "done";
+
+/**
+ * Persisted **Approve to Build** gate: the Mission paused after its `specify`
+ * turn until the user approves the plan in chat.
+ */
+export interface MissionApprovalDto {
+  readonly kind: "approve_build";
+  readonly specSummary: string;
+  readonly branchName: string | null;
+  readonly requestedAt: string;
+}
+
+/** Structured merge failure surfaced to the desktop (`in_review` recovery). */
+export interface MissionConflictDto {
+  readonly message: string;
+  readonly conflicts: readonly string[];
+}
+
 export interface WorkspaceSummaryDto {
   readonly id: string;
   readonly projectId: string;
@@ -357,6 +399,24 @@ export interface WorkspaceSummaryDto {
   readonly status: WorkspaceStatus;
   readonly nextSeq: number;
 }
+
+/**
+ * Broadcast whenever a Mission row changes (created, gate opened, phase
+ * advanced, merged, archived) so the sidebar, archived list, and chat view
+ * re-read server state instead of drifting.
+ */
+export interface ProjectsChangedEvent {
+  readonly type: "projects.changed";
+  readonly projectId: string;
+  readonly workspaceId?: string;
+  readonly reason: MissionChangeReason;
+}
+
+export type MissionChangeReason =
+  | "mission_created"
+  | "mission_updated"
+  | "mission_merged"
+  | "mission_archived";
 
 /** Persisted project row (`projects` table), served over HTTP. */
 export interface ProjectDto {
@@ -378,6 +438,12 @@ export interface WorkspaceRowDto {
   readonly status: "todo" | "in_progress" | "in_review" | "done" | "archived";
   readonly branch: string | null;
   readonly worktreePath: string | null;
+  readonly phase: MissionPhase;
+  readonly baseBranch: string | null;
+  readonly goal: string | null;
+  readonly specSummary: string | null;
+  readonly reviewRound: number;
+  readonly pendingApproval: MissionApprovalDto | null;
 }
 
 export type ProjectWithWorkspacesDto = ProjectDto & {
@@ -448,6 +514,7 @@ export const isClientCommand = (value: unknown): value is ClientCommand => {
     type === "workspace.subscribe" ||
     type === "workspace.setConfig" ||
     type === "workspace.resume" ||
+    type === "mission.action" ||
     type === "permission.reply"
   );
 };

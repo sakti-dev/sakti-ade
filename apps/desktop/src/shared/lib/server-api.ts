@@ -1,7 +1,9 @@
 import type {
+  MissionConflictDto,
   OnboardingStatusDto,
   ProjectWithWorkspacesDto,
   ScriptStateDto,
+  WorkspaceRowDto,
   WorkspaceScriptsDto,
 } from "@sakti-code/server";
 
@@ -30,7 +32,7 @@ export const getServerApiConfig = (): ServerApiConfig | null => config;
 const request = async <T>(
   path: string,
   init?: RequestInit
-): Promise<{ status: number; body: T } | null> => {
+): Promise<{ status: number; body: T; error?: string } | null> => {
   if (!config || typeof fetch === "undefined") {
     return null;
   }
@@ -47,7 +49,20 @@ const request = async <T>(
     });
     if (!response.ok) {
       apiLogger.warn("http-request-failed", { path, status: response.status });
-      return { body: null as T, status: response.status };
+      // Mission routes answer `{ error: { code, message } }`; surface the
+      // message so the UI can show a real reason instead of a bare status.
+      const failure = (await response.json().catch(() => null)) as {
+        error?: { message?: string } | string;
+      } | null;
+      const message =
+        typeof failure?.error === "string"
+          ? failure.error
+          : (failure?.error?.message ?? undefined);
+      return {
+        body: null as T,
+        status: response.status,
+        ...(message === undefined ? {} : { error: message }),
+      };
     }
     if (response.status === 204) {
       return { body: null as T, status: response.status };
@@ -122,4 +137,41 @@ export const controlScript = async (
     { method: "POST" }
   );
   return result?.body?.script ?? null;
+};
+
+/** Mission action route suffix; mirrors the server's lifecycle endpoints. */
+export type MissionActionRoute =
+  | "approve-build"
+  | "complete-merge"
+  | "mark-done"
+  | "archive";
+
+export interface MissionActionResult {
+  readonly mission: WorkspaceRowDto | null;
+  readonly conflict: MissionConflictDto | null;
+  readonly error: string | null;
+}
+
+/**
+ * Runs one Mission lifecycle action (`Approve to Build`, `Complete & Merge`,
+ * `Mark Done`, `Archive`). Never throws: callers render `error`/`conflict`.
+ */
+export const runMissionAction = async (
+  workspaceId: string,
+  route: MissionActionRoute
+): Promise<MissionActionResult> => {
+  const result = await request<{
+    mission: WorkspaceRowDto;
+    conflict: MissionConflictDto | null;
+  }>(`/workspaces/${encodeURIComponent(workspaceId)}/${route}`, {
+    method: "POST",
+  });
+  if (result === null) {
+    return { conflict: null, error: "server unavailable", mission: null };
+  }
+  return {
+    conflict: result.body?.conflict ?? null,
+    error: result.error ?? null,
+    mission: result.body?.mission ?? null,
+  };
 };
