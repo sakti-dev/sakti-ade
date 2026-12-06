@@ -126,6 +126,8 @@ export interface WorkspaceConfigState {
   harnessId: string;
   /** Steer vs Interrupt & send for queued prompts. */
   promptSteers: boolean;
+  /** True when the workspace pinned its own Harness/Model/Thinking. */
+  overridesProfile: boolean;
 }
 
 /** Coalesced ACP context usage (`null` = unknown), per workspace. */
@@ -209,6 +211,11 @@ const promptSteers = createMemo(
   () => workspaceConfigByWorkspace()[scopeKey()]?.promptSteers === true
 );
 
+/** True while the workspace ignores the active Profile's role config. */
+const overridesProfile = createMemo(
+  () => workspaceConfigByWorkspace()[scopeKey()]?.overridesProfile === true
+);
+
 /** Reloads the harness catalog from the server (best-effort). */
 const refreshHarnesses = async (): Promise<void> => {
   const catalog = await fetchHarnesses();
@@ -233,6 +240,16 @@ const setWorkspaceHarness = (harnessId: string): void => {
   });
 };
 
+/**
+ * Drops the workspace's manual Harness/Model/Thinking overrides and re-applies
+ * the active Profile's config for its current role.
+ */
+const resetToProfile = (): void => {
+  const workspaceId = scopeKey();
+  chatLogger.info("workspace_reset_to_profile", { workspaceId });
+  activeWsClient?.send({ type: "workspace.resetToProfile", workspaceId });
+};
+
 /** Dismisses the `agy --login` banner after the user signs in. */
 const dismissSignIn = (): void => {
   flush(() => {
@@ -249,6 +266,7 @@ const handleWorkspaceConfig = (
       [event.workspaceId]: {
         configOptions: [...event.configOptions],
         harnessId: event.harnessId,
+        overridesProfile: event.overridesProfile,
         promptSteers: event.promptSteers,
         selected: event.selected,
       },
@@ -1300,6 +1318,7 @@ export {
   isActiveTurnStatus,
   lastUserMessageForWorkspace,
   loadOlderTurns,
+  overridesProfile,
   permissionMode,
   promptSteers,
   queuedPrompts,
@@ -1307,6 +1326,7 @@ export {
   removeQueuedMessage,
   replyPermission,
   resetChat,
+  resetToProfile,
   resumeInterruptedWorkspaces,
   sendMessage,
   setDraft,

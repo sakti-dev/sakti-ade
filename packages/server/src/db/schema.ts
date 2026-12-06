@@ -69,6 +69,11 @@ export const workspaces = sqliteTable(
      * whether `agy` spawns with `--dangerously-skip-permissions`.
      */
     permissionMode: text("permission_mode"),
+    /**
+     * True when the workspace pinned its own Harness/Model/Thinking. False
+     * means it follows the active Profile's config for its current role.
+     */
+    overridesProfile: integer("overrides_profile").notNull().default(0),
     nextSeq: integer("next_seq").notNull().default(1),
     createdAt: text("created_at")
       .notNull()
@@ -186,3 +191,43 @@ export const queuedMessages = sqliteTable(
     ),
   ]
 );
+
+/**
+ * Named per-role agent Profiles. `rolesJson` holds
+ * `{ plan, specify, build, review }`, each with
+ * `{ harnessId, modelId, thinkingLevel }`; a null `specify` inherits `plan`.
+ */
+export const profiles = sqliteTable("profiles", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  isBuiltin: integer("is_builtin").notNull().default(0),
+  rolesJson: text("roles_json").notNull(),
+  createdAt: text("created_at")
+    .notNull()
+    .default(sql`(CURRENT_TIMESTAMP)`),
+  updatedAt: text("updated_at")
+    .notNull()
+    .default(sql`(CURRENT_TIMESTAMP)`),
+});
+
+/** App-wide JSON settings (`active_profile_id`). */
+export const appSettings = sqliteTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: text("updated_at")
+    .notNull()
+    .default(sql`(CURRENT_TIMESTAMP)`),
+});
+
+/**
+ * Per-harness settings: the user's binary path override plus the last live
+ * `configOptions` catalog (passive session cache / **Refresh Models**).
+ */
+export const harnessSettings = sqliteTable("harness_settings", {
+  harnessId: text("harness_id").primaryKey(),
+  binaryPath: text("binary_path"),
+  catalogJson: text("catalog_json"),
+  updatedAt: text("updated_at")
+    .notNull()
+    .default(sql`(CURRENT_TIMESTAMP)`),
+});

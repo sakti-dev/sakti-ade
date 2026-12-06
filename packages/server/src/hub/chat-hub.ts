@@ -48,6 +48,7 @@ import {
 import {
   HistoryStore,
   type MissionRowCreate,
+  type WorkspaceConfigPrefs,
 } from "../history/history-store.ts";
 import {
   buildBuildPrompt,
@@ -67,6 +68,10 @@ import {
   type MissionToolExecutor,
   type TransitionMissionInput,
 } from "../mission/mission-service.ts";
+import {
+  resolveProfileRole,
+  roleForWorkspace,
+} from "../profiles/profile-roles.ts";
 import type {
   AcpToolKind,
   BlockPayload,
@@ -81,9 +86,14 @@ import type {
   MissionConflictDto,
   PermissionMode,
   PermissionQuestionDto,
+  ProfileDto,
+  ProfileRoleConfig,
+  ProfileRoleId,
+  ProfileRoles,
   ProjectWithWorkspacesDto,
   QuestionFieldDto,
   ServerEvent,
+  SettingsProfilesDto,
   WorkspaceRowDto,
 } from "../protocol.ts";
 import { ScriptRunner } from "../scripts/script-runner.ts";
@@ -94,6 +104,7 @@ import {
   mergeMissionBranch,
   renameMissionBranch,
 } from "../worktree/worktree-manager.ts";
+import { createSettingsSurface } from "./settings-surface.ts";
 
 export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
   "ChatHubError",
@@ -364,6 +375,76 @@ const mergeToolCallPayload = (
   };
 };
 
+/**
+ * Persisted model/thinking preferences that still differ from the options the
+ * harness reported, as `session/set_config_option` targets.
+ */
+const pendingConfigTargets = (
+  options: readonly ConfigOptionDto[],
+  prefs: WorkspaceConfigPrefs
+): readonly { configId: string; value: string }[] => {
+  const selected = selectedFromConfigOptions(options);
+  const pending: { configId: string; value: string }[] = [];
+  if (prefs.modelId !== null && selected.modelId !== prefs.modelId) {
+    const modelOption = options.find((option) => option.id === "model");
+    if (modelOption !== undefined) {
+      pending.push({ configId: modelOption.id, value: prefs.modelId });
+    }
+  }
+  if (
+    prefs.thinkingLevel !== null &&
+    selected.thinkingLevel !== prefs.thinkingLevel
+  ) {
+    const thinkingOption = options.find((option) =>
+      isThinkingConfigId(option.id)
+    );
+    if (thinkingOption !== undefined) {
+      pending.push({
+        configId: thinkingOption.id,
+        value: prefs.thinkingLevel,
+      });
+    }
+  }
+  return pending;
+};
+
+/**
+ * Per-workspace `overrides_profile` cache: a workspace is "pinned" once the
+ * composer changed its Harness/Model/Thinking, and un-pinned by
+ * `workspace.resetToProfile`.
+ */
+const createOverrideTracker = (
+  historyStore: Context.Service.Shape<typeof HistoryStore>,
+  cache: Map<string, boolean>
+): {
+  readonly overridesProfileFor: (workspaceId: string) => Effect.Effect<boolean>;
+  readonly setOverridesProfile: (
+    workspaceId: string,
+    overrides: boolean
+  ) => Effect.Effect<void>;
+} => ({
+  overridesProfileFor: (workspaceId) => {
+    const cached = cache.get(workspaceId);
+    if (cached !== undefined) {
+      return Effect.succeed(cached);
+    }
+    return Effect.gen(function* () {
+      const stored = yield* Effect.orDie(
+        historyStore.getWorkspaceOverridesProfile(workspaceId)
+      );
+      cache.set(workspaceId, stored);
+      return stored;
+    });
+  },
+  setOverridesProfile: (workspaceId, overrides) =>
+    Effect.gen(function* () {
+      cache.set(workspaceId, overrides);
+      yield* Effect.orDie(
+        historyStore.setWorkspaceOverridesProfile({ overrides, workspaceId })
+      );
+    }),
+});
+
 export class ChatHub extends Context.Service<
   ChatHub,
   {
@@ -397,8 +478,57 @@ export class ChatHub extends Context.Service<
     readonly getMissionRow: (
       workspaceId: string
     ) => Effect.Effect<WorkspaceRowDto | null>;
-    /** Registered harnesses plus availability/auth (`GET /harnesses`). */
-    readonly harnessAvailability: () => readonly HarnessAvailabilityDto[];
+    /** Registered harnesses, availability/auth, and cached model catalogs. */
+    readonly harnessAvailability: () => Effect.Effect<
+      readonly HarnessAvailabilityDto[],
+      never,
+      ChildProcessSpawner.ChildProcessSpawner
+    >;
+    /** `GET /settings/profiles`: every Profile plus the active one. */
+    readonly settingsProfiles: () => Effect.Effect<SettingsProfilesDto, never>;
+    readonly createProfile: (input: {
+      readonly name: string;
+      readonly roles: ProfileRoles;
+    }) => Effect.Effect<ProfileDto, never>;
+    /** Null when the id is unknown. */
+    readonly updateProfile: (input: {
+      readonly profileId: string;
+      readonly name?: string | undefined;
+      readonly roles?: ProfileRoles | undefined;
+    }) => Effect.Effect<ProfileDto | null, never>;
+    readonly deleteProfile: (
+      profileId: string
+    ) => Effect.Effect<boolean, never>;
+    /** Selects the active Profile; false when the id is unknown. */
+    readonly setActiveProfile: (
+      profileId: string
+    ) => Effect.Effect<boolean, never>;
+    /**
+     * `PUT /harnesses/:id/binary-path`: persists the override, refreshes the
+     * registry candidates, and returns the new availability snapshot.
+     */
+    readonly setHarnessBinaryPath: (
+      harnessId: string,
+      binaryPath: string | null
+    ) => Effect.Effect<readonly HarnessAvailabilityDto[], never>;
+    /**
+     * `POST /harnesses/:id/discover` (**Refresh Models**): one ephemeral
+     * `initialize` + `session/new` probe, cached and returned.
+     */
+    readonly discoverHarness: (
+      harnessId: string
+    ) => Effect.Effect<
+      readonly ConfigOptionDto[],
+      never,
+      ChildProcessSpawner.ChildProcessSpawner
+    >;
+    /**
+     * Applies the active Profile's `plan` role to a freshly created Plan
+     * workspace (only while it still has no harness/session of its own).
+     */
+    readonly applyPlanProfileDefaults: (
+      workspaceId: string
+    ) => Effect.Effect<void, never>;
   }
 >()("@sakti/ChatHub") {
   static readonly layer = (options: {
@@ -522,6 +652,10 @@ export class ChatHub extends Context.Service<
         // options (display cache; refreshed on every session open).
         const timelines = new Map<string, AcpContextTimeline>();
         const configByWorkspace = new Map<string, readonly ConfigOptionDto[]>();
+        // True once a workspace pinned its own Harness/Model/Thinking; hydrated
+        // lazily from `workspaces.overrides_profile` and cleared by
+        // `workspace.resetToProfile`.
+        const overridesProfileByWorkspace = new Map<string, boolean>();
 
         const harnessIdFor = (workspaceId: string): AcpHarnessId =>
           harnessByWorkspace.get(workspaceId) ?? harnesses.defaultHarnessId;
@@ -569,6 +703,24 @@ export class ChatHub extends Context.Service<
           Effect.orDie(
             historyStore.setWorkspacePermissionMode(workspaceId, mode)
           );
+
+        const { overridesProfileFor, setOverridesProfile } =
+          createOverrideTracker(historyStore, overridesProfileByWorkspace);
+
+        /** Active Profile, or null when every Profile was deleted. */
+        const readActiveProfile = (): Effect.Effect<ProfileDto | null> =>
+          Effect.orDie(historyStore.getActiveProfile());
+
+        /** One role of the active Profile (`specify` inherits `plan`). */
+        const profileRoleConfig = (
+          roleId: ProfileRoleId
+        ): Effect.Effect<ProfileRoleConfig | null> =>
+          Effect.gen(function* () {
+            const profile = yield* readActiveProfile();
+            return profile === null
+              ? null
+              : resolveProfileRole(profile.roles, roleId);
+          });
 
         const broadcast = (event: ServerEvent): Effect.Effect<void> =>
           Effect.forEach(
@@ -1296,6 +1448,7 @@ export class ChatHub extends Context.Service<
               harnessId,
               promptSteers: harnesses.dialect(harnessId).promptSteers,
               selected: selectedFromConfigOptions(configOptions),
+              overridesProfile: yield* overridesProfileFor(workspaceId),
             });
           });
 
@@ -1398,6 +1551,7 @@ export class ChatHub extends Context.Service<
                   ? { thinkingLevel: prefs.thinkingLevel }
                   : {}),
               },
+              overridesProfile: yield* overridesProfileFor(workspaceId),
             });
           });
 
@@ -1408,7 +1562,9 @@ export class ChatHub extends Context.Service<
          * Publishes the config options of a freshly opened session, applying
          * persisted model/thinking preferences through
          * `session/set_config_option` first so the published selection is the
-         * harness-confirmed one.
+         * harness-confirmed one. The same pass passively caches the catalog:
+         * whichever harness answered `session/new` / `session/load` /
+         * `session/resume` defines the Profile role pickers from here on.
          */
         const applySessionConfigOptions = (
           workspaceId: string,
@@ -1425,35 +1581,7 @@ export class ChatHub extends Context.Service<
               historyStore.getWorkspaceConfig(workspaceId)
             );
             if (prefs !== null) {
-              const selected = selectedFromConfigOptions(options);
-              const pending: { configId: string; value: string }[] = [];
-              if (
-                prefs.modelId !== null &&
-                selected.modelId !== prefs.modelId
-              ) {
-                const modelOption = options.find((o) => o.id === "model");
-                if (modelOption !== undefined) {
-                  pending.push({
-                    configId: modelOption.id,
-                    value: prefs.modelId,
-                  });
-                }
-              }
-              if (
-                prefs.thinkingLevel !== null &&
-                selected.thinkingLevel !== prefs.thinkingLevel
-              ) {
-                const thinkingOption = options.find((o) =>
-                  isThinkingConfigId(o.id)
-                );
-                if (thinkingOption !== undefined) {
-                  pending.push({
-                    configId: thinkingOption.id,
-                    value: prefs.thinkingLevel,
-                  });
-                }
-              }
-              for (const target of pending) {
+              for (const target of pendingConfigTargets(options, prefs)) {
                 const updated = yield* connection
                   .setConfigOption(target.configId, target.value)
                   .pipe(
@@ -1467,7 +1595,95 @@ export class ChatHub extends Context.Service<
                     : withConfigValue(options, target.configId, target.value);
               }
             }
+            yield* Effect.orDie(
+              historyStore.setHarnessCatalog({
+                configOptions: options,
+                harnessId: harnessIdFor(workspaceId),
+              })
+            );
             yield* applyConfigOptions(workspaceId, options);
+          });
+
+        /**
+         * Applies one Profile role to a workspace: recycles onto the role's
+         * harness when it differs, persists `(harnessId, modelId,
+         * thinkingLevel)` so the next `session/new` seeds from them, and — for
+         * the same harness with a warm session — pushes `model`/`thinking`
+         * live through ACP `session/set_config_option` instead of restarting
+         * the subprocess.
+         */
+        const applyRoleConfig = (
+          workspaceId: string,
+          roleId: ProfileRoleId
+        ): Effect.Effect<boolean> =>
+          Effect.gen(function* () {
+            const config = yield* profileRoleConfig(roleId);
+            if (config === null) {
+              return false;
+            }
+            const harnessId = harnesses.normalize(config.harnessId);
+            const current = yield* hydrateWorkspaceState(workspaceId);
+            const sameHarness = harnessId === current;
+            if (!sameHarness) {
+              // Cross-harness handoff: tear down ONLY this workspace's
+              // subprocess, keep every historical turn's provenance, and let
+              // the next `session/new` seed the new harness from SQLite.
+              yield* recycleConnection(workspaceId);
+              harnessByWorkspace.set(workspaceId, harnessId);
+              configByWorkspace.delete(workspaceId);
+              timelines.delete(workspaceId);
+              initializedSessions.delete(workspaceId);
+              yield* Effect.orDie(
+                historyStore.setWorkspaceSession({
+                  harnessId,
+                  harnessSessionId: null,
+                  workspaceId,
+                })
+              );
+            }
+            yield* Effect.orDie(
+              historyStore.setWorkspaceRoleConfig({
+                harnessId,
+                modelId: config.modelId,
+                thinkingLevel: config.thinkingLevel,
+                workspaceId,
+              })
+            );
+            const live = connections.get(workspaceId);
+            if (!sameHarness || live === undefined) {
+              return true;
+            }
+            if (!initializedSessions.has(workspaceId)) {
+              return true;
+            }
+            const targets: { configId: string; value: string }[] = [];
+            if (config.modelId !== null) {
+              targets.push({ configId: "model", value: config.modelId });
+            }
+            if (config.thinkingLevel !== null) {
+              targets.push({
+                configId: "thinking",
+                value: config.thinkingLevel,
+              });
+            }
+            let options = configByWorkspace.get(workspaceId) ?? [];
+            for (const target of targets) {
+              const updated = yield* live.connection
+                .setConfigOption(target.configId, target.value)
+                .pipe(
+                  Effect.catch(() =>
+                    Effect.succeed<readonly ConfigOptionDto[]>([])
+                  )
+                );
+              options =
+                updated.length > 0
+                  ? updated
+                  : withConfigValue(options, target.configId, target.value);
+            }
+            if (options.length > 0) {
+              yield* applyConfigOptions(workspaceId, options);
+            }
+            return true;
           });
 
         /** Harness-driven config change (`config_option_update` notification). */
@@ -2433,18 +2649,28 @@ export class ChatHub extends Context.Service<
               created.slug,
               rows
             );
-            // `create_mission({ harnessId })` assigns the Mission's harness;
-            // unknown ids fall back to the registry default.
-            const harnessId = harnesses.normalize(input.harnessId ?? null);
+            // Precedence: an explicit `create_mission({ harnessId })` pins the
+            // harness (and marks the Mission as overriding), otherwise the
+            // active Profile's `specify` role decides harness/model/thinking.
+            const pinned = input.harnessId !== undefined;
+            const roleConfig = pinned
+              ? null
+              : yield* profileRoleConfig("specify");
+            const harnessId = harnesses.normalize(
+              input.harnessId ?? roleConfig?.harnessId ?? null
+            );
             const createInput: MissionRowCreate = {
               baseBranch: created.baseBranch,
               branch: created.branch,
               goal: input.goal,
               harnessId,
+              modelId: roleConfig?.modelId ?? null,
               name: input.name,
+              overridesProfile: pinned,
               phase: "specify",
               projectId: project.id,
               status: "todo",
+              thinkingLevel: roleConfig?.thinkingLevel ?? null,
               workspaceId,
               worktreePath: created.worktreePath,
             };
@@ -2452,6 +2678,7 @@ export class ChatHub extends Context.Service<
               historyStore.createMissionRow(createInput)
             );
             harnessByWorkspace.set(workspaceId, harnessId);
+            overridesProfileByWorkspace.set(workspaceId, pinned);
             yield* broadcastProjectsChanged(
               project.id,
               "mission_created",
@@ -2483,6 +2710,11 @@ export class ChatHub extends Context.Service<
               specSummary: row.specSummary,
               worktreePath: row.worktreePath,
             });
+            // The Adversarial Review session follows the active Profile's
+            // `review` role unless this workspace pinned its own settings.
+            if (!(yield* overridesProfileFor(row.id))) {
+              yield* applyRoleConfig(row.id, "review");
+            }
             // Drop the warm build subprocess and its stored session so the
             // reviewer cannot inherit the builder's assumptions.
             yield* recycleConnection(row.id);
@@ -2709,6 +2941,14 @@ export class ChatHub extends Context.Service<
               "mission_updated",
               workspaceId
             );
+            // Approve to Build (specify → build): a workspace that has not
+            // pinned its own settings follows the active Profile's `build`
+            // role — live via `session/set_config_option` on the same harness,
+            // or a clean subprocess handoff onto a different harness seeded
+            // from `specSummary` + the SQLite build handoff.
+            if (!(yield* overridesProfileFor(workspaceId))) {
+              yield* applyRoleConfig(workspaceId, "build");
+            }
             const baseBranch =
               updated.baseBranch ?? project.defaultBranch ?? "main";
             yield* startMissionTurn(
@@ -2892,6 +3132,13 @@ export class ChatHub extends Context.Service<
           transitionMission,
         };
 
+        const settings = createSettingsSurface({
+          applyRoleConfig,
+          harnessIdFor,
+          harnesses,
+          historyStore,
+        });
+
         const handleCommand = (
           command: ClientCommand
         ): Effect.Effect<
@@ -3025,13 +3272,19 @@ export class ChatHub extends Context.Service<
                 const { workspaceId, configId, value } = command;
                 // Persist first (model/thinking only; mode is runtime-only so
                 // it returns false without failing), then mirror into ACP.
-                yield* Effect.orDie(
+                const persisted = yield* Effect.orDie(
                   historyStore.setWorkspaceConfigPref({
                     workspaceId,
                     configId,
                     value,
                   })
                 );
+                // A manual Model/Thinking edit is a local override: the
+                // workspace stops following the active Profile's role config
+                // until `workspace.resetToProfile`.
+                if (persisted) {
+                  yield* setOverridesProfile(workspaceId, true);
+                }
                 if (configId === "mode") {
                   // Permission mode is server state (spawn flag + request
                   // answering), not just an ACP option.
@@ -3106,6 +3359,7 @@ export class ChatHub extends Context.Service<
                 // provenance; only the workspace pointer + session reset.
                 yield* recycleConnection(workspaceId);
                 harnessByWorkspace.set(workspaceId, harnessId);
+                yield* setOverridesProfile(workspaceId, true);
                 yield* Effect.orDie(
                   historyStore.setWorkspaceSession({
                     harnessId,
@@ -3148,6 +3402,34 @@ export class ChatHub extends Context.Service<
                     tone: "info",
                   },
                 });
+                yield* emitWorkspaceConfigSnapshot(workspaceId);
+              });
+            }
+            case "workspace.resetToProfile": {
+              return Effect.gen(function* () {
+                const { workspaceId } = command;
+                const row = yield* Effect.orDie(
+                  historyStore.getWorkspaceRow(workspaceId)
+                );
+                if (row === null) {
+                  yield* broadcast({
+                    type: "server.error",
+                    workspaceId,
+                    message: `unknown workspace: ${workspaceId}`,
+                  });
+                  return;
+                }
+                if (activeTurns.has(workspaceId)) {
+                  yield* broadcast({
+                    type: "server.error",
+                    workspaceId,
+                    message:
+                      "reset to the Profile default once this workspace is idle",
+                  });
+                  return;
+                }
+                yield* setOverridesProfile(workspaceId, false);
+                yield* applyRoleConfig(workspaceId, roleForWorkspace(row));
                 yield* emitWorkspaceConfigSnapshot(workspaceId);
               });
             }
@@ -3270,7 +3552,19 @@ export class ChatHub extends Context.Service<
           handleCommand,
           getMissionRow: (workspaceId: string) =>
             Effect.orDie(historyStore.getWorkspaceRow(workspaceId)),
-          harnessAvailability: () => harnesses.availability(),
+          harnessAvailability: settings.harnessAvailability,
+          settingsProfiles: settings.settingsProfiles,
+          createProfile: (input) =>
+            Effect.orDie(historyStore.createProfile(input)),
+          updateProfile: (input) =>
+            Effect.orDie(historyStore.updateProfile(input)),
+          deleteProfile: (profileId) =>
+            Effect.orDie(historyStore.deleteProfile(profileId)),
+          setActiveProfile: (profileId) =>
+            Effect.orDie(historyStore.setActiveProfileId(profileId)),
+          setHarnessBinaryPath: settings.setHarnessBinaryPath,
+          discoverHarness: settings.discoverHarness,
+          applyPlanProfileDefaults: settings.applyPlanProfileDefaults,
           missionAction,
           missionTools,
         };

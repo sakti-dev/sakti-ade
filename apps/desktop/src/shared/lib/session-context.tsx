@@ -7,10 +7,12 @@ import {
   setActiveProjectId,
 } from "~/domains/project/stores/project-store";
 import {
-  MEMORY_MODES,
-  memoryMode,
   activeProfileId,
   setActiveProfileId,
+} from "~/domains/settings/stores/profiles-store";
+import {
+  MEMORY_MODES,
+  memoryMode,
   setMemoryMode,
 } from "~/domains/settings/stores/settings-store";
 import type { MemoryMode } from "~/domains/settings/stores/settings-store";

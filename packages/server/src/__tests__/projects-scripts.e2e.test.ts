@@ -211,6 +211,7 @@ describe("projects HTTP CRUD", () => {
           id: "my-app:plan",
           kind: "plan",
           name: "Plan",
+          overridesProfile: false,
           pendingApproval: null,
           phase: "done",
           projectId: "my-app",

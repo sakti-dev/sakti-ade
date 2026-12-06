@@ -13,8 +13,23 @@ import {
   TbOutlineAlertTriangle,
   TbOutlineShieldExclamation,
 } from "solid-icons/tb";
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  onSettled,
+  Show,
+} from "solid-js";
 
+import {
+  activeProfile,
+  activeProfileId,
+  profileList,
+  refreshHarnessCatalog as refreshProfileCatalog,
+  refreshProfiles,
+  selectActiveProfile,
+} from "~/domains/settings/stores/profiles-store";
 import { MissionActions } from "~/domains/workspace/components/mission-actions";
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import { cn } from "~/shared/lib/cn";
@@ -29,9 +44,11 @@ import {
   getDraft,
   harnesses,
   isActiveTurnStatus,
+  overridesProfile,
   permissionMode,
   type PermissionMode,
   promptSteers,
+  resetToProfile,
   queuedPrompts,
   removeQueuedMessage,
   replyPermission,
@@ -318,6 +335,92 @@ const steerAction = (
   };
 };
 
+/**
+ * Active **Profile** pill beside Harness · Model · Thinking. The role matrix
+ * itself lives in `#/settings`; the composer only switches Profiles and can
+ * drop a workspace back to the Profile default once it has been overridden.
+ */
+const ProfileChip = () => {
+  const [open, setOpen] = createSignal(false);
+
+  const label = () =>
+    activeProfile()?.name ?? profileList()[0]?.name ?? "Profile";
+
+  return (
+    <div class="flex items-center gap-1">
+      <Popover open={open()}>
+        <button
+          aria-expanded={open() ? "true" : "false"}
+          aria-label="Select profile"
+          class={cn(
+            "inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors",
+            "text-muted-foreground hover:bg-accent hover:text-foreground"
+          )}
+          data-profile-id={activeProfileId()}
+          onClick={() => setOpen((prev) => !prev)}
+          title={`Profile · ${label()}`}
+          type="button"
+        >
+          <span class="max-w-[110px] truncate">{label()}</span>
+          <FiChevronDown size={11} />
+        </button>
+        <PopoverContent
+          class="absolute right-0 bottom-[calc(100%+6px)] z-30 w-52 p-1.5"
+          open={open()}
+          side="top"
+        >
+          <div class="text-muted-foreground px-2 py-1 text-[10.5px] font-medium tracking-wider uppercase">
+            Profile
+          </div>
+          <div class="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
+            <For each={profileList()}>
+              {(profile) => {
+                const isSelected = () => profile.id === activeProfileId();
+                return (
+                  <button
+                    aria-label={profile.name}
+                    class={cn(
+                      "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left text-[11.5px] transition-colors",
+                      isSelected()
+                        ? "border-muted-foreground/50 bg-accent text-foreground"
+                        : "text-muted-foreground hover:bg-accent hover:text-foreground border-transparent"
+                    )}
+                    data-testid={`profile-option-${profile.id}`}
+                    onClick={() => {
+                      void selectActiveProfile(profile.id);
+                      setOpen(false);
+                    }}
+                    type="button"
+                  >
+                    <span class="truncate">{profile.name}</span>
+                    <Show when={isSelected()}>
+                      <span aria-hidden="true" class="text-primary shrink-0">
+                        <FiCheck size={13} />
+                      </span>
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </PopoverContent>
+      </Popover>
+      <Show when={overridesProfile()}>
+        <button
+          aria-label="Reset to Profile default"
+          class="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[26px] cursor-pointer items-center rounded-md px-1.5 text-[10.5px] font-medium transition-colors"
+          data-testid="reset-to-profile"
+          onClick={resetToProfile}
+          title="Reset to Profile default"
+          type="button"
+        >
+          Reset
+        </button>
+      </Show>
+    </div>
+  );
+};
+
 const HarnessSelector = () => {
   const [open, setOpen] = createSignal(false);
 
@@ -341,7 +444,9 @@ const HarnessSelector = () => {
     return {
       available: true,
       binaryPath: null,
+      binaryPathOverride: null,
       command: harnessId,
+      configOptions: [],
       id: harnessId,
       label: HARNESS_LABELS[harnessId] ?? harnessId,
       promptSteers: promptSteers(),
@@ -586,6 +691,13 @@ const QueuedPrompts = (props: { onEdit: (text: string) => void }) => (
 const Composer = () => {
   const [draft, setDraft] = createSignal(getDraft(activeContextKey()));
 
+  // The pill and the role pickers read the SQLite-backed catalog; both calls
+  // degrade to the cached store state when the runtime is offline.
+  onSettled(() => {
+    void refreshProfiles();
+    void refreshProfileCatalog();
+  });
+
   const updateDraft = (value: string): void => {
     setDraft(value);
     persistDraft(activeContextKey(), value);
@@ -649,6 +761,7 @@ const Composer = () => {
             <PermissionSelector />
           </div>
           <div class="flex items-center gap-1.5">
+            <ProfileChip />
             <HarnessSelector />
             <ModelSelector />
             <ThinkingSelector />

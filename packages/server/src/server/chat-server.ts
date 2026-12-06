@@ -10,11 +10,20 @@ import type { HttpServerError, ServeError } from "effect/http/HttpServerError";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SocketError } from "effect/socket/Socket";
 
-import { HistoryError, HistoryStore } from "../history/history-store.ts";
+import {
+  HistoryError,
+  HistoryStore,
+  planWorkspaceId,
+} from "../history/history-store.ts";
 import { ChatHub } from "../hub/chat-hub.ts";
 import { handleMcpMessage, toMcpHttpResponse } from "../mcp/mcp-server.ts";
 import type { MissionError } from "../mission/mission-service.ts";
-import type { ClientCommand, MissionAction } from "../protocol.ts";
+import { normalizeProfileRoles } from "../profiles/profile-roles.ts";
+import type {
+  ClientCommand,
+  MissionAction,
+  ProfileRoles,
+} from "../protocol.ts";
 import { isClientCommand } from "../protocol.ts";
 import { ScriptRunner, ScriptRunnerError } from "../scripts/script-runner.ts";
 import { inspectOnboarding } from "../workspace/onboarding.ts";
@@ -148,6 +157,32 @@ const parseProjectBody = (
   };
 };
 
+/** Profile create/update body: a trimmed name and/or a role matrix. */
+const parseProfileBody = (
+  body: unknown
+): { readonly name?: string; readonly roles?: ProfileRoles } | null => {
+  if (typeof body !== "object" || body === null) {
+    return null;
+  }
+  const rawName = (body as { name?: unknown }).name;
+  const rawRoles = (body as { roles?: unknown }).roles;
+  const name =
+    typeof rawName === "string" && rawName.trim().length > 0
+      ? rawName.trim()
+      : undefined;
+  const roles =
+    typeof rawRoles === "object" && rawRoles !== null
+      ? normalizeProfileRoles(rawRoles)
+      : undefined;
+  if (name === undefined && roles === undefined) {
+    return null;
+  }
+  return {
+    ...(name === undefined ? {} : { name }),
+    ...(roles === undefined ? {} : { roles }),
+  };
+};
+
 const scriptRunnerErrorStatus = (
   error: ScriptRunnerError | HistoryError
 ): number => {
@@ -185,6 +220,152 @@ const parseHistoryQuery = (
       : DEFAULT_HISTORY_LIMIT,
   };
 };
+
+/**
+ * `#/settings` HTTP surface: Profile CRUD + the active Profile, per-harness
+ * binary overrides, **Refresh Models** discovery, and the harness catalog
+ * (`GET /harnesses`). Returns `null` when the path belongs to another route.
+ */
+const handleSettingsRoutes = (
+  request: HttpServerRequest.HttpServerRequest,
+  url: URL
+): Effect.Effect<
+  HttpServerResponse.HttpServerResponse | null,
+  never,
+  ChatHub | ChildProcessSpawner.ChildProcessSpawner
+> =>
+  Effect.gen(function* () {
+    // **Refresh Models**: `initialize` + ephemeral `session/new` in a scratch
+    // dir, cached in `harness_settings.catalog_json` and returned.
+    const harnessDiscoverMatch = /^\/harnesses\/([^/]+)\/discover$/u.exec(
+      url.pathname
+    );
+    if (harnessDiscoverMatch !== null && request.method === "POST") {
+      const hub = yield* ChatHub;
+      const harnessId = decodeURIComponent(harnessDiscoverMatch[1] ?? "");
+      const configOptions = yield* hub.discoverHarness(harnessId);
+      return HttpServerResponse.jsonUnsafe({
+        configOptions,
+        harnessId,
+      }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+    }
+
+    // User binary override: persisted in SQLite and pushed into the registry
+    // so the next launch re-resolves candidates against it.
+    const harnessBinaryPathMatch = /^\/harnesses\/([^/]+)\/binary-path$/u.exec(
+      url.pathname
+    );
+    if (harnessBinaryPathMatch !== null && request.method === "PUT") {
+      const hub = yield* ChatHub;
+      const harnessId = decodeURIComponent(harnessBinaryPathMatch[1] ?? "");
+      const body = yield* request.json.pipe(
+        Effect.catch(() => Effect.succeed(undefined))
+      );
+      const rawPath = (body as { binaryPath?: unknown } | undefined)
+        ?.binaryPath;
+      if (
+        rawPath !== null &&
+        rawPath !== undefined &&
+        typeof rawPath !== "string"
+      ) {
+        return errorResponse("binaryPath must be a string or null", 400);
+      }
+      const binaryPath =
+        typeof rawPath === "string" && rawPath.trim().length > 0
+          ? rawPath.trim()
+          : null;
+      const harnesses = yield* hub.setHarnessBinaryPath(harnessId, binaryPath);
+      return HttpServerResponse.jsonUnsafe({ harnesses }).pipe(
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+      );
+    }
+
+    // Profiles + the active Profile (`#/settings` Profiles tab).
+    if (url.pathname === "/settings/profiles") {
+      const hub = yield* ChatHub;
+      if (request.method === "GET") {
+        return HttpServerResponse.jsonUnsafe(
+          yield* hub.settingsProfiles()
+        ).pipe(
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        );
+      }
+      if (request.method === "POST") {
+        const body = yield* request.json.pipe(
+          Effect.catch(() => Effect.succeed(undefined))
+        );
+        const input = parseProfileBody(body);
+        if (input === null) {
+          return errorResponse("a Profile needs a name and a role matrix", 400);
+        }
+        const profile = yield* hub.createProfile({
+          name: input.name ?? "Profile",
+          roles: input.roles ?? normalizeProfileRoles({}),
+        });
+        return HttpServerResponse.jsonUnsafe({ profile }, { status: 201 }).pipe(
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        );
+      }
+    }
+
+    const profileMatch = /^\/settings\/profiles\/([^/]+)$/u.exec(url.pathname);
+    if (profileMatch !== null) {
+      const hub = yield* ChatHub;
+      const profileId = decodeURIComponent(profileMatch[1] ?? "");
+      if (request.method === "PUT") {
+        const body = yield* request.json.pipe(
+          Effect.catch(() => Effect.succeed(undefined))
+        );
+        const input = parseProfileBody(body);
+        if (input === null) {
+          return errorResponse("nothing to update", 400);
+        }
+        const profile = yield* hub.updateProfile({
+          profileId,
+          ...(input.name === undefined ? {} : { name: input.name }),
+          ...(input.roles === undefined ? {} : { roles: input.roles }),
+        });
+        if (profile === null) {
+          return notFoundResponse(`unknown profile: ${profileId}`);
+        }
+        return HttpServerResponse.jsonUnsafe({ profile }).pipe(
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        );
+      }
+      if (request.method === "DELETE") {
+        const deleted = yield* hub.deleteProfile(profileId);
+        if (!deleted) {
+          return notFoundResponse(`unknown profile: ${profileId}`);
+        }
+        return HttpServerResponse.empty({ status: 204 }).pipe(
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        );
+      }
+    }
+
+    if (
+      url.pathname === "/settings/active-profile" &&
+      request.method === "POST"
+    ) {
+      const hub = yield* ChatHub;
+      const body = yield* request.json.pipe(
+        Effect.catch(() => Effect.succeed(undefined))
+      );
+      const profileId = (body as { profileId?: unknown } | undefined)
+        ?.profileId;
+      if (typeof profileId !== "string" || profileId.length === 0) {
+        return errorResponse("profileId is required", 400);
+      }
+      const applied = yield* hub.setActiveProfile(profileId);
+      if (!applied) {
+        return notFoundResponse(`unknown profile: ${profileId}`);
+      }
+      return HttpServerResponse.jsonUnsafe(yield* hub.settingsProfiles()).pipe(
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+      );
+    }
+    return null;
+  });
 
 export const handleHttpRequest = (
   options: ChatServerOptions
@@ -296,9 +477,17 @@ export const handleHttpRequest = (
     // (`promptSteers`) and the `agy --login` recovery hint.
     if (url.pathname === "/harnesses" && request.method === "GET") {
       const hub = yield* ChatHub;
-      return HttpServerResponse.jsonUnsafe({
-        harnesses: hub.harnessAvailability(),
-      }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+      const harnesses = yield* hub.harnessAvailability();
+      return HttpServerResponse.jsonUnsafe({ harnesses }).pipe(
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+      );
+    }
+
+    // Profiles, app settings, per-harness settings, and model discovery all
+    // live behind `#/settings`; handled in one place to keep this router flat.
+    const settingsResponse = yield* handleSettingsRoutes(request, url);
+    if (settingsResponse !== null) {
+      return settingsResponse;
     }
 
     if (url.pathname === "/ws") {
@@ -354,6 +543,9 @@ export const handleHttpRequest = (
         );
       }
       const project = yield* historyStore.createProject(input);
+      // A fresh Plan workspace follows the active Profile's `plan` role.
+      const hub = yield* ChatHub;
+      yield* hub.applyPlanProfileDefaults(planWorkspaceId(project.id));
       return HttpServerResponse.jsonUnsafe({ project }, { status: 201 }).pipe(
         HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
       );

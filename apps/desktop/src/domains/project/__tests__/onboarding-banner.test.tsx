@@ -49,6 +49,7 @@ describe(OnboardingBanner, () => {
         kind: "plan",
         baseBranch: null,
         goal: null,
+        overridesProfile: false,
         pendingApproval: null,
         phase: "done",
         reviewRound: 0,

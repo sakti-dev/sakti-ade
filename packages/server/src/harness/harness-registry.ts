@@ -81,6 +81,14 @@ export interface HarnessRegistry {
   readonly dialect: (harnessId: string | null | undefined) => AcpDialect;
   readonly launch: (request: HarnessLaunchRequest) => HarnessResolvedLaunch;
   readonly availability: () => readonly HarnessAvailabilityDto[];
+  /**
+   * Replaces the per-harness binary overrides (Settings `PUT
+   * /harnesses/:id/binary-path`) and re-resolves candidates, dropping cached
+   * `initialize` probes so the next launch re-probes the new path.
+   */
+  readonly refreshBinaryOverrides: (
+    overrides: Partial<Record<AcpHarnessId, string>>
+  ) => void;
 }
 
 /**
@@ -296,6 +304,9 @@ export const createHarnessRegistry = (
     scriptPath !== undefined && isHarnessScriptPath(scriptPath);
   const probe = options.probe ?? probeHarnessInitialize;
   const defaultHarnessId = options.defaultHarnessId ?? "vibe-acp";
+  // Mutable so Settings can repoint a harness at a user-supplied binary
+  // without rebuilding the layer (and losing warm workspace connections).
+  let binaryOverrides = options.binaryOverrides;
 
   const descriptorFor = (harnessId: AcpHarnessId): HarnessDescriptor => {
     const dialect = dialectForHarnessId(harnessId);
@@ -324,9 +335,9 @@ export const createHarnessRegistry = (
         binary,
         candidates: harnessBinaryCandidates(binary, {
           environment,
-          ...(options.binaryOverrides?.["vibe-acp"] === undefined
+          ...(binaryOverrides?.["vibe-acp"] === undefined
             ? {}
-            : { override: options.binaryOverrides["vibe-acp"] }),
+            : { override: binaryOverrides["vibe-acp"] }),
           ...(options.homeDir === undefined
             ? {}
             : { homeDir: options.homeDir }),
@@ -343,9 +354,9 @@ export const createHarnessRegistry = (
       binary,
       candidates: harnessBinaryCandidates(binary, {
         environment,
-        ...(options.binaryOverrides?.antigravity === undefined
+        ...(binaryOverrides?.antigravity === undefined
           ? {}
-          : { override: options.binaryOverrides.antigravity }),
+          : { override: binaryOverrides.antigravity }),
         ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
       }),
       dialect,
@@ -357,9 +368,18 @@ export const createHarnessRegistry = (
     };
   };
 
-  const descriptors = new Map<AcpHarnessId, HarnessDescriptor>(
-    ACP_HARNESS_IDS.map((id) => [id, descriptorFor(id)])
-  );
+  const buildDescriptors = (): Map<AcpHarnessId, HarnessDescriptor> =>
+    new Map(ACP_HARNESS_IDS.map((id) => [id, descriptorFor(id)]));
+
+  let descriptors = buildDescriptors();
+
+  const refreshBinaryOverrides = (
+    overrides: Partial<Record<AcpHarnessId, string>>
+  ): void => {
+    binaryOverrides = overrides;
+    descriptors = buildDescriptors();
+    probes.clear();
+  };
 
   const normalize = (harnessId: string | null | undefined): AcpHarnessId =>
     isAcpHarnessId(harnessId) ? harnessId : defaultHarnessId;
@@ -487,6 +507,8 @@ export const createHarnessRegistry = (
         available: resolved.result.ok,
         binaryPath: resolved.result.ok ? resolved.binaryPath : null,
         command: current.displayCommand,
+        // Availability is registry-only; the hub merges the cached catalog.
+        configOptions: [],
         id: current.id,
         label: current.label,
         promptSteers: current.dialect.promptSteers,
@@ -504,6 +526,7 @@ export const createHarnessRegistry = (
   return {
     availability,
     defaultHarnessId,
+    refreshBinaryOverrides,
     descriptor,
     dialect: (harnessId) => descriptor(harnessId).dialect,
     ids: ACP_HARNESS_IDS,

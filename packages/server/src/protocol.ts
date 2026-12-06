@@ -88,6 +88,16 @@ export interface WorkspaceSetHarnessCommand {
   readonly harnessId: string;
 }
 
+/**
+ * Drops a workspace's local composer overrides and re-applies the active
+ * Profile's config for its current role (`plan` | `specify` | `build` |
+ * `review`), clearing `workspaces.overrides_profile`.
+ */
+export interface WorkspaceResetToProfileCommand {
+  readonly type: "workspace.resetToProfile";
+  readonly workspaceId: string;
+}
+
 /** One inline question field surfaced by `elicitation/create` forms. */
 export interface QuestionFieldDto {
   readonly name: string;
@@ -145,6 +155,7 @@ export type ClientCommand =
   | WorkspaceSubscribeCommand
   | WorkspaceSetConfigCommand
   | WorkspaceSetHarnessCommand
+  | WorkspaceResetToProfileCommand
   | WorkspaceResumeCommand
   | MissionActionCommand
   | PermissionReplyCommand;
@@ -339,6 +350,11 @@ export interface WorkspaceConfigEvent {
   readonly harnessId: string;
   /** True when `chat.steer` dispatches a concurrent prompt (**Steer**). */
   readonly promptSteers: boolean;
+  /**
+   * True when this workspace pinned its own Harness/Model/Thinking instead of
+   * following the active Profile's role config (`workspaces.overrides_profile`).
+   */
+  readonly overridesProfile: boolean;
 }
 
 /** One registered ACP harness plus its live availability/auth state. */
@@ -354,6 +370,13 @@ export interface HarnessAvailabilityDto {
   readonly signInRequired: boolean;
   /** Why a harness is unavailable (no executable, failed preflight). */
   readonly reason?: string;
+  /**
+   * Last discovered `configOptions` catalog (passive session cache or
+   * **Refresh Models**). Empty until the harness answered `session/new`.
+   */
+  readonly configOptions: readonly ConfigOptionDto[];
+  /** User binary override persisted in `harness_settings.binary_path`. */
+  readonly binaryPathOverride?: string | null;
 }
 
 /** Coalesced ACP `usage_update`: `null` means unknown (never a 0 reset). */
@@ -513,11 +536,60 @@ export interface WorkspaceRowDto {
   readonly specSummary: string | null;
   readonly reviewRound: number;
   readonly pendingApproval: MissionApprovalDto | null;
+  /** True when the workspace pinned custom Harness/Model/Thinking settings. */
+  readonly overridesProfile: boolean;
 }
 
 export type ProjectWithWorkspacesDto = ProjectDto & {
   readonly workspaces: readonly WorkspaceRowDto[];
 };
+
+/**
+ * One role slot of a **Profile**: the harness it runs on plus the model and
+ * thinking level it pins. `null` model/thinking means the harness default.
+ */
+export interface ProfileRoleConfig {
+  readonly harnessId: string;
+  readonly modelId: string | null;
+  readonly thinkingLevel: string | null;
+}
+
+/**
+ * The four roles a **Profile** assigns. `specify` is nullable: an unset
+ * `specify` inherits the Profile's `plan` config.
+ */
+export interface ProfileRoles {
+  readonly plan: ProfileRoleConfig;
+  readonly specify: ProfileRoleConfig | null;
+  readonly build: ProfileRoleConfig;
+  readonly review: ProfileRoleConfig;
+}
+
+export type ProfileRoleId = "plan" | "specify" | "build" | "review";
+
+/** Named, SQLite-persisted set of per-role harness/model/thinking choices. */
+export interface ProfileDto {
+  readonly id: string;
+  readonly name: string;
+  readonly isBuiltin: boolean;
+  readonly roles: ProfileRoles;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+/** `GET /settings/profiles`: every Profile plus the active one. */
+export interface SettingsProfilesDto {
+  readonly activeProfileId: string;
+  readonly profiles: readonly ProfileDto[];
+}
+
+/** Cached per-harness settings row (`harness_settings`). */
+export interface HarnessSettingsDto {
+  readonly harnessId: string;
+  readonly binaryPath: string | null;
+  readonly configOptions: readonly ConfigOptionDto[];
+  readonly updatedAt: string | null;
+}
 
 /** One named entry declared in a workspace's `.sakti/scripts.json`. */
 export interface ScriptLaunchDto {
@@ -583,6 +655,7 @@ export const isClientCommand = (value: unknown): value is ClientCommand => {
     type === "workspace.subscribe" ||
     type === "workspace.setConfig" ||
     type === "workspace.setHarness" ||
+    type === "workspace.resetToProfile" ||
     type === "workspace.resume" ||
     type === "mission.action" ||
     type === "permission.reply"

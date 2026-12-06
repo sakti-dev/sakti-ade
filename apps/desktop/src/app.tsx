@@ -19,6 +19,7 @@ const appLogger = createLogger({ domain: "UI", module: "app" });
 import { Inspector } from "./domains/inspector/components/inspector";
 import { ProjectDock } from "./domains/project/components/project-dock";
 import { SettingsButton } from "./domains/settings/components/settings-button";
+import { SettingsPage } from "./domains/settings/components/settings-page";
 import { TabContent } from "./domains/tabs/components/tab-content";
 import { WorkspaceTabs } from "./domains/tabs/components/workspace-tabs";
 import { ArchivedMissions } from "./domains/workspace/components/archived-missions";
@@ -124,10 +125,21 @@ const Home = () => (
   </div>
 );
 
+/** The workspace shell: header + sidebars wrapping the routed tab content. */
+const WorkspaceShell = () => (
+  <Layout>
+    <Home />
+  </Layout>
+);
+
 const routes = defineRoutes([
   {
     path: "/",
-    component: Home,
+    component: WorkspaceShell,
+  },
+  {
+    path: "/settings",
+    component: SettingsPage,
   },
 ]);
 
@@ -177,9 +189,7 @@ export const App = () => {
         token={runtime?.token}
         wsClient={wsClient}
       >
-        <Layout>
-          <Router />
-        </Layout>
+        <Router />
         <TopRightQueues
           onOpenMission={(workspaceId) => {
             void switchWorkspace(workspaceId);

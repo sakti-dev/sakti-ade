@@ -44,6 +44,17 @@ export {
   HistoryStore,
   planWorkspaceId,
 } from "./history/history-store.ts";
+export {
+  DEFAULT_PROFILE_ID,
+  DEFAULT_PROFILE_SEEDS,
+  isProfileRoleId,
+  normalizeProfileRoles,
+  resolveProfileRole,
+  roleForWorkspace,
+} from "./profiles/profile-roles.ts";
+export type { ProfileSeed } from "./profiles/profile-roles.ts";
+export { discoverHarnessConfigOptions } from "./harness/harness-discovery.ts";
+export type { DiscoverHarnessInput } from "./harness/harness-discovery.ts";
 export type {
   WorkspaceConfigPrefs,
   WorkspaceLocation,

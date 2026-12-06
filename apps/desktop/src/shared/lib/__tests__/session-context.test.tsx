@@ -9,8 +9,10 @@ import {
 } from "~/domains/project/stores/project-store";
 import {
   activeProfileId,
-  memoryMode,
   setActiveProfileId,
+} from "~/domains/settings/stores/profiles-store";
+import {
+  memoryMode,
   setMemoryMode,
 } from "~/domains/settings/stores/settings-store";
 import {

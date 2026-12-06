@@ -18,6 +18,7 @@ const planRow = (
   kind: "plan",
   baseBranch: null,
   goal: null,
+  overridesProfile: false,
   pendingApproval: null,
   phase: "done",
   reviewRound: 0,
@@ -63,6 +64,7 @@ describe(App, () => {
 
   afterEach(() => {
     setMemoryMode("standard");
+    window.location.hash = "";
     flush();
   });
 
@@ -134,7 +136,7 @@ describe(App, () => {
     expect(saktiBtn.getAttribute("aria-pressed")).toBe("false");
   });
 
-  it("reflects the global memory mode in the Inspector Context view", async () => {
+  it("keeps the Inspector Context on Standard Memory", async () => {
     render(() => <App />);
 
     await fireEvent.click(
@@ -144,14 +146,41 @@ describe(App, () => {
     );
     const context = screen.getByLabelText("Context");
     expect(within(context).getByLabelText("Standard Memory")).toBeTruthy();
+    expect(within(context).queryByLabelText("Observational Memory")).toBeNull();
+  });
+
+  it("navigates the top-right settings gear to the #/settings page and back", async () => {
+    render(() => <App />);
 
     await fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    await fireEvent.click(
-      screen.getByRole("radio", { name: "Observational Memory" })
-    );
+    flush();
 
-    expect(within(context).getByLabelText("Observational Memory")).toBeTruthy();
-    expect(within(context).getByText("OBSERVATIONS")).toBeTruthy();
+    // Dedicated page, not the old 240px popover.
+    expect(screen.getByRole("tab", { name: "General" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Profiles" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Harnesses" })).toBeTruthy();
+    expect(window.location.hash).toBe("#/settings");
+
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Back to Workspace" })
+    );
+    flush();
+    expect(screen.getByRole("log", { name: "Chat" })).toBeTruthy();
+    expect(window.location.hash).toBe("#/");
+  });
+
+  it("returns to the workspace from #/settings on Escape", async () => {
+    render(() => <App />);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    flush();
+    expect(screen.getByRole("tab", { name: "Profiles" })).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    flush();
+
+    expect(screen.getByRole("log", { name: "Chat" })).toBeTruthy();
+    expect(window.location.hash).toBe("#/");
   });
 
   it("renders TopRightQueues and ActivePermissionBanner when a permission is enqueued after mount", async () => {

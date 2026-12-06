@@ -107,6 +107,7 @@ const configEvent = (
   workspaceId: SCOPE,
   configOptions,
   harnessId: "vibe-acp",
+  overridesProfile: false,
   promptSteers: false,
   selected,
 });
@@ -452,6 +453,7 @@ describe("live composer config selectors, usage, and compact dividers", () => {
       workspaceId: "other-ws",
       configOptions: [],
       harnessId: "antigravity",
+      overridesProfile: false,
       promptSteers: true,
       selected: {},
     });

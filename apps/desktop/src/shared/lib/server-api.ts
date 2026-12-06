@@ -1,9 +1,13 @@
 import type {
+  ConfigOptionDto,
   HarnessAvailabilityDto,
   MissionConflictDto,
   OnboardingStatusDto,
+  ProfileDto,
+  ProfileRoles,
   ProjectWithWorkspacesDto,
   ScriptStateDto,
+  SettingsProfilesDto,
   WorkspaceRowDto,
   WorkspaceScriptsDto,
 } from "@sakti-code/server";
@@ -75,7 +79,10 @@ const request = async <T>(
   }
 };
 
-/** Registered ACP harnesses plus availability/auth (`GET /harnesses`). */
+/**
+ * Registered ACP harnesses plus availability/auth and the cached model
+ * catalog (`GET /harnesses`).
+ */
 export const fetchHarnesses = async (): Promise<
   readonly HarnessAvailabilityDto[] | null
 > => {
@@ -83,6 +90,83 @@ export const fetchHarnesses = async (): Promise<
     "/harnesses"
   );
   return result?.body?.harnesses ?? null;
+};
+
+/** `POST /harnesses/:id/discover` (**Refresh Models**). */
+export const discoverHarnessModels = async (
+  harnessId: string
+): Promise<readonly ConfigOptionDto[] | null> => {
+  const result = await request<{ configOptions: ConfigOptionDto[] }>(
+    `/harnesses/${encodeURIComponent(harnessId)}/discover`,
+    { method: "POST" }
+  );
+  return result?.body?.configOptions ?? null;
+};
+
+/** `PUT /harnesses/:id/binary-path`: persists the user override. */
+export const setHarnessBinaryPathRequest = async (
+  harnessId: string,
+  binaryPath: string | null
+): Promise<readonly HarnessAvailabilityDto[] | null> => {
+  const result = await request<{ harnesses: HarnessAvailabilityDto[] }>(
+    `/harnesses/${encodeURIComponent(harnessId)}/binary-path`,
+    {
+      body: JSON.stringify({ binaryPath }),
+      method: "PUT",
+    }
+  );
+  return result?.body?.harnesses ?? null;
+};
+
+/** `GET /settings/profiles`: every Profile plus the active one. */
+export const fetchProfiles = async (): Promise<SettingsProfilesDto | null> => {
+  const result = await request<SettingsProfilesDto>("/settings/profiles");
+  return result?.body ?? null;
+};
+
+export const createProfileRequest = async (input: {
+  readonly name: string;
+  readonly roles: ProfileRoles;
+}): Promise<ProfileDto | null> => {
+  const result = await request<{ profile: ProfileDto }>("/settings/profiles", {
+    body: JSON.stringify(input),
+    method: "POST",
+  });
+  return result?.body?.profile ?? null;
+};
+
+export const updateProfileRequest = async (
+  profileId: string,
+  input: {
+    readonly name?: string;
+    readonly roles?: ProfileRoles;
+  }
+): Promise<ProfileDto | null> => {
+  const result = await request<{ profile: ProfileDto }>(
+    `/settings/profiles/${encodeURIComponent(profileId)}`,
+    { body: JSON.stringify(input), method: "PUT" }
+  );
+  return result?.body?.profile ?? null;
+};
+
+export const deleteProfileRequest = async (
+  profileId: string
+): Promise<boolean> => {
+  const result = await request(
+    `/settings/profiles/${encodeURIComponent(profileId)}`,
+    { method: "DELETE" }
+  );
+  return result?.status === 204;
+};
+
+export const setActiveProfileRequest = async (
+  profileId: string
+): Promise<SettingsProfilesDto | null> => {
+  const result = await request<SettingsProfilesDto>(
+    "/settings/active-profile",
+    { body: JSON.stringify({ profileId }), method: "POST" }
+  );
+  return result?.body ?? null;
 };
 
 export const fetchProjects = async (): Promise<

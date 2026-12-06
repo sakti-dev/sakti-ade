@@ -4,7 +4,16 @@ import { DatabaseSync } from "node:sqlite";
 
 import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 
+import {
+  DEFAULT_PROFILE_ID,
+  DEFAULT_PROFILE_SEEDS,
+} from "../profiles/profile-roles.ts";
+
 export type Db = NodeSQLiteDatabase;
+
+/** SQL string literal with single quotes doubled for seed statements. */
+const sqlLiteral = (value: string): string =>
+  `'${value.replaceAll("'", "''")}'`;
 
 interface Migration {
   readonly id: number;
@@ -174,6 +183,45 @@ const MIGRATIONS: readonly Migration[] = [
         binary_path TEXT,
         updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
       )`,
+    ],
+  },
+  {
+    id: 7,
+    name: "profiles-settings-and-profile-overrides",
+    statements: [
+      // Named per-role Profiles (`plan` / `specify` / `build` / `review`).
+      // `roles_json` stores `{ harnessId, modelId, thinkingLevel }` per role;
+      // a null `specify` inherits `plan`, and null model/thinking mean
+      // "harness default" so nothing fakes a model label before discovery.
+      `CREATE TABLE IF NOT EXISTS profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        is_builtin INTEGER NOT NULL DEFAULT 0,
+        roles_json TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      // Tiny JSON key/value store for app-wide settings (`active_profile_id`).
+      `CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      // Cached live ACP `configOptions` per harness, written passively
+      // whenever a session opens and refreshed by **Refresh Models**.
+      "ALTER TABLE harness_settings ADD COLUMN catalog_json TEXT",
+      // True when a workspace pinned its own Harness/Model/Thinking instead of
+      // following the active Profile's role config.
+      "ALTER TABLE workspaces ADD COLUMN overrides_profile INTEGER NOT NULL DEFAULT 0",
+      ...DEFAULT_PROFILE_SEEDS.map(
+        (seed) =>
+          `INSERT INTO profiles (id, name, is_builtin, roles_json)
+           VALUES (${sqlLiteral(seed.id)}, ${sqlLiteral(seed.name)}, 1, ${sqlLiteral(JSON.stringify(seed.roles))})
+           ON CONFLICT(id) DO NOTHING`
+      ),
+      `INSERT INTO app_settings (key, value)
+       VALUES ('active_profile_id', ${sqlLiteral(JSON.stringify(DEFAULT_PROFILE_ID))})
+       ON CONFLICT(key) DO NOTHING`,
     ],
   },
 ];

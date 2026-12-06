@@ -15,16 +15,21 @@ import {
 import type {
   BlockDto,
   BlockPayload,
+  ConfigOptionDto,
+  HarnessSettingsDto,
   InterruptedWorkspaceDto,
   PermissionMode,
   MissionApprovalDto,
   MissionPhase,
+  ProfileDto,
+  ProfileRoles,
   ProjectDto,
   ProjectWithWorkspacesDto,
   QueuedMessageDto,
   TurnSummaryDto,
   WorkspaceRowDto,
 } from "../protocol.ts";
+import { createProfileStore } from "./profiles-store.ts";
 
 const runTx = <T>(sqlite: { exec: (sql: string) => void }, fn: () => T): T => {
   sqlite.exec("BEGIN");
@@ -142,6 +147,11 @@ export interface MissionRowCreate {
   readonly workspaceId: string;
   /** Harness assigned by `create_mission({ harnessId })`; defaults to vibe-acp. */
   readonly harnessId?: string | undefined;
+  /** Profile role defaults applied to the new Mission (`null` = harness default). */
+  readonly modelId?: string | null | undefined;
+  readonly thinkingLevel?: string | null | undefined;
+  /** True when `create_mission({ harnessId })` pinned the harness explicitly. */
+  readonly overridesProfile?: boolean | undefined;
   readonly projectId: string;
   readonly name: string;
   readonly branch: string;
@@ -339,6 +349,75 @@ export class HistoryStore extends Context.Service<
     readonly getProjectById: (
       projectId: string
     ) => Effect.Effect<ProjectWithWorkspacesDto | null, HistoryError>;
+    /** Every Profile, built-ins first, ordered by creation. */
+    readonly listProfiles: () => Effect.Effect<
+      readonly ProfileDto[],
+      HistoryError
+    >;
+    /** One Profile by id; null when the id is unknown. */
+    readonly getProfile: (
+      profileId: string
+    ) => Effect.Effect<ProfileDto | null, HistoryError>;
+    /** The Profile named by `app_settings.active_profile_id`. */
+    readonly getActiveProfile: () => Effect.Effect<
+      ProfileDto | null,
+      HistoryError
+    >;
+    /** Persists the active Profile; false when the id is unknown. */
+    readonly setActiveProfileId: (
+      profileId: string
+    ) => Effect.Effect<boolean, HistoryError>;
+    readonly createProfile: (input: {
+      readonly name: string;
+      readonly roles: ProfileRoles;
+      readonly isBuiltin?: boolean | undefined;
+    }) => Effect.Effect<ProfileDto, HistoryError>;
+    /** Renames and/or re-writes the roles; null when the id is unknown. */
+    readonly updateProfile: (input: {
+      readonly profileId: string;
+      readonly name?: string | undefined;
+      readonly roles?: ProfileRoles | undefined;
+    }) => Effect.Effect<ProfileDto | null, HistoryError>;
+    /**
+     * Deletes a Profile and re-points `active_profile_id` when it was active.
+     * False when the id is unknown.
+     */
+    readonly deleteProfile: (
+      profileId: string
+    ) => Effect.Effect<boolean, HistoryError>;
+    /** Cached per-harness rows (`binary_path` + `catalog_json`). */
+    readonly harnessSettings: () => Effect.Effect<
+      readonly HarnessSettingsDto[],
+      HistoryError
+    >;
+    /** Upserts the user binary path override for one harness. */
+    readonly setHarnessBinaryPath: (input: {
+      readonly harnessId: string;
+      readonly binaryPath: string | null;
+    }) => Effect.Effect<void, HistoryError>;
+    /** Caches the live `configOptions` catalog discovered for one harness. */
+    readonly setHarnessCatalog: (input: {
+      readonly harnessId: string;
+      readonly configOptions: readonly ConfigOptionDto[];
+    }) => Effect.Effect<void, HistoryError>;
+    readonly getWorkspaceOverridesProfile: (
+      workspaceId: string
+    ) => Effect.Effect<boolean, HistoryError>;
+    readonly setWorkspaceOverridesProfile: (input: {
+      readonly workspaceId: string;
+      readonly overrides: boolean;
+    }) => Effect.Effect<void, HistoryError>;
+    /**
+     * Writes a workspace's role config (`harness_id` + model/thinking prefs)
+     * in one statement, used by Profile defaults, resets, and role handoffs.
+     * A null `harnessId` leaves the harness column untouched.
+     */
+    readonly setWorkspaceRoleConfig: (input: {
+      readonly workspaceId: string;
+      readonly harnessId: string | null;
+      readonly modelId: string | null;
+      readonly thinkingLevel: string | null;
+    }) => Effect.Effect<void, HistoryError>;
     readonly flush: Effect.Effect<void, HistoryError>;
   }
 >()("@sakti/HistoryStore") {
@@ -360,6 +439,7 @@ export class HistoryStore extends Context.Service<
             "UPDATE turns SET status = 'interrupted', completed_at = ? WHERE status = 'streaming'"
           )
           .run(nowIso());
+        const profileStore = createProfileStore(sqlite);
 
         // Buffered streaming rows, flushed to SQLite every ~250ms and
         // immediately on tool_call / permission / turn boundaries. Seqs are
@@ -1332,6 +1412,7 @@ export class HistoryStore extends Context.Service<
           specSummary: row.specSummary ?? null,
           reviewRound: row.reviewRound,
           pendingApproval: parseApproval(row.pendingApprovalJson),
+          overridesProfile: row.overridesProfile === 1,
         });
 
         const workspacesByProject = (): Map<string, WorkspaceRowDto[]> => {
@@ -1534,8 +1615,9 @@ export class HistoryStore extends Context.Service<
                 .prepare(
                   `INSERT INTO workspaces
                      (id, project_id, kind, name, branch, base_branch, worktree_path,
-                      status, phase, goal, harness_id, review_round, created_at, updated_at)
-                   VALUES (?, ?, 'mission', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+                      status, phase, goal, harness_id, model_id, thinking_level,
+                      overrides_profile, review_round, created_at, updated_at)
+                   VALUES (?, ?, 'mission', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
                 )
                 .run(
                   input.workspaceId,
@@ -1548,6 +1630,9 @@ export class HistoryStore extends Context.Service<
                   input.phase,
                   input.goal,
                   input.harnessId ?? "vibe-acp",
+                  input.modelId ?? null,
+                  input.thinkingLevel ?? null,
+                  input.overridesProfile === true ? 1 : 0,
                   now,
                   now
                 );
@@ -1663,6 +1748,31 @@ export class HistoryStore extends Context.Service<
           setWorkspacePermissionMode,
           harnessBinaryOverrides,
           appendWorkspaceNotice,
+          // Profiles / app settings / harness settings share one SQLite repo
+          // (`history/profiles-store.ts`) so this layer stays a thin shell.
+          listProfiles: () => runDb(() => profileStore.listProfiles()),
+          getProfile: (profileId: string) =>
+            runDb(() => profileStore.getProfile(profileId)),
+          getActiveProfile: () => runDb(() => profileStore.getActiveProfile()),
+          setActiveProfileId: (profileId: string) =>
+            runDb(() => profileStore.setActiveProfileId(profileId)),
+          createProfile: (input) =>
+            runDb(() => profileStore.createProfile(input)),
+          updateProfile: (input) =>
+            runDb(() => profileStore.updateProfile(input)),
+          deleteProfile: (profileId: string) =>
+            runDb(() => profileStore.deleteProfile(profileId)),
+          harnessSettings: () => runDb(() => profileStore.harnessSettings()),
+          setHarnessBinaryPath: (input) =>
+            runDb(() => profileStore.setHarnessBinaryPath(input)),
+          setHarnessCatalog: (input) =>
+            runDb(() => profileStore.setHarnessCatalog(input)),
+          getWorkspaceOverridesProfile: (workspaceId: string) =>
+            runDb(() => profileStore.getWorkspaceOverridesProfile(workspaceId)),
+          setWorkspaceOverridesProfile: (input) =>
+            runDb(() => profileStore.setWorkspaceOverridesProfile(input)),
+          setWorkspaceRoleConfig: (input) =>
+            runDb(() => profileStore.setWorkspaceRoleConfig(input)),
           flush,
         };
       })

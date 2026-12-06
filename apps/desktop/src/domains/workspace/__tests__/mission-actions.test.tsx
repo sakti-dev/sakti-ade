@@ -31,6 +31,7 @@ const planRow: WorkspaceRowDto = {
   id: `${projectId}:plan`,
   kind: "plan",
   name: "Plan",
+  overridesProfile: false,
   pendingApproval: null,
   phase: "done",
   projectId,
@@ -49,6 +50,7 @@ const missionRow = (
   id: `${projectId}:timeline-divider`,
   kind: "mission",
   name: "Timeline Divider",
+  overridesProfile: false,
   pendingApproval: null,
   phase: "specify",
   projectId,
@@ -60,6 +62,7 @@ const missionRow = (
 });
 
 const gatedRow = missionRow({
+  overridesProfile: false,
   pendingApproval: {
     branchName: "sakti/timeline-divider",
     kind: "approve_build",
@@ -102,6 +105,7 @@ describe(MissionActions, () => {
       error: null,
       mission: missionRow({
         phase: "build",
+        overridesProfile: false,
         pendingApproval: null,
         specSummary: "Split compaction noise into one divider.",
         status: "in_progress",

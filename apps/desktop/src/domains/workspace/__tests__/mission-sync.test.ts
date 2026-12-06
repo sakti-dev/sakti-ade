@@ -49,6 +49,7 @@ const planRow = {
   id: `${projectId}:plan`,
   kind: "plan" as const,
   name: "Plan",
+  overridesProfile: false,
   pendingApproval: null,
   phase: "done" as const,
   projectId,
@@ -65,6 +66,7 @@ const missionRow = {
   id: `${projectId}:timeline-divider`,
   kind: "mission" as const,
   name: "Timeline Divider",
+  overridesProfile: false,
   pendingApproval: {
     branchName: "sakti/timeline-divider",
     kind: "approve_build" as const,
@@ -198,6 +200,7 @@ describe("mission server sync", () => {
       planRow,
       {
         ...missionRow,
+        overridesProfile: false,
         pendingApproval: null,
         phase: "review",
         reviewRound: 2,

@@ -87,6 +87,7 @@ const configEvent = (
   workspaceId: SCOPE,
   configOptions: [],
   harnessId,
+  overridesProfile: false,
   promptSteers: steer,
   selected: {},
 });
