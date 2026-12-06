@@ -10,7 +10,7 @@ The single pinned routing/planning agent per **Project**, bound to the default (
 
 ## Mission
 
-An isolated git worktree (and its associated agent) created from a **Plan** to execute a specific task. Its lifecycle progresses through **Todo** (`specify`), **In Progress** (`build` ↔ `verify` loop), **In Review** (`review`, manual human review that can return to **In Progress** if changes are requested), and **Done** (`done`).
+An isolated git worktree (and its associated agent) created by **Plan** to execute a specific task. Its lifecycle progresses through **Todo** (`specify`, interactive alignment with the user), **In Progress** (`build` ↔ `adversarial review` loop), **In Review** (manual human review that can return to **In Progress** or **Todo** if changes are requested), and **Done** (`done`).
 
 ## Archived
 
