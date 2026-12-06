@@ -90,6 +90,11 @@ function renderTimelineItem(
       </TimelineStep>
     );
   }
+  if (part.type === "notice") {
+    // Durable divider (e.g. `/compact`): full-width centered hairline, never a
+    // timeline step with an icon column.
+    return <Part isStreaming={false} part={part} />;
+  }
   // om_marker and any other registered part type: render via the
   // shared part registry so they stay visible inside the timeline instead of
   // being silently dropped. (Thinking/text with empty text fall through here

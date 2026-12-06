@@ -28,6 +28,11 @@ export interface RuntimeOptions {
   readonly token?: string | undefined;
   /** Graceful-cancel unwind timeout; defaults to ~3s per spec. */
   readonly cancelUnwindTimeoutMs?: number | undefined;
+  /**
+   * Dialect hook (Ticket 05, `agy`): drop pre-compaction `usage_update`
+   * frames during `/compact` and reset `used` on success.
+   */
+  readonly compactionUsageIsStale?: boolean | undefined;
 }
 
 export const startRuntime = (
@@ -47,6 +52,9 @@ export const startRuntime = (
           harnessScriptPath: options.harnessScriptPath,
           ...(options.cancelUnwindTimeoutMs !== undefined
             ? { cancelUnwindTimeoutMs: options.cancelUnwindTimeoutMs }
+            : {}),
+          ...(options.compactionUsageIsStale !== undefined
+            ? { compactionUsageIsStale: options.compactionUsageIsStale }
             : {}),
         })
       ),

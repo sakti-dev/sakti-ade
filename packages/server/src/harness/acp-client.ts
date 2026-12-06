@@ -1,6 +1,8 @@
 import { Deferred, Effect, Queue, Schema, Scope, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import type { ConfigOptionDto } from "../protocol.ts";
+import { extractConfigOptions } from "./acp-config-options.ts";
 import {
   setupAcpSession,
   type AcpSessionStarted,
@@ -54,6 +56,14 @@ export interface AcpConnection {
    * `session/prompt` request then unwinds on its own.
    */
   readonly cancel: () => Effect.Effect<void, AcpConnectionError>;
+  /**
+   * Live config change via ACP `session/set_config_option`; resolves with the
+   * updated `configOptions` when the harness returns them.
+   */
+  readonly setConfigOption: (
+    configId: string,
+    value: string
+  ) => Effect.Effect<ConfigOptionDto[], AcpConnectionError>;
 }
 
 const attachStderrLogger = (
@@ -298,7 +308,21 @@ export const connect = (options: {
       });
     };
 
-    return { ensureSession, prompt, cancel };
+    const setConfigOption = (
+      configId: string,
+      value: string
+    ): Effect.Effect<ConfigOptionDto[], AcpConnectionError> =>
+      Effect.gen(function* () {
+        const session = yield* ensureSession();
+        const result = yield* request("session/set_config_option", {
+          sessionId: session.sessionId,
+          configId,
+          value,
+        });
+        return extractConfigOptions(result);
+      });
+
+    return { ensureSession, prompt, cancel, setConfigOption };
   });
 
 export const harnessCommand = (scriptPath: string): ChildProcess.Command => {

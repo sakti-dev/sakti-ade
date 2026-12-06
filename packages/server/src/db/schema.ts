@@ -48,6 +48,9 @@ export const workspaces = sqliteTable(
       .default("todo"),
     harnessId: text("harness_id"),
     harnessSessionId: text("harness_session_id"),
+    /** Persisted composer preference applied on the next session open. */
+    modelId: text("model_id"),
+    thinkingLevel: text("thinking_level"),
     nextSeq: integer("next_seq").notNull().default(1),
     createdAt: text("created_at")
       .notNull()
@@ -98,7 +101,7 @@ export const blocks = sqliteTable(
       .references(() => workspaces.id, { onDelete: "cascade" }),
     seq: integer("seq").notNull(),
     kind: text("kind", {
-      enum: ["text", "thinking", "tool_call", "diff", "permission"],
+      enum: ["text", "thinking", "tool_call", "diff", "permission", "notice"],
     }).notNull(),
     contentJson: text("content_json").notNull(),
     rawPayloadJson: text("raw_payload_json"),

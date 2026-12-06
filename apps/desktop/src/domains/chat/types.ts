@@ -16,6 +16,13 @@ export type MessagePart = { isStreaming?: boolean } & (
     }
   | { type: "thinking"; text: string; startedAt?: number; endedAt?: number }
   | {
+      /** Durable timeline divider (e.g. `/compact` results). */
+      type: "notice";
+      tone: "info" | "warning" | "error";
+      label: string;
+      detail?: string;
+    }
+  | {
       type: "om_marker";
       cycleId: string;
       operationType: "observation" | "reflection" | "buffering";

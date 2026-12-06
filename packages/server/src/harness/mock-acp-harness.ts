@@ -19,11 +19,60 @@ interface JsonRpcMessage {
     cwd?: string;
     sessionId?: string;
     prompt?: { type: string; text?: string }[];
+    configId?: string;
+    value?: string;
   };
   result?: unknown;
 }
 
 let activeSessionId = SESSION_ID;
+
+// Live session config state, mirrored back in every configOptions payload and
+// mutated by `session/set_config_option`.
+const MODEL_OPTIONS = [
+  {
+    value: "mistral-large",
+    name: "Mistral Large",
+    _meta: { thinking_levels: ["low", "medium", "high"] },
+  },
+  { value: "mistral-small", name: "Mistral Small" },
+];
+const THINKING_OPTIONS = [
+  { value: "low", name: "Low" },
+  { value: "medium", name: "Medium" },
+  { value: "high", name: "High" },
+];
+const MODE_OPTIONS = [
+  { value: "ask", name: "Ask" },
+  { value: "accept_edits", name: "Accept edits" },
+  { value: "full_access", name: "Full access" },
+];
+const currentConfig: Record<string, string> = {
+  model: "mistral-large",
+  thinking: "medium",
+  mode: "ask",
+};
+
+const configOptionsPayload = () => [
+  {
+    id: "model",
+    name: "Model",
+    currentValue: currentConfig.model,
+    options: MODEL_OPTIONS,
+  },
+  {
+    id: "thinking",
+    name: "Thinking",
+    currentValue: currentConfig.thinking,
+    options: THINKING_OPTIONS,
+  },
+  {
+    id: "mode",
+    name: "Permission mode",
+    currentValue: currentConfig.mode,
+    options: MODE_OPTIONS,
+  },
+];
 
 const pendingResponses = new Map<number, (result: unknown) => void>();
 let nextOutboundId = 1000;
@@ -45,6 +94,31 @@ const emitAgentText = (text: string): void => {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text },
       },
+    },
+  });
+};
+
+const emitAgentThought = (text: string): void => {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: SESSION_ID,
+      update: {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text },
+      },
+    },
+  });
+};
+
+const emitUsageUpdate = (used: number | null, size: number | null): void => {
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: SESSION_ID,
+      update: { sessionUpdate: "usage_update", used, size },
     },
   });
 };
@@ -99,6 +173,50 @@ const respondPrompt = async (
   promptCount += 1;
   if (promptText.includes("count-prompts")) {
     emitAgentText(`count-${promptCount}`);
+    emitUsageUpdate(1000 + promptCount * 100, 8000);
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("usage_dedupe")) {
+    // Two identical frames coalesce into one workspace.usage event; the
+    // size-less frame inherits the last known size (deduped again).
+    emitUsageUpdate(500, 8000);
+    emitUsageUpdate(500, 8000);
+    emitUsageUpdate(600, 8000);
+    emitUsageUpdate(600, null);
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.trim().startsWith("/compact")) {
+    if (promptText.includes("compact_fail")) {
+      emitAgentThought("Compacting conversation...");
+      emitAgentText("Summarizing 42 messages...");
+      emitUsageUpdate(7900, 8000);
+      send({
+        jsonrpc: "2.0",
+        id: requestId,
+        error: { code: -32000, message: "compaction failed: provider error" },
+      });
+      return;
+    }
+    if (promptText.includes("compact_cancel")) {
+      emitAgentThought("Compacting conversation...");
+      const verdict = await waitForCancelOr(5000);
+      send({
+        jsonrpc: "2.0",
+        id: requestId,
+        result: {
+          stopReason: verdict === "cancelled" ? "cancelled" : "end_turn",
+        },
+      });
+      return;
+    }
+    // Success: raw compaction churn (suppressed by absorbCompaction) plus a
+    // stale pre-compaction spike followed by the real post-compaction usage.
+    emitAgentThought("Compacting conversation...");
+    emitAgentText("Summarized 42 messages into 3.");
+    emitUsageUpdate(7900, 8000);
+    emitUsageUpdate(900, 8000);
     send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
     return;
   }
@@ -190,6 +308,7 @@ const respondPrompt = async (
   // Stream a few small text deltas so the buffered flush path is exercised.
   emitAgentText("Echo: ");
   emitAgentText(promptText);
+  emitUsageUpdate(1000, 8000);
   // Tool calls flush immediately, never buffered.
   emitToolCall("tool-1", `read ${promptText.length} chars`, "pending");
   emitToolCall("tool-1", `read ${promptText.length} chars`, "completed");
@@ -228,7 +347,14 @@ const handle = (message: JsonRpcMessage): void => {
     }
     case "session/new": {
       activeSessionId = SESSION_ID;
-      send({ jsonrpc: "2.0", id, result: { sessionId: activeSessionId } });
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          sessionId: activeSessionId,
+          configOptions: configOptionsPayload(),
+        },
+      });
       return;
     }
     case "session/list": {
@@ -263,7 +389,40 @@ const handle = (message: JsonRpcMessage): void => {
       // Simulate vibe-acp replaying prior session chunks during session/load.
       emitAgentText("REPLAYED_OLD_TEXT ");
       emitToolCall("replayed-tool", "Old tool call", "completed");
-      send({ jsonrpc: "2.0", id, result: {} });
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: { configOptions: configOptionsPayload() },
+      });
+      return;
+    }
+    case "session/set_config_option": {
+      const configId = params?.configId;
+      const value = params?.value;
+      if (typeof configId !== "string" || typeof value !== "string") {
+        send({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "invalid set_config_option params" },
+        });
+        return;
+      }
+      currentConfig[configId] = value;
+      // Notify the client side of the settled value, then return the fresh
+      // option list (both paths are consumed by the hub).
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: activeSessionId,
+          update: { sessionUpdate: "config_option_update", configId, value },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: { configOptions: configOptionsPayload() },
+      });
       return;
     }
     case "session/prompt": {

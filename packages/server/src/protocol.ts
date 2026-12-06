@@ -56,6 +56,19 @@ export interface WorkspaceSubscribeCommand {
   readonly workspaceId: string;
 }
 
+/**
+ * Composer config change (Model, Thinking, Permission mode). `configId` is the
+ * ACP config option id (e.g. `model`, `thinking`, `mode`); `value` the chosen
+ * option value. Persisted per workspace for model/thinking; applied live via
+ * ACP `session/set_config_option` when a session is open.
+ */
+export interface WorkspaceSetConfigCommand {
+  readonly type: "workspace.setConfig";
+  readonly workspaceId: string;
+  readonly configId: string;
+  readonly value: string;
+}
+
 export interface PermissionReplyCommand {
   readonly type: "permission.reply";
   readonly permissionId: string;
@@ -70,6 +83,7 @@ export type ClientCommand =
   | ChatQueueEditCommand
   | ChatQueueDeleteCommand
   | WorkspaceSubscribeCommand
+  | WorkspaceSetConfigCommand
   | WorkspaceResumeCommand
   | PermissionReplyCommand;
 
@@ -141,12 +155,24 @@ export interface BlockPayloadTurnError {
   readonly message: string;
 }
 
+/**
+ * Durable timeline notice/divider (e.g. `/compact` results). Rendered as a
+ * subtle centered divider line in the chat timeline and persisted on reload.
+ */
+export interface BlockPayloadNotice {
+  readonly kind: "notice";
+  readonly tone: "info" | "warning" | "error";
+  readonly label: string;
+  readonly detail?: string;
+}
+
 export type BlockPayload =
   | BlockPayloadText
   | BlockPayloadThinking
   | BlockPayloadToolCall
   | BlockPayloadPermission
-  | BlockPayloadTurnError;
+  | BlockPayloadTurnError
+  | BlockPayloadNotice;
 
 export interface AcpUpdateEvent {
   readonly type: "acp.update";
@@ -200,6 +226,57 @@ export interface ServerReadyEvent {
   readonly subscribedWorkspaces: readonly string[];
 }
 
+/** One selectable value of an ACP session config option. */
+export interface ConfigOptionChoiceDto {
+  readonly value: string;
+  readonly name: string;
+  readonly description?: string;
+  /**
+   * Vendor `_meta` extension carried on the choice; `thinkingLevels` mirrors
+   * `_meta.thinking_levels` so Thinking options can be filtered per model.
+   */
+  readonly meta?: {
+    readonly thinkingLevels?: readonly string[];
+  };
+}
+
+/**
+ * Normalized ACP session config option. `meta.thinkingLevels` carries the
+ * per-model `_meta.thinking_levels` extension so the Thinking selector can
+ * respect levels valid for the selected model.
+ */
+export interface ConfigOptionDto {
+  readonly id: string;
+  readonly name: string;
+  readonly currentValue?: string;
+  readonly options: readonly ConfigOptionChoiceDto[];
+  readonly meta?: {
+    readonly thinkingLevels?: readonly string[];
+  };
+}
+
+/** Live selection derived from `configOptions` (`model`, `thinking`, `mode`). */
+export interface WorkspaceConfigSelection {
+  readonly modelId?: string;
+  readonly thinkingLevel?: string;
+  readonly mode?: string;
+}
+
+export interface WorkspaceConfigEvent {
+  readonly type: "workspace.config";
+  readonly workspaceId: string;
+  readonly configOptions: readonly ConfigOptionDto[];
+  readonly selected: WorkspaceConfigSelection;
+}
+
+/** Coalesced ACP `usage_update`: `null` means unknown (never a 0 reset). */
+export interface WorkspaceUsageEvent {
+  readonly type: "workspace.usage";
+  readonly workspaceId: string;
+  readonly used: number | null;
+  readonly size: number | null;
+}
+
 export interface QueuedMessageDto {
   readonly id: string;
   readonly workspaceId: string;
@@ -242,6 +319,8 @@ export type ServerEvent =
   | ServerReadyEvent
   | QueueUpdatedEvent
   | InterruptedSummaryEvent
+  | WorkspaceConfigEvent
+  | WorkspaceUsageEvent
   | ScriptOutputEvent
   | ScriptStatusEvent;
 
@@ -367,6 +446,7 @@ export const isClientCommand = (value: unknown): value is ClientCommand => {
     type === "chat.queueEdit" ||
     type === "chat.queueDelete" ||
     type === "workspace.subscribe" ||
+    type === "workspace.setConfig" ||
     type === "workspace.resume" ||
     type === "permission.reply"
   );

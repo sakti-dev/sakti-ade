@@ -19,11 +19,25 @@ import {
   type AcpConnection,
   type AcpConnectionError,
 } from "../harness/acp-client.ts";
+import {
+  isThinkingConfigId,
+  normalizeConfigOptions,
+  selectedFromConfigOptions,
+  withConfigValue,
+} from "../harness/acp-config-options.ts";
+import type { AcpSessionStarted } from "../harness/acp-session-setup.ts";
+import {
+  AcpContextTimeline,
+  toUsageEvent,
+  type AcpContextUsage,
+} from "../harness/context-timeline.ts";
 import { HistoryStore } from "../history/history-store.ts";
 import type {
   AcpToolKind,
   BlockPayload,
+  BlockPayloadNotice,
   ClientCommand,
+  ConfigOptionDto,
   InterruptedWorkspaceDto,
   ServerEvent,
 } from "../protocol.ts";
@@ -48,6 +62,12 @@ const CONTINUATION_PROMPT_MAX_CHARS = 500;
 const buildContinuationPrompt = (info: InterruptedWorkspaceDto): string =>
   `The previous turn was interrupted by an application restart before it completed. Continue the original request from where it stopped without repeating completed work. Original request: ${info.userText.slice(0, CONTINUATION_PROMPT_MAX_CHARS)}`;
 
+/** `/compact` (optionally with instructions) runs as an `absorbCompaction` turn. */
+const isCompactionRequest = (text: string): boolean => {
+  const trimmed = text.trim();
+  return trimmed === "/compact" || trimmed.startsWith("/compact ");
+};
+
 interface Subscriber {
   readonly send: (event: ServerEvent) => Effect.Effect<void, unknown>;
 }
@@ -55,6 +75,11 @@ interface Subscriber {
 interface ActiveTurn {
   turnId: string;
   cancelRequested: boolean;
+  /** `/compact` turn: raw compaction chunks collapse into one notice block. */
+  absorbCompaction: boolean;
+  /** Failure detail captured from the failed prompt for the error notice. */
+  compactionError?: string | undefined;
+  compactionNoticeWritten: boolean;
   openBlocks: Map<
     "text" | "thinking",
     { readonly blockId: string; readonly seq: number }
@@ -84,6 +109,13 @@ interface AcpUpdateFrame {
     readonly optionId: string;
     readonly name: string;
   }[];
+  // `usage_update`: coalesced context metrics (`null` = unknown).
+  readonly used?: unknown;
+  readonly size?: unknown;
+  // `config_option_update`: single change or a full refreshed option list.
+  readonly configId?: string;
+  readonly value?: unknown;
+  readonly configOptions?: unknown;
 }
 
 const asAcpToolStatus = (
@@ -258,6 +290,12 @@ export class ChatHub extends Context.Service<
   static readonly layer = (options: {
     readonly harnessScriptPath: string;
     readonly cancelUnwindTimeoutMs?: number | undefined;
+    /**
+     * Dialect hook (Ticket 05, `agy`): drop pre-compaction `usage_update`
+     * frames during `/compact` and reset `used` on success instead of trusting
+     * stale summarization numbers.
+     */
+    readonly compactionUsageIsStale?: boolean | undefined;
   }): Layer.Layer<
     ChatHub,
     never,
@@ -296,7 +334,13 @@ export class ChatHub extends Context.Service<
         const unwindingByWorkspace = new Map<string, string>();
         const cancelUnwindTimeoutMs =
           options.cancelUnwindTimeoutMs ?? DEFAULT_CANCEL_UNWIND_TIMEOUT_MS;
+        const compactionUsageIsStale = options.compactionUsageIsStale === true;
         const HARNESS_ID = "vibe-acp";
+
+        // Per-workspace usage coalescing and the last-known session config
+        // options (display cache; refreshed on every session open).
+        const timelines = new Map<string, AcpContextTimeline>();
+        const configByWorkspace = new Map<string, readonly ConfigOptionDto[]>();
 
         const broadcast = (event: ServerEvent): Effect.Effect<void> =>
           Effect.forEach(
@@ -475,16 +519,27 @@ export class ChatHub extends Context.Service<
           if (method !== "session/update") {
             return Effect.void;
           }
-          if (reattachingWorkspaces.has(workspaceId)) {
-            return Effect.void;
-          }
-          const active = activeTurns.get(workspaceId);
-          if (active === undefined) {
-            return Effect.void;
-          }
           const update = (params as { update?: AcpUpdateFrame } | undefined)
             ?.update;
           if (update === undefined) {
+            return Effect.void;
+          }
+          if (reattachingWorkspaces.has(workspaceId)) {
+            return Effect.void;
+          }
+          // Workspace-scoped updates flow outside turns as well (no active
+          // turn required), never during `session/load` replay.
+          if (update.sessionUpdate === "usage_update") {
+            return applyUsage(
+              workspaceId,
+              timelineFor(workspaceId).handleUsageUpdate(update)
+            );
+          }
+          if (update.sessionUpdate === "config_option_update") {
+            return handleConfigOptionUpdate(workspaceId, update);
+          }
+          const active = activeTurns.get(workspaceId);
+          if (active === undefined) {
             return Effect.void;
           }
           const chunkText =
@@ -493,9 +548,17 @@ export class ChatHub extends Context.Service<
               : "";
           switch (update.sessionUpdate) {
             case "agent_message_chunk": {
+              if (active.absorbCompaction) {
+                // Raw compaction churn stays out of normal chat bubbles; it
+                // settles into the single notice block at turn end.
+                return Effect.void;
+              }
               return handleChunk(workspaceId, active, "text", chunkText);
             }
             case "agent_thought_chunk": {
+              if (active.absorbCompaction) {
+                return Effect.void;
+              }
               return handleChunk(workspaceId, active, "thinking", chunkText);
             }
             case "tool_call":
@@ -720,6 +783,253 @@ export class ChatHub extends Context.Service<
             yield* broadcast({ type: "queue.updated", workspaceId, messages });
           });
 
+        const timelineFor = (workspaceId: string): AcpContextTimeline => {
+          const existing = timelines.get(workspaceId);
+          if (existing !== undefined) {
+            return existing;
+          }
+          const timeline = new AcpContextTimeline({ compactionUsageIsStale });
+          timelines.set(workspaceId, timeline);
+          return timeline;
+        };
+
+        /** Emits `workspace.usage` when the coalesced usage actually changed. */
+        const applyUsage = (
+          workspaceId: string,
+          usage: AcpContextUsage | null
+        ): Effect.Effect<void> =>
+          usage === null
+            ? Effect.void
+            : broadcast(toUsageEvent(workspaceId, usage));
+
+        /** Publishes live `workspace.config` and mirrors it into the cache. */
+        const applyConfigOptions = (
+          workspaceId: string,
+          configOptions: readonly ConfigOptionDto[]
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            configByWorkspace.set(workspaceId, configOptions);
+            yield* broadcast({
+              type: "workspace.config",
+              workspaceId,
+              configOptions,
+              selected: selectedFromConfigOptions(configOptions),
+            });
+          });
+
+        /**
+         * Persists the model/thinking parts of a selection (mode stays
+         * runtime-only). Config ids use the canonical spellings; the store
+         * maps `thought_level` aliases as well.
+         */
+        const persistSelection = (
+          workspaceId: string,
+          selected: ReturnType<typeof selectedFromConfigOptions>
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            if (selected.modelId !== undefined) {
+              yield* Effect.orDie(
+                historyStore.setWorkspaceConfigPref({
+                  workspaceId,
+                  configId: "model",
+                  value: selected.modelId,
+                })
+              );
+            }
+            if (selected.thinkingLevel !== undefined) {
+              yield* Effect.orDie(
+                historyStore.setWorkspaceConfigPref({
+                  workspaceId,
+                  configId: "thinking",
+                  value: selected.thinkingLevel,
+                })
+              );
+            }
+          });
+
+        /**
+         * Subscribe replay: live options when a session is open, otherwise the
+         * saved SQLite preferences with an empty option list so the composer
+         * can render its graceful placeholder state.
+         */
+        const emitWorkspaceConfigSnapshot = (
+          workspaceId: string
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const live = configByWorkspace.get(workspaceId);
+            if (live !== undefined) {
+              yield* applyConfigOptions(workspaceId, live);
+              return;
+            }
+            const prefs = yield* Effect.orDie(
+              historyStore.getWorkspaceConfig(workspaceId)
+            );
+            yield* broadcast({
+              type: "workspace.config",
+              workspaceId,
+              configOptions: [],
+              selected: {
+                ...(prefs?.modelId != null ? { modelId: prefs.modelId } : {}),
+                ...(prefs?.thinkingLevel != null
+                  ? { thinkingLevel: prefs.thinkingLevel }
+                  : {}),
+              },
+            });
+          });
+
+        const emitUsageSnapshot = (workspaceId: string): Effect.Effect<void> =>
+          applyUsage(workspaceId, timelineFor(workspaceId).snapshot());
+
+        /**
+         * Publishes the config options of a freshly opened session, applying
+         * persisted model/thinking preferences through
+         * `session/set_config_option` first so the published selection is the
+         * harness-confirmed one.
+         */
+        const applySessionConfigOptions = (
+          workspaceId: string,
+          session: AcpSessionStarted,
+          connection: AcpConnection
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            let options = session.configOptions;
+            if (options.length === 0) {
+              yield* emitWorkspaceConfigSnapshot(workspaceId);
+              return;
+            }
+            const prefs = yield* Effect.orDie(
+              historyStore.getWorkspaceConfig(workspaceId)
+            );
+            if (prefs !== null) {
+              const selected = selectedFromConfigOptions(options);
+              const pending: { configId: string; value: string }[] = [];
+              if (
+                prefs.modelId !== null &&
+                selected.modelId !== prefs.modelId
+              ) {
+                const modelOption = options.find((o) => o.id === "model");
+                if (modelOption !== undefined) {
+                  pending.push({
+                    configId: modelOption.id,
+                    value: prefs.modelId,
+                  });
+                }
+              }
+              if (
+                prefs.thinkingLevel !== null &&
+                selected.thinkingLevel !== prefs.thinkingLevel
+              ) {
+                const thinkingOption = options.find((o) =>
+                  isThinkingConfigId(o.id)
+                );
+                if (thinkingOption !== undefined) {
+                  pending.push({
+                    configId: thinkingOption.id,
+                    value: prefs.thinkingLevel,
+                  });
+                }
+              }
+              for (const target of pending) {
+                const updated = yield* connection
+                  .setConfigOption(target.configId, target.value)
+                  .pipe(
+                    Effect.catch(() =>
+                      Effect.succeed<readonly ConfigOptionDto[]>([])
+                    )
+                  );
+                options =
+                  updated.length > 0
+                    ? updated
+                    : withConfigValue(options, target.configId, target.value);
+              }
+            }
+            yield* applyConfigOptions(workspaceId, options);
+          });
+
+        /** Harness-driven config change (`config_option_update` notification). */
+        const handleConfigOptionUpdate = (
+          workspaceId: string,
+          update: AcpUpdateFrame
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            let next: readonly ConfigOptionDto[] | null = null;
+            if (Array.isArray(update.configOptions)) {
+              const refreshed = normalizeConfigOptions(update.configOptions);
+              if (refreshed.length > 0) {
+                next = refreshed;
+              }
+            } else if (
+              typeof update.configId === "string" &&
+              update.configId.length > 0 &&
+              typeof update.value === "string" &&
+              update.value.length > 0
+            ) {
+              const current = configByWorkspace.get(workspaceId);
+              if (current !== undefined) {
+                next = withConfigValue(current, update.configId, update.value);
+              }
+            }
+            if (next === null) {
+              return;
+            }
+            yield* applyConfigOptions(workspaceId, next);
+            // Harness-side changes keep the SQLite preferences in sync; echo
+            // updates from our own set_config_option calls are idempotent.
+            yield* Effect.orDie(
+              persistSelection(workspaceId, selectedFromConfigOptions(next))
+            );
+          });
+
+        /**
+         * Settles an `absorbCompaction` (`/compact`) turn into exactly one
+         * durable notice block: success info, cancelled warning, or failure
+         * error. Raw compaction chunks were suppressed during the turn.
+         */
+        const writeCompactionNotice = (
+          workspaceId: string,
+          active: ActiveTurn,
+          status: "completed" | "interrupted" | "cancelled" | "error"
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            if (active.compactionNoticeWritten) {
+              return;
+            }
+            active.compactionNoticeWritten = true;
+            const payload: BlockPayloadNotice =
+              status === "completed"
+                ? { kind: "notice", tone: "info", label: "Context compacted" }
+                : status === "cancelled"
+                  ? {
+                      kind: "notice",
+                      tone: "warning",
+                      label: "Context compaction skipped",
+                      detail: "Cancelled before completion",
+                    }
+                  : {
+                      kind: "notice",
+                      tone: "error",
+                      label: "Context compaction failed",
+                      detail: active.compactionError ?? "Turn failed",
+                    };
+            const written = yield* Effect.orDie(
+              historyStore.appendSettledBlock({
+                workspaceId,
+                turnId: active.turnId,
+                kind: "notice",
+                payload,
+              })
+            );
+            yield* broadcast({
+              type: "acp.update",
+              workspaceId,
+              turnId: active.turnId,
+              seq: written.seq,
+              blockId: written.blockId,
+              payload,
+              settled: true,
+            });
+          });
+
         const emitInterruptedSummary = (): Effect.Effect<void> =>
           Effect.gen(function* () {
             const workspaces = yield* Effect.orDie(
@@ -770,6 +1080,19 @@ export class ChatHub extends Context.Service<
             if (active !== undefined) {
               for (const open of active.openBlocks.values()) {
                 yield* Effect.orDie(historyStore.settleBlock(open.blockId));
+              }
+              if (active.absorbCompaction) {
+                const outcome =
+                  status === "completed"
+                    ? ("completed" as const)
+                    : status === "error"
+                      ? ("failed" as const)
+                      : ("cancelled" as const);
+                yield* applyUsage(
+                  workspaceId,
+                  timelineFor(workspaceId).endCompaction(outcome)
+                );
+                yield* writeCompactionNotice(workspaceId, active, status);
               }
             }
             for (const [permId, entry] of pendingPermissions.entries()) {
@@ -845,6 +1168,13 @@ export class ChatHub extends Context.Service<
                 })
               );
 
+              const activeTurn = activeTurns.get(workspaceId);
+              if (activeTurn !== undefined && activeTurn.absorbCompaction) {
+                // From here on, compaction-time `usage_update` frames are
+                // suspect (dropped entirely when the dialect marks them stale).
+                timelineFor(workspaceId).beginCompaction();
+              }
+
               let promptText = text;
               if (!alreadyOpened) {
                 initializedSessions.add(workspaceId);
@@ -854,6 +1184,13 @@ export class ChatHub extends Context.Service<
                     harnessId: HARNESS_ID,
                     harnessSessionId: session.sessionId,
                   })
+                );
+                // Publish live configOptions, applying persisted preferences
+                // via `session/set_config_option` before the prompt runs.
+                yield* applySessionConfigOptions(
+                  workspaceId,
+                  session,
+                  connection
                 );
                 console.log("[chat-hub] session.opened", {
                   workspaceId,
@@ -907,6 +1244,12 @@ export class ChatHub extends Context.Service<
                     stillActive !== undefined &&
                     stillActive.turnId === turnId
                   ) {
+                    if (
+                      stillActive.absorbCompaction &&
+                      stillActive.compactionError === undefined
+                    ) {
+                      stillActive.compactionError = error.message;
+                    }
                     yield* broadcast({
                       type: "server.error",
                       workspaceId,
@@ -973,6 +1316,8 @@ export class ChatHub extends Context.Service<
             activeTurns.set(workspaceId, {
               turnId: created.turnId,
               cancelRequested: false,
+              absorbCompaction: isCompactionRequest(text),
+              compactionNoticeWritten: false,
               openBlocks: new Map(),
               toolCalls: new Map(),
             });
@@ -1175,6 +1520,52 @@ export class ChatHub extends Context.Service<
             case "chat.cancel": {
               return requestCancel(command.workspaceId).pipe(Effect.asVoid);
             }
+            case "workspace.setConfig": {
+              return Effect.gen(function* () {
+                const { workspaceId, configId, value } = command;
+                // Persist first (model/thinking only; mode is runtime-only so
+                // it returns false without failing), then mirror into ACP.
+                yield* Effect.orDie(
+                  historyStore.setWorkspaceConfigPref({
+                    workspaceId,
+                    configId,
+                    value,
+                  })
+                );
+                const connection = connections.get(workspaceId);
+                if (connection === undefined) {
+                  // No live session: the preference applies cleanly when the
+                  // session opens next; replay the saved selection.
+                  yield* emitWorkspaceConfigSnapshot(workspaceId);
+                  return;
+                }
+                const updated = yield* connection
+                  .setConfigOption(configId, value)
+                  .pipe(
+                    Effect.catch(() =>
+                      Effect.succeed<readonly ConfigOptionDto[]>([])
+                    )
+                  );
+                if (updated.length > 0) {
+                  yield* applyConfigOptions(workspaceId, updated);
+                  return;
+                }
+                console.warn(
+                  "[chat-hub] set_config_option returned no options",
+                  {
+                    workspaceId,
+                    configId,
+                  }
+                );
+                const current = configByWorkspace.get(workspaceId);
+                if (current !== undefined) {
+                  yield* applyConfigOptions(
+                    workspaceId,
+                    withConfigValue(current, configId, value)
+                  );
+                }
+              });
+            }
             case "workspace.subscribe": {
               return Effect.gen(function* () {
                 for (const [
@@ -1207,8 +1598,12 @@ export class ChatHub extends Context.Service<
                     });
                   }
                 }
-                // Queue + interruption state replay for reconnecting clients.
+                // Queue + interruption state replay for reconnecting clients,
+                // plus the live config options and last coalesced usage so a
+                // fresh renderer reconstructs the composer and context state.
                 yield* emitQueueUpdated(command.workspaceId);
+                yield* emitWorkspaceConfigSnapshot(command.workspaceId);
+                yield* emitUsageSnapshot(command.workspaceId);
                 yield* emitInterruptedSummary();
               });
             }

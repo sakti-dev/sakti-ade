@@ -1,7 +1,9 @@
 import type {
+  ConfigOptionDto,
   QueuedMessageDto,
   ServerEvent,
   TurnSummaryDto,
+  WorkspaceConfigSelection,
   WorkspaceStatus,
 } from "@sakti-code/server";
 import { createMemo, createSignal, flush } from "solid-js";
@@ -12,7 +14,7 @@ import type { WsClient } from "~/shared/lib/ws-client";
 
 const chatLogger = createLogger({ domain: "CHAT", module: "chat-store" });
 import { classifyToolCategory } from "../components/tools/tool-line-model";
-import type { Turn, UIMessage } from "../types";
+import type { MessagePart, Turn, UIMessage } from "../types";
 import {
   enqueuePermission,
   type QueuedPermission,
@@ -89,12 +91,71 @@ const setPermissionMode = (mode: PermissionMode): void => {
   if (typeof localStorage !== "undefined") {
     localStorage.setItem("sakti-code:permission-mode", mode);
   }
+  // Keep ACP `mode` in step with the client permission mode when the harness
+  // offers it; auto-approval handling above stays client-owned.
+  const workspaceId = scopeKey();
+  const config = workspaceConfigByWorkspace()[workspaceId];
+  if (config === undefined) {
+    return;
+  }
+  const value = acpModeValueFor(mode, config.configOptions);
+  if (value === undefined || config.selected.mode === value) {
+    return;
+  }
+  chatLogger.info("permission_mode_sync", { mode, workspaceId });
+  activeWsClient?.send({
+    type: "workspace.setConfig",
+    workspaceId,
+    configId: "mode",
+    value,
+  });
 };
 const [hasMoreTurns, setHasMoreTurns] = createSignal(false);
 const [oldestSeq, setOldestSeq] = createSignal<number | null>(null);
 const [queuedMessagesByWorkspace, setQueuedMessagesByWorkspace] = createSignal<
   Record<string, readonly QueuedMessageDto[]>
 >({});
+
+/** Live composer config from ACP `configOptions`, per workspace. */
+export interface WorkspaceConfigState {
+  configOptions: readonly ConfigOptionDto[];
+  selected: WorkspaceConfigSelection;
+}
+
+/** Coalesced ACP context usage (`null` = unknown), per workspace. */
+export interface WorkspaceUsageState {
+  used: number | null;
+  size: number | null;
+}
+
+const [workspaceConfigByWorkspace, setWorkspaceConfigByWorkspace] =
+  createSignal<Record<string, WorkspaceConfigState>>({});
+const [workspaceUsageByWorkspace, setWorkspaceUsageByWorkspace] = createSignal<
+  Record<string, WorkspaceUsageState>
+>({});
+
+/**
+ * Maps the client permission mode onto the ACP `mode` option offered by the
+ * current harness (`vibe-acp` and `agy` spell the values differently).
+ */
+const ACP_MODE_CANDIDATES: Record<PermissionMode, readonly string[]> = {
+  ask: ["ask", "default", "plan"],
+  accept_edits: ["accept_edits", "accept-edits", "acceptEdits"],
+  full_access: ["full_access", "full-access", "fullAccess", "auto", "yolo"],
+};
+
+const acpModeValueFor = (
+  mode: PermissionMode,
+  configOptions: readonly ConfigOptionDto[]
+): string | undefined => {
+  const modeOption = configOptions.find((option) => option.id === "mode");
+  if (modeOption === undefined) {
+    return undefined;
+  }
+  const candidates = ACP_MODE_CANDIDATES[mode];
+  return modeOption.options.find((choice) => candidates.includes(choice.value))
+    ?.value;
+};
 
 /** True while the workspace is mid-turn (Stop button, queue-on-Enter). */
 const isActiveTurnStatus = (status: WorkspaceStatus | undefined): boolean =>
@@ -112,6 +173,53 @@ const thread = createMemo(() => threadsByScope()[scopeKey()] ?? EXAMPLE_THREAD);
 const queuedPrompts = createMemo(
   () => queuedMessagesByWorkspace()[scopeKey()] ?? []
 );
+
+/** Live composer config for the active workspace (undefined until a session). */
+const workspaceConfig = createMemo(
+  () => workspaceConfigByWorkspace()[scopeKey()]
+);
+
+/** Latest coalesced context usage for the active workspace. */
+const workspaceUsage = createMemo(
+  () => workspaceUsageByWorkspace()[scopeKey()]
+);
+
+const handleWorkspaceConfig = (
+  event: Extract<ServerEvent, { type: "workspace.config" }>
+): void => {
+  flush(() => {
+    setWorkspaceConfigByWorkspace((prev) => ({
+      ...prev,
+      [event.workspaceId]: {
+        configOptions: [...event.configOptions],
+        selected: event.selected,
+      },
+    }));
+  });
+};
+
+const handleWorkspaceUsage = (
+  event: Extract<ServerEvent, { type: "workspace.usage" }>
+): void => {
+  flush(() => {
+    setWorkspaceUsageByWorkspace((prev) => ({
+      ...prev,
+      [event.workspaceId]: { used: event.used, size: event.size },
+    }));
+  });
+};
+
+/** Composer selection change: Model / Thinking / Permission mode. */
+const setWorkspaceConfig = (configId: string, value: string): void => {
+  const workspaceId = scopeKey();
+  chatLogger.info("workspace_set_config", { configId, value, workspaceId });
+  activeWsClient?.send({
+    type: "workspace.setConfig",
+    workspaceId,
+    configId,
+    value,
+  });
+};
 
 const getDraft = (workspaceId: string): string => {
   if (typeof localStorage === "undefined") {
@@ -207,6 +315,15 @@ const hasNonEmptyTextPart = (msg: UIMessage | null | undefined): boolean =>
     msg?.parts.some((p) => p.type === "text" && p.text.trim().length > 0)
   );
 
+/**
+ * Notice-only messages (e.g. a `/compact` divider) stay in the summary slot:
+ * moving them into intermediates would hide the divider behind the collapse
+ * toggle, and they carry no answer text to keep.
+ */
+const isNoticeOnlyMessage = (msg: UIMessage | null | undefined): boolean =>
+  Boolean(msg?.parts.some((p) => p.type === "notice")) &&
+  !hasNonEmptyTextPart(msg);
+
 const handleTurnEnd = (
   event: Extract<ServerEvent, { type: "turn.end" }>,
   isActiveScope: boolean
@@ -238,7 +355,12 @@ const handleTurnEnd = (
         }
         // Keep only a final text summary outside the collapsible section;
         // trailing thoughts/tools with no final answer belong in intermediates.
-        if (t.summary && !hasNonEmptyTextPart(t.summary)) {
+        // Notice-only messages are exempt so their divider stays visible.
+        if (
+          t.summary &&
+          !hasNonEmptyTextPart(t.summary) &&
+          !isNoticeOnlyMessage(t.summary)
+        ) {
           t.intermediates.push(t.summary);
           t.summary = null;
         }
@@ -426,6 +548,15 @@ const handleAcpUpdate = (
   event: Extract<ServerEvent, { type: "acp.update" }>
 ): void => {
   const { payload, blockId, settled } = event;
+  if (payload.kind === "notice") {
+    // Durable divider (e.g. `/compact` result): one subtle centered line.
+    activeSessionStore.actions.addNotice({
+      tone: payload.tone,
+      label: payload.label,
+      ...(payload.detail !== undefined ? { detail: payload.detail } : {}),
+    });
+    return;
+  }
   if (payload.kind === "text") {
     ensureAssistantMessage(blockId, !settled, true);
     activeSessionStore.actions.appendTextToken(blockId, payload.text);
@@ -606,6 +737,16 @@ const handleServerEvent = (event: ServerEvent): void => {
     return;
   }
 
+  if (event.type === "workspace.config") {
+    handleWorkspaceConfig(event);
+    return;
+  }
+
+  if (event.type === "workspace.usage") {
+    handleWorkspaceUsage(event);
+    return;
+  }
+
   const isActiveScope = event.workspaceId === scopeKey();
 
   if (event.type === "turn.ack") {
@@ -659,6 +800,7 @@ const summarizeAssistantBlocks = (
   assistantBlocks: TurnSummaryDto["blocks"]
 ) => {
   const intermediateParts: Turn["intermediates"][number]["parts"] = [];
+  const noticeParts: MessagePart[] = [];
   const textChunks: string[] = [];
   let lastBlockCreatedAt: number | null = null;
   let lastTextTimestamp: number | null = null;
@@ -694,6 +836,15 @@ const summarizeAssistantBlocks = (
         toolName: fields.toolName,
         type: "tool_call",
       });
+    } else if (b.payload.kind === "notice") {
+      // Durable divider (e.g. `/compact`): rendered as its own centered line,
+      // kept out of the collapse toggle so a reload matches the live view.
+      noticeParts.push({
+        type: "notice",
+        tone: b.payload.tone,
+        label: b.payload.label,
+        ...(b.payload.detail !== undefined ? { detail: b.payload.detail } : {}),
+      });
     } else if (b.kind === "text" && b.payload.kind === "text") {
       if (i <= lastNonTextIndex) {
         if (b.payload.text.trim().length > 0) {
@@ -711,6 +862,7 @@ const summarizeAssistantBlocks = (
     intermediateParts,
     lastBlockCreatedAt,
     lastTextTimestamp,
+    noticeParts,
     textContent: textChunks.join(""),
   };
 };
@@ -730,6 +882,7 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
     intermediateParts,
     lastBlockCreatedAt,
     lastTextTimestamp,
+    noticeParts,
     textContent,
   } = summarizeAssistantBlocks(assistantBlocks);
 
@@ -757,13 +910,22 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
         ]
       : [];
 
+  // Notices ride the summary slot: after the answer when text exists, or as
+  // the only content of a divider-only turn (matching the live view).
+  const summaryParts: MessagePart[] = [
+    ...(textContent.length > 0
+      ? [{ type: "text" as const, text: textContent }]
+      : []),
+    ...noticeParts,
+  ];
+
   const summary: UIMessage | null =
-    textContent.length > 0
+    summaryParts.length > 0
       ? {
           content: textContent,
           id: `${dto.id}-summary`,
           isStreaming: dto.status === "streaming",
-          parts: [{ type: "text", text: textContent }],
+          parts: summaryParts,
           role: "assistant",
           timestamp: summaryTimestamp,
         }
@@ -936,6 +1098,8 @@ const resetChat = (): void => {
     setOldestSeq(null);
     setHasMoreTurns(false);
     setQueuedMessagesByWorkspace({});
+    setWorkspaceConfigByWorkspace({});
+    setWorkspaceUsageByWorkspace({});
   });
   activeSessionStore.actions.reset();
 };
@@ -1020,8 +1184,11 @@ export {
   sendMessage,
   setDraft,
   setPermissionMode,
+  setWorkspaceConfig,
   steerQueuedMessage,
   switchWorkspace,
   thread,
+  workspaceConfig,
   workspaceStatus,
+  workspaceUsage,
 };

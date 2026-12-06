@@ -24,6 +24,13 @@ export interface PermissionPending {
   toolName: string;
 }
 
+/** One durable timeline notice/divider part (e.g. `/compact` results). */
+export interface NoticeInput {
+  tone: "info" | "warning" | "error";
+  label: string;
+  detail?: string;
+}
+
 export interface OmMarkerInput {
   cycleId: string;
   operationType: "observation" | "reflection" | "buffering";
@@ -56,6 +63,7 @@ export interface SessionStoreData {
 
 export interface SessionActions {
   addAssistantMessage: (msg: UIMessage) => void;
+  addNotice: (notice: NoticeInput) => void;
   addOmMarker: (msgId: string, marker: OmMarkerInput) => void;
   addToolCall: (
     msgId: string,
@@ -258,6 +266,44 @@ export function createSessionStore(): SessionStore {
         s.streaming.currentMessageId = msg.id;
         s.streaming.phase = "writing";
       });
+      flush();
+    },
+
+    addNotice(notice) {
+      const turnIdx = store.turns.length - 1;
+      if (turnIdx < 0) {
+        return;
+      }
+      const part: MessagePart = {
+        type: "notice",
+        tone: notice.tone,
+        label: notice.label,
+        ...(notice.detail !== undefined ? { detail: notice.detail } : {}),
+      };
+      let noticeId: string | null = null;
+      setStore((s) => {
+        const t = s.turns[turnIdx];
+        if (!t) return;
+        if (t.summary) {
+          // Notice turns keep their divider in the summary slot so it stays
+          // visible instead of collapsing into the intermediates list.
+          t.summary.parts.push(part);
+          t.summary.isStreaming = false;
+          return;
+        }
+        noticeId = `notice-${crypto.randomUUID()}`;
+        t.summary = {
+          content: "",
+          id: noticeId,
+          isStreaming: false,
+          parts: [part],
+          role: "assistant",
+          timestamp: Date.now(),
+        };
+      });
+      if (noticeId !== null) {
+        indexMessage(noticeId, turnIdx, 0, true);
+      }
       flush();
     },
 

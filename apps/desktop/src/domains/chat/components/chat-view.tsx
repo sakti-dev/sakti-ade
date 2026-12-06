@@ -1,3 +1,4 @@
+import type { ConfigOptionDto } from "@sakti-code/server";
 import {
   FiCheck,
   FiChevronDown,
@@ -6,13 +7,8 @@ import {
   FiShield,
 } from "solid-icons/fi";
 import { TbOutlineShieldExclamation } from "solid-icons/tb";
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 
-import {
-  activeProfile,
-  DEFAULT_PROFILES,
-  setActiveProfileId,
-} from "~/domains/settings/stores/settings-store";
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import { cn } from "~/shared/lib/cn";
 import { createLogger } from "~/shared/lib/logger";
@@ -31,77 +27,239 @@ import {
   sendMessage,
   setDraft as persistDraft,
   setPermissionMode,
+  setWorkspaceConfig,
   steerQueuedMessage,
+  workspaceConfig,
   workspaceStatus,
 } from "../stores/chat-store";
 import { permissionQueue } from "../stores/notification-queue-store";
 import { MessageTimeline } from "./message-timeline";
 
-const ProfileSelector = () => {
+const THINKING_CONFIG_IDS = new Set(["thinking", "thought_level"]);
+
+const findAll = (
+  configOptions: readonly ConfigOptionDto[],
+  id: string
+): ConfigOptionDto | undefined =>
+  configOptions.find((option) => option.id === id);
+
+/**
+ * Graceful placeholder for the compact selectors before a session publishes
+ * its `configOptions` (no turn has opened yet, or a harness offers none).
+ */
+const SelectorPlaceholder = (props: { ariaLabel: string; label: string }) => (
+  <button
+    aria-label={props.ariaLabel}
+    class="text-muted-foreground/60 inline-flex h-[26px] cursor-default items-center gap-1.5 rounded-md px-2 text-[11px] font-medium"
+    disabled
+    title="Model options load when a session opens"
+    type="button"
+  >
+    <span>{props.label}</span>
+    <FiChevronDown size={11} />
+  </button>
+);
+
+/** Compact live Model selector driven by ACP `configOptions`. */
+const ModelSelector = () => {
   const [open, setOpen] = createSignal(false);
 
+  const modelOption = createMemo(() => {
+    const config = workspaceConfig();
+    return config === undefined
+      ? undefined
+      : findAll(config.configOptions, "model");
+  });
+
+  const choices = createMemo(() => modelOption()?.options ?? []);
+
+  const selectedChoice = createMemo(() => {
+    const selectedValue = workspaceConfig()?.selected.modelId;
+    return choices().find((choice) => choice.value === selectedValue);
+  });
+
+  const label = () =>
+    selectedChoice()?.name ?? workspaceConfig()?.selected.modelId ?? "Model";
+
   return (
-    <Popover open={open()}>
-      <button
-        aria-expanded={open() ? "true" : "false"}
-        aria-label="Select profile"
-        class="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors"
-        onClick={() => setOpen((prev) => !prev)}
-        title={`${activeProfile().orchestrator} · ${activeProfile().leadModel} / ${activeProfile().workerModel}`}
-        type="button"
-      >
-        <span>{activeProfile().name}</span>
-        <span class="text-muted-foreground/70 hidden sm:inline">
-          · {activeProfile().leadModel} / {activeProfile().workerModel}
-        </span>
-        <FiChevronDown size={11} />
-      </button>
-      <PopoverContent
-        class="absolute right-0 bottom-[calc(100%+6px)] z-30 w-64 p-1.5"
-        open={open()}
-        side="top"
-      >
-        <div class="text-muted-foreground px-2 py-1 text-[10.5px] font-medium tracking-wider uppercase">
-          Agent Profile
-        </div>
-        <div class="flex flex-col gap-0.5">
-          <For each={DEFAULT_PROFILES}>
-            {(profile) => {
-              const isSelected = () => activeProfile().id === profile.id;
-              return (
-                <button
-                  aria-label={profile.name}
-                  class={cn(
-                    "flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left transition-colors",
-                    isSelected()
-                      ? "border-muted-foreground/50 bg-accent text-foreground"
-                      : "text-muted-foreground hover:bg-accent hover:text-foreground border-transparent"
-                  )}
-                  onClick={() => {
-                    setActiveProfileId(profile.id);
-                    setOpen(false);
-                  }}
-                  type="button"
-                >
-                  <span class="flex min-w-0 flex-col gap-0.5">
-                    <span class="text-xs font-medium">{profile.name}</span>
-                    <span class="text-muted-foreground text-[10.5px]">
-                      {profile.orchestrator} · {profile.leadModel} →{" "}
-                      {profile.workerModel}
+    <Show
+      fallback={<SelectorPlaceholder ariaLabel="Select model" label="Model" />}
+      when={choices().length > 0}
+    >
+      <Popover open={open()}>
+        <button
+          aria-expanded={open() ? "true" : "false"}
+          aria-label="Select model"
+          class="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors"
+          onClick={() => setOpen((prev) => !prev)}
+          title={`Model · ${label()}`}
+          type="button"
+        >
+          <span class="max-w-[180px] truncate">{label()}</span>
+          <FiChevronDown size={11} />
+        </button>
+        <PopoverContent
+          class="absolute right-0 bottom-[calc(100%+6px)] z-30 w-64 p-1.5"
+          open={open()}
+          side="top"
+        >
+          <div class="text-muted-foreground px-2 py-1 text-[10.5px] font-medium tracking-wider uppercase">
+            Model
+          </div>
+          <div class="flex flex-col gap-0.5">
+            <For each={choices()}>
+              {(choice) => {
+                const isSelected = () =>
+                  workspaceConfig()?.selected.modelId === choice.value;
+                return (
+                  <button
+                    aria-label={choice.name}
+                    class={cn(
+                      "flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left transition-colors",
+                      isSelected()
+                        ? "border-muted-foreground/50 bg-accent text-foreground"
+                        : "text-muted-foreground hover:bg-accent hover:text-foreground border-transparent"
+                    )}
+                    onClick={() => {
+                      setWorkspaceConfig("model", choice.value);
+                      setOpen(false);
+                    }}
+                    type="button"
+                  >
+                    <span class="flex min-w-0 flex-col gap-0.5">
+                      <span class="text-xs font-medium">{choice.name}</span>
+                      <Show when={choice.meta?.thinkingLevels}>
+                        {(levels) => (
+                          <span class="text-muted-foreground text-[10.5px]">
+                            Thinking: {levels().join(" · ")}
+                          </span>
+                        )}
+                      </Show>
                     </span>
-                  </span>
-                  <Show when={isSelected()}>
-                    <span aria-hidden="true" class="text-primary shrink-0">
-                      <FiCheck size={13} />
-                    </span>
-                  </Show>
-                </button>
-              );
-            }}
-          </For>
-        </div>
-      </PopoverContent>
-    </Popover>
+                    <Show when={isSelected()}>
+                      <span aria-hidden="true" class="text-primary shrink-0">
+                        <FiCheck size={13} />
+                      </span>
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </PopoverContent>
+      </Popover>
+    </Show>
+  );
+};
+
+/** Compact live Thinking selector, filtered by `_meta.thinking_levels`. */
+const ThinkingSelector = () => {
+  const [open, setOpen] = createSignal(false);
+
+  const thinkingOption = createMemo(() => {
+    const config = workspaceConfig();
+    return config === undefined
+      ? undefined
+      : config.configOptions.find((option) =>
+          THINKING_CONFIG_IDS.has(option.id)
+        );
+  });
+
+  const choices = createMemo(() => {
+    const option = thinkingOption();
+    if (option === undefined) {
+      return [];
+    }
+    const config = workspaceConfig();
+    const modelChoice =
+      config === undefined
+        ? undefined
+        : findAll(config.configOptions, "model")?.options.find(
+            (choice) => choice.value === config.selected.modelId
+          );
+    const allowedLevels = modelChoice?.meta?.thinkingLevels;
+    if (allowedLevels === undefined || allowedLevels.length === 0) {
+      return [...option.options];
+    }
+    return option.options.filter((choice) =>
+      allowedLevels.includes(choice.value)
+    );
+  });
+
+  const label = () => {
+    const selectedValue = workspaceConfig()?.selected.thinkingLevel;
+    // Label lookup uses the unfiltered choices: the selected level can stay
+    // valid even when a given model filters it out of the menu.
+    const choice = thinkingOption()?.options.find(
+      (c) => c.value === selectedValue
+    );
+    return choice?.name ?? selectedValue ?? "Thinking";
+  };
+
+  return (
+    <Show
+      fallback={
+        <SelectorPlaceholder ariaLabel="Select thinking" label="Thinking" />
+      }
+      when={choices().length > 0}
+    >
+      <Popover open={open()}>
+        <button
+          aria-expanded={open() ? "true" : "false"}
+          aria-label="Select thinking"
+          class="text-muted-foreground hover:bg-accent hover:text-foreground inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors"
+          onClick={() => setOpen((prev) => !prev)}
+          title={`Thinking · ${label()}`}
+          type="button"
+        >
+          <span>{label()}</span>
+          <FiChevronDown size={11} />
+        </button>
+        <PopoverContent
+          class="absolute right-0 bottom-[calc(100%+6px)] z-30 w-48 p-1.5"
+          open={open()}
+          side="top"
+        >
+          <div class="text-muted-foreground px-2 py-1 text-[10.5px] font-medium tracking-wider uppercase">
+            Thinking
+          </div>
+          <div class="flex flex-col gap-0.5">
+            <For each={choices()}>
+              {(choice) => {
+                const isSelected = () =>
+                  workspaceConfig()?.selected.thinkingLevel === choice.value;
+                return (
+                  <button
+                    aria-label={choice.name}
+                    class={cn(
+                      "flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left transition-colors",
+                      isSelected()
+                        ? "border-muted-foreground/50 bg-accent text-foreground"
+                        : "text-muted-foreground hover:bg-accent hover:text-foreground border-transparent"
+                    )}
+                    onClick={() => {
+                      const option = thinkingOption();
+                      if (option !== undefined) {
+                        setWorkspaceConfig(option.id, choice.value);
+                      }
+                      setOpen(false);
+                    }}
+                    type="button"
+                  >
+                    <span class="text-xs font-medium">{choice.name}</span>
+                    <Show when={isSelected()}>
+                      <span aria-hidden="true" class="text-primary shrink-0">
+                        <FiCheck size={13} />
+                      </span>
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </PopoverContent>
+      </Popover>
+    </Show>
   );
 };
 
@@ -317,7 +475,8 @@ const Composer = () => {
             <PermissionSelector />
           </div>
           <div class="flex items-center gap-1.5">
-            <ProfileSelector />
+            <ModelSelector />
+            <ThinkingSelector />
             <Show
               fallback={
                 <button

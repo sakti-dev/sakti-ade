@@ -88,6 +88,13 @@ export interface WorkspaceLocation {
 export const planWorkspaceId = (projectId: string): string =>
   `${projectId}:plan`;
 
+/** Persisted composer preferences for one workspace (migration 4 columns). */
+export interface WorkspaceConfigPrefs {
+  readonly workspaceId: string;
+  readonly modelId: string | null;
+  readonly thinkingLevel: string | null;
+}
+
 const MAX_HANDOFF_CHARS = 3000;
 const DEFAULT_HANDOFF_TURNS = 6;
 
@@ -163,6 +170,26 @@ export class HistoryStore extends Context.Service<
       readonly harnessId: string;
       readonly harnessSessionId: string;
     }) => Effect.Effect<void, HistoryError>;
+    /** Persisted model/thinking preferences; null when the id is unknown. */
+    readonly getWorkspaceConfig: (
+      workspaceId: string
+    ) => Effect.Effect<WorkspaceConfigPrefs | null, HistoryError>;
+    /**
+     * Persists one config preference (`model_id` / `thinking_level`); other
+     * config ids (e.g. `mode`) are runtime-only and ignored here.
+     */
+    readonly setWorkspaceConfigPref: (input: {
+      readonly workspaceId: string;
+      readonly configId: string;
+      readonly value: string;
+    }) => Effect.Effect<boolean, HistoryError>;
+    /** Appends one settled, immutable block (notices, system dividers). */
+    readonly appendSettledBlock: (input: {
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly kind: BlockPayload["kind"];
+      readonly payload: BlockPayload;
+    }) => Effect.Effect<BlockWritten, HistoryError>;
     readonly buildHandoffSummary: (
       workspaceId: string,
       excludeTurnId: string,
@@ -741,6 +768,83 @@ export class HistoryStore extends Context.Service<
               .run(input.harnessId, input.harnessSessionId, input.turnId);
           });
 
+        const CONFIG_COLUMN_BY_ID: Record<string, string> = {
+          model: "model_id",
+          thinking: "thinking_level",
+          thought_level: "thinking_level",
+        };
+
+        const getWorkspaceConfig = (
+          workspaceId: string
+        ): Effect.Effect<WorkspaceConfigPrefs | null, HistoryError> =>
+          runDb(() => {
+            const row = sqlite
+              .prepare(
+                "SELECT id, model_id, thinking_level FROM workspaces WHERE id = ?"
+              )
+              .get(workspaceId) as
+              | {
+                  id: string;
+                  model_id: string | null;
+                  thinking_level: string | null;
+                }
+              | undefined;
+            if (row === undefined) {
+              return null;
+            }
+            return {
+              workspaceId: row.id,
+              modelId: row.model_id,
+              thinkingLevel: row.thinking_level,
+            };
+          });
+
+        const setWorkspaceConfigPref = (input: {
+          readonly workspaceId: string;
+          readonly configId: string;
+          readonly value: string;
+        }): Effect.Effect<boolean, HistoryError> =>
+          runDb(() => {
+            const column = CONFIG_COLUMN_BY_ID[input.configId];
+            if (column === undefined) {
+              // Runtime-only config (e.g. permission mode): nothing to persist.
+              return false;
+            }
+            const result = sqlite
+              .prepare(
+                `UPDATE workspaces SET ${column} = ?, updated_at = ? WHERE id = ?`
+              )
+              .run(input.value, nowIso(), input.workspaceId);
+            return result.changes > 0;
+          });
+
+        const appendSettledBlock = (input: {
+          readonly workspaceId: string;
+          readonly turnId: string;
+          readonly kind: BlockPayload["kind"];
+          readonly payload: BlockPayload;
+        }): Effect.Effect<BlockWritten, HistoryError> =>
+          runDb(() => {
+            const blockId = randomUUID();
+            const seq = allocateSeq(input.workspaceId);
+            const now = nowIso();
+            sqlite
+              .prepare(
+                "INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'settled', ?, ?)"
+              )
+              .run(
+                blockId,
+                input.turnId,
+                input.workspaceId,
+                seq,
+                input.kind,
+                JSON.stringify(input.payload),
+                now,
+                now
+              );
+            return { blockId, seq };
+          });
+
         const formatHandoffTurn = (
           userText: string,
           turnBlocks: readonly BlockDto[]
@@ -1194,6 +1298,9 @@ export class HistoryStore extends Context.Service<
           getWorkspaceSession,
           setWorkspaceSession,
           setTurnHarnessSession,
+          getWorkspaceConfig,
+          setWorkspaceConfigPref,
+          appendSettledBlock,
           buildHandoffSummary,
           enqueueQueuedMessage,
           listQueuedMessages,

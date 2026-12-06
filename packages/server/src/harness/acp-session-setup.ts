@@ -1,15 +1,20 @@
 import { Effect } from "effect";
 
+import type { ConfigOptionDto } from "../protocol.ts";
+import { extractConfigOptions } from "./acp-config-options.ts";
+
 export type AcpSessionStarted =
   | {
       readonly kind: "load";
       readonly sessionId: string;
       readonly cwd: string;
+      readonly configOptions: readonly ConfigOptionDto[];
     }
   | {
       readonly kind: "resume";
       readonly sessionId: string;
       readonly cwd: string;
+      readonly configOptions: readonly ConfigOptionDto[];
     }
   | {
       readonly kind: "new";
@@ -17,6 +22,7 @@ export type AcpSessionStarted =
       readonly cwd: string;
       readonly replacedPreviousSession: boolean;
       readonly restoreError?: string | undefined;
+      readonly configOptions: readonly ConfigOptionDto[];
     };
 
 export interface AcpInitializeResult {
@@ -89,7 +95,11 @@ const tryOpenSavedSession = <E>(options: {
   readonly errorMessage: AcpSetupOptions<E>["errorMessage"];
   readonly onAttachChange?: ((attaching: boolean) => void) | undefined;
 }): Effect.Effect<
-  | { readonly ok: true; readonly cwd: string }
+  | {
+      readonly ok: true;
+      readonly cwd: string;
+      readonly configOptions: readonly ConfigOptionDto[];
+    }
   | { readonly ok: false; readonly reason: string },
   never
 > =>
@@ -97,7 +107,11 @@ const tryOpenSavedSession = <E>(options: {
     const attemptLoad = (
       targetCwd: string
     ): Effect.Effect<
-      | { readonly ok: true; readonly cwd: string }
+      | {
+          readonly ok: true;
+          readonly cwd: string;
+          readonly configOptions: readonly ConfigOptionDto[];
+        }
       | { readonly ok: false; readonly error: E },
       never
     > =>
@@ -114,7 +128,11 @@ const tryOpenSavedSession = <E>(options: {
             .pipe(
               Effect.match({
                 onFailure: (error) => ({ ok: false as const, error }),
-                onSuccess: () => ({ ok: true as const, cwd: targetCwd }),
+                onSuccess: (result) => ({
+                  ok: true as const,
+                  cwd: targetCwd,
+                  configOptions: extractConfigOptions(result),
+                }),
               })
             )
         ),
@@ -192,6 +210,7 @@ export const setupAcpSession = <E>(
             kind: method === "session/load" ? "load" : "resume",
             sessionId: options.savedSessionId,
             cwd: opened.cwd,
+            configOptions: opened.configOptions,
           };
         }
         restoreError = opened.reason;
@@ -217,6 +236,7 @@ export const setupAcpSession = <E>(
       sessionId,
       cwd: options.cwd,
       replacedPreviousSession: Boolean(options.savedSessionId),
+      configOptions: extractConfigOptions(sessionResult),
       ...(restoreError !== undefined ? { restoreError } : {}),
     };
   });

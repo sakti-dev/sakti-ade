@@ -27,6 +27,7 @@ describe("setupAcpSession", () => {
       sessionId: "new-session-1",
       cwd: "/repo",
       replacedPreviousSession: false,
+      configOptions: [],
     });
     expect(calls.map((c) => c.method)).toEqual(["initialize", "session/new"]);
   });
@@ -58,6 +59,7 @@ describe("setupAcpSession", () => {
       kind: "load",
       sessionId: "saved-1",
       cwd: "/repo",
+      configOptions: [],
     });
     expect(attachEvents).toEqual([true, false]);
     expect(calls).toEqual([
@@ -114,6 +116,7 @@ describe("setupAcpSession", () => {
       kind: "load",
       sessionId: "moved-1",
       cwd: "/repo/apps/desktop",
+      configOptions: [],
     });
     expect(calls.map((c) => c.method)).toEqual([
       "initialize",
@@ -153,6 +156,78 @@ describe("setupAcpSession", () => {
       cwd: "/repo",
       replacedPreviousSession: true,
       restoreError: "Session not found",
+      configOptions: [],
     });
+  });
+
+  it("captures normalized configOptions from session/new and session/load", async () => {
+    const rawConfigOptions = [
+      {
+        id: "model",
+        name: "Model",
+        currentValue: "mistral-large",
+        options: [
+          {
+            value: "mistral-large",
+            name: "Mistral Large",
+            _meta: { thinking_levels: ["low", "high"] },
+          },
+        ],
+      },
+      { id: "thinking", name: "Thinking", currentValue: null, options: [] },
+    ];
+
+    const created = await Effect.runPromise(
+      setupAcpSession({
+        cwd: "/repo",
+        savedSessionId: null,
+        errorMessage: (e: Error) => e.message,
+        request: (method) => {
+          if (method === "initialize") {
+            return Effect.succeed({ agentCapabilities: { loadSession: true } });
+          }
+          return Effect.succeed({
+            sessionId: "new-session-2",
+            configOptions: rawConfigOptions,
+          });
+        },
+      })
+    );
+
+    expect(created.configOptions).toEqual([
+      {
+        id: "model",
+        name: "Model",
+        currentValue: "mistral-large",
+        options: [
+          {
+            value: "mistral-large",
+            name: "Mistral Large",
+            meta: { thinkingLevels: ["low", "high"] },
+          },
+        ],
+      },
+      { id: "thinking", name: "Thinking", options: [] },
+    ]);
+
+    const loaded = await Effect.runPromise(
+      setupAcpSession({
+        cwd: "/repo",
+        savedSessionId: "saved-2",
+        errorMessage: (e: Error) => e.message,
+        request: (method) =>
+          Effect.succeed(
+            method === "initialize"
+              ? { agentCapabilities: { loadSession: true } }
+              : { configOptions: rawConfigOptions }
+          ),
+      })
+    );
+
+    expect(loaded.kind).toBe("load");
+    expect(loaded.configOptions.map((o) => o.id)).toEqual([
+      "model",
+      "thinking",
+    ]);
   });
 });

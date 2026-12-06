@@ -108,6 +108,37 @@ const MIGRATIONS: readonly Migration[] = [
       "CREATE UNIQUE INDEX IF NOT EXISTS projects_root_path_idx ON projects(root_path)",
     ],
   },
+  {
+    id: 4,
+    name: "workspace-config-preferences-and-notice-blocks",
+    statements: [
+      "ALTER TABLE workspaces ADD COLUMN model_id TEXT",
+      "ALTER TABLE workspaces ADD COLUMN thinking_level TEXT",
+      // Rebuild `blocks` so `kind` accepts timeline notice/divider rows.
+      // SQLite cannot alter a CHECK constraint; copy-and-replace is safe for
+      // both fresh databases (created without 'notice') and existing ones.
+      `CREATE TABLE blocks_new (
+        id TEXT PRIMARY KEY,
+        turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('text', 'thinking', 'tool_call', 'diff', 'permission', 'notice')),
+        content_json TEXT NOT NULL,
+        raw_payload_json TEXT,
+        status TEXT NOT NULL DEFAULT 'streaming' CHECK (status IN ('streaming', 'settled')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      `INSERT INTO blocks_new
+         (id, turn_id, workspace_id, seq, kind, content_json, raw_payload_json, status, created_at, updated_at)
+       SELECT id, turn_id, workspace_id, seq, kind, content_json, raw_payload_json, status, created_at, updated_at
+       FROM blocks`,
+      "DROP TABLE blocks",
+      "ALTER TABLE blocks_new RENAME TO blocks",
+      "CREATE INDEX IF NOT EXISTS blocks_turn_seq_idx ON blocks(turn_id, seq)",
+      "CREATE INDEX IF NOT EXISTS blocks_workspace_idx ON blocks(workspace_id)",
+    ],
+  },
 ];
 
 export interface OpenedDb {
