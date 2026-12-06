@@ -10,6 +10,7 @@ import type { HttpServerError, ServeError } from "effect/http/HttpServerError";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SocketError } from "effect/socket/Socket";
 
+import { buildWorkspaceContext } from "../context/workspace-context.ts";
 import { readWorkspaceFileContent } from "../files/content.ts";
 import { readWorkspaceFileDiff } from "../files/diff.ts";
 import { resolveContainedPath } from "../files/paths.ts";
@@ -499,6 +500,63 @@ const handleFileRoutes = (
     );
   });
 
+const CONTEXT_ROUTE_PATTERN = /^\/workspaces\/([^/]+)\/context$/u;
+
+/**
+ * How many canonical turns feed the Context pane's history and character
+ * estimates. The chat itself pages further back on demand.
+ */
+const CONTEXT_HISTORY_TURN_LIMIT = 100;
+
+/**
+ * `GET /workspaces/:id/context`: everything the **Context** (**Standard
+ * Memory**) pane renders — discovered instruction/config sources, the active
+ * role brief, live ACP `availableCommands`, canonical SQLite history, and the
+ * coalesced ACP `usage_update` split across those characters.
+ */
+const handleContextRoute = (
+  request: HttpServerRequest.HttpServerRequest,
+  url: URL
+): Effect.Effect<
+  HttpServerResponse.HttpServerResponse | null,
+  HistoryError,
+  HistoryStore | ChatHub
+> =>
+  Effect.gen(function* () {
+    const match = CONTEXT_ROUTE_PATTERN.exec(url.pathname);
+    if (match === null || request.method !== "GET") {
+      return null;
+    }
+    const workspaceId = decodeURIComponent(match[1] ?? "");
+    const historyStore = yield* HistoryStore;
+    const location = yield* historyStore.getWorkspaceLocation(workspaceId);
+    if (location === null) {
+      return notFoundResponse(`unknown workspace: ${workspaceId}`);
+    }
+    const row = yield* historyStore.getWorkspaceRow(workspaceId);
+    const turns = yield* historyStore.listTurns({
+      limit: CONTEXT_HISTORY_TURN_LIMIT,
+      workspaceId,
+    });
+    const hub = yield* ChatHub;
+    const availableCommands = yield* hub.availableCommands(workspaceId);
+    const usage = yield* hub.contextUsage(workspaceId);
+    return jsonWithCors(
+      buildWorkspaceContext({
+        availableCommands,
+        goal: row?.goal ?? null,
+        kind: location.kind,
+        name: row?.name ?? workspaceId,
+        phase: row?.phase ?? "specify",
+        root: location.cwd,
+        specSummary: row?.specSummary ?? null,
+        turns,
+        usage,
+        workspaceId,
+      })
+    );
+  });
+
 export const handleHttpRequest = (
   options: ChatServerOptions
 ): Effect.Effect<
@@ -727,6 +785,13 @@ export const handleHttpRequest = (
     const fileResponse = yield* handleFileRoutes(request, url);
     if (fileResponse !== null) {
       return fileResponse;
+    }
+
+    // Context (**Standard Memory**): discovered instructions, role brief, live
+    // ACP commands, canonical SQLite history, and the estimated usage split.
+    const contextResponse = yield* handleContextRoute(request, url);
+    if (contextResponse !== null) {
+      return contextResponse;
     }
 
     const scriptsMatch = /^\/workspaces\/([^/]+)\/scripts$/u.exec(url.pathname);

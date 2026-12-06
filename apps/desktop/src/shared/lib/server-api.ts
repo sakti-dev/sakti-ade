@@ -13,6 +13,7 @@ import type {
   ScriptStateDto,
   SettingsProfilesDto,
   WorkspaceFileTreeDto,
+  WorkspaceContextDto,
   WorkspaceRowDto,
   WorkspaceScriptsDto,
 } from "@sakti-code/server";
@@ -205,23 +206,26 @@ export const deleteProjectRequest = async (
   return result?.status === 204;
 };
 
-export const fetchOnboardingStatus = async (
-  workspaceId: string
-): Promise<OnboardingStatusDto | null> => {
-  const result = await request<OnboardingStatusDto>(
-    `/workspaces/${encodeURIComponent(workspaceId)}/onboarding`
+/** Shared GET for the plain (non-`files/*`) workspace-scoped read routes. */
+const fetchWorkspaceRoute = async <T>(
+  workspaceId: string,
+  route: "context" | "onboarding" | "scripts"
+): Promise<T | null> => {
+  const result = await request<T>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/${route}`
   );
   return result?.body ?? null;
 };
 
-export const fetchWorkspaceScripts = async (
+export const fetchOnboardingStatus = (
   workspaceId: string
-): Promise<WorkspaceScriptsDto | null> => {
-  const result = await request<WorkspaceScriptsDto>(
-    `/workspaces/${encodeURIComponent(workspaceId)}/scripts`
-  );
-  return result?.body ?? null;
-};
+): Promise<OnboardingStatusDto | null> =>
+  fetchWorkspaceRoute<OnboardingStatusDto>(workspaceId, "onboarding");
+
+export const fetchWorkspaceScripts = (
+  workspaceId: string
+): Promise<WorkspaceScriptsDto | null> =>
+  fetchWorkspaceRoute<WorkspaceScriptsDto>(workspaceId, "scripts");
 
 export type ScriptAction = "restart" | "start" | "stop";
 
@@ -327,3 +331,13 @@ export const fetchWorkspaceFileDiff = (
     path: relativePath,
     scope,
   });
+
+/**
+ * `GET /workspaces/:id/context`: discovered instructions, role brief, live ACP
+ * commands, canonical SQLite history, and the estimated usage split for the
+ * **Context** (**Standard Memory**) pane.
+ */
+export const fetchWorkspaceContext = (
+  workspaceId: string
+): Promise<WorkspaceContextDto | null> =>
+  fetchWorkspaceRoute<WorkspaceContextDto>(workspaceId, "context");

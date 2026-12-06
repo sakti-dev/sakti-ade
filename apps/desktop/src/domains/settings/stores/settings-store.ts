@@ -29,11 +29,20 @@ export const MEMORY_MODE_AVAILABLE: Record<MemoryMode, boolean> = {
   standard: true,
 };
 
+/**
+ * The runtime memory mode is locked to **Standard Memory** for v1, so any
+ * unavailable mode (a stale stored `"observational"` value, or a future
+ * toggle) resolves back to `"standard"` instead of switching the Inspector to
+ * a surface that does not exist yet.
+ */
+export const coerceMemoryMode = (mode: MemoryMode): MemoryMode =>
+  MEMORY_MODE_AVAILABLE[mode] ? mode : "standard";
+
 const [memoryMode, setMemoryModeSignal] = createSignal<MemoryMode>("standard");
 
 const setMemoryMode = (mode: MemoryMode): void => {
   flush(() => {
-    setMemoryModeSignal(mode);
+    setMemoryModeSignal(coerceMemoryMode(mode));
   });
 };
 

@@ -1,7 +1,10 @@
 import type { ProjectWithWorkspacesDto } from "@sakti-code/server";
 import { flush } from "solid-js";
 
-import { connectFilesRefresh } from "~/domains/inspector/stores/inspector-store";
+import {
+  connectContextRefresh,
+  connectFilesRefresh,
+} from "~/domains/inspector/stores/inspector-store";
 import {
   connectScriptsRuntime,
   refreshScripts,
@@ -69,8 +72,10 @@ export const initializeDesktopRuntime = (
 ): void => {
   setServerApiConfig(config);
   connectScriptsRuntime(wsClient);
-  // Turn end and file-mutating tool calls invalidate the Files tree.
+  // Turn end and file-mutating tool calls invalidate the Files tree;
+  // turn end and coalesced usage frames re-read the Context pane.
   connectFilesRefresh(wsClient);
+  connectContextRefresh(wsClient);
   wsClient.onEvent((event) => {
     if (event.type === "turn.end") {
       const id = activeContextKey();

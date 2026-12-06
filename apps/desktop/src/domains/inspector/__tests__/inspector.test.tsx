@@ -11,28 +11,38 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setActiveProjectId } from "~/domains/project/stores/project-store";
 import { setMemoryMode } from "~/domains/settings/stores/settings-store";
-import { resetTabs } from "~/domains/tabs/stores/tabs-store";
+import { resetTabs, tabs } from "~/domains/tabs/stores/tabs-store";
 import {
   setActiveWorkspaceId,
   setProjectWorkspaces,
 } from "~/domains/workspace/stores/workspace-store";
 
 import { Inspector } from "../components/inspector";
-import { resetFilesState, setActivePane } from "../stores/inspector-store";
+import {
+  resetContextState,
+  resetFilesState,
+  setActivePane,
+} from "../stores/inspector-store";
+import {
+  CONTEXT_WORKSPACE_ID,
+  fixtureContext,
+} from "./workspace-context-fixture";
 
 const fetchTreeMock = vi.hoisted(() => vi.fn());
+const fetchContextMock = vi.hoisted(() => vi.fn());
 
 vi.mock("~/shared/lib/server-api", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("~/shared/lib/server-api")>();
   return {
     ...actual,
+    fetchWorkspaceContext: (...args: unknown[]) => fetchContextMock(...args),
     fetchWorkspaceFileSearch: async () => null,
     fetchWorkspaceFileTree: (...args: unknown[]) => fetchTreeMock(...args),
   };
 });
 
-const WS = "sakti-code:plan";
+const WS = CONTEXT_WORKSPACE_ID;
 
 const planRow: WorkspaceRowDto = {
   baseBranch: null,
@@ -70,7 +80,10 @@ describe(Inspector, () => {
   beforeEach(() => {
     fetchTreeMock.mockReset();
     fetchTreeMock.mockResolvedValue(tree);
+    fetchContextMock.mockReset();
+    fetchContextMock.mockResolvedValue(fixtureContext());
     resetFilesState();
+    resetContextState();
     resetTabs();
     setProjectWorkspaces("sakti-code", [planRow]);
     setActiveProjectId("sakti-code");
@@ -82,6 +95,7 @@ describe(Inspector, () => {
     setMemoryMode("standard");
     setActivePane("files");
     resetFilesState();
+    resetContextState();
     resetTabs();
     flush();
   });
@@ -125,7 +139,7 @@ describe(Inspector, () => {
     expect(screen.getByText("No files match.")).toBeTruthy();
   });
 
-  it("renders the Standard Memory context by default without mode-switch buttons", async () => {
+  it("renders the Standard Memory context from the server without mode-switch buttons", async () => {
     render(() => <Inspector />);
 
     await fireEvent.click(screen.getByRole("tab", { name: "Context" }));
@@ -139,9 +153,19 @@ describe(Inspector, () => {
       within(context).queryByRole("button", { name: "Observational Memory" })
     ).toBeNull();
     expect(within(context).queryByLabelText("Memory mode")).toBeNull();
+
+    await waitFor(() => {
+      expect(fetchContextMock).toHaveBeenCalledWith(WS);
+    });
+    await waitFor(() => {
+      expect(within(context).getByText("AGENTS.md")).toBeTruthy();
+    });
+    expect(within(context).getByText("Plan role brief")).toBeTruthy();
+    expect(within(context).getByText("USER")).toBeTruthy();
+    expect(within(context).getByText("18.4k / 400k")).toBeTruthy();
   });
 
-  it("follows the global memory mode without offering a switch inside Context", async () => {
+  it("keeps Standard Memory even when a stale observational mode is requested", async () => {
     setMemoryMode("observational");
     flush();
     render(() => <Inspector />);
@@ -149,26 +173,21 @@ describe(Inspector, () => {
     await fireEvent.click(screen.getByRole("tab", { name: "Context" }));
 
     const context = screen.getByLabelText("Context");
-    expect(within(context).getByLabelText("Observational Memory")).toBeTruthy();
-    expect(within(context).getByText("MESSAGES")).toBeTruthy();
-    expect(within(context).getByText("OBSERVATIONS")).toBeTruthy();
-    expect(
-      within(context).queryByRole("button", { name: "Standard Memory" })
-    ).toBeNull();
-    expect(
-      within(context).queryByRole("button", { name: "Observational Memory" })
-    ).toBeNull();
+    expect(within(context).getByLabelText("Standard Memory")).toBeTruthy();
+    expect(within(context).queryByLabelText("Observational Memory")).toBeNull();
+    expect(within(context).queryByText("MESSAGES")).toBeNull();
+    expect(within(context).queryByText("OBSERVATIONS")).toBeNull();
   });
 
-  it("expands and collapses a payload entry", async () => {
+  it("expands a discovered System item and opens it in a File tab", async () => {
     render(() => <Inspector />);
 
     await fireEvent.click(screen.getByRole("tab", { name: "Context" }));
 
     const context = screen.getByLabelText("Context");
-    const payloadHead = within(context).getByRole("button", {
-      name: /SYSTEM/u,
-    });
+    const payloadHead = await waitFor(() =>
+      within(context).getByRole("button", { name: /AGENTS\.md/u })
+    );
 
     expect(payloadHead.getAttribute("aria-expanded")).toBe("false");
 
@@ -176,8 +195,14 @@ describe(Inspector, () => {
     expect(payloadHead.getAttribute("aria-expanded")).toBe("true");
     expect(
       within(context).getByText(
-        '{"role":"system","content":"You are Sakti Code, a desktop coding agent..."}'
+        /# Agent Instructions Read PRODUCT\.md before changing behaviour\./u
       )
     ).toBeTruthy();
+
+    await fireEvent.click(
+      within(context).getByRole("button", { name: "Open AGENTS.md" })
+    );
+    flush();
+    expect(tabs().some((tab) => tab.id === "file:AGENTS.md")).toBe(true);
   });
 });

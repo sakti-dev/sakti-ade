@@ -88,7 +88,8 @@ describe(SessionProvider, () => {
       version: 1,
       activeProjectId: "sakti-code",
       activeWorkspaceByProject: { "sakti-code": missionId },
-      memoryMode: "observational",
+      // Observational Memory is disabled in v1: the store coerces it back.
+      memoryMode: "standard",
       activeProfileId: "deep",
     });
     expect(parsed.tabsByScope[missionId].tabs).toHaveLength(2);
@@ -144,7 +145,7 @@ describe(SessionProvider, () => {
       memoryMode: memoryMode(),
       activeProfileId: activeProfileId(),
     }).toStrictEqual({
-      memoryMode: "observational",
+      memoryMode: "standard",
       activeProfileId: "fast",
     });
   });

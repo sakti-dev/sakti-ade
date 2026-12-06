@@ -101,42 +101,39 @@ const sendRequest = (method: string, params: unknown): Promise<unknown> =>
     send({ jsonrpc: "2.0", id, method, params });
   });
 
-const emitAgentText = (text: string): void => {
+/** One `session/update` notification for the active mock session. */
+const emitSessionUpdate = (update: Record<string, unknown>): void => {
   send({
     jsonrpc: "2.0",
     method: "session/update",
-    params: {
-      sessionId: SESSION_ID,
-      update: {
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text },
-      },
-    },
+    params: { sessionId: SESSION_ID, update },
   });
 };
 
-const emitAgentThought = (text: string): void => {
-  send({
-    jsonrpc: "2.0",
-    method: "session/update",
-    params: {
-      sessionId: SESSION_ID,
-      update: {
-        sessionUpdate: "agent_thought_chunk",
-        content: { type: "text", text },
-      },
-    },
-  });
+const emitTextChunk = (
+  sessionUpdate: "agent_message_chunk" | "agent_thought_chunk",
+  text: string
+): void => {
+  emitSessionUpdate({ sessionUpdate, content: { type: "text", text } });
 };
+
+const emitAgentText = (text: string): void =>
+  emitTextChunk("agent_message_chunk", text);
+
+const emitAgentThought = (text: string): void =>
+  emitTextChunk("agent_thought_chunk", text);
 
 const emitUsageUpdate = (used: number | null, size: number | null): void => {
-  send({
-    jsonrpc: "2.0",
-    method: "session/update",
-    params: {
-      sessionId: SESSION_ID,
-      update: { sessionUpdate: "usage_update", used, size },
-    },
+  emitSessionUpdate({ sessionUpdate: "usage_update", used, size });
+};
+
+const emitAvailableCommands = (): void => {
+  emitSessionUpdate({
+    sessionUpdate: "available_commands_update",
+    availableCommands: [
+      { name: "compact", description: "Compress the conversation so far" },
+      { name: "init", description: "Write AGENTS.md for this repository" },
+    ],
   });
 };
 
@@ -145,19 +142,12 @@ const emitToolCall = (
   title: string,
   status: string
 ): void => {
-  send({
-    jsonrpc: "2.0",
-    method: "session/update",
-    params: {
-      sessionId: SESSION_ID,
-      update: {
-        sessionUpdate: "tool_call",
-        toolCallId,
-        title,
-        kind: "read",
-        status,
-      },
-    },
+  emitSessionUpdate({
+    sessionUpdate: "tool_call",
+    toolCallId,
+    title,
+    kind: "read",
+    status,
   });
 };
 
@@ -620,6 +610,9 @@ const handle = (message: JsonRpcMessage): void => {
           configOptions: configOptionsPayload(),
         },
       });
+      // Real harnesses announce their slash commands right after the session
+      // opens; the hub caches them for the Context pane.
+      emitAvailableCommands();
       return;
     }
     case "session/list": {

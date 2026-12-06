@@ -1,11 +1,14 @@
 import type {
   FileSearchGroupDto,
+  FileSearchResultDto,
+  WorkspaceContextDto,
   WorkspaceFileTreeDto,
 } from "@sakti-code/server";
 import { createSignal, flush } from "solid-js";
 
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import {
+  fetchWorkspaceContext,
   fetchWorkspaceFileSearch,
   fetchWorkspaceFileTree,
 } from "~/shared/lib/server-api";
@@ -48,8 +51,14 @@ const [searching, setSearching] = createSignal(false);
 /** Bumped by turn end / file-mutating tools / focus to force a re-read. */
 const [filesRefreshTick, setFilesRefreshTick] = createSignal(0);
 
-let searchSeq = 0;
+/** Live `GET /workspaces/:id/context` payload for the Context pane. */
+const [workspaceContext, setWorkspaceContext] =
+  createSignal<WorkspaceContextDto | null>(null);
+const [contextLoading, setContextLoading] = createSignal(false);
+const [contextError, setContextError] = createSignal<string | null>(null);
+
 let unsubscribe: (() => void) | null = null;
+let unsubscribeContext: (() => void) | null = null;
 
 /**
  * Tool calls that can rewrite the working tree: their completion invalidates
@@ -64,54 +73,108 @@ const isFileMutatingTool = (name: string): boolean =>
 const isActiveWorkspace = (workspaceId: string): boolean =>
   workspaceId === activeContextKey();
 
-/** Re-reads the tree for a workspace; stale responses are dropped. */
-const refreshFileTree = async (
-  workspaceId: string = activeContextKey()
-): Promise<void> => {
-  if (workspaceId.length === 0) {
+/** Per-pane read counters, so only the newest request for a pane commits. */
+const readSeqs = new Map<string, number>();
+
+const beginRead = (resource: string): number => {
+  const seq = (readSeqs.get(resource) ?? 0) + 1;
+  readSeqs.set(resource, seq);
+  return seq;
+};
+
+/**
+ * Drops a read that a newer one of the same pane superseded, or that resolved
+ * after the user switched workspaces. Shared by the Files and Context panes.
+ */
+const isStaleRead = (
+  resource: string,
+  seq: number,
+  workspaceId: string
+): boolean => readSeqs.get(resource) !== seq || !isActiveWorkspace(workspaceId);
+
+interface WorkspaceReadPlan<T> {
+  /** Pane key: only the newest request for this pane commits. */
+  readonly resource: string;
+  readonly workspaceId: string;
+  readonly read: () => Promise<T | null>;
+  /** Applies the resolved value (also `null`) to the pane's signals. */
+  readonly commit: (value: T | null) => void;
+  /** Resets the pane when there is no active workspace at all. */
+  readonly clear: () => void;
+  readonly setLoading: (loading: boolean) => void;
+}
+
+/**
+ * Runs one workspace-scoped read: `resource` keeps only the newest request of
+ * a pane, `clear` handles a workspace-less inspector, and the resolved value
+ * reaches `commit` unless the read went stale.
+ */
+const readWorkspace = <T>(plan: WorkspaceReadPlan<T>): Promise<void> => {
+  const seq = beginRead(plan.resource);
+  if (plan.workspaceId.length === 0) {
     flush(() => {
-      setFileTree(null);
-      setFileTreeError(null);
+      plan.clear();
+      plan.setLoading(false);
     });
-    return;
+    return Promise.resolve();
   }
-  setFileTreeLoading(true);
-  const tree = await fetchWorkspaceFileTree(workspaceId);
-  if (!isActiveWorkspace(workspaceId)) {
-    return;
-  }
-  flush(() => {
-    setFileTree(tree);
-    setFileTreeError(tree === null ? "Files are unavailable." : null);
-    setFileTreeLoading(false);
+  plan.setLoading(true);
+  return plan.read().then((value) => {
+    if (isStaleRead(plan.resource, seq, plan.workspaceId)) {
+      return;
+    }
+    flush(() => {
+      plan.commit(value);
+      plan.setLoading(false);
+    });
   });
 };
 
+/** Writes one file tree (or its absence) into the Files pane signals. */
+const applyFileTree = (tree: WorkspaceFileTreeDto | null): void => {
+  setFileTree(tree);
+  setFileTreeError(tree === null ? "Files are unavailable." : null);
+};
+
+/** Re-reads the tree for a workspace; stale responses are dropped. */
+const refreshFileTree = (
+  workspaceId: string = activeContextKey()
+): Promise<void> =>
+  readWorkspace<WorkspaceFileTreeDto>({
+    clear: () => applyFileTree(null),
+    commit: applyFileTree,
+    read: () => fetchWorkspaceFileTree(workspaceId),
+    resource: "tree",
+    setLoading: setFileTreeLoading,
+    workspaceId,
+  });
+
+/** Writes one search result (or its absence) into the Contents signals. */
+const applyFileSearch = (result: FileSearchResultDto | null): void => {
+  setSearchGroups(result?.groups ?? []);
+  setSearchTruncated(result?.truncated ?? false);
+};
+
 /** Runs a `Contents` search; only the newest query wins. */
-const runFileSearch = async (
-  workspaceId: string,
-  query: string
-): Promise<void> => {
-  searchSeq += 1;
-  const seq = searchSeq;
+const runFileSearch = (workspaceId: string, query: string): Promise<void> => {
   const trimmed = query.trim();
   if (trimmed.length === 0) {
+    // Cancels any in-flight search so a late response cannot repopulate the
+    // list after the user cleared the input.
+    beginRead("search");
     flush(() => {
-      setSearchGroups([]);
-      setSearchTruncated(false);
+      applyFileSearch(null);
       setSearching(false);
     });
-    return;
+    return Promise.resolve();
   }
-  setSearching(true);
-  const result = await fetchWorkspaceFileSearch(workspaceId, trimmed);
-  if (seq !== searchSeq || !isActiveWorkspace(workspaceId)) {
-    return;
-  }
-  flush(() => {
-    setSearchGroups(result?.groups ?? []);
-    setSearchTruncated(result?.truncated ?? false);
-    setSearching(false);
+  return readWorkspace<FileSearchResultDto>({
+    clear: () => applyFileSearch(null),
+    commit: applyFileSearch,
+    read: () => fetchWorkspaceFileSearch(workspaceId, trimmed),
+    resource: "search",
+    setLoading: setSearching,
+    workspaceId,
   });
 };
 
@@ -160,6 +223,50 @@ const disconnectFilesRefresh = (): void => {
   unsubscribe = null;
 };
 
+/** Writes one Context payload (or its absence) into the pane signals. */
+const applyWorkspaceContext = (context: WorkspaceContextDto | null): void => {
+  setWorkspaceContext(context);
+  setContextError(context === null ? "Context is unavailable." : null);
+};
+
+/**
+ * Reads the Context pane payload for one workspace; stale responses (the user
+ * switched workspaces mid-flight) are dropped exactly like the Files tree.
+ */
+const refreshWorkspaceContext = (
+  workspaceId: string = activeContextKey()
+): Promise<void> =>
+  readWorkspace<WorkspaceContextDto>({
+    clear: () => applyWorkspaceContext(null),
+    commit: applyWorkspaceContext,
+    read: () => fetchWorkspaceContext(workspaceId),
+    resource: "context",
+    setLoading: setContextLoading,
+    workspaceId,
+  });
+
+/**
+ * Re-reads Context on `turn.end` (history/`/compact` grow then) and on every
+ * coalesced `workspace.usage` frame, so the token card and estimated shares
+ * track streaming and compaction without a polling timer.
+ */
+const connectContextRefresh = (client: WsClient): void => {
+  unsubscribeContext?.();
+  unsubscribeContext = client.onEvent((event) => {
+    if (event.type === "turn.end" || event.type === "workspace.usage") {
+      if (!isActiveWorkspace(event.workspaceId)) {
+        return;
+      }
+      void refreshWorkspaceContext(event.workspaceId);
+    }
+  });
+};
+
+const disconnectContextRefresh = (): void => {
+  unsubscribeContext?.();
+  unsubscribeContext = null;
+};
+
 /** Test seam: resets every Files pane signal to its boot state. */
 const resetFilesState = (): void => {
   flush(() => {
@@ -173,13 +280,28 @@ const resetFilesState = (): void => {
     setSearchTruncated(false);
     setSearching(false);
   });
-  searchSeq += 1;
+  beginRead("tree");
+  beginRead("search");
+};
+
+/** Test seam: resets the Context pane signals to their boot state. */
+const resetContextState = (): void => {
+  beginRead("context");
+  flush(() => {
+    setWorkspaceContext(null);
+    setContextError(null);
+    setContextLoading(false);
+  });
 };
 
 export {
   activePane,
   changesOnly,
+  connectContextRefresh,
   connectFilesRefresh,
+  contextError,
+  contextLoading,
+  disconnectContextRefresh,
   disconnectFilesRefresh,
   fileTree,
   fileTreeError,
@@ -188,7 +310,9 @@ export {
   filesQuery,
   filesRefreshTick,
   refreshFileTree,
+  refreshWorkspaceContext,
   requestFilesRefresh,
+  resetContextState,
   resetFilesState,
   runFileSearch,
   searchGroups,
@@ -198,4 +322,5 @@ export {
   setChangesOnly,
   setFilesMode,
   setFilesQuery,
+  workspaceContext,
 };

@@ -93,6 +93,9 @@ const applyStoredSession = (stored: Partial<SessionSnapshot>): void => {
     stored.memoryMode &&
     MEMORY_MODES.includes(stored.memoryMode as MemoryMode)
   ) {
+    // `setMemoryMode` coerces the v1-locked modes back to `"standard"`, so a
+    // session persisted while Observational Memory was still togglable heals
+    // itself instead of restoring a surface that no longer exists.
     setMemoryMode(stored.memoryMode);
   }
 

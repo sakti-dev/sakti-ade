@@ -714,6 +714,94 @@ export interface FileDiffDto {
   readonly baseBranch: string | null;
 }
 
+/**
+ * One discovered **System** source for the Context (Standard Memory) pane:
+ * a repo instruction file, declarative project config, the active Sakti role
+ * brief, or a live ACP command.
+ */
+export type WorkspaceContextItemKind =
+  | "instruction"
+  | "project_config"
+  | "rule"
+  | "skill"
+  | "command"
+  | "role_brief"
+  | "acp_command";
+
+export interface WorkspaceContextItemDto {
+  readonly id: string;
+  readonly kind: WorkspaceContextItemKind;
+  readonly label: string;
+  /** Workspace-relative path the **Open** button opens; null when not a file. */
+  readonly path: string | null;
+  /** Bounded body preview rendered inline when the accordion expands. */
+  readonly preview: string;
+  /** Full character count of the discovered body (not just the preview). */
+  readonly chars: number;
+  /** True when `preview` is a bounded view of a longer body. */
+  readonly truncated: boolean;
+  /** Sub-line: ACP command description, role phase, or discovery problem. */
+  readonly detail: string | null;
+}
+
+/** One ACP `available_commands_update` entry reported for the workspace. */
+export interface AcpAvailableCommandDto {
+  readonly name: string;
+  readonly description: string;
+}
+
+/** Which canonical SQLite payload a **History** accordion renders. */
+export type WorkspaceHistoryRole = "user" | "tool" | "assistant" | "notice";
+
+export interface WorkspaceHistoryItemDto {
+  readonly id: string;
+  readonly turnId: string;
+  readonly turnSeq: number;
+  readonly role: WorkspaceHistoryRole;
+  /** `USER`, `TOOL · read`, `ASSISTANT`, or `COMPACTION`. */
+  readonly label: string;
+  readonly status: string;
+  readonly chars: number;
+  readonly preview: string;
+  /** Expandable body: JSON for blocks, plain text for user prompts. */
+  readonly payload: string;
+  readonly payloadKind: "json" | "text";
+}
+
+/**
+ * One estimated slice of the live ACP `used / size` window. ACP reports only
+ * a total, so shares are computed from discovered character counts.
+ */
+export interface WorkspaceContextSegmentDto {
+  readonly id: "system" | "user" | "assistant";
+  readonly label: string;
+  readonly chars: number;
+  readonly tokens: number;
+}
+
+export interface WorkspaceContextUsageDto {
+  readonly used: number | null;
+  readonly size: number | null;
+  /** Always true: the split is estimated from characters, never reported. */
+  readonly estimated: true;
+  readonly segments: readonly WorkspaceContextSegmentDto[];
+}
+
+/** `GET /workspaces/:id/context`: the **Context** (Standard Memory) pane. */
+export interface WorkspaceContextDto {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly kind: "plan" | "mission";
+  /** Absolute workspace root (Mission worktree or project folder). */
+  readonly root: string;
+  readonly system: readonly WorkspaceContextItemDto[];
+  readonly systemChars: number;
+  readonly history: readonly WorkspaceHistoryItemDto[];
+  readonly historyChars: number;
+  readonly usage: WorkspaceContextUsageDto;
+  readonly availableCommands: readonly AcpAvailableCommandDto[];
+}
+
 export const isClientCommand = (value: unknown): value is ClientCommand => {
   if (typeof value !== "object" || value === null || !("type" in value)) {
     return false;

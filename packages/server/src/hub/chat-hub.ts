@@ -13,6 +13,7 @@ import {
 import { ChildProcessSpawner } from "effect/process";
 import type { Socket, SocketError } from "effect/socket/Socket";
 
+import { normalizeAvailableCommands } from "../harness/acp-available-commands.ts";
 import {
   connect,
   harnessCommand,
@@ -73,6 +74,7 @@ import {
   roleForWorkspace,
 } from "../profiles/profile-roles.ts";
 import type {
+  AcpAvailableCommandDto,
   AcpToolKind,
   BlockPayload,
   BlockPayloadNotice,
@@ -187,6 +189,8 @@ interface AcpUpdateFrame {
   readonly configId?: string;
   readonly value?: unknown;
   readonly configOptions?: unknown;
+  // `available_commands_update`: the harness's current slash commands.
+  readonly availableCommands?: unknown;
 }
 
 const asAcpToolStatus = (
@@ -529,6 +533,17 @@ export class ChatHub extends Context.Service<
     readonly applyPlanProfileDefaults: (
       workspaceId: string
     ) => Effect.Effect<void, never>;
+    /**
+     * Live ACP `available_commands_update` list for one workspace (empty until
+     * the harness reports its slash commands).
+     */
+    readonly availableCommands: (
+      workspaceId: string
+    ) => Effect.Effect<readonly AcpAvailableCommandDto[]>;
+    /** Last coalesced ACP `usage_update` for one workspace; null when unknown. */
+    readonly contextUsage: (
+      workspaceId: string
+    ) => Effect.Effect<AcpContextUsage | null>;
   }
 >()("@sakti/ChatHub") {
   static readonly layer = (options: {
@@ -652,6 +667,12 @@ export class ChatHub extends Context.Service<
         // options (display cache; refreshed on every session open).
         const timelines = new Map<string, AcpContextTimeline>();
         const configByWorkspace = new Map<string, readonly ConfigOptionDto[]>();
+        // Live ACP `available_commands_update` cache: the harness owns the
+        // slash-command list, and the Context pane replays it over HTTP.
+        const commandsByWorkspace = new Map<
+          string,
+          readonly AcpAvailableCommandDto[]
+        >();
         // True once a workspace pinned its own Harness/Model/Thinking; hydrated
         // lazily from `workspaces.overrides_profile` and cleared by
         // `workspace.resetToProfile`.
@@ -1070,6 +1091,18 @@ export class ChatHub extends Context.Service<
           }
           if (update.sessionUpdate === "config_option_update") {
             return handleConfigOptionUpdate(workspaceId, update);
+          }
+          // Harness-declared slash commands: cached per workspace (no turn
+          // required) so the Context pane can list them on the next read.
+          if (update.sessionUpdate === "available_commands_update") {
+            commandsByWorkspace.set(
+              workspaceId,
+              normalizeAvailableCommands(
+                update.availableCommands,
+                commandsByWorkspace.get(workspaceId) ?? []
+              )
+            );
+            return Effect.void;
           }
           const active = activeTurns.get(workspaceId);
           if (active === undefined) {
@@ -3565,6 +3598,10 @@ export class ChatHub extends Context.Service<
           setHarnessBinaryPath: settings.setHarnessBinaryPath,
           discoverHarness: settings.discoverHarness,
           applyPlanProfileDefaults: settings.applyPlanProfileDefaults,
+          availableCommands: (workspaceId: string) =>
+            Effect.succeed(commandsByWorkspace.get(workspaceId) ?? []),
+          contextUsage: (workspaceId: string) =>
+            Effect.succeed(timelineFor(workspaceId).snapshot()),
           missionAction,
           missionTools,
         };
