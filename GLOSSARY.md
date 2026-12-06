@@ -47,3 +47,7 @@ A memory mode (configured in Settings) for automatically distilled session obser
 ## Harness
 
 An external coding agent runtime (such as Mistral Vibe or Antigravity) that Sakti Code communicates with over ACP to execute turns inside a **Workspace**.
+
+## Profile
+
+A named configuration preset (stored in SQLite and edited on `#/settings`) assigning default `(Harness, model, thinking level)` values across **Plan**, **Specify**, **Build**, and **Adversarial Review** roles.
