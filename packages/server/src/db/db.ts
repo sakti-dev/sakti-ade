@@ -158,6 +158,24 @@ const MIGRATIONS: readonly Migration[] = [
       "UPDATE workspaces SET phase = 'done' WHERE kind = 'plan'",
     ],
   },
+  {
+    id: 6,
+    name: "workspace-harness-and-permission-mode",
+    statements: [
+      // Per-workspace permission mode (`ask` | `accept_edits` |
+      // `full_access`). Persisted so a workspace that runs `agy` with
+      // `--dangerously-skip-permissions` keeps its full-access spawn flag
+      // across restarts instead of silently downgrading.
+      "ALTER TABLE workspaces ADD COLUMN permission_mode TEXT",
+      // Harnesses remember the binary that last answered `initialize` so the
+      // registry can honour per-harness overrides without re-probing.
+      `CREATE TABLE IF NOT EXISTS harness_settings (
+        harness_id TEXT PRIMARY KEY,
+        binary_path TEXT,
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+    ],
+  },
 ];
 
 export interface OpenedDb {

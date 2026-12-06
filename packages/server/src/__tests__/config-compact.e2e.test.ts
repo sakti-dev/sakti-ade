@@ -67,8 +67,7 @@ interface RuntimeAndScope {
 
 const startTestRuntime = async (
   dir: string,
-  label: string,
-  extra: { readonly compactionUsageIsStale?: boolean } = {}
+  label: string
 ): Promise<RuntimeAndScope> => {
   const scope = Effect.runSync(Scope.make());
   const runtime = await Effect.runPromise(
@@ -76,7 +75,6 @@ const startTestRuntime = async (
       dbPath: path.join(dir, `${label}.sqlite3`),
       harnessScriptPath: HARNESS_SCRIPT_PATH,
       token: "test-token",
-      ...extra,
     }).pipe(Scope.provide(scope))
   );
   return { runtime, scope };
@@ -539,17 +537,29 @@ describe("live ACP configOptions, usage coalescing, and /compact", () => {
     }
   });
 
-  it("with compactionUsageIsStale, drops in-compaction usage frames and resets used (keeping size) on success", async () => {
+  it("on an antigravity workspace, drops in-compaction usage frames and resets used (keeping size) on success", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-compact-stale-"));
-    const { runtime, scope } = await startTestRuntime(dir, "compact-stale", {
-      compactionUsageIsStale: true,
-    });
+    const { runtime, scope } = await startTestRuntime(dir, "compact-stale");
     const workspaceId = "ws-compact-stale-1";
     await seedWorkspace(runtime, workspaceId);
 
     try {
       const ws = await openWs(`${runtime.wsUrl}?token=test-token`);
       const events = collectEvents(ws);
+
+      // `compactionUsageIsStale` is a per-workspace dialect hook now, so the
+      // workspace has to run on `agy` rather than the default `vibe-acp`.
+      sendCommand(ws, {
+        type: "workspace.setHarness",
+        workspaceId,
+        harnessId: "antigravity",
+      });
+      await waitForCondition(
+        () =>
+          lastConfigOf(events)?.harnessId === "antigravity" &&
+          lastConfigOf(events)?.promptSteers === true,
+        "antigravity harness config"
+      );
 
       sendCommand(ws, { type: "chat.send", workspaceId, text: "hello" });
       await waitForCondition(
@@ -569,7 +579,15 @@ describe("live ACP configOptions, usage coalescing, and /compact", () => {
       // success reset publishes used:null with the preserved window size.
       const afterCompact = usagesOf(events).slice(beforeCompact);
       expect(afterCompact.map((e) => [e.used, e.size])).toEqual([[null, 8000]]);
-      expect(noticesOf(events)).toHaveLength(1);
+      // The harness-switch divider is its own notice; the compaction turn
+      // still collapses into exactly one.
+      expect(
+        noticesOf(events).filter(
+          (e) =>
+            e.payload.kind === "notice" &&
+            e.payload.label === "Context compacted"
+        )
+      ).toHaveLength(1);
 
       ws.close();
     } finally {

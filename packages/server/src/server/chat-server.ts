@@ -291,6 +291,16 @@ export const handleHttpRequest = (
       return HttpServerResponse.jsonUnsafe({ ok: true });
     }
 
+    // Registered harnesses + live availability/auth state so the desktop
+    // composer can offer `vibe-acp` and Antigravity with capabilities
+    // (`promptSteers`) and the `agy --login` recovery hint.
+    if (url.pathname === "/harnesses" && request.method === "GET") {
+      const hub = yield* ChatHub;
+      return HttpServerResponse.jsonUnsafe({
+        harnesses: hub.harnessAvailability(),
+      }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+    }
+
     if (url.pathname === "/ws") {
       const hub = yield* ChatHub;
       const socket = yield* request.upgrade;

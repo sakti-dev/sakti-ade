@@ -69,10 +69,53 @@ export interface WorkspaceSetConfigCommand {
   readonly value: string;
 }
 
+/**
+ * Client permission mode. `full_access` spawns `agy` with
+ * `--dangerously-skip-permissions` and auto-approves standard permission
+ * requests server-side; `interaction_` permissions and `elicitation/create`
+ * questions always wait for the user.
+ */
+export type PermissionMode = "ask" | "accept_edits" | "full_access";
+
+/**
+ * Mid-workspace harness switch (idle only). Tears down just that workspace's
+ * ACP subprocess, keeps historical turn provenance in SQLite, clears the
+ * stored `harness_session_id`, and seeds the new harness with a handoff.
+ */
+export interface WorkspaceSetHarnessCommand {
+  readonly type: "workspace.setHarness";
+  readonly workspaceId: string;
+  readonly harnessId: string;
+}
+
+/** One inline question field surfaced by `elicitation/create` forms. */
+export interface QuestionFieldDto {
+  readonly name: string;
+  readonly label: string;
+  readonly type: "text" | "choice";
+  readonly options?: readonly {
+    readonly value: string;
+    readonly label: string;
+  }[];
+  readonly placeholder?: string;
+}
+
+/**
+ * Inline questionnaire carried by a permission card. Antigravity sends
+ * `elicitation/create` requests (and `interaction_` permission fallbacks) for
+ * `ask_question`; both render as the same interactive card.
+ */
+export interface PermissionQuestionDto {
+  readonly message: string;
+  readonly fields: readonly QuestionFieldDto[];
+}
+
 export interface PermissionReplyCommand {
   readonly type: "permission.reply";
   readonly permissionId: string;
   readonly optionId: string;
+  /** Answers for an `elicitation` question card, keyed by field name. */
+  readonly content?: Readonly<Record<string, string>>;
 }
 
 /** Mission lifecycle action triggered from the desktop UI. */
@@ -101,6 +144,7 @@ export type ClientCommand =
   | ChatQueueDeleteCommand
   | WorkspaceSubscribeCommand
   | WorkspaceSetConfigCommand
+  | WorkspaceSetHarnessCommand
   | WorkspaceResumeCommand
   | MissionActionCommand
   | PermissionReplyCommand;
@@ -166,6 +210,10 @@ export interface BlockPayloadPermission {
     readonly optionId: string;
     readonly label: string;
   }[];
+  /** `_meta["agy.security.warning"]` surfaced on permission cards. */
+  readonly warning?: string;
+  /** Inline `elicitation` / `interaction_` questionnaire, never auto-approved. */
+  readonly question?: PermissionQuestionDto;
 }
 
 export interface BlockPayloadTurnError {
@@ -231,6 +279,8 @@ export interface PermissionRequestEvent {
     readonly optionId: string;
     readonly label: string;
   }[];
+  readonly warning?: string;
+  readonly question?: PermissionQuestionDto;
 }
 
 export interface ServerErrorEvent {
@@ -285,6 +335,25 @@ export interface WorkspaceConfigEvent {
   readonly workspaceId: string;
   readonly configOptions: readonly ConfigOptionDto[];
   readonly selected: WorkspaceConfigSelection;
+  /** Harness the workspace runs on right now (`vibe-acp` | `antigravity`). */
+  readonly harnessId: string;
+  /** True when `chat.steer` dispatches a concurrent prompt (**Steer**). */
+  readonly promptSteers: boolean;
+}
+
+/** One registered ACP harness plus its live availability/auth state. */
+export interface HarnessAvailabilityDto {
+  readonly id: string;
+  readonly label: string;
+  readonly available: boolean;
+  readonly binaryPath: string | null;
+  /** Display command, e.g. `vibe-acp` or `agy acp --disable-telemetry`. */
+  readonly command: string;
+  readonly promptSteers: boolean;
+  /** Antigravity credentials are missing (`agy --login` required). */
+  readonly signInRequired: boolean;
+  /** Why a harness is unavailable (no executable, failed preflight). */
+  readonly reason?: string;
 }
 
 /** Coalesced ACP `usage_update`: `null` means unknown (never a 0 reset). */
@@ -513,6 +582,7 @@ export const isClientCommand = (value: unknown): value is ClientCommand => {
     type === "chat.queueDelete" ||
     type === "workspace.subscribe" ||
     type === "workspace.setConfig" ||
+    type === "workspace.setHarness" ||
     type === "workspace.resume" ||
     type === "mission.action" ||
     type === "permission.reply"

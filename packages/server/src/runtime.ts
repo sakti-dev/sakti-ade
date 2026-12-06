@@ -9,6 +9,7 @@ import { Context, Effect, Exit, Layer, Scope } from "effect";
 import { HttpServer } from "effect/http";
 import { ServeError } from "effect/http/HttpServerError";
 
+import type { CreateHarnessRegistryOptions } from "./harness/harness-registry.ts";
 import { HistoryError } from "./history/history-store.ts";
 import { HistoryStore } from "./history/history-store.ts";
 import { ChatHub } from "./hub/chat-hub.ts";
@@ -26,7 +27,18 @@ export interface RuntimeHandle {
 
 export interface RuntimeOptions {
   readonly dbPath: string;
-  readonly harnessScriptPath: string;
+  /**
+   * Harness executable, or a `.ts`/`.js`/`.mjs` script that stands in for both
+   * registered harnesses (tests, custom harnesses).
+   */
+  readonly harnessScriptPath?: string | undefined;
+  /** Registered harnesses; defaults to `vibe-acp` + `antigravity`. */
+  readonly harnessOptions?:
+    | Omit<
+        CreateHarnessRegistryOptions,
+        "binaryOverrides" | "harnessScriptPath"
+      >
+    | undefined;
   readonly token?: string | undefined;
   /**
    * Root for managed Mission worktrees. Defaults to `<db dir>/worktrees` so
@@ -35,11 +47,6 @@ export interface RuntimeOptions {
   readonly worktreesRoot?: string | undefined;
   /** Graceful-cancel unwind timeout; defaults to ~3s per spec. */
   readonly cancelUnwindTimeoutMs?: number | undefined;
-  /**
-   * Dialect hook (Ticket 05, `agy`): drop pre-compaction `usage_update`
-   * frames during `/compact` and reset `used` on success.
-   */
-  readonly compactionUsageIsStale?: boolean | undefined;
 }
 
 export const startRuntime = (
@@ -63,7 +70,12 @@ export const startRuntime = (
       ),
       Layer.provideMerge(
         ChatHub.layer({
-          harnessScriptPath: options.harnessScriptPath,
+          ...(options.harnessScriptPath === undefined
+            ? {}
+            : { harnessScriptPath: options.harnessScriptPath }),
+          ...(options.harnessOptions === undefined
+            ? {}
+            : { harnessOptions: options.harnessOptions }),
           worktreesRoot,
           mcpServersFor: (workspaceId) =>
             mcpEndpoint.httpUrl.length === 0
@@ -81,9 +93,6 @@ export const startRuntime = (
                 ],
           ...(options.cancelUnwindTimeoutMs !== undefined
             ? { cancelUnwindTimeoutMs: options.cancelUnwindTimeoutMs }
-            : {}),
-          ...(options.compactionUsageIsStale !== undefined
-            ? { compactionUsageIsStale: options.compactionUsageIsStale }
             : {}),
         })
       ),

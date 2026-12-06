@@ -1,5 +1,6 @@
 import type {
   ConfigOptionDto,
+  HarnessAvailabilityDto,
   QueuedMessageDto,
   ServerEvent,
   TurnSummaryDto,
@@ -10,6 +11,7 @@ import { createMemo, createSignal, flush } from "solid-js";
 
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import { createLogger } from "~/shared/lib/logger";
+import { fetchHarnesses } from "~/shared/lib/server-api";
 import type { WsClient } from "~/shared/lib/ws-client";
 
 const chatLogger = createLogger({ domain: "CHAT", module: "chat-store" });
@@ -120,6 +122,10 @@ const [queuedMessagesByWorkspace, setQueuedMessagesByWorkspace] = createSignal<
 export interface WorkspaceConfigState {
   configOptions: readonly ConfigOptionDto[];
   selected: WorkspaceConfigSelection;
+  /** Harness the workspace runs on; drives the composer Harness chip. */
+  harnessId: string;
+  /** Steer vs Interrupt & send for queued prompts. */
+  promptSteers: boolean;
 }
 
 /** Coalesced ACP context usage (`null` = unknown), per workspace. */
@@ -130,6 +136,12 @@ export interface WorkspaceUsageState {
 
 const [workspaceConfigByWorkspace, setWorkspaceConfigByWorkspace] =
   createSignal<Record<string, WorkspaceConfigState>>({});
+/** Registered harnesses from `GET /harnesses` (composer Harness selector). */
+const [harnesses, setHarnesses] = createSignal<
+  readonly HarnessAvailabilityDto[]
+>([]);
+/** Set when `agy` answers `-32000 Authentication required`. */
+const [signInRequired, setSignInRequired] = createSignal(false);
 const [workspaceUsageByWorkspace, setWorkspaceUsageByWorkspace] = createSignal<
   Record<string, WorkspaceUsageState>
 >({});
@@ -184,6 +196,50 @@ const workspaceUsage = createMemo(
   () => workspaceUsageByWorkspace()[scopeKey()]
 );
 
+/** Harness the active workspace runs on (`vibe-acp` | `antigravity`). */
+const workspaceHarnessId = createMemo(
+  () => workspaceConfigByWorkspace()[scopeKey()]?.harnessId ?? "vibe-acp"
+);
+
+/**
+ * True when `chat.steer` runs a concurrent prompt (**Steer**) instead of
+ * cancelling the live turn (**Interrupt & send**).
+ */
+const promptSteers = createMemo(
+  () => workspaceConfigByWorkspace()[scopeKey()]?.promptSteers === true
+);
+
+/** Reloads the harness catalog from the server (best-effort). */
+const refreshHarnesses = async (): Promise<void> => {
+  const catalog = await fetchHarnesses();
+  if (catalog !== null) {
+    flush(() => {
+      setHarnesses(catalog);
+    });
+  }
+};
+
+/** Switches the active workspace's harness (server tears down its subprocess). */
+const setWorkspaceHarness = (harnessId: string): void => {
+  const workspaceId = scopeKey();
+  chatLogger.info("workspace_set_harness", { harnessId, workspaceId });
+  flush(() => {
+    setSignInRequired(false);
+  });
+  activeWsClient?.send({
+    type: "workspace.setHarness",
+    harnessId,
+    workspaceId,
+  });
+};
+
+/** Dismisses the `agy --login` banner after the user signs in. */
+const dismissSignIn = (): void => {
+  flush(() => {
+    setSignInRequired(false);
+  });
+};
+
 const handleWorkspaceConfig = (
   event: Extract<ServerEvent, { type: "workspace.config" }>
 ): void => {
@@ -192,9 +248,14 @@ const handleWorkspaceConfig = (
       ...prev,
       [event.workspaceId]: {
         configOptions: [...event.configOptions],
+        harnessId: event.harnessId,
+        promptSteers: event.promptSteers,
         selected: event.selected,
       },
     }));
+    // A successful config replay means the harness session opened: the
+    // sign-in hint no longer applies.
+    setSignInRequired(false);
   });
 };
 
@@ -386,12 +447,22 @@ const handleTurnEnd = (
   });
 };
 
+const SIGN_IN_HINT_PATTERN =
+  /agy --login|not signed in|authentication required/iu;
+
 const handleServerError = (
   event: Extract<ServerEvent, { type: "server.error" }>
 ): void => {
   chatLogger.error("server_error", event.message, {
     workspaceId: event.workspaceId,
   });
+  if (SIGN_IN_HINT_PATTERN.test(event.message)) {
+    // `agy` needs host credentials: show the actionable banner instead of a
+    // raw `-32000` turn failure.
+    flush(() => {
+      setSignInRequired(true);
+    });
+  }
   if (event.workspaceId !== scopeKey()) {
     return;
   }
@@ -632,6 +703,34 @@ const handleAcpUpdate = (
       category === "listFiles" ||
       category === "fileChange";
 
+    // Question cards (`elicitation` / `interaction_`) always wait for the
+    // user, even in full access: they carry the agent's own questions.
+    if (payload.question !== undefined) {
+      chatLogger.info("acp_permission_question", {
+        permissionId: blockId,
+        title: payload.title,
+        workspaceId: event.workspaceId,
+      });
+      enqueuePermission({
+        approveOptionId: approveOpt,
+        denyOptionId: denyOpt,
+        id: blockId,
+        missionName: event.workspaceId,
+        question: payload.question,
+        title: payload.title,
+        toolCallId: payload.toolCallId,
+        workspaceId: event.workspaceId,
+        ...(payload.warning === undefined ? {} : { warning: payload.warning }),
+      });
+      flush(() => {
+        setWorkspaceStatus((prev) => ({
+          ...prev,
+          [event.workspaceId]: "needs_approval",
+        }));
+      });
+      return;
+    }
+
     if (
       mode === "full_access" ||
       (mode === "accept_edits" && isEditOrReadCategory)
@@ -674,6 +773,7 @@ const handleAcpUpdate = (
       title: payload.title,
       toolCallId: payload.toolCallId,
       workspaceId: event.workspaceId,
+      ...(payload.warning === undefined ? {} : { warning: payload.warning }),
     });
   }
 };
@@ -774,6 +874,8 @@ const connectChatRuntime = (
   activeBaseUrl = baseUrl.replace(/\/$/, "");
   activeToken = token;
   unsubscribeWs = client.onEvent(handleServerEvent);
+  // Harness catalog drives the composer chip; refresh is best-effort.
+  void refreshHarnesses();
 };
 
 const TOOL_STATUS_MAP = {
@@ -931,6 +1033,9 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
         }
       : null;
 
+  // A divider turn (`Switched harness to ...`) has no echoed prompt block, so
+  // it renders as its notice line only instead of a stray user bubble.
+  const hasPrompt = firstBlock?.payload.kind === "text" && dto.userText !== "";
   return {
     endedAt,
     error: dto.status === "error" ? "Turn failed" : null,
@@ -943,14 +1048,16 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
     startedAt,
     summary,
     turnId: dto.id,
-    userMessage: {
-      content: dto.userText,
-      id: `${dto.id}-user`,
-      isStreaming: false,
-      parts: [{ type: "text", text: dto.userText }],
-      role: "user",
-      timestamp: startedAt,
-    },
+    userMessage: hasPrompt
+      ? {
+          content: dto.userText,
+          id: `${dto.id}-user`,
+          isStreaming: false,
+          parts: [{ type: "text", text: dto.userText }],
+          role: "user",
+          timestamp: startedAt,
+        }
+      : null,
     working: dto.status === "streaming",
   };
 };
@@ -1100,6 +1207,7 @@ const resetChat = (): void => {
     setQueuedMessagesByWorkspace({});
     setWorkspaceConfigByWorkspace({});
     setWorkspaceUsageByWorkspace({});
+    setSignInRequired(false);
   });
   activeSessionStore.actions.reset();
 };
@@ -1145,7 +1253,8 @@ const lastUserMessageForWorkspace = (
 
 const replyPermission = (
   permission: QueuedPermission,
-  optionId: string
+  optionId: string,
+  content?: Readonly<Record<string, string>>
 ): void => {
   removePermission(permission.id);
   chatLogger.info("permission_reply", {
@@ -1163,20 +1272,38 @@ const replyPermission = (
     optionId,
     permissionId: permission.id,
     type: "permission.reply",
+    ...(content === undefined ? {} : { content }),
   });
+};
+
+/**
+ * Answers an inline `elicitation` / `interaction_` questionnaire. The answers
+ * travel back to the harness as the `elicitation/create` result content.
+ */
+const answerQuestion = (
+  permission: QueuedPermission,
+  optionId: string,
+  content: Readonly<Record<string, string>>
+): void => {
+  replyPermission(permission, optionId, content);
 };
 
 export {
   activeSessionStore,
+  answerQuestion,
   cancelTurn,
   connectChatRuntime,
+  dismissSignIn,
   getDraft,
+  harnesses,
   hasMoreTurns,
   isActiveTurnStatus,
   lastUserMessageForWorkspace,
   loadOlderTurns,
   permissionMode,
+  promptSteers,
   queuedPrompts,
+  refreshHarnesses,
   removeQueuedMessage,
   replyPermission,
   resetChat,
@@ -1185,10 +1312,13 @@ export {
   setDraft,
   setPermissionMode,
   setWorkspaceConfig,
+  setWorkspaceHarness,
+  signInRequired,
   steerQueuedMessage,
   switchWorkspace,
   thread,
   workspaceConfig,
+  workspaceHarnessId,
   workspaceStatus,
   workspaceUsage,
 };

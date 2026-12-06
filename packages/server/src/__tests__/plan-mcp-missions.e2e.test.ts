@@ -12,7 +12,7 @@ import type {
   TurnSummaryDto,
   WorkspaceRowDto,
 } from "../protocol.ts";
-import { startRuntime } from "../runtime.ts";
+import { startRuntime, type RuntimeHandle } from "../runtime.ts";
 
 const HARNESS_SCRIPT_PATH = path.resolve(
   import.meta.dirname,
@@ -53,9 +53,21 @@ const makeProjectRepo = (dir: string): string => {
 
 interface TestRuntime {
   readonly httpUrl: string;
+  readonly historyStore: RuntimeHandle["historyStore"];
   readonly worktreesRoot: string;
   readonly stop: () => Promise<void>;
 }
+
+/** Harness currently assigned to a workspace row (`workspaces.harness_id`). */
+const workspaceHarness = async (
+  runtime: TestRuntime,
+  workspaceId: string
+): Promise<string | null> =>
+  (
+    await Effect.runPromise(
+      runtime.historyStore.getWorkspaceSession(workspaceId)
+    )
+  )?.harnessId ?? null;
 
 const startTestRuntime = async (dir: string): Promise<TestRuntime> => {
   const scope = Effect.runSync(Scope.make());
@@ -67,6 +79,7 @@ const startTestRuntime = async (dir: string): Promise<TestRuntime> => {
     }).pipe(Scope.provide(scope))
   );
   return {
+    historyStore: runtime.historyStore,
     httpUrl: runtime.httpUrl,
     stop: () => Effect.runPromise(Scope.close(scope, Exit.void)),
     worktreesRoot: runtime.worktreesRoot,
@@ -550,6 +563,33 @@ describe("Mission worktrees", () => {
         missionId: mission.id,
       });
       expect(got.text).toContain("Worktree Plumbing");
+
+      // `create_mission({ harnessId })` assigns the Mission's harness while
+      // the workspace row keeps the default when it is omitted.
+      const agyMissionResult = await mcpCall(
+        runtime.httpUrl,
+        planId,
+        "create_mission",
+        {
+          goal: "Run the mission on Antigravity",
+          harnessId: "antigravity",
+          name: "Antigravity Mission",
+        }
+      );
+      expect(agyMissionResult.isError).toBe(false);
+      const agyMission = findMission(
+        await readProject(runtime.httpUrl, project.id),
+        "Antigravity Mission"
+      );
+      expect(await workspaceHarness(runtime, agyMission.id)).toBe(
+        "antigravity"
+      );
+      expect(await workspaceHarness(runtime, mission.id)).toBe("vibe-acp");
+      await waitForLatestTurnSettled(
+        runtime.httpUrl,
+        agyMission.id,
+        "agy specify"
+      );
 
       // A repo without commits cannot be delegated to.
       const emptyRepo = path.join(dir, "empty-repo");

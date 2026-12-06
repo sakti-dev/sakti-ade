@@ -2,6 +2,39 @@ export * from "./db/schema.ts";
 export { openDb } from "./db/db.ts";
 export { normalizeConfigOptions } from "./harness/acp-config-options.ts";
 export {
+  ACP_DIALECTS,
+  ACP_HARNESS_IDS,
+  ANTIGRAVITY_SIGN_IN_HINT,
+  antigravityDialect,
+  dialectForHarnessId,
+  extractSecurityWarning,
+  isAcpHarnessId,
+  isRecoverableSessionLoss,
+  mapHarnessError,
+  vibeDialect,
+} from "./harness/acp-dialect.ts";
+export type {
+  AcpDialect,
+  AcpHarnessId,
+  InstructionsDelivery,
+  ResumePreference,
+} from "./harness/acp-dialect.ts";
+export {
+  createHarnessRegistry,
+  harnessBinaryCandidates,
+  probeHarnessInitialize,
+  scrubAntigravityAcpEnvironment,
+} from "./harness/harness-registry.ts";
+export type {
+  CreateHarnessRegistryOptions,
+  HarnessDescriptor,
+  HarnessLaunchRequest,
+  HarnessProbe,
+  HarnessProbeResult,
+  HarnessRegistry,
+  HarnessResolvedLaunch,
+} from "./harness/harness-registry.ts";
+export {
   AcpContextTimeline,
   type AcpContextUsage,
   type CompactionOutcome,

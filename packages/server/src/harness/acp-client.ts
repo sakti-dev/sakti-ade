@@ -3,12 +3,13 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import type { ConfigOptionDto } from "../protocol.ts";
 import { extractConfigOptions } from "./acp-config-options.ts";
+import { dialectForHarnessId, type AcpDialect } from "./acp-dialect.ts";
 import {
   setupAcpSession,
   type AcpMcpServer,
   type AcpSessionStarted,
 } from "./acp-session-setup.ts";
-import { resolveHarnessLaunchSpec } from "./launch-spec.ts";
+import type { HarnessLaunchSpec } from "./launch-spec.ts";
 
 /**
  * A live ACP harness subprocess speaking newline-delimited JSON-RPC over
@@ -27,7 +28,7 @@ export interface AcpPromptResult {
 
 export class AcpConnectionError extends Schema.TaggedError<AcpConnectionError>()(
   "AcpConnectionError",
-  { message: Schema.String }
+  { message: Schema.String, code: Schema.optional(Schema.Number) }
 ) {}
 
 interface JsonRpcFrame {
@@ -43,11 +44,20 @@ const PromptResultSchema = Schema.Struct({ stopReason: Schema.String });
 
 const textEncoder = new TextEncoder();
 
+/** Standing instructions handed to a freshly created session. */
+export interface AcpEnsureSessionOptions {
+  /**
+   * Conversation context restored from SQLite. `meta-append` dialects receive
+   * it on `session/new._meta`; `first-turn-prefix` dialects get it framed onto
+   * the first prompt instead.
+   */
+  readonly instructions?: string | undefined;
+}
+
 export interface AcpConnection {
-  readonly ensureSession: () => Effect.Effect<
-    AcpSessionStarted,
-    AcpConnectionError
-  >;
+  readonly ensureSession: (
+    options?: AcpEnsureSessionOptions
+  ) => Effect.Effect<AcpSessionStarted, AcpConnectionError>;
   readonly prompt: (
     text: string
   ) => Effect.Effect<AcpPromptResult, AcpConnectionError>;
@@ -98,6 +108,11 @@ export const connect = (options: {
   readonly savedSessionId?: string | null | undefined;
   /** Built-in `/mcp` servers handed to `session/new` (role-scoped). */
   readonly mcpServers?: readonly AcpMcpServer[] | undefined;
+  /**
+   * Composable dialect hooks. Defaults to `vibe-acp` so single-harness callers
+   * (and the mock harness) keep working unchanged.
+   */
+  readonly dialect?: AcpDialect | undefined;
   readonly onAttachChange?: ((attaching: boolean) => void) | undefined;
   readonly onNotification: (
     notification: AcpNotificationFrame
@@ -259,28 +274,69 @@ export const connect = (options: {
 
     let startedSession: AcpSessionStarted | null = null;
     const cwd = options.cwd ?? process.cwd();
+    const dialect = options.dialect ?? dialectForHarnessId("vibe-acp");
+    // Standing instructions are delivered exactly once per session: through
+    // `session/new._meta` for `meta-append` dialects, or framed onto the first
+    // prompt for `first-turn-prefix` dialects.
+    let pendingInstructions: string | null = null;
 
-    const ensureSession = (): Effect.Effect<
-      AcpSessionStarted,
-      AcpConnectionError
-    > =>
+    const ensureSession = (
+      sessionOptions?: AcpEnsureSessionOptions
+    ): Effect.Effect<AcpSessionStarted, AcpConnectionError> =>
       Effect.gen(function* () {
         if (startedSession !== null) {
           return startedSession;
         }
+        const instructions = sessionOptions?.instructions?.trim() ?? "";
+        pendingInstructions = instructions.length > 0 ? instructions : null;
         const started = yield* setupAcpSession({
           cwd,
           savedSessionId: options.savedSessionId,
           ...(options.mcpServers === undefined
             ? {}
             : { mcpServers: options.mcpServers }),
+          ...(dialect.clientCapabilities === undefined
+            ? {}
+            : { clientCapabilities: dialect.clientCapabilities }),
+          ...(pendingInstructions === null
+            ? {}
+            : { instructions: pendingInstructions }),
+          instructionsDelivery: dialect.instructionsDelivery,
           request,
+          resumePreference: dialect.resumePreference,
+          ...(dialect.sessionLost === undefined
+            ? {}
+            : { sessionLost: dialect.sessionLost }),
           errorMessage: (error) => error.message,
           onAttachChange: options.onAttachChange,
         });
         startedSession = started;
+        if (started.kind !== "new") {
+          // A reattached session (`session/load`/`session/resume`) already
+          // carries the conversation; framing the handoff onto its first
+          // prompt would duplicate history.
+          pendingInstructions = null;
+        }
         return started;
       });
+
+    /**
+     * Applies the dialect's first-turn instruction framing (once) so a fresh
+     * `session/new` still receives the SQLite handoff on `vibe-acp`, where
+     * `session/new._meta` is not supported.
+     */
+    const frameFirstTurn = (text: string): string => {
+      if (
+        pendingInstructions === null ||
+        dialect.instructionsDelivery !== "first-turn-prefix"
+      ) {
+        pendingInstructions = null;
+        return text;
+      }
+      const instructions = pendingInstructions;
+      pendingInstructions = null;
+      return `Previous conversation context (restored after harness session reset):\n${instructions}\n\nCurrent user message:\n${text}`;
+    };
 
     const prompt = (
       text: string
@@ -289,7 +345,7 @@ export const connect = (options: {
         const session = yield* ensureSession();
         const result = yield* request("session/prompt", {
           sessionId: session.sessionId,
-          prompt: [{ type: "text", text }],
+          prompt: [{ type: "text", text: frameFirstTurn(text) }],
         });
         return yield* Effect.try({
           try: () =>
@@ -331,11 +387,19 @@ export const connect = (options: {
     return { ensureSession, prompt, cancel, setConfigOption };
   });
 
-export const harnessCommand = (scriptPath: string): ChildProcess.Command => {
-  const spec = resolveHarnessLaunchSpec(scriptPath);
+/**
+ * Builds the spawn command for a resolved harness launch spec. A spec carries
+ * the exact command/args (including a conditional
+ * `--dangerously-skip-permissions`) and, for dialects that must isolate their
+ * environment (`agy`), the scrubbed environment to use verbatim.
+ */
+export const harnessCommand = (
+  spec: HarnessLaunchSpec
+): ChildProcess.Command => {
   console.log("[acp-client] spawning harness", {
     command: spec.command,
     args: spec.args,
+    envOverrides: spec.env === undefined ? 0 : Object.keys(spec.env).length,
   });
   return ChildProcess.make(spec.command, [...spec.args], {
     ...(spec.env ? { env: spec.env } : {}),

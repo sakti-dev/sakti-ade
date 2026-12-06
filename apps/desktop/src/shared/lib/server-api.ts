@@ -1,4 +1,5 @@
 import type {
+  HarnessAvailabilityDto,
   MissionConflictDto,
   OnboardingStatusDto,
   ProjectWithWorkspacesDto,
@@ -72,6 +73,16 @@ const request = async <T>(
     apiLogger.error("http-request-error", error, { path });
     return null;
   }
+};
+
+/** Registered ACP harnesses plus availability/auth (`GET /harnesses`). */
+export const fetchHarnesses = async (): Promise<
+  readonly HarnessAvailabilityDto[] | null
+> => {
+  const result = await request<{ harnesses: HarnessAvailabilityDto[] }>(
+    "/harnesses"
+  );
+  return result?.body?.harnesses ?? null;
 };
 
 export const fetchProjects = async (): Promise<

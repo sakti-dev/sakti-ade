@@ -16,6 +16,7 @@ import type {
   BlockDto,
   BlockPayload,
   InterruptedWorkspaceDto,
+  PermissionMode,
   MissionApprovalDto,
   MissionPhase,
   ProjectDto,
@@ -139,6 +140,8 @@ export interface MissionRowUpdate {
 
 export interface MissionRowCreate {
   readonly workspaceId: string;
+  /** Harness assigned by `create_mission({ harnessId })`; defaults to vibe-acp. */
+  readonly harnessId?: string | undefined;
   readonly projectId: string;
   readonly name: string;
   readonly branch: string;
@@ -221,6 +224,32 @@ export class HistoryStore extends Context.Service<
       readonly harnessId: string;
       readonly harnessSessionId: string;
     }) => Effect.Effect<void, HistoryError>;
+    /** Persisted client permission mode; null when never set. */
+    readonly getWorkspacePermissionMode: (
+      workspaceId: string
+    ) => Effect.Effect<PermissionMode | null, HistoryError>;
+    readonly setWorkspacePermissionMode: (
+      workspaceId: string,
+      mode: PermissionMode
+    ) => Effect.Effect<void, HistoryError>;
+    /** Per-harness binary overrides stored by Settings (`harness_settings`). */
+    readonly harnessBinaryOverrides: () => Effect.Effect<
+      Partial<Record<"vibe-acp" | "antigravity", string>>,
+      HistoryError
+    >;
+    /**
+     * Appends a standalone notice turn (no prompt, no assistant reply) so a
+     * timeline divider such as `Switched harness to ...` survives reloads.
+     */
+    readonly appendWorkspaceNotice: (input: {
+      readonly workspaceId: string;
+      readonly payload: Extract<BlockPayload, { kind: "notice" }>;
+      /** Harness the divider belongs to (the one being switched to). */
+      readonly harnessId?: string | undefined;
+    }) => Effect.Effect<
+      BlockWritten & { readonly turnId: string },
+      HistoryError
+    >;
     /** Persisted model/thinking preferences; null when the id is unknown. */
     readonly getWorkspaceConfig: (
       workspaceId: string
@@ -840,6 +869,114 @@ export class HistoryStore extends Context.Service<
               .run(input.harnessId, input.harnessSessionId, input.turnId);
           });
 
+        const PERMISSION_MODES = new Set<PermissionMode>([
+          "ask",
+          "accept_edits",
+          "full_access",
+        ]);
+
+        const getWorkspacePermissionMode = (
+          workspaceId: string
+        ): Effect.Effect<PermissionMode | null, HistoryError> =>
+          runDb(() => {
+            const row = sqlite
+              .prepare("SELECT permission_mode FROM workspaces WHERE id = ?")
+              .get(workspaceId) as
+              | { permission_mode: string | null }
+              | undefined;
+            const value = row?.permission_mode;
+            return typeof value === "string" &&
+              PERMISSION_MODES.has(value as PermissionMode)
+              ? (value as PermissionMode)
+              : null;
+          });
+
+        const setWorkspacePermissionMode = (
+          workspaceId: string,
+          mode: PermissionMode
+        ): Effect.Effect<void, HistoryError> =>
+          runDb(() => {
+            sqlite
+              .prepare(
+                "UPDATE workspaces SET permission_mode = ?, updated_at = ? WHERE id = ?"
+              )
+              .run(mode, nowIso(), workspaceId);
+          });
+
+        const harnessBinaryOverrides = (): Effect.Effect<
+          Partial<Record<"vibe-acp" | "antigravity", string>>,
+          HistoryError
+        > =>
+          runDb(() => {
+            const rows = sqlite
+              .prepare(
+                "SELECT harness_id, binary_path FROM harness_settings WHERE binary_path IS NOT NULL"
+              )
+              .all() as { harness_id: string; binary_path: string }[];
+            const overrides: Partial<
+              Record<"vibe-acp" | "antigravity", string>
+            > = {};
+            for (const row of rows) {
+              if (
+                row.harness_id === "vibe-acp" ||
+                row.harness_id === "antigravity"
+              ) {
+                overrides[row.harness_id] = row.binary_path;
+              }
+            }
+            return overrides;
+          });
+
+        /**
+         * Standalone divider turn: the harness switch writes one durable
+         * notice with no prompt echo, so reloads show the same centered
+         * divider the live event produced.
+         */
+        const appendWorkspaceNotice = (input: {
+          readonly workspaceId: string;
+          readonly payload: Extract<BlockPayload, { kind: "notice" }>;
+          readonly harnessId?: string | undefined;
+        }): Effect.Effect<
+          BlockWritten & { readonly turnId: string },
+          HistoryError
+        > =>
+          runDb(() =>
+            runTx(sqlite, () => {
+              const turnId = randomUUID();
+              const blockId = randomUUID();
+              const createdAt = nowIso();
+              const turnSeq = allocateSeq(input.workspaceId);
+              sqlite
+                .prepare(
+                  "INSERT INTO turns (id, workspace_id, seq, status, harness_id, user_text, created_at, completed_at) VALUES (?, ?, ?, 'completed', ?, ?, ?, ?)"
+                )
+                .run(
+                  turnId,
+                  input.workspaceId,
+                  turnSeq,
+                  input.harnessId ?? null,
+                  input.payload.label,
+                  createdAt,
+                  createdAt
+                );
+              const seq = allocateSeq(input.workspaceId);
+              sqlite
+                .prepare(
+                  "INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'notice', ?, 'settled', ?, ?)"
+                )
+                .run(
+                  blockId,
+                  turnId,
+                  input.workspaceId,
+                  seq,
+                  JSON.stringify(input.payload),
+                  createdAt,
+                  createdAt
+                );
+              return { blockId, seq, turnId };
+            })
+          );
+
         const CONFIG_COLUMN_BY_ID: Record<string, string> = {
           model: "model_id",
           thinking: "thinking_level",
@@ -1397,8 +1534,8 @@ export class HistoryStore extends Context.Service<
                 .prepare(
                   `INSERT INTO workspaces
                      (id, project_id, kind, name, branch, base_branch, worktree_path,
-                      status, phase, goal, review_round, created_at, updated_at)
-                   VALUES (?, ?, 'mission', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+                      status, phase, goal, harness_id, review_round, created_at, updated_at)
+                   VALUES (?, ?, 'mission', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
                 )
                 .run(
                   input.workspaceId,
@@ -1410,6 +1547,7 @@ export class HistoryStore extends Context.Service<
                   input.status,
                   input.phase,
                   input.goal,
+                  input.harnessId ?? "vibe-acp",
                   now,
                   now
                 );
@@ -1521,6 +1659,10 @@ export class HistoryStore extends Context.Service<
           createMissionRow,
           updateMissionRow,
           getProjectById,
+          getWorkspacePermissionMode,
+          setWorkspacePermissionMode,
+          harnessBinaryOverrides,
+          appendWorkspaceNotice,
           flush,
         };
       })

@@ -2,6 +2,7 @@ import { Effect } from "effect";
 
 import type { ConfigOptionDto } from "../protocol.ts";
 import { extractConfigOptions } from "./acp-config-options.ts";
+import type { InstructionsDelivery, ResumePreference } from "./acp-dialect.ts";
 
 export type AcpSessionStarted =
   | {
@@ -55,6 +56,19 @@ export interface AcpSetupOptions<E> {
   readonly savedSessionId?: string | null | undefined;
   /** MCP servers advertised on `session/new` / restored sessions. */
   readonly mcpServers?: readonly AcpMcpServer[] | undefined;
+  /** `session/load` (vibe-acp) vs `session/resume` (agy) reattach. */
+  readonly resumePreference?: ResumePreference | undefined;
+  /**
+   * Standing instructions for a freshly created session. Delivered through
+   * `session/new._meta.antigravity.systemPrompt.append` when the dialect uses
+   * `meta-append`; `first-turn-prefix` dialects frame the first prompt instead.
+   */
+  readonly instructions?: string | undefined;
+  readonly instructionsDelivery?: InstructionsDelivery | undefined;
+  /** Dialect `initialize.clientCapabilities` (e.g. `elicitation` forms). */
+  readonly clientCapabilities?: Readonly<Record<string, unknown>> | undefined;
+  /** Dialect session-loss predicate, used to mark a poisoned session. */
+  readonly sessionLost?: ((message: string) => boolean) | undefined;
   readonly request: (
     method: string,
     params: unknown
@@ -184,6 +198,44 @@ const tryOpenSavedSession = <E>(options: {
   });
 
 /**
+ * Picks the restore method the dialect prefers, falling back to whatever the
+ * agent advertises. `vibe-acp` prefers `session/load` (it replays history),
+ * Antigravity prefers `session/resume` (reattach without replay).
+ */
+const selectRestoreMethod = (input: {
+  readonly preference: ResumePreference;
+  readonly supportsLoad: boolean;
+  readonly supportsResume: boolean;
+}): "session/load" | "session/resume" | undefined => {
+  const load = input.supportsLoad ? ("session/load" as const) : undefined;
+  const resume = input.supportsResume ? ("session/resume" as const) : undefined;
+  return input.preference === "resume" ? (resume ?? load) : (load ?? resume);
+};
+
+/**
+ * `session/new._meta` carrying standing instructions for `meta-append`
+ * dialects (`_meta.antigravity.systemPrompt.append`).
+ */
+const instructionsMeta = <E>(
+  options: AcpSetupOptions<E>
+):
+  | {
+      readonly antigravity: {
+        readonly systemPrompt: { readonly append: string };
+      };
+    }
+  | undefined => {
+  const instructions = options.instructions?.trim() ?? "";
+  if (
+    options.instructionsDelivery !== "meta-append" ||
+    instructions.length === 0
+  ) {
+    return undefined;
+  }
+  return { antigravity: { systemPrompt: { append: instructions } } };
+};
+
+/**
  * Orca-aligned ACP session open handshake:
  * 1. `initialize` to inspect capabilities (`loadSession`, `sessionCapabilities`).
  * 2. When `savedSessionId` is present and supported, try `session/load`
@@ -200,6 +252,9 @@ export const setupAcpSession = <E>(
     const initRaw = yield* options.request("initialize", {
       protocolVersion: 1,
       clientInfo: { name: "sakti-code", version: "0.1.0" },
+      ...(options.clientCapabilities === undefined
+        ? {}
+        : { clientCapabilities: options.clientCapabilities }),
     });
     const init = (initRaw ?? {}) as AcpInitializeResult;
     const caps = init.agentCapabilities;
@@ -209,11 +264,11 @@ export const setupAcpSession = <E>(
 
     let restoreError: string | undefined;
     if (options.savedSessionId) {
-      const method = supportsLoad
-        ? "session/load"
-        : supportsResume
-          ? "session/resume"
-          : undefined;
+      const method = selectRestoreMethod({
+        preference: options.resumePreference ?? "load",
+        supportsLoad,
+        supportsResume,
+      });
       if (method !== undefined) {
         const opened = yield* tryOpenSavedSession({
           method,
@@ -233,7 +288,10 @@ export const setupAcpSession = <E>(
             configOptions: opened.configOptions,
           };
         }
-        restoreError = opened.reason;
+        restoreError =
+          options.sessionLost?.(opened.reason) === true
+            ? `session lost: ${opened.reason}`
+            : opened.reason;
       } else {
         restoreError = "agent does not advertise loadSession or session.resume";
       }
@@ -242,6 +300,9 @@ export const setupAcpSession = <E>(
     const sessionResult = yield* options.request("session/new", {
       cwd: options.cwd,
       mcpServers: [...mcpServers],
+      ...(instructionsMeta(options) === undefined
+        ? {}
+        : { _meta: instructionsMeta(options) }),
     });
     const sessionIdValue = (
       sessionResult as { sessionId?: unknown } | undefined

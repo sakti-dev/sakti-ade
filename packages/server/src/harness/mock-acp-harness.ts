@@ -8,6 +8,16 @@
 
 const SESSION_ID = "mock-session-1";
 
+/**
+ * Antigravity (`agy acp`) emulation, selected by `SAKTI_MOCK_HARNESS=antigravity`
+ * (the harness registry sets it for script-mode `antigravity` launches). It
+ * speaks `session/resume`, `_meta.antigravity.systemPrompt.append`,
+ * `elicitation/create`, `interaction_` permission fallbacks, vendor tool keys,
+ * and the `-32000 Authentication required` error.
+ */
+const AGY_MODE = process.env["SAKTI_MOCK_HARNESS"] === "antigravity";
+const AGY_SESSION_LOSS_FILE = process.env["SAKTI_MOCK_SESSION_LOSS_FILE"];
+
 const send = (message: unknown): void => {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 };
@@ -22,6 +32,9 @@ interface JsonRpcMessage {
     configId?: string;
     value?: string;
     mcpServers?: readonly unknown[];
+    _meta?: {
+      antigravity?: { systemPrompt?: { append?: string } };
+    };
   };
   result?: unknown;
 }
@@ -151,6 +164,18 @@ const emitToolCall = (
 // In-process prompt counter: a recycled subprocess would restart at 1, so
 // tests can tell warm (unchanged) from recycled connections apart.
 let promptCount = 0;
+// Concurrent `session/prompt` requests currently in flight (steering tests).
+let inFlightPrompts = 0;
+let maxConcurrentPrompts = 0;
+// `session/new._meta.antigravity.systemPrompt.append` recorded for assertions.
+let standingInstructions: string | null = null;
+// Set by `session/resume`; reported on the next prompt so tests can prove the
+// harness reattached to the stored session instead of starting a new one.
+let resumedSessionId: string | null = null;
+let cancelCount = 0;
+// Answers returned for `elicitation/create` / `interaction_` requests.
+let lastElicitationAnswer: unknown = null;
+let lastInteractionAnswer: unknown = null;
 let cancelWaiters: Array<(verdict: "cancelled") => void> = [];
 
 const waitForCancelOr = (timeoutMs: number): Promise<"cancelled" | "timeout"> =>
@@ -174,7 +199,165 @@ const respondPrompt = async (
   requestId: number,
   promptText: string
 ): Promise<void> => {
+  inFlightPrompts += 1;
+  maxConcurrentPrompts = Math.max(maxConcurrentPrompts, inFlightPrompts);
+  try {
+    await respondPromptInner(requestId, promptText);
+  } finally {
+    inFlightPrompts -= 1;
+  }
+};
+
+const respondPromptInner = async (
+  requestId: number,
+  promptText: string
+): Promise<void> => {
   promptCount += 1;
+  if (promptText.includes("report_argv")) {
+    // Proves which spawn flags reached the harness (`agy` full access).
+    emitAgentText(`ARGV: ${JSON.stringify(process.argv.slice(2))}`);
+    emitAgentText(`HARNESS_MODE: ${AGY_MODE ? "antigravity" : "vibe-acp"}`);
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("meta_probe")) {
+    // Standing instructions arrived as `session/new._meta...systemPrompt.append`.
+    emitAgentText(
+      `SYSTEM_PROMPT_APPEND: ${JSON.stringify(standingInstructions)}`
+    );
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("resume_probe")) {
+    emitAgentText(`RESUMED_SESSION: ${JSON.stringify(resumedSessionId)}`);
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("concurrency_probe")) {
+    emitAgentText(`MAX_CONCURRENT: ${maxConcurrentPrompts}`);
+    emitAgentText(`CANCELS: ${cancelCount}`);
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("exec_tool")) {
+    // Antigravity spells tool keys differently; the dialect normalizes them.
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: SESSION_ID,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tool-exec-1",
+          title: "Run the test suite",
+          kind: "execute",
+          status: "pending",
+          rawInput: { CommandLine: "pnpm test", Cwd: "/tmp/work" },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: SESSION_ID,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tool-exec-1",
+          title: "Run the test suite",
+          kind: "execute",
+          status: "completed",
+          rawOutput: { combinedOutput: "all green", exit_code: 2 },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("elicitation_form")) {
+    lastElicitationAnswer = await sendRequest("elicitation/create", {
+      message: "Which database should I use?",
+      requestedSchema: {
+        properties: {
+          engine: {
+            enum: ["postgres", "sqlite"],
+            title: "Engine",
+            type: "string",
+          },
+          note: { description: "Free text note", type: "string" },
+        },
+        required: ["engine"],
+        type: "object",
+      },
+      sessionId: SESSION_ID,
+    });
+    emitAgentText(
+      `ELICITATION_ANSWER: ${JSON.stringify(lastElicitationAnswer)}`
+    );
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("interaction_question")) {
+    lastInteractionAnswer = await sendRequest("session/request_permission", {
+      _meta: {
+        "agy.security.warning": "This command writes outside the workspace.",
+      },
+      options: [
+        { name: "Yes", optionId: "allow_once" },
+        { name: "No", optionId: "reject_once" },
+      ],
+      sessionId: SESSION_ID,
+      toolCall: {
+        title: "Ask question: keep the migration?",
+        toolCallId: "interaction_ask_1",
+      },
+    });
+    emitAgentText(
+      `INTERACTION_ANSWER: ${JSON.stringify(lastInteractionAnswer)}`
+    );
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("security_warning")) {
+    await sendRequest("session/request_permission", {
+      _meta: { "agy.security.warning": "Removing files inside the repo." },
+      options: [
+        { name: "Allow once", optionId: "allow_once" },
+        { name: "Reject once", optionId: "reject_once" },
+      ],
+      sessionId: SESSION_ID,
+      toolCall: { title: "Delete build output", toolCallId: "tool-warn-1" },
+    });
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("unauth")) {
+    send({
+      jsonrpc: "2.0",
+      id: requestId,
+      error: { code: -32_000, message: "Authentication required" },
+    });
+    return;
+  }
+  if (promptText.includes("session_lost")) {
+    // Fails once per machine (a marker file survives the subprocess recycle),
+    // so the recovered retry succeeds on the replacement process.
+    if (AGY_SESSION_LOSS_FILE && !existsSync(AGY_SESSION_LOSS_FILE)) {
+      writeFileSync(AGY_SESSION_LOSS_FILE, "lost");
+      send({
+        jsonrpc: "2.0",
+        id: requestId,
+        error: {
+          code: -32_602,
+          message: "Failed to rebuild agent: plan model not specified",
+        },
+      });
+      return;
+    }
+    emitAgentText("recovered on a fresh session");
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
   if (promptText.includes("mcp_probe")) {
     emitAgentText(`MCP_SERVERS: ${JSON.stringify(sessionMcpServers)}`);
     send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
@@ -370,22 +553,65 @@ const handle = (message: JsonRpcMessage): void => {
       send({
         jsonrpc: "2.0",
         id,
-        result: {
-          protocolVersion: 1,
-          authMethod: "none",
-          agentCapabilities: {
-            loadSession: true,
-            sessionCapabilities: { list: {} },
-          },
-        },
+        result: AGY_MODE
+          ? {
+              // Mirrors `agy acp >= 1.5.5` capabilities (research §1).
+              agentCapabilities: {
+                _meta: {
+                  antigravity: { systemPrompt: { append: true }, tier: true },
+                },
+                auth: { logout: {} },
+                loadSession: true,
+                promptCapabilities: { audio: false, image: true },
+                sessionCapabilities: {
+                  close: {},
+                  list: {},
+                  load: {},
+                  resume: {},
+                },
+              },
+              agentInfo: { name: "Antigravity ACP Server", version: "1.5.22" },
+              authMethods: ["oauth-personal", "gemini-api-key"],
+              protocolVersion: 1,
+            }
+          : {
+              agentCapabilities: {
+                loadSession: true,
+                sessionCapabilities: { list: {} },
+              },
+              authMethod: "none",
+              protocolVersion: 1,
+            },
+      });
+      return;
+    }
+    case "session/resume": {
+      const targetId = params?.sessionId ?? SESSION_ID;
+      if (targetId === "poisoned-session") {
+        send({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32_602, message: "Session not found" },
+        });
+        return;
+      }
+      activeSessionId = targetId;
+      resumedSessionId = targetId;
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: { configOptions: configOptionsPayload() },
       });
       return;
     }
     case "session/new": {
       activeSessionId = SESSION_ID;
+      resumedSessionId = null;
       sessionMcpServers = Array.isArray(params?.mcpServers)
         ? (params?.mcpServers ?? [])
         : [];
+      standingInstructions =
+        params?._meta?.antigravity?.systemPrompt?.append ?? null;
       send({
         jsonrpc: "2.0",
         id,
@@ -476,6 +702,7 @@ const handle = (message: JsonRpcMessage): void => {
       // Wake any prompt that is waiting for a cancellation; the mock's prompt
       // then settles with stopReason "cancelled". Sent as a notification (no
       // id) per the ACP spec, so no response frame is required.
+      cancelCount += 1;
       for (const waiter of cancelWaiters.splice(0)) {
         waiter("cancelled");
       }
@@ -493,6 +720,7 @@ const handle = (message: JsonRpcMessage): void => {
   }
 };
 
+import { existsSync, writeFileSync } from "node:fs";
 import readline from "node:readline";
 
 const rl = readline.createInterface({ input: process.stdin });

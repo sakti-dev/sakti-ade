@@ -9,6 +9,24 @@ export interface QueuedPermission {
   approveOptionId: string;
   approveAlwaysOptionId?: string;
   denyOptionId: string;
+  /** `_meta["agy.security.warning"]` rendered above the actions. */
+  warning?: string;
+  /** Inline `elicitation` / `interaction_` questionnaire. */
+  question?: PermissionQuestion;
+}
+
+/** One field of an inline `ask_question` form. */
+export interface PermissionQuestionField {
+  name: string;
+  label: string;
+  type: "text" | "choice";
+  options?: readonly { value: string; label: string }[];
+  placeholder?: string;
+}
+
+export interface PermissionQuestion {
+  message: string;
+  fields: readonly PermissionQuestionField[];
 }
 
 export interface InterruptedMission {

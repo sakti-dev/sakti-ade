@@ -64,6 +64,11 @@ export const workspaces = sqliteTable(
     /** Persisted composer preference applied on the next session open. */
     modelId: text("model_id"),
     thinkingLevel: text("thinking_level"),
+    /**
+     * Client permission mode (`ask` | `accept_edits` | `full_access`). Decides
+     * whether `agy` spawns with `--dangerously-skip-permissions`.
+     */
+    permissionMode: text("permission_mode"),
     nextSeq: integer("next_seq").notNull().default(1),
     createdAt: text("created_at")
       .notNull()

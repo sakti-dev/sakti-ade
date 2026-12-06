@@ -1,4 +1,7 @@
-import type { ConfigOptionDto } from "@sakti-code/server";
+import type {
+  ConfigOptionDto,
+  HarnessAvailabilityDto,
+} from "@sakti-code/server";
 import {
   FiCheck,
   FiChevronDown,
@@ -6,7 +9,10 @@ import {
   FiLock,
   FiShield,
 } from "solid-icons/fi";
-import { TbOutlineShieldExclamation } from "solid-icons/tb";
+import {
+  TbOutlineAlertTriangle,
+  TbOutlineShieldExclamation,
+} from "solid-icons/tb";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 
 import { MissionActions } from "~/domains/workspace/components/mission-actions";
@@ -17,11 +23,15 @@ import { Popover, PopoverContent } from "~/shared/ui/popover";
 
 import {
   activeSessionStore,
+  answerQuestion,
   cancelTurn,
+  dismissSignIn,
   getDraft,
+  harnesses,
   isActiveTurnStatus,
   permissionMode,
   type PermissionMode,
+  promptSteers,
   queuedPrompts,
   removeQueuedMessage,
   replyPermission,
@@ -29,11 +39,18 @@ import {
   setDraft as persistDraft,
   setPermissionMode,
   setWorkspaceConfig,
+  setWorkspaceHarness,
+  signInRequired,
   steerQueuedMessage,
   workspaceConfig,
+  workspaceHarnessId,
   workspaceStatus,
 } from "../stores/chat-store";
-import { permissionQueue } from "../stores/notification-queue-store";
+import {
+  type PermissionQuestion,
+  permissionQueue,
+  type QueuedPermission,
+} from "../stores/notification-queue-store";
 import { MessageTimeline } from "./message-timeline";
 
 const THINKING_CONFIG_IDS = new Set(["thinking", "thought_level"]);
@@ -264,6 +281,161 @@ const ThinkingSelector = () => {
   );
 };
 
+/**
+ * Compact Harness chip (`Mistral Vibe` / `Antigravity`) beside Model and
+ * Thinking. Switching is only allowed while the workspace is idle: the server
+ * tears down just that workspace's subprocess and hands off from SQLite.
+ */
+const HARNESS_LABELS: Record<string, string> = {
+  antigravity: "Antigravity",
+  "vibe-acp": "Mistral Vibe",
+};
+
+/** One-line capability summary of a harness option (`agy` steers). */
+const harnessDescription = (entry: HarnessAvailabilityDto): string => {
+  if (!entry.available) {
+    return entry.reason ?? "Not installed";
+  }
+  return entry.promptSteers ? "Steer · concurrent prompts" : "Interrupt & send";
+};
+
+/** Queued-prompt action label and tooltip for the active harness. */
+const steerAction = (
+  steers: boolean,
+  isHead: boolean
+): { label: string; title: string; mode: "concurrent" | "interrupt" } => {
+  if (steers) {
+    return {
+      label: "Steer",
+      mode: "concurrent",
+      title: "Steer (concurrent prompt)",
+    };
+  }
+  return {
+    label: "Interrupt & send",
+    mode: "interrupt",
+    title: isHead ? "Interrupt & send (⌘⇧↵)" : "Interrupt & send",
+  };
+};
+
+const HarnessSelector = () => {
+  const [open, setOpen] = createSignal(false);
+
+  const catalog = createMemo(() => harnesses());
+
+  /**
+   * The active harness, synthesised from the workspace config when the
+   * `GET /harnesses` catalog has not answered yet (or does not list it), so
+   * the chip never flashes the wrong label.
+   */
+  const active = createMemo<HarnessAvailabilityDto>(() => {
+    const harnessId = workspaceHarnessId();
+    const known = catalog().find((entry) => entry.id === harnessId);
+    if (known !== undefined) {
+      return known;
+    }
+    const [first] = catalog();
+    if (first !== undefined && harnessId === first.id) {
+      return first;
+    }
+    return {
+      available: true,
+      binaryPath: null,
+      command: harnessId,
+      id: harnessId,
+      label: HARNESS_LABELS[harnessId] ?? harnessId,
+      promptSteers: promptSteers(),
+      signInRequired: false,
+    };
+  });
+
+  const options = createMemo(() => {
+    const current = active();
+    const known = catalog();
+    return known.some((entry) => entry.id === current.id)
+      ? known
+      : [current, ...known];
+  });
+
+  const busy = () =>
+    isActiveTurnStatus(workspaceStatus()[activeContextKey()]) === true;
+
+  return (
+    <Popover open={open()}>
+      <button
+        aria-expanded={open() ? "true" : "false"}
+        aria-label="Select harness"
+        class={cn(
+          "inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors",
+          "text-muted-foreground hover:bg-accent hover:text-foreground",
+          busy() && "cursor-default opacity-60"
+        )}
+        data-harness-id={active().id}
+        disabled={busy()}
+        onClick={() => setOpen((prev) => !prev)}
+        title={
+          busy()
+            ? "Finish the turn before switching harnesses"
+            : `Harness · ${active().label}`
+        }
+        type="button"
+      >
+        <span class="max-w-[140px] truncate">{active().label}</span>
+        <FiChevronDown size={11} />
+      </button>
+      <PopoverContent
+        class="absolute right-0 bottom-[calc(100%+6px)] z-30 w-56 p-1.5"
+        open={open()}
+        side="top"
+      >
+        <div class="text-muted-foreground px-2 py-1 text-[10.5px] font-medium tracking-wider uppercase">
+          Harness
+        </div>
+        <div class="flex flex-col gap-0.5">
+          <For each={options()}>
+            {(entry) => {
+              const isSelected = () => entry.id === workspaceHarnessId();
+              return (
+                <button
+                  aria-label={entry.label}
+                  class={cn(
+                    "flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left transition-colors",
+                    isSelected()
+                      ? "border-muted-foreground/50 bg-accent text-foreground"
+                      : "text-muted-foreground hover:bg-accent hover:text-foreground border-transparent",
+                    entry.available ? "cursor-pointer" : "cursor-default"
+                  )}
+                  data-testid={`harness-option-${entry.id}`}
+                  onClick={() => {
+                    if (!entry.available) {
+                      return;
+                    }
+                    setWorkspaceHarness(entry.id);
+                    setOpen(false);
+                  }}
+                  type="button"
+                >
+                  <span class="flex min-w-0 flex-col gap-0.5">
+                    <span class="text-xs font-medium">{entry.label}</span>
+                    <span class="text-muted-foreground text-[10.5px]">
+                      {harnessDescription(entry)}
+                    </span>
+                  </span>
+                  <Show when={isSelected()}>
+                    <span aria-hidden="true" class="text-primary shrink-0">
+                      <FiCheck size={13} />
+                    </span>
+                  </Show>
+                </button>
+              );
+            }}
+          </For>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+};
+
 const PERMISSION_OPTIONS: readonly {
   id: PermissionMode;
   label: string;
@@ -374,14 +546,15 @@ const QueuedPrompts = (props: { onEdit: (text: string) => void }) => (
             <div class="flex shrink-0 items-center gap-1">
               <button
                 class="text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer rounded px-2 py-0.5 font-medium transition-colors"
+                data-steer-mode={
+                  steerAction(promptSteers(), index() === 0).mode
+                }
                 data-testid="steer-queued"
                 onClick={() => steerQueuedMessage(message.id)}
-                title={
-                  index() === 0 ? "Interrupt & send (⌘⇧↵)" : "Interrupt & send"
-                }
+                title={steerAction(promptSteers(), index() === 0).title}
                 type="button"
               >
-                Interrupt &amp; send
+                {steerAction(promptSteers(), index() === 0).label}
               </button>
               <button
                 class="text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer rounded px-2 py-0.5 transition-colors"
@@ -476,6 +649,7 @@ const Composer = () => {
             <PermissionSelector />
           </div>
           <div class="flex items-center gap-1.5">
+            <HarnessSelector />
             <ModelSelector />
             <ThinkingSelector />
             <Show
@@ -506,6 +680,109 @@ const Composer = () => {
             </Show>
           </div>
         </div>
+      </div>
+    </div>
+  );
+};
+
+/** Security-warning strip surfaced from `_meta["agy.security.warning"]`. */
+const SecurityWarning = (props: { warning: string }) => (
+  <div
+    class="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300"
+    data-testid="permission-warning"
+    role="alert"
+  >
+    <span class="mt-0.5 shrink-0">
+      <TbOutlineAlertTriangle size={12} />
+    </span>
+    <span class="min-w-0 flex-1">{props.warning}</span>
+  </div>
+);
+
+/**
+ * Inline `ask_question` questionnaire (`elicitation/create` or an
+ * `interaction_` permission fallback). Answers travel back with the reply.
+ */
+const QuestionForm = (props: {
+  permission: QueuedPermission;
+  question: PermissionQuestion;
+}) => {
+  const [answers, setAnswers] = createSignal<Record<string, string>>(
+    Object.fromEntries(
+      props.question.fields.map((field) => [
+        field.name,
+        field.type === "choice" ? (field.options?.[0]?.value ?? "") : "",
+      ])
+    )
+  );
+
+  const update = (name: string, value: string): void => {
+    setAnswers((prev) => ({ ...prev, [name]: value }));
+  };
+
+  return (
+    <div class="flex w-full flex-col gap-2" data-testid="question-card">
+      <div class="text-foreground text-xs font-medium">
+        {props.question.message}
+      </div>
+      <For each={props.question.fields}>
+        {(field) => (
+          <div class="flex flex-col gap-1">
+            <label
+              class="text-muted-foreground text-[10.5px] font-medium tracking-wide uppercase"
+              for={`question-${props.permission.id}-${field.name}`}
+            >
+              {field.label}
+            </label>
+            <Show
+              fallback={
+                <input
+                  class="border-border bg-background text-foreground focus:border-muted-foreground rounded border px-2 py-1 text-xs outline-none"
+                  id={`question-${props.permission.id}-${field.name}`}
+                  onInput={(event) =>
+                    update(field.name, event.currentTarget.value)
+                  }
+                  placeholder={field.placeholder ?? ""}
+                  value={answers()[field.name] ?? ""}
+                />
+              }
+              when={field.type === "choice" && (field.options?.length ?? 0) > 0}
+            >
+              <select
+                class="border-border bg-background text-foreground focus:border-muted-foreground rounded border px-2 py-1 text-xs outline-none"
+                id={`question-${props.permission.id}-${field.name}`}
+                onChange={(event) =>
+                  update(field.name, event.currentTarget.value)
+                }
+                value={answers()[field.name] ?? ""}
+              >
+                <For each={field.options ?? []}>
+                  {(option) => (
+                    <option value={option.value}>{option.label}</option>
+                  )}
+                </For>
+              </select>
+            </Show>
+          </div>
+        )}
+      </For>
+      <div class="flex items-center justify-end gap-1.5">
+        <button
+          class="border-border text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer rounded border px-2.5 py-1"
+          data-testid="question-decline"
+          onClick={() => answerQuestion(props.permission, "decline", {})}
+          type="button"
+        >
+          Decline
+        </button>
+        <button
+          class="cursor-pointer rounded bg-zinc-100 px-2.5 py-1 font-medium text-zinc-900 hover:bg-zinc-200"
+          data-testid="question-submit"
+          onClick={() => answerQuestion(props.permission, "accept", answers())}
+          type="button"
+        >
+          Submit
+        </button>
       </div>
     </div>
   );
@@ -545,6 +822,7 @@ const ActivePermissionBanner = () => {
               <div
                 class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
                 data-permission-id={perm.id}
+                data-question={perm.question === undefined ? undefined : "true"}
                 role="region"
               >
                 <div class="flex min-w-0 flex-1 items-center gap-2">
@@ -558,33 +836,51 @@ const ActivePermissionBanner = () => {
                     {perm.title}
                   </span>
                 </div>
-                <div class="flex shrink-0 items-center gap-1.5">
-                  <button
-                    class="cursor-pointer rounded bg-zinc-100 px-2.5 py-1 font-medium text-zinc-900 hover:bg-zinc-200"
-                    onClick={() => replyPermission(perm, perm.approveOptionId)}
-                    type="button"
-                  >
-                    Approve
-                  </button>
-                  <Show when={perm.approveAlwaysOptionId}>
-                    {(alwaysOpt) => (
+                <Show when={perm.warning}>
+                  {(warning) => (
+                    <div class="w-full">
+                      <SecurityWarning warning={warning()} />
+                    </div>
+                  )}
+                </Show>
+                <Show
+                  when={perm.question}
+                  fallback={
+                    <div class="flex shrink-0 items-center gap-1.5">
                       <button
-                        class="border-border text-foreground hover:bg-accent cursor-pointer rounded border px-2.5 py-1"
-                        onClick={() => replyPermission(perm, alwaysOpt())}
+                        class="cursor-pointer rounded bg-zinc-100 px-2.5 py-1 font-medium text-zinc-900 hover:bg-zinc-200"
+                        onClick={() =>
+                          replyPermission(perm, perm.approveOptionId)
+                        }
                         type="button"
                       >
-                        Allow session
+                        Approve
                       </button>
-                    )}
-                  </Show>
-                  <button
-                    class="border-border text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer rounded border px-2.5 py-1"
-                    onClick={() => replyPermission(perm, perm.denyOptionId)}
-                    type="button"
-                  >
-                    Deny
-                  </button>
-                </div>
+                      <Show when={perm.approveAlwaysOptionId}>
+                        {(alwaysOpt) => (
+                          <button
+                            class="border-border text-foreground hover:bg-accent cursor-pointer rounded border px-2.5 py-1"
+                            onClick={() => replyPermission(perm, alwaysOpt())}
+                            type="button"
+                          >
+                            Allow session
+                          </button>
+                        )}
+                      </Show>
+                      <button
+                        class="border-border text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer rounded border px-2.5 py-1"
+                        onClick={() => replyPermission(perm, perm.denyOptionId)}
+                        type="button"
+                      >
+                        Deny
+                      </button>
+                    </div>
+                  }
+                >
+                  {(question) => (
+                    <QuestionForm permission={perm} question={question()} />
+                  )}
+                </Show>
               </div>
             )}
           </For>
@@ -594,6 +890,44 @@ const ActivePermissionBanner = () => {
   );
 };
 
+/**
+ * Actionable antigravity sign-in banner: `agy` answers `-32000 Authentication
+ * required` until the user runs `agy --login` on the host.
+ */
+const SignInBanner = () => (
+  <Show when={signInRequired()}>
+    <div class="px-6 pt-2">
+      <div
+        class="mx-auto flex max-w-[720px] items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
+        data-testid="sign-in-banner"
+        role="alert"
+      >
+        <div class="flex min-w-0 items-center gap-2">
+          <span class="inline-flex shrink-0 text-amber-400">
+            <TbOutlineShieldExclamation size={16} />
+          </span>
+          <div class="flex min-w-0 flex-col">
+            <span class="text-foreground font-medium">
+              Sign in with agy --login
+            </span>
+            <span class="text-muted-foreground truncate">
+              Antigravity needs your host Google credentials before it can run
+              turns.
+            </span>
+          </div>
+        </div>
+        <button
+          class="border-border text-muted-foreground hover:bg-accent hover:text-foreground shrink-0 cursor-pointer rounded border px-2.5 py-1"
+          onClick={dismissSignIn}
+          type="button"
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  </Show>
+);
+
 export const ChatView = () => (
   <div class="flex h-full min-h-0 flex-col">
     <MessageTimeline
@@ -602,6 +936,7 @@ export const ChatView = () => (
       turns={() => activeSessionStore.store.turns}
     />
     <MissionActions />
+    <SignInBanner />
     <ActivePermissionBanner />
     <Composer />
   </div>
