@@ -71,6 +71,33 @@ const respondPrompt = async (
   requestId: number,
   promptText: string
 ): Promise<void> => {
+  if (promptText.includes("multi_step")) {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: SESSION_ID,
+        update: {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Planning tool calls." },
+        },
+      },
+    });
+    emitAgentText("Sure, running tools.");
+    emitToolCall("tool-a", "Reading a.ts", "pending");
+    emitToolCall("tool-a", "Reading a.ts", "completed");
+    emitAgentText("First check passed.");
+    emitToolCall("tool-b", "Reading b.ts", "pending");
+    emitToolCall("tool-b", "Reading b.ts", "completed");
+    emitAgentText("Final summary.");
+    send({
+      jsonrpc: "2.0",
+      id: requestId,
+      result: { stopReason: "end_turn" },
+    });
+    return;
+  }
+
   if (promptText.includes("needs_permission")) {
     emitToolCall("tool-perm-1", "Running ls", "pending");
     await sendRequest("session/request_permission", {

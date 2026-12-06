@@ -322,4 +322,88 @@ describe("chat server end-to-end tracer", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("splits text blocks across tool calls into distinct blockIds and seqs", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-server-split-"));
+    const scope = Effect.runSync(Scope.make());
+
+    const runtime = await Effect.runPromise(
+      startRuntime({
+        dbPath: path.join(dir, "history.sqlite3"),
+        harnessScriptPath: HARNESS_SCRIPT_PATH,
+        token: "test-token",
+      }).pipe(Scope.provide(scope))
+    );
+
+    const workspaceId = "ws-split-1";
+    await Effect.runPromise(
+      runtime.historyStore.seedWorkspace({
+        projectId: "project-1",
+        projectName: "Sakti Code",
+        projectRootPath: "/tmp/sakti",
+        workspaceId,
+        workspaceKind: "plan",
+        workspaceName: "Plan",
+      })
+    );
+
+    try {
+      const ws = new WebSocket(`${runtime.wsUrl}?token=test-token`);
+      await waitForOpen(ws);
+
+      const events: ServerEvent[] = [];
+      const ended = new Promise<void>((resolve) => {
+        ws.addEventListener("message", (message) => {
+          const event = JSON.parse(String(message.data)) as ServerEvent;
+          events.push(event);
+          if (event.type === "turn.end") {
+            resolve();
+          }
+        });
+      });
+
+      ws.send(
+        JSON.stringify({
+          type: "chat.send",
+          workspaceId,
+          text: "multi_step",
+        })
+      );
+      await waitFor(ended, "multi_step turn.end");
+
+      const textUpdates = events.filter(
+        (e): e is Extract<ServerEvent, { type: "acp.update" }> =>
+          e.type === "acp.update" && e.payload.kind === "text"
+      );
+      expect(textUpdates).toHaveLength(3);
+      const uniqueBlockIds = new Set(textUpdates.map((e) => e.blockId));
+      expect(uniqueBlockIds.size).toBe(3);
+
+      const history = await fetch(
+        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`
+      );
+      const body = (await history.json()) as {
+        turns: {
+          blocks: {
+            kind: string;
+            payload: { kind: string; text?: string };
+          }[];
+        }[];
+      };
+      const assistantTexts = body.turns[0].blocks
+        .slice(1)
+        .filter((b) => b.payload.kind === "text")
+        .map((b) => b.payload.text);
+      expect(assistantTexts).toEqual([
+        "Sure, running tools.",
+        "First check passed.",
+        "Final summary.",
+      ]);
+
+      ws.close();
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

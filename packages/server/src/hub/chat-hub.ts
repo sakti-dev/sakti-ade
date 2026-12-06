@@ -281,6 +281,19 @@ export class ChatHub extends Context.Service<
               })
           );
 
+        const settleOpenBlock = (
+          active: ActiveTurn,
+          kind: "text" | "thinking"
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const open = active.openBlocks.get(kind);
+            if (open === undefined) {
+              return;
+            }
+            yield* Effect.orDie(historyStore.settleBlock(open.blockId));
+            active.openBlocks.delete(kind);
+          });
+
         const handleChunk = (
           workspaceId: string,
           active: ActiveTurn,
@@ -291,6 +304,8 @@ export class ChatHub extends Context.Service<
             if (text.length === 0) {
               return;
             }
+            const otherKind = kind === "text" ? "thinking" : "text";
+            yield* settleOpenBlock(active, otherKind);
             const payload: BlockPayload =
               kind === "text"
                 ? { kind: "text", text }
@@ -343,6 +358,10 @@ export class ChatHub extends Context.Service<
             if (update.toolCallId === undefined) {
               return;
             }
+            // Close any preceding text/thinking block so prose after tool calls
+            // gets its own blockId/seq instead of appending to pre-tool prose.
+            yield* settleOpenBlock(active, "thinking");
+            yield* settleOpenBlock(active, "text");
             const payload = mergeToolCallPayload(
               active.toolCalls.get(update.toolCallId),
               update

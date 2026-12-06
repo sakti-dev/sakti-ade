@@ -533,4 +533,238 @@ describe("chat-store runtime & active-only RAM", () => {
       type: "permission.reply",
     });
   });
+
+  it("keeps intermediate prose and parallel tool calls inside Worked for Xs, leaving only final summary outside", () => {
+    const mock = createMockWsClient();
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+
+    sendMessage("run multi-step");
+    mock.emit({
+      seq: 1,
+      timestamp: 1000,
+      turnId: "turn-ms-1",
+      type: "turn.ack",
+      userBlockId: "u-1",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "b-think-1",
+      payload: { kind: "thinking", text: "Planning approach." },
+      seq: 2,
+      settled: false,
+      turnId: "turn-ms-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "b-text-1",
+      payload: { kind: "text", text: "Sure — running tools now." },
+      seq: 3,
+      settled: false,
+      turnId: "turn-ms-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "b-tool-1",
+      payload: {
+        kind: "tool_call",
+        status: "pending",
+        title: "bash: pwd",
+        toolCallId: "tc-a",
+        toolKind: "command",
+      },
+      seq: 4,
+      settled: false,
+      turnId: "turn-ms-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "b-tool-2",
+      payload: {
+        kind: "tool_call",
+        status: "pending",
+        title: "Reading package.json",
+        toolCallId: "tc-b",
+        toolKind: "read",
+      },
+      seq: 5,
+      settled: false,
+      turnId: "turn-ms-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "b-tool-1",
+      payload: {
+        kind: "tool_call",
+        output: "/repo",
+        status: "completed",
+        title: "bash: pwd",
+        toolCallId: "tc-a",
+        toolKind: "command",
+      },
+      seq: 4,
+      settled: true,
+      turnId: "turn-ms-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "b-tool-2",
+      payload: {
+        kind: "tool_call",
+        output: "{}",
+        status: "completed",
+        title: "Reading package.json",
+        toolCallId: "tc-b",
+        toolKind: "read",
+      },
+      seq: 5,
+      settled: true,
+      turnId: "turn-ms-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "b-text-2",
+      payload: { kind: "text", text: "All done — here is the summary." },
+      seq: 6,
+      settled: false,
+      turnId: "turn-ms-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      seq: 7,
+      status: "completed",
+      timestamp: 8000,
+      turnId: "turn-ms-1",
+      type: "turn.end",
+      workspaceId: "sakti-code:plan",
+    });
+    flush();
+
+    const turn = activeSessionStore.store.turns[0];
+    if (!turn) {
+      throw new Error("turn missing");
+    }
+    expect(turn.summary?.content).toBe("All done — here is the summary.");
+    expect(turn.summary?.parts).toHaveLength(1);
+    expect(turn.summary?.parts[0]?.type).toBe("text");
+
+    const { container, getByText, queryByText } = render(() =>
+      SessionTurn({
+        sessionId: "sakti-code:plan",
+        turn: () => activeSessionStore.store.turns[0] ?? turn,
+      })
+    );
+
+    expect(getByText("All done — here is the summary.")).toBeTruthy();
+    // Intermediate preamble and tools stay collapsed inside Worked for Xs.
+    expect(queryByText("Sure — running tools now.")).toBeNull();
+    expect(
+      container.querySelectorAll('[data-component="tool-summary-row"]')
+    ).toHaveLength(0);
+
+    fireEvent.click(getByText(/Worked for 7s/u));
+    flush();
+
+    expect(getByText("Sure — running tools now.")).toBeTruthy();
+    expect(
+      container.querySelectorAll('[data-component="tool-summary-row"]')
+    ).toHaveLength(2);
+  });
+
+  it("loads persisted multi-step turns with intermediate text and tools inside intermediates", async () => {
+    const mock = createMockWsClient();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce({
+        json: async () => ({
+          nextBeforeSeq: null,
+          turns: [
+            {
+              blocks: [
+                {
+                  createdAt: "2026-12-06T09:00:00.000Z",
+                  id: "u-1",
+                  kind: "text",
+                  payload: { kind: "text", text: "check repo" },
+                  seq: 1,
+                  status: "settled",
+                  updatedAt: "2026-12-06T09:00:00.000Z",
+                },
+                {
+                  createdAt: "2026-12-06T09:00:01.000Z",
+                  id: "t-1",
+                  kind: "thinking",
+                  payload: { kind: "thinking", text: "Checking files" },
+                  seq: 2,
+                  status: "settled",
+                  updatedAt: "2026-12-06T09:00:02.000Z",
+                },
+                {
+                  createdAt: "2026-12-06T09:00:02.000Z",
+                  id: "txt-1",
+                  kind: "text",
+                  payload: { kind: "text", text: "Running ls first." },
+                  seq: 3,
+                  status: "settled",
+                  updatedAt: "2026-12-06T09:00:02.000Z",
+                },
+                {
+                  createdAt: "2026-12-06T09:00:03.000Z",
+                  id: "tc-1",
+                  kind: "tool_call",
+                  payload: {
+                    kind: "tool_call",
+                    status: "completed",
+                    title: "bash: ls",
+                    toolCallId: "tc-1",
+                    toolKind: "command",
+                  },
+                  seq: 4,
+                  status: "settled",
+                  updatedAt: "2026-12-06T09:00:04.000Z",
+                },
+                {
+                  createdAt: "2026-12-06T09:00:05.000Z",
+                  id: "txt-2",
+                  kind: "text",
+                  payload: { kind: "text", text: "Done checking repo." },
+                  seq: 5,
+                  status: "settled",
+                  updatedAt: "2026-12-06T09:00:06.000Z",
+                },
+              ],
+              completedAt: "2026-12-06T09:00:06.000Z",
+              createdAt: "2026-12-06T09:00:00.000Z",
+              id: "turn-persisted-ms",
+              seq: 1,
+              status: "completed",
+              userText: "check repo",
+            },
+          ],
+        }),
+        ok: true,
+      })
+    );
+
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+    await switchWorkspace("ws-persisted-ms");
+
+    const turn = activeSessionStore.store.turns[0];
+    if (!turn) {
+      throw new Error("turn missing");
+    }
+    expect(turn.summary?.content).toBe("Done checking repo.");
+    expect(turn.intermediates[0]?.parts.map((p) => p.type)).toEqual([
+      "thinking",
+      "text",
+      "tool_call",
+    ]);
+    vi.unstubAllGlobals();
+  });
 });

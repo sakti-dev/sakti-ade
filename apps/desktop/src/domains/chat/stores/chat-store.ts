@@ -158,6 +158,11 @@ const handleTurnAck = (
   });
 };
 
+const hasNonEmptyTextPart = (msg: UIMessage | null | undefined): boolean =>
+  Boolean(
+    msg?.parts.some((p) => p.type === "text" && p.text.trim().length > 0)
+  );
+
 const handleTurnEnd = (
   event: Extract<ServerEvent, { type: "turn.end" }>,
   isActiveScope: boolean
@@ -180,6 +185,13 @@ const handleTurnEnd = (
         if (!t) {
           return;
         }
+        // Keep only a final text summary outside the collapsible section;
+        // trailing thoughts/tools with no final answer belong in intermediates.
+        if (t.summary && !hasNonEmptyTextPart(t.summary)) {
+          t.intermediates.push(t.summary);
+          t.summary = null;
+        }
+        t.intermediateCount = t.intermediates.length;
         if (t.summary) {
           t.summary.timestamp = endedAt;
         }
@@ -253,11 +265,47 @@ const toToolPartFields = (payload: ToolCallPayload) => {
   };
 };
 
+const findTurnMessageById = (msgId: string): UIMessage | undefined => {
+  const turn = activeSessionStore.store.turns.at(-1);
+  if (!turn) {
+    return undefined;
+  }
+  if (turn.summary?.id === msgId) {
+    return turn.summary;
+  }
+  return turn.intermediates.find((m) => m.id === msgId);
+};
+
+const findToolCallOwnerMessage = (
+  toolCallId: string
+): UIMessage | undefined => {
+  const turn = activeSessionStore.store.turns.at(-1);
+  if (!turn) {
+    return undefined;
+  }
+  const hasTool = (m: UIMessage): boolean =>
+    m.parts.some((p) => p.type === "tool_call" && p.toolCallId === toolCallId);
+  if (turn.summary && hasTool(turn.summary)) {
+    return turn.summary;
+  }
+  return turn.intermediates.find(hasTool);
+};
+
+const currentSummaryHasText = (): boolean =>
+  Boolean(
+    activeSessionStore.store.turns
+      .at(-1)
+      ?.summary?.parts.some((p) => p.type === "text")
+  );
+
 const ensureAssistantMessage = (
   blockId: string,
   isStreaming: boolean,
   splitOnNewBlock = false
 ): string => {
+  if (findTurnMessageById(blockId)) {
+    return blockId;
+  }
   const currentMsgId = activeSessionStore.actions.getCurrentMessageId();
   if (currentMsgId && (!splitOnNewBlock || currentMsgId === blockId)) {
     return currentMsgId;
@@ -336,7 +384,11 @@ const handleAcpUpdate = (
     return;
   }
   if (payload.kind === "thinking") {
-    const msgId = ensureAssistantMessage(blockId, !settled);
+    const msgId = ensureAssistantMessage(
+      blockId,
+      !settled,
+      currentSummaryHasText()
+    );
     activeSessionStore.actions.appendThinkingToken(msgId, payload.text);
     return;
   }
@@ -347,7 +399,10 @@ const handleAcpUpdate = (
       toolCallId: payload.toolCallId,
       toolKind: payload.toolKind,
     });
-    const msgId = ensureAssistantMessage(blockId, true);
+    const existingOwner = findToolCallOwnerMessage(payload.toolCallId);
+    const msgId =
+      existingOwner?.id ??
+      ensureAssistantMessage(blockId, true, currentSummaryHasText());
     updateLiveToolCall(msgId, payload);
     return;
   }
@@ -508,7 +563,16 @@ const summarizeAssistantBlocks = (
   let lastBlockCreatedAt: number | null = null;
   let lastTextTimestamp: number | null = null;
 
-  for (const b of assistantBlocks) {
+  let lastNonTextIndex = -1;
+  for (let i = 0; i < assistantBlocks.length; i += 1) {
+    const kind = assistantBlocks[i]?.payload.kind;
+    if (kind === "thinking" || kind === "tool_call") {
+      lastNonTextIndex = i;
+    }
+  }
+
+  for (let i = 0; i < assistantBlocks.length; i += 1) {
+    const b = assistantBlocks[i]!;
     const blockCreatedAt = parseServerTimestamp(b.createdAt);
     const blockUpdatedAt = parseServerTimestamp(b.updatedAt);
     if (blockCreatedAt !== null) {
@@ -531,8 +595,15 @@ const summarizeAssistantBlocks = (
         type: "tool_call",
       });
     } else if (b.kind === "text" && b.payload.kind === "text") {
-      textChunks.push(b.payload.text);
-      lastTextTimestamp = blockUpdatedAt ?? blockCreatedAt ?? lastTextTimestamp;
+      if (i <= lastNonTextIndex) {
+        if (b.payload.text.trim().length > 0) {
+          intermediateParts.push({ type: "text", text: b.payload.text });
+        }
+      } else {
+        textChunks.push(b.payload.text);
+        lastTextTimestamp =
+          blockUpdatedAt ?? blockCreatedAt ?? lastTextTimestamp;
+      }
     }
   }
 
