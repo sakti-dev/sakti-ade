@@ -1,6 +1,10 @@
 import { Deferred, Effect, Queue, Schema, Scope, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import {
+  setupAcpSession,
+  type AcpSessionStarted,
+} from "./acp-session-setup.ts";
 import { resolveHarnessLaunchSpec } from "./launch-spec.ts";
 
 /**
@@ -37,6 +41,10 @@ const PromptResultSchema = Schema.Struct({ stopReason: Schema.String });
 const textEncoder = new TextEncoder();
 
 export interface AcpConnection {
+  readonly ensureSession: () => Effect.Effect<
+    AcpSessionStarted,
+    AcpConnectionError
+  >;
   readonly prompt: (
     text: string
   ) => Effect.Effect<AcpPromptResult, AcpConnectionError>;
@@ -69,6 +77,9 @@ const attachStderrLogger = (
 
 export const connect = (options: {
   readonly command: ChildProcess.Command;
+  readonly cwd?: string | undefined;
+  readonly savedSessionId?: string | null | undefined;
+  readonly onAttachChange?: ((attaching: boolean) => void) | undefined;
   readonly onNotification: (
     notification: AcpNotificationFrame
   ) => Effect.Effect<void>;
@@ -227,42 +238,35 @@ export const connect = (options: {
         return yield* Deferred.await(deferred);
       });
 
-    let initialized = false;
-    let activeSessionId = "mock-session-1";
+    let startedSession: AcpSessionStarted | null = null;
+    const cwd = options.cwd ?? process.cwd();
 
-    const ensureInitialized = (): Effect.Effect<void> =>
+    const ensureSession = (): Effect.Effect<
+      AcpSessionStarted,
+      AcpConnectionError
+    > =>
       Effect.gen(function* () {
-        if (initialized) {
-          return;
+        if (startedSession !== null) {
+          return startedSession;
         }
-        initialized = true;
-        const initResult = yield* request("initialize", {
-          protocolVersion: 1,
-          clientInfo: { name: "sakti-code", version: "0.1.0" },
-        }).pipe(Effect.option);
-        if (initResult._tag === "Some") {
-          const sessionResult = yield* request("session/new", {
-            cwd: process.cwd(),
-            mcpServers: [],
-          }).pipe(Effect.option);
-          if (
-            sessionResult._tag === "Some" &&
-            typeof (sessionResult.value as { sessionId?: unknown })
-              ?.sessionId === "string"
-          ) {
-            activeSessionId = (sessionResult.value as { sessionId: string })
-              .sessionId;
-          }
-        }
+        const started = yield* setupAcpSession({
+          cwd,
+          savedSessionId: options.savedSessionId,
+          request,
+          errorMessage: (error) => error.message,
+          onAttachChange: options.onAttachChange,
+        });
+        startedSession = started;
+        return started;
       });
 
     const prompt = (
       text: string
     ): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
       Effect.gen(function* () {
-        yield* ensureInitialized();
+        const session = yield* ensureSession();
         const result = yield* request("session/prompt", {
-          sessionId: activeSessionId,
+          sessionId: session.sessionId,
           prompt: [{ type: "text", text }],
         });
         return yield* Effect.try({
@@ -275,7 +279,7 @@ export const connect = (options: {
         });
       });
 
-    return { prompt };
+    return { ensureSession, prompt };
   });
 
 export const harnessCommand = (scriptPath: string): ChildProcess.Command => {

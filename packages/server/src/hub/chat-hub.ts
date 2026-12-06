@@ -258,6 +258,9 @@ export class ChatHub extends Context.Service<
 
         const connections = new Map<string, AcpConnection>();
         const pendingPermissions = new Map<string, PendingPermission>();
+        const reattachingWorkspaces = new Set<string>();
+        const initializedSessions = new Set<string>();
+        const HARNESS_ID = "vibe-acp";
 
         const broadcast = (event: ServerEvent): Effect.Effect<void> =>
           Effect.forEach(
@@ -436,6 +439,9 @@ export class ChatHub extends Context.Service<
           if (method !== "session/update") {
             return Effect.void;
           }
+          if (reattachingWorkspaces.has(workspaceId)) {
+            return Effect.void;
+          }
           const active = activeTurns.get(workspaceId);
           if (active === undefined) {
             return Effect.void;
@@ -532,9 +538,21 @@ export class ChatHub extends Context.Service<
             if (existing !== undefined) {
               return existing;
             }
+            const sessionInfo = yield* Effect.orDie(
+              historyStore.getWorkspaceSession(workspaceId)
+            );
             const scope = yield* Scope.make();
             const connection = yield* connect({
               command: harnessCommand(options.harnessScriptPath),
+              cwd: sessionInfo?.cwd,
+              savedSessionId: sessionInfo?.harnessSessionId,
+              onAttachChange: (attaching) => {
+                if (attaching) {
+                  reattachingWorkspaces.add(workspaceId);
+                } else {
+                  reattachingWorkspaces.delete(workspaceId);
+                }
+              },
               onNotification: (notification) =>
                 handleNotification(
                   workspaceId,
@@ -674,9 +692,58 @@ export class ChatHub extends Context.Service<
           ChildProcessSpawner.ChildProcessSpawner
         > =>
           Effect.matchEffect(
-            Effect.flatMap(getOrCreateConnection(workspaceId), (connection) =>
-              connection.prompt(text)
-            ),
+            Effect.gen(function* () {
+              const connection = yield* getOrCreateConnection(workspaceId);
+              const alreadyOpened = initializedSessions.has(workspaceId);
+              const session = yield* connection.ensureSession();
+              yield* Effect.orDie(
+                historyStore.setTurnHarnessSession({
+                  turnId,
+                  harnessId: HARNESS_ID,
+                  harnessSessionId: session.sessionId,
+                })
+              );
+
+              let promptText = text;
+              if (!alreadyOpened) {
+                initializedSessions.add(workspaceId);
+                yield* Effect.orDie(
+                  historyStore.setWorkspaceSession({
+                    workspaceId,
+                    harnessId: HARNESS_ID,
+                    harnessSessionId: session.sessionId,
+                  })
+                );
+                console.log("[chat-hub] session.opened", {
+                  workspaceId,
+                  kind: session.kind,
+                  sessionId: session.sessionId,
+                  cwd: session.cwd,
+                  replacedPreviousSession:
+                    session.kind === "new"
+                      ? session.replacedPreviousSession
+                      : false,
+                  ...(session.kind === "new" && session.restoreError
+                    ? { restoreError: session.restoreError }
+                    : {}),
+                });
+                if (session.kind === "new") {
+                  const handoff = yield* Effect.orDie(
+                    historyStore.buildHandoffSummary(workspaceId, turnId)
+                  );
+                  if (handoff !== null) {
+                    console.log("[chat-hub] session.handoff_injected", {
+                      workspaceId,
+                      turnId,
+                      handoffLength: handoff.length,
+                    });
+                    promptText = `Previous conversation context (restored from local history after harness session reset):\n${handoff}\n\nCurrent user message:\n${text}`;
+                  }
+                }
+              }
+
+              return yield* connection.prompt(promptText);
+            }),
             {
               onFailure: (error: ChatHubError | AcpConnectionError) =>
                 Effect.gen(function* () {
@@ -686,6 +753,8 @@ export class ChatHub extends Context.Service<
                     error: error.message,
                   });
                   connections.delete(workspaceId);
+                  initializedSessions.delete(workspaceId);
+                  reattachingWorkspaces.delete(workspaceId);
                   yield* broadcast({
                     type: "server.error",
                     workspaceId,

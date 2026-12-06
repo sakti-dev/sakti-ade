@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 
 import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
 import { Context, Effect, Layer, Schema } from "effect";
@@ -52,6 +53,16 @@ export interface BlockWritten {
   readonly blockId: string;
   readonly seq: number;
 }
+
+export interface WorkspaceSessionInfo {
+  readonly workspaceId: string;
+  readonly cwd: string;
+  readonly harnessId: string | null;
+  readonly harnessSessionId: string | null;
+}
+
+const MAX_HANDOFF_CHARS = 3000;
+const DEFAULT_HANDOFF_TURNS = 6;
 
 const FLUSH_INTERVAL_MS = 250;
 
@@ -112,6 +123,24 @@ export class HistoryStore extends Context.Service<
       readonly beforeSeq?: number | undefined;
       readonly limit: number;
     }) => Effect.Effect<readonly TurnSummaryDto[], HistoryError>;
+    readonly getWorkspaceSession: (
+      workspaceId: string
+    ) => Effect.Effect<WorkspaceSessionInfo | null, HistoryError>;
+    readonly setWorkspaceSession: (input: {
+      readonly workspaceId: string;
+      readonly harnessId: string;
+      readonly harnessSessionId: string | null;
+    }) => Effect.Effect<void, HistoryError>;
+    readonly setTurnHarnessSession: (input: {
+      readonly turnId: string;
+      readonly harnessId: string;
+      readonly harnessSessionId: string;
+    }) => Effect.Effect<void, HistoryError>;
+    readonly buildHandoffSummary: (
+      workspaceId: string,
+      excludeTurnId: string,
+      limit?: number
+    ) => Effect.Effect<string | null, HistoryError>;
     readonly flush: Effect.Effect<void, HistoryError>;
   }
 >()("@sakti/HistoryStore") {
@@ -560,6 +589,163 @@ export class HistoryStore extends Context.Service<
               .reverse();
           });
 
+        const resolveWorkspaceCwd = (
+          worktreePath: string | null,
+          rootPath: string | null
+        ): string => {
+          const candidate =
+            worktreePath && worktreePath.trim().length > 0
+              ? worktreePath
+              : rootPath && rootPath.trim().length > 0 && rootPath !== "."
+                ? rootPath
+                : undefined;
+          return candidate ? path.resolve(candidate) : process.cwd();
+        };
+
+        const getWorkspaceSession = (
+          workspaceId: string
+        ): Effect.Effect<WorkspaceSessionInfo | null, HistoryError> =>
+          runDb(() => {
+            const row = sqlite
+              .prepare(
+                `SELECT w.id, w.worktree_path, w.harness_id, w.harness_session_id, p.root_path
+                 FROM workspaces w
+                 LEFT JOIN projects p ON p.id = w.project_id
+                 WHERE w.id = ?`
+              )
+              .get(workspaceId) as
+              | {
+                  id: string;
+                  worktree_path: string | null;
+                  harness_id: string | null;
+                  harness_session_id: string | null;
+                  root_path: string | null;
+                }
+              | undefined;
+            if (row === undefined) {
+              return null;
+            }
+            return {
+              workspaceId: row.id,
+              cwd: resolveWorkspaceCwd(row.worktree_path, row.root_path),
+              harnessId: row.harness_id,
+              harnessSessionId: row.harness_session_id,
+            };
+          });
+
+        const setWorkspaceSession = (input: {
+          readonly workspaceId: string;
+          readonly harnessId: string;
+          readonly harnessSessionId: string | null;
+        }): Effect.Effect<void, HistoryError> =>
+          runDb(() => {
+            sqlite
+              .prepare(
+                "UPDATE workspaces SET harness_id = ?, harness_session_id = ?, updated_at = ? WHERE id = ?"
+              )
+              .run(
+                input.harnessId,
+                input.harnessSessionId,
+                nowIso(),
+                input.workspaceId
+              );
+          });
+
+        const setTurnHarnessSession = (input: {
+          readonly turnId: string;
+          readonly harnessId: string;
+          readonly harnessSessionId: string;
+        }): Effect.Effect<void, HistoryError> =>
+          runDb(() => {
+            sqlite
+              .prepare(
+                "UPDATE turns SET harness_id = ?, harness_session_id = ? WHERE id = ?"
+              )
+              .run(input.harnessId, input.harnessSessionId, input.turnId);
+          });
+
+        const formatHandoffTurn = (
+          userText: string,
+          turnBlocks: readonly BlockDto[]
+        ): string => {
+          const assistantBlocks = turnBlocks.slice(1);
+          const texts: string[] = [];
+          const tools: string[] = [];
+          for (const block of assistantBlocks) {
+            if (block.payload.kind === "text" && block.payload.text.trim()) {
+              texts.push(block.payload.text.trim());
+            } else if (
+              block.payload.kind === "tool_call" &&
+              block.payload.title
+            ) {
+              tools.push(`${block.payload.title} (${block.payload.status})`);
+            }
+          }
+          const parts = [`User: ${userText.trim()}`];
+          if (tools.length > 0) {
+            parts.push(`Tools: ${tools.slice(0, 6).join(", ")}`);
+          }
+          if (texts.length > 0) {
+            parts.push(`Assistant: ${texts.at(-1)?.slice(0, 400) ?? ""}`);
+          }
+          return parts.join("\n");
+        };
+
+        const buildHandoffSummary = (
+          workspaceId: string,
+          excludeTurnId: string,
+          limit = DEFAULT_HANDOFF_TURNS
+        ): Effect.Effect<string | null, HistoryError> =>
+          Effect.gen(function* () {
+            yield* flush;
+            const turnRows = yield* runDb(
+              () =>
+                sqlite
+                  .prepare(
+                    `SELECT id, user_text FROM turns
+                   WHERE workspace_id = ? AND id != ?
+                   ORDER BY seq DESC
+                   LIMIT ?`
+                  )
+                  .all(workspaceId, excludeTurnId, limit) as {
+                  id: string;
+                  user_text: string;
+                }[]
+            );
+            if (turnRows.length === 0) {
+              return null;
+            }
+            const chronological = [...turnRows].reverse();
+            const blockRows = yield* runDb(() =>
+              db
+                .select()
+                .from(blocks)
+                .where(
+                  inArray(
+                    blocks.turnId,
+                    chronological.map((r) => r.id)
+                  )
+                )
+                .orderBy(asc(blocks.seq))
+                .all()
+            );
+            const blocksByTurn = new Map<string, BlockDto[]>();
+            for (const row of blockRows) {
+              const list = blocksByTurn.get(row.turnId) ?? [];
+              list.push(toBlockDto(row));
+              blocksByTurn.set(row.turnId, list);
+            }
+            const formatted = chronological
+              .map((row) =>
+                formatHandoffTurn(row.user_text, blocksByTurn.get(row.id) ?? [])
+              )
+              .join("\n---\n");
+            if (formatted.length <= MAX_HANDOFF_CHARS) {
+              return formatted;
+            }
+            return formatted.slice(formatted.length - MAX_HANDOFF_CHARS);
+          });
+
         return {
           seedWorkspace,
           createTurn,
@@ -571,6 +757,10 @@ export class HistoryStore extends Context.Service<
           completeTurn,
           markInterruptedTurns,
           listTurns,
+          getWorkspaceSession,
+          setWorkspaceSession,
+          setTurnHarnessSession,
+          buildHandoffSummary,
           flush,
         };
       })

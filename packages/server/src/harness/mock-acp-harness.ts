@@ -16,11 +16,14 @@ interface JsonRpcMessage {
   id?: number;
   method?: string;
   params?: {
+    cwd?: string;
     sessionId?: string;
     prompt?: { type: string; text?: string }[];
   };
   result?: unknown;
 }
+
+let activeSessionId = SESSION_ID;
 
 const pendingResponses = new Map<number, (result: unknown) => void>();
 let nextOutboundId = 1000;
@@ -151,13 +154,55 @@ const handle = (message: JsonRpcMessage): void => {
       send({
         jsonrpc: "2.0",
         id,
-        result: { protocolVersion: 1, authMethod: "none" },
+        result: {
+          protocolVersion: 1,
+          authMethod: "none",
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { list: {} },
+          },
+        },
       });
       return;
     }
-    case "session/new":
+    case "session/new": {
+      activeSessionId = SESSION_ID;
+      send({ jsonrpc: "2.0", id, result: { sessionId: activeSessionId } });
+      return;
+    }
+    case "session/list": {
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          sessions: [{ sessionId: "moved-session", cwd: "/moved/cwd" }],
+        },
+      });
+      return;
+    }
     case "session/load": {
-      send({ jsonrpc: "2.0", id, result: { sessionId: SESSION_ID } });
+      const targetId = params?.sessionId ?? SESSION_ID;
+      if (targetId === "missing-session") {
+        send({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Session not found" },
+        });
+        return;
+      }
+      if (targetId === "moved-session" && params?.cwd !== "/moved/cwd") {
+        send({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Session cwd mismatch" },
+        });
+        return;
+      }
+      activeSessionId = targetId;
+      // Simulate vibe-acp replaying prior session chunks during session/load.
+      emitAgentText("REPLAYED_OLD_TEXT ");
+      emitToolCall("replayed-tool", "Old tool call", "completed");
+      send({ jsonrpc: "2.0", id, result: {} });
       return;
     }
     case "session/prompt": {
