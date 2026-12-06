@@ -23,6 +23,7 @@ A complete, decision-locked architecture and UX specification (`.scratch/sakti-v
 <!-- one line per closed ticket -->
 - [Antigravity (`agy acp`) Dialect, Auth, & Capabilities](issues/01-antigravity-acp-dialect-research.md): Verified local `agy 1.5.22` capabilities (`session/resume`, `_meta.antigravity.systemPrompt.append`, omitted `mcpCapabilities`) and Orca's env sanitization, tool-field normalization, `configOptions`, and `elicitation` quirks ([research/antigravity-acp.md](research/antigravity-acp.md)).
 - [Projects, Git Worktrees, and Plan MCP Delegation](issues/02-projects-worktrees-and-plan-mcp.md): SQLite Projects via native picker + non-blocking **Plan** onboarding & `.sakti/scripts.json` multi-runner tabs; **Plan**-only `/mcp` `create_mission` into `userData/worktrees/` (`specify` gate → `build` ↔ fresh-session `adversarial review` → **In Review**); deterministic merge (`git merge --abort` + single worktree conflict turn in **In Review**); Archive deletes worktree keeping branch + history.
+- [Live Turn Controls, ACP Config Options, and Resume All](issues/03-live-turn-control-and-acp-config.md): `Enter` send/queue (`Shift+Enter` newline); graceful `session/cancel` Stop; server-owned queue + **Steer** (concurrent `promptSteers` vs `cancelForSteer`); live ACP `configOptions` (`model`/`thinking`/`mode`) replacing static profiles; `interrupted.summary` + `workspace.resume`; Orca-style `/compact` divider + `AcpContextTimeline` (`compactionUsageIsStale`).
 
 ## Not yet specified
 
