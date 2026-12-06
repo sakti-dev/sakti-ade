@@ -15,6 +15,27 @@ export interface WorkspaceTabsState {
   activeTabId: string;
 }
 
+/** Which surface a File tab shows; the **File / Diff** toggle drives it. */
+export type FileTabView = "file" | "diff";
+
+/**
+ * One request to reveal an opened File tab: the line a `Contents` search hit
+ * pointed at, and the surface to show. `nonce` changes on every open so an
+ * already-focused tab re-reveals instead of silently ignoring the click.
+ */
+export interface FileTabRequest {
+  readonly view: FileTabView;
+  readonly nonce: number;
+  readonly line?: number;
+}
+
+export interface OpenFileTabOptions {
+  /** 1-based line to scroll to and highlight (Contents search hits). */
+  readonly line?: number;
+  /** Open directly on the unified diff instead of the file content. */
+  readonly diffMode?: boolean;
+}
+
 const CHAT_TAB: Tab = { id: CHAT_TAB_ID, title: "Chat", pinned: true };
 
 const createDefaultState = (): WorkspaceTabsState => ({
@@ -28,6 +49,10 @@ const [tabsByScope, setTabsByScope] = createSignal<
   Record<string, WorkspaceTabsState>
 >({});
 const [nextTabNumber, setNextTabNumber] = createSignal(1);
+const [fileTabRequests, setFileTabRequests] = createSignal<
+  Record<string, FileTabRequest>
+>({});
+let nextRevealNonce = 1;
 
 const scopeKey = createMemo(() => activeContextKey());
 
@@ -103,20 +128,38 @@ const openTab = (title?: string): void => {
   });
 };
 
-const openFileTab = (fileName: string): void => {
+/**
+ * Opens (or focuses) the read-only File tab for a workspace-relative path and
+ * records the reveal request the viewer consumes (line, file/diff surface).
+ */
+const openFileTab = (
+  relativePath: string,
+  options: OpenFileTabOptions = {}
+): void => {
   flush(() => {
-    const id = fileTabId(fileName);
+    const id = fileTabId(relativePath);
+    const request: FileTabRequest = {
+      nonce: nextRevealNonce,
+      view: options.diffMode === true ? "diff" : "file",
+      ...(options.line === undefined ? {} : { line: options.line }),
+    };
+    nextRevealNonce += 1;
+    setFileTabRequests((prev) => ({ ...prev, [id]: request }));
     updateScope((state) => {
       if (state.tabs.some((tab) => tab.id === id)) {
         return { ...state, activeTabId: id };
       }
       return {
-        tabs: [...state.tabs, { id, title: fileName, pinned: false }],
+        tabs: [...state.tabs, { id, title: relativePath, pinned: false }],
         activeTabId: id,
       };
     });
   });
 };
+
+/** Latest reveal request for a File tab; `undefined` before its first open. */
+const fileTabRequest = (tabId: string): FileTabRequest | undefined =>
+  fileTabRequests()[tabId];
 
 const activateTab = (tabId: string): void => {
   flush(() =>
@@ -139,6 +182,14 @@ const closeTab = (tabId: string): void => {
         return state;
       }
       const remaining = state.tabs.filter((tab) => tab.id !== tabId);
+      setFileTabRequests((prev) => {
+        if (!(tabId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[tabId];
+        return next;
+      });
       const fallback = remaining[index - 1] ?? remaining.at(-1);
       return {
         tabs: remaining,
@@ -152,6 +203,7 @@ const closeTab = (tabId: string): void => {
 const resetTabs = (): void => {
   flush(() => {
     setTabsByScope({});
+    setFileTabRequests({});
     setNextTabNumber(1);
   });
 };
@@ -177,6 +229,7 @@ export {
   activeTabId,
   closeTab,
   fileTabFileName,
+  fileTabRequest,
   hydrateTabsState,
   nextTabNumber,
   openFileTab,

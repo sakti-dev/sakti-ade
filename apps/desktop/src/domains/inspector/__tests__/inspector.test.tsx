@@ -1,20 +1,92 @@
-import { fireEvent, render, screen, within } from "@solidjs/testing-library";
+import type { WorkspaceFileTreeDto, WorkspaceRowDto } from "@sakti-code/server";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@solidjs/testing-library";
 import { flush } from "solid-js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setActiveProjectId } from "~/domains/project/stores/project-store";
 import { setMemoryMode } from "~/domains/settings/stores/settings-store";
+import { resetTabs } from "~/domains/tabs/stores/tabs-store";
+import {
+  setActiveWorkspaceId,
+  setProjectWorkspaces,
+} from "~/domains/workspace/stores/workspace-store";
 
 import { Inspector } from "../components/inspector";
-import { setActivePane } from "../stores/inspector-store";
+import { resetFilesState, setActivePane } from "../stores/inspector-store";
+
+const fetchTreeMock = vi.hoisted(() => vi.fn());
+
+vi.mock("~/shared/lib/server-api", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("~/shared/lib/server-api")>();
+  return {
+    ...actual,
+    fetchWorkspaceFileSearch: async () => null,
+    fetchWorkspaceFileTree: (...args: unknown[]) => fetchTreeMock(...args),
+  };
+});
+
+const WS = "sakti-code:plan";
+
+const planRow: WorkspaceRowDto = {
+  baseBranch: null,
+  branch: null,
+  goal: null,
+  id: WS,
+  kind: "plan",
+  name: "Plan",
+  overridesProfile: false,
+  pendingApproval: null,
+  phase: "done",
+  projectId: "sakti-code",
+  reviewRound: 0,
+  specSummary: null,
+  status: "todo",
+  worktreePath: "/tmp/sakti",
+};
+
+const tree: WorkspaceFileTreeDto = {
+  files: [
+    { path: ".agents/notes.md", status: null },
+    { path: "PRODUCT.md", status: null },
+    { path: "src/app.ts", status: "M" },
+  ],
+  folders: [
+    { changedCount: 0, path: ".agents" },
+    { changedCount: 1, path: "src" },
+  ],
+  isGit: true,
+  root: "/tmp/sakti",
+  workspaceId: WS,
+};
 
 describe(Inspector, () => {
-  afterEach(() => {
-    setMemoryMode("standard");
-    setActivePane("files");
+  beforeEach(() => {
+    fetchTreeMock.mockReset();
+    fetchTreeMock.mockResolvedValue(tree);
+    resetFilesState();
+    resetTabs();
+    setProjectWorkspaces("sakti-code", [planRow]);
+    setActiveProjectId("sakti-code");
+    setActiveWorkspaceId(WS);
     flush();
   });
 
-  it("shows the Files pane by default with a find input and file tree", () => {
+  afterEach(() => {
+    setMemoryMode("standard");
+    setActivePane("files");
+    resetFilesState();
+    resetTabs();
+    flush();
+  });
+
+  it("shows the Files pane by default with the Names/Contents switch and file tree", async () => {
     render(() => <Inspector />);
 
     const filesTab = screen.getByRole("tab", { name: "Files" });
@@ -22,21 +94,34 @@ describe(Inspector, () => {
 
     expect(filesTab.getAttribute("aria-selected")).toBe("true");
     expect(contextTab.getAttribute("aria-selected")).toBe("false");
+    expect(screen.getByRole("button", { name: "Names" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Contents" })).toBeTruthy();
     expect(screen.getByLabelText("Find files")).toBeTruthy();
+
+    await waitFor(() => {
+      expect(fetchTreeMock).toHaveBeenCalledWith(WS);
+    });
+    flush();
     expect(screen.getByText("PRODUCT.md")).toBeTruthy();
     expect(screen.queryByText("MESSAGES")).toBeNull();
   });
 
   it("filters the file tree from the find input", async () => {
     render(() => <Inspector />);
+    await waitFor(() => {
+      expect(fetchTreeMock).toHaveBeenCalled();
+    });
+    flush();
 
     const input = screen.getByLabelText("Find files") as HTMLInputElement;
 
     await fireEvent.input(input, { target: { value: "product" } });
+    flush();
     expect(screen.getByText("PRODUCT.md")).toBeTruthy();
     expect(screen.queryByText(".agents")).toBeNull();
 
     await fireEvent.input(input, { target: { value: "nope" } });
+    flush();
     expect(screen.getByText("No files match.")).toBeTruthy();
   });
 

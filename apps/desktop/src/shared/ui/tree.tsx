@@ -1,6 +1,6 @@
 import { FiChevronRight, FiFile, FiFolder } from "solid-icons/fi";
 import { For, Show } from "solid-js";
-import type { ParentComponent } from "solid-js";
+import type { Element, ParentComponent } from "solid-js";
 
 import { cn } from "~/shared/lib/cn";
 
@@ -29,6 +29,8 @@ export const TreeItem = (props: {
   kind?: "file" | "folder";
   expanded?: boolean;
   onSelect?: () => void;
+  /** Trailing decoration (git status flag, change count); never labelled. */
+  meta?: Element;
   class?: string;
 }) => {
   const expandedAttr = () => {
@@ -88,6 +90,11 @@ export const TreeItem = (props: {
           )}
         </span>
         <span class="truncate">{props.label}</span>
+        <Show when={props.meta}>
+          <span aria-hidden="true" class="ml-auto shrink-0 pl-1">
+            {props.meta}
+          </span>
+        </Show>
       </button>
     </li>
   );

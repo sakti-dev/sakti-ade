@@ -10,6 +10,11 @@ import type { HttpServerError, ServeError } from "effect/http/HttpServerError";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SocketError } from "effect/socket/Socket";
 
+import { readWorkspaceFileContent } from "../files/content.ts";
+import { readWorkspaceFileDiff } from "../files/diff.ts";
+import { resolveContainedPath } from "../files/paths.ts";
+import { searchWorkspaceFiles } from "../files/search.ts";
+import { readWorkspaceTree } from "../files/tree.ts";
 import {
   HistoryError,
   HistoryStore,
@@ -93,6 +98,14 @@ const missionErrorStatus = (error: MissionError): number => {
   }
 };
 
+const jsonWithCors = (
+  body: unknown,
+  status = 200
+): HttpServerResponse.HttpServerResponse =>
+  HttpServerResponse.jsonUnsafe(body, { status }).pipe(
+    HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+  );
+
 const notFoundResponse = (
   message: string
 ): HttpServerResponse.HttpServerResponse =>
@@ -104,9 +117,7 @@ const errorResponse = (
   message: string,
   status: number
 ): HttpServerResponse.HttpServerResponse =>
-  HttpServerResponse.jsonUnsafe({ error: message }, { status }).pipe(
-    HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
-  );
+  jsonWithCors({ error: message }, status);
 
 const validateProjectRoot = (rootPath: unknown): string | null => {
   if (typeof rootPath !== "string") {
@@ -367,6 +378,127 @@ const handleSettingsRoutes = (
     return null;
   });
 
+const FILE_ROUTE_PATTERN =
+  /^\/workspaces\/([^/]+)\/files\/(tree|search|content|diff)$/u;
+
+/**
+ * Base branch for `scope=branch` diffs: the Mission's own base branch, else
+ * the project's default branch.
+ */
+const resolveBaseBranch = (
+  historyStore: HistoryStore["Service"],
+  workspaceId: string,
+  projectId: string
+): Effect.Effect<string | null, HistoryError> =>
+  Effect.gen(function* () {
+    const row = yield* historyStore.getWorkspaceRow(workspaceId);
+    if (row?.baseBranch !== null && row?.baseBranch !== undefined) {
+      return row.baseBranch;
+    }
+    const projects = yield* historyStore.listProjects();
+    return (
+      projects.find((project) => project.id === projectId)?.defaultBranch ??
+      null
+    );
+  });
+
+/**
+ * Workspace-scoped file browsing for the **Files** inspector and File tabs:
+ * `tree`, `search`, `content`, and `diff`. Every path is resolved with
+ * `resolveContainedPath` so requests cannot read outside the workspace root.
+ * Returns `null` for other routes.
+ */
+const handleFileRoutes = (
+  request: HttpServerRequest.HttpServerRequest,
+  url: URL
+): Effect.Effect<
+  HttpServerResponse.HttpServerResponse | null,
+  HistoryError,
+  HistoryStore
+> =>
+  Effect.gen(function* () {
+    const match = FILE_ROUTE_PATTERN.exec(url.pathname);
+    if (match === null || request.method !== "GET") {
+      return null;
+    }
+    const workspaceId = decodeURIComponent(match[1] ?? "");
+    const action = match[2] ?? "";
+    const historyStore = yield* HistoryStore;
+    const location = yield* historyStore.getWorkspaceLocation(workspaceId);
+    if (location === null) {
+      return notFoundResponse(`unknown workspace: ${workspaceId}`);
+    }
+    try {
+      if (!fs.statSync(location.cwd).isDirectory()) {
+        return notFoundResponse(`workspace folder missing: ${location.cwd}`);
+      }
+    } catch {
+      return notFoundResponse(`workspace folder missing: ${location.cwd}`);
+    }
+
+    if (action === "tree") {
+      const { tree } = readWorkspaceTree(location.cwd, workspaceId);
+      return jsonWithCors({
+        ...tree,
+        root: location.cwd,
+        workspaceId,
+      });
+    }
+
+    if (action === "search") {
+      return jsonWithCors(
+        searchWorkspaceFiles(
+          location.cwd,
+          workspaceId,
+          url.searchParams.get("q") ?? ""
+        )
+      );
+    }
+
+    const rawPath = url.searchParams.get("path");
+    if (rawPath === null) {
+      return errorResponse("path is required", 400);
+    }
+    const contained = resolveContainedPath(location.cwd, rawPath);
+    if (!contained.ok) {
+      return errorResponse(
+        `path is not inside the workspace: ${rawPath}`,
+        contained.reason === "invalid_path" ? 400 : 403
+      );
+    }
+
+    if (action === "content") {
+      const content = readWorkspaceFileContent(
+        contained.absolutePath,
+        contained.relativePath
+      );
+      if (content === null) {
+        return notFoundResponse(`unknown file: ${contained.relativePath}`);
+      }
+      return jsonWithCors(content);
+    }
+
+    const scopeParam = url.searchParams.get("scope") ?? "working";
+    const scope = scopeParam === "branch" ? "branch" : "working";
+    const baseBranch =
+      scope === "branch"
+        ? yield* resolveBaseBranch(
+            historyStore,
+            workspaceId,
+            location.projectId
+          )
+        : null;
+    return jsonWithCors(
+      readWorkspaceFileDiff({
+        baseBranch,
+        relativePath: contained.relativePath,
+        root: location.cwd,
+        scope,
+        workspaceId,
+      })
+    );
+  });
+
 export const handleHttpRequest = (
   options: ChatServerOptions
 ): Effect.Effect<
@@ -588,6 +720,13 @@ export const handleHttpRequest = (
         kind: location.kind,
         workspaceId,
       }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+    }
+
+    // Workspace-scoped `tree` / `search` / `content` / `diff` for the Files
+    // inspector and read-only File tabs.
+    const fileResponse = yield* handleFileRoutes(request, url);
+    if (fileResponse !== null) {
+      return fileResponse;
     }
 
     const scriptsMatch = /^\/workspaces\/([^/]+)\/scripts$/u.exec(url.pathname);

@@ -1,4 +1,4 @@
-import { Show } from "solid-js";
+import { createMemo, Show } from "solid-js";
 
 import { ChatView } from "~/domains/chat/components/chat-view";
 
@@ -7,9 +7,11 @@ import {
   activeTabId,
   CHAT_TAB_ID,
   fileTabFileName,
+  fileTabRequest,
   scriptTabScriptName,
   tabs,
 } from "../stores/tabs-store";
+import { FileViewer } from "./file-viewer";
 import { ScriptRunnerView } from "./script-runner-view";
 
 interface FileTabInfo {
@@ -54,27 +56,24 @@ const NonFileTabContent = () => (
   </Show>
 );
 
-export const TabContent = () => (
-  <Show
-    fallback={<NonFileTabContent />}
-    when={fileTabInfo(activeTabId(), tabs())}
-  >
-    {(fileTab) => (
-      <section
-        aria-label={`File preview: ${fileTab().fileName}`}
-        class="flex h-full flex-col"
-      >
-        <div class="border-border text-muted-foreground flex h-9 shrink-0 items-center border-b px-3 text-xs font-medium">
-          {fileTab().fileName}
-        </div>
-        <div class="flex flex-1 items-center justify-center">
-          <p class="text-muted-foreground text-xs">
-            Preview for{" "}
-            <span class="text-muted-foreground">{fileTab().fileName}</span> will
-            appear here.
-          </p>
-        </div>
-      </section>
-    )}
-  </Show>
-);
+/**
+ * Center tab body. File tabs render the read-only {@link FileViewer}, which
+ * owns its own content/diff reads so the tab store stays a pure tab list.
+ */
+export const TabContent = () => {
+  const fileTab = createMemo(() => fileTabInfo(activeTabId(), tabs()));
+  // The reveal request (line, file/diff surface) is resolved per open, so a
+  // second `Contents` hit in the same file re-targets the open tab.
+  const revealRequest = createMemo(() => {
+    const info = fileTab();
+    return info === null ? undefined : fileTabRequest(info.tab.id);
+  });
+
+  return (
+    <Show fallback={<NonFileTabContent />} when={fileTab()}>
+      {(info) => (
+        <FileViewer path={info().fileName} request={() => revealRequest()} />
+      )}
+    </Show>
+  );
+};

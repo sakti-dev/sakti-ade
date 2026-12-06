@@ -1,5 +1,9 @@
 import type {
   ConfigOptionDto,
+  FileContentDto,
+  FileDiffDto,
+  FileDiffScope,
+  FileSearchResultDto,
   HarnessAvailabilityDto,
   MissionConflictDto,
   OnboardingStatusDto,
@@ -8,6 +12,7 @@ import type {
   ProjectWithWorkspacesDto,
   ScriptStateDto,
   SettingsProfilesDto,
+  WorkspaceFileTreeDto,
   WorkspaceRowDto,
   WorkspaceScriptsDto,
 } from "@sakti-code/server";
@@ -270,3 +275,55 @@ export const runMissionAction = async (
     mission: result.body?.mission ?? null,
   };
 };
+
+/** Shared GET for the workspace-scoped `files/*` routes. */
+const fetchWorkspaceFileRoute = async <T>(
+  workspaceId: string,
+  action: "content" | "diff" | "search" | "tree",
+  params: Record<string, string> = {}
+): Promise<T | null> => {
+  const query = new URLSearchParams(params).toString();
+  const result = await request<T>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/files/${action}${
+      query.length > 0 ? `?${query}` : ""
+    }`
+  );
+  return result?.body ?? null;
+};
+
+/** `GET /workspaces/:id/files/tree`: names, git flags, folder summaries. */
+export const fetchWorkspaceFileTree = (
+  workspaceId: string
+): Promise<WorkspaceFileTreeDto | null> =>
+  fetchWorkspaceFileRoute<WorkspaceFileTreeDto>(workspaceId, "tree");
+
+/** `GET /workspaces/:id/files/search?q=`: grouped `rg --json` line hits. */
+export const fetchWorkspaceFileSearch = (
+  workspaceId: string,
+  query: string
+): Promise<FileSearchResultDto | null> =>
+  query.trim().length === 0
+    ? Promise.resolve({ groups: [], query: "", truncated: false, workspaceId })
+    : fetchWorkspaceFileRoute<FileSearchResultDto>(workspaceId, "search", {
+        q: query,
+      });
+
+/** `GET /workspaces/:id/files/content?path=`: guarded text read. */
+export const fetchWorkspaceFileContent = (
+  workspaceId: string,
+  relativePath: string
+): Promise<FileContentDto | null> =>
+  fetchWorkspaceFileRoute<FileContentDto>(workspaceId, "content", {
+    path: relativePath,
+  });
+
+/** `GET /workspaces/:id/files/diff?path=&scope=`: unified file diff. */
+export const fetchWorkspaceFileDiff = (
+  workspaceId: string,
+  relativePath: string,
+  scope: FileDiffScope
+): Promise<FileDiffDto | null> =>
+  fetchWorkspaceFileRoute<FileDiffDto>(workspaceId, "diff", {
+    path: relativePath,
+    scope,
+  });

@@ -640,6 +640,80 @@ export interface ScriptStatusEvent {
   readonly exitCode?: number;
 }
 
+/** Short git status badge shown next to a file in the **Files** inspector. */
+export type FileGitFlag = "M" | "A" | "U" | "D" | "R";
+
+export interface FileTreeFileDto {
+  /** Workspace-relative path with forward slashes. */
+  readonly path: string;
+  /** Git status flag; `null` when the file matches `HEAD`. */
+  readonly status: FileGitFlag | null;
+}
+
+/** Folder decoration: how many descendants currently carry a git change. */
+export interface FileTreeFolderDto {
+  readonly path: string;
+  readonly changedCount: number;
+}
+
+/** `GET /workspaces/:id/files/tree`. */
+export interface WorkspaceFileTreeDto {
+  readonly workspaceId: string;
+  /** Absolute workspace root, used to launch the external editor. */
+  readonly root: string;
+  readonly isGit: boolean;
+  readonly files: readonly FileTreeFileDto[];
+  readonly folders: readonly FileTreeFolderDto[];
+}
+
+export interface FileSearchMatchDto {
+  readonly line: number;
+  readonly column: number;
+  readonly preview: string;
+}
+
+/** `Contents` search hits grouped per file (`GET .../files/search?q=`). */
+export interface FileSearchGroupDto {
+  readonly path: string;
+  readonly matches: readonly FileSearchMatchDto[];
+}
+
+export interface FileSearchResultDto {
+  readonly workspaceId: string;
+  readonly query: string;
+  /** True when the bounded result set dropped later matches. */
+  readonly truncated: boolean;
+  readonly groups: readonly FileSearchGroupDto[];
+}
+
+/** `GET /workspaces/:id/files/content?path=`. */
+export interface FileContentDto {
+  readonly path: string;
+  /** Absolute path, used to launch the external editor. */
+  readonly absolutePath: string;
+  readonly size: number;
+  readonly binary: boolean;
+  readonly tooLarge: boolean;
+  /** Code text; empty for binary or oversized files. */
+  readonly content: string;
+  readonly lineCount: number;
+}
+
+export type FileDiffScope = "working" | "branch";
+
+/** `GET /workspaces/:id/files/diff?path=&scope=`. */
+export interface FileDiffDto {
+  readonly workspaceId: string;
+  readonly path: string;
+  readonly scope: FileDiffScope;
+  /** Unified diff text; empty when the file has no changes in this scope. */
+  readonly unified: string;
+  readonly additions: number;
+  readonly deletions: number;
+  /** Base branch compared against for `scope=branch`; `null` otherwise. */
+  readonly baseBranch: string | null;
+}
+
 export const isClientCommand = (value: unknown): value is ClientCommand => {
   if (typeof value !== "object" || value === null || !("type" in value)) {
     return false;

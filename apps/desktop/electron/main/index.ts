@@ -118,6 +118,7 @@ app.on("window-all-closed", () => {
 // module-load-complete signal, so whenReady never resolves and no window
 // ever opens. Same deadlock with plain CJS wrappers; async callback is safe.
 const PICK_FOLDER_CHANNEL = "sakti:pick-folder";
+const OPEN_IN_EDITOR_CHANNEL = "sakti:open-in-editor";
 
 /** Native directory picker for the project dock's "+" button. */
 const registerFolderPicker = (): void => {
@@ -132,10 +133,33 @@ const registerFolderPicker = (): void => {
   });
 };
 
+/**
+ * External editor bridge for the File tab's **Open in External Editor**
+ * button. `shell.openPath` resolves to an empty string on success and to a
+ * human-readable error otherwise.
+ */
+const registerExternalEditorOpener = (): void => {
+  ipcMain.handle(OPEN_IN_EDITOR_CHANNEL, async (_event, filePath: unknown) => {
+    if (typeof filePath !== "string" || !path.isAbsolute(filePath)) {
+      return { error: "an absolute file path is required", ok: false };
+    }
+    try {
+      if (!fs.statSync(filePath).isFile()) {
+        return { error: "not a file", ok: false };
+      }
+    } catch {
+      return { error: "file not found", ok: false };
+    }
+    const failure = await shell.openPath(filePath);
+    return failure.length === 0 ? { ok: true } : { error: failure, ok: false };
+  });
+};
+
 const main = async (): Promise<void> => {
   await app.whenReady();
   electronApp.setAppUserModelId("dev.sakti.code");
   registerFolderPicker();
+  registerExternalEditorOpener();
 
   app.on("browser-window-created", (_, window) => {
     optimizer.watchWindowShortcuts(window);

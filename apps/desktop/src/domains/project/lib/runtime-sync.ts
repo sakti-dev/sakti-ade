@@ -1,6 +1,7 @@
 import type { ProjectWithWorkspacesDto } from "@sakti-code/server";
 import { flush } from "solid-js";
 
+import { connectFilesRefresh } from "~/domains/inspector/stores/inspector-store";
 import {
   connectScriptsRuntime,
   refreshScripts,
@@ -58,8 +59,9 @@ export const addProjectFromFolder = async (
 
 /**
  * One-time desktop runtime wiring: HTTP config for typed API calls, WS event
- * routing for script runners, initial project sync, and onboarding re-checks
- * after turns end (the agent may have just onboarded the project).
+ * routing for script runners, Files inspector refresh ticks, initial project
+ * sync, and onboarding re-checks after turns end (the agent may have just
+ * onboarded the project).
  */
 export const initializeDesktopRuntime = (
   config: ServerApiConfig,
@@ -67,6 +69,8 @@ export const initializeDesktopRuntime = (
 ): void => {
   setServerApiConfig(config);
   connectScriptsRuntime(wsClient);
+  // Turn end and file-mutating tool calls invalidate the Files tree.
+  connectFilesRefresh(wsClient);
   wsClient.onEvent((event) => {
     if (event.type === "turn.end") {
       const id = activeContextKey();
