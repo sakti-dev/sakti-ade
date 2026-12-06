@@ -1,4 +1,10 @@
-import { FiCheck, FiChevronDown, FiEdit3, FiLock, FiShield } from "solid-icons/fi";
+import {
+  FiCheck,
+  FiChevronDown,
+  FiEdit3,
+  FiLock,
+  FiShield,
+} from "solid-icons/fi";
 import { TbOutlineShieldExclamation } from "solid-icons/tb";
 import { createSignal, For, Show } from "solid-js";
 
@@ -16,10 +22,12 @@ import {
   getDraft,
   permissionMode,
   type PermissionMode,
+  replyPermission,
   sendMessage,
   setDraft as persistDraft,
   setPermissionMode,
 } from "../stores/chat-store";
+import { permissionQueue } from "../stores/notification-queue-store";
 import { MessageTimeline } from "./message-timeline";
 
 const ProfileSelector = () => {
@@ -121,17 +129,24 @@ const PermissionSelector = () => {
           "hover:bg-accent inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md bg-transparent transition-colors",
           permissionMode() === "full_access"
             ? "text-amber-400"
-            : "text-muted-foreground hover:text-foreground",
+            : "text-muted-foreground hover:text-foreground"
         )}
         onClick={() => setOpen((prev) => !prev)}
         title="Permission mode"
         type="button"
       >
-        <Show fallback={<FiShield size={13} />} when={permissionMode() === "full_access"}>
+        <Show
+          fallback={<FiShield size={13} />}
+          when={permissionMode() === "full_access"}
+        >
           <TbOutlineShieldExclamation size={13} />
         </Show>
       </button>
-      <PopoverContent class="absolute bottom-full left-0 mb-2 w-48 p-1.5" open={open()} side="top">
+      <PopoverContent
+        class="absolute bottom-full left-0 mb-2 w-48 p-1.5"
+        open={open()}
+        side="top"
+      >
         <div class="flex flex-col gap-0.5">
           <For each={PERMISSION_OPTIONS}>
             {(opt) => {
@@ -144,7 +159,7 @@ const PermissionSelector = () => {
                       ? "font-medium text-amber-400"
                       : selected()
                         ? "text-foreground font-medium"
-                        : "text-muted-foreground",
+                        : "text-muted-foreground"
                   )}
                   onClick={() => {
                     setPermissionMode(opt.id);
@@ -235,6 +250,68 @@ const Composer = () => {
   );
 };
 
+const ActivePermissionBanner = () => {
+  const activePermissions = () =>
+    permissionQueue().filter((p) => p.workspaceId === activeContextKey());
+
+  return (
+    <Show when={activePermissions().length > 0}>
+      <div class="px-6 pt-2">
+        <div class="mx-auto flex max-w-[720px] flex-col gap-2">
+          <For each={activePermissions()}>
+            {(perm) => (
+              <div
+                class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
+                data-permission-id={perm.id}
+                role="region"
+              >
+                <div class="flex min-w-0 flex-1 items-center gap-2">
+                  <span class="inline-flex shrink-0 text-amber-400">
+                    <TbOutlineShieldExclamation size={16} />
+                  </span>
+                  <span
+                    class="text-foreground truncate font-medium"
+                    title={perm.title}
+                  >
+                    {perm.title}
+                  </span>
+                </div>
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <button
+                    class="cursor-pointer rounded bg-zinc-100 px-2.5 py-1 font-medium text-zinc-900 hover:bg-zinc-200"
+                    onClick={() => replyPermission(perm, perm.approveOptionId)}
+                    type="button"
+                  >
+                    Approve
+                  </button>
+                  <Show when={perm.approveAlwaysOptionId}>
+                    {(alwaysOpt) => (
+                      <button
+                        class="border-border text-foreground hover:bg-accent cursor-pointer rounded border px-2.5 py-1"
+                        onClick={() => replyPermission(perm, alwaysOpt())}
+                        type="button"
+                      >
+                        Allow session
+                      </button>
+                    )}
+                  </Show>
+                  <button
+                    class="border-border text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer rounded border px-2.5 py-1"
+                    onClick={() => replyPermission(perm, perm.denyOptionId)}
+                    type="button"
+                  >
+                    Deny
+                  </button>
+                </div>
+              </div>
+            )}
+          </For>
+        </div>
+      </div>
+    </Show>
+  );
+};
+
 export const ChatView = () => (
   <div class="flex h-full min-h-0 flex-col">
     <MessageTimeline
@@ -242,6 +319,7 @@ export const ChatView = () => (
       sessionId={activeContextKey()}
       turns={() => activeSessionStore.store.turns}
     />
+    <ActivePermissionBanner />
     <Composer />
   </div>
 );

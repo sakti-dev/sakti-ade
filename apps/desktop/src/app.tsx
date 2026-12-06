@@ -5,7 +5,10 @@ import type { ParentProps } from "solid-js";
 
 import { TopRightQueues } from "./domains/chat/components/top-right-queues";
 import { ChatProvider } from "./domains/chat/stores/chat-context";
-import { switchWorkspace } from "./domains/chat/stores/chat-store";
+import {
+  replyPermission,
+  switchWorkspace,
+} from "./domains/chat/stores/chat-store";
 import { createLogger } from "./shared/lib/logger";
 import { createWsClient, type WsClient } from "./shared/lib/ws-client";
 
@@ -133,12 +136,15 @@ const getSaktiRuntime = (): SaktiRuntimeGlobal | undefined => {
   if (typeof window === "undefined") {
     return undefined;
   }
-  return (window as Window & { saktiRuntime?: SaktiRuntimeGlobal }).saktiRuntime;
+  return (window as Window & { saktiRuntime?: SaktiRuntimeGlobal })
+    .saktiRuntime;
 };
 
 export const App = () => {
   const runtime = getSaktiRuntime();
-  appLogger.info("sakti_runtime", { url: runtime ? runtime.httpUrl : "missing" });
+  appLogger.info("sakti_runtime", {
+    url: runtime ? runtime.httpUrl : "missing",
+  });
   let wsClient: WsClient | undefined;
   if (runtime) {
     wsClient = createWsClient({
@@ -163,14 +169,12 @@ export const App = () => {
             void switchWorkspace(workspaceId);
           }}
           onPermissionReply={(perm, optionId) => {
-            wsClient?.send({
-              optionId,
-              permissionId: perm.id,
-              type: "permission.reply",
-            });
+            replyPermission(perm, optionId);
           }}
           onResumeAll={async (missions) => {
-            await Promise.all(missions.map((m) => switchWorkspace(m.workspaceId)));
+            await Promise.all(
+              missions.map((m) => switchWorkspace(m.workspaceId))
+            );
           }}
         />
       </ChatProvider>

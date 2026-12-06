@@ -1,5 +1,6 @@
 import { fireEvent, render } from "@solidjs/testing-library";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
 import { TopRightQueues } from "../components/top-right-queues";
 import {
   enqueuePermission,
@@ -43,7 +44,7 @@ describe("TopRightQueues", () => {
     fireEvent.click(getByText("Approve"));
     expect(onPermissionReply).toHaveBeenCalledWith(
       expect.objectContaining({ id: "perm-1" }),
-      "allow",
+      "allow"
     );
     expect(queryByText("Run npm test")).toBeNull();
   });
@@ -72,5 +73,28 @@ describe("TopRightQueues", () => {
       { turnId: "t-2", workspaceId: "ws-2" },
     ]);
     expect(queryByTestId("resume-all-toast")).toBeNull();
+  });
+
+  it("renders permission card reactively when enqueued AFTER mount", () => {
+    const { getByText } = render(() => (
+      <TopRightQueues
+        onOpenMission={vi.fn()}
+        onPermissionReply={vi.fn()}
+        onResumeAll={vi.fn()}
+      />
+    ));
+
+    enqueuePermission({
+      approveOptionId: "allow_once",
+      denyOptionId: "reject_once",
+      id: "perm-after",
+      missionName: "sakti-code:plan",
+      title: "bash: ls /repo",
+      toolCallId: "tc-after",
+      workspaceId: "sakti-code:plan",
+    });
+
+    expect(getByText("bash: ls /repo")).toBeTruthy();
+    expect(getByText("Approve")).toBeTruthy();
   });
 });

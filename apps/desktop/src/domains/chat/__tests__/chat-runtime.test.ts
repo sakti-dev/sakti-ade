@@ -12,12 +12,18 @@ import {
   getDraft,
   hasMoreTurns,
   loadOlderTurns,
+  replyPermission,
   resetChat,
   sendMessage,
   setDraft,
+  setPermissionMode,
   switchWorkspace,
   workspaceStatus,
 } from "../stores/chat-store";
+import {
+  permissionQueue,
+  resetNotificationQueues,
+} from "../stores/notification-queue-store";
 
 const createMockWsClient = () => {
   const listeners = new Set<(event: ServerEvent) => void>();
@@ -59,6 +65,8 @@ const createMockWsClient = () => {
 describe("chat-store runtime & active-only RAM", () => {
   beforeEach(() => {
     resetChat();
+    resetNotificationQueues();
+    setPermissionMode("ask");
     if (typeof localStorage !== "undefined") {
       localStorage.clear();
     }
@@ -457,5 +465,72 @@ describe("chat-store runtime & active-only RAM", () => {
     );
     expect(rowEl?.textContent).toContain("Ran");
     expect(rowEl?.textContent).toContain("ls /repo");
+  });
+
+  it("enqueues permission in ask mode, replies cleanly, and auto-approves in full_access mode", () => {
+    const mock = createMockWsClient();
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+    sendMessage("run command");
+
+    mock.emit({
+      blockId: "perm-1",
+      payload: {
+        kind: "permission",
+        options: [
+          { label: "Allow once", optionId: "allow_once" },
+          { label: "Allow always", optionId: "allow_always" },
+          { label: "Deny", optionId: "reject_once" },
+        ],
+        title: "bash: ls /repo",
+        toolCallId: "tc-1",
+      },
+      seq: 2,
+      settled: false,
+      turnId: "turn-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+
+    expect(permissionQueue()).toHaveLength(1);
+    const queued = permissionQueue()[0];
+    if (!queued) {
+      throw new Error("permission not queued");
+    }
+    expect(queued.approveOptionId).toBe("allow_once");
+    expect(queued.approveAlwaysOptionId).toBe("allow_always");
+
+    replyPermission(queued, queued.approveOptionId);
+    expect(permissionQueue()).toHaveLength(0);
+    expect(mock.sent).toContainEqual({
+      optionId: "allow_once",
+      permissionId: "perm-1",
+      type: "permission.reply",
+    });
+
+    setPermissionMode("full_access");
+    mock.emit({
+      blockId: "perm-2",
+      payload: {
+        kind: "permission",
+        options: [
+          { label: "Allow once", optionId: "allow_once" },
+          { label: "Allow always", optionId: "allow_always" },
+        ],
+        title: "bash: pwd",
+        toolCallId: "tc-2",
+      },
+      seq: 3,
+      settled: false,
+      turnId: "turn-1",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+
+    expect(permissionQueue()).toHaveLength(0);
+    expect(mock.sent).toContainEqual({
+      optionId: "allow_always",
+      permissionId: "perm-2",
+      type: "permission.reply",
+    });
   });
 });

@@ -1,4 +1,5 @@
 import { type Component, For, Show } from "solid-js";
+
 import {
   clearInterrupted,
   dismissResumeToast,
@@ -17,7 +18,8 @@ export interface TopRightQueuesProps {
 }
 
 export const TopRightQueues: Component<TopRightQueuesProps> = (props) => {
-  const showResumeToast = () => interruptedMissions().length > 0 && !resumeToastDismissed();
+  const showResumeToast = () =>
+    interruptedMissions().length > 0 && !resumeToastDismissed();
 
   const handleResumeAll = async (): Promise<void> => {
     const missions = interruptedMissions();
@@ -39,7 +41,10 @@ export const TopRightQueues: Component<TopRightQueuesProps> = (props) => {
         >
           <div class="mb-2 font-medium">
             {interruptedMissions().length}{" "}
-            {interruptedMissions().length === 1 ? "mission was" : "missions were"} interrupted
+            {interruptedMissions().length === 1
+              ? "mission was"
+              : "missions were"}{" "}
+            interrupted
           </div>
           <div class="flex items-center gap-2">
             <button
@@ -80,6 +85,20 @@ export const TopRightQueues: Component<TopRightQueuesProps> = (props) => {
               >
                 Approve
               </button>
+              <Show when={perm.approveAlwaysOptionId}>
+                {(alwaysOpt) => (
+                  <button
+                    class="rounded border border-[#27272c] px-2 py-1 text-zinc-200 hover:bg-zinc-800"
+                    onClick={() => {
+                      removePermission(perm.id);
+                      props.onPermissionReply(perm, alwaysOpt());
+                    }}
+                    type="button"
+                  >
+                    Allow session
+                  </button>
+                )}
+              </Show>
               <button
                 class="rounded border border-[#27272c] px-2 py-1 text-zinc-300 hover:bg-zinc-800"
                 onClick={() => {

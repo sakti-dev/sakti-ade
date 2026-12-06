@@ -534,6 +534,16 @@ export class ChatHub extends Context.Service<
                     toolCall?: { toolCallId?: string; title?: string };
                     options?: { optionId?: string; name?: string }[];
                   };
+                  const toolCallId = p.toolCall?.toolCallId ?? "";
+                  const knownTool = toolCallId
+                    ? active.toolCalls.get(toolCallId)
+                    : undefined;
+                  const resolvedTitle =
+                    p.toolCall?.title && p.toolCall.title.length > 0
+                      ? p.toolCall.title
+                      : knownTool?.title && knownTool.title.length > 0
+                        ? knownTool.title
+                        : "Permission requested";
                   const permissionId = randomUUID();
                   const deferred = yield* Deferred.make<unknown>();
                   pendingPermissions.set(permissionId, {
@@ -546,8 +556,8 @@ export class ChatHub extends Context.Service<
                     workspaceId,
                     turnId: active.turnId,
                     permissionId,
-                    toolCallId: p.toolCall?.toolCallId ?? permissionId,
-                    title: p.toolCall?.title ?? "Permission requested",
+                    toolCallId: toolCallId || permissionId,
+                    title: resolvedTitle,
                     options: (p.options ?? []).map((o) => o.optionId),
                   });
                   yield* broadcast({
@@ -559,8 +569,8 @@ export class ChatHub extends Context.Service<
                     settled: false,
                     payload: {
                       kind: "permission",
-                      toolCallId: p.toolCall?.toolCallId ?? permissionId,
-                      title: p.toolCall?.title ?? "Permission requested",
+                      toolCallId: toolCallId || permissionId,
+                      title: resolvedTitle,
                       options: (p.options ?? []).map((o) => ({
                         optionId: o.optionId ?? "allow",
                         label: o.name ?? o.optionId ?? "Allow",

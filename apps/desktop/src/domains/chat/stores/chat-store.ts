@@ -10,8 +10,13 @@ import { createLogger } from "~/shared/lib/logger";
 import type { WsClient } from "~/shared/lib/ws-client";
 
 const chatLogger = createLogger({ domain: "CHAT", module: "chat-store" });
+import { classifyToolCategory } from "../components/tools/tool-line-model";
 import type { Turn, UIMessage } from "../types";
-import { enqueuePermission } from "./notification-queue-store";
+import {
+  enqueuePermission,
+  type QueuedPermission,
+  removePermission,
+} from "./notification-queue-store";
 import { createSessionStore } from "./session-store";
 
 export type ChatRole = "user" | "agent";
@@ -347,6 +352,70 @@ const handleAcpUpdate = (
     return;
   }
   if (payload.kind === "permission") {
+    const approveAlwaysOpt = payload.options.find(
+      (o) => o.optionId === "allow_always" || o.optionId.includes("always")
+    )?.optionId;
+    const approveOpt =
+      payload.options.find((o) => o.optionId === "allow_once")?.optionId ??
+      payload.options[0]?.optionId ??
+      "allow";
+    const denyOpt =
+      payload.options.find(
+        (o) => o.optionId.includes("reject") || o.optionId.includes("deny")
+      )?.optionId ?? "deny";
+
+    const mode = permissionMode();
+    const activeTurn = activeSessionStore.store.turns.at(-1);
+    const matchingTool = [
+      ...(activeTurn?.intermediates ?? []),
+      ...(activeTurn?.summary ? [activeTurn.summary] : []),
+    ]
+      .flatMap((m) => m.parts)
+      .find(
+        (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
+      );
+    const toolDetails =
+      matchingTool &&
+      matchingTool.type === "tool_call" &&
+      typeof matchingTool.details === "object" &&
+      matchingTool.details !== null
+        ? (matchingTool.details as { acpKind?: string; kind?: string })
+        : undefined;
+    const category =
+      matchingTool && matchingTool.type === "tool_call"
+        ? classifyToolCategory(
+            matchingTool.toolName,
+            toolDetails?.acpKind,
+            toolDetails?.kind
+          )
+        : "other";
+    const isEditOrReadCategory =
+      category === "read" ||
+      category === "search" ||
+      category === "listFiles" ||
+      category === "fileChange";
+
+    if (
+      mode === "full_access" ||
+      (mode === "accept_edits" && isEditOrReadCategory)
+    ) {
+      const chosenOption = approveAlwaysOpt ?? approveOpt;
+      chatLogger.info("acp_permission_auto_approved", {
+        category,
+        mode,
+        optionId: chosenOption,
+        permissionId: blockId,
+        title: payload.title,
+        workspaceId: event.workspaceId,
+      });
+      activeWsClient?.send({
+        optionId: chosenOption,
+        permissionId: blockId,
+        type: "permission.reply",
+      });
+      return;
+    }
+
     chatLogger.info("acp_permission", {
       permissionId: blockId,
       title: payload.title,
@@ -359,12 +428,8 @@ const handleAcpUpdate = (
         [event.workspaceId]: "needs_approval",
       }));
     });
-    const approveOpt = payload.options[0]?.optionId ?? "allow";
-    const denyOpt =
-      payload.options.find(
-        (o) => o.optionId.includes("reject") || o.optionId.includes("deny")
-      )?.optionId ?? "deny";
     enqueuePermission({
+      approveAlwaysOptionId: approveAlwaysOpt,
       approveOptionId: approveOpt,
       denyOptionId: denyOpt,
       id: blockId,
@@ -705,6 +770,29 @@ const lastUserMessageForWorkspace = (
   return undefined;
 };
 
+const replyPermission = (
+  permission: QueuedPermission,
+  optionId: string
+): void => {
+  removePermission(permission.id);
+  chatLogger.info("permission_reply", {
+    optionId,
+    permissionId: permission.id,
+    workspaceId: permission.workspaceId,
+  });
+  flush(() => {
+    setWorkspaceStatus((prev) => ({
+      ...prev,
+      [permission.workspaceId]: "streaming",
+    }));
+  });
+  activeWsClient?.send({
+    optionId,
+    permissionId: permission.id,
+    type: "permission.reply",
+  });
+};
+
 export {
   activeSessionStore,
   connectChatRuntime,
@@ -713,6 +801,7 @@ export {
   lastUserMessageForWorkspace,
   loadOlderTurns,
   permissionMode,
+  replyPermission,
   resetChat,
   sendMessage,
   setDraft,

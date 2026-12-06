@@ -7,6 +7,7 @@ export interface QueuedPermission {
   toolCallId: string;
   title: string;
   approveOptionId: string;
+  approveAlwaysOptionId?: string;
   denyOptionId: string;
 }
 
@@ -15,8 +16,12 @@ export interface InterruptedMission {
   turnId: string;
 }
 
-const [permissionQueue, setPermissionQueue] = createSignal<QueuedPermission[]>([]);
-const [interruptedMissions, setInterruptedMissions] = createSignal<InterruptedMission[]>([]);
+const [permissionQueue, setPermissionQueue] = createSignal<QueuedPermission[]>(
+  []
+);
+const [interruptedMissions, setInterruptedMissions] = createSignal<
+  InterruptedMission[]
+>([]);
 const [resumeToastDismissed, setResumeToastDismissed] = createSignal(false);
 
 const enqueuePermission = (item: QueuedPermission): void => {
