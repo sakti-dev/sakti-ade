@@ -57,12 +57,32 @@ export interface BlockPayloadThinking {
   readonly text: string;
 }
 
+export type AcpToolKind =
+  | "read"
+  | "edit"
+  | "delete"
+  | "move"
+  | "search"
+  | "execute"
+  | "think"
+  | "fetch"
+  | "command"
+  | "other";
+
 export interface BlockPayloadToolCall {
   readonly kind: "tool_call";
   readonly toolCallId: string;
   readonly title: string;
-  readonly toolKind: "read" | "edit" | "command" | "other";
+  readonly toolKind: AcpToolKind;
   readonly status: "pending" | "completed" | "error";
+  readonly toolName?: string;
+  readonly rawInput?: unknown;
+  readonly output?: string;
+  readonly exitCode?: number;
+  readonly locations?: readonly {
+    readonly path: string;
+    readonly line?: number;
+  }[];
 }
 
 export interface BlockPayloadPermission {

@@ -219,46 +219,32 @@ const handleServerError = (
   });
 };
 
-const TOOL_TITLE_ALIAS: Record<string, { toolName: string; argKey: string }> = {
-  bash: { argKey: "command", toolName: "bash" },
-  edit: { argKey: "filePath", toolName: "edit" },
-  find: { argKey: "pattern", toolName: "find" },
-  find_files: { argKey: "pattern", toolName: "find" },
-  grep: { argKey: "pattern", toolName: "grep" },
-  read: { argKey: "filePath", toolName: "read" },
-  read_file: { argKey: "filePath", toolName: "read" },
-  run_command: { argKey: "command", toolName: "bash" },
-  search_replace: { argKey: "filePath", toolName: "edit" },
-  shell: { argKey: "command", toolName: "bash" },
-  write: { argKey: "filePath", toolName: "write" },
-  write_file: { argKey: "filePath", toolName: "write" },
-};
+type ToolCallPayload = Extract<
+  Extract<ServerEvent, { type: "acp.update" }>["payload"],
+  { kind: "tool_call" }
+>;
 
-const TOOL_KIND_FALLBACK: Record<string, { toolName: string; argKey: string }> =
-  {
-    command: { argKey: "command", toolName: "bash" },
-    edit: { argKey: "filePath", toolName: "edit" },
-    read: { argKey: "filePath", toolName: "read" },
+const toToolPartFields = (payload: ToolCallPayload) => {
+  const toolName = payload.toolName ?? payload.toolKind;
+  const input =
+    payload.rawInput !== undefined
+      ? payload.rawInput
+      : payload.title
+        ? { title: payload.title }
+        : {};
+  const details = {
+    acpKind: payload.toolKind,
+    ...(payload.exitCode !== undefined ? { exitCode: payload.exitCode } : {}),
+    ...(payload.locations !== undefined
+      ? { locations: payload.locations }
+      : {}),
+    ...(payload.title ? { title: payload.title } : {}),
   };
-
-const resolveToolPresentation = (
-  toolKind: string,
-  title: string
-): { toolName: string; input: Record<string, unknown> } => {
-  const colonIdx = title.indexOf(":");
-  const prefix =
-    colonIdx > 0 ? title.slice(0, colonIdx).trim().toLowerCase() : "";
-  const rest = colonIdx > 0 ? title.slice(colonIdx + 1).trim() : title;
-  const spec = TOOL_TITLE_ALIAS[prefix] ?? TOOL_KIND_FALLBACK[toolKind];
-  if (spec) {
-    return {
-      input: { ...(rest ? { [spec.argKey]: rest } : {}), title },
-      toolName: spec.toolName,
-    };
-  }
   return {
-    input: { title },
-    toolName: prefix || toolKind || "unknown",
+    details,
+    input,
+    output: payload.output,
+    toolName,
   };
 };
 
@@ -285,14 +271,8 @@ const ensureAssistantMessage = (
   return blockId;
 };
 
-const updateLiveToolCall = (
-  msgId: string,
-  payload: Extract<
-    Extract<ServerEvent, { type: "acp.update" }>["payload"],
-    { kind: "tool_call" }
-  >
-): void => {
-  const resolved = resolveToolPresentation(payload.toolKind, payload.title);
+const updateLiveToolCall = (msgId: string, payload: ToolCallPayload): void => {
+  const fields = toToolPartFields(payload);
   const turn = activeSessionStore.store.turns.at(-1);
   const existingMsg =
     turn?.summary?.id === msgId
@@ -306,32 +286,34 @@ const updateLiveToolCall = (
     activeSessionStore.actions.addToolCall(
       msgId,
       payload.toolCallId,
-      resolved.toolName,
-      resolved.input
+      fields.toolName,
+      fields.input
     );
-  } else if (payload.title.length > 0) {
-    activeSessionStore.setStore((s) => {
-      const t = s.turns.at(-1);
-      const msg =
-        t?.summary?.id === msgId
-          ? t.summary
-          : t?.intermediates.find((m) => m.id === msgId);
-      const part = msg?.parts.find(
-        (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
-      );
-      if (part && part.type === "tool_call") {
-        part.toolName = resolved.toolName;
-        part.input = resolved.input;
-      }
-    });
   }
+  activeSessionStore.setStore((s) => {
+    const t = s.turns.at(-1);
+    const msg =
+      t?.summary?.id === msgId
+        ? t.summary
+        : t?.intermediates.find((m) => m.id === msgId);
+    const part = msg?.parts.find(
+      (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
+    );
+    if (part && part.type === "tool_call") {
+      part.toolName = fields.toolName;
+      part.input = fields.input;
+      part.details = fields.details;
+    }
+  });
+  flush();
 
   if (payload.status !== "pending") {
     activeSessionStore.actions.completeToolCall(
       msgId,
       payload.toolCallId,
-      payload.title,
-      payload.status === "error"
+      fields.output ?? "",
+      payload.status === "error",
+      fields.details
     );
   }
 };
@@ -473,15 +455,14 @@ const summarizeAssistantBlocks = (
     if (b.payload.kind === "thinking") {
       intermediateParts.push(toThinkingPart(b, blockCreatedAt, blockUpdatedAt));
     } else if (b.payload.kind === "tool_call") {
-      const resolved = resolveToolPresentation(
-        b.payload.toolKind,
-        b.payload.title
-      );
+      const fields = toToolPartFields(b.payload);
       intermediateParts.push({
-        input: resolved.input,
+        details: fields.details,
+        input: fields.input,
+        ...(fields.output !== undefined ? { result: fields.output } : {}),
         status: TOOL_STATUS_MAP[b.payload.status],
         toolCallId: b.payload.toolCallId,
-        toolName: resolved.toolName,
+        toolName: fields.toolName,
         type: "tool_call",
       });
     } else if (b.kind === "text" && b.payload.kind === "text") {

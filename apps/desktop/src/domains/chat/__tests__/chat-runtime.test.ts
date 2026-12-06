@@ -451,6 +451,11 @@ describe("chat-store runtime & active-only RAM", () => {
     flush();
     const toolRows = container.querySelectorAll('[data-slot="summary-main"]');
     expect(toolRows).toHaveLength(1);
-    expect(toolRows[0]?.textContent).toBe("Executed: ls /repo");
+    expect(toolRows[0]?.textContent).toBe("ls /repo");
+    const rowEl = container.querySelector(
+      '[data-component="tool-summary-row"]'
+    );
+    expect(rowEl?.textContent).toContain("Ran");
+    expect(rowEl?.textContent).toContain("ls /repo");
   });
 });

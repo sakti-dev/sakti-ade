@@ -1,12 +1,12 @@
-import { FiCircle } from "solid-icons/fi";
-import { type Component, createMemo, For } from "solid-js";
 import type { JSX } from "@solidjs/web";
+import { type Component, createMemo, For } from "solid-js";
+
 import { Markdown } from "~/domains/chat/components/markdown";
-import { cn } from "~/shared/lib/cn";
 import type { MessagePart } from "~/domains/chat/types";
+import { cn } from "~/shared/lib/cn";
+
 import { Part, resolvePartStreaming } from "../parts/message-part";
-import { getToolDescriptor, normalizeToolName, toToolPartData } from "../tools/index";
-import { ToolSummaryRow } from "../tools/tool-summary-row";
+import { ToolLine, ToolPartIcon } from "../tools/tool-line";
 import { ExploreStep } from "./explore-step";
 import { ThinkingStep } from "./thinking-step";
 import { groupTimelineParts, type TimelineItem } from "./timeline-grouping";
@@ -26,7 +26,10 @@ export interface TimelineRendererProps {
  * remount), so we don't fight their growing membership.
  */
 function useStableItems() {
-  const singleCache = new WeakMap<MessagePart, { kind: "single"; part: MessagePart }>();
+  const singleCache = new WeakMap<
+    MessagePart,
+    { kind: "single"; part: MessagePart }
+  >();
   return (parts: MessagePart[]): TimelineItem[] => {
     const grouped = groupTimelineParts(parts);
     return grouped.map((item) => {
@@ -46,35 +49,27 @@ function useStableItems() {
 function renderTimelineItem(
   item: TimelineItem,
   isLast: () => boolean,
-  isStreaming: () => boolean,
+  isStreaming: () => boolean
 ): JSX.Element {
   if (item.kind === "explore") {
-    return <ExploreStep isLast={isLast()} isStreaming={isStreaming()} parts={item.parts} />;
+    return (
+      <ExploreStep
+        isLast={isLast()}
+        isStreaming={isStreaming()}
+        parts={item.parts}
+      />
+    );
   }
   const part = item.part;
   if (part.type === "thinking" && part.text.trim() !== "") {
-    return <ThinkingStep isLast={isLast()} isStreaming={isStreaming()} part={part} />;
+    return (
+      <ThinkingStep isLast={isLast()} isStreaming={isStreaming()} part={part} />
+    );
   }
   if (part.type === "tool_call") {
-    // `descriptor` derives from toolName, which is immutable for a given part,
-    // so reading it once is fine. `status` and `summary` are read inline in
-    // the JSX below so they stay reactive to in-place mutations (the store
-    // mutates status/result in place on completion — reading them through the
-    // JSX attribute getter re-subscribes, updating the row without a remount).
-    const pd = toToolPartData(part);
-    const d = getToolDescriptor(normalizeToolName(part.toolName));
     return (
-      <TimelineStep icon={<d.icon part={pd} />} isLast={isLast()}>
-        <ToolSummaryRow
-          class="pt-0"
-          icon={d.icon}
-          part={pd}
-          showIcon={false}
-          status={
-            part.status === "running" ? "running" : part.status === "error" ? "error" : "completed"
-          }
-          summary={d.summary(pd)}
-        />
+      <TimelineStep icon={<ToolPartIcon part={part} />} isLast={isLast()}>
+        <ToolLine class="pt-0" part={part} showIcon={false} />
       </TimelineStep>
     );
   }
@@ -102,7 +97,10 @@ function renderTimelineItem(
   if (part.type === "om_marker") {
     return (
       <TimelineStep icon={null} isLast={isLast()}>
-        <Part isStreaming={resolvePartStreaming(part, isStreaming())} part={part} />
+        <Part
+          isStreaming={resolvePartStreaming(part, isStreaming())}
+          part={part}
+        />
       </TimelineStep>
     );
   }
@@ -115,7 +113,10 @@ export const TimelineRenderer: Component<TimelineRendererProps> = (props) => {
   const lastIndex = createMemo(() => items().length - 1);
 
   return (
-    <div class={cn("flex flex-col", props.class)} data-component="timeline-renderer">
+    <div
+      class={cn("flex flex-col", props.class)}
+      data-component="timeline-renderer"
+    >
       <For each={items()}>
         {(item, index) => {
           // isLast is reactive so the connector line updates when steps are

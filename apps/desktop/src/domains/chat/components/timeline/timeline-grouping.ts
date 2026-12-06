@@ -1,10 +1,11 @@
 import type { MessagePart } from "~/domains/chat/types";
-import { isExploreTool, normalizeToolName } from "../tools/index";
+
+import { isExploreToolCategory } from "../tools/tool-line-model";
 
 export type ToolCallPart = Extract<MessagePart, { type: "tool_call" }>;
 
 function isExplorePart(part: MessagePart): boolean {
-  return part.type === "tool_call" && isExploreTool(normalizeToolName(part.toolName));
+  return part.type === "tool_call" && isExploreToolCategory(part);
 }
 
 export type TimelineItem =

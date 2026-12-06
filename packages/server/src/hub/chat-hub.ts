@@ -11,7 +11,12 @@ import {
   type AcpConnectionError,
 } from "../harness/acp-client.ts";
 import { HistoryStore } from "../history/history-store.ts";
-import type { BlockPayload, ClientCommand, ServerEvent } from "../protocol.ts";
+import type {
+  AcpToolKind,
+  BlockPayload,
+  ClientCommand,
+  ServerEvent,
+} from "../protocol.ts";
 
 export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
   "ChatHubError",
@@ -30,22 +35,27 @@ interface ActiveTurn {
     "text" | "thinking",
     { readonly blockId: string; readonly seq: number }
   >;
-  readonly toolCalls: Map<
-    string,
-    {
-      readonly title: string;
-      readonly toolKind: "read" | "edit" | "command" | "other";
-    }
-  >;
+  readonly toolCalls: Map<string, Extract<BlockPayload, { kind: "tool_call" }>>;
+}
+
+interface AcpToolLocation {
+  readonly path: string;
+  readonly line?: number;
 }
 
 interface AcpUpdateFrame {
   readonly sessionUpdate?: string;
-  readonly content?: { readonly type?: string; readonly text?: string };
+  readonly content?:
+    | { readonly type?: string; readonly text?: string }
+    | readonly unknown[];
   readonly toolCallId?: string;
   readonly title?: string;
+  readonly name?: string;
   readonly kind?: string;
   readonly status?: string;
+  readonly rawInput?: unknown;
+  readonly rawOutput?: unknown;
+  readonly locations?: readonly AcpToolLocation[];
   readonly options?: readonly {
     readonly optionId: string;
     readonly name: string;
@@ -58,39 +68,147 @@ const asAcpToolStatus = (
   if (status === "completed") {
     return "completed";
   }
-  if (status === "error") {
+  if (status === "failed" || status === "error") {
     return "error";
   }
   return "pending";
 };
 
-const TOOL_KIND_MAP: Record<string, "read" | "edit" | "command"> = {
-  bash: "command",
-  command: "command",
-  edit: "edit",
-  execute: "command",
-  find: "read",
-  grep: "read",
-  read: "read",
-  read_file: "read",
-  search: "read",
-  search_replace: "edit",
-  shell: "command",
-  write_file: "edit",
+const ACP_TOOL_KINDS = new Set<AcpToolKind>([
+  "read",
+  "edit",
+  "delete",
+  "move",
+  "search",
+  "execute",
+  "think",
+  "fetch",
+  "command",
+  "other",
+]);
+
+const asToolKind = (kind: string | undefined): AcpToolKind =>
+  kind && ACP_TOOL_KINDS.has(kind as AcpToolKind)
+    ? (kind as AcpToolKind)
+    : "other";
+
+const extractToolOutput = (update: AcpUpdateFrame): string | undefined => {
+  if (Array.isArray(update.content)) {
+    const texts: string[] = [];
+    for (const block of update.content) {
+      if (
+        block &&
+        typeof block === "object" &&
+        (block as { type?: unknown }).type === "content"
+      ) {
+        const inner = (
+          block as { content?: { type?: unknown; text?: unknown } }
+        ).content;
+        if (inner?.type === "text" && typeof inner.text === "string") {
+          texts.push(inner.text);
+        }
+      }
+    }
+    if (texts.length > 0) {
+      return texts.join("\n");
+    }
+  }
+  if (update.rawOutput === undefined || update.rawOutput === null) {
+    return undefined;
+  }
+  if (typeof update.rawOutput === "string") {
+    return update.rawOutput;
+  }
+  if (typeof update.rawOutput === "object") {
+    const out = update.rawOutput as {
+      stdout?: unknown;
+      stderr?: unknown;
+      error?: unknown;
+    };
+    if (typeof out.stdout === "string" || typeof out.stderr === "string") {
+      return [out.stdout, out.stderr]
+        .filter((v): v is string => typeof v === "string" && v.length > 0)
+        .join("\n");
+    }
+    if (typeof out.error === "string") {
+      return out.error;
+    }
+  }
+  try {
+    return JSON.stringify(update.rawOutput);
+  } catch {
+    return undefined;
+  }
 };
 
-const asToolKind = (
-  kind: string | undefined,
-  title?: string
-): "read" | "edit" | "command" | "other" => {
-  if (kind && kind in TOOL_KIND_MAP) {
-    return TOOL_KIND_MAP[kind];
+const extractExitCode = (rawOutput: unknown): number | undefined => {
+  if (!rawOutput || typeof rawOutput !== "object") {
+    return undefined;
   }
-  const prefix = title?.split(":")[0]?.trim().toLowerCase();
-  if (prefix && prefix in TOOL_KIND_MAP) {
-    return TOOL_KIND_MAP[prefix];
+  const code = (rawOutput as { exitCode?: unknown }).exitCode;
+  return typeof code === "number" && Number.isInteger(code) ? code : undefined;
+};
+
+const inferToolName = (
+  update: AcpUpdateFrame,
+  prevToolName: string | undefined,
+  title: string,
+  toolKind: AcpToolKind
+): string | undefined => {
+  if (typeof update.name === "string" && update.name.trim().length > 0) {
+    return update.name.trim();
   }
-  return "other";
+  if (prevToolName) {
+    return prevToolName;
+  }
+  const colonIdx = title.indexOf(":");
+  if (colonIdx > 0) {
+    const prefix = title.slice(0, colonIdx).trim();
+    if (prefix.length > 0 && !prefix.includes(" ")) {
+      return prefix;
+    }
+  }
+  return toolKind === "execute"
+    ? "bash"
+    : toolKind === "other"
+      ? undefined
+      : toolKind;
+};
+
+const mergeToolCallPayload = (
+  prev: Extract<BlockPayload, { kind: "tool_call" }> | undefined,
+  update: AcpUpdateFrame
+): Extract<BlockPayload, { kind: "tool_call" }> => {
+  const title =
+    update.title !== undefined && update.title.length > 0
+      ? update.title
+      : (prev?.title ?? "");
+  const toolKind =
+    update.kind !== undefined
+      ? asToolKind(update.kind)
+      : (prev?.toolKind ?? "other");
+  const toolName = inferToolName(update, prev?.toolName, title, toolKind);
+  const rawInput =
+    update.rawInput !== undefined ? update.rawInput : prev?.rawInput;
+  const output = extractToolOutput(update) ?? prev?.output;
+  const exitCode = extractExitCode(update.rawOutput) ?? prev?.exitCode;
+  const locations =
+    update.locations && update.locations.length > 0
+      ? update.locations
+      : prev?.locations;
+
+  return {
+    kind: "tool_call",
+    toolCallId: update.toolCallId ?? "",
+    title,
+    toolKind,
+    status: asAcpToolStatus(update.status),
+    ...(toolName !== undefined ? { toolName } : {}),
+    ...(rawInput !== undefined ? { rawInput } : {}),
+    ...(output !== undefined ? { output } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(locations !== undefined ? { locations } : {}),
+  };
 };
 
 export class ChatHub extends Context.Service<
@@ -224,26 +342,15 @@ export class ChatHub extends Context.Service<
             if (update.toolCallId === undefined) {
               return;
             }
-            const prev = active.toolCalls.get(update.toolCallId);
-            const title =
-              update.title !== undefined && update.title.length > 0
-                ? update.title
-                : (prev?.title ?? "");
-            const toolKind =
-              update.kind !== undefined
-                ? asToolKind(update.kind, title)
-                : (prev?.toolKind ?? asToolKind(undefined, title));
-            active.toolCalls.set(update.toolCallId, { title, toolKind });
-            const payload: Extract<BlockPayload, { kind: "tool_call" }> = {
-              kind: "tool_call",
-              toolCallId: update.toolCallId,
-              title,
-              toolKind,
-              status: asAcpToolStatus(update.status),
-            };
+            const payload = mergeToolCallPayload(
+              active.toolCalls.get(update.toolCallId),
+              update
+            );
+            active.toolCalls.set(update.toolCallId, payload);
             console.log("[chat-hub] tool_call", {
               workspaceId,
               toolCallId: payload.toolCallId,
+              toolName: payload.toolName,
               title: payload.title,
               toolKind: payload.toolKind,
               status: payload.status,
@@ -318,22 +425,16 @@ export class ChatHub extends Context.Service<
           if (update === undefined) {
             return Effect.void;
           }
+          const chunkText =
+            update.content && !Array.isArray(update.content)
+              ? ((update.content as { text?: string }).text ?? "")
+              : "";
           switch (update.sessionUpdate) {
             case "agent_message_chunk": {
-              return handleChunk(
-                workspaceId,
-                active,
-                "text",
-                update.content?.text ?? ""
-              );
+              return handleChunk(workspaceId, active, "text", chunkText);
             }
             case "agent_thought_chunk": {
-              return handleChunk(
-                workspaceId,
-                active,
-                "thinking",
-                update.content?.text ?? ""
-              );
+              return handleChunk(workspaceId, active, "thinking", chunkText);
             }
             case "tool_call":
             case "tool_call_update": {

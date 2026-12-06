@@ -1,7 +1,7 @@
 import { TbOutlineSearch } from "solid-icons/tb";
 import { type Component, createMemo, createSignal, For } from "solid-js";
-import { getToolDescriptor, normalizeToolName, toToolPartData } from "../tools/index";
-import { ToolSummaryRow } from "../tools/tool-summary-row";
+
+import { ToolLine } from "../tools/tool-line";
 import { CollapsibleStep } from "./collapsible-step";
 import type { ToolCallPart } from "./timeline-grouping";
 import { TimelineStep } from "./timeline-step";
@@ -41,18 +41,7 @@ export const ExploreStep: Component<ExploreStepProps> = (props) => {
       >
         <div class="flex flex-col">
           <For each={props.parts}>
-            {(part) => {
-              const pd = toToolPartData(part);
-              const d = getToolDescriptor(normalizeToolName(part.toolName));
-              return (
-                <ToolSummaryRow
-                  icon={d.icon}
-                  part={pd}
-                  status={part.status === "running" ? "running" : "completed"}
-                  summary={d.summary(pd)}
-                />
-              );
-            }}
+            {(part) => <ToolLine part={part} showIcon />}
           </For>
         </div>
       </CollapsibleStep>
