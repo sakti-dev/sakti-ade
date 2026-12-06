@@ -2,17 +2,16 @@
   "name": "sakti-code-new",
   "private": true,
   "scripts": {
-    "dev": "vp run --filter './packages/server' build && vp -C apps/desktop exec electron-vite build && vpr -C apps/desktop dev",
-    "build": "turbo run build",
-    "typecheck": "turbo run typecheck",
-    "test": "turbo run test",
+    "dev": "vp run @sakti-code/desktop#build && vpr -C apps/desktop dev",
+    "build": "vp run -r build",
+    "typecheck": "vp run -r typecheck",
+    "test": "vp run -r test",
     "check": "vp check",
     "fix": "vp check --fix"
   },
   "devDependencies": {
     "oxfmt": "^0.80.0",
     "oxlint": "^1.96.0",
-    "turbo": "^2.5.0",
     "typescript": "^5.8.0",
     "ultracite": "8.3.2",
     "vite-plus": "latest"
