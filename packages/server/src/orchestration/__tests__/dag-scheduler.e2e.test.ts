@@ -227,10 +227,9 @@ const writeAndComplete = (
     const workerWorkspaceId = workerWorkspaceIdOf(sandbox, input.key);
     const attempts = attemptsFor(sandbox, taskByKey(sandbox, input.key).id);
     const worktreePath = attempts.at(-1)?.worktreePath ?? "";
-    fs.writeFileSync(
-      path.join(worktreePath, input.fileName),
-      `export const ${input.key} = true;\n`,
-    );
+    const target = path.join(worktreePath, input.fileName);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, `export const ${input.key} = true;\n`);
     return yield* sandbox.scheduler.handleCompleteTask({
       summary: input.summary,
       workerWorkspaceId,
@@ -600,8 +599,243 @@ describe("DagScheduler turn-stop circuit breaker", () => {
   });
 });
 
-describe("ChatHub dag approval", () => {
-  const mcpPost = async (
+/** Mission snapshot input for the Orchestrator projection in these tests. */
+const missionSnapshotInput = (
+  sandbox: DagSandbox,
+  phase: "build" | "review",
+): Parameters<typeof buildDbOrchestrationSnapshot>[1] => ({
+  approval: null,
+  branch: sandbox.context.missionBranch,
+  goal: "Ship the DAG",
+  id: sandbox.context.missionId,
+  phase,
+  reviewRound: 0,
+  specSummary: null,
+  status: phase === "review" ? "in_review" : "in_progress",
+});
+
+const failingCommand = (errorText: string) => ({
+  errorText,
+  status: "failed" as const,
+  toolKind: "execute",
+  toolName: "bash",
+});
+
+describe("DagScheduler struggle watchdog", () => {
+  it("alerts after three failing commands, wakes the leader, and a steer resets the attempt", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-watchdog-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          maxConcurrent: 1,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create src/a.ts", key: "a", title: "Alpha" }],
+        }),
+      );
+      const workerWorkspaceId = workerWorkspaceIdOf(sandbox, "a");
+      const taskId = taskByKey(sandbox, "a").id;
+
+      // Two failures stay under the threshold: no alert, no leader wake.
+      await run(
+        sandbox.scheduler.handleWatchdogToolEvent(workerWorkspaceId, failingCommand("tsc: error 1")),
+      );
+      await run(
+        sandbox.scheduler.handleWatchdogToolEvent(workerWorkspaceId, failingCommand("tsc: error 2")),
+      );
+      expect(sandbox.calls.wakeLeader).toHaveLength(0);
+      expect(
+        (sandbox.snapshot()?.messages ?? []).filter((m) => m.kind === "watchdog_alert"),
+      ).toHaveLength(0);
+
+      // The third consecutive failure trips the watchdog.
+      await run(
+        sandbox.scheduler.handleWatchdogToolEvent(workerWorkspaceId, failingCommand("tsc: error 3")),
+      );
+      const alerts = (sandbox.snapshot()?.messages ?? []).filter(
+        (message) => message.kind === "watchdog_alert",
+      );
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.sender).toBe("watchdog");
+      expect(alerts[0]?.taskId).toBe(taskId);
+      expect(alerts[0]?.body).toContain("reason=consecutive_command_failures");
+      const metadata = JSON.parse(alerts[0]?.metadataJson ?? "{}") as {
+        reason?: string;
+        recentErrors?: string[];
+        outOfScopePaths?: string[];
+      };
+      expect(metadata.reason).toBe("consecutive_command_failures");
+      expect(metadata.recentErrors).toContain("tsc: error 3");
+      expect(metadata.outOfScopePaths).toStrictEqual([]);
+
+      // The projection marks the node struggling and carries the alert text.
+      const struggling = buildDbOrchestrationSnapshot(
+        sandbox.snapshot() as OrchestrationRunSnapshot,
+        missionSnapshotInput(sandbox, "build"),
+      );
+      const alphaNode = struggling.nodes.find((node) => node.id === taskId);
+      expect(alphaNode?.health).toBe("struggling");
+      expect(alphaNode?.lastAlert).toContain("reason=consecutive_command_failures");
+
+      // The Leader is woken with an intervention brief naming the task.
+      expect(sandbox.calls.wakeLeader).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader[0]?.missionWorkspaceId).toBe(sandbox.context.missionId);
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain("Intervention brief");
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain(taskId);
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain("consecutive_command_failures");
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain('mode: "steer"');
+
+      // `message_worker({ mode: "steer" })` steers the live turn immediately.
+      const steered = await run(
+        sandbox.scheduler.handleMessageWorker({
+          message: "Import the shared helper instead of hand-rolling it.",
+          missionId: sandbox.context.missionId,
+          mode: "steer",
+          taskId: "a",
+        }),
+      );
+      expect(steered.detail).toContain("steer");
+      expect(steered.taskStatus).toBe("running");
+      expect(sandbox.calls.steered).toHaveLength(1);
+      expect(sandbox.calls.steered[0]?.workerWorkspaceId).toBe(workerWorkspaceId);
+      expect(sandbox.calls.steered[0]?.message).toContain("shared helper");
+      const steerMessages = (sandbox.snapshot()?.messages ?? []).filter(
+        (message) => message.kind === "steer",
+      );
+      expect(steerMessages).toHaveLength(1);
+      expect(steerMessages[0]?.sender).toBe("leader");
+
+      // The steer clears the alert in the projection: the node is healthy and
+      // its incoming edge is absent, but the task itself is no longer amber.
+      const afterSteer = buildDbOrchestrationSnapshot(
+        sandbox.snapshot() as OrchestrationRunSnapshot,
+        missionSnapshotInput(sandbox, "build"),
+      );
+      expect(afterSteer.nodes.find((node) => node.id === taskId)?.health).toBe("healthy");
+
+      // `resetOnSteer` also grants a fresh budget: three more failures alert again.
+      for (const errorText of ["boom 1", "boom 2", "boom 3"]) {
+        await run(sandbox.scheduler.handleWatchdogToolEvent(workerWorkspaceId, failingCommand(errorText)));
+      }
+      expect(
+        (sandbox.snapshot()?.messages ?? []).filter((m) => m.kind === "watchdog_alert"),
+      ).toHaveLength(2);
+      expect(sandbox.calls.wakeLeader).toHaveLength(2);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+const MAX_SLICES: readonly TaskSpecInput[] = [
+  {
+    description: "Build the alpha slice",
+    key: "slice-a",
+    ownedPaths: ["packages/slices"],
+    title: "Slice A",
+  },
+  {
+    description: "Build the beta slice",
+    key: "slice-b",
+    ownedPaths: ["packages/slices/beta.ts"],
+    title: "Slice B",
+  },
+];
+
+describe("DagScheduler max contract-first run", () => {
+  it("appends a wire-integrate task, runs the slices concurrently, and reviews after wiring", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-max-");
+    try {
+      const runRow = await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "max",
+          tasks: MAX_SLICES,
+        }),
+      );
+      expect(runRow.mode).toBe("max");
+
+      // Both slices start at once; the appended wire task waits for them.
+      const wireTask = taskByKey(sandbox, "wire-integrate");
+      expect(wireTask.role).toBe("wire");
+      expect(wireTask.status).toBe("pending");
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(sandbox.snapshot()?.tasks.map((task) => task.key).sort()).toStrictEqual([
+        "slice-a",
+        "slice-b",
+        "wire-integrate",
+      ]);
+      const wireEdges = (sandbox.snapshot()?.edges ?? []).filter(
+        (edge) => edge.toTaskId === wireTask.id,
+      );
+      expect(wireEdges).toHaveLength(2);
+      expect(new Set(wireEdges.map((edge) => edge.fromTaskId))).toStrictEqual(
+        new Set([taskByKey(sandbox, "slice-a").id, taskByKey(sandbox, "slice-b").id]),
+      );
+
+      // The overlap warning rides along in the wire task's own prompt.
+      expect(wireTask.description).toContain("Owned-path overlap warning");
+      expect(wireTask.description).toContain("slice-a");
+      expect(wireTask.description).toContain("packages/slices");
+
+      // Each slice merges into the Mission branch; wiring is still pending.
+      await writeAndComplete(sandbox, {
+        fileName: "packages/slices/alpha.ts",
+        key: "slice-a",
+        summary: "alpha slice shipped",
+      });
+      expect(missionFileExists(sandbox, "packages/slices/alpha.ts")).toBe(true);
+      expect(taskByKey(sandbox, "wire-integrate").status).toBe("pending");
+      expect(sandbox.calls.reviews).toEqual([]);
+
+      await writeAndComplete(sandbox, {
+        fileName: "packages/slices/beta.ts",
+        key: "slice-b",
+        summary: "beta slice shipped",
+      });
+      expect(taskByKey(sandbox, "wire-integrate").status).toBe("running");
+      expect(sandbox.calls.started).toHaveLength(3);
+      const wirePrompt = sandbox.calls.started[2]?.prompt ?? "";
+      expect(wirePrompt).toContain("wire-integrate");
+      expect(wirePrompt).toContain("Upstream results you build on");
+      expect(wirePrompt).toContain("alpha slice shipped");
+      expect(wirePrompt).toContain("beta slice shipped");
+      // The wire worker runs in its own worktree cut from the Mission branch,
+      // so it sees both merged slices.
+      const wireAttempt = attemptsFor(sandbox, taskByKey(sandbox, "wire-integrate").id).at(-1);
+      expect(fs.existsSync(path.join(wireAttempt?.worktreePath ?? "", "packages/slices/alpha.ts"))).toBe(
+        true,
+      );
+      expect(wirePrompt).toContain(sandbox.context.missionBranch);
+
+      // Completing the wire task finishes the run and hands it to Review.
+      await writeAndComplete(sandbox, {
+        fileName: "packages/wire/index.ts",
+        key: "wire-integrate",
+        summary: "slices wired and typechecked",
+      });
+      expect(sandbox.snapshot()?.run.status).toBe("completed");
+      expect(sandbox.calls.reviews).toEqual([sandbox.context.missionId]);
+      expect(missionFileExists(sandbox, "packages/wire/index.ts")).toBe(true);
+      expect(missionFileExists(sandbox, "packages/slices/alpha.ts")).toBe(true);
+      expect(missionFileExists(sandbox, "packages/slices/beta.ts")).toBe(true);
+
+      const projection = buildDbOrchestrationSnapshot(
+        sandbox.snapshot() as OrchestrationRunSnapshot,
+        missionSnapshotInput(sandbox, "review"),
+      );
+      expect(projection.mode).toBe("max");
+      expect(projection.phase).toBe("verify");
+      expect(projection.nodes).toHaveLength(3);
+      expect(projection.nodes.every((node) => node.status === "done")).toBe(true);
+      expect(projection.nodes.filter((node) => node.role === "wire")).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("ChatHub dag approval", () => {  const mcpPost = async (
     httpUrl: string,
     workspaceId: string,
     body: unknown,
@@ -674,7 +908,7 @@ describe("ChatHub dag approval", () => {
     return body.mission;
   };
 
-  it("rejects a cyclic DAG over /mcp, persists a diamond, and keeps mode max at 400", async () => {
+  it("rejects a cyclic DAG over /mcp, persists a diamond, and rejects an unknown build mode with 400", async () => {
     const dir = makeTempDir("sakti-dag-chat-hub-");
     const scope = Effect.runSync(Scope.make());
     const runtime: RuntimeHandle = await Effect.runPromise(
@@ -748,12 +982,12 @@ describe("ChatHub dag approval", () => {
         gated.pendingApproval?.kind === "approve_build" ? gated.pendingApproval.tasks : [];
       expect(tasks?.map((task) => task.key)).toStrictEqual(["a", "b", "c"]);
 
-      // `max` (contract-first) stays a 400 until Slice 4 without consuming the
-      // gate, so `dag` can still be approved afterwards.
-      const maxRejected = await postAction(runtime.httpUrl, missionId, "approve-build", {
-        mode: "max",
+      // An unknown execution mode is a 400 that leaves the gate unclaimed, so
+      // `dag` can still be approved afterwards.
+      const invalidMode = await postAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "unknown",
       });
-      expect(maxRejected.status).toBe(400);
+      expect(invalidMode.status).toBe(400);
       expect(await readMission(runtime.httpUrl, missionId)).toMatchObject({
         pendingApproval: { kind: "approve_build" },
       });

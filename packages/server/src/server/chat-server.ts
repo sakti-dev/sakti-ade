@@ -84,15 +84,28 @@ const MISSION_ACTION_ROUTES: Record<
   archive: { action: "archive", route: "archive" },
 };
 
-const parseApproveBuildMode = (body: unknown): BuildExecutionMode | undefined => {
+/**
+ * Build mode requested by `approve-build`: `default` when the body omits it,
+ * `invalid` when it names a mode the server does not know (a `400`), and
+ * `valid` for the three supported modes.
+ */
+type ApproveBuildModeInput =
+  | { readonly kind: "default" }
+  | { readonly kind: "invalid"; readonly raw: string }
+  | { readonly kind: "valid"; readonly mode: BuildExecutionMode };
+
+const parseApproveBuildMode = (body: unknown): ApproveBuildModeInput => {
   if (typeof body !== "object" || body === null) {
-    return undefined;
+    return { kind: "default" };
   }
   const { mode } = body as { mode?: unknown };
-  if (mode === "seq" || mode === "dag" || mode === "max") {
-    return mode;
+  if (mode === undefined || mode === null) {
+    return { kind: "default" };
   }
-  return undefined;
+  if (mode === "seq" || mode === "dag" || mode === "max") {
+    return { kind: "valid", mode };
+  }
+  return { kind: "invalid", raw: typeof mode === "string" ? mode : JSON.stringify(mode) };
 };
 
 const parseApproveMissionBaseBranch = (body: unknown): string | undefined => {
@@ -932,7 +945,20 @@ export const handleHttpRequest = (
         route.action === "approve_build" || route.action === "approve_mission"
           ? yield* request.json.pipe(Effect.catch(() => Effect.succeed(null)))
           : null;
-      const mode = route.action === "approve_build" ? parseApproveBuildMode(body) : undefined;
+      const parsedMode: ApproveBuildModeInput =
+        route.action === "approve_build" ? parseApproveBuildMode(body) : { kind: "default" };
+      if (parsedMode.kind === "invalid") {
+        return jsonWithCors(
+          {
+            error: {
+              code: "invalid_input",
+              message: `unknown build execution mode: ${parsedMode.raw} (use "seq", "dag", or "max")`,
+            },
+          },
+          400,
+        );
+      }
+      const mode = parsedMode.kind === "valid" ? parsedMode.mode : undefined;
       const baseBranch =
         route.action === "approve_mission" ? parseApproveMissionBaseBranch(body) : undefined;
       return yield* Effect.matchEffect(
