@@ -413,6 +413,13 @@ const completeMissionMerge = (missionId: string): Promise<void> =>
 const markMissionDone = (missionId: string): Promise<void> =>
   performMissionAction(missionId, "mark-done");
 
+/**
+ * Creates (or re-focuses) the project's Onboarding Mission from the Plan
+ * workspace and switches the active workspace into it.
+ */
+const startOnboardingMission = (planId: string): Promise<void> =>
+  performMissionAction(planId, "start-onboarding", { activateCreatedMission: true });
+
 const archiveMissionOnServer = (missionId: string): Promise<void> =>
   performMissionAction(missionId, "archive");
 
@@ -487,4 +494,5 @@ export {
   setMissionOrchestrationSnapshot,
   setProjectWorkspaces,
   setProposalBaseBranch,
+  startOnboardingMission,
 };

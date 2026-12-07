@@ -115,4 +115,40 @@ describe(OrchestratorDag, () => {
 
     expect(screen.getByText("3x test fail")).toBeTruthy();
   });
+
+  it("stays hidden for an Onboarding Mission even when a snapshot exists", () => {
+    const onboardingId = `${projectId}:project-onboarding`;
+    setProjectWorkspaces(projectId, [
+      {
+        baseBranch: "main",
+        branch: "main",
+        goal: "Set up git, AGENTS.md, and .agents/scripts.json.",
+        id: onboardingId,
+        kind: "mission",
+        name: "Project Onboarding",
+        overridesProfile: false,
+        pendingApproval: null,
+        phase: "onboarding",
+        projectId,
+        reviewRound: 0,
+        specSummary: null,
+        status: "in_progress",
+        workflow: "onboarding",
+        worktreePath: null,
+      },
+    ]);
+    setActiveWorkspaceId(onboardingId);
+    setMissionOrchestrationSnapshot({
+      edges: [],
+      mode: "seq",
+      nodes: [],
+      phase: "done",
+      workspaceId: onboardingId,
+    });
+    flush();
+
+    render(() => <OrchestratorDag />);
+
+    expect(screen.queryByTestId("orchestrator-dag")).toBeNull();
+  });
 });

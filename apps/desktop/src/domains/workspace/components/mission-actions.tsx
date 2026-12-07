@@ -1,10 +1,12 @@
 import type { ApproveMissionGateDto, MissionWorkflow } from "@sakti-code/server";
 import {
   FiAlertTriangle,
+  FiCheck,
   FiEdit2,
   FiExternalLink,
   FiFileText,
   FiGitBranch,
+  FiTerminal,
   FiX,
 } from "solid-icons/fi";
 import { createMemo, Show, untrack } from "solid-js";
@@ -18,6 +20,7 @@ import {
   approveMissionCreation,
   dismissMissionCreation,
   isMissionActionPending,
+  markMissionDone,
   missionFeedbackFor,
   planApproval,
   planWorkspaceId,
@@ -57,6 +60,61 @@ const focusComposerInput = (): void => {
     '[data-testid="chat-input"], textarea',
   );
   textarea?.focus();
+};
+
+const isOnboardingMission = (mission: Mission): boolean =>
+  mission.workflow === "onboarding" || mission.phase === "onboarding";
+
+/**
+ * Compact controls for an Onboarding Mission: setup runs directly on the
+ * project root, so there is no Approve to Build gate and no merge action —
+ * just a status line and `Mark Done` while the run is in progress.
+ */
+const OnboardingMissionCard = (props: { readonly mission: Mission }) => {
+  const busy = () => isMissionActionPending(props.mission.id);
+  const done = () => props.mission.status === "done";
+
+  return (
+    <section
+      aria-label="Onboarding Mission"
+      class="border-border bg-card flex flex-col gap-2.5 rounded-lg border px-3.5 py-3"
+      data-testid="onboarding-mission"
+    >
+      <div class="flex items-center gap-2">
+        <span class="bg-primary/15 text-primary inline-flex h-5 w-5 shrink-0 items-center justify-center rounded">
+          <FiTerminal aria-hidden="true" size={12} />
+        </span>
+        <span class="text-foreground min-w-0 truncate text-xs font-semibold">
+          {props.mission.name}
+        </span>
+        <span class="text-muted-foreground text-[11px]">Workspace setup</span>
+        <span class="border-border bg-secondary text-muted-foreground ml-auto rounded border px-1.5 py-0.5 font-mono text-[10.5px]">
+          onboarding
+        </span>
+      </div>
+      <p class="text-muted-foreground line-clamp-2 min-w-0 flex-1 text-xs leading-relaxed">
+        {props.mission.goal ??
+          "Set up git, AGENTS.md, .agents/scripts.json, and workflow skill preferences."}
+      </p>
+      <div class="border-border/70 flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+        <span class="text-muted-foreground text-[11px]">
+          {done() ? "Setup complete" : "Runs directly on the project root"}
+        </span>
+        <Show when={!done()}>
+          <button
+            class="border-primary bg-primary hover:not-disabled:bg-primary/90 inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium text-white transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+            data-testid="onboarding-mark-done"
+            disabled={busy()}
+            onClick={() => void markMissionDone(props.mission.id)}
+            type="button"
+          >
+            <FiCheck aria-hidden="true" size={12} />
+            Mark Done
+          </button>
+        </Show>
+      </div>
+    </section>
+  );
 };
 
 const MissionFeedbackBanner = (props: { readonly workspaceId: string }) => {
@@ -234,6 +292,7 @@ export const MissionActions = () => {
     const currentMission = mission();
     if (currentMission !== null) {
       return (
+        isOnboardingMission(currentMission) ||
         currentMission.approval?.kind === "approve_build" ||
         missionFeedbackFor(currentMission.id) !== undefined
       );
@@ -253,7 +312,15 @@ export const MissionActions = () => {
         <Show when={mission()}>
           {(current) => (
             <>
-              <Show when={current().approval?.kind === "approve_build"}>
+              <Show when={isOnboardingMission(current())}>
+                <OnboardingMissionCard mission={current()} />
+              </Show>
+              <Show
+                when={
+                  !isOnboardingMission(current()) &&
+                  current().approval?.kind === "approve_build"
+                }
+              >
                 <ApproveToBuildCard mission={current()} />
               </Show>
               <MissionFeedbackBanner workspaceId={current().id} />

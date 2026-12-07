@@ -3,6 +3,7 @@ import { FiCheck, FiChevronDown, FiEdit3, FiLock, FiShield } from "solid-icons/f
 import { TbOutlineAlertTriangle, TbOutlineShieldExclamation } from "solid-icons/tb";
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 
+import { OnboardingCard } from "~/domains/project/components/onboarding-banner";
 import {
   activeProfile,
   activeProfileId,
@@ -46,7 +47,11 @@ import {
 } from "../stores/chat-store";
 import type { PermissionMode } from "../stores/chat-store";
 import { permissionQueue } from "../stores/notification-queue-store";
-import type { PermissionQuestion, QueuedPermission } from "../stores/notification-queue-store";
+import type {
+  PermissionQuestion,
+  PermissionQuestionField,
+  QueuedPermission,
+} from "../stores/notification-queue-store";
 import { MessageTimeline } from "./message-timeline";
 
 const THINKING_CONFIG_IDS = new Set(["thinking", "thought_level"]);
@@ -757,21 +762,124 @@ const SecurityWarning = (props: { warning: string }) => (
   </div>
 );
 
+const QUESTION_INPUT_CLASS =
+  "border-border bg-background text-foreground focus:border-muted-foreground rounded border px-2 py-1 text-xs outline-none";
+
+const QUESTION_LABEL_CLASS =
+  "text-muted-foreground text-[10.5px] font-medium tracking-wide uppercase";
+
+const selectedValues = (value: string | readonly string[] | undefined): readonly string[] => {
+  if (value === undefined || typeof value === "string") {
+    return [];
+  }
+  return value;
+};
+
+const toggleSelected = (
+  value: string | readonly string[] | undefined,
+  option: string,
+): readonly string[] => {
+  const current = selectedValues(value);
+  return current.includes(option)
+    ? current.filter((entry) => entry !== option)
+    : [...current, option];
+};
+
+const multiSelectChipClass = (selected: boolean): string =>
+  cn(
+    "inline-flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition-colors",
+    selected
+      ? "border-primary bg-primary/15 text-foreground"
+      : "border-border bg-secondary text-muted-foreground hover:bg-accent hover:text-foreground",
+  );
+
+const initialAnswer = (field: PermissionQuestionField): string | readonly string[] => {
+  if (field.type === "multi_select") {
+    return [];
+  }
+  if (field.type === "choice") {
+    return field.options?.[0]?.value ?? "";
+  }
+  return "";
+};
+
+/** Docked toggle chips for `multi_select`, `<select>` for `choice`, text otherwise. */
+const QuestionFieldInput = (props: {
+  readonly field: PermissionQuestionField;
+  readonly id: string;
+  readonly value: string | readonly string[] | undefined;
+  readonly onChange: (value: string | readonly string[]) => void;
+}) => {
+  if (props.field.type === "multi_select" && (props.field.options?.length ?? 0) > 0) {
+    return (
+      <div
+        aria-labelledby={`${props.id}-label`}
+        class="flex flex-wrap gap-1.5"
+        id={props.id}
+        role="group"
+      >
+        <For each={props.field.options ?? []}>
+          {(option) => {
+            const selected = () => selectedValues(props.value).includes(option.value);
+            return (
+              <button
+                aria-pressed={selected() ? "true" : "false"}
+                class={multiSelectChipClass(selected())}
+                data-testid={`question-option-${props.field.name}-${option.value}`}
+                onClick={() => props.onChange(toggleSelected(props.value, option.value))}
+                type="button"
+              >
+                <Show when={selected()}>
+                  <FiCheck aria-hidden="true" size={11} />
+                </Show>
+                {option.label}
+              </button>
+            );
+          }}
+        </For>
+      </div>
+    );
+  }
+
+  if (props.field.type === "choice" && (props.field.options?.length ?? 0) > 0) {
+    return (
+      <select
+        class={QUESTION_INPUT_CLASS}
+        id={props.id}
+        onChange={(event) => props.onChange(event.currentTarget.value)}
+        value={typeof props.value === "string" ? props.value : ""}
+      >
+        <For each={props.field.options ?? []}>
+          {(option) => <option value={option.value}>{option.label}</option>}
+        </For>
+      </select>
+    );
+  }
+
+  return (
+    <input
+      class={QUESTION_INPUT_CLASS}
+      id={props.id}
+      onInput={(event) => props.onChange(event.currentTarget.value)}
+      placeholder={props.field.placeholder ?? ""}
+      value={typeof props.value === "string" ? props.value : ""}
+    />
+  );
+};
+
 /**
  * Inline `ask_question` questionnaire (`elicitation/create` or an
- * `interaction_` permission fallback). Answers travel back with the reply.
+ * `interaction_` permission fallback). Answers travel back with the reply;
+ * `multi_select` fields submit a string array.
  */
 const QuestionForm = (props: { permission: QueuedPermission; question: PermissionQuestion }) => {
-  const [answers, setAnswers] = createSignal<Record<string, string>>(
+  const [answers, setAnswers] = createSignal<Record<string, string | readonly string[]>>(
     Object.fromEntries(
-      props.question.fields.map((field) => [
-        field.name,
-        field.type === "choice" ? (field.options?.[0]?.value ?? "") : "",
-      ]),
+      props.question.fields.map((field) => [field.name, initialAnswer(field)]),
     ),
   );
 
-  const update = (name: string, value: string): void => {
+  const update = (name: string, value: string | readonly string[]): void => {
     setAnswers((prev) => ({ ...prev, [name]: value }));
   };
 
@@ -779,39 +887,31 @@ const QuestionForm = (props: { permission: QueuedPermission; question: Permissio
     <div class="flex w-full flex-col gap-2" data-testid="question-card">
       <div class="text-foreground text-xs font-medium">{props.question.message}</div>
       <For each={props.question.fields}>
-        {(field) => (
-          <div class="flex flex-col gap-1">
-            <label
-              class="text-muted-foreground text-[10.5px] font-medium tracking-wide uppercase"
-              for={`question-${props.permission.id}-${field.name}`}
-            >
-              {field.label}
-            </label>
-            <Show
-              fallback={
-                <input
-                  class="border-border bg-background text-foreground focus:border-muted-foreground rounded border px-2 py-1 text-xs outline-none"
-                  id={`question-${props.permission.id}-${field.name}`}
-                  onInput={(event) => update(field.name, event.currentTarget.value)}
-                  placeholder={field.placeholder ?? ""}
-                  value={answers()[field.name] ?? ""}
-                />
-              }
-              when={field.type === "choice" && (field.options?.length ?? 0) > 0}
-            >
-              <select
-                class="border-border bg-background text-foreground focus:border-muted-foreground rounded border px-2 py-1 text-xs outline-none"
-                id={`question-${props.permission.id}-${field.name}`}
-                onChange={(event) => update(field.name, event.currentTarget.value)}
-                value={answers()[field.name] ?? ""}
+        {(field) => {
+          const fieldId = `question-${props.permission.id}-${field.name}`;
+          return (
+            <div class="flex flex-col gap-1">
+              <Show
+                fallback={
+                  <label class={QUESTION_LABEL_CLASS} for={fieldId}>
+                    {field.label}
+                  </label>
+                }
+                when={field.type === "multi_select"}
               >
-                <For each={field.options ?? []}>
-                  {(option) => <option value={option.value}>{option.label}</option>}
-                </For>
-              </select>
-            </Show>
-          </div>
-        )}
+                <span class={QUESTION_LABEL_CLASS} id={`${fieldId}-label`}>
+                  {field.label}
+                </span>
+              </Show>
+              <QuestionFieldInput
+                field={field}
+                id={fieldId}
+                onChange={(value) => update(field.name, value)}
+                value={answers()[field.name]}
+              />
+            </div>
+          );
+        }}
       </For>
       <div class="flex items-center justify-end gap-1.5">
         <button
@@ -973,6 +1073,7 @@ export const ChatView = () => (
       sessionId={activeContextKey()}
       turns={() => activeSessionStore.store.turns}
     />
+    <OnboardingCard />
     <MissionActions />
     <SignInBanner />
     <ActivePermissionBanner />

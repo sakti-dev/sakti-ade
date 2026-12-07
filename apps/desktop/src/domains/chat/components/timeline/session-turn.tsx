@@ -10,6 +10,7 @@ import {
 } from "solid-js";
 
 import { formatDuration } from "~/domains/chat/lib/format-duration";
+import { stripSystemProgressUpdate } from "~/domains/chat/lib/strip-progress-update";
 import { activeSessionStore } from "~/domains/chat/stores/chat-store";
 import type { MessagePart, Turn, UIMessage } from "~/domains/chat/types";
 import { createLogger } from "~/shared/lib/logger";
@@ -29,7 +30,7 @@ export interface SessionTurnProps {
 }
 
 function getUserText(turn: Turn): string {
-  return turn.userMessage?.content ?? "";
+  return stripSystemProgressUpdate(turn.userMessage?.content ?? "");
 }
 
 function getPartCopyText(part: MessagePart): string | undefined {

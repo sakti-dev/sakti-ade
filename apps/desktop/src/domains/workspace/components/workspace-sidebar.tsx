@@ -139,7 +139,7 @@ const MissionItem = (props: {
           {props.mission.name}
         </span>
         <span class="text-muted-foreground truncate font-mono text-[10.5px]">
-          {props.mission.branch}
+          {props.mission.workflow === "onboarding" ? "onboarding" : props.mission.branch}
         </span>
         <Show when={lastMessage()}>
           {(message) => (
