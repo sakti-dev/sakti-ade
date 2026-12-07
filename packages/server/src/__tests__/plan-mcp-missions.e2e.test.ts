@@ -670,9 +670,9 @@ describe("Mission lifecycle", () => {
         kind: "approve_build",
       });
 
-      // Phase 2 execution modes return 400 until implemented; `seq` starts the build.
+      // `max` (contract-first) returns 400 until Slice 4; `seq` starts the build.
       const dagRejected = await postMissionAction(runtime.httpUrl, missionId, "approve-build", {
-        mode: "dag",
+        mode: "max",
       });
       expect(dagRejected.status).toBe(400);
 

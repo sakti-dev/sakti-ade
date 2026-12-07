@@ -1,0 +1,1820 @@
+import { randomUUID } from "node:crypto";
+
+import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
+import { Effect, Semaphore } from "effect";
+
+import type { Db } from "../db/db.ts";
+import {
+  orchestrationArtifacts,
+  orchestrationAttempts,
+  orchestrationRuns,
+  orchestrationTaskEdges,
+  orchestrationTasks,
+  workspaces,
+} from "../db/schema.ts";
+import { missionError } from "../mission/mission-service.ts";
+import type { MissionError } from "../mission/mission-service.ts";
+import type { SequentialOrchestrationInput } from "../mission/orchestration-snapshot.ts";
+import type {
+  MissionOrchestrationSnapshotDto,
+  OrchestratorEdgeDto,
+  OrchestratorEdgeState,
+  OrchestratorNodeDto,
+  OrchestratorNodeHealth,
+  OrchestratorNodeRole,
+  OrchestratorNodeStatus,
+} from "../protocol.ts";
+import { runGit } from "../worktree/git.ts";
+import {
+  allocateWorkerWorktree,
+  integrateWorkerAttempt,
+  removeWorkerWorktree,
+} from "./branch-integrator.ts";
+import type { NormalizedTaskSpec, TaskEdgeInput, TaskRole, TaskSpecInput } from "./dag-graph.ts";
+import { validateDagGraph } from "./dag-graph.ts";
+import type {
+  OrchestrationArtifactRow,
+  OrchestrationAttemptRow,
+  OrchestrationFailedStage,
+  OrchestrationRunRow,
+  OrchestrationRunSnapshot,
+  OrchestrationRunStatus,
+  OrchestrationStore,
+  OrchestrationTaskRow,
+  OrchestrationTaskStatus,
+} from "./orchestration-store.ts";
+
+/**
+ * Phase 2 `DagScheduler`: owns the DB-backed task DAG of one Mission `dag` /
+ * `max` build, spawns one worker workspace + git worktree per ready task,
+ * serializes `BranchIntegrator` merges behind a per-Mission semaphore, and
+ * projects live run state into the Orchestrator DAG the desktop renders.
+ *
+ * Blocking work (git, SQLite) stays synchronous and result-typed; only the
+ * harness callbacks are `Effect`s, so the same scheduler serves the `/mcp`
+ * transport, the `ChatHub` turn lifecycle, and the tests.
+ */
+
+/** Ready tasks a `dag` run executes at once (the schema default is the same). */
+export const DEFAULT_MAX_CONCURRENT = 4;
+
+/** Task role whose completion does not gate the review handoff. */
+const VERIFY_ROLE: TaskRole = "verify";
+
+/** A `watchdog_alert` older than this no longer marks a worker `struggling`. */
+const WATCHDOG_ALERT_RECENT_MS = 120_000;
+
+/** Bounded `outputJson` preview embedded in downstream worker prompts. */
+const OUTPUT_PREVIEW_LIMIT = 400;
+
+/** Attempt statuses that still hold a concurrency slot. */
+const SLOT_HOLDING_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][] = [
+  "starting",
+  "running",
+];
+
+/** Run statuses the scheduler may still drive work for. */
+const SCHEDULABLE_RUN_STATUSES: readonly OrchestrationRunStatus[] = [
+  "running",
+  "paused",
+  "integrating",
+];
+
+/** Attempt statuses a `manage_task` cancel may still stop. */
+const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][] = [
+  "starting",
+  "running",
+  "parked",
+];
+
+const nowIso = (): string => new Date().toISOString();
+
+/** Scheduler input for one Mission build DAG. */
+export interface StartDagRunInput {
+  readonly missionId: string;
+  readonly mode: "dag" | "max";
+  readonly tasks: readonly TaskSpecInput[];
+  readonly edges?: readonly TaskEdgeInput[] | undefined;
+  readonly maxConcurrent?: number | undefined;
+}
+
+/** Git/repo facts the scheduler needs for one Mission. */
+export interface DagMissionContext {
+  readonly missionId: string;
+  readonly projectId: string;
+  readonly projectRoot: string;
+  readonly missionBranch: string;
+  readonly missionWorktreePath: string;
+}
+
+/** The `ChatHub` capabilities the scheduler drives (no env requirements). */
+export interface DagSchedulerCallbacks {
+  /** Re-projects and broadcasts `mission.orchestration.updated`. */
+  readonly broadcastOrchestration: (missionWorkspaceId: string) => Effect.Effect<void>;
+  /** Stops the harness turn of a worker workspace (task cancel / split). */
+  readonly cancelWorkerTurn: (workerWorkspaceId: string) => Effect.Effect<void>;
+  /** Resolves the Mission's repo/worktree facts. */
+  readonly missionContext: (missionWorkspaceId: string) => Effect.Effect<DagMissionContext | null>;
+  /** Drops the worker's harness session once its attempt is finished. */
+  readonly releaseWorkerWorkspace: (workerWorkspaceId: string) => Effect.Effect<void>;
+  /** Marks the Mission ready for Adversarial Review once the DAG is done. */
+  readonly requestReview: (missionWorkspaceId: string) => Effect.Effect<void>;
+  /** Starts (or restarts) one worker ACP turn in its worktree. */
+  readonly startWorkerTurn: (
+    workerWorkspaceId: string,
+    prompt: string,
+    missionWorkspaceId: string,
+  ) => Effect.Effect<void>;
+  /** Delivers a Leader `steer` into the running worker turn. */
+  readonly steerWorkerTurn: (workerWorkspaceId: string, message: string) => Effect.Effect<void>;
+  /** Wakes the Mission (Leader) session with a question or failure packet. */
+  readonly wakeLeader: (missionWorkspaceId: string, prompt: string) => Effect.Effect<void>;
+}
+
+export interface DagSchedulerOptions {
+  readonly store: OrchestrationStore;
+  readonly db: Db;
+  readonly callbacks: DagSchedulerCallbacks;
+}
+
+/** What one scheduler command did, surfaced verbatim by the `/mcp` tools. */
+export interface DagSchedulerResult {
+  readonly taskId: string;
+  readonly taskStatus: OrchestrationTaskStatus;
+  readonly detail: string;
+}
+
+/** Worker → leader pointer to one upstream task result. */
+export interface UpstreamArtifactPointer {
+  readonly key: string;
+  readonly summary: string;
+  readonly changedFiles: readonly string[];
+  readonly outputJson: string | null;
+}
+
+const TASK_NODE_STATUS: Record<OrchestrationTaskStatus, OrchestratorNodeStatus> = {
+  cancelled: "failed",
+  completed: "done",
+  failed: "failed",
+  integrating: "active",
+  parked: "parked",
+  pending: "waiting",
+  ready: "waiting",
+  running: "active",
+};
+
+const TASK_NODE_ROLE: Record<TaskRole, OrchestratorNodeRole> = {
+  contract: "wire",
+  verify: "verify",
+  wire: "wire",
+  worker: "worker",
+};
+
+const EDGE_STATE_FOR_TARGET: Record<OrchestratorNodeStatus, OrchestratorEdgeState> = {
+  active: "active",
+  done: "done",
+  failed: "active-amber",
+  parked: "active-amber",
+  waiting: "waiting",
+};
+
+const PHASE_TO_GRAPH_PHASE: Record<
+  SequentialOrchestrationInput["phase"],
+  MissionOrchestrationSnapshotDto["phase"]
+> = {
+  build: "workers",
+  done: "done",
+  // Onboarding never runs the specify → build → review pipeline.
+  onboarding: "specify",
+  review: "verify",
+  specify: "specify",
+};
+
+const attemptSubtitle = (input: {
+  readonly attemptNumber: number | undefined;
+  readonly status: OrchestrationTaskStatus;
+}): string => {
+  const attempt = input.attemptNumber === undefined ? "queued" : `attempt ${input.attemptNumber}`;
+  switch (input.status) {
+    case "parked": {
+      return `${attempt} · awaiting leader`;
+    }
+    case "failed":
+    case "cancelled": {
+      return `${attempt} · needs attention`;
+    }
+    case "integrating": {
+      return `${attempt} · merging`;
+    }
+    default: {
+      return attempt;
+    }
+  }
+};
+
+const parseIsoMs = (value: string): number => {
+  const parsed = Date.parse(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
+  return Number.isNaN(parsed) ? 0 : parsed;
+};
+
+const parseStringArray = (json: string): readonly string[] => {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter((entry): entry is string => typeof entry === "string");
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * Projects one DB-backed run into the shared Orchestrator DAG snapshot: task
+ * nodes keep their `attemptNumber`, `workerWorkspaceId`, and health, and every
+ * stored dependency becomes an edge whose state mirrors its target node.
+ */
+export const buildDbOrchestrationSnapshot = (
+  snapshot: OrchestrationRunSnapshot,
+  mission: SequentialOrchestrationInput,
+): MissionOrchestrationSnapshotDto => {
+  const latestAttempt = new Map<string, OrchestrationAttemptRow>();
+  for (const attempt of snapshot.attempts) {
+    const current = latestAttempt.get(attempt.taskId);
+    if (current === undefined || current.attemptNumber <= attempt.attemptNumber) {
+      latestAttempt.set(attempt.taskId, attempt);
+    }
+  }
+
+  const nowMs = Date.now();
+  const alerts = new Map<string, string>();
+  for (const message of snapshot.messages) {
+    if (message.kind !== "watchdog_alert") {
+      continue;
+    }
+    if (nowMs - parseIsoMs(message.createdAt) > WATCHDOG_ALERT_RECENT_MS) {
+      continue;
+    }
+    alerts.set(message.taskId, message.body);
+  }
+
+  const nodes: OrchestratorNodeDto[] = snapshot.tasks.map((task) => {
+    const attempt = latestAttempt.get(task.id);
+    const alert = alerts.get(task.id);
+    const health: OrchestratorNodeHealth =
+      task.status === "parked" ? "asking" : alert === undefined ? "healthy" : "struggling";
+    return {
+      ...(attempt === undefined ? {} : { attemptNumber: attempt.attemptNumber }),
+      branch: attempt?.branch ?? mission.branch,
+      detail: task.description.trim().length === 0 ? null : task.description.trim(),
+      health,
+      id: task.id,
+      ...(alert === undefined ? {} : { lastAlert: alert }),
+      missionStep: task.role === VERIFY_ROLE ? "review" : "build",
+      role: TASK_NODE_ROLE[task.role],
+      status: TASK_NODE_STATUS[task.status],
+      subtitle: attemptSubtitle({
+        attemptNumber: attempt?.attemptNumber,
+        status: task.status,
+      }),
+      title: task.title,
+      ...(attempt === undefined ? {} : { workerWorkspaceId: attempt.workerWorkspaceId }),
+    };
+  });
+
+  const statusById = new Map(
+    snapshot.tasks.map((task) => [task.id, TASK_NODE_STATUS[task.status]] as const),
+  );
+  const edges: OrchestratorEdgeDto[] = [];
+  for (const edge of snapshot.edges) {
+    const target = statusById.get(edge.toTaskId);
+    if (target === undefined) {
+      continue;
+    }
+    edges.push({
+      from: edge.fromTaskId,
+      state: EDGE_STATE_FOR_TARGET[target],
+      to: edge.toTaskId,
+    });
+  }
+
+  return {
+    edges,
+    mode: snapshot.run.mode,
+    nodes,
+    phase: PHASE_TO_GRAPH_PHASE[mission.status === "done" ? "done" : mission.phase],
+    workspaceId: mission.id,
+  };
+};
+
+const previewJson = (outputJson: string | null): string | null => {
+  if (outputJson === null) {
+    return null;
+  }
+  const compact = outputJson.trim();
+  if (compact.length === 0) {
+    return null;
+  }
+  return compact.length <= OUTPUT_PREVIEW_LIMIT
+    ? compact
+    : `${compact.slice(0, OUTPUT_PREVIEW_LIMIT)}…`;
+};
+
+const renderUpstream = (upstream: readonly UpstreamArtifactPointer[]): string => {
+  if (upstream.length === 0) {
+    return "- None — this is a root task.";
+  }
+  return upstream
+    .map((entry) => {
+      const files =
+        entry.changedFiles.length === 0
+          ? "no file list recorded"
+          : entry.changedFiles.slice(0, 12).join(", ");
+      const output = previewJson(entry.outputJson);
+      const outputLine = output === null ? "" : `\n  output: \`${output}\``;
+      return `- \`${entry.key}\`: ${entry.summary.trim()}\n  files: ${files}${outputLine}`;
+    })
+    .join("\n");
+};
+
+/** The prompt one worker receives when its attempt starts. */
+export const buildWorkerPrompt = (input: {
+  readonly attemptNumber: number;
+  readonly missionBranch: string;
+  readonly missionId: string;
+  readonly outputSchemaJson: string | null;
+  readonly ownedPaths: readonly string[];
+  readonly taskDescription: string;
+  readonly taskKey: string;
+  readonly taskTitle: string;
+  readonly upstream: readonly UpstreamArtifactPointer[];
+  readonly worktreePath: string;
+}): string => {
+  const ownedPaths =
+    input.ownedPaths.length === 0
+      ? "- (unscoped: keep every change minimal and local to this task)"
+      : input.ownedPaths.map((owned) => `- \`${owned}\``).join("\n");
+  const schemaSection =
+    input.outputSchemaJson === null
+      ? ""
+      : `\n\`complete_task\` output must satisfy this JSON Schema:\n\`\`\`json\n${input.outputSchemaJson}\n\`\`\`\n`;
+
+  return `# Orchestration task \`${input.taskKey}\` — ${input.taskTitle}
+
+You are one worker in a parallel Mission build. Implement exactly this task in your own git worktree, commit your work, then report with \`complete_task\`.
+
+## Mission
+- Mission: \`${input.missionId}\` on branch \`${input.missionBranch}\`
+- Your worktree: \`${input.worktreePath}\` (attempt ${input.attemptNumber})
+- Other workers run in parallel in their own worktrees. Never touch files outside your owned paths and never run \`git merge\`, \`git rebase\`, or \`git checkout\` of another branch.
+
+## Task
+${input.taskDescription.trim()}
+
+## Owned paths
+${ownedPaths}
+
+## Upstream results you build on
+${renderUpstream(input.upstream)}
+
+## Report back with the Mission MCP tools
+- \`message_leader({ kind: "progress", message })\` — post a short progress note without stopping.
+- \`message_leader({ kind: "question", message })\` — ask the leader and stop; your concurrency slot is released until it replies.
+- \`message_leader({ kind: "stuck", message })\` — escalate a blocker you cannot resolve within scope.
+- \`complete_task({ summary, outputJson })\` — commit first, then finish; the leader merges your branch and unblocks downstream tasks.${schemaSection}`;
+};
+
+/** The prompt that continues an attempt whose branch conflicted on merge. */
+export const buildConflictRepairPrompt = (input: {
+  readonly conflictPaths: readonly string[];
+  readonly missionBranch: string;
+  readonly taskKey: string;
+  readonly taskTitle: string;
+  readonly worktreePath: string;
+}): string => `# Conflict repair for task \`${input.taskKey}\` — ${input.taskTitle}
+
+Merging your branch into \`${input.missionBranch}\` conflicted in:
+${input.conflictPaths.length === 0 ? "- (no file list recorded)" : input.conflictPaths.map((file) => `- \`${file}\``).join("\n")}
+
+Inside \`${input.worktreePath}\`:
+1. Run \`git merge ${input.missionBranch}\` and resolve every conflict, keeping the behaviour your task owns.
+2. Commit the resolution.
+3. Run the checks your task needs.
+4. Call \`complete_task({ summary, outputJson })\` again with the resolved result.
+
+Do not undo other workers' merged changes.`;
+
+/** The packet that wakes the Mission (Leader) session after a failure. */
+export const buildLeaderEscalationPrompt = (input: {
+  readonly attempts: number;
+  readonly detail: string;
+  readonly failedStage: string;
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly taskTitle: string;
+}): string => `# Orchestration needs a decision: task \`${input.taskKey}\`
+
+- Task: \`${input.taskTitle}\` (\`${input.taskId}\`)
+- Failed stage: \`${input.failedStage}\`
+- Attempts: ${input.attempts}
+- Last error: ${input.detail}
+
+The circuit breaker parked this task, so the DAG cannot finish on its own. Choose one:
+- \`manage_task({ taskId: "${input.taskId}", action: "retry" })\` to re-run it once the approach or spec changed.
+- \`manage_task({ taskId: "${input.taskId}", action: "split", subtasks: [...] })\` to replace it with smaller tasks.
+- \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` when the work is no longer needed.`;
+
+/** The packet that wakes the Leader when a worker asks or reports being stuck. */
+export const buildLeaderQuestionPrompt = (input: {
+  readonly kind: "question" | "stuck";
+  readonly message: string;
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly taskTitle: string;
+}): string => `# Worker ${input.kind === "question" ? "question" : "escalation"} on task \`${input.taskKey}\`
+
+- Task: \`${input.taskTitle}\` (\`${input.taskId}\`)
+
+${input.message.trim()}
+
+Reply with \`message_worker({ taskId: "${input.taskId}", mode: "reply", message: "..." })\` to resume the worker, or \`mode: "steer"\` to redirect it.`;
+
+const matchesJsonType = (value: unknown, expected: string): boolean => {
+  switch (expected) {
+    case "array": {
+      return Array.isArray(value);
+    }
+    case "boolean": {
+      return typeof value === "boolean";
+    }
+    case "integer": {
+      return typeof value === "number" && Number.isInteger(value);
+    }
+    case "null": {
+      return value === null;
+    }
+    case "number": {
+      return typeof value === "number";
+    }
+    case "object": {
+      return typeof value === "object" && value !== null && !Array.isArray(value);
+    }
+    case "string": {
+      return typeof value === "string";
+    }
+    default: {
+      return true;
+    }
+  }
+};
+
+/**
+ * Best-effort `outputSchemaJson` check: required keys plus the declared type of
+ * every present property. Deeper JSON Schema validation stays out of scope; the
+ * Leader still reviews the recorded artifact.
+ */
+export const validateTaskOutput = (
+  task: OrchestrationTaskRow,
+  output: Record<string, unknown> | undefined,
+): string | null => {
+  const schemaJson = task.outputSchemaJson;
+  if (schemaJson === null || schemaJson.trim().length === 0) {
+    return null;
+  }
+  let schema: unknown;
+  try {
+    schema = JSON.parse(schemaJson);
+  } catch {
+    return `task "${task.key}" has an unreadable outputSchemaJson`;
+  }
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
+    return null;
+  }
+  const { properties, required, type } = schema as {
+    readonly properties?: unknown;
+    readonly required?: unknown;
+    readonly type?: unknown;
+  };
+  if (typeof type === "string" && type !== "object") {
+    return `outputSchemaJson for task "${task.key}" must describe a JSON object`;
+  }
+  if (output === undefined) {
+    return `complete_task requires outputJson for task "${task.key}" (its outputSchemaJson declares one)`;
+  }
+  if (Array.isArray(required)) {
+    const missing = required.filter(
+      (key): key is string => typeof key === "string" && !(key in output),
+    );
+    if (missing.length > 0) {
+      return `outputJson is missing required key(s) for task "${task.key}": ${missing.join(", ")}`;
+    }
+  }
+  if (typeof properties === "object" && properties !== null && !Array.isArray(properties)) {
+    for (const [key, propertySchema] of Object.entries(properties)) {
+      if (!(key in output) || typeof propertySchema !== "object" || propertySchema === null) {
+        continue;
+      }
+      const declared = (propertySchema as { readonly type?: unknown }).type;
+      if (typeof declared === "string" && !matchesJsonType(output[key], declared)) {
+        return `outputJson.${key} for task "${task.key}" must be ${declared}`;
+      }
+    }
+  }
+  return null;
+};
+
+export type ValidatedDagSpec =
+  | {
+      readonly ok: true;
+      readonly tasks: readonly NormalizedTaskSpec[];
+      readonly edges: readonly TaskEdgeInput[];
+    }
+  | { readonly ok: false; readonly message: string };
+
+/**
+ * Validates a Mission build DAG and returns either the normalized graph or the
+ * exact message `transition_mission` / `approveBuild` report as
+ * `invalid_input`.
+ */
+export const validateDagSpec = (
+  tasks: readonly TaskSpecInput[],
+  edges: readonly TaskEdgeInput[] = [],
+): ValidatedDagSpec => {
+  try {
+    const dag = validateDagGraph(tasks, edges);
+    return { edges: dag.edges, ok: true, tasks: dag.tasks };
+  } catch (error) {
+    return {
+      message: error instanceof Error ? error.message : String(error),
+      ok: false,
+    };
+  }
+};
+
+/** Fallback single-worker DAG used when `dag` mode has no explicit tasks. */
+export const dagFromSpecSummary = (specSummary: string): readonly TaskSpecInput[] => [
+  { description: specSummary, key: "build", role: "worker", title: "Build" },
+];
+
+/** Worker workspace id: one deterministic row per task attempt. */
+export const workerWorkspaceIdFor = (
+  missionWorkspaceId: string,
+  taskKey: string,
+  attemptNumber: number,
+): string => `${missionWorkspaceId}:w:${taskKey}:${attemptNumber}`;
+
+/**
+ * Phase 2 orchestration coordinator the `ChatHub` drives: it spawns worker
+ * workspaces, merges their branches, parks/resumes workers, and recovers the
+ * DAG after a restart.
+ */
+export interface DagScheduler {
+  /** True when `workspaceId` is a worker workspace this scheduler drives. */
+  readonly isWorkerWorkspace: (workspaceId: string) => boolean;
+  /** Newest run of a Mission (any status), for the Orchestrator projection. */
+  readonly snapshotForMission: (missionWorkspaceId: string) => OrchestrationRunSnapshot | null;
+  readonly startDagRun: (
+    input: StartDagRunInput,
+  ) => Effect.Effect<OrchestrationRunRow, MissionError>;
+  readonly scheduleReadyTasks: (runId: string) => Effect.Effect<readonly string[], MissionError>;
+  readonly handleCompleteTask: (input: {
+    readonly workerWorkspaceId: string;
+    readonly summary: string;
+    readonly outputJson?: Record<string, unknown> | undefined;
+  }) => Effect.Effect<DagSchedulerResult, MissionError>;
+  readonly handleWorkerTurnEndedWithoutCompletion: (
+    workerWorkspaceId: string,
+    errorText?: string,
+  ) => Effect.Effect<void>;
+  readonly handleMessageLeader: (input: {
+    readonly workerWorkspaceId: string;
+    readonly kind: "question" | "stuck" | "progress";
+    readonly message: string;
+  }) => Effect.Effect<DagSchedulerResult, MissionError>;
+  readonly handleMessageWorker: (input: {
+    readonly missionId: string;
+    readonly taskId: string;
+    readonly message: string;
+    readonly mode?: "reply" | "steer" | undefined;
+  }) => Effect.Effect<DagSchedulerResult, MissionError>;
+  readonly handleManageTask: (input: {
+    readonly missionId: string;
+    readonly taskId: string;
+    readonly action: "cancel" | "retry" | "split";
+    readonly reason?: string | undefined;
+    readonly subtasks?: readonly TaskSpecInput[] | undefined;
+  }) => Effect.Effect<DagSchedulerResult, MissionError>;
+  readonly recoverActiveRunsOnStartup: () => Effect.Effect<void>;
+}
+
+/**
+ * Builds one `DagScheduler` over a Mission-scoped `OrchestrationStore`: the
+ * returned service is the whole Phase 2 coordinator the `ChatHub` drives.
+ */
+export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler => {
+  const store = options.store;
+  const db = options.db;
+  const callbacks = options.callbacks;
+  /** One merge mutex per Mission: worker completions never race on `git merge`. */
+  const mergeLocks = new Map<string, Semaphore.Semaphore>();
+  /** Worker workspaces this scheduler drives (cheap guard for `endTurn`). */
+  const workerWorkspaces = new Set<string>();
+  /** True when `workspaceId` is a worker workspace this scheduler drives. */
+  const isWorkerWorkspace = (workspaceId: string): boolean => workerWorkspaces.has(workspaceId);
+
+  /** Newest run of a Mission (any status), for the Orchestrator projection. */
+  const snapshotForMission = (missionWorkspaceId: string): OrchestrationRunSnapshot | null => {
+    const run = db
+      .select()
+      .from(orchestrationRuns)
+      .where(eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId))
+      .orderBy(desc(orchestrationRuns.createdAt))
+      .get();
+    return run === undefined ? null : store.getRunSnapshot(run.id);
+  };
+
+  /**
+   * Persists the validated DAG, announces it, and fills every free worker slot
+   * with the run's root tasks.
+   */
+  const startDagRun = (
+    input: StartDagRunInput,
+  ): Effect.Effect<OrchestrationRunRow, MissionError> => {
+    return Effect.gen(function* startDagRun() {
+      const graph = validateDagSpec(input.tasks, input.edges ?? []);
+      if (!graph.ok) {
+        return yield* missionError("invalid_input", graph.message);
+      }
+      const context = yield* callbacks.missionContext(input.missionId);
+      if (context === null) {
+        return yield* missionError("unknown_mission", `unknown mission: ${input.missionId}`);
+      }
+      const baseCommitSha = revParse(context.projectRoot, context.missionBranch);
+      const created = store.createRunWithGraph({
+        ...(baseCommitSha === null ? {} : { baseCommitSha }),
+        edges: graph.edges,
+        maxConcurrent: input.maxConcurrent ?? DEFAULT_MAX_CONCURRENT,
+        missionWorkspaceId: input.missionId,
+        mode: input.mode,
+        tasks: graph.tasks,
+      });
+      yield* callbacks.broadcastOrchestration(input.missionId);
+      yield* scheduleReadyTasks(created.run.id).pipe(Effect.ignore);
+      return created.run;
+    });
+  };
+
+  /**
+   * Starts every `ready` task that fits under `run.maxConcurrent`. A task that
+   * cannot get a worktree is recorded as a `worktree_create` failure so the
+   * circuit breaker decides what happens next instead of retrying forever.
+   */
+  const scheduleReadyTasks = (runId: string): Effect.Effect<readonly string[], MissionError> => {
+    return Effect.gen(function* scheduleReadyTasks() {
+      const run = requireRun(runId);
+      if (!SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
+        return [];
+      }
+      const free = run.maxConcurrent - store.countRunningAttempts(runId);
+      if (free <= 0) {
+        return [];
+      }
+      const started: string[] = [];
+      for (const task of store.listReadyTasks(runId).slice(0, free)) {
+        const launched = yield* launchWorker(run, task);
+        if (launched) {
+          started.push(task.id);
+        }
+      }
+      return started;
+    });
+  };
+
+  /**
+   * `complete_task`: validates the worker's output, merges its branch under the
+   * per-Mission mutex, promotes downstream tasks, and hands the Mission to
+   * Adversarial Review once every non-verify task is done.
+   */
+  const handleCompleteTask = (input: {
+    readonly workerWorkspaceId: string;
+    readonly summary: string;
+    readonly outputJson?: Record<string, unknown> | undefined;
+  }): Effect.Effect<DagSchedulerResult, MissionError> => {
+    return Effect.gen(function* handleCompleteTask() {
+      const attempt = activeAttemptForWorker(input.workerWorkspaceId);
+      if (attempt === null) {
+        return yield* missionError(
+          "invalid_input",
+          `no running orchestration attempt for ${input.workerWorkspaceId}`,
+        );
+      }
+      const task = requireTask(attempt.taskId);
+      const invalidOutput = validateTaskOutput(task, input.outputJson);
+      if (invalidOutput !== null) {
+        return yield* missionError("invalid_input", invalidOutput);
+      }
+      const run = requireRun(task.runId);
+      const context = yield* callbacks.missionContext(run.missionWorkspaceId);
+      if (context === null) {
+        return yield* missionError("unknown_mission", `unknown mission: ${run.missionWorkspaceId}`);
+      }
+
+      const baseCommitSha =
+        run.baseCommitSha ?? revParse(context.projectRoot, context.missionBranch) ?? "";
+      const integrated = yield* mergeLock(run.missionWorkspaceId).withPermit(
+        Effect.sync(() =>
+          integrateWorkerAttempt({
+            baseCommitSha,
+            missionBranch: context.missionBranch,
+            missionWorktreePath: context.missionWorktreePath,
+            workerBranch: attempt.branch,
+            workerWorktreePath: attempt.worktreePath,
+          }),
+        ),
+      );
+
+      if (!integrated.ok) {
+        return yield* handleIntegrationFailure({
+          attempt,
+          context,
+          conflictPaths: integrated.conflictPaths,
+          detail: integrated.message,
+          run,
+          task,
+        });
+      }
+
+      const completed = store.completeTaskAndPromote({
+        attemptId: attempt.id,
+        changedFiles: integrated.changedFiles,
+        commitSha: integrated.mergeCommitSha,
+        diffStatText: integrated.diffStatText,
+        outputJson: input.outputJson === undefined ? null : JSON.stringify(input.outputJson),
+        summary: input.summary,
+        taskId: task.id,
+      });
+      removeWorkerWorktree({
+        projectRoot: context.projectRoot,
+        workerBranch: attempt.branch,
+        workerWorktreePath: attempt.worktreePath,
+      });
+      setWorkerWorkspaceStatus(attempt.workerWorkspaceId, "done");
+      yield* callbacks.releaseWorkerWorkspace(attempt.workerWorkspaceId);
+      yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+
+      if (allNonVerifyTasksCompleted(run.id)) {
+        setRunStatus(run.id, "completed");
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        yield* callbacks.requestReview(run.missionWorkspaceId);
+        return {
+          detail: "every task merged; Mission handed to Adversarial Review",
+          taskId: task.id,
+          taskStatus: completed.task.status,
+        };
+      }
+
+      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      const promoted = completed.promotedTaskIds.length;
+      return {
+        detail:
+          promoted === 0
+            ? "merged into the Mission branch"
+            : `merged into the Mission branch and promoted ${promoted} downstream task(s)`,
+        taskId: task.id,
+        taskStatus: completed.task.status,
+      };
+    });
+  };
+
+  /**
+   * Turn-stop heuristic: a worker turn that ends while its attempt is still
+   * `starting`/`running` never called `complete_task` or `message_leader`, so it
+   * counts as a failed attempt. Once `maxRetries` is reached the circuit breaker
+   * trips and the Leader is woken with the failure context.
+   */
+  const handleWorkerTurnEndedWithoutCompletion = (
+    workerWorkspaceId: string,
+    errorText?: string,
+  ): Effect.Effect<void> => {
+    return Effect.gen(function* handleWorkerTurnEndedWithoutCompletion() {
+      if (!workerWorkspaces.has(workerWorkspaceId)) {
+        return;
+      }
+      const attempt = activeAttemptForWorker(workerWorkspaceId);
+      if (attempt === null) {
+        return;
+      }
+      const task = requireTask(attempt.taskId);
+      const run = requireRun(task.runId);
+      const outcome = store.recordAttemptFailure({
+        attemptId: attempt.id,
+        failedStage: "execution",
+        lastError: errorText ?? "worker turn ended without complete_task or message_leader",
+      });
+      yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+
+      if (outcome.circuitBroken) {
+        yield* escalateToLeader({
+          detail: outcome.attempt.lastError ?? "worker turn ended without reporting",
+          failedStage: "execution",
+          run,
+          task: outcome.task,
+        });
+        return;
+      }
+
+      const context = yield* callbacks.missionContext(run.missionWorkspaceId);
+      if (context !== null) {
+        removeWorkerWorktree({
+          projectRoot: context.projectRoot,
+          workerBranch: attempt.branch,
+          workerWorktreePath: attempt.worktreePath,
+        });
+      }
+      yield* callbacks.releaseWorkerWorkspace(workerWorkspaceId);
+      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+    });
+  };
+
+  /**
+   * `message_leader`: `progress` is recorded only; `question`/`stuck` park the
+   * attempt (freeing its concurrency slot), record the message, wake the Leader,
+   * and immediately start any other ready task.
+   */
+  const handleMessageLeader = (input: {
+    readonly workerWorkspaceId: string;
+    readonly kind: "question" | "stuck" | "progress";
+    readonly message: string;
+  }): Effect.Effect<DagSchedulerResult, MissionError> => {
+    return Effect.gen(function* handleMessageLeader() {
+      const attempt = latestAttemptForWorker(input.workerWorkspaceId);
+      if (attempt === null) {
+        return yield* missionError(
+          "invalid_input",
+          `no orchestration attempt for ${input.workerWorkspaceId}`,
+        );
+      }
+      const task = requireTask(attempt.taskId);
+      const run = requireRun(task.runId);
+
+      if (input.kind === "progress") {
+        store.recordMessage({
+          attemptId: attempt.id,
+          body: input.message,
+          generation: run.consumerGeneration,
+          kind: "progress",
+          runId: run.id,
+          sender: "worker",
+          taskId: task.id,
+        });
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        return {
+          detail: "progress recorded",
+          taskId: task.id,
+          taskStatus: task.status,
+        };
+      }
+
+      setTaskStatus(task.id, "parked");
+      db.update(orchestrationAttempts)
+        .set({ status: "parked" })
+        .where(eq(orchestrationAttempts.id, attempt.id))
+        .run();
+      store.recordMessage({
+        attemptId: attempt.id,
+        body: input.message,
+        generation: run.consumerGeneration,
+        kind: input.kind,
+        runId: run.id,
+        sender: "worker",
+        taskId: task.id,
+      });
+      yield* callbacks.wakeLeader(
+        run.missionWorkspaceId,
+        buildLeaderQuestionPrompt({
+          kind: input.kind,
+          message: input.message,
+          taskId: task.id,
+          taskKey: task.key,
+          taskTitle: task.title,
+        }),
+      );
+      yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      return {
+        detail: `parked and woke the leader (${input.kind})`,
+        taskId: task.id,
+        taskStatus: "parked",
+      };
+    });
+  };
+
+  /**
+   * `message_worker`: `reply` resumes a parked worker with the Leader's answer,
+   * `steer` pushes a correction into the running turn without restarting it.
+   */
+  const handleMessageWorker = (input: {
+    readonly missionId: string;
+    readonly taskId: string;
+    readonly message: string;
+    readonly mode?: "reply" | "steer" | undefined;
+  }): Effect.Effect<DagSchedulerResult, MissionError> => {
+    return Effect.gen(function* handleMessageWorker() {
+      const task = resolveTask(input.missionId, input.taskId);
+      if (task === null) {
+        return yield* missionError(
+          "invalid_phase",
+          `no orchestration task "${input.taskId}" in this Mission`,
+        );
+      }
+      const run = requireRun(task.runId);
+      const attempt = latestAttemptForTask(task.id);
+      if (attempt === null) {
+        return yield* missionError(
+          "invalid_phase",
+          `task "${task.key}" has no worker attempt to message`,
+        );
+      }
+      const parked = task.status === "parked" || attempt.status === "parked";
+      const mode = input.mode ?? "reply";
+
+      if (parked) {
+        store.recordMessage({
+          attemptId: attempt.id,
+          body: input.message,
+          generation: run.consumerGeneration,
+          kind: "reply",
+          runId: run.id,
+          sender: "leader",
+          taskId: task.id,
+        });
+        setTaskStatus(task.id, "running");
+        db.update(orchestrationAttempts)
+          .set({ status: "running" })
+          .where(eq(orchestrationAttempts.id, attempt.id))
+          .run();
+        workerWorkspaces.add(attempt.workerWorkspaceId);
+        yield* callbacks.startWorkerTurn(
+          attempt.workerWorkspaceId,
+          `# Leader reply for task \`${task.key}\`\n\n${input.message.trim()}\n\nContinue this task inside \`${attempt.worktreePath}\` and finish with \`complete_task({ summary, outputJson })\`.`,
+          run.missionWorkspaceId,
+        );
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        return {
+          detail: "reply delivered; worker resumed",
+          taskId: task.id,
+          taskStatus: "running",
+        };
+      }
+
+      if (mode === "steer" || attempt.status === "running") {
+        store.recordMessage({
+          attemptId: attempt.id,
+          body: input.message,
+          generation: run.consumerGeneration,
+          kind: "steer",
+          runId: run.id,
+          sender: "leader",
+          taskId: task.id,
+        });
+        yield* callbacks.steerWorkerTurn(attempt.workerWorkspaceId, input.message);
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        return {
+          detail: "steer delivered",
+          taskId: task.id,
+          taskStatus: task.status,
+        };
+      }
+
+      return yield* missionError(
+        "invalid_phase",
+        `task "${task.key}" is ${task.status}; only a parked worker accepts a reply`,
+      );
+    });
+  };
+
+  /** `manage_task`: cancel (cascading), retry, or split one orchestration task. */
+  const handleManageTask = (input: {
+    readonly missionId: string;
+    readonly taskId: string;
+    readonly action: "cancel" | "retry" | "split";
+    readonly reason?: string | undefined;
+    readonly subtasks?: readonly TaskSpecInput[] | undefined;
+  }): Effect.Effect<DagSchedulerResult, MissionError> => {
+    return Effect.gen(function* handleManageTask() {
+      const task = resolveTask(input.missionId, input.taskId);
+      if (task === null) {
+        return yield* missionError(
+          "invalid_input",
+          `no orchestration task "${input.taskId}" in this Mission`,
+        );
+      }
+      const run = requireRun(task.runId);
+
+      if (input.action === "retry") {
+        retryTask(task);
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+        return {
+          detail: "task reset to ready",
+          taskId: task.id,
+          taskStatus: "ready",
+        };
+      }
+
+      const context = yield* callbacks.missionContext(run.missionWorkspaceId);
+
+      if (input.action === "cancel") {
+        const cancelled = cancelTaskTree({ context, run, task });
+        for (const workerWorkspaceId of cancelled.workerWorkspaceIds) {
+          yield* callbacks.cancelWorkerTurn(workerWorkspaceId);
+        }
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        return {
+          detail: `${input.reason?.trim() ?? "cancelled by leader"} (${cancelled.taskIds.length} task(s) cancelled)`,
+          taskId: task.id,
+          taskStatus: "cancelled",
+        };
+      }
+
+      const subtasks = input.subtasks ?? [];
+      if (subtasks.length === 0) {
+        return yield* missionError("invalid_input", 'manage_task action "split" requires subtasks');
+      }
+      const graph = validateDagSpec(subtasks, []);
+      if (!graph.ok) {
+        return yield* missionError("invalid_input", graph.message);
+      }
+      const duplicates = graph.tasks.filter((subtask) => taskKeyExists(run.id, subtask.key));
+      if (duplicates.length > 0) {
+        return yield* missionError(
+          "invalid_input",
+          `subtask key(s) already used in this run: ${duplicates.map((dup) => dup.key).join(", ")}`,
+        );
+      }
+      const inserted = splitTask({ context, run, subtasks: graph.tasks, task });
+      for (const workerWorkspaceId of inserted.workerWorkspaceIds) {
+        yield* callbacks.cancelWorkerTurn(workerWorkspaceId);
+      }
+      yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      return {
+        detail: `replaced with ${inserted.taskIds.length} subtask(s)`,
+        taskId: task.id,
+        taskStatus: "cancelled",
+      };
+    });
+  };
+
+  /**
+   * Boot reconciliation: a restart killed every live harness process, so each
+   * surviving attempt is re-recorded as an `unverifiable` execution failure, its
+   * snapshot is re-emitted, and any newly `ready` task is scheduled again.
+   */
+  const recoverActiveRunsOnStartup = (): Effect.Effect<void> => {
+    return Effect.gen(function* recoverActiveRunsOnStartup() {
+      const runs = db
+        .select()
+        .from(orchestrationRuns)
+        .where(inArray(orchestrationRuns.status, [...SCHEDULABLE_RUN_STATUSES]))
+        .all();
+
+      for (const run of runs) {
+        const taskIds = db
+          .select({ id: orchestrationTasks.id })
+          .from(orchestrationTasks)
+          .where(eq(orchestrationTasks.runId, run.id))
+          .all()
+          .map((row) => row.id);
+        if (taskIds.length === 0) {
+          continue;
+        }
+        const liveAttempts = db
+          .select()
+          .from(orchestrationAttempts)
+          .where(
+            and(
+              inArray(orchestrationAttempts.taskId, taskIds),
+              inArray(orchestrationAttempts.status, [...SLOT_HOLDING_ATTEMPT_STATUSES]),
+            ),
+          )
+          .all();
+        for (const attempt of liveAttempts) {
+          workerWorkspaces.add(attempt.workerWorkspaceId);
+          const outcome = store.recordAttemptFailure({
+            attemptId: attempt.id,
+            failedStage: "execution",
+            lastError: "server restarted while this worker was running",
+          });
+          db.update(orchestrationAttempts)
+            .set({ liveness: "unverifiable" })
+            .where(eq(orchestrationAttempts.id, attempt.id))
+            .run();
+          if (outcome.circuitBroken) {
+            yield* escalateToLeader({
+              detail: outcome.attempt.lastError ?? "worker lost on restart",
+              failedStage: "execution",
+              run,
+              task: outcome.task,
+            });
+          }
+        }
+        // Re-register surviving worker workspaces so `endTurn` still detects
+        // a worker turn that settles without completing its task.
+        for (const attempt of db
+          .select()
+          .from(orchestrationAttempts)
+          .where(inArray(orchestrationAttempts.taskId, taskIds))
+          .orderBy(desc(orchestrationAttempts.startedAt))
+          .limit(32)
+          .all()) {
+          workerWorkspaces.add(attempt.workerWorkspaceId);
+        }
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      }
+    });
+  };
+
+  /** Allocates the worker worktree + workspace row and starts the ACP turn. */
+  const launchWorker = (
+    run: OrchestrationRunRow,
+    task: OrchestrationTaskRow,
+  ): Effect.Effect<boolean, MissionError> => {
+    return Effect.gen(function* launchWorker() {
+      const context = yield* callbacks.missionContext(run.missionWorkspaceId);
+      if (context === null) {
+        return false;
+      }
+      const attemptNumber = nextAttemptNumber(task.id);
+      const allocated = allocateWorkerWorktree({
+        attemptNumber,
+        missionBranch: context.missionBranch,
+        projectRoot: context.projectRoot,
+        taskKey: task.key,
+      });
+      const workerWorkspaceId = workerWorkspaceIdFor(
+        run.missionWorkspaceId,
+        task.key,
+        attemptNumber,
+      );
+
+      if (!allocated.ok) {
+        createWorkerWorkspace({
+          branch: "",
+          context,
+          harnessId: task.harnessId,
+          status: "done",
+          task,
+          workerWorkspaceId,
+          worktreePath: "",
+        });
+        const failedAttempt = store.recordAttemptStart({
+          attemptNumber,
+          branch: "",
+          taskId: task.id,
+          workerWorkspaceId,
+          worktreePath: "",
+        });
+        const outcome = store.recordAttemptFailure({
+          attemptId: failedAttempt.id,
+          failedStage: "worktree_create",
+          lastError: allocated.message,
+        });
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        if (outcome.circuitBroken) {
+          yield* escalateToLeader({
+            detail: allocated.message,
+            failedStage: "worktree_create",
+            run,
+            task: outcome.task,
+          });
+        }
+        return false;
+      }
+
+      workerWorkspaces.add(workerWorkspaceId);
+      createWorkerWorkspace({
+        branch: allocated.branch,
+        context,
+        harnessId: task.harnessId,
+        status: "in_progress",
+        task,
+        workerWorkspaceId,
+        worktreePath: allocated.worktreePath,
+      });
+      const attempt = store.recordAttemptStart({
+        attemptNumber,
+        branch: allocated.branch,
+        taskId: task.id,
+        workerWorkspaceId,
+        worktreePath: allocated.worktreePath,
+      });
+      store.recordMessage({
+        attemptId: attempt.id,
+        body: `spawned attempt ${attemptNumber} on ${allocated.branch}`,
+        generation: run.consumerGeneration,
+        kind: "progress",
+        runId: run.id,
+        sender: "leader",
+        taskId: task.id,
+      });
+      yield* callbacks.startWorkerTurn(
+        workerWorkspaceId,
+        buildWorkerPrompt({
+          attemptNumber,
+          missionBranch: context.missionBranch,
+          missionId: run.missionWorkspaceId,
+          outputSchemaJson: task.outputSchemaJson,
+          ownedPaths: parseStringArray(task.ownedPathsJson),
+          taskDescription: task.description,
+          taskKey: task.key,
+          taskTitle: task.title,
+          upstream: upstreamPointers(task),
+          worktreePath: allocated.worktreePath,
+        }),
+        run.missionWorkspaceId,
+      );
+      markAttemptRunning(attempt.id);
+      yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+      return true;
+    });
+  };
+
+  /** Records an integration failure and decides repair vs. circuit break. */
+  const handleIntegrationFailure = (input: {
+    readonly attempt: OrchestrationAttemptRow;
+    readonly context: DagMissionContext;
+    readonly conflictPaths: readonly string[];
+    readonly detail: string;
+    readonly run: OrchestrationRunRow;
+    readonly task: OrchestrationTaskRow;
+  }): Effect.Effect<DagSchedulerResult, MissionError> => {
+    return Effect.gen(function* handleIntegrationFailure() {
+      const outcome = store.recordAttemptFailure({
+        attemptId: input.attempt.id,
+        failedStage: "integration",
+        lastError: input.detail,
+      });
+      yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
+
+      if (outcome.circuitBroken) {
+        dropWorkerWorktree(input.context, input.attempt);
+        yield* escalateToLeader({
+          detail: input.detail,
+          failedStage: "integration",
+          run: input.run,
+          task: outcome.task,
+        });
+        return {
+          detail: `merge failed; circuit broken after ${outcome.task.failureCount} attempt(s)`,
+          taskId: input.task.id,
+          taskStatus: outcome.task.status,
+        };
+      }
+
+      if (input.conflictPaths.length > 0) {
+        const repair = store.recordAttemptStart({
+          attemptNumber: input.attempt.attemptNumber + 1,
+          branch: input.attempt.branch,
+          taskId: input.task.id,
+          workerWorkspaceId: input.attempt.workerWorkspaceId,
+          worktreePath: input.attempt.worktreePath,
+        });
+        store.recordMessage({
+          attemptId: repair.id,
+          body: input.detail,
+          generation: input.run.consumerGeneration,
+          kind: "progress",
+          runId: input.run.id,
+          sender: "leader",
+          taskId: input.task.id,
+        });
+        workerWorkspaces.add(input.attempt.workerWorkspaceId);
+        yield* callbacks.startWorkerTurn(
+          input.attempt.workerWorkspaceId,
+          buildConflictRepairPrompt({
+            conflictPaths: input.conflictPaths,
+            missionBranch: input.context.missionBranch,
+            taskKey: input.task.key,
+            taskTitle: input.task.title,
+            worktreePath: input.attempt.worktreePath,
+          }),
+          input.run.missionWorkspaceId,
+        );
+        yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
+        return {
+          detail: `merge conflicted; repairing inside the worker worktree (attempt ${repair.attemptNumber})`,
+          taskId: input.task.id,
+          taskStatus: "running",
+        };
+      }
+
+      dropWorkerWorktree(input.context, input.attempt);
+      yield* callbacks.releaseWorkerWorkspace(input.attempt.workerWorkspaceId);
+      yield* scheduleReadyTasks(input.run.id).pipe(Effect.ignore);
+      return {
+        detail: `merge failed: ${input.detail}`,
+        taskId: input.task.id,
+        taskStatus: outcome.task.status,
+      };
+    });
+  };
+
+  /** Wakes the Mission (Leader) session with a circuit-breaker packet. */
+  const escalateToLeader = (input: {
+    readonly detail: string;
+    readonly failedStage: OrchestrationFailedStage;
+    readonly run: OrchestrationRunRow;
+    readonly task: OrchestrationTaskRow;
+  }): Effect.Effect<void> => {
+    return Effect.gen(function* escalateToLeader() {
+      yield* callbacks.wakeLeader(
+        input.run.missionWorkspaceId,
+        buildLeaderEscalationPrompt({
+          attempts: input.task.failureCount,
+          detail: input.detail,
+          failedStage: input.failedStage,
+          taskId: input.task.id,
+          taskKey: input.task.key,
+          taskTitle: input.task.title,
+        }),
+      );
+      yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
+    });
+  };
+
+  /** Which tasks and live worker workspaces one cancel touched. */
+  interface CancelledTasks {
+    readonly taskIds: readonly string[];
+    readonly workerWorkspaceIds: readonly string[];
+  }
+
+  /** Cancels a task, its live attempt, its worktree, and every downstream task. */
+  const cancelTaskTree = (input: {
+    readonly context: DagMissionContext | null;
+    readonly run: OrchestrationRunRow;
+    readonly task: OrchestrationTaskRow;
+  }): CancelledTasks => {
+    const targets = [input.task, ...downstreamTasks(input.run.id, input.task.id)];
+    const workerWorkspaceIds: string[] = [];
+    for (const target of targets) {
+      const attempt = cancellableAttemptForTask(target.id);
+      if (attempt !== null) {
+        workerWorkspaceIds.push(attempt.workerWorkspaceId);
+        db.update(orchestrationAttempts)
+          .set({
+            endedAt: nowIso(),
+            failedStage: "execution",
+            lastError: "cancelled by leader",
+            liveness: "exited",
+            status: "cancelled",
+          })
+          .where(eq(orchestrationAttempts.id, attempt.id))
+          .run();
+        if (input.context !== null) {
+          dropWorkerWorktree(input.context, attempt);
+        }
+        setWorkerWorkspaceStatus(attempt.workerWorkspaceId, "archived");
+      }
+      setTaskStatus(target.id, "cancelled");
+    }
+    return { taskIds: targets.map((target) => target.id), workerWorkspaceIds };
+  };
+
+  /** Clears failure/parked state so `scheduleReadyTasks` picks the task up. */
+  const retryTask = (task: OrchestrationTaskRow): void => {
+    db.update(orchestrationTasks)
+      .set({ failureCount: 0, status: "ready", updatedAt: nowIso() })
+      .where(eq(orchestrationTasks.id, task.id))
+      .run();
+  };
+
+  /** Replaces one task with validated subtasks, re-pointing its edges. */
+  const splitTask = (input: {
+    readonly context: DagMissionContext | null;
+    readonly run: OrchestrationRunRow;
+    readonly subtasks: readonly NormalizedTaskSpec[];
+    readonly task: OrchestrationTaskRow;
+  }): CancelledTasks => {
+    const incoming = db
+      .select()
+      .from(orchestrationTaskEdges)
+      .where(
+        and(
+          eq(orchestrationTaskEdges.runId, input.run.id),
+          eq(orchestrationTaskEdges.toTaskId, input.task.id),
+        ),
+      )
+      .all();
+    const outgoing = db
+      .select()
+      .from(orchestrationTaskEdges)
+      .where(
+        and(
+          eq(orchestrationTaskEdges.runId, input.run.id),
+          eq(orchestrationTaskEdges.fromTaskId, input.task.id),
+        ),
+      )
+      .all();
+    const upstreamCompleted = incoming.every((edge) => {
+      const upstream = db
+        .select({ status: orchestrationTasks.status })
+        .from(orchestrationTasks)
+        .where(eq(orchestrationTasks.id, edge.fromTaskId))
+        .get();
+      return upstream?.status === "completed";
+    });
+
+    const created: string[] = [];
+    const createdAt = nowIso();
+    for (const subtask of input.subtasks) {
+      const taskId = randomUUID();
+      created.push(taskId);
+      db.insert(orchestrationTasks)
+        .values({
+          createdAt,
+          description: subtask.description,
+          failureCount: 0,
+          harnessId: subtask.harnessId,
+          id: taskId,
+          key: subtask.key,
+          maxRetries: subtask.maxRetries,
+          outputSchemaJson: subtask.outputSchemaJson,
+          ownedPathsJson: JSON.stringify(subtask.ownedPaths),
+          resultArtifactId: null,
+          role: subtask.role,
+          runId: input.run.id,
+          status: upstreamCompleted ? "ready" : "pending",
+          title: subtask.title,
+          updatedAt: createdAt,
+        })
+        .run();
+      for (const edge of incoming) {
+        db.insert(orchestrationTaskEdges)
+          .values({
+            fromTaskId: edge.fromTaskId,
+            kind: edge.kind,
+            runId: input.run.id,
+            toTaskId: taskId,
+          })
+          .run();
+      }
+      for (const edge of outgoing) {
+        db.insert(orchestrationTaskEdges)
+          .values({
+            fromTaskId: taskId,
+            kind: edge.kind,
+            runId: input.run.id,
+            toTaskId: edge.toTaskId,
+          })
+          .run();
+      }
+    }
+
+    // The replaced task's outgoing edges are re-pointed at its subtasks.
+    for (const edge of outgoing) {
+      db.delete(orchestrationTaskEdges)
+        .where(
+          and(
+            eq(orchestrationTaskEdges.fromTaskId, input.task.id),
+            eq(orchestrationTaskEdges.toTaskId, edge.toTaskId),
+          ),
+        )
+        .run();
+    }
+    const cancelled = cancelTaskTree({
+      context: input.context,
+      run: input.run,
+      task: input.task,
+    });
+    return {
+      taskIds: created,
+      workerWorkspaceIds: cancelled.workerWorkspaceIds,
+    };
+  };
+
+  /** Latest artifacts of the tasks this task directly depends on. */
+  const upstreamPointers = (task: OrchestrationTaskRow): readonly UpstreamArtifactPointer[] => {
+    const incoming = db
+      .select()
+      .from(orchestrationTaskEdges)
+      .where(
+        and(
+          eq(orchestrationTaskEdges.runId, task.runId),
+          eq(orchestrationTaskEdges.toTaskId, task.id),
+        ),
+      )
+      .all();
+    const pointers: UpstreamArtifactPointer[] = [];
+    for (const edge of incoming) {
+      const upstream = db
+        .select()
+        .from(orchestrationTasks)
+        .where(eq(orchestrationTasks.id, edge.fromTaskId))
+        .get();
+      if (upstream === undefined) {
+        continue;
+      }
+      const artifact =
+        upstream.resultArtifactId === null ? null : artifactById(upstream.resultArtifactId);
+      pointers.push({
+        changedFiles: artifact === null ? [] : parseStringArray(artifact.changedFilesJson),
+        key: upstream.key,
+        outputJson: artifact?.outputJson ?? null,
+        summary: artifact?.summary ?? upstream.description,
+      });
+    }
+    return pointers;
+  };
+
+  const artifactById = (artifactId: string): OrchestrationArtifactRow | null => {
+    const row = db
+      .select()
+      .from(orchestrationArtifacts)
+      .where(eq(orchestrationArtifacts.id, artifactId))
+      .get();
+    return row ?? null;
+  };
+
+  /** Inserts (or refreshes) the child `workspaces` row a worker turn runs in. */
+  const createWorkerWorkspace = (input: {
+    readonly branch: string;
+    readonly context: DagMissionContext;
+    readonly harnessId: string | null;
+    readonly status: "in_progress" | "done";
+    readonly task: OrchestrationTaskRow;
+    readonly workerWorkspaceId: string;
+    readonly worktreePath: string;
+  }): void => {
+    const now = nowIso();
+    const existing = db
+      .select({ id: workspaces.id })
+      .from(workspaces)
+      .where(eq(workspaces.id, input.workerWorkspaceId))
+      .get();
+    if (existing !== undefined) {
+      db.update(workspaces)
+        .set({
+          branch: input.branch,
+          status: input.status,
+          updatedAt: now,
+          worktreePath: input.worktreePath,
+        })
+        .where(eq(workspaces.id, input.workerWorkspaceId))
+        .run();
+      return;
+    }
+    db.insert(workspaces)
+      .values({
+        baseBranch: input.context.missionBranch,
+        branch: input.branch,
+        createdAt: now,
+        goal: input.task.title,
+        harnessId: input.harnessId,
+        id: input.workerWorkspaceId,
+        kind: "worker",
+        name: `${input.task.title} · ${input.task.key}`,
+        orchestrationTaskId: input.task.id,
+        overridesProfile: 1,
+        parentWorkspaceId: input.context.missionId,
+        phase: "build",
+        projectId: input.context.projectId,
+        status: input.status,
+        updatedAt: now,
+        worktreePath: input.worktreePath,
+      })
+      .run();
+  };
+
+  const dropWorkerWorktree = (
+    context: DagMissionContext,
+    attempt: OrchestrationAttemptRow,
+  ): void => {
+    removeWorkerWorktree({
+      projectRoot: context.projectRoot,
+      workerBranch: attempt.branch,
+      workerWorktreePath: attempt.worktreePath,
+    });
+  };
+
+  const taskKeyExists = (runId: string, key: string): boolean =>
+    db
+      .select({ id: orchestrationTasks.id })
+      .from(orchestrationTasks)
+      .where(and(eq(orchestrationTasks.runId, runId), eq(orchestrationTasks.key, key)))
+      .get() !== undefined;
+
+  const mergeLock = (missionWorkspaceId: string): Semaphore.Semaphore => {
+    const existing = mergeLocks.get(missionWorkspaceId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const created = Semaphore.makeUnsafe(1);
+    mergeLocks.set(missionWorkspaceId, created);
+    return created;
+  };
+
+  const allNonVerifyTasksCompleted = (runId: string): boolean => {
+    const rows = db
+      .select({ status: orchestrationTasks.status })
+      .from(orchestrationTasks)
+      .where(and(eq(orchestrationTasks.runId, runId), ne(orchestrationTasks.role, VERIFY_ROLE)))
+      .all();
+    return rows.length > 0 && rows.every((row) => row.status === "completed");
+  };
+
+  const setRunStatus = (runId: string, status: OrchestrationRunStatus): void => {
+    db.update(orchestrationRuns)
+      .set({
+        ...(status === "completed" ? { completedAt: nowIso() } : {}),
+        status,
+      })
+      .where(eq(orchestrationRuns.id, runId))
+      .run();
+  };
+
+  const setTaskStatus = (taskId: string, status: OrchestrationTaskStatus): void => {
+    db.update(orchestrationTasks)
+      .set({ status, updatedAt: nowIso() })
+      .where(eq(orchestrationTasks.id, taskId))
+      .run();
+  };
+
+  /** `starting` becomes `running` once the worker's ACP turn is dispatched. */
+  const markAttemptRunning = (attemptId: string): void => {
+    db.update(orchestrationAttempts)
+      .set({ status: "running" })
+      .where(eq(orchestrationAttempts.id, attemptId))
+      .run();
+  };
+
+  /** Mirrors a finished attempt's outcome onto its child `workspaces` row. */
+  const setWorkerWorkspaceStatus = (
+    workerWorkspaceId: string,
+    status: "done" | "archived",
+  ): void => {
+    db.update(workspaces)
+      .set({ status, updatedAt: nowIso() })
+      .where(eq(workspaces.id, workerWorkspaceId))
+      .run();
+  };
+
+  const nextAttemptNumber = (taskId: string): number =>
+    db
+      .select({ id: orchestrationAttempts.id })
+      .from(orchestrationAttempts)
+      .where(eq(orchestrationAttempts.taskId, taskId))
+      .all().length + 1;
+
+  const latestAttemptForWorker = (workerWorkspaceId: string): OrchestrationAttemptRow | null => {
+    const row = db
+      .select()
+      .from(orchestrationAttempts)
+      .where(eq(orchestrationAttempts.workerWorkspaceId, workerWorkspaceId))
+      .orderBy(desc(orchestrationAttempts.attemptNumber))
+      .get();
+    return row ?? null;
+  };
+
+  const latestAttemptForTask = (taskId: string): OrchestrationAttemptRow | null => {
+    const row = db
+      .select()
+      .from(orchestrationAttempts)
+      .where(eq(orchestrationAttempts.taskId, taskId))
+      .orderBy(desc(orchestrationAttempts.attemptNumber))
+      .get();
+    return row ?? null;
+  };
+
+  const activeAttemptForWorker = (workerWorkspaceId: string): OrchestrationAttemptRow | null => {
+    const row = db
+      .select()
+      .from(orchestrationAttempts)
+      .where(
+        and(
+          eq(orchestrationAttempts.workerWorkspaceId, workerWorkspaceId),
+          inArray(orchestrationAttempts.status, [...SLOT_HOLDING_ATTEMPT_STATUSES]),
+        ),
+      )
+      .orderBy(desc(orchestrationAttempts.attemptNumber))
+      .get();
+    return row ?? null;
+  };
+
+  const cancellableAttemptForTask = (taskId: string): OrchestrationAttemptRow | null => {
+    const row = db
+      .select()
+      .from(orchestrationAttempts)
+      .where(eq(orchestrationAttempts.taskId, taskId))
+      .orderBy(desc(orchestrationAttempts.attemptNumber))
+      .get();
+    if (row === undefined) {
+      return null;
+    }
+    return CANCELLABLE_ATTEMPT_STATUSES.includes(row.status) ? row : null;
+  };
+
+  const downstreamTasks = (runId: string, taskId: string): readonly OrchestrationTaskRow[] => {
+    const seen = new Set<string>();
+    const queue = [taskId];
+    const collected: OrchestrationTaskRow[] = [];
+    while (queue.length > 0) {
+      const current = queue.shift();
+      if (current === undefined) {
+        continue;
+      }
+      const edges = db
+        .select()
+        .from(orchestrationTaskEdges)
+        .where(
+          and(
+            eq(orchestrationTaskEdges.runId, runId),
+            eq(orchestrationTaskEdges.fromTaskId, current),
+          ),
+        )
+        .all();
+      for (const edge of edges) {
+        if (seen.has(edge.toTaskId)) {
+          continue;
+        }
+        seen.add(edge.toTaskId);
+        const downstream = db
+          .select()
+          .from(orchestrationTasks)
+          .where(eq(orchestrationTasks.id, edge.toTaskId))
+          .get();
+        if (downstream !== undefined) {
+          collected.push(downstream);
+          queue.push(downstream.id);
+        }
+      }
+    }
+    return collected;
+  };
+
+  /** Resolves a task by row id or by its stable graph key inside one Mission. */
+  const resolveTask = (
+    missionWorkspaceId: string,
+    taskIdOrKey: string,
+  ): OrchestrationTaskRow | null => {
+    const run = db
+      .select()
+      .from(orchestrationRuns)
+      .where(eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId))
+      .orderBy(desc(orchestrationRuns.createdAt))
+      .get();
+    if (run === undefined) {
+      return null;
+    }
+    const byId = db
+      .select()
+      .from(orchestrationTasks)
+      .where(and(eq(orchestrationTasks.runId, run.id), eq(orchestrationTasks.id, taskIdOrKey)))
+      .get();
+    if (byId !== undefined) {
+      return byId;
+    }
+    const byKey = db
+      .select()
+      .from(orchestrationTasks)
+      .where(and(eq(orchestrationTasks.runId, run.id), eq(orchestrationTasks.key, taskIdOrKey)))
+      .orderBy(asc(orchestrationTasks.createdAt))
+      .get();
+    return byKey ?? null;
+  };
+
+  const requireRun = (runId: string): OrchestrationRunRow => {
+    const row = db.select().from(orchestrationRuns).where(eq(orchestrationRuns.id, runId)).get();
+    if (row === undefined) {
+      throw new Error(`orchestration run not found: ${runId}`);
+    }
+    return row;
+  };
+
+  const requireTask = (taskId: string): OrchestrationTaskRow => {
+    const row = db.select().from(orchestrationTasks).where(eq(orchestrationTasks.id, taskId)).get();
+    if (row === undefined) {
+      throw new Error(`orchestration task not found: ${taskId}`);
+    }
+    return row;
+  };
+
+  const revParse = (cwd: string, ref: string): string | null => {
+    const result = runGit(cwd, ["rev-parse", ref]);
+    return result.ok ? result.stdout.trim() : null;
+  };
+
+  return {
+    handleCompleteTask,
+    handleManageTask,
+    handleMessageLeader,
+    handleMessageWorker,
+    handleWorkerTurnEndedWithoutCompletion,
+    isWorkerWorkspace,
+    recoverActiveRunsOnStartup,
+    scheduleReadyTasks,
+    snapshotForMission,
+    startDagRun,
+  };
+};

@@ -1,0 +1,764 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { Effect, Exit, Scope } from "effect";
+import { describe, expect, it } from "vite-plus/test";
+
+import { openDb } from "../../db/db.ts";
+import type { OpenedDb } from "../../db/db.ts";
+import type { ProjectWithWorkspacesDto, WorkspaceRowDto } from "../../protocol.ts";
+import { startRuntime } from "../../runtime.ts";
+import type { RuntimeHandle } from "../../runtime.ts";
+import { createMissionWorktree } from "../../worktree/worktree-manager.ts";
+import type { TaskEdgeInput, TaskSpecInput } from "../dag-graph.ts";
+import {
+  buildDbOrchestrationSnapshot,
+  createDagScheduler,
+  DEFAULT_MAX_CONCURRENT,
+  validateDagSpec,
+  validateTaskOutput,
+} from "../dag-scheduler.ts";
+import type { DagMissionContext, DagScheduler } from "../dag-scheduler.ts";
+import type {
+  OrchestrationAttemptRow,
+  OrchestrationRunSnapshot,
+  OrchestrationTaskRow,
+} from "../orchestration-store.ts";
+import { OrchestrationStore } from "../orchestration-store.ts";
+
+const HARNESS_SCRIPT_PATH = path.resolve(import.meta.dirname, "../../harness/mock-acp-harness.ts");
+const AUTH = { authorization: "Bearer test-token" };
+
+const git = (cwd: string, args: readonly string[]): string =>
+  execFileSync("git", [...args], { cwd, encoding: "utf-8" });
+
+const makeTempDir = (prefix: string): string =>
+  fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+
+/**
+ * A temp project repo: one commit, `node_modules` gitignored and present, so
+ * worker worktree creation has a HEAD and a dependency cache to symlink.
+ */
+const makeProjectRepo = (dir: string): string => {
+  const root = path.join(dir, "repo");
+  fs.mkdirSync(root);
+  git(root, ["init", "-q", "-b", "main"]);
+  git(root, ["config", "user.email", "test@example.com"]);
+  git(root, ["config", "user.name", "Test"]);
+  fs.writeFileSync(path.join(root, ".gitignore"), "node_modules\n");
+  fs.writeFileSync(path.join(root, "README.md"), "root\n");
+  fs.mkdirSync(path.join(root, "node_modules", "left-pad"), {
+    recursive: true,
+  });
+  fs.writeFileSync(
+    path.join(root, "node_modules", "left-pad", "index.js"),
+    "module.exports = 1;\n",
+  );
+  git(root, ["add", "."]);
+  git(root, ["commit", "-q", "-m", "init"]);
+  return root;
+};
+
+interface DagSandbox {
+  readonly opened: OpenedDb;
+  readonly store: OrchestrationStore;
+  readonly scheduler: DagScheduler;
+  readonly context: DagMissionContext;
+  readonly calls: {
+    readonly broadcasts: string[];
+    readonly cancelled: string[];
+    readonly released: string[];
+    readonly reviews: string[];
+    readonly started: {
+      missionWorkspaceId: string;
+      prompt: string;
+      workerWorkspaceId: string;
+    }[];
+    readonly steered: { message: string; workerWorkspaceId: string }[];
+    readonly wakeLeader: { missionWorkspaceId: string; prompt: string }[];
+  };
+  readonly snapshot: () => OrchestrationRunSnapshot | null;
+  readonly dispose: () => void;
+}
+
+/**
+ * A real temp git repo + mission worktree, the shared SQLite file, and a
+ * `DagScheduler` whose harness callbacks are recorded instead of spawning ACP
+ * workers. Everything else (worktree allocation, merges, DB writes) is real.
+ */
+const makeDagSandbox = (prefix: string): DagSandbox => {
+  const dir = makeTempDir(prefix);
+  const root = makeProjectRepo(dir);
+  const created = createMissionWorktree({
+    baseBranch: "main",
+    missionName: "Dag Mission",
+    projectId: "proj",
+    projectRootPath: root,
+    takenBranches: [],
+    takenSlugs: [],
+    worktreesRoot: path.join(dir, "worktrees"),
+  });
+  if (!created.ok) {
+    throw new Error(`mission worktree failed: ${created.message}`);
+  }
+
+  const opened = openDb(path.join(dir, "history.db"));
+  const now = new Date().toISOString();
+  const missionId = "proj:dag-mission";
+  opened.sqlite
+    .prepare(
+      `INSERT INTO projects (id, name, root_path, default_branch, created_at, updated_at)
+       VALUES (?, ?, ?, 'main', ?, ?)`,
+    )
+    .run("proj", "Dag Project", root, now, now);
+  opened.sqlite
+    .prepare(
+      `INSERT INTO workspaces
+         (id, project_id, kind, name, branch, base_branch, worktree_path, status, phase,
+          workflow, goal, harness_id, overrides_profile, review_round, created_at, updated_at)
+       VALUES (?, 'proj', 'mission', 'Dag Mission', ?, 'main', ?, 'in_progress', 'build',
+               'full', 'Ship the DAG', 'vibe-acp', 0, 0, ?, ?)`,
+    )
+    .run(missionId, created.branch, created.worktreePath, now, now);
+
+  const store = new OrchestrationStore(opened);
+  const context: DagMissionContext = {
+    missionBranch: created.branch,
+    missionId,
+    missionWorktreePath: created.worktreePath,
+    projectId: "proj",
+    projectRoot: root,
+  };
+  const calls: DagSandbox["calls"] = {
+    broadcasts: [],
+    cancelled: [],
+    released: [],
+    reviews: [],
+    started: [],
+    steered: [],
+    wakeLeader: [],
+  };
+  const scheduler = createDagScheduler({
+    callbacks: {
+      broadcastOrchestration: (missionWorkspaceId) =>
+        Effect.sync(() => {
+          calls.broadcasts.push(missionWorkspaceId);
+        }),
+      cancelWorkerTurn: (workerWorkspaceId) =>
+        Effect.sync(() => {
+          calls.cancelled.push(workerWorkspaceId);
+        }),
+      missionContext: (missionWorkspaceId) =>
+        Effect.succeed(missionWorkspaceId === missionId ? context : null),
+      releaseWorkerWorkspace: (workerWorkspaceId) =>
+        Effect.sync(() => {
+          calls.released.push(workerWorkspaceId);
+        }),
+      requestReview: (missionWorkspaceId) =>
+        Effect.sync(() => {
+          calls.reviews.push(missionWorkspaceId);
+        }),
+      startWorkerTurn: (workerWorkspaceId, prompt, missionWorkspaceId) =>
+        Effect.sync(() => {
+          calls.started.push({ missionWorkspaceId, prompt, workerWorkspaceId });
+        }),
+      steerWorkerTurn: (workerWorkspaceId, message) =>
+        Effect.sync(() => {
+          calls.steered.push({ message, workerWorkspaceId });
+        }),
+      wakeLeader: (missionWorkspaceId, prompt) =>
+        Effect.sync(() => {
+          calls.wakeLeader.push({ missionWorkspaceId, prompt });
+        }),
+    },
+    db: opened.db,
+    store,
+  });
+
+  return {
+    calls,
+    context,
+    dispose: () => {
+      opened.sqlite.close();
+    },
+    opened,
+    scheduler,
+    snapshot: () => scheduler.snapshotForMission(missionId),
+    store,
+  };
+};
+
+const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect);
+
+const taskByKey = (sandbox: DagSandbox, key: string): OrchestrationTaskRow => {
+  const snapshot = sandbox.snapshot();
+  const task = snapshot?.tasks.find((candidate) => candidate.key === key);
+  if (task === undefined) {
+    throw new Error(`task ${key} missing from the run`);
+  }
+  return task;
+};
+
+const attemptsFor = (sandbox: DagSandbox, taskId: string): readonly OrchestrationAttemptRow[] =>
+  [...(sandbox.snapshot()?.attempts ?? [])]
+    .filter((attempt) => attempt.taskId === taskId)
+    .sort((left, right) => left.attemptNumber - right.attemptNumber);
+
+const workerWorkspaceIdOf = (sandbox: DagSandbox, key: string): string => {
+  const attempts = attemptsFor(sandbox, taskByKey(sandbox, key).id);
+  const latest = attempts.at(-1);
+  if (latest === undefined) {
+    throw new Error(`task ${key} has no attempt`);
+  }
+  return latest.workerWorkspaceId;
+};
+
+const writeAndComplete = (
+  sandbox: DagSandbox,
+  input: {
+    readonly fileName: string;
+    readonly key: string;
+    readonly summary: string;
+  },
+): Promise<{ readonly detail: string }> =>
+  Effect.gen(function* writeAndComplete() {
+    const workerWorkspaceId = workerWorkspaceIdOf(sandbox, input.key);
+    const attempts = attemptsFor(sandbox, taskByKey(sandbox, input.key).id);
+    const worktreePath = attempts.at(-1)?.worktreePath ?? "";
+    fs.writeFileSync(
+      path.join(worktreePath, input.fileName),
+      `export const ${input.key} = true;\n`,
+    );
+    return yield* sandbox.scheduler.handleCompleteTask({
+      summary: input.summary,
+      workerWorkspaceId,
+    });
+  }).pipe(Effect.runPromise);
+
+const missionFileExists = (sandbox: DagSandbox, fileName: string): boolean =>
+  fs.existsSync(path.join(sandbox.context.missionWorktreePath, fileName));
+
+const DIAMOND: readonly TaskSpecInput[] = [
+  {
+    description: "Create alpha.ts",
+    key: "a",
+    ownedPaths: ["alpha.ts"],
+    title: "Alpha",
+  },
+  {
+    description: "Create beta.ts",
+    key: "b",
+    ownedPaths: ["beta.ts"],
+    title: "Beta",
+  },
+  {
+    description: "Wire gamma.ts onto alpha/beta",
+    key: "c",
+    ownedPaths: ["gamma.ts"],
+    title: "Gamma",
+  },
+];
+
+const DIAMOND_EDGES: readonly TaskEdgeInput[] = [
+  { fromKey: "a", kind: "depends_on", toKey: "c" },
+  { fromKey: "b", kind: "depends_on", toKey: "c" },
+];
+
+describe("DAG spec validation", () => {
+  it("rejects a cycle with the exact trace and accepts a diamond", () => {
+    const cyclic = validateDagSpec(
+      [
+        { description: "one", key: "a", title: "A" },
+        { description: "two", key: "b", title: "B" },
+      ],
+      [
+        { fromKey: "a", toKey: "b" },
+        { fromKey: "b", toKey: "a" },
+      ],
+    );
+    expect(cyclic.ok).toBe(false);
+    expect(cyclic.ok === false ? cyclic.message : "").toContain("Cycle detected: a -> b -> a");
+
+    const unknownKey = validateDagSpec(
+      [{ description: "one", key: "a", title: "A" }],
+      [{ fromKey: "a", toKey: "ghost" }],
+    );
+    expect(unknownKey.ok).toBe(false);
+    expect(unknownKey.ok === false ? unknownKey.message : "").toContain("Unknown edge target key");
+
+    const diamond = validateDagSpec(DIAMOND, DIAMOND_EDGES);
+    expect(diamond.ok).toBe(true);
+    expect(diamond.ok ? diamond.tasks.map((task) => task.key) : []).toStrictEqual(["a", "b", "c"]);
+    expect(diamond.ok ? diamond.edges : []).toHaveLength(2);
+  });
+
+  it("checks complete_task output against the task outputSchemaJson", () => {
+    const task: OrchestrationTaskRow = {
+      createdAt: new Date().toISOString(),
+      description: "d",
+      failureCount: 0,
+      harnessId: null,
+      id: "t1",
+      key: "a",
+      maxRetries: 2,
+      outputSchemaJson: JSON.stringify({
+        properties: { files: { type: "array" }, ok: { type: "boolean" } },
+        required: ["ok"],
+        type: "object",
+      }),
+      ownedPathsJson: "[]",
+      resultArtifactId: null,
+      role: "worker",
+      runId: "r1",
+      status: "running",
+      title: "A",
+      updatedAt: new Date().toISOString(),
+    };
+    expect(validateTaskOutput(task, undefined)).toContain("requires outputJson");
+    expect(validateTaskOutput(task, {})).toContain("missing required key(s)");
+    expect(validateTaskOutput(task, { ok: "yes" })).toContain("outputJson.ok");
+    expect(validateTaskOutput(task, { ok: true, files: ["a.ts"] })).toBeNull();
+    expect(validateTaskOutput({ ...task, outputSchemaJson: null }, undefined)).toBeNull();
+  });
+});
+
+describe("DagScheduler parallel dag run", () => {
+  it("spawns parallel workers, merges branches, promotes the join, and requests review", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-parallel-");
+    try {
+      const runRow = await run(
+        sandbox.scheduler.startDagRun({
+          edges: DIAMOND_EDGES,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: DIAMOND,
+        }),
+      );
+      expect(runRow.mode).toBe("dag");
+      expect(runRow.maxConcurrent).toBe(DEFAULT_MAX_CONCURRENT);
+      expect(runRow.baseCommitSha).toMatch(/^[0-9a-f]{40}$/u);
+
+      // Wave 0: both roots run at once, each in its own child worktree.
+      expect(sandbox.calls.started).toHaveLength(2);
+      const started = [...sandbox.calls.started].sort((left, right) =>
+        left.workerWorkspaceId.localeCompare(right.workerWorkspaceId),
+      );
+      const workersDir = path.join(sandbox.context.projectRoot, ".sakti-worktrees", "workers");
+      const worktrees = fs.readdirSync(workersDir);
+      expect(worktrees).toHaveLength(2);
+      const worktreePaths = new Set(
+        attemptsFor(sandbox, taskByKey(sandbox, "a").id)
+          .concat(attemptsFor(sandbox, taskByKey(sandbox, "b").id))
+          .map((attempt) => attempt.worktreePath),
+      );
+      expect(worktreePaths.size).toBe(2);
+      for (const attempt of sandbox.snapshot()?.attempts ?? []) {
+        expect(fs.existsSync(attempt.worktreePath)).toBe(true);
+        expect(attempt.branch.startsWith("sakti/w/")).toBe(true);
+        expect(attempt.status).toBe("running");
+      }
+      expect(started[0]?.prompt).toContain("Orchestration task");
+      expect(started[0]?.prompt).toContain("message_leader");
+      expect(started[0]?.prompt).toContain("complete_task");
+
+      // Worker workspaces are real `kind: "worker"` children of the Mission.
+      const workerRows = sandbox.opened.sqlite
+        .prepare(
+          `SELECT id, kind, parent_workspace_id, orchestration_task_id, phase, status, worktree_path
+           FROM workspaces WHERE kind = 'worker' ORDER BY id`,
+        )
+        .all() as {
+        id: string;
+        kind: string;
+        orchestration_task_id: string;
+        parent_workspace_id: string;
+        phase: string;
+        status: string;
+        worktree_path: string;
+      }[];
+      expect(workerRows).toHaveLength(2);
+      for (const row of workerRows) {
+        expect(row.parent_workspace_id).toBe(sandbox.context.missionId);
+        expect(row.phase).toBe("build");
+        expect(row.status).toBe("in_progress");
+        expect(row.worktree_path.length).toBeGreaterThan(0);
+      }
+      expect(workerRows.map((row) => row.id).sort()).toStrictEqual(
+        started.map((call) => call.workerWorkspaceId).sort(),
+      );
+
+      // Complete alpha: merged into the Mission branch, worktree dropped, the
+      // join task stays blocked on beta.
+      const alpha = await writeAndComplete(sandbox, {
+        fileName: "alpha.ts",
+        key: "a",
+        summary: "alpha shipped",
+      });
+      expect(alpha.detail).toContain("merged");
+      const alphaAttempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      expect(alphaAttempt?.status).toBe("completed");
+      expect(missionFileExists(sandbox, "alpha.ts")).toBe(true);
+      expect(fs.existsSync(alphaAttempt?.worktreePath ?? "")).toBe(false);
+      expect(taskByKey(sandbox, "a").status).toBe("completed");
+      expect(taskByKey(sandbox, "c").status).toBe("pending");
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(sandbox.calls.reviews).toEqual([]);
+
+      // Complete beta: gamma unblocks and starts with both upstream pointers.
+      await writeAndComplete(sandbox, {
+        fileName: "beta.ts",
+        key: "b",
+        summary: "beta shipped",
+      });
+      expect(missionFileExists(sandbox, "beta.ts")).toBe(true);
+      expect(taskByKey(sandbox, "c").status).toBe("running");
+      expect(sandbox.calls.started).toHaveLength(3);
+      const joinPrompt = sandbox.calls.started[2]?.prompt ?? "";
+      expect(joinPrompt).toContain("Upstream results you build on");
+      expect(joinPrompt).toContain("alpha shipped");
+      expect(joinPrompt).toContain("beta shipped");
+      expect(joinPrompt).toContain("alpha.ts");
+
+      // Complete gamma: the run is done and the Mission moves to review.
+      await writeAndComplete(sandbox, {
+        fileName: "gamma.ts",
+        key: "c",
+        summary: "gamma wired",
+      });
+      expect(sandbox.snapshot()?.run.status).toBe("completed");
+      expect(sandbox.snapshot()?.run.completedAt).not.toBeNull();
+      expect(sandbox.calls.reviews).toEqual([sandbox.context.missionId]);
+      expect(missionFileExists(sandbox, "gamma.ts")).toBe(true);
+
+      // The Mission branch really holds three `--no-ff` merges on top of init.
+      const mergeCommits = git(sandbox.context.missionWorktreePath, [
+        "rev-list",
+        "--count",
+        "main..HEAD",
+      ]);
+      expect(Number(mergeCommits.trim())).toBeGreaterThanOrEqual(3);
+
+      const projection = buildDbOrchestrationSnapshot(
+        sandbox.snapshot() as OrchestrationRunSnapshot,
+        {
+          approval: null,
+          branch: sandbox.context.missionBranch,
+          goal: "Ship the DAG",
+          id: sandbox.context.missionId,
+          phase: "review",
+          reviewRound: 0,
+          specSummary: null,
+          status: "in_review",
+        },
+      );
+      expect(projection.mode).toBe("dag");
+      expect(projection.phase).toBe("verify");
+      expect(projection.nodes).toHaveLength(3);
+      expect(projection.nodes.every((node) => node.status === "done")).toBe(true);
+      expect(projection.nodes.every((node) => node.health === "healthy")).toBe(true);
+      expect(projection.edges).toHaveLength(2);
+      expect(projection.edges.every((edge) => edge.state === "done")).toBe(true);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("DagScheduler worker parking", () => {
+  it("parks a question, frees its slot, and resumes the worker on reply", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-park-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          maxConcurrent: 1,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { description: "Create alpha.ts", key: "a", title: "Alpha" },
+            { description: "Create beta.ts", key: "b", title: "Beta" },
+          ],
+        }),
+      );
+      expect(sandbox.calls.started).toHaveLength(1);
+      const alphaWorkspaceId = sandbox.calls.started[0]?.workerWorkspaceId ?? "";
+      expect(sandbox.store.countRunningAttempts(sandbox.snapshot()?.run.id ?? "")).toBe(1);
+
+      // `message_leader({ kind: "question" })` parks the attempt and frees the
+      // single concurrency slot, so beta starts while alpha waits.
+      const parked = await run(
+        sandbox.scheduler.handleMessageLeader({
+          kind: "question",
+          message: "Should alpha export a factory or a constant?",
+          workerWorkspaceId: alphaWorkspaceId,
+        }),
+      );
+      expect(parked.taskStatus).toBe("parked");
+      expect(taskByKey(sandbox, "a").status).toBe("parked");
+      // Only beta holds a slot now: the parked attempt stopped counting, which
+      // is what let the second root start under `maxConcurrent: 1`.
+      expect(sandbox.store.countRunningAttempts(sandbox.snapshot()?.run.id ?? "")).toBe(1);
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)[0]?.status).toBe("parked");
+      expect(sandbox.calls.wakeLeader).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain("factory or a constant");
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(taskByKey(sandbox, "b").status).toBe("running");
+      const questionMessages = (sandbox.snapshot()?.messages ?? []).filter(
+        (message) => message.kind === "question",
+      );
+      expect(questionMessages).toHaveLength(1);
+      expect(questionMessages[0]?.sender).toBe("worker");
+
+      // `message_worker({ mode: "reply" })` resumes the parked worker in place.
+      const resumed = await run(
+        sandbox.scheduler.handleMessageWorker({
+          message: "Use a factory.",
+          missionId: sandbox.context.missionId,
+          mode: "reply",
+          taskId: "a",
+        }),
+      );
+      expect(resumed.taskStatus).toBe("running");
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(sandbox.calls.started).toHaveLength(3);
+      expect(sandbox.calls.started[2]?.workerWorkspaceId).toBe(alphaWorkspaceId);
+      expect(sandbox.calls.started[2]?.prompt).toContain("Use a factory.");
+      expect(sandbox.store.countRunningAttempts(sandbox.snapshot()?.run.id ?? "")).toBe(2);
+      const replyMessages = (sandbox.snapshot()?.messages ?? []).filter(
+        (message) => message.kind === "reply",
+      );
+      expect(replyMessages).toHaveLength(1);
+      expect(replyMessages[0]?.body).toBe("Use a factory.");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("DagScheduler turn-stop circuit breaker", () => {
+  it("retries a worker that ends its turn without reporting and breaks after three strikes", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-strikes-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          maxConcurrent: 1,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            {
+              description: "Create alpha.ts",
+              key: "a",
+              maxRetries: 3,
+              title: "Alpha",
+            },
+          ],
+        }),
+      );
+      const task = taskByKey(sandbox, "a");
+      expect(sandbox.calls.started).toHaveLength(1);
+      expect(task.status).toBe("running");
+
+      // Strike 1 and 2: the attempt fails, the task returns to `ready`, and a
+      // fresh attempt is spawned in a new worktree.
+      for (const expectedAttempts of [2, 3]) {
+        const workerWorkspaceId = workerWorkspaceIdOf(sandbox, "a");
+        await run(
+          sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(
+            workerWorkspaceId,
+            "turn ended without reporting",
+          ),
+        );
+        expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(expectedAttempts);
+        expect(sandbox.calls.started).toHaveLength(expectedAttempts);
+        expect(taskByKey(sandbox, "a").status).toBe("running");
+        expect(sandbox.calls.released).toContain(workerWorkspaceId);
+      }
+      expect(sandbox.calls.wakeLeader).toHaveLength(0);
+
+      // Strike 3 trips the circuit breaker: the task is failed and the Leader
+      // is woken with the failure context instead of another spawn.
+      const lastWorkerWorkspaceId = workerWorkspaceIdOf(sandbox, "a");
+      await run(sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(lastWorkerWorkspaceId));
+      const failingAttempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      expect(failingAttempt?.status).toBe("circuit_broken");
+      expect(failingAttempt?.failedStage).toBe("execution");
+      expect(failingAttempt?.liveness).toBe("exited");
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(taskByKey(sandbox, "a").failureCount).toBe(3);
+      expect(sandbox.calls.started).toHaveLength(3);
+      expect(sandbox.calls.wakeLeader).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain("Orchestration needs a decision");
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain("manage_task");
+
+      // A settled/parked/completed attempt is a no-op for the heuristic.
+      await run(sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(lastWorkerWorkspaceId));
+      expect(sandbox.calls.wakeLeader).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("ChatHub dag approval", () => {
+  const mcpPost = async (
+    httpUrl: string,
+    workspaceId: string,
+    body: unknown,
+  ): Promise<{
+    frame?: { result?: { content?: { text: string }[]; isError?: boolean } };
+    status: number;
+  }> => {
+    const response = await fetch(`${httpUrl}/mcp`, {
+      body: JSON.stringify(body),
+      headers: {
+        "content-type": "application/json",
+        "x-sakti-token": "test-token",
+        "x-sakti-workspace-id": workspaceId,
+      },
+      method: "POST",
+    });
+    const text = await response.text();
+    return {
+      frame: text.length === 0 ? undefined : JSON.parse(text),
+      status: response.status,
+    };
+  };
+
+  const mcpCall = async (
+    httpUrl: string,
+    workspaceId: string,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{ isError: boolean; text: string }> => {
+    const { frame } = await mcpPost(httpUrl, workspaceId, {
+      id: 7,
+      jsonrpc: "2.0",
+      method: "tools/call",
+      params: { arguments: args, name },
+    });
+    const content = frame?.result?.content ?? [];
+    return {
+      isError: frame?.result?.isError === true,
+      text: content.map((part) => part.text).join("\n"),
+    };
+  };
+
+  const postAction = async (
+    httpUrl: string,
+    workspaceId: string,
+    route: string,
+    body?: unknown,
+  ): Promise<{ body: unknown; status: number }> => {
+    const response = await fetch(
+      `${httpUrl}/workspaces/${encodeURIComponent(workspaceId)}/${route}`,
+      {
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        headers: body === undefined ? AUTH : { ...AUTH, "content-type": "application/json" },
+        method: "POST",
+      },
+    );
+    const text = await response.text();
+    return {
+      body: text.length === 0 ? null : JSON.parse(text),
+      status: response.status,
+    };
+  };
+
+  const readMission = async (httpUrl: string, workspaceId: string): Promise<WorkspaceRowDto> => {
+    const response = await fetch(
+      `${httpUrl}/workspaces/${encodeURIComponent(workspaceId)}/mission`,
+      { headers: AUTH },
+    );
+    const body = (await response.json()) as { mission: WorkspaceRowDto };
+    return body.mission;
+  };
+
+  it("rejects a cyclic DAG over /mcp, persists a diamond, and keeps mode max at 400", async () => {
+    const dir = makeTempDir("sakti-dag-chat-hub-");
+    const scope = Effect.runSync(Scope.make());
+    const runtime: RuntimeHandle = await Effect.runPromise(
+      startRuntime({
+        dbPath: path.join(dir, "history.sqlite3"),
+        harnessScriptPath: HARNESS_SCRIPT_PATH,
+        token: "test-token",
+      }).pipe(Scope.provide(scope)),
+    );
+    try {
+      const root = makeProjectRepo(dir);
+      const registered = await fetch(`${runtime.httpUrl}/projects`, {
+        body: JSON.stringify({ rootPath: root }),
+        headers: { "content-type": "application/json", ...AUTH },
+        method: "POST",
+      });
+      const project = ((await registered.json()) as { project: ProjectWithWorkspacesDto }).project;
+      const planId = `${project.id}:plan`;
+
+      await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Fan the DAG out",
+        name: "Dag Fanout",
+      });
+      const approved = await postAction(runtime.httpUrl, planId, "approve-mission");
+      expect(approved.status).toBe(200);
+      const missionId = (approved.body as { mission: WorkspaceRowDto }).mission.id;
+
+      // A cycle is rejected while the Mission is still specifying.
+      const cyclic = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        specSummary: "Plan the fanout.",
+        tasks: [
+          { description: "one", key: "a", title: "A" },
+          { description: "two", key: "b", title: "B" },
+        ],
+        edges: [
+          { fromKey: "a", toKey: "b" },
+          { fromKey: "b", toKey: "a" },
+        ],
+        to: "build",
+      });
+      expect(cyclic.isError).toBe(true);
+      expect(cyclic.text).toContain("Cycle detected");
+      const afterCycle = await readMission(runtime.httpUrl, missionId);
+      expect(afterCycle.pendingApproval).toBeNull();
+
+      // An unknown edge key is rejected the same way.
+      const unknownKey = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        specSummary: "Plan the fanout.",
+        tasks: [{ description: "one", key: "a", title: "A" }],
+        edges: [{ fromKey: "a", toKey: "ghost" }],
+        to: "build",
+      });
+      expect(unknownKey.isError).toBe(true);
+      expect(unknownKey.text).toContain("Unknown edge target key");
+
+      // A valid diamond is accepted and persisted on the Approve to Build gate.
+      const diamond = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        specSummary: "Plan the fanout.",
+        tasks: DIAMOND,
+        edges: DIAMOND_EDGES,
+        to: "build",
+      });
+      expect(diamond.isError).toBe(false);
+      const gated = await readMission(runtime.httpUrl, missionId);
+      expect(gated.pendingApproval).toMatchObject({
+        kind: "approve_build",
+        recommendedMode: "dag",
+        taskCount: 3,
+      });
+      const tasks =
+        gated.pendingApproval?.kind === "approve_build" ? gated.pendingApproval.tasks : [];
+      expect(tasks?.map((task) => task.key)).toStrictEqual(["a", "b", "c"]);
+
+      // `max` (contract-first) stays a 400 until Slice 4 without consuming the
+      // gate, so `dag` can still be approved afterwards.
+      const maxRejected = await postAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "max",
+      });
+      expect(maxRejected.status).toBe(400);
+      expect(await readMission(runtime.httpUrl, missionId)).toMatchObject({
+        pendingApproval: { kind: "approve_build" },
+      });
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+});

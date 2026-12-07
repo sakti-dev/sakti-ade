@@ -15,6 +15,8 @@ import {
   workspaces,
 } from "../db/schema.ts";
 import { dialectForHarnessId } from "../harness/acp-dialect.ts";
+import type { TaskEdgeInput, TaskSpecInput } from "../orchestration/dag-graph.ts";
+import type { OrchestrationDb } from "../orchestration/orchestration-store.ts";
 import type { RegisteredProviderSpec } from "../harness/harness-contracts.ts";
 import type {
   BlockDto,
@@ -599,6 +601,85 @@ const asOptionalString = (value: unknown): string | undefined =>
 const asOptionalWorkflow = (value: unknown): MissionWorkflow | undefined =>
   value === "full" || value === "hotfix" || value === "onboarding" ? value : undefined;
 
+const asOptionalRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
+
+/** Decodes one persisted `TaskSpecInput` of an Approve to Build DAG spec. */
+const parsePlannedTask = (value: unknown): TaskSpecInput | undefined => {
+  const record = asOptionalRecord(value);
+  if (record === undefined) {
+    return undefined;
+  }
+  const key = asOptionalString(record.key)?.trim();
+  const title = asOptionalString(record.title)?.trim();
+  const description = asOptionalString(record.description);
+  if (key === undefined || key.length === 0 || title === undefined || description === undefined) {
+    return undefined;
+  }
+  const role = record.role;
+  const taskRole =
+    role === "contract" || role === "worker" || role === "wire" || role === "verify"
+      ? role
+      : undefined;
+  return {
+    description,
+    key,
+    title,
+    ...(taskRole === undefined ? {} : { role: taskRole }),
+    ...(Array.isArray(record.ownedPaths)
+      ? {
+          ownedPaths: record.ownedPaths.filter(
+            (path): path is string => typeof path === "string",
+          ),
+        }
+      : {}),
+    ...(typeof record.outputSchemaJson === "string" || record.outputSchemaJson === null
+      ? { outputSchemaJson: record.outputSchemaJson as string | null }
+      : {}),
+    ...(typeof record.maxRetries === "number" ? { maxRetries: record.maxRetries } : {}),
+    ...(typeof record.harnessId === "string" ? { harnessId: record.harnessId } : {}),
+  };
+};
+
+/** Decodes one persisted `TaskEdgeInput` of an Approve to Build DAG spec. */
+const parsePlannedEdge = (value: unknown): TaskEdgeInput | undefined => {
+  const record = asOptionalRecord(value);
+  if (record === undefined) {
+    return undefined;
+  }
+  const fromKey = asOptionalString(record.fromKey)?.trim();
+  const toKey = asOptionalString(record.toKey)?.trim();
+  if (fromKey === undefined || toKey === undefined) {
+    return undefined;
+  }
+  const kind = record.kind;
+  return {
+    fromKey,
+    toKey,
+    ...(kind === "contract_data" ? { kind } : {}),
+  };
+};
+
+const parsePlannedTaskList = (value: unknown): readonly TaskSpecInput[] | undefined => {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const tasks = value.map(parsePlannedTask);
+  return tasks.some((task) => task === undefined)
+    ? undefined
+    : tasks.filter((task): task is TaskSpecInput => task !== undefined);
+};
+
+const parsePlannedEdgeList = (value: unknown): readonly TaskEdgeInput[] | undefined => {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const edges = value.map(parsePlannedEdge);
+  return edges.some((edge) => edge === undefined)
+    ? undefined
+    : edges.filter((edge): edge is TaskEdgeInput => edge !== undefined);
+};
+
 /**
  * Tolerant decode for a stored `plan_progress_updates.payload_json` row; any
  * malformed payload reads `null` so one bad row cannot break Plan dispatch.
@@ -674,14 +755,18 @@ const parseApproveBuildGate = (parsed: Record<string, unknown>): MissionApproval
   const mode = parsed.recommendedMode;
   const recommendedMode = mode === "seq" || mode === "dag" || mode === "max" ? mode : undefined;
   const shortSummary = asOptionalString(parsed.shortSummary);
+  const tasks = parsePlannedTaskList(parsed.tasks);
+  const edges = parsePlannedEdgeList(parsed.edges);
   return {
     branchName: asOptionalString(parsed.branchName) ?? null,
+    ...(edges === undefined ? {} : { edges }),
     kind: "approve_build",
     ...(recommendedMode === undefined ? {} : { recommendedMode }),
     requestedAt: asOptionalString(parsed.requestedAt) ?? "",
     ...(shortSummary === undefined ? {} : { shortSummary }),
     specSummary,
     ...(typeof parsed.taskCount === "number" ? { taskCount: parsed.taskCount } : {}),
+    ...(tasks === undefined ? {} : { tasks }),
   };
 };
 
@@ -1064,6 +1149,12 @@ export class HistoryStore extends Context.Service<
       ids: readonly string[],
       turnId: string,
     ) => Effect.Effect<void, HistoryError>;
+    /**
+     * The Drizzle handle plus raw connection behind this store, handed to the
+     * co-located Phase 2 `OrchestrationStore` so orchestration writes commit on
+     * the same SQLite connection instead of a second one.
+     */
+    readonly orchestrationDb: OrchestrationDb;
     readonly flush: Effect.Effect<void, HistoryError>;
   }
 >()("@sakti/HistoryStore") {
@@ -2417,6 +2508,7 @@ export class HistoryStore extends Context.Service<
           });
 
         return {
+          orchestrationDb: { db, sqlite },
           seedWorkspace,
           createTurn,
           appendStreamingBlock,

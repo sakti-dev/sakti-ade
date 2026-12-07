@@ -53,6 +53,18 @@ import {
   resolvePreToolUseRole,
 } from "../mission/plan-whitelist.ts";
 import { missionSlugFromId } from "../mission/spec-files.ts";
+import {
+  buildDbOrchestrationSnapshot,
+  createDagScheduler,
+  dagFromSpecSummary,
+  validateDagSpec,
+} from "../orchestration/dag-scheduler.ts";
+import type {
+  DagMissionContext,
+  DagScheduler,
+  DagSchedulerCallbacks,
+} from "../orchestration/dag-scheduler.ts";
+import { OrchestrationStore } from "../orchestration/orchestration-store.ts";
 import { branchExists, resolveCurrentBranch } from "../worktree/git.ts";
 import type {
   CreateMissionInput,
@@ -70,6 +82,7 @@ import type {
   AcpToolKind,
   BlockPayload,
   BlockPayloadNotice,
+  ApproveBuildGateDto,
   ApproveMissionGateDto,
   BuildExecutionMode,
   ClientCommand,
@@ -616,6 +629,12 @@ const roleDirectiveForRow = (
       rootPath: project?.rootPath ?? process.cwd(),
       ...(recentProgress === undefined ? {} : { recentProgress }),
     });
+  }
+  if (row.kind === "worker") {
+    // A worker implements exactly one orchestration task; its prompt already
+    // carries the task brief and the `message_leader` / `complete_task`
+    // instructions, so no Mission lifecycle directive may be layered on top.
+    return null;
   }
   if (
     row.phase === "onboarding" ||
@@ -2651,6 +2670,14 @@ export class ChatHub extends Context.Service<
             }
           });
 
+        /**
+         * Phase 2 `DagScheduler`, instantiated once the Mission helpers it
+         * calls back into exist (see the Mission section below). `endTurn` only
+         * runs after layer construction, so it is always populated by the time
+         * a worker turn settles.
+         */
+        let dagScheduler: DagScheduler | null = null;
+
         const endTurn = (
           workspaceId: string,
           turnId: string,
@@ -2711,6 +2738,16 @@ export class ChatHub extends Context.Service<
             // timer (a follow-up turn, steering, or permission request
             // cancels it again).
             yield* scheduleIdleEviction(workspaceId);
+            // Phase 2 turn-stop heuristic: a worker turn that settled without
+            // `complete_task` or `message_leader` never reported, so the
+            // scheduler retries it or trips the circuit breaker. A completed,
+            // parked, or cancelled attempt makes this a no-op.
+            if (dagScheduler?.isWorkerWorkspace(workspaceId) === true) {
+              yield* dagScheduler.handleWorkerTurnEndedWithoutCompletion(
+                workspaceId,
+                status === "completed" ? undefined : `worker turn ended with status "${status}"`,
+              );
+            }
             // A `full_access` -> restricted downgrade waited for this turn to
             // unwind before recycling the `--dangerously-skip-permissions`
             // subprocess.
@@ -3545,12 +3582,133 @@ export class ChatHub extends Context.Service<
             withSpawner(startTurn(workspaceId, prompt, { suppressInlineDirective: true })),
           ).pipe(Effect.asVoid);
 
+        /**
+         * Orchestrator DAG snapshot of one Mission: the live DB projection when
+         * a Phase 2 run exists, otherwise the Phase 1 `seq` synthesis.
+         */
+        const orchestrationSnapshotForMission = (
+          row: WorkspaceRowDto,
+        ): MissionOrchestrationSnapshotDto => {
+          const runSnapshot = scheduler.snapshotForMission(row.id);
+          if (runSnapshot === null) {
+            return orchestrationSnapshotFor(row);
+          }
+          return buildDbOrchestrationSnapshot(runSnapshot, {
+            approval: row.pendingApproval,
+            branch: row.branch,
+            goal: row.goal,
+            id: row.id,
+            phase: row.phase,
+            reviewRound: row.reviewRound,
+            specSummary: row.specSummary,
+            status: row.status,
+          });
+        };
+
         const broadcastMissionOrchestration = (row: WorkspaceRowDto): Effect.Effect<void> =>
           broadcast({
-            snapshot: orchestrationSnapshotFor(row),
+            snapshot: orchestrationSnapshotForMission(row),
             type: "mission.orchestration.updated",
             workspaceId: row.id,
           });
+
+        // -----------------------------------------------------------------
+        // Phase 2 inner orchestration: one `OrchestrationStore` on the shared
+        // SQLite connection plus the `DagScheduler` that allocates worker
+        // worktrees, merges their branches behind a per-Mission mutex, and
+        // projects live DAG state into `mission.orchestration.updated`.
+        // -----------------------------------------------------------------
+
+        const orchestrationStore = new OrchestrationStore(historyStore.orchestrationDb);
+
+        /** Resolves the Mission's repo/worktree facts for the scheduler. */
+        const missionGitContext = (
+          missionWorkspaceId: string,
+        ): Effect.Effect<DagMissionContext | null> =>
+          Effect.gen(function* missionGitContext() {
+            const row = yield* Effect.orDie(historyStore.getWorkspaceRow(missionWorkspaceId));
+            if (row === null) {
+              return null;
+            }
+            const project = yield* Effect.orDie(historyStore.getProjectById(row.projectId));
+            if (project === null) {
+              return null;
+            }
+            return {
+              missionBranch: row.branch ?? row.baseBranch ?? project.defaultBranch ?? "main",
+              missionId: row.id,
+              missionWorktreePath: row.worktreePath ?? project.rootPath,
+              projectId: project.id,
+              projectRoot: project.rootPath,
+            };
+          });
+
+        /** Stops a worker's live turn (task cancel / split) without prompting. */
+        const stopWorkerTurn = (workerWorkspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* stopWorkerTurn() {
+            const active = activeTurns.get(workerWorkspaceId);
+            if (active === undefined) {
+              yield* recycleConnection(workerWorkspaceId);
+              return;
+            }
+            yield* withSpawner(requestCancel(workerWorkspaceId)).pipe(Effect.asVoid);
+          });
+
+        /** Drops a finished worker's scripts and harness subprocess. */
+        const releaseWorkerWorkspace = (workerWorkspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* releaseWorkerWorkspace() {
+            yield* scriptRunner.killWorkspace(workerWorkspaceId);
+            yield* recycleConnection(workerWorkspaceId);
+          });
+
+        const dagSchedulerCallbacks: DagSchedulerCallbacks = {
+          broadcastOrchestration: (missionWorkspaceId) =>
+            Effect.gen(function* broadcastOrchestration() {
+              const row = yield* Effect.orDie(historyStore.getWorkspaceRow(missionWorkspaceId));
+              if (row !== null && row.kind === "mission") {
+                yield* broadcastMissionOrchestration(row);
+              }
+            }),
+          cancelWorkerTurn: stopWorkerTurn,
+          missionContext: missionGitContext,
+          releaseWorkerWorkspace,
+          requestReview: (missionWorkspaceId) =>
+            transitionMission(missionWorkspaceId, { to: "review" }).pipe(Effect.ignore),
+          startWorkerTurn: (workerWorkspaceId, prompt, missionWorkspaceId) =>
+            Effect.gen(function* startWorkerTurn() {
+              // Workers follow the Mission's permission mode: the user already
+              // delegated the build, and a worker tab stalled on a permission
+              // prompt would hold its concurrency slot forever.
+              yield* hydrateWorkspaceState(missionWorkspaceId);
+              permissionModeByWorkspace.set(
+                workerWorkspaceId,
+                permissionModeFor(missionWorkspaceId),
+              );
+              yield* hydrateWorkspaceState(workerWorkspaceId);
+              yield* startMissionTurn(workerWorkspaceId, prompt);
+            }),
+          steerWorkerTurn: (workerWorkspaceId, message) =>
+            Effect.gen(function* steerWorkerTurn() {
+              const live = connections.get(workerWorkspaceId);
+              if (live === undefined || !activeTurns.has(workerWorkspaceId)) {
+                yield* broadcast({
+                  message: "worker session is not live; the steer was recorded only",
+                  type: "server.error",
+                  workspaceId: workerWorkspaceId,
+                });
+                return;
+              }
+              yield* Effect.ignore(live.connection.prompt(message));
+            }),
+          wakeLeader: (missionWorkspaceId, prompt) => startMissionTurn(missionWorkspaceId, prompt),
+        };
+
+        const scheduler = createDagScheduler({
+          callbacks: dagSchedulerCallbacks,
+          db: historyStore.orchestrationDb.db,
+          store: orchestrationStore,
+        });
+        dagScheduler = scheduler;
 
         /**
          * Queues one completed-Mission report for the project's Plan session.
@@ -3881,11 +4039,29 @@ export class ChatHub extends Context.Service<
                 }
                 branch = next;
               }
+              // A planned task DAG is validated here, while the Mission is
+              // still specifying, so a cycle or a bad key never reaches
+              // `approveBuild` and the persisted gate carries the exact graph.
+              const plannedDag =
+                input.tasks === undefined
+                  ? null
+                  : validateDagSpec(input.tasks, input.edges ?? []);
+              if (plannedDag !== null && !plannedDag.ok) {
+                return yield* missionError("invalid_input", plannedDag.message);
+              }
               const approval: MissionApprovalDto = {
                 branchName: branch,
                 kind: "approve_build",
                 requestedAt: new Date().toISOString(),
                 specSummary,
+                ...(plannedDag === null || !plannedDag.ok
+                  ? {}
+                  : {
+                      edges: plannedDag.edges,
+                      recommendedMode: plannedDag.tasks.length > 1 ? "dag" : "seq",
+                      taskCount: plannedDag.tasks.length,
+                      tasks: plannedDag.tasks,
+                    }),
               };
               const updated = yield* applyMissionUpdate({
                 branch,
@@ -3982,16 +4158,21 @@ export class ChatHub extends Context.Service<
             );
           });
 
-        /** Approve to Build: clears the gate and launches the build turn. */
+        /**
+         * Approve to Build: clears the gate and starts the build. `seq` keeps
+         * the Phase 1 single-worker leader loop; `dag` fans the validated task
+         * DAG out across parallel worker workspaces. `max` (contract-first)
+         * arrives with Slice 4.
+         */
         const approveBuild = (
           workspaceId: string,
           mode: BuildExecutionMode = "seq",
         ): Effect.Effect<MissionActionOutcome, MissionError> =>
           Effect.gen(function* approveBuild() {
-            if (mode !== "seq") {
+            if (mode === "max") {
               return yield* missionError(
                 "invalid_input",
-                `execution mode "${mode}" is scheduled for Phase 2`,
+                'execution mode "max" is scheduled for Slice 4; use "seq" or "dag"',
               );
             }
             const row = yield* requireMission(workspaceId);
@@ -4009,6 +4190,9 @@ export class ChatHub extends Context.Service<
               );
             }
             const project = yield* requireProject(row);
+            if (mode === "dag") {
+              return yield* approveDagBuild({ approval, workspaceId });
+            }
             const updated = yield* applyMissionUpdate({
               pendingApproval: null,
               phase: "build",
@@ -4032,6 +4216,85 @@ export class ChatHub extends Context.Service<
               buildBuildPrompt(missionPromptContext(updated, baseBranch)),
             );
             return { mission: updated };
+          });
+
+        /**
+         * Approve to Build in `dag` mode: re-validates the DAG the specify turn
+         * planned (falling back to one worker task seeded from `specSummary`),
+         * opens the build phase, and lets the scheduler spawn the workers.
+         */
+        const approveDagBuild = (input: {
+          readonly approval: ApproveBuildGateDto;
+          readonly workspaceId: string;
+        }): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* approveDagBuild() {
+            const graph = validateDagSpec(
+              input.approval.tasks === undefined || input.approval.tasks.length === 0
+                ? dagFromSpecSummary(input.approval.specSummary)
+                : input.approval.tasks,
+              input.approval.edges ?? [],
+            );
+            if (!graph.ok) {
+              return yield* missionError("invalid_input", graph.message);
+            }
+            const activeRun = orchestrationStore.getActiveRun(input.workspaceId);
+            if (activeRun !== null) {
+              return yield* missionError(
+                "invalid_transition",
+                `this Mission already has a ${activeRun.mode} orchestration run`,
+              );
+            }
+            const updated = yield* applyMissionUpdate({
+              pendingApproval: null,
+              phase: "build",
+              specSummary: input.approval.specSummary,
+              status: "in_progress",
+              workspaceId: input.workspaceId,
+            });
+            yield* broadcastProjectsChanged(
+              updated.projectId,
+              "mission_updated",
+              input.workspaceId,
+            );
+            yield* broadcastMissionOrchestration(updated);
+            // The Leader session still owns the DAG: it wakes on worker
+            // questions and failures, so it follows the `build` role.
+            if (!(yield* overridesProfileFor(input.workspaceId))) {
+              yield* applyRoleConfig(input.workspaceId, "build");
+            }
+            // A DAG that cannot be persisted reopens the Approve to Build gate
+            // instead of stranding the Mission in a build phase with no run.
+            return yield* Effect.matchEffect(
+              scheduler.startDagRun({
+                edges: graph.edges,
+                missionId: input.workspaceId,
+                mode: "dag",
+                tasks: graph.tasks,
+              }),
+              {
+                onFailure: (error: MissionError) =>
+                  Effect.gen(function* approveDagBuild() {
+                    const restored = yield* applyMissionUpdate({
+                      pendingApproval: input.approval,
+                      phase: "specify",
+                      workspaceId: input.workspaceId,
+                    });
+                    yield* broadcast({
+                      message: error.message,
+                      type: "server.error",
+                      workspaceId: input.workspaceId,
+                    });
+                    yield* broadcastProjectsChanged(
+                      restored.projectId,
+                      "mission_updated",
+                      input.workspaceId,
+                    );
+                    yield* broadcastMissionOrchestration(restored);
+                    return { mission: restored };
+                  }),
+                onSuccess: () => Effect.succeed({ mission: updated }),
+              },
+            );
           });
 
         /**
@@ -4290,21 +4553,22 @@ export class ChatHub extends Context.Service<
           }
         };
 
-        /**
-         * Orchestration tool surface (Leader → worker, worker → leader) lands
-         * with the `DagScheduler`; until then these answer with a phase error
-         * instead of pretending a message was delivered.
-         */
-        const requireOrchestration = (toolName: string): Effect.Effect<never, MissionError> =>
-          Effect.fail(
-            missionError(
-              "invalid_phase",
-              `${toolName} needs a running orchestration run; this Mission has no scheduler yet`,
-            ),
-          );
-
         const missionTools: MissionToolExecutor = {
-          completeTask: () => requireOrchestration("complete_task"),
+          completeTask: (workerWorkspaceId, input) =>
+            Effect.gen(function* completeTask() {
+              const worker = yield* requireWorkspaceRow(workerWorkspaceId);
+              if (worker.kind !== "worker") {
+                return yield* missionError(
+                  "wrong_workspace_kind",
+                  "complete_task is only available to a worker workspace",
+                );
+              }
+              return yield* scheduler.handleCompleteTask({
+                workerWorkspaceId,
+                summary: input.summary,
+                ...(input.outputJson === undefined ? {} : { outputJson: input.outputJson }),
+              });
+            }),
           createMission,
           getMission: (workspaceId, missionId) =>
             Effect.gen(function* getMission() {
@@ -4319,9 +4583,42 @@ export class ChatHub extends Context.Service<
                 Effect.map((rows) => rows.filter((row) => row.kind === "mission")),
               );
             }),
-          manageTask: () => requireOrchestration("manage_task"),
-          messageLeader: () => requireOrchestration("message_leader"),
-          messageWorker: () => requireOrchestration("message_worker"),
+          manageTask: (missionWorkspaceId, input) =>
+            Effect.gen(function* manageTask() {
+              const mission = yield* requireMission(missionWorkspaceId);
+              return yield* scheduler.handleManageTask({
+                action: input.action,
+                missionId: mission.id,
+                taskId: input.taskId,
+                ...(input.reason === undefined ? {} : { reason: input.reason }),
+                ...(input.subtasks === undefined ? {} : { subtasks: input.subtasks }),
+              });
+            }),
+          messageLeader: (workerWorkspaceId, input) =>
+            Effect.gen(function* messageLeader() {
+              const worker = yield* requireWorkspaceRow(workerWorkspaceId);
+              if (worker.kind !== "worker") {
+                return yield* missionError(
+                  "wrong_workspace_kind",
+                  "message_leader is only available to a worker workspace",
+                );
+              }
+              return yield* scheduler.handleMessageLeader({
+                kind: input.kind,
+                message: input.message,
+                workerWorkspaceId,
+              });
+            }),
+          messageWorker: (missionWorkspaceId, input) =>
+            Effect.gen(function* messageWorker() {
+              const mission = yield* requireMission(missionWorkspaceId);
+              return yield* scheduler.handleMessageWorker({
+                message: input.message,
+                missionId: mission.id,
+                taskId: input.taskId,
+                ...(input.mode === undefined ? {} : { mode: input.mode }),
+              });
+            }),
           transitionMission,
         };
 
@@ -4685,6 +4982,9 @@ export class ChatHub extends Context.Service<
         // Announce interrupted workspaces at startup (no-op until the first
         // client connects; re-emitted on every WS connect and subscribe).
         yield* Effect.forkIn(hubScope)(emitInterruptedSummary());
+        // Phase 2 restart recovery: reconcile worker attempts a crash left
+        // `running`, re-emit their DAG snapshots, and resume ready scheduling.
+        yield* Effect.forkIn(hubScope)(scheduler.recoverActiveRunsOnStartup());
 
         return {
           subscribe,
