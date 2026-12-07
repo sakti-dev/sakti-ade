@@ -51,6 +51,7 @@ describe(OrchestratorDag, () => {
     expect(screen.getByTestId("dag-node-leader")).toBeTruthy();
     expect(screen.getByTestId("dag-node-worker-1")).toBeTruthy();
     expect(screen.getByTestId("dag-node-verify")).toBeTruthy();
+    expect(screen.queryByTestId("dag-node-attempt-worker-1")).toBeNull();
 
     await fireEvent.click(screen.getByTestId("dag-node-worker-1"));
 
@@ -64,13 +65,14 @@ describe(OrchestratorDag, () => {
     });
   });
 
-  it("reflects live server orchestration updates including struggling alerts", () => {
+  it("reflects live orchestration health, attempt, and steering edge state", () => {
     setMissionOrchestrationSnapshot({
       edges: [
         { from: "leader", state: "active-amber", to: "worker-1" },
-        { from: "worker-1", state: "waiting", to: "verify" },
+        { from: "worker-1", state: "steering", to: "verify" },
+        { from: "leader", state: "waiting", to: "verify" },
       ],
-      mode: "seq",
+      mode: "dag",
       nodes: [
         {
           branch: "sakti/timeline-divider",
@@ -83,6 +85,7 @@ describe(OrchestratorDag, () => {
           title: "Specify · Leader",
         },
         {
+          attemptNumber: 2,
           branch: "sakti/timeline-divider",
           detail: "Ship divider",
           health: "struggling",
@@ -111,9 +114,21 @@ describe(OrchestratorDag, () => {
     });
     flush();
 
-    render(() => <OrchestratorDag />);
+    const { container } = render(() => <OrchestratorDag />);
 
-    expect(screen.getByText("3x test fail")).toBeTruthy();
+    const alertBadge = screen.getByTestId("dag-node-status-worker-1");
+    expect(alertBadge.textContent).toBe("3x test fail");
+    expect(alertBadge.className).toContain("text-warning");
+    expect(alertBadge.className).toContain("border-warning/50");
+    expect(screen.getByTestId("dag-node-attempt-worker-1").textContent).toBe("#2");
+
+    // `steering` reads as a violet wire, distinct from dashed `waiting` and faded `done`.
+    const steeringEdge = container.querySelector('[data-state="steering"]');
+    expect(steeringEdge?.getAttribute("class")).toContain("stroke-violet-500/55");
+    expect(steeringEdge?.getAttribute("stroke-dasharray")).toBeNull();
+
+    const waitingEdge = container.querySelector('[data-state="waiting"]');
+    expect(waitingEdge?.getAttribute("stroke-dasharray")).toBe("4 4");
   });
 
   it("stays hidden for an Onboarding Mission even when a snapshot exists", () => {

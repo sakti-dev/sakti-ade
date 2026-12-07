@@ -68,12 +68,18 @@ const EDGE_STYLE_BY_STATE: Record<
   waiting: { pulse: null, stroke: "stroke-border" },
 };
 
+const isAlertNode = (node: OrchestratorNodeDto): boolean =>
+  node.lastAlert !== undefined || node.health === "struggling" || node.health === "asking";
+
+const attemptLabel = (node: OrchestratorNodeDto): string | null =>
+  node.attemptNumber !== undefined && node.attemptNumber > 1 ? `#${node.attemptNumber}` : null;
+
 const statusBadge = (
   node: OrchestratorNodeDto,
 ): { readonly label: string; readonly className: string } => {
-  if (node.health === "struggling" || node.health === "asking") {
+  if (isAlertNode(node)) {
     return {
-      className: "border-warning/40 bg-warning/15 text-warning",
+      className: "border-warning/50 bg-warning/15 text-warning",
       label: node.lastAlert ?? "Needs Leader",
     };
   }
@@ -133,7 +139,8 @@ const DagNodeButton = (props: {
   readonly missionId: string;
 }) => {
   const badge = () => statusBadge(props.node);
-  const isAlert = () => props.node.health === "asking" || props.node.health === "struggling";
+  const isAlert = () => isAlertNode(props.node);
+  const attempt = () => attemptLabel(props.node);
 
   return (
     <button
@@ -171,12 +178,23 @@ const DagNodeButton = (props: {
             <NodeIcon role={props.node.role} />
           </span>
           <span class="truncate">{props.node.title}</span>
+          <Show when={attempt()}>
+            {(label) => (
+              <span
+                class="border-border bg-secondary text-muted-foreground shrink-0 rounded border px-1 py-0.5 font-mono text-[9.5px] leading-none font-medium"
+                data-testid={`dag-node-attempt-${props.node.id}`}
+              >
+                {label()}
+              </span>
+            )}
+          </Show>
         </span>
         <span
           class={cn(
             "inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] leading-none font-medium",
             badge().className,
           )}
+          data-testid={`dag-node-status-${props.node.id}`}
         >
           <Show when={isAlert()}>
             <FiAlertTriangle aria-hidden="true" size={9} />
@@ -287,6 +305,7 @@ export const OrchestratorDag = () => {
                         <path
                           class={cn("fill-none", edge.strokeClass)}
                           d={edge.d}
+                          data-state={edge.state}
                           stroke-dasharray={edge.state === "waiting" ? "4 4" : undefined}
                           stroke-width="1.5"
                         />

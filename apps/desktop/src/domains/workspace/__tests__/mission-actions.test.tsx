@@ -205,7 +205,7 @@ describe(MissionActions, () => {
     await fireEvent.click(screen.getByRole("button", { name: /Open Spec/ }));
     expect(activeTabId()).toBe(SPEC_TAB_ID);
 
-    // Mode menu renders the 3 modes with Phase 2 items disabled.
+    // Mode menu exposes all three build modes, and `seq` stays the default submit.
     await fireEvent.click(screen.getByRole("button", { name: "Choose build execution mode" }));
     const dagItem = await screen.findByRole("menuitemradio", {
       name: /Parallel · Wait for Unblocked/,
@@ -213,8 +213,8 @@ describe(MissionActions, () => {
     const maxItem = screen.getByRole("menuitemradio", {
       name: /Max Parallel · Contract-First/,
     });
-    expect(dagItem.getAttribute("aria-disabled")).toBe("true");
-    expect(maxItem.getAttribute("aria-disabled")).toBe("true");
+    expect(dagItem.getAttribute("aria-disabled")).not.toBe("true");
+    expect(maxItem.getAttribute("aria-disabled")).not.toBe("true");
 
     await fireEvent.click(screen.getByRole("button", { name: /Approve & Build/ }));
 

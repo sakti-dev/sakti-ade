@@ -19,34 +19,33 @@ interface BuildModeOption {
   readonly label: string;
   readonly shortLabel: string;
   readonly description: string;
-  readonly disabled?: boolean;
-  readonly badge?: string;
 }
+
+const DEFAULT_BUILD_MODE: BuildExecutionMode = "seq";
 
 const BUILD_MODE_OPTIONS: readonly BuildModeOption[] = [
   {
-    description: "Runs in a single worktree",
+    description: "One worker in a single worktree",
     label: "1 Worker · Sequential",
     shortLabel: "Approve & Build",
     value: "seq",
   },
   {
-    badge: "Phase 2",
-    description: "Unblocks dependency waves automatically",
-    disabled: true,
+    description: "Workers unblock per dependency wave",
     label: "Parallel · Wait for Unblocked",
     shortLabel: "Parallel · DAG",
     value: "dag",
   },
   {
-    badge: "Phase 2",
     description: "Parallel slice workers after contract freeze",
-    disabled: true,
     label: "Max Parallel · Contract-First",
     shortLabel: "Max Parallel",
     value: "max",
   },
 ];
+
+const isBuildMode = (value: BuildExecutionMode | undefined): value is BuildExecutionMode =>
+  value === "seq" || value === "dag" || value === "max";
 
 export interface BuildModeSplitButtonProps {
   readonly missionId: string;
@@ -55,7 +54,7 @@ export interface BuildModeSplitButtonProps {
 
 export const BuildModeSplitButton = (props: BuildModeSplitButtonProps) => {
   const [selectedMode, setSelectedMode] = createSignal<BuildExecutionMode>(
-    props.initialMode === "seq" ? "seq" : "seq",
+    isBuildMode(props.initialMode) ? props.initialMode : DEFAULT_BUILD_MODE,
   );
   const busy = () => isMissionActionPending(props.missionId);
   const activeOption = () =>
@@ -95,11 +94,7 @@ export const BuildModeSplitButton = (props: BuildModeSplitButtonProps) => {
         >
           <MenuRadioGroup
             name="build-execution-mode"
-            onValueChange={(value) => {
-              if (value === "seq") {
-                setSelectedMode("seq");
-              }
-            }}
+            onValueChange={(value) => setSelectedMode(value)}
             value={selectedMode()}
           >
             <For each={BUILD_MODE_OPTIONS}>
@@ -107,23 +102,14 @@ export const BuildModeSplitButton = (props: BuildModeSplitButtonProps) => {
                 <MenuRadioItem
                   class={cn(
                     "data-highlighted:bg-accent flex w-full cursor-pointer items-start gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors outline-none",
-                    option.disabled && "cursor-not-allowed opacity-55",
                   )}
-                  disabled={option.disabled}
                   value={option.value}
                 >
                   <MenuItemIndicator class="text-primary mt-0.5 inline-flex w-3.5 shrink-0 items-center justify-center">
                     <FiCheck aria-hidden="true" size={12} />
                   </MenuItemIndicator>
                   <div class="min-w-0 flex-1">
-                    <div class="flex items-center justify-between gap-2">
-                      <span class="text-foreground font-medium">{option.label}</span>
-                      {option.badge ? (
-                        <span class="border-border bg-secondary text-muted-foreground rounded border px-1.5 py-0.5 text-[10px] leading-none font-medium">
-                          {option.badge}
-                        </span>
-                      ) : null}
-                    </div>
+                    <span class="text-foreground font-medium">{option.label}</span>
                     <p class="text-muted-foreground mt-0.5 text-[11px]">{option.description}</p>
                   </div>
                 </MenuRadioItem>
