@@ -3,8 +3,9 @@ import type { McpWorkspaceKind } from "../mission/mission-service.ts";
 /**
  * Built-in `/mcp` tool catalog. Tools are scoped strictly by the calling
  * workspace's role: a **Plan** session may only delegate (create/list/get
- * Missions), and a **Mission** session may only report its own lifecycle
- * transition. Any other tool name is rejected before it reaches the executor.
+ * Missions), a **Mission** session owns its lifecycle and its worker DAG, and
+ * a **worker** session reports to its leader. Any other tool name is rejected
+ * before it reaches the executor.
  */
 
 export interface McpToolDefinition {
@@ -17,6 +18,41 @@ export interface McpToolDefinition {
     readonly additionalProperties?: boolean;
   };
 }
+
+/** One `TaskSpecInput` as accepted by `transition_mission` / `manage_task`. */
+const taskSpecProperties: Record<string, unknown> = {
+  description: {
+    description: "Concrete Markdown instruction the worker receives for this task.",
+    type: "string",
+  },
+  harnessId: {
+    description: "Optional harness override for the worker running this task.",
+    type: "string",
+  },
+  key: { description: "Stable, unique task key referenced by edges.", type: "string" },
+  maxRetries: {
+    description: "Attempts allowed before the task is circuit-broken (default 2).",
+    type: "integer",
+  },
+  outputSchemaJson: {
+    description: "Optional JSON Schema the worker's `complete_task` output must satisfy.",
+    type: "string",
+  },
+  ownedPaths: {
+    description: "Repo-relative paths this task alone may edit.",
+    items: { type: "string" },
+    type: "array",
+  },
+  role: { enum: ["contract", "worker", "wire", "verify"], type: "string" },
+  title: { description: "Short task title shown in the DAG.", type: "string" },
+};
+
+/** One `TaskEdgeInput` (`fromKey` must finish before `toKey` starts). */
+const taskEdgeProperties: Record<string, unknown> = {
+  fromKey: { type: "string" },
+  kind: { enum: ["depends_on", "contract_data"], type: "string" },
+  toKey: { type: "string" },
+};
 
 const createMissionTool: McpToolDefinition = {
   description:
@@ -75,7 +111,7 @@ const getMissionTool: McpToolDefinition = {
 
 const transitionMissionTool: McpToolDefinition = {
   description:
-    'Advance this Mission. `to: "build"` records your spec summary and pauses for the user\'s Approve to Build gate; `to: "review"` requests a fresh adversarial review of the branch diff; `to: "done"` completes an onboarding Mission once `.agents/scripts.json`, `AGENTS.md`, and git setup are in place.',
+    'Advance this Mission. `to: "build"` records your spec summary (plus an optional `tasks`/`edges` DAG for `dag` and `max` modes) and pauses for the user\'s Approve to Build gate; `to: "review"` requests a fresh adversarial review of the branch diff; `to: "done"` completes an onboarding Mission once `.agents/scripts.json`, `AGENTS.md`, and git setup are in place.',
   inputSchema: {
     additionalProperties: false,
     properties: {
@@ -83,6 +119,12 @@ const transitionMissionTool: McpToolDefinition = {
         description:
           "Optional safe rename of the Mission branch (only honored while still specifying).",
         type: "string",
+      },
+      edges: {
+        description:
+          "Task dependencies: `fromKey` must finish before `toKey` starts. The DAG must be acyclic.",
+        items: { additionalProperties: false, properties: taskEdgeProperties, type: "object" },
+        type: "array",
       },
       specSummary: {
         description:
@@ -93,6 +135,12 @@ const transitionMissionTool: McpToolDefinition = {
         description:
           'Concise Markdown summary of the workspace setup and skill preferences when completing an onboarding Mission (`to: "done"`).',
         type: "string",
+      },
+      tasks: {
+        description:
+          "Task DAG for this Mission's build phase (required for `dag`/`max` modes, ignored by `seq`).",
+        items: { additionalProperties: false, properties: taskSpecProperties, type: "object" },
+        type: "array",
       },
       to: { enum: ["build", "review", "done"], type: "string" },
       workflow: {
@@ -108,17 +156,116 @@ const transitionMissionTool: McpToolDefinition = {
   name: "transition_mission",
 };
 
+const messageWorkerTool: McpToolDefinition = {
+  description:
+    'Message a worker running one orchestration task. Use `mode: "reply"` to answer a question it asked, or `mode: "steer"` to course-correct a worker that is stuck or drifting.',
+  inputSchema: {
+    additionalProperties: false,
+    properties: {
+      message: { description: "What the worker should know or do next.", type: "string" },
+      mode: {
+        description: 'How the message reaches the worker: `"reply"` (default) or `"steer"`.',
+        enum: ["reply", "steer"],
+        type: "string",
+      },
+      taskId: { description: "Orchestration task id (or key) to message.", type: "string" },
+    },
+    required: ["taskId", "message"],
+    type: "object",
+  },
+  name: "message_worker",
+};
+
+const manageTaskTool: McpToolDefinition = {
+  description:
+    'Manage one orchestration task: `cancel` stops it, `retry` re-runs it, and `split` replaces it with the `subtasks` you supply.',
+  inputSchema: {
+    additionalProperties: false,
+    properties: {
+      action: { enum: ["cancel", "retry", "split"], type: "string" },
+      reason: {
+        description: "Why you are managing this task (kept in the run history).",
+        type: "string",
+      },
+      subtasks: {
+        description: 'Replacement tasks for `action: "split"`.',
+        items: { additionalProperties: false, properties: taskSpecProperties, type: "object" },
+        type: "array",
+      },
+      taskId: { description: "Orchestration task id (or task key) to manage.", type: "string" },
+    },
+    required: ["taskId", "action"],
+    type: "object",
+  },
+  name: "manage_task",
+};
+
+const messageLeaderTool: McpToolDefinition = {
+  description:
+    'Report to the Mission leader: ask a `question`, report `progress`, or flag that you are `stuck`. The leader replies with `message_worker`.',
+  inputSchema: {
+    additionalProperties: false,
+    properties: {
+      kind: { enum: ["question", "stuck", "progress"], type: "string" },
+      message: { description: "Concise Markdown message for the leader.", type: "string" },
+    },
+    required: ["kind", "message"],
+    type: "object",
+  },
+  name: "message_leader",
+};
+
+const completeTaskTool: McpToolDefinition = {
+  description:
+    "Finish this worker's task. Commit your changes first; the leader merges your branch and starts downstream tasks.",
+  inputSchema: {
+    additionalProperties: false,
+    properties: {
+      outputJson: {
+        additionalProperties: true,
+        description:
+          "Structured output matching the task's `outputSchemaJson`, when it declares one.",
+        type: "object",
+      },
+      summary: {
+        description: "Concrete Markdown summary of what you changed and how you verified it.",
+        type: "string",
+      },
+    },
+    required: ["summary"],
+    type: "object",
+  },
+  name: "complete_task",
+};
+
 export const PLAN_TOOLS: readonly McpToolDefinition[] = [
   createMissionTool,
   listMissionsTool,
   getMissionTool,
 ];
 
-export const MISSION_TOOLS: readonly McpToolDefinition[] = [transitionMissionTool];
+export const MISSION_TOOLS: readonly McpToolDefinition[] = [
+  transitionMissionTool,
+  messageWorkerTool,
+  manageTaskTool,
+];
 
-/** Strict role scoping: Plan delegates, Mission reports its own lifecycle. */
-export const toolsForKind = (kind: McpWorkspaceKind): readonly McpToolDefinition[] =>
-  kind === "plan" ? PLAN_TOOLS : MISSION_TOOLS;
+export const WORKER_TOOLS: readonly McpToolDefinition[] = [messageLeaderTool, completeTaskTool];
+
+/** Strict role scoping: Plan delegates, Mission orchestrates, worker reports. */
+export const toolsForKind = (kind: McpWorkspaceKind): readonly McpToolDefinition[] => {
+  switch (kind) {
+    case "plan": {
+      return PLAN_TOOLS;
+    }
+    case "mission": {
+      return MISSION_TOOLS;
+    }
+    case "worker": {
+      return WORKER_TOOLS;
+    }
+  }
+};
 
 export const findTool = (kind: McpWorkspaceKind, name: string): McpToolDefinition | undefined =>
   toolsForKind(kind).find((tool) => tool.name === name);

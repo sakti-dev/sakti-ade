@@ -2,6 +2,12 @@ import { Effect } from "effect";
 
 import { missionError } from "../mission/mission-service.ts";
 import type { McpWorkspaceKind, MissionToolExecutor } from "../mission/mission-service.ts";
+import type {
+  TaskEdgeInput,
+  TaskEdgeKind,
+  TaskRole,
+  TaskSpecInput,
+} from "../orchestration/dag-graph.ts";
 import { findTool, toolsForKind } from "./tools.ts";
 
 /**
@@ -64,6 +70,200 @@ const toolError = (id: JsonRpcId, message: string): McpReply => ({
     isError: true,
   },
 });
+
+/** Malformed tool arguments: a protocol error, not a tool-level failure. */
+const invalidParams = (id: JsonRpcId, message: string): McpReply => ({
+  code: JSON_RPC_INVALID_PARAMS,
+  id,
+  kind: "error",
+  message,
+});
+
+/**
+ * Argument parsing for the orchestration tools. Every parser returns either
+ * the narrowed value or the exact field path that failed, so `tools/call`
+ * answers `-32602` with a message the harness can act on.
+ */
+type ParseResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly message: string };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isTaskRole = (value: unknown): value is TaskRole =>
+  value === "contract" || value === "worker" || value === "wire" || value === "verify";
+
+const isTaskEdgeKind = (value: unknown): value is TaskEdgeKind =>
+  value === "depends_on" || value === "contract_data";
+
+const parseOwnedPaths = (
+  value: unknown,
+  path: string,
+): ParseResult<readonly string[] | undefined> => {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!Array.isArray(value)) {
+    return { message: `${path} must be an array of repo-relative paths`, ok: false };
+  }
+  const paths: string[] = [];
+  for (const [index, entry] of value.entries()) {
+    const parsed = optionalString(entry);
+    if (parsed === undefined) {
+      return { message: `${path}[${index}] must be a non-empty string`, ok: false };
+    }
+    paths.push(parsed);
+  }
+  return { ok: true, value: paths };
+};
+
+const parseNullableString = (
+  value: unknown,
+  path: string,
+): ParseResult<string | null | undefined> => {
+  if (value === undefined || value === null) {
+    return { ok: true, value };
+  }
+  if (typeof value !== "string") {
+    return { message: `${path} must be a string`, ok: false };
+  }
+  return { ok: true, value };
+};
+
+const parseTaskSpec = (value: unknown, path: string): ParseResult<TaskSpecInput> => {
+  if (!isRecord(value)) {
+    return { message: `${path} must be an object`, ok: false };
+  }
+  const key = optionalString(value.key);
+  if (key === undefined) {
+    return { message: `${path}.key must be a non-empty string`, ok: false };
+  }
+  const title = optionalString(value.title);
+  if (title === undefined) {
+    return { message: `${path}.title must be a non-empty string`, ok: false };
+  }
+  const description = optionalString(value.description);
+  if (description === undefined) {
+    return { message: `${path}.description must be a non-empty string`, ok: false };
+  }
+
+  const { role } = value;
+  if (role !== undefined && !isTaskRole(role)) {
+    return {
+      message: `${path}.role must be "contract" | "worker" | "wire" | "verify"`,
+      ok: false,
+    };
+  }
+
+  const ownedPaths = parseOwnedPaths(value.ownedPaths, `${path}.ownedPaths`);
+  if (!ownedPaths.ok) {
+    return ownedPaths;
+  }
+
+  const { maxRetries } = value;
+  if (
+    maxRetries !== undefined &&
+    (typeof maxRetries !== "number" || !Number.isInteger(maxRetries) || maxRetries < 0)
+  ) {
+    return { message: `${path}.maxRetries must be a non-negative integer`, ok: false };
+  }
+
+  const outputSchemaJson = parseNullableString(
+    value.outputSchemaJson,
+    `${path}.outputSchemaJson`,
+  );
+  if (!outputSchemaJson.ok) {
+    return outputSchemaJson;
+  }
+  const harnessId = parseNullableString(value.harnessId, `${path}.harnessId`);
+  if (!harnessId.ok) {
+    return harnessId;
+  }
+
+  return {
+    ok: true,
+    value: {
+      description,
+      key,
+      title,
+      ...(harnessId.value === undefined ? {} : { harnessId: harnessId.value }),
+      ...(maxRetries === undefined ? {} : { maxRetries }),
+      ...(outputSchemaJson.value === undefined
+        ? {}
+        : { outputSchemaJson: outputSchemaJson.value }),
+      ...(ownedPaths.value === undefined ? {} : { ownedPaths: ownedPaths.value }),
+      ...(role === undefined ? {} : { role }),
+    },
+  };
+};
+
+const parseTaskSpecs = (
+  value: unknown,
+  path: string,
+): ParseResult<readonly TaskSpecInput[] | undefined> => {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!Array.isArray(value)) {
+    return { message: `${path} must be an array of task objects`, ok: false };
+  }
+  const tasks: TaskSpecInput[] = [];
+  for (const [index, entry] of value.entries()) {
+    const parsed = parseTaskSpec(entry, `${path}[${index}]`);
+    if (!parsed.ok) {
+      return parsed;
+    }
+    tasks.push(parsed.value);
+  }
+  return { ok: true, value: tasks };
+};
+
+const parseTaskEdges = (
+  value: unknown,
+  path: string,
+): ParseResult<readonly TaskEdgeInput[] | undefined> => {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!Array.isArray(value)) {
+    return { message: `${path} must be an array of edge objects`, ok: false };
+  }
+  const edges: TaskEdgeInput[] = [];
+  for (const [index, entry] of value.entries()) {
+    const edgePath = `${path}[${index}]`;
+    if (!isRecord(entry)) {
+      return { message: `${edgePath} must be an object`, ok: false };
+    }
+    const fromKey = optionalString(entry.fromKey);
+    if (fromKey === undefined) {
+      return { message: `${edgePath}.fromKey must be a non-empty string`, ok: false };
+    }
+    const toKey = optionalString(entry.toKey);
+    if (toKey === undefined) {
+      return { message: `${edgePath}.toKey must be a non-empty string`, ok: false };
+    }
+    const { kind } = entry;
+    if (kind !== undefined && !isTaskEdgeKind(kind)) {
+      return { message: `${edgePath}.kind must be "depends_on" | "contract_data"`, ok: false };
+    }
+    edges.push({ fromKey, toKey, ...(kind === undefined ? {} : { kind }) });
+  }
+  return { ok: true, value: edges };
+};
+
+const parseOutputJson = (
+  value: unknown,
+  path: string,
+): ParseResult<Record<string, unknown> | undefined> => {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!isRecord(value)) {
+    return { message: `${path} must be a JSON object`, ok: false };
+  }
+  return { ok: true, value };
+};
 
 const callTool = (input: {
   readonly id: JsonRpcId;
@@ -143,13 +343,121 @@ const callTool = (input: {
       const specSummary = optionalString(input.args.specSummary);
       const branchName = optionalString(input.args.branchName);
       const summary = optionalString(input.args.summary);
+      const tasks = parseTaskSpecs(input.args.tasks, "transition_mission.tasks");
+      if (!tasks.ok) {
+        return Effect.succeed(invalidParams(input.id, tasks.message));
+      }
+      const edges = parseTaskEdges(input.args.edges, "transition_mission.edges");
+      if (!edges.ok) {
+        return Effect.succeed(invalidParams(input.id, edges.message));
+      }
       return Effect.map(
         input.executor.transitionMission(input.workspaceId, {
           ...(branchName === undefined ? {} : { branchName }),
+          ...(edges.value === undefined ? {} : { edges: edges.value }),
           ...(specSummary === undefined ? {} : { specSummary }),
           ...(summary === undefined ? {} : { summary }),
+          ...(tasks.value === undefined ? {} : { tasks: tasks.value }),
           to,
           ...(rawWorkflow === undefined ? {} : { workflow: rawWorkflow }),
+        }),
+        (result) => toolResult(input.id, result),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
+    }
+    case "message_worker": {
+      const taskId = optionalString(input.args.taskId);
+      if (taskId === undefined) {
+        return Effect.succeed(invalidParams(input.id, "message_worker requires taskId"));
+      }
+      const message = optionalString(input.args.message);
+      if (message === undefined) {
+        return Effect.succeed(invalidParams(input.id, "message_worker requires message"));
+      }
+      const { mode } = input.args;
+      if (mode !== undefined && mode !== "reply" && mode !== "steer") {
+        return Effect.succeed(
+          invalidParams(input.id, 'message_worker mode must be "reply" or "steer"'),
+        );
+      }
+      return Effect.map(
+        input.executor.messageWorker(input.workspaceId, {
+          message,
+          taskId,
+          workspaceId: input.workspaceId,
+          ...(mode === undefined ? {} : { mode }),
+        }),
+        (result) => toolResult(input.id, result),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
+    }
+    case "manage_task": {
+      const taskId = optionalString(input.args.taskId);
+      if (taskId === undefined) {
+        return Effect.succeed(invalidParams(input.id, "manage_task requires taskId"));
+      }
+      const { action } = input.args;
+      if (action !== "cancel" && action !== "retry" && action !== "split") {
+        return Effect.succeed(
+          invalidParams(input.id, 'manage_task requires action: "cancel" | "retry" | "split"'),
+        );
+      }
+      const reason = optionalString(input.args.reason);
+      const subtasks = parseTaskSpecs(input.args.subtasks, "manage_task.subtasks");
+      if (!subtasks.ok) {
+        return Effect.succeed(invalidParams(input.id, subtasks.message));
+      }
+      if (action === "split" && (subtasks.value === undefined || subtasks.value.length === 0)) {
+        return Effect.succeed(
+          invalidParams(input.id, 'manage_task action "split" requires subtasks'),
+        );
+      }
+      return Effect.map(
+        input.executor.manageTask(input.workspaceId, {
+          action,
+          taskId,
+          workspaceId: input.workspaceId,
+          ...(reason === undefined ? {} : { reason }),
+          ...(subtasks.value === undefined ? {} : { subtasks: subtasks.value }),
+        }),
+        (result) => toolResult(input.id, result),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
+    }
+    case "message_leader": {
+      const { kind } = input.args;
+      if (kind !== "question" && kind !== "stuck" && kind !== "progress") {
+        return Effect.succeed(
+          invalidParams(
+            input.id,
+            'message_leader requires kind: "question" | "stuck" | "progress"',
+          ),
+        );
+      }
+      const message = optionalString(input.args.message);
+      if (message === undefined) {
+        return Effect.succeed(invalidParams(input.id, "message_leader requires message"));
+      }
+      return Effect.map(
+        input.executor.messageLeader(input.workspaceId, {
+          kind,
+          message,
+          workspaceId: input.workspaceId,
+        }),
+        (result) => toolResult(input.id, result),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
+    }
+    case "complete_task": {
+      const summary = optionalString(input.args.summary);
+      if (summary === undefined) {
+        return Effect.succeed(invalidParams(input.id, "complete_task requires summary"));
+      }
+      const outputJson = parseOutputJson(input.args.outputJson, "complete_task.outputJson");
+      if (!outputJson.ok) {
+        return Effect.succeed(invalidParams(input.id, outputJson.message));
+      }
+      return Effect.map(
+        input.executor.completeTask(input.workspaceId, {
+          summary,
+          workspaceId: input.workspaceId,
+          ...(outputJson.value === undefined ? {} : { outputJson: outputJson.value }),
         }),
         (result) => toolResult(input.id, result),
       ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));

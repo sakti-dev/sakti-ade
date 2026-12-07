@@ -447,7 +447,11 @@ describe("/mcp role scoping", () => {
 
       const missionRow = await approveMissionProposal(runtime.httpUrl, planId);
       expect(missionRow.name).toBe("Scope probe");
-      expect(await mcpTools(runtime.httpUrl, missionRow.id)).toStrictEqual(["transition_mission"]);
+      expect(await mcpTools(runtime.httpUrl, missionRow.id)).toStrictEqual([
+        "transition_mission",
+        "message_worker",
+        "manage_task",
+      ]);
 
       // Plan cannot transition a Mission, and a Mission cannot delegate.
       const planTransition = await mcpCall(runtime.httpUrl, planId, "transition_mission", {

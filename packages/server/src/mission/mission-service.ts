@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 import type { Effect } from "effect";
 
+import type { TaskEdgeInput, TaskSpecInput } from "../orchestration/dag-graph.ts";
 import type {
   ApproveMissionGateDto,
   MissionWorkflow,
@@ -14,15 +15,14 @@ import type {
  * ACP turns.
  */
 
-export type McpWorkspaceKind = "plan" | "mission";
+export type McpWorkspaceKind = "plan" | "mission" | "worker";
 
 /**
- * `/mcp` tool surface for a workspace kind. `worker` workspaces implement a
- * single orchestration task and get their own role-scoped tools, so they have
- * no Mission surface to expose.
+ * `/mcp` tool surface for a workspace kind: a **Plan** session delegates, a
+ * **Mission** session owns its orchestration DAG, and a **worker** workspace
+ * implements a single orchestration task and reports to its leader.
  */
-export const mcpWorkspaceKindFor = (kind: WorkspaceKind): McpWorkspaceKind | null =>
-  kind === "worker" ? null : kind;
+export const mcpWorkspaceKindFor = (kind: WorkspaceKind): McpWorkspaceKind | null => kind;
 
 /** Structured Mission failure; `code` keeps tool errors machine-readable. */
 export class MissionError extends Schema.TaggedError<MissionError>()("MissionError", {
@@ -38,6 +38,7 @@ export type MissionErrorCode =
   | "not_a_git_repository"
   | "worktree_creation_failed"
   | "invalid_transition"
+  | "invalid_phase"
   | "merge_failed"
   | "mission_archived";
 
@@ -61,6 +62,40 @@ export interface TransitionMissionInput {
   readonly workflow?: MissionWorkflow | undefined;
   /** Concise Markdown summary of the completed onboarding run. */
   readonly summary?: string | undefined;
+  /** Task DAG planned by `dag`/`max` mode build turns. */
+  readonly tasks?: readonly TaskSpecInput[] | undefined;
+  readonly edges?: readonly TaskEdgeInput[] | undefined;
+}
+
+/** `message_worker` tool input: quick reply to a worker question, or a steer. */
+export interface MessageWorkerInput {
+  readonly workspaceId: string;
+  readonly taskId: string;
+  readonly message: string;
+  readonly mode?: "reply" | "steer";
+}
+
+/** `manage_task` tool input: cancel, retry, or split one orchestration task. */
+export interface ManageTaskInput {
+  readonly workspaceId: string;
+  readonly taskId: string;
+  readonly action: "cancel" | "retry" | "split";
+  readonly reason?: string;
+  readonly subtasks?: readonly TaskSpecInput[];
+}
+
+/** `message_leader` tool input: a worker escalating to its Mission leader. */
+export interface MessageLeaderInput {
+  readonly workspaceId: string;
+  readonly kind: "question" | "stuck" | "progress";
+  readonly message: string;
+}
+
+/** `complete_task` tool input: a worker reporting its finished task. */
+export interface CompleteTaskInput {
+  readonly workspaceId: string;
+  readonly summary: string;
+  readonly outputJson?: Record<string, unknown>;
 }
 
 /** `create_mission` tool outcome: stages an Approve Mission gate on Plan. */
@@ -91,6 +126,26 @@ export interface MissionToolExecutor {
     workspaceId: string,
     input: TransitionMissionInput,
   ) => Effect.Effect<WorkspaceRowDto, MissionError>;
+  /** Mission → worker: reply to a question, or steer the worker immediately. */
+  readonly messageWorker: (
+    workspaceId: string,
+    input: MessageWorkerInput,
+  ) => Effect.Effect<unknown, MissionError>;
+  /** Mission → scheduler: cancel, retry, or split one orchestration task. */
+  readonly manageTask: (
+    workspaceId: string,
+    input: ManageTaskInput,
+  ) => Effect.Effect<unknown, MissionError>;
+  /** Worker → Mission: ask a question, report progress, or escalate being stuck. */
+  readonly messageLeader: (
+    workspaceId: string,
+    input: MessageLeaderInput,
+  ) => Effect.Effect<unknown, MissionError>;
+  /** Worker → Mission: finish the task with a summary and optional JSON output. */
+  readonly completeTask: (
+    workspaceId: string,
+    input: CompleteTaskInput,
+  ) => Effect.Effect<unknown, MissionError>;
 }
 
 /** One Mission action result: the row plus any structured merge conflict. */

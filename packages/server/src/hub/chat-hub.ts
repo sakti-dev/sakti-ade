@@ -4290,7 +4290,21 @@ export class ChatHub extends Context.Service<
           }
         };
 
+        /**
+         * Orchestration tool surface (Leader → worker, worker → leader) lands
+         * with the `DagScheduler`; until then these answer with a phase error
+         * instead of pretending a message was delivered.
+         */
+        const requireOrchestration = (toolName: string): Effect.Effect<never, MissionError> =>
+          Effect.fail(
+            missionError(
+              "invalid_phase",
+              `${toolName} needs a running orchestration run; this Mission has no scheduler yet`,
+            ),
+          );
+
         const missionTools: MissionToolExecutor = {
+          completeTask: () => requireOrchestration("complete_task"),
           createMission,
           getMission: (workspaceId, missionId) =>
             Effect.gen(function* getMission() {
@@ -4305,6 +4319,9 @@ export class ChatHub extends Context.Service<
                 Effect.map((rows) => rows.filter((row) => row.kind === "mission")),
               );
             }),
+          manageTask: () => requireOrchestration("manage_task"),
+          messageLeader: () => requireOrchestration("message_leader"),
+          messageWorker: () => requireOrchestration("message_worker"),
           transitionMission,
         };
 

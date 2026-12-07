@@ -125,11 +125,27 @@ export {
 export type {
   CreateMissionInput,
   CreateMissionResult,
+  ManageTaskInput,
   McpWorkspaceKind,
+  MessageLeaderInput,
+  MessageWorkerInput,
   MissionActionOutcome,
   MissionToolExecutor,
   TransitionMissionInput,
 } from "./mission/mission-service.ts";
+export {
+  allocateWorkerWorktree,
+  integrateWorkerAttempt,
+  removeWorkerWorktree,
+  workerSlug,
+} from "./orchestration/branch-integrator.ts";
+export type {
+  AllocateWorkerWorktreeInput,
+  AllocateWorkerWorktreeResult,
+  IntegrateWorkerAttemptInput,
+  IntegrateWorkerAttemptResult,
+  RemoveWorkerWorktreeInput,
+} from "./orchestration/branch-integrator.ts";
 export { findTool, toolsForKind } from "./mcp/tools.ts";
 export type { McpToolDefinition } from "./mcp/tools.ts";
 export { handleMcpMessage, MCP_PROTOCOL_VERSION, toMcpHttpResponse } from "./mcp/mcp-server.ts";

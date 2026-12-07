@@ -126,7 +126,10 @@ const isGitIgnored = (rootPath: string, relativePath: string): boolean =>
  * Symlinks the project's present, gitignored dependency caches into the new
  * worktree so `node_modules`/`.venv`/`target` are shared without a reinstall.
  */
-const linkDependencyDirs = (rootPath: string, worktreePath: string): readonly string[] => {
+export const linkDependencyDirs = (
+  rootPath: string,
+  worktreePath: string,
+): readonly string[] => {
   const linked: string[] = [];
   for (const relativePath of DEPENDENCY_DIR_LINKS) {
     const source = path.join(rootPath, relativePath);
