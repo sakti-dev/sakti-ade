@@ -21,6 +21,7 @@ import type {
   WorkspaceContextDto,
   WorkspaceRowDto,
   WorkspaceScriptsDto,
+  WorkspaceSpecFilesDto,
 } from "@sakti-code/server";
 
 import { createLogger } from "./logger";
@@ -394,6 +395,20 @@ export const fetchWorkspaceBranches = async (
     `/workspaces/${encodeURIComponent(workspaceId)}/branches`,
   );
   return result?.body ?? null;
+};
+
+/**
+ * `GET /workspaces/:id/spec-files`: the Markdown spec/ticket files written to
+ * `.agents/missions/<slug>/` in the Mission worktree, already sorted for
+ * display. Empty `files` means the Mission has no on-disk spec yet.
+ */
+export const fetchWorkspaceSpecFiles = async (
+  workspaceId: string,
+): Promise<WorkspaceSpecFilesDto> => {
+  const result = await request<WorkspaceSpecFilesDto>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/spec-files`,
+  );
+  return result?.body ?? { dir: "", files: [] };
 };
 
 export const runMissionAction = async (
