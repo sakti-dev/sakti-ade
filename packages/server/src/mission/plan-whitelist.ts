@@ -1,5 +1,6 @@
 import path from "node:path";
 
+import type { WorkspaceKind } from "../protocol.ts";
 import { isSpecifyEditablePath, missionSpecDirRelative } from "./spec-files.ts";
 
 /**
@@ -142,7 +143,7 @@ export interface PhasePermissionDecision {
 
 /** The subset of a workspace row the pre-tool-use policy depends on. */
 export interface PreToolUseRoleRow {
-  readonly kind: "plan" | "mission";
+  readonly kind: WorkspaceKind;
   readonly phase: string;
 }
 
@@ -151,7 +152,8 @@ export interface PreToolUseRoleRow {
  * active review step wins (read-only), then Plan (doc whitelist), then Specify
  * (read-only planning). `onboarding` Missions run in the project root and must
  * edit code, initialize git, and write `.agents/**`, so they stay
- * `unrestricted` like `build`.
+ * `unrestricted` like `build` — as do `worker` workspaces, which implement one
+ * orchestration task inside their own worktree.
  */
 export const resolvePreToolUseRole = (
   row: PreToolUseRoleRow | null,

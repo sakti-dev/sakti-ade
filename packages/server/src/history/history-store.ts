@@ -32,6 +32,7 @@ import type {
   ProjectWithWorkspacesDto,
   QueuedMessageDto,
   TurnSummaryDto,
+  WorkspaceKind,
   WorkspaceRowDto,
 } from "../protocol.ts";
 import { createProfileStore } from "./profiles-store.ts";
@@ -90,7 +91,7 @@ export interface WorkspaceSessionInfo {
 export interface WorkspaceLocation {
   readonly workspaceId: string;
   readonly projectId: string;
-  readonly kind: "plan" | "mission";
+  readonly kind: WorkspaceKind;
   readonly cwd: string;
 }
 
@@ -2203,7 +2204,7 @@ export class HistoryStore extends Context.Service<
               | {
                   id: string;
                   project_id: string;
-                  kind: "plan" | "mission";
+                  kind: WorkspaceKind;
                   worktree_path: string | null;
                   root_path: string | null;
                 }

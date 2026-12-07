@@ -668,11 +668,17 @@ export interface ProjectDto {
   readonly updatedAt: string | null;
 }
 
+/**
+ * Workspace classification: the pinned Plan of a project, a Mission worktree,
+ * or a Mission-scoped `worker` worktree owned by one orchestration task.
+ */
+export type WorkspaceKind = "plan" | "mission" | "worker";
+
 /** Persisted workspace row (`workspaces` table), served over HTTP. */
 export interface WorkspaceRowDto {
   readonly id: string;
   readonly projectId: string;
-  readonly kind: "plan" | "mission";
+  readonly kind: WorkspaceKind;
   readonly name: string;
   readonly status: "todo" | "in_progress" | "in_review" | "done" | "archived";
   readonly branch: string | null;
@@ -951,7 +957,7 @@ export interface WorkspaceContextUsageDto {
 export interface WorkspaceContextDto {
   readonly workspaceId: string;
   readonly name: string;
-  readonly kind: "plan" | "mission";
+  readonly kind: WorkspaceKind;
   /** Absolute workspace root (Mission worktree or project folder). */
   readonly root: string;
   readonly system: readonly WorkspaceContextItemDto[];

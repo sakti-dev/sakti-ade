@@ -85,6 +85,39 @@ export {
   REVIEW_VERDICT_PASS,
 } from "./mission/mission-prompts.ts";
 export { MissionError, missionError } from "./mission/mission-service.ts";
+export { mcpWorkspaceKindFor } from "./mission/mission-service.ts";
+export { OrchestrationStore } from "./orchestration/orchestration-store.ts";
+export type {
+  AttemptFailureOutcome,
+  CompleteTaskInput,
+  CompleteTaskOutcome,
+  CreateRunWithGraphInput,
+  CreatedRunGraph,
+  IdempotentReceiptInput,
+  OrchestrationArtifactRow,
+  OrchestrationAttemptRow,
+  OrchestrationAttemptStatus,
+  OrchestrationDb,
+  OrchestrationEdgeInput,
+  OrchestrationEdgeKind,
+  OrchestrationEdgeRow,
+  OrchestrationFailedStage,
+  OrchestrationLiveness,
+  OrchestrationMessageKind,
+  OrchestrationMessageRow,
+  OrchestrationMessageSender,
+  OrchestrationMode,
+  OrchestrationRunRow,
+  OrchestrationRunSnapshot,
+  OrchestrationRunStatus,
+  OrchestrationTaskInput,
+  OrchestrationTaskRole,
+  OrchestrationTaskRow,
+  OrchestrationTaskStatus,
+  RecordAttemptFailureInput,
+  RecordAttemptStartInput,
+  RecordMessageInput,
+} from "./orchestration/orchestration-store.ts";
 export {
   buildSequentialOrchestrationSnapshot,
   type SequentialOrchestrationInput,

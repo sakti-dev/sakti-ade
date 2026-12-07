@@ -13,6 +13,7 @@ import type {
   WorkspaceContextUsageDto,
   WorkspaceHistoryItemDto,
   WorkspaceHistoryRole,
+  WorkspaceKind,
 } from "../protocol.ts";
 
 /**
@@ -209,7 +210,7 @@ const fileItem = (
  * the Mission's goal plus approved spec summary for a worktree.
  */
 const roleBriefItem = (input: {
-  readonly kind: "plan" | "mission";
+  readonly kind: WorkspaceKind;
   readonly name: string;
   readonly phase: MissionPhase;
   readonly goal: string | null;
@@ -428,7 +429,7 @@ const estimateUsage = (input: {
 export interface WorkspaceContextInput {
   readonly workspaceId: string;
   readonly name: string;
-  readonly kind: "plan" | "mission";
+  readonly kind: WorkspaceKind;
   readonly phase: MissionPhase;
   readonly root: string;
   readonly goal: string | null;
