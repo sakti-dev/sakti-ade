@@ -4,6 +4,8 @@
  * side only serves paginated history reads.
  */
 
+import type { TaskEdgeInput, TaskSpecInput } from "./orchestration/dag-graph.ts";
+
 export type WorkspaceStatus = "idle" | "streaming" | "interrupted" | "needs_approval";
 
 export interface ChatSendCommand {
@@ -615,6 +617,9 @@ export interface ApproveBuildGateDto {
   readonly requestedAt: string;
   readonly recommendedMode?: BuildExecutionMode;
   readonly taskCount?: number;
+  /** Validated task DAG `transition_mission({ to: "build" })` planned. */
+  readonly tasks?: readonly TaskSpecInput[];
+  readonly edges?: readonly TaskEdgeInput[];
 }
 
 export type MissionApprovalDto = ApproveMissionGateDto | ApproveBuildGateDto;
