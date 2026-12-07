@@ -12,6 +12,7 @@ import type {
   TurnSummaryDto,
   WorkspaceBranchesDto,
   WorkspaceRowDto,
+  WorkspaceSpecFilesDto,
 } from "../protocol.ts";
 import { startRuntime } from "../runtime.ts";
 import type { RuntimeHandle } from "../runtime.ts";
@@ -1101,6 +1102,62 @@ describe("Agent role directives & MCP tool contracts", () => {
       expect(mission.baseBranch).toBe("feature/alt");
       expect(mission.worktreePath).toBeTruthy();
       expect(fs.existsSync(path.join(mission.worktreePath!, "alt.txt"))).toBe(true);
+    } finally {
+      await runtime.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
+describe("Mission spec files route", () => {
+  it("serves the .md spec files discovered in the Mission worktree", async () => {
+    const dir = makeTempDir("sakti-spec-files-");
+    const runtime = await startTestRuntime(dir);
+    try {
+      const root = makeProjectRepo(dir);
+      const project = await registerProject(runtime.httpUrl, root);
+      const planId = `${project.id}:plan`;
+
+      const proposal = await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Write specs as multiple Markdown files",
+        name: "Spec Files Mission",
+      });
+      expect(proposal.isError).toBe(false);
+
+      const mission = await approveMissionProposal(runtime.httpUrl, planId);
+      expect(mission.worktreePath).toBeTruthy();
+      const worktreePath = mission.worktreePath ?? "";
+      const slug = mission.id.slice(mission.id.indexOf(":") + 1);
+      expect(slug.length).toBeGreaterThan(0);
+
+      const specDir = path.join(worktreePath, ".agents", "missions", slug);
+      fs.mkdirSync(path.join(specDir, "tickets"), { recursive: true });
+      fs.writeFileSync(path.join(specDir, "spec.md"), "# spec\n");
+      fs.writeFileSync(path.join(specDir, "Plan.md"), "# plan\n");
+      fs.writeFileSync(path.join(specDir, "tickets", "01-db.md"), "# db\n");
+      fs.writeFileSync(path.join(specDir, "notes.txt"), "ignored\n");
+
+      const response = await fetch(
+        `${runtime.httpUrl}/workspaces/${encodeURIComponent(mission.id)}/spec-files`,
+        { headers: AUTH },
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("access-control-allow-origin")).toBe("*");
+      const dto = (await response.json()) as WorkspaceSpecFilesDto;
+      expect(dto.dir).toBe(`.agents/missions/${slug}`);
+      expect(dto.files.map((file) => file.path)).toStrictEqual([
+        "Plan.md",
+        "spec.md",
+        "tickets/01-db.md",
+      ]);
+      expect(dto.files[0]?.content).toBe("# plan\n");
+      expect(dto.files.at(-1)?.content).toBe("# db\n");
+
+      const unknown = await fetch(
+        `${runtime.httpUrl}/workspaces/${encodeURIComponent(`${project.id}:nope`)}/spec-files`,
+        { headers: AUTH },
+      );
+      expect(unknown.status).toBe(404);
     } finally {
       await runtime.stop();
       fs.rmSync(dir, { recursive: true, force: true });

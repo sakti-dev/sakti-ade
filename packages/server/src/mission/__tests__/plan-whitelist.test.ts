@@ -98,16 +98,80 @@ describe("evaluatePlanPermission", () => {
 describe("evaluatePhasePermission", () => {
   const root = "/workspace/repo";
 
-  it("blocks file mutations on specify so it stays focused on writing Plan.md", () => {
-    const decision = evaluatePhasePermission({
-      knownRawInput: { filePath: `${root}/packages/server/src/index.ts` },
+  it("allows Specify to write Markdown spec/ticket files inside .agents/missions/<slug>/", () => {
+    const slug = "my-mission";
+    for (const specPath of [
+      `${root}/.agents/missions/${slug}/spec.md`,
+      `${root}/.agents/missions/${slug}/Plan.md`,
+      `${root}/.agents/missions/${slug}/tickets/01-db.md`,
+      `.agents/missions/${slug}/README.md`,
+    ]) {
+      expect(
+        evaluatePhasePermission({
+          knownRawInput: { filePath: specPath },
+          missionSlug: slug,
+          params: { toolCall: { kind: "edit", toolName: "edit" } },
+          policyMode: "specify",
+          projectRoot: root,
+        }),
+      ).toStrictEqual({ allowAutoApprove: true });
+    }
+  });
+
+  it("blocks Specify file mutations outside its own spec directory", () => {
+    const slug = "my-mission";
+    const blocked = [
+      `${root}/packages/server/src/index.ts`,
+      `${root}/.agents/scripts.json`,
+      `${root}/.agents/missions/other-mission/spec.md`,
+      `${root}/.agents/missions/${slug}/notes.txt`,
+    ];
+    for (const targetPath of blocked) {
+      const decision = evaluatePhasePermission({
+        knownRawInput: { filePath: targetPath },
+        missionSlug: slug,
+        params: { toolCall: { kind: "edit", toolName: "edit" } },
+        policyMode: "specify",
+        projectRoot: root,
+      });
+      expect(decision.allowAutoApprove).toBe(false);
+      expect(decision.reject).toBeUndefined();
+      expect(decision.warning).toContain("Specify phase guard");
+      expect(decision.warning).toContain(`.agents/missions/${slug}/`);
+      expect(decision.warning).toContain("transition_mission");
+    }
+  });
+
+  it("blocks Specify file mutations when the Mission slug or target paths are unknown", () => {
+    const noSlug = evaluatePhasePermission({
+      knownRawInput: { filePath: `${root}/.agents/missions/my-mission/spec.md` },
       params: { toolCall: { kind: "edit", toolName: "edit" } },
       policyMode: "specify",
       projectRoot: root,
     });
+    expect(noSlug.allowAutoApprove).toBe(false);
+    expect(noSlug.warning).toContain(".agents/missions/<slug>/");
+
+    const noPaths = evaluatePhasePermission({
+      missionSlug: "my-mission",
+      params: { toolCall: { kind: "edit", toolName: "edit" } },
+      policyMode: "specify",
+      projectRoot: root,
+    });
+    expect(noPaths.allowAutoApprove).toBe(false);
+    expect(noPaths.warning).toContain("transition_mission");
+  });
+
+  it("keeps Specify shell guard behavior for mutating commands", () => {
+    const decision = evaluatePhasePermission({
+      knownRawInput: { command: "git commit -m 'spec'" },
+      missionSlug: "my-mission",
+      params: { toolCall: { kind: "execute", toolName: "bash" } },
+      policyMode: "specify",
+      projectRoot: root,
+    });
     expect(decision.allowAutoApprove).toBe(false);
-    expect(decision.reject).toBeUndefined();
-    expect(decision.warning).toContain("Specify phase guard");
+    expect(decision.warning).toContain(".agents/missions/my-mission/");
   });
 
   it("auto-rejects file edits and mutating shell commands on verify while keeping tests/reads runnable", () => {

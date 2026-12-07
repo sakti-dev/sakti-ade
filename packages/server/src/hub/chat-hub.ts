@@ -52,6 +52,7 @@ import {
   evaluatePhasePermission,
   resolvePreToolUseRole,
 } from "../mission/plan-whitelist.ts";
+import { missionSlugFromId } from "../mission/spec-files.ts";
 import { branchExists, resolveCurrentBranch } from "../worktree/git.ts";
 import type {
   CreateMissionInput,
@@ -556,6 +557,7 @@ const missionPromptContext = (row: WorkspaceRowDto, baseBranch: string): Mission
   baseBranch,
   branchName: row.branch,
   goal: row.goal ?? row.name,
+  missionSlug: missionSlugFromId(row.id),
   name: row.name,
   specSummary: row.specSummary,
   workflow: row.workflow ?? "full",
@@ -1722,6 +1724,8 @@ export class ChatHub extends Context.Service<
                       ? { allowAutoApprove: true }
                       : evaluatePhasePermission({
                           knownRawInput: knownTool?.rawInput,
+                          missionSlug:
+                            workspaceRow === null ? undefined : missionSlugFromId(workspaceRow.id),
                           params,
                           policyMode,
                           projectRoot: location.cwd,

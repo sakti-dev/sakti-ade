@@ -23,6 +23,11 @@ import { HistoryStore, planWorkspaceId } from "../history/history-store.ts";
 import { ChatHub } from "../hub/chat-hub.ts";
 import { handleMcpMessage, toMcpHttpResponse } from "../mcp/mcp-server.ts";
 import type { MissionError } from "../mission/mission-service.ts";
+import {
+  listMissionSpecFiles,
+  missionSlugFromId,
+  missionSpecDirRelative,
+} from "../mission/spec-files.ts";
 import { normalizeProfileRoles } from "../profiles/profile-roles.ts";
 import type {
   BuildExecutionMode,
@@ -952,6 +957,21 @@ export const handleHttpRequest = (
       return HttpServerResponse.jsonUnsafe({
         branches: listLocalBranches(location.cwd),
         currentBranch: resolveCurrentBranch(location.cwd),
+      }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+    }
+
+    const specFilesMatch = /^\/workspaces\/([^/]+)\/spec-files$/u.exec(url.pathname);
+    if (specFilesMatch !== null && request.method === "GET") {
+      const historyStore = yield* HistoryStore;
+      const workspaceId = decodeURIComponent(specFilesMatch[1] ?? "");
+      const location = yield* historyStore.getWorkspaceLocation(workspaceId);
+      if (location === null) {
+        return notFoundResponse(`unknown workspace: ${workspaceId}`);
+      }
+      const missionSlug = missionSlugFromId(workspaceId);
+      return HttpServerResponse.jsonUnsafe({
+        dir: missionSpecDirRelative(missionSlug),
+        files: listMissionSpecFiles(location.cwd, missionSlug),
       }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
     }
 

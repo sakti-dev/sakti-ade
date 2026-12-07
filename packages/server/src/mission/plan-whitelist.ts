@@ -1,10 +1,14 @@
 import path from "node:path";
 
+import { isSpecifyEditablePath, missionSpecDirRelative } from "./spec-files.ts";
+
 /**
  * Workspace & Mission-phase editability policy for ACP `session/request_permission`.
  * - **Plan** (`main`): may only edit onboarding/planning docs (`AGENTS.md`,
  *   `.agents/**`, root `*.md`, `docs/.../*.md`); never code.
- * - **Specify**: strictly read-only planning (writes `Plan.md` via MCP `transition_mission`).
+ * - **Specify**: may only write Markdown spec/ticket files inside
+ *   `.agents/missions/<slug>/`; the implementation handoff still goes through
+ *   MCP `transition_mission({ to: "build", specSummary })`.
  * - **Verify** (`review` turn): strictly read-only verification — file mutations
  *   and mutating shell commands are auto-rejected.
  * - **Onboarding**: unrestricted — it runs directly in the project root and must
@@ -201,6 +205,8 @@ export const evaluatePhasePermission = (input: {
   readonly toolName?: string | undefined;
   readonly title?: string | undefined;
   readonly knownRawInput?: unknown;
+  /** Mission slug (`<projectId>:<slug>` → `<slug>`), so Specify can write its own specs. */
+  readonly missionSlug?: string | undefined;
 }): PhasePermissionDecision => {
   if (input.policyMode === "unrestricted") {
     return { allowAutoApprove: true };
@@ -244,18 +250,26 @@ export const evaluatePhasePermission = (input: {
 
   if (input.policyMode === "specify") {
     if (isFileMutation) {
+      const missionSlug = input.missionSlug;
+      if (
+        missionSlug !== undefined &&
+        targetPaths.length > 0 &&
+        targetPaths.every((candidate) =>
+          isSpecifyEditablePath(candidate, input.projectRoot, missionSlug),
+        )
+      ) {
+        return { allowAutoApprove: true };
+      }
       return {
         allowAutoApprove: false,
-        warning:
-          'Specify phase guard: write your implementation spec via transition_mission({ to: "build", specSummary }) instead of editing repository files directly.',
+        warning: `Specify phase guard: only Markdown spec/ticket files inside ${missionSpecDirRelative(missionSlug ?? "<slug>")}/ may be written. Record the implementation handoff with transition_mission({ to: "build", specSummary }); every other repository file stays read-only.`,
       };
     }
     const commandText = commandTextFromPermission(toolCall, input.knownRawInput, input.title);
     if (isShellExecuteTool(kind, toolName) && MUTATING_SHELL_PATTERN.test(commandText)) {
       return {
         allowAutoApprove: false,
-        warning:
-          "Specify phase guard: mutating shell commands require confirmation; Specify should stay read-only while authoring Plan.md.",
+        warning: `Specify phase guard: mutating shell commands require confirmation; Specify only writes Markdown specs under ${missionSpecDirRelative(input.missionSlug ?? "<slug>")}/ and leaves the rest of the worktree untouched.`,
       };
     }
     return { allowAutoApprove: true };
