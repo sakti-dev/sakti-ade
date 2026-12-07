@@ -75,7 +75,7 @@ const getMissionTool: McpToolDefinition = {
 
 const transitionMissionTool: McpToolDefinition = {
   description:
-    'Advance this Mission. `to: "build"` records your spec summary and pauses for the user\'s Approve to Build gate; `to: "review"` requests a fresh adversarial review of the branch diff.',
+    'Advance this Mission. `to: "build"` records your spec summary and pauses for the user\'s Approve to Build gate; `to: "review"` requests a fresh adversarial review of the branch diff; `to: "done"` completes an onboarding Mission once `.agents/scripts.json`, `AGENTS.md`, and git setup are in place.',
   inputSchema: {
     additionalProperties: false,
     properties: {
@@ -89,7 +89,12 @@ const transitionMissionTool: McpToolDefinition = {
           "Concrete Markdown implementation plan produced by specify (rendered as Plan.md in the UI).",
         type: "string",
       },
-      to: { enum: ["build", "review"], type: "string" },
+      summary: {
+        description:
+          'Concise Markdown summary of the workspace setup and skill preferences when completing an onboarding Mission (`to: "done"`).',
+        type: "string",
+      },
+      to: { enum: ["build", "review", "done"], type: "string" },
       workflow: {
         description:
           'Optional workflow escalation while still specifying (`"full"` | `"hotfix"`), e.g. promoting a `hotfix` Mission to `"full"` when a spec/behavior change is discovered.',

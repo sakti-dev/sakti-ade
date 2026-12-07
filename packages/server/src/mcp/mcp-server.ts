@@ -129,9 +129,9 @@ const callTool = (input: {
     }
     case "transition_mission": {
       const { to } = input.args;
-      if (to !== "build" && to !== "review") {
+      if (to !== "build" && to !== "review" && to !== "done") {
         return Effect.succeed(
-          toolError(input.id, 'transition_mission requires to: "build" | "review"'),
+          toolError(input.id, 'transition_mission requires to: "build" | "review" | "done"'),
         );
       }
       const rawWorkflow = input.args.workflow;
@@ -142,10 +142,12 @@ const callTool = (input: {
       }
       const specSummary = optionalString(input.args.specSummary);
       const branchName = optionalString(input.args.branchName);
+      const summary = optionalString(input.args.summary);
       return Effect.map(
         input.executor.transitionMission(input.workspaceId, {
           ...(branchName === undefined ? {} : { branchName }),
           ...(specSummary === undefined ? {} : { specSummary }),
+          ...(summary === undefined ? {} : { summary }),
           to,
           ...(rawWorkflow === undefined ? {} : { workflow: rawWorkflow }),
         }),

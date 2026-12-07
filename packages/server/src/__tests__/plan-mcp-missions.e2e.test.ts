@@ -1107,3 +1107,312 @@ describe("Agent role directives & MCP tool contracts", () => {
     }
   }, 20_000);
 });
+
+describe("Onboarding Mission", () => {
+  it('runs on a greenfield root without git, completes via transition_mission({ to: "done" }), archives safely, and stays idempotent', async () => {
+    const dir = makeTempDir("sakti-onboarding-mission-");
+    const runtime = await startTestRuntime(dir);
+    const ws = await openWs(`${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`);
+    const collector = collectEvents(ws);
+    try {
+      // Greenfield: a plain folder with no git repository and no commit.
+      const root = path.join(dir, "greenfield");
+      fs.mkdirSync(root);
+      fs.writeFileSync(path.join(root, "README.md"), "# fresh project\n");
+      const project = await registerProject(runtime.httpUrl, root);
+      const planId = `${project.id}:plan`;
+      const onboardingId = `${project.id}:project-onboarding`;
+
+      const streaming = collector.next(
+        (event) =>
+          event.type === "workspace.status" &&
+          event.workspaceId === onboardingId &&
+          event.status === "streaming",
+        "onboarding turn streaming",
+      );
+      const started = await postMissionAction(runtime.httpUrl, planId, "start-onboarding");
+      expect(started.status).toBe(200);
+      const mission = (started.body as { mission: WorkspaceRowDto }).mission;
+      expect(mission.id).toBe(onboardingId);
+      expect(mission.kind).toBe("mission");
+      expect(mission.name).toBe("Project Onboarding");
+      expect(mission.phase).toBe("onboarding");
+      expect(mission.workflow).toBe("onboarding");
+      expect(mission.status).toBe("in_progress");
+      expect(mission.worktreePath).toBeNull();
+      // No git repository yet: the branch falls back to `main`.
+      expect(mission.branch).toBe("main");
+      expect(mission.baseBranch).toBe("main");
+
+      await streaming;
+      expect(
+        collector.events.some(
+          (event) =>
+            event.type === "projects.changed" &&
+            event.reason === "mission_created" &&
+            event.workspaceId === onboardingId,
+        ),
+      ).toBe(true);
+
+      await waitForLatestTurnSettled(runtime.httpUrl, onboardingId, "onboarding turn");
+      const onboardingText = turnText(await readTurns(runtime.httpUrl, onboardingId));
+      expect(onboardingText).toContain("# Role Directive: Onboarding Agent");
+      expect(onboardingText).toContain("Workflow: onboarding");
+      expect(onboardingText).toContain("greenfield");
+      expect(onboardingText).toContain(".agents/skills/");
+      expect(onboardingText).toContain("ask_question");
+      expect(onboardingText).toContain("AGENTS.md");
+      expect(onboardingText).toContain(".agents/scripts.json");
+      expect(onboardingText).toContain('transition_mission({ "to": "done"');
+
+      // Idempotent while the onboarding Mission is active: no duplicate row.
+      const again = await postMissionAction(runtime.httpUrl, planId, "start-onboarding");
+      expect(again.status).toBe(200);
+      expect((again.body as { mission: WorkspaceRowDto }).mission.id).toBe(onboardingId);
+      expect(
+        (await readProject(runtime.httpUrl, project.id)).workspaces.filter(
+          (workspace) => workspace.kind === "mission",
+        ),
+      ).toHaveLength(1);
+
+      const completed = await mcpCall(runtime.httpUrl, onboardingId, "transition_mission", {
+        summary:
+          "## Project setup\n\n- `git init` + initial commit on `main`\n- wrote `AGENTS.md`\n- declared `.agents/scripts.json` (`check`, `test`)\n- Build skills: `test-driven-development`",
+        to: "done",
+      });
+      expect(completed.isError).toBe(false);
+      const doneRow = await readMission(runtime.httpUrl, onboardingId);
+      expect(doneRow.phase).toBe("done");
+      expect(doneRow.status).toBe("done");
+      expect(doneRow.pendingApproval).toBeNull();
+      expect(doneRow.worktreePath).toBeNull();
+      expect(doneRow.specSummary).toContain(".agents/scripts.json");
+
+      // Archiving an onboarding Mission must never `git worktree remove` the
+      // project root checkout.
+      fs.writeFileSync(path.join(root, "kept.txt"), "root checkout\n");
+      const archived = await postMissionAction(runtime.httpUrl, onboardingId, "archive");
+      expect(archived.status).toBe(200);
+      expect((await readMission(runtime.httpUrl, onboardingId)).status).toBe("archived");
+      expect(fs.existsSync(path.join(root, "kept.txt"))).toBe(true);
+      expect(fs.readFileSync(path.join(root, "kept.txt"), "utf-8")).toBe("root checkout\n");
+      expect(fs.existsSync(path.join(root, "README.md"))).toBe(true);
+    } finally {
+      ws.close();
+      await runtime.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
+describe("Onboarding Mission guards", () => {
+  it('rejects transition_mission({ to: "done" }) outside onboarding and unknown transitions', async () => {
+    const dir = makeTempDir("sakti-onboarding-guard-");
+    const runtime = await startTestRuntime(dir);
+    try {
+      const root = makeProjectRepo(dir);
+      const project = await registerProject(runtime.httpUrl, root);
+      const planId = `${project.id}:plan`;
+
+      await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Ship the guard rails",
+        name: "Guard Rails",
+      });
+      const mission = await approveMissionProposal(runtime.httpUrl, planId);
+      expect(mission.phase).toBe("specify");
+
+      const unknownTarget = await mcpCall(runtime.httpUrl, mission.id, "transition_mission", {
+        to: "ship",
+      });
+      expect(unknownTarget.isError).toBe(true);
+      expect(unknownTarget.text).toContain('requires to: "build" | "review" | "done"');
+
+      // `done` is onboarding-only: `specify` must stay untouched.
+      const specifyDone = await mcpCall(runtime.httpUrl, mission.id, "transition_mission", {
+        summary: "premature",
+        to: "done",
+      });
+      expect(specifyDone.isError).toBe(true);
+      expect(specifyDone.text).toContain("only valid for onboarding Missions");
+      const stillSpecifying = await readMission(runtime.httpUrl, mission.id);
+      expect(stillSpecifying.phase).toBe("specify");
+      expect(stillSpecifying.status).toBe("todo");
+      expect(stillSpecifying.specSummary).toBeNull();
+
+      await mcpCall(runtime.httpUrl, mission.id, "transition_mission", {
+        specSummary: "Do the guarded thing.\nmock_review:pass",
+        to: "build",
+      });
+      expect((await postMissionAction(runtime.httpUrl, mission.id, "approve-build")).status).toBe(
+        200,
+      );
+      const buildDone = await mcpCall(runtime.httpUrl, mission.id, "transition_mission", {
+        summary: "premature",
+        to: "done",
+      });
+      expect(buildDone.isError).toBe(true);
+      expect(buildDone.text).toContain("only valid for onboarding Missions");
+      const stillBuilding = await readMission(runtime.httpUrl, mission.id);
+      expect(stillBuilding.phase).toBe("build");
+      expect(stillBuilding.status).toBe("in_progress");
+    } finally {
+      await runtime.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
+describe("Plan progress digests", () => {
+  it("injects completed Mission reports into Plan's outbound prompt only, keeps stored turns clean, and delivers them once", async () => {
+    const dir = makeTempDir("sakti-plan-progress-");
+    const runtime = await startTestRuntime(dir);
+    const ws = await openWs(`${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`);
+    const collector = collectEvents(ws);
+    try {
+      const root = makeProjectRepo(dir);
+      const project = await registerProject(runtime.httpUrl, root);
+      const planId = `${project.id}:plan`;
+
+      // 1. A Mission that merges: its digest carries the branch diffstat.
+      const mergedId = `${project.id}:progress-merge`;
+      const mergedSpecifyEnd = collector.next(
+        (event) => event.type === "turn.end" && event.workspaceId === mergedId,
+        "progress merge specify turn.end",
+      );
+      await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Ship the merged change",
+        name: "Progress Merge",
+      });
+      expect((await approveMissionProposal(runtime.httpUrl, planId)).id).toBe(mergedId);
+      await mergedSpecifyEnd;
+
+      const mergedBuildEnd = collector.next(
+        (event) => event.type === "turn.end" && event.workspaceId === mergedId,
+        "progress merge build turn.end",
+      );
+      await mcpCall(runtime.httpUrl, mergedId, "transition_mission", {
+        specSummary: "Add progress.ts.\nmock_review:pass",
+        to: "build",
+      });
+      expect((await postMissionAction(runtime.httpUrl, mergedId, "approve-build")).status).toBe(
+        200,
+      );
+      await mergedBuildEnd;
+
+      const mergedWorktree = (await readMission(runtime.httpUrl, mergedId)).worktreePath ?? "";
+      fs.writeFileSync(path.join(mergedWorktree, "progress.ts"), "export const progress = true;\n");
+      git(mergedWorktree, ["add", "."]);
+      git(mergedWorktree, ["commit", "-q", "-m", "add progress"]);
+
+      const mergedReviewEnd = collector.next(
+        (event) => event.type === "turn.end" && event.workspaceId === mergedId,
+        "progress merge review turn.end",
+      );
+      await mcpCall(runtime.httpUrl, mergedId, "transition_mission", { to: "review" });
+      await mergedReviewEnd;
+      expect(
+        (
+          await waitForMission(
+            runtime.httpUrl,
+            mergedId,
+            (mission) => mission.status === "in_review",
+            "progress merge in review",
+          )
+        ).phase,
+      ).toBe("review");
+      expect((await postMissionAction(runtime.httpUrl, mergedId, "complete-merge")).status).toBe(
+        200,
+      );
+      expect((await readMission(runtime.httpUrl, mergedId)).status).toBe("done");
+
+      // 2. A Mission marked done without merging.
+      const doneId = `${project.id}:progress-done`;
+      const doneSpecifyEnd = collector.next(
+        (event) => event.type === "turn.end" && event.workspaceId === doneId,
+        "progress done specify turn.end",
+      );
+      await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Ship via an external PR",
+        name: "Progress Done",
+      });
+      expect((await approveMissionProposal(runtime.httpUrl, planId)).id).toBe(doneId);
+      await doneSpecifyEnd;
+      expect((await postMissionAction(runtime.httpUrl, doneId, "mark-done")).status).toBe(200);
+
+      // 3. An onboarding Mission completed with `transition_mission({ to: "done" })`.
+      const onboardingId = `${project.id}:project-onboarding`;
+      const onboardingTurnEnd = collector.next(
+        (event) => event.type === "turn.end" && event.workspaceId === onboardingId,
+        "onboarding turn.end",
+      );
+      expect((await postMissionAction(runtime.httpUrl, planId, "start-onboarding")).status).toBe(
+        200,
+      );
+      await onboardingTurnEnd;
+      const onboardingDone = await mcpCall(runtime.httpUrl, onboardingId, "transition_mission", {
+        summary: "Wrote `AGENTS.md` and `.agents/scripts.json` for the project.",
+        to: "done",
+      });
+      expect(onboardingDone.isError).toBe(false);
+
+      // All three completions are queued and still invisible to Plan's UI.
+      const queued = await Effect.runPromise(
+        runtime.historyStore.listUndeliveredPlanProgressUpdates(project.id),
+      );
+      expect(queued).toHaveLength(3);
+      expect(queued.map((digest) => digest.outcome)).toStrictEqual(["merged", "done", "done"]);
+
+      // The next Plan prompt carries them as a `<system_progress_update>` prefix.
+      collector.events.length = 0;
+      const planTurn1End = waitForTurnEnd(collector, planId);
+      ws.send(
+        JSON.stringify({
+          text: "what landed while I was away?",
+          type: "chat.send",
+          workspaceId: planId,
+        }),
+      );
+      await planTurn1End;
+      const planTurn1 = (await readTurns(runtime.httpUrl, planId)).at(-1);
+      // Stored turn text stays exactly what the user typed.
+      expect(planTurn1?.userText).toBe("what landed while I was away?");
+      const outbound1 =
+        planTurn1?.blocks
+          .map((block) => (block.payload.kind === "text" ? block.payload.text : ""))
+          .join("\n") ?? "";
+      expect(outbound1).toContain("<system_progress_update");
+      expect(outbound1).toContain("</system_progress_update>");
+      expect(outbound1).toContain("NOT a user request");
+      expect(outbound1).toContain('outcome="merged"');
+      expect(outbound1).toContain("Progress Merge");
+      expect(outbound1).toContain("Progress Done");
+      expect(outbound1).toContain('workflow="onboarding"');
+      expect(outbound1).toContain("Project Onboarding");
+      expect(outbound1).toContain("DiffStat:");
+      expect(outbound1).toContain("progress.ts");
+      expect(outbound1).toContain("Current user message:\nwhat landed while I was away?");
+
+      // Delivered: nothing left for the next Plan prompt.
+      expect(
+        await Effect.runPromise(
+          runtime.historyStore.listUndeliveredPlanProgressUpdates(project.id),
+        ),
+      ).toHaveLength(0);
+      const planTurn2End = waitForTurnEnd(collector, planId);
+      ws.send(JSON.stringify({ text: "and now?", type: "chat.send", workspaceId: planId }));
+      await planTurn2End;
+      const planTurn2 = (await readTurns(runtime.httpUrl, planId)).at(-1);
+      expect(planTurn2?.userText).toBe("and now?");
+      const outbound2 =
+        planTurn2?.blocks
+          .map((block) => (block.payload.kind === "text" ? block.payload.text : ""))
+          .join("\n") ?? "";
+      expect(outbound2).not.toContain("system_progress_update");
+      expect(outbound2).toContain("Echo: and now?");
+    } finally {
+      ws.close();
+      await runtime.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

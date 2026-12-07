@@ -27,15 +27,21 @@ import type { HarnessInstaller } from "../harness/harness-contracts.ts";
 import { createHarnessRegistry } from "../harness/harness-registry.ts";
 import type { CreateHarnessRegistryOptions, HarnessRegistry } from "../harness/harness-registry.ts";
 import { HistoryStore } from "../history/history-store.ts";
-import type { MissionRowCreate, WorkspaceConfigPrefs } from "../history/history-store.ts";
+import type {
+  MissionProgressDigest,
+  MissionRowCreate,
+  WorkspaceConfigPrefs,
+} from "../history/history-store.ts";
 import {
   buildBuildPrompt,
   buildConflictRecoveryPrompt,
   buildMissionDirective,
+  buildOnboardingPrompt,
   buildPlanDirective,
   buildReviewPrompt,
   buildSpecifyPrompt,
   extractReviewFindings,
+  formatPlanProgressUpdateXml,
   MAX_REVIEW_ROUNDS,
   parseReviewVerdict,
 } from "../mission/mission-prompts.ts";
@@ -44,9 +50,9 @@ import { missionError } from "../mission/mission-service.ts";
 import {
   buildPermissionRejectOutcome,
   evaluatePhasePermission,
+  resolvePreToolUseRole,
 } from "../mission/plan-whitelist.ts";
-import type { PermissionPolicyMode } from "../mission/plan-whitelist.ts";
-import { branchExists } from "../worktree/git.ts";
+import { branchExists, resolveCurrentBranch } from "../worktree/git.ts";
 import type {
   CreateMissionInput,
   CreateMissionResult,
@@ -89,7 +95,7 @@ import type {
   WorkspaceRowDto,
 } from "../protocol.ts";
 import { ScriptRunner } from "../scripts/script-runner.ts";
-import { readRangeDiff } from "../worktree/git.ts";
+import { gitDiffStat, readRangeDiff } from "../worktree/git.ts";
 import {
   archiveMissionWorktree,
   createMissionWorktree,
@@ -136,6 +142,9 @@ const POST_SETTLE_CONTINUATION_TEXT = "(background work continuation)";
 const TOOL_CALL_TERMINAL_STATUSES = new Set(["completed", "failed", "error", "cancelled"]);
 
 const CONTINUATION_PROMPT_MAX_CHARS = 500;
+
+/** Completed-Mission digests echoed to a freshly spawned Plan session. */
+const RECENT_PLAN_PROGRESS_LIMIT = 5;
 
 /**
  * Removes and interrupts a registered per-workspace background fiber unless
@@ -592,33 +601,26 @@ const orchestrationSnapshotFor = (row: WorkspaceRowDto): MissionOrchestrationSna
     status: row.status,
   });
 
-/** Maps workspace state + active turn step onto its permission policy. */
-const policyModeForWorkspace = (
-  row: WorkspaceRowDto | null,
-  activeMissionStep: "review" | undefined,
-): PermissionPolicyMode => {
-  if (activeMissionStep === "review") {
-    return "verify";
-  }
-  if (row?.kind === "plan") {
-    return "plan";
-  }
-  if (row?.kind === "mission" && row.phase === "specify") {
-    return "specify";
-  }
-  return "unrestricted";
-};
-
 /** Standing role directive and MCP tool instructions for one workspace row. */
-const roleDirectiveForRow = (row: WorkspaceRowDto, project: ProjectRow | null): string | null => {
+const roleDirectiveForRow = (
+  row: WorkspaceRowDto,
+  project: ProjectRow | null,
+  recentProgress?: readonly MissionProgressDigest[] | undefined,
+): string | null => {
   if (row.kind === "plan") {
     return buildPlanDirective({
       baseBranch: project?.defaultBranch ?? "main",
       projectName: project?.name ?? row.projectId,
       rootPath: project?.rootPath ?? process.cwd(),
+      ...(recentProgress === undefined ? {} : { recentProgress }),
     });
   }
-  if (row.phase === "specify" || row.phase === "build" || row.phase === "review") {
+  if (
+    row.phase === "onboarding" ||
+    row.phase === "specify" ||
+    row.phase === "build" ||
+    row.phase === "review"
+  ) {
     return buildMissionDirective(
       row.phase,
       missionPromptContext(row, row.baseBranch ?? project?.defaultBranch ?? "main"),
@@ -1216,18 +1218,26 @@ export class ChatHub extends Context.Service<
               typeof property.title === "string" && property.title.trim().length > 0
                 ? property.title
                 : name;
-            const rawOptions = Array.isArray(property.enum)
-              ? property.enum
-              : Array.isArray(property.items?.enum)
-                ? property.items.enum
-                : undefined;
+            const isMultiArray = property.type === "array" && Array.isArray(property.items?.enum);
+            const rawOptions = isMultiArray
+              ? property.items?.enum
+              : Array.isArray(property.enum)
+                ? property.enum
+                : Array.isArray(property.items?.enum)
+                  ? property.items.enum
+                  : undefined;
             const options = rawOptions
               ?.filter((option): option is string => typeof option === "string")
               .map((option) => ({ label: option, value: option }));
             fields.push({
               label,
               name,
-              type: options === undefined || options.length === 0 ? "text" : "choice",
+              type:
+                options === undefined || options.length === 0
+                  ? "text"
+                  : isMultiArray
+                    ? "multi_select"
+                    : "choice",
               ...(options === undefined ? {} : { options }),
               ...(typeof property.description === "string" && property.description.length > 0
                 ? { placeholder: property.description }
@@ -1530,7 +1540,7 @@ export class ChatHub extends Context.Service<
             const savedSessionId = skipUnconfirmedSession ? null : sessionInfo?.harnessSessionId;
             const permissionMode = permissionModeFor(workspaceId);
             const workspaceRow = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
-            const activePolicy = policyModeForWorkspace(
+            const activePolicy = resolvePreToolUseRole(
               workspaceRow,
               activeTurns.get(workspaceId)?.missionStep,
             );
@@ -1706,7 +1716,7 @@ export class ChatHub extends Context.Service<
                       historyStore.getWorkspaceRow(workspaceId),
                     ]),
                   );
-                  const policyMode = policyModeForWorkspace(workspaceRow, active.missionStep);
+                  const policyMode = resolvePreToolUseRole(workspaceRow, active.missionStep);
                   const phaseGuard =
                     location === null
                       ? { allowAutoApprove: true }
@@ -2837,7 +2847,16 @@ export class ChatHub extends Context.Service<
               return null;
             }
             const project = yield* Effect.orDie(historyStore.getProjectById(row.projectId));
-            return roleDirectiveForRow(row, project);
+            if (row.kind !== "plan") {
+              return roleDirectiveForRow(row, project);
+            }
+            // A freshly spawned/restarted Plan session also needs to know what
+            // recently completed Missions landed, so seed it from the same
+            // digest store the outbound prompt injection reads.
+            const recentProgress = yield* Effect.orDie(
+              historyStore.listRecentPlanProgressUpdates(row.projectId, RECENT_PLAN_PROGRESS_LIMIT),
+            );
+            return roleDirectiveForRow(row, project, recentProgress);
           });
 
         /**
@@ -2982,7 +3001,29 @@ export class ChatHub extends Context.Service<
             }
             yield* Effect.orDie(historyStore.markTurnDispatched(turnId));
             unwindingByWorkspace.set(workspaceId, turnId);
-            return yield* connection.prompt(text);
+            // Silent Plan progress: completed-Mission digests ride ONLY the
+            // outbound prompt. They are marked delivered after dispatch, so a
+            // pre-dispatch handshake retry re-reads and keeps them.
+            const progressRow = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
+            const progressUpdates =
+              progressRow === null || progressRow.kind !== "plan" || text.trim().startsWith("/")
+                ? []
+                : yield* Effect.orDie(
+                    historyStore.listUndeliveredPlanProgressUpdates(progressRow.projectId),
+                  );
+            const outboundText =
+              progressUpdates.length === 0
+                ? text
+                : `${formatPlanProgressUpdateXml(progressUpdates)}\n\nCurrent user message:\n${text}`;
+            if (progressUpdates.length > 0) {
+              yield* Effect.orDie(
+                historyStore.markPlanProgressUpdatesDelivered(
+                  progressUpdates.map((update) => update.id),
+                  turnId,
+                ),
+              );
+            }
+            return yield* connection.prompt(outboundText);
           });
 
         const runTurn = (
@@ -3508,6 +3549,38 @@ export class ChatHub extends Context.Service<
           });
 
         /**
+         * Queues one completed-Mission report for the project's Plan session.
+         * Digests stay invisible in Plan's chat: they are delivered as a
+         * `<system_progress_update>` prefix on the next outbound ACP prompt
+         * and never stored as turn text.
+         */
+        const enqueueMissionProgress = (input: {
+          readonly projectId: string;
+          readonly mission: WorkspaceRowDto;
+          readonly outcome: MissionProgressDigest["outcome"];
+          readonly summary: string | null;
+          readonly diffStat: string | null;
+        }): Effect.Effect<void> =>
+          Effect.orDie(
+            historyStore.enqueuePlanProgressUpdate({
+              digest: {
+                baseBranch: input.mission.baseBranch,
+                branch: input.mission.branch,
+                completedAt: new Date().toISOString(),
+                diffStat: input.diffStat,
+                goal: input.mission.goal,
+                missionId: input.mission.id,
+                name: input.mission.name,
+                outcome: input.outcome,
+                summary: input.summary,
+                workflow: input.mission.workflow ?? "full",
+              },
+              missionId: input.mission.id,
+              projectId: input.projectId,
+            }),
+          );
+
+        /**
          * Plan → Mission proposal: validates git HEAD and computes the
          * collision-free branch preview, then stages an `approve_mission` gate
          * on the Plan workspace without creating a worktree yet.
@@ -3724,9 +3797,10 @@ export class ChatHub extends Context.Service<
           });
 
         /**
-         * Mission → build (`specSummary`) or → review. `build` only records the
-         * spec and opens the Approve to Build gate; `review` starts the fresh
-         * adversarial session immediately.
+         * Mission lifecycle transitions: `build` (`specSummary`) records the
+         * spec and opens the Approve to Build gate, `review` starts the fresh
+         * adversarial session immediately, and `done` completes an
+         * `onboarding` Mission with an optional `summary`.
          */
         const transitionMission = (
           workspaceId: string,
@@ -3738,6 +3812,33 @@ export class ChatHub extends Context.Service<
               return yield* missionError("invalid_transition", "this Mission is already done");
             }
             const project = yield* requireProject(row);
+
+            if (input.to === "done") {
+              if (row.phase !== "onboarding") {
+                return yield* missionError(
+                  "invalid_transition",
+                  'transition_mission({ to: "done" }) is only valid for onboarding Missions',
+                );
+              }
+              const summary = input.summary?.trim();
+              const updated = yield* applyMissionUpdate({
+                pendingApproval: null,
+                phase: "done",
+                specSummary:
+                  summary === undefined || summary.length === 0 ? row.specSummary : summary,
+                status: "done",
+                workspaceId,
+              });
+              yield* enqueueMissionProgress({
+                diffStat: null,
+                mission: updated,
+                outcome: "done",
+                projectId: updated.projectId,
+                summary: updated.specSummary,
+              });
+              yield* broadcastProjectsChanged(updated.projectId, "mission_updated", workspaceId);
+              return updated;
+            }
 
             if (input.to === "build") {
               if (row.phase !== "specify") {
@@ -3890,6 +3991,12 @@ export class ChatHub extends Context.Service<
               );
             }
             const row = yield* requireMission(workspaceId);
+            if (row.workflow === "onboarding") {
+              return yield* missionError(
+                "invalid_transition",
+                'an onboarding Mission completes with transition_mission({ to: "done" }) and never builds',
+              );
+            }
             const approval = row.pendingApproval;
             if (approval === null || approval.kind !== "approve_build") {
               return yield* missionError(
@@ -3934,6 +4041,12 @@ export class ChatHub extends Context.Service<
         ): Effect.Effect<MissionActionOutcome, MissionError> =>
           Effect.gen(function* completeMerge() {
             const row = yield* requireMission(workspaceId);
+            if (row.workflow === "onboarding") {
+              return yield* missionError(
+                "invalid_transition",
+                'an onboarding Mission has no branch to merge; complete it with transition_mission({ to: "done" })',
+              );
+            }
             if (row.status !== "in_review") {
               return yield* missionError(
                 "invalid_transition",
@@ -3944,6 +4057,13 @@ export class ChatHub extends Context.Service<
               return yield* missionError("merge_failed", "this Mission has no branch to merge");
             }
             const project = yield* requireProject(row);
+            // Captured before the worktree is dropped: the Plan digest keeps a
+            // bounded diffstat of what landed on the base branch.
+            const diffStat = gitDiffStat(
+              project.rootPath,
+              row.baseBranch ?? project.defaultBranch ?? "main",
+              row.branch,
+            );
             const merged = mergeMissionBranch({
               branch: row.branch,
               projectRootPath: project.rootPath,
@@ -3963,6 +4083,13 @@ export class ChatHub extends Context.Service<
                 status: "done",
                 worktreePath: null,
                 workspaceId,
+              });
+              yield* enqueueMissionProgress({
+                diffStat,
+                mission: updated,
+                outcome: "merged",
+                projectId: updated.projectId,
+                summary: updated.specSummary,
               });
               yield* broadcastProjectsChanged(updated.projectId, "mission_merged", workspaceId);
               yield* broadcastMissionOrchestration(updated);
@@ -4008,12 +4135,24 @@ export class ChatHub extends Context.Service<
         /** Mark Done without merging (external-PR workflow); keeps worktree. */
         const markDone = (workspaceId: string): Effect.Effect<MissionActionOutcome, MissionError> =>
           Effect.gen(function* markDone() {
-            yield* requireMission(workspaceId);
+            const row = yield* requireMission(workspaceId);
+            const project = yield* requireProject(row);
+            const diffStat =
+              row.branch === null || row.baseBranch === null
+                ? null
+                : gitDiffStat(project.rootPath, row.baseBranch, row.branch);
             const updated = yield* applyMissionUpdate({
               pendingApproval: null,
               phase: "done",
               status: "done",
               workspaceId,
+            });
+            yield* enqueueMissionProgress({
+              diffStat,
+              mission: updated,
+              outcome: "done",
+              projectId: updated.projectId,
+              summary: updated.specSummary,
             });
             yield* broadcastProjectsChanged(updated.projectId, "mission_updated", workspaceId);
             return { mission: updated };
@@ -4027,7 +4166,9 @@ export class ChatHub extends Context.Service<
             const row = yield* requireMission(workspaceId);
             const project = yield* requireProject(row);
             yield* scriptRunner.killWorkspace(workspaceId);
-            if (row.worktreePath !== null) {
+            // Onboarding Missions run in the project root (`worktreePath: null`);
+            // never hand the root checkout to `git worktree remove`.
+            if (row.worktreePath !== null && row.worktreePath !== project.rootPath) {
               archiveMissionWorktree({
                 projectRootPath: project.rootPath,
                 worktreePath: row.worktreePath,
@@ -4041,6 +4182,75 @@ export class ChatHub extends Context.Service<
             });
             yield* broadcastProjectsChanged(updated.projectId, "mission_archived", workspaceId);
             return { mission: updated };
+          });
+
+        /**
+         * Plan → Onboarding Mission: one setup Mission on the project root that
+         * initializes git, writes `AGENTS.md` + `.agents/scripts.json`, and
+         * records the user's per-phase skill preferences. Idempotent: an active
+         * (`status !== "done"`, non-archived) onboarding Mission is returned
+         * instead of spawning a duplicate.
+         */
+        const startOnboarding = (
+          planWorkspaceId: string,
+        ): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* startOnboarding() {
+            const plan = yield* requireWorkspaceRow(planWorkspaceId);
+            if (plan.kind !== "plan") {
+              return yield* missionError(
+                "wrong_workspace_kind",
+                "start_onboarding is only available on a Plan workspace",
+              );
+            }
+            const project = yield* requireProject(plan);
+            const rows = yield* Effect.orDie(historyStore.listProjectWorkspaces(project.id));
+            const existing = rows.find(
+              (candidate) =>
+                candidate.kind === "mission" &&
+                candidate.workflow === "onboarding" &&
+                candidate.status !== "done" &&
+                candidate.status !== "archived",
+            );
+            if (existing !== undefined) {
+              yield* broadcastProjectsChanged(project.id, "mission_updated", existing.id);
+              return { mission: existing };
+            }
+
+            const workspaceId = missionWorkspaceId(project.id, "project-onboarding", rows);
+            const currentBranch =
+              resolveCurrentBranch(project.rootPath) ?? project.defaultBranch ?? "main";
+            const roleConfig = yield* profileRoleConfig("build");
+            const harnessId = harnesses.normalize(roleConfig?.harnessId ?? null);
+            const row = yield* Effect.orDie(
+              historyStore.createMissionRow({
+                baseBranch: currentBranch,
+                branch: currentBranch,
+                goal: "Set up git, AGENTS.md, .agents/scripts.json, and workflow skill preferences.",
+                harnessId,
+                modelId: roleConfig?.modelId ?? null,
+                name: "Project Onboarding",
+                overridesProfile: false,
+                phase: "onboarding",
+                projectId: project.id,
+                status: "in_progress",
+                thinkingLevel: roleConfig?.thinkingLevel ?? null,
+                workflow: "onboarding",
+                workspaceId,
+                worktreePath: null,
+              }),
+            );
+            harnessByWorkspace.set(workspaceId, harnessId);
+            overridesProfileByWorkspace.set(workspaceId, false);
+            if (!(yield* overridesProfileFor(workspaceId))) {
+              yield* applyRoleConfig(workspaceId, "build");
+            }
+            yield* broadcastProjectsChanged(project.id, "mission_created", workspaceId);
+            yield* broadcastMissionOrchestration(row);
+            yield* startMissionTurn(
+              workspaceId,
+              buildOnboardingPrompt(missionPromptContext(row, currentBranch)),
+            );
+            return { mission: row };
           });
 
         const missionAction = (
@@ -4067,15 +4277,8 @@ export class ChatHub extends Context.Service<
             case "mark_done": {
               return markDone(workspaceId);
             }
-            // Wired by the onboarding-Mission workstream; the action exists in
-            // the protocol so the renderer and router can type against it.
             case "start_onboarding": {
-              return Effect.fail(
-                missionError(
-                  "invalid_input",
-                  "start_onboarding is not available in this build yet",
-                ),
-              );
+              return startOnboarding(workspaceId);
             }
             case "archive": {
               return archiveMission(workspaceId);

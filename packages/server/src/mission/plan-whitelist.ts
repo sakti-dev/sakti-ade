@@ -7,6 +7,9 @@ import path from "node:path";
  * - **Specify**: strictly read-only planning (writes `Plan.md` via MCP `transition_mission`).
  * - **Verify** (`review` turn): strictly read-only verification — file mutations
  *   and mutating shell commands are auto-rejected.
+ * - **Onboarding**: unrestricted — it runs directly in the project root and must
+ *   be able to initialize git, write `AGENTS.md` / `.agents/scripts.json`, and
+ *   run checks.
  * - **Build** & **Conflict Recovery**: unrestricted inside the Mission worktree.
  */
 
@@ -132,6 +135,40 @@ export interface PhasePermissionDecision {
   readonly reject?: boolean | undefined;
   readonly warning?: string | undefined;
 }
+
+/** The subset of a workspace row the pre-tool-use policy depends on. */
+export interface PreToolUseRoleRow {
+  readonly kind: "plan" | "mission";
+  readonly phase: string;
+}
+
+/**
+ * Maps a workspace's state onto its pre-tool-use permission policy. The
+ * active review step wins (read-only), then Plan (doc whitelist), then Specify
+ * (read-only planning). `onboarding` Missions run in the project root and must
+ * edit code, initialize git, and write `.agents/**`, so they stay
+ * `unrestricted` like `build`.
+ */
+export const resolvePreToolUseRole = (
+  row: PreToolUseRoleRow | null,
+  activeMissionStep: "review" | undefined,
+): PermissionPolicyMode => {
+  if (activeMissionStep === "review") {
+    return "verify";
+  }
+  if (row?.kind === "plan") {
+    return "plan";
+  }
+  if (row?.kind === "mission") {
+    // `onboarding` runs directly in the project root: git init, `AGENTS.md`,
+    // `.agents/scripts.json` and script verification all need writes.
+    if (row.phase === "onboarding") {
+      return "unrestricted";
+    }
+    return row.phase === "specify" ? "specify" : "unrestricted";
+  }
+  return "unrestricted";
+};
 
 const commandTextFromPermission = (
   toolCall: Record<string, unknown>,

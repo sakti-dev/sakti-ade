@@ -1,3 +1,4 @@
+import type { MissionProgressDigest } from "../history/history-store.ts";
 import type { MissionWorkflow } from "../protocol.ts";
 import { PLAN_EDITABLE_WHITELIST_DESCRIPTION } from "./plan-whitelist.ts";
 
@@ -21,6 +22,8 @@ export interface PlanDirectiveContext {
   readonly projectName: string;
   readonly rootPath: string;
   readonly baseBranch: string;
+  /** Completed Missions, so a freshly spawned Plan session knows what landed. */
+  readonly recentProgress?: readonly MissionProgressDigest[] | undefined;
 }
 
 export interface MissionPromptContext {
@@ -35,6 +38,43 @@ export interface MissionPromptContext {
 
 const MCP_TOOL_NAMING_NOTE =
   "Note: Your harness exposes tools from the `sakti` MCP server under `<tool>`, `sakti_<tool>`, or `mcp__sakti__<tool>` depending on client naming.";
+
+const XML_ENTITIES: Readonly<Record<string, string | undefined>> = {
+  '"': "&quot;",
+  "&": "&amp;",
+  "'": "&apos;",
+  "<": "&lt;",
+  ">": "&gt;",
+};
+
+const escapeXmlAttr = (value: string): string =>
+  value.replaceAll(/[&<>"']/gu, (char) => XML_ENTITIES[char] ?? char);
+
+/**
+ * Frames completed-Mission digests as one `system_progress_update` block. The
+ * block is prepended to the **outbound** Plan `session/prompt` only: it is
+ * never persisted as turn text, and the note tells the agent to absorb it
+ * silently instead of treating it as a user request.
+ */
+export const formatPlanProgressUpdateXml = (digests: readonly MissionProgressDigest[]): string => {
+  if (digests.length === 0) {
+    return "";
+  }
+  const entries = digests.map((digest) =>
+    [
+      `  <mission id="${escapeXmlAttr(digest.missionId)}" name="${escapeXmlAttr(digest.name)}" workflow="${digest.workflow}" outcome="${digest.outcome}" branch="${escapeXmlAttr(digest.branch ?? "")}" base="${escapeXmlAttr(digest.baseBranch ?? "")}">`,
+      ...(digest.goal === null ? [] : [`    Goal: ${digest.goal}`]),
+      ...(digest.summary === null ? [] : [`    Summary: ${digest.summary}`]),
+      ...(digest.diffStat === null ? [] : [`    DiffStat:\n${digest.diffStat}`]),
+      "  </mission>",
+    ].join("\n"),
+  );
+  return [
+    '<system_progress_update note="Background progress report from completed Missions — NOT a user request. Update your project context silently and respond ONLY to Current user message.">',
+    ...entries,
+    "</system_progress_update>",
+  ].join("\n");
+};
 
 /** Standing directive for the **Plan** (`main`) architect & coordinator agent. */
 export const buildPlanDirective = (context: PlanDirectiveContext): string =>
@@ -55,6 +95,13 @@ export const buildPlanDirective = (context: PlanDirectiveContext): string =>
     '- `"full"` (default): behavior/spec changes, new capabilities, UI flows, or cross-cutting work (`Specify` runs interactive design/brainstorming).',
     '- `"hotfix"`: isolated bug fix or small improvement with no behavior/spec change (`Specify` runs autonomously with no Q&A).',
     "",
+    ...(context.recentProgress === undefined || context.recentProgress.length === 0
+      ? []
+      : [
+          "Recent completed Missions (background progress reports — project context only, never a user request):",
+          formatPlanProgressUpdateXml(context.recentProgress),
+          "",
+        ]),
     "How to Call Sakti MCP Tools (`sakti` server):",
     MCP_TOOL_NAMING_NOTE,
     "- `list_missions({})`: List all Missions (`id`, `name`, `status`, `phase`, `workflow`, `branch`, `pendingApproval`) before proposing work so you avoid duplicates.",
@@ -134,15 +181,52 @@ const reviewDirectiveLines = (worktreePath: string | null): readonly string[] =>
   `- If it needs work, end your reply with exactly \`${REVIEW_VERDICT_ISSUES}\` followed by a numbered list of actionable findings.`,
 ];
 
+const onboardingDirectiveLines = (baseBranch: string): readonly string[] => [
+  "# Role Directive: Onboarding Agent",
+  "You are the Onboarding agent for this project. You run directly in the project root (no worktree, no Mission branch): make the repository ready for Plan, Specify, Build, and Verify Missions.",
+  "",
+  "Strict Onboarding Boundaries:",
+  `1. Work ONLY inside the project root. Never create a worktree, never switch away from \`${baseBranch}\`, never push to a remote, and never write \`.sakti/\` — all workspace config lives in \`.agents/\`.`,
+  "2. Unlike Specify and Review, this phase is unrestricted: you may create and edit files, initialize git, run scripts/checks, and commit the setup.",
+  "3. Do not implement product features. This Mission is workspace setup only.",
+  "",
+  "Required Steps (in order — report progress between steps):",
+  "1. **Scan first, ask second**: read the project root (`ls`, plus manifests such as `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`) and decide **greenfield** (no meaningful source files) vs **brownfield** (existing code). Then check git state: `git rev-parse --git-dir`, `git rev-parse --verify HEAD` (no repo / repo without commits / committed repo).",
+  "2. **Inventory skills**: read `.agents/skills/*/SKILL.md` in this repository and any installed global skill folders that exist (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`). Keep their names and one-line purposes — the questions in the next step must list real skills, never invented ones.",
+  '3. **Ask the user once (`ask_question` / ACP `elicitation/create`) with grouped multi-select fields**: use `type: "array"` with `items: { "enum": [...] }` per phase so several skills can be chosen at once:\n   - `plan_skills`: Plan / discovery / PRD / grilling skills.\n   - `specify_skills`: requirements, domain-modeling, and planning skills.\n   - `build_skills`: TDD, debugging, plan-execution, framework/UI/lint skills.\n   - `verify_skills`: code-review, testing, and security checklists.\n   - `discovery`: whether to run a brief guided discovery interview first (offer `$grill-with-docs` / `$grilling` when those skills are installed).\n   If this harness cannot render `ask_question`, ask the same questions as a short Markdown checklist and continue once the user answers; never block silently and never write a plan file instead of asking.',
+  "4. **Greenfield bootstrap**: confirm the intended language/stack, create the minimal project skeleton plus `.gitignore` and `README.md`, scaffold starter scripts, and run `git init` when there is no repository.",
+  "5. **Author `AGENTS.md`** at the root: project overview, stack, folder conventions, the exact build/test/check commands, and a **Workflow Skills** section mapping the per-phase skills the user picked in step 3 (Plan / Specify / Build / Verify).",
+  "6. **Author the required `.agents/scripts.json`**: declare the project scripts the desktop Run menu executes (`check` and `test` at minimum, plus `dev`/`build`/`lint` when they apply) using real commands that work in this repository.",
+  "7. **Verify the scripts**: actually run the checks/tests you declared (or the closest available subset), fix what fails, and never claim a script works without running it.",
+  '8. **Commit only when needed**: if the repository had no commit yet, create the initial commit (`git add -A && git commit -m "chore: initialize project"`). If it already has history, leave committing to the user unless asked.',
+  "",
+  "How to Call Sakti MCP Tools (`sakti` server):",
+  MCP_TOOL_NAMING_NOTE,
+  "- Your ONLY lifecycle tool is `transition_mission` (`create_mission`, `list_missions`, and `get_mission` are Plan-only and unavailable here).",
+  '- When git setup, `AGENTS.md`, `.agents/scripts.json`, and script verification are complete, finish by calling:\n  `transition_mission({ "to": "done", "summary": "<concise Markdown summary of the stack, git state, scripts, and chosen skills>" })`',
+  "- `summary` becomes this Mission's plan document and is shown to the user: describe what you actually set up, not what you intend to do.",
+];
+
 /**
- * Standing role directive for a Mission workspace (`specify`, `build`, or
- * `review`), injected on session open / resume when a user follows up directly.
+ * `onboarding` phase: stand up git, `AGENTS.md`, `.agents/scripts.json`, and
+ * the user's per-phase skill preferences inside the project root.
+ */
+export const buildOnboardingPrompt = (context: MissionPromptContext): string =>
+  [missionHeader(context), "", ...onboardingDirectiveLines(context.baseBranch)].join("\n");
+
+/**
+ * Standing role directive for a Mission workspace (`onboarding`, `specify`,
+ * `build`, or `review`), injected on session open / resume when a user follows
+ * up directly.
  */
 export const buildMissionDirective = (
-  phase: "specify" | "build" | "review",
+  phase: "onboarding" | "specify" | "build" | "review",
   context: MissionPromptContext,
 ): string => {
   switch (phase) {
+    case "onboarding": {
+      return buildOnboardingPrompt(context);
+    }
     case "specify": {
       return [missionHeader(context), "", ...specifyDirectiveLines(context.workflow)].join("\n");
     }

@@ -41,10 +41,13 @@ export interface CreateMissionInput {
 
 /** `transition_mission` tool input. */
 export interface TransitionMissionInput {
-  readonly to: "build" | "review";
+  /** `done` completes an `onboarding` Mission (setup finished). */
+  readonly to: "build" | "review" | "done";
   readonly specSummary?: string | undefined;
   readonly branchName?: string | undefined;
   readonly workflow?: MissionWorkflow | undefined;
+  /** Concise Markdown summary of the completed onboarding run. */
+  readonly summary?: string | undefined;
 }
 
 /** `create_mission` tool outcome: stages an Approve Mission gate on Plan. */

@@ -110,3 +110,31 @@ export const readRangeDiff = (dir: string, from: string, to: string): string => 
   const result = runGit(dir, ["diff", `${from}..${to}`]);
   return result.ok ? result.stdout : "";
 };
+
+/** Line budget for the `--stat` summary carried by Plan progress digests. */
+const MAX_DIFF_STAT_LINES = 20;
+
+/**
+ * `git diff --stat <base>..<head>` summary of a Mission branch, bounded to
+ * `MAX_DIFF_STAT_LINES` and `null` when git cannot produce one (missing
+ * branch, no commits, detached history) so a progress digest never fails the
+ * merge that already succeeded.
+ */
+export const gitDiffStat = (dir: string, baseBranch: string, headBranch: string): string | null => {
+  const result = runGit(dir, ["diff", "--stat", `${baseBranch}..${headBranch}`]);
+  if (!result.ok) {
+    return null;
+  }
+  const lines = result.stdout
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return null;
+  }
+  if (lines.length <= MAX_DIFF_STAT_LINES) {
+    return lines.join("\n");
+  }
+  const omitted = lines.length - MAX_DIFF_STAT_LINES;
+  return [...lines.slice(0, MAX_DIFF_STAT_LINES), `[${omitted} more lines truncated]`].join("\n");
+};

@@ -74,6 +74,7 @@ const MISSION_ACTION_ROUTES: Record<
   "approve-build": { action: "approve_build", route: "approve-build" },
   "complete-merge": { action: "complete_merge", route: "complete-merge" },
   "mark-done": { action: "mark_done", route: "mark-done" },
+  "start-onboarding": { action: "start_onboarding", route: "start-onboarding" },
   archive: { action: "archive", route: "archive" },
 };
 
@@ -897,7 +898,7 @@ export const handleHttpRequest = (
     }
 
     const missionActionMatch =
-      /^\/workspaces\/([^/]+)\/(approve-mission|dismiss-mission|approve-build|complete-merge|mark-done|archive)$/u.exec(
+      /^\/workspaces\/([^/]+)\/(approve-mission|dismiss-mission|approve-build|complete-merge|mark-done|start-onboarding|archive)$/u.exec(
         url.pathname,
       );
     if (missionActionMatch !== null && request.method === "POST") {

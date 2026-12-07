@@ -730,7 +730,8 @@ export interface MissionRowCreate {
   readonly name: string;
   readonly branch: string;
   readonly baseBranch: string;
-  readonly worktreePath: string;
+  /** `null` for onboarding Missions, which run directly in the project root. */
+  readonly worktreePath: string | null;
   readonly goal: string;
   readonly status: "todo" | "in_progress" | "in_review" | "done" | "archived";
   readonly phase: MissionPhase;
