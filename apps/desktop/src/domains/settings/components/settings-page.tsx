@@ -1,9 +1,9 @@
 import type {
+  AcpRegistryAgentDto,
   HarnessAvailabilityDto,
   ProfileDto,
   ProfileRoleConfig,
   ProfileRoleId,
-  ProfileRoles,
 } from "@sakti-code/server";
 import { useNavigate } from "@solidjs/router";
 import { FiArrowLeft } from "solid-icons/fi";
@@ -18,16 +18,30 @@ import {
   defaultProfileRoles,
   deleteProfile,
   harnessCatalog,
+  installProvider,
+  installingHarnesses,
+  loadRegistryAgents,
   modelChoices,
   profileList,
+  providerActionError,
   refreshHarnessCatalog,
   refreshModels,
   refreshProfiles,
+  registerProvider,
+  registryAgents,
+  registryLoading,
+  registryQuery,
   roleConfigOf,
   saveBinaryPath,
   selectActiveProfile,
+  setRegistryQuery,
   thinkingChoices,
+  uninstallProvider,
+  unregisterProvider,
   updateProfileRole,
+  verifyProvider,
+  verifyResultsByHarness,
+  verifyingHarnesses,
 } from "../stores/profiles-store";
 import {
   MEMORY_MODES,
@@ -44,15 +58,15 @@ import type { MemoryMode, ThemeMode } from "../stores/settings-store";
 
 /**
  * Dedicated `#/settings` page (Ticket 06): **General**, **Profiles**, and
- * **Harnesses** tabs backed by SQLite, replacing the cramped header popover.
+ * **Providers** tabs backed by SQLite, replacing the cramped header popover.
  */
 
-type SettingsTab = "general" | "harnesses" | "profiles";
+type SettingsTab = "general" | "profiles" | "providers";
 
 const TABS: readonly { id: SettingsTab; label: string }[] = [
   { id: "general", label: "General" },
   { id: "profiles", label: "Profiles" },
-  { id: "harnesses", label: "Harnesses" },
+  { id: "providers", label: "Providers" },
 ];
 
 const sectionTitle = (text: string) => (
@@ -400,17 +414,167 @@ const ProfilesSection = () => {
   );
 };
 
-const harnessStatus = (entry: HarnessAvailabilityDto): string => {
-  if (entry.available) {
-    return "Available";
+const providerStatus = (
+  entry: HarnessAvailabilityDto
+): { readonly label: string; readonly tone: "ok" | "muted" } => {
+  if (entry.installState === "installing") {
+    return { label: "Installing…", tone: "muted" };
   }
-  return entry.signInRequired ? "Sign in required" : "Not installed";
+  if (entry.signInRequired) {
+    return { label: "Sign in required", tone: "muted" };
+  }
+  if (!entry.available) {
+    return { label: "Not installed", tone: "muted" };
+  }
+  if (entry.activeSource === "override") {
+    return { label: "Available (Override)", tone: "ok" };
+  }
+  if (entry.activeSource === "managed") {
+    return { label: "Available (Managed)", tone: "ok" };
+  }
+  return { label: "Available (PATH)", tone: "ok" };
 };
 
-const HarnessCard = (props: { readonly entry: HarnessAvailabilityDto }) => {
+const ACTION_BUTTON_CLASS =
+  "border-border bg-background text-foreground hover:bg-secondary h-7 cursor-pointer rounded-md border px-2 text-[11.5px] font-medium transition-colors";
+
+const PILL_CLASS =
+  "rounded-full border px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap";
+
+/** Collapsible list of PATH candidates that failed or were blocked. */
+const ProviderDiagnostics = (props: {
+  readonly entry: HarnessAvailabilityDto;
+}) => (
+  <Show when={(props.entry.skippedCandidates?.length ?? 0) > 0}>
+    <details
+      class="mt-1.5"
+      data-testid={`provider-diagnostics-${props.entry.id}`}
+    >
+      <summary class="text-muted-foreground cursor-pointer text-[11px] font-medium">
+        Candidate diagnostics
+      </summary>
+      <ul class="border-border mt-1 flex flex-col gap-1 border-l pl-2">
+        <For each={props.entry.skippedCandidates}>
+          {(candidate) => (
+            <li class="text-[10.5px] leading-4">
+              <span class="text-muted-foreground font-mono">
+                {candidate.path}
+              </span>
+              <span class="text-muted-foreground"> — {candidate.reason}</span>
+              <Show when={candidate.blocked}>
+                <span
+                  class="text-warning font-semibold"
+                  data-testid={`provider-candidate-blocked-${props.entry.id}`}
+                >
+                  {" "}
+                  (blocked)
+                </span>
+              </Show>
+            </li>
+          )}
+        </For>
+      </ul>
+    </details>
+  </Show>
+);
+
+/** Install / Reinstall / Uninstall / Verify Connection buttons. */
+const ProviderActions = (props: { readonly entry: HarnessAvailabilityDto }) => {
+  const installState = () => props.entry.installState ?? "not_applicable";
+  const isBusy = () =>
+    installingHarnesses().includes(props.entry.id) ||
+    installState() === "installing";
+  const isManagedInstalled = () =>
+    (props.entry.managedBinaryPath ?? null) !== null ||
+    installState() === "installed";
+  const showInstall = () =>
+    props.entry.installable === true &&
+    installState() !== "installed" &&
+    installState() !== "installing";
+
+  return (
+    <div class="mt-2 flex flex-wrap items-center gap-1.5">
+      <Show when={showInstall()}>
+        <button
+          aria-label={`Install ${props.entry.label}`}
+          class={ACTION_BUTTON_CLASS}
+          disabled={isBusy()}
+          onClick={() => {
+            void installProvider(props.entry.id);
+          }}
+          type="button"
+        >
+          Install
+        </button>
+      </Show>
+      <Show when={isManagedInstalled()}>
+        <Show when={props.entry.installable === true}>
+          <button
+            aria-label={`Reinstall ${props.entry.label}`}
+            class={ACTION_BUTTON_CLASS}
+            disabled={isBusy()}
+            onClick={() => {
+              void installProvider(props.entry.id);
+            }}
+            type="button"
+          >
+            Reinstall
+          </button>
+        </Show>
+        <button
+          aria-label={`Uninstall ${props.entry.label}`}
+          class={ACTION_BUTTON_CLASS}
+          disabled={isBusy()}
+          onClick={() => {
+            void uninstallProvider(props.entry.id);
+          }}
+          type="button"
+        >
+          Uninstall
+        </button>
+      </Show>
+      <button
+        aria-label={`Verify ${props.entry.label} connection`}
+        class={ACTION_BUTTON_CLASS}
+        disabled={verifyingHarnesses().includes(props.entry.id)}
+        onClick={() => {
+          void verifyProvider(props.entry.id);
+        }}
+        type="button"
+      >
+        {verifyingHarnesses().includes(props.entry.id)
+          ? "Verifying…"
+          : "Verify Connection"}
+      </button>
+    </div>
+  );
+};
+
+/** Last `POST /harnesses/:id/verify` outcome for this provider. */
+const ProviderVerifyStatus = (props: {
+  readonly entry: HarnessAvailabilityDto;
+}) => (
+  <Show when={verifyResultsByHarness()[props.entry.id]} keyed>
+    {(result) => (
+      <p
+        class={`mt-1.5 text-[11px] ${result.ok ? "text-success" : "text-destructive"}`}
+        data-testid={`provider-verify-${props.entry.id}`}
+      >
+        {result.ok
+          ? `Verified — ${result.binaryPath ?? "connection ok"}`
+          : `Verify failed — ${result.reason ?? "unknown reason"}`}
+      </p>
+    )}
+  </Show>
+);
+
+const ProviderCard = (props: { readonly entry: HarnessAvailabilityDto }) => {
   const [path, setPath] = createSignal(
     props.entry.binaryPathOverride ?? props.entry.binaryPath ?? ""
   );
+  const status = () => providerStatus(props.entry);
+  const isRemovable = () =>
+    props.entry.source === "registry" || props.entry.source === "custom";
   const modelCount = () =>
     props.entry.configOptions.find((option) => option.id === "model")?.options
       .length ?? 0;
@@ -419,35 +583,77 @@ const HarnessCard = (props: { readonly entry: HarnessAvailabilityDto }) => {
     <div
       aria-label={props.entry.label}
       class="border-border bg-muted rounded-lg border p-3"
-      data-testid={`harness-card-${props.entry.id}`}
+      data-testid={`provider-card-${props.entry.id}`}
     >
-      <div class="flex items-center justify-between">
-        <div class="flex items-center gap-2">
-          <span class="text-foreground text-[12.5px] font-semibold">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex min-w-0 items-center gap-2">
+          <span class="text-foreground truncate text-[12.5px] font-semibold">
             {props.entry.label}
           </span>
           <span
-            class={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${
-              props.entry.available
+            class={`${PILL_CLASS} ${
+              status().tone === "ok"
                 ? "border-success/40 text-success"
                 : "border-border text-muted-foreground"
             }`}
           >
-            {harnessStatus(props.entry)}
+            {status().label}
           </span>
+          <Show when={props.entry.verified}>
+            <span
+              class={`${PILL_CLASS} border-success/40 text-success`}
+              data-testid={`provider-verified-${props.entry.id}`}
+            >
+              Verified
+            </span>
+          </Show>
+          <Show when={props.entry.detectedVersion}>
+            {(version) => (
+              <span class="text-muted-foreground font-mono text-[10.5px]">
+                v{version()}
+              </span>
+            )}
+          </Show>
         </div>
         <span class="text-muted-foreground font-mono text-[10.5px]">
           {props.entry.command}
         </span>
       </div>
 
+      <div class="text-muted-foreground mt-1.5 font-mono text-[10.5px]">
+        {props.entry.binaryPath ?? "No binary resolved"}
+      </div>
+
       <Show when={props.entry.reason}>
-        <p class="text-muted-foreground mt-1.5 text-[11px] leading-4">
+        <p class="text-warning mt-1 text-[11px] leading-4">
           {props.entry.reason}
         </p>
       </Show>
 
-      <div class="mt-2.5 flex items-center gap-1.5">
+      <Show when={props.entry.managedBinaryPath}>
+        {(managed) => (
+          <p class="text-muted-foreground mt-1 font-mono text-[10.5px]">
+            Managed binary: {managed()}
+            <Show when={props.entry.managedVersion}>
+              {(version) => <span> (v{version()})</span>}
+            </Show>
+          </p>
+        )}
+      </Show>
+
+      <ProviderDiagnostics entry={props.entry} />
+
+      <Show when={props.entry.installError}>
+        {(error) => (
+          <p class="text-destructive mt-1.5 text-[11px]" role="alert">
+            {error()}
+          </p>
+        )}
+      </Show>
+
+      <ProviderActions entry={props.entry} />
+
+      <div class="mt-2 flex items-center gap-1.5">
         <input
           aria-label={`${props.entry.label} binary path`}
           class="border-border bg-background text-foreground h-7 flex-1 rounded-md border px-2 font-mono text-[11px]"
@@ -457,7 +663,7 @@ const HarnessCard = (props: { readonly entry: HarnessAvailabilityDto }) => {
         />
         <button
           aria-label={`Save ${props.entry.label} binary path`}
-          class="border-border bg-background text-foreground hover:bg-secondary h-7 cursor-pointer rounded-md border px-2 text-[11.5px] font-medium"
+          class={ACTION_BUTTON_CLASS}
           onClick={() => {
             const trimmed = path().trim();
             void saveBinaryPath(
@@ -471,7 +677,7 @@ const HarnessCard = (props: { readonly entry: HarnessAvailabilityDto }) => {
         </button>
         <button
           aria-label={`Refresh models for ${props.entry.label}`}
-          class="border-border bg-background text-foreground hover:bg-secondary h-7 cursor-pointer rounded-md border px-2 text-[11.5px] font-medium"
+          class={ACTION_BUTTON_CLASS}
           onClick={() => {
             void refreshModels(props.entry.id);
           }}
@@ -480,7 +686,21 @@ const HarnessCard = (props: { readonly entry: HarnessAvailabilityDto }) => {
         >
           Refresh Models
         </button>
+        <Show when={isRemovable()}>
+          <button
+            aria-label={`Remove ${props.entry.label}`}
+            class="border-border bg-background text-destructive hover:bg-secondary h-7 cursor-pointer rounded-md border px-2 text-[11.5px] font-medium transition-colors"
+            onClick={() => {
+              void unregisterProvider(props.entry.id);
+            }}
+            type="button"
+          >
+            Remove
+          </button>
+        </Show>
       </div>
+
+      <ProviderVerifyStatus entry={props.entry} />
 
       <div class="text-muted-foreground mt-1.5 text-[10.5px]">
         {modelCount() === 0
@@ -491,19 +711,221 @@ const HarnessCard = (props: { readonly entry: HarnessAvailabilityDto }) => {
   );
 };
 
-const HarnessesSection = () => (
-  <section aria-label="Harnesses settings" class="max-w-[720px]">
-    {sectionTitle("Harnesses")}
-    {sectionHint(
-      "Both harnesses speak ACP over stdio. Binary overrides are stored in SQLite and win over PATH discovery."
-    )}
-    <div class="mt-3 flex flex-col gap-2">
-      <For each={harnessCatalog()}>
-        {(entry) => <HarnessCard entry={entry} />}
-      </For>
+const RegistryAgentRow = (props: { readonly agent: AcpRegistryAgentDto }) => (
+  <li class="border-border bg-background flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5">
+    <div class="min-w-0">
+      <div class="flex items-center gap-1.5">
+        <span class="text-foreground truncate text-[12px] font-medium">
+          {props.agent.name}
+        </span>
+        <span
+          class={`${PILL_CLASS} ${
+            props.agent.verified
+              ? "border-success/40 text-success"
+              : "border-warning/40 text-warning"
+          }`}
+        >
+          {props.agent.verified ? "Verified" : "Experimental"}
+        </span>
+        <span class="border-border text-muted-foreground rounded-full border px-1.5 py-0.5 text-[10px] font-semibold">
+          {props.agent.distribution}
+        </span>
+        <span class="text-muted-foreground font-mono text-[10px]">
+          v{props.agent.version}
+        </span>
+      </div>
+      <p class="text-muted-foreground mt-0.5 truncate text-[10.5px]">
+        {props.agent.description}
+      </p>
     </div>
-  </section>
+    <button
+      aria-label={`Register ${props.agent.name}`}
+      class={ACTION_BUTTON_CLASS}
+      disabled={props.agent.registered}
+      onClick={() => {
+        void registerProvider({
+          registryAgentId: props.agent.id,
+          source: "registry",
+        });
+      }}
+      type="button"
+    >
+      {props.agent.registered ? "Registered" : "Register"}
+    </button>
+  </li>
 );
+
+const CUSTOM_INPUT_CLASS =
+  "border-border bg-background text-foreground h-7 w-full rounded-md border px-2 text-[11.5px]";
+
+const CustomCommandForm = () => {
+  const [id, setId] = createSignal("");
+  const [label, setLabel] = createSignal("");
+  const [command, setCommand] = createSignal("");
+  const [args, setArgs] = createSignal("");
+
+  const submit = (event: SubmitEvent): void => {
+    event.preventDefault();
+    const trimmedId = id().trim();
+    if (trimmedId.length === 0) {
+      return;
+    }
+    const trimmedArgs = args().trim();
+    void registerProvider({
+      args: trimmedArgs.length === 0 ? [] : trimmedArgs.split(/\s+/u),
+      command: command().trim(),
+      id: trimmedId,
+      label: label().trim().length > 0 ? label().trim() : trimmedId,
+      source: "custom",
+    });
+  };
+
+  return (
+    <form
+      class="border-border bg-background mt-2 rounded-md border p-2.5"
+      onSubmit={submit}
+    >
+      <div class="grid grid-cols-2 gap-2">
+        <label class="flex flex-col gap-1 text-[10.5px] font-medium">
+          Provider id
+          <input
+            aria-label="Custom provider id"
+            class={CUSTOM_INPUT_CLASS}
+            onInput={(event) => setId(event.currentTarget.value)}
+            placeholder="my-agent"
+            value={id()}
+          />
+        </label>
+        <label class="flex flex-col gap-1 text-[10.5px] font-medium">
+          Label
+          <input
+            aria-label="Custom provider label"
+            class={CUSTOM_INPUT_CLASS}
+            onInput={(event) => setLabel(event.currentTarget.value)}
+            placeholder="My Agent"
+            value={label()}
+          />
+        </label>
+        <label class="col-span-2 flex flex-col gap-1 text-[10.5px] font-medium">
+          Command
+          <input
+            aria-label="Custom provider command"
+            class={CUSTOM_INPUT_CLASS}
+            onInput={(event) => setCommand(event.currentTarget.value)}
+            placeholder="npx -y my-agent-acp"
+            value={command()}
+          />
+        </label>
+        <label class="col-span-2 flex flex-col gap-1 text-[10.5px] font-medium">
+          Arguments (space-separated)
+          <input
+            aria-label="Custom provider arguments"
+            class={CUSTOM_INPUT_CLASS}
+            onInput={(event) => setArgs(event.currentTarget.value)}
+            placeholder="--acp --verbose"
+            value={args()}
+          />
+        </label>
+      </div>
+      <button class={`${ACTION_BUTTON_CLASS} mt-2`} type="submit">
+        Register custom provider
+      </button>
+    </form>
+  );
+};
+
+const AddAcpClientPanel = () => {
+  const [showCustom, setShowCustom] = createSignal(false);
+
+  return (
+    <div class="border-border bg-muted mt-5 rounded-lg border p-3">
+      {sectionTitle("Add ACP Client")}
+      <p class="text-muted-foreground mt-1 text-[11.5px] leading-4">
+        Browse the ACP Registry for clients to register, or register a custom
+        ACP command. Registered providers become available to Profiles.
+      </p>
+
+      <div class="mt-2.5 flex items-center gap-1.5">
+        <input
+          aria-label="Registry search"
+          class="border-border bg-background text-foreground h-7 w-[220px] rounded-md border px-2 text-[11.5px]"
+          onInput={(event) => setRegistryQuery(event.currentTarget.value)}
+          placeholder="Search registry agents"
+          type="search"
+          value={registryQuery()}
+        />
+        <button
+          aria-label="Browse Registry"
+          class={ACTION_BUTTON_CLASS}
+          disabled={registryLoading()}
+          onClick={() => {
+            void loadRegistryAgents(registryQuery());
+          }}
+          type="button"
+        >
+          {registryLoading() ? "Loading…" : "Browse Registry"}
+        </button>
+      </div>
+
+      <Show when={registryAgents().length > 0}>
+        <ul class="mt-2 flex flex-col gap-1.5">
+          <For each={registryAgents()}>
+            {(agent) => <RegistryAgentRow agent={agent} />}
+          </For>
+        </ul>
+      </Show>
+
+      <button
+        aria-expanded={showCustom() ? "true" : "false"}
+        class="text-muted-foreground hover:text-foreground mt-3 cursor-pointer text-[11px] font-medium underline-offset-2 hover:underline"
+        onClick={() => {
+          setShowCustom((prev) => !prev);
+        }}
+        type="button"
+      >
+        {showCustom() ? "Hide custom ACP command" : "Add custom ACP command"}
+      </button>
+      <Show when={showCustom()}>
+        <CustomCommandForm />
+      </Show>
+    </div>
+  );
+};
+
+const ProvidersSection = () => {
+  onSettled(() => {
+    void loadRegistryAgents();
+  });
+
+  return (
+    <section aria-label="Providers settings" class="max-w-[720px]">
+      {sectionTitle("Providers")}
+      {sectionHint(
+        "Providers are the ACP clients Profiles assign to mission roles. Register a client, install the app-managed binary when the host PATH is missing or blocked, or set a binary path override."
+      )}
+
+      <Show when={providerActionError()}>
+        {(error) => (
+          <p
+            class="text-destructive mt-2 text-[11.5px]"
+            data-testid="provider-action-error"
+            role="alert"
+          >
+            {error()}
+          </p>
+        )}
+      </Show>
+
+      <div class="mt-3 flex flex-col gap-2">
+        <For each={harnessCatalog()}>
+          {(entry) => <ProviderCard entry={entry} />}
+        </For>
+      </div>
+
+      <AddAcpClientPanel />
+    </section>
+  );
+};
 
 export const SettingsPage = () => {
   const navigate = useNavigate();
@@ -578,8 +1000,8 @@ export const SettingsPage = () => {
           <Show when={tab() === "profiles"}>
             <ProfilesSection />
           </Show>
-          <Show when={tab() === "harnesses"}>
-            <HarnessesSection />
+          <Show when={tab() === "providers"}>
+            <ProvidersSection />
           </Show>
         </main>
       </div>

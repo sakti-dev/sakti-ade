@@ -14,6 +14,7 @@ import {
   workspaces,
 } from "../db/schema.ts";
 import { dialectForHarnessId } from "../harness/acp-dialect.ts";
+import type { RegisteredProviderSpec } from "../harness/harness-contracts.ts";
 import type {
   BlockDto,
   BlockPayload,
@@ -1003,6 +1004,22 @@ export class HistoryStore extends Context.Service<
       readonly modelId: string | null;
       readonly thinkingLevel: string | null;
     }) => Effect.Effect<void, HistoryError>;
+    /** Every registered ACP provider, built-ins first, ordered by creation. */
+    readonly listRegisteredProviders: () => Effect.Effect<
+      readonly RegisteredProviderSpec[],
+      HistoryError
+    >;
+    /** Upserts one registered ACP provider by id. */
+    readonly upsertRegisteredProvider: (
+      spec: RegisteredProviderSpec
+    ) => Effect.Effect<void, HistoryError>;
+    /**
+     * Deletes one registered ACP provider; built-ins are refused. False when
+     * the id is unknown or the provider is built-in.
+     */
+    readonly deleteRegisteredProvider: (
+      providerId: string
+    ) => Effect.Effect<boolean, HistoryError>;
     readonly flush: Effect.Effect<void, HistoryError>;
   }
 >()("@sakti/HistoryStore") {
@@ -2487,6 +2504,12 @@ export class HistoryStore extends Context.Service<
             runDb(() => profileStore.setWorkspaceOverridesProfile(input)),
           setWorkspaceRoleConfig: (input) =>
             runDb(() => profileStore.setWorkspaceRoleConfig(input)),
+          listRegisteredProviders: () =>
+            runDb(() => profileStore.listRegisteredProviders()),
+          upsertRegisteredProvider: (spec) =>
+            runDb(() => profileStore.upsertRegisteredProvider(spec)),
+          deleteRegisteredProvider: (providerId) =>
+            runDb(() => profileStore.deleteRegisteredProvider(providerId)),
           flush,
         };
       })

@@ -158,7 +158,7 @@ describe(App, () => {
     // Dedicated page, not the old 240px popover.
     expect(screen.getByRole("tab", { name: "General" })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "Profiles" })).toBeTruthy();
-    expect(screen.getByRole("tab", { name: "Harnesses" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Providers" })).toBeTruthy();
     expect(window.location.hash).toBe("#/settings");
 
     await fireEvent.click(

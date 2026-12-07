@@ -1,6 +1,7 @@
 import type {
   ConfigOptionDto,
   HarnessAvailabilityDto,
+  HarnessInstallUpdatedEvent,
   QueuedMessageDto,
   ServerEvent,
   TurnSummaryDto,
@@ -142,6 +143,28 @@ const [workspaceConfigByWorkspace, setWorkspaceConfigByWorkspace] =
 const [harnesses, setHarnesses] = createSignal<
   readonly HarnessAvailabilityDto[]
 >([]);
+
+/** Subscriber to live managed-install progress (Providers settings cards). */
+type HarnessInstallListener = (event: HarnessInstallUpdatedEvent) => void;
+const [harnessInstallListeners, setHarnessInstallListeners] = createSignal<
+  readonly HarnessInstallListener[]
+>([]);
+
+/**
+ * Registers a `harness.install.updated` listener; the returned function
+ * removes it again. The Providers store uses this to patch `installState`
+ * live and refresh `/harnesses` once a terminal state lands.
+ */
+const onHarnessInstallUpdated = (
+  listener: HarnessInstallListener
+): (() => void) => {
+  setHarnessInstallListeners((prev) => [...prev, listener]);
+  return () => {
+    setHarnessInstallListeners((prev) =>
+      prev.filter((registered) => registered !== listener)
+    );
+  };
+};
 /** Set when `agy` answers `-32000 Authentication required`. */
 const [signInRequired, setSignInRequired] = createSignal(false);
 const [workspaceUsageByWorkspace, setWorkspaceUsageByWorkspace] = createSignal<
@@ -875,6 +898,11 @@ const handleServerEvent = (event: ServerEvent): void => {
   }
 
   if (event.type === "harness.install.updated") {
+    // Providers settings cards patch `installState` live from these events;
+    // listeners refresh `/harnesses` themselves once a terminal state lands.
+    for (const listener of harnessInstallListeners()) {
+      listener(event);
+    }
     return;
   }
 
@@ -1331,6 +1359,7 @@ export {
   isActiveTurnStatus,
   lastUserMessageForWorkspace,
   loadOlderTurns,
+  onHarnessInstallUpdated,
   overridesProfile,
   permissionMode,
   promptSteers,

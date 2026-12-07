@@ -1,15 +1,18 @@
 import type {
+  AcpRegistryAgentDto,
   ConfigOptionDto,
   FileContentDto,
   FileDiffDto,
   FileDiffScope,
   FileSearchResultDto,
   HarnessAvailabilityDto,
+  HarnessVerifyResultDto,
   MissionConflictDto,
   OnboardingStatusDto,
   ProfileDto,
   ProfileRoles,
   ProjectWithWorkspacesDto,
+  RegisterHarnessInput,
   ScriptStateDto,
   SettingsProfilesDto,
   WorkspaceFileTreeDto,
@@ -122,6 +125,154 @@ export const setHarnessBinaryPathRequest = async (
     }
   );
   return result?.body?.harnesses ?? null;
+};
+
+/**
+ * Narrows wrapped list responses to their record shape: the frozen server
+ * surface returns bare arrays while the HTTP routes wrap them as
+ * `{ harnesses }` / `{ agents }`.
+ */
+const isResponseRecord = (body: unknown): body is Record<string, unknown> =>
+  typeof body === "object" && body !== null && !Array.isArray(body);
+
+/**
+ * Parses install/uninstall responses: the frozen server surface returns a
+ * bare availability array, the HTTP routes wrap it as `{ harnesses }`.
+ */
+const parseHarnessList = (
+  body:
+    | { readonly harnesses?: readonly HarnessAvailabilityDto[] }
+    | readonly HarnessAvailabilityDto[]
+    | null
+): readonly HarnessAvailabilityDto[] | null => {
+  if (isResponseRecord(body)) {
+    return body.harnesses ?? null;
+  }
+  return Array.isArray(body) ? body : null;
+};
+
+/** First actionable failure message: transport error or in-body `error`. */
+const requestErrorMessage = (
+  transport: string | undefined,
+  body: { readonly error?: string | undefined } | null
+): string | undefined => transport ?? body?.error ?? undefined;
+
+/** `GET /harnesses/registry?q=`: ACP Registry agents with install state. */
+export const fetchRegistryHarnesses = async (
+  query?: string
+): Promise<readonly AcpRegistryAgentDto[] | null> => {
+  const trimmed = query?.trim();
+  const search =
+    trimmed === undefined || trimmed.length === 0
+      ? ""
+      : `?q=${encodeURIComponent(trimmed)}`;
+  const result = await request<
+    | { readonly agents?: readonly AcpRegistryAgentDto[] }
+    | readonly AcpRegistryAgentDto[]
+    | null
+  >(`/harnesses/registry${search}`);
+  const body = result?.body ?? null;
+  if (isResponseRecord(body)) {
+    return body.agents ?? null;
+  }
+  return Array.isArray(body) ? body : null;
+};
+
+/**
+ * `POST /harnesses`: registers a Registry agent or a custom ACP command and
+ * returns the refreshed availability snapshot.
+ */
+export const registerHarnessRequest = async (
+  input: RegisterHarnessInput
+): Promise<{
+  readonly harnesses: readonly HarnessAvailabilityDto[];
+  readonly error?: string;
+} | null> => {
+  const result = await request<{
+    readonly harnesses?: readonly HarnessAvailabilityDto[];
+    readonly error?: string;
+  } | null>("/harnesses", {
+    body: JSON.stringify(input),
+    method: "POST",
+  });
+  if (result === null) {
+    return null;
+  }
+  const error = requestErrorMessage(result.error, result.body);
+  return {
+    harnesses: result.body?.harnesses ?? [],
+    ...(error === undefined ? {} : { error }),
+  };
+};
+
+/** `DELETE /harnesses/:id`: removes a non-builtin provider registration. */
+export const unregisterHarnessRequest = async (
+  harnessId: string
+): Promise<{
+  readonly harnesses: readonly HarnessAvailabilityDto[];
+  readonly error?: string;
+} | null> => {
+  const result = await request<{
+    readonly harnesses?: readonly HarnessAvailabilityDto[];
+    readonly error?: string;
+  } | null>(`/harnesses/${encodeURIComponent(harnessId)}`, {
+    method: "DELETE",
+  });
+  if (result === null) {
+    return null;
+  }
+  const error = requestErrorMessage(result.error, result.body);
+  return {
+    harnesses: result.body?.harnesses ?? [],
+    ...(error === undefined ? {} : { error }),
+  };
+};
+
+/** `POST /harnesses/:id/install`: starts a managed (app-owned) install. */
+export const installHarnessRequest = async (
+  harnessId: string
+): Promise<readonly HarnessAvailabilityDto[] | null> => {
+  const result = await request<
+    | { readonly harnesses?: readonly HarnessAvailabilityDto[] }
+    | readonly HarnessAvailabilityDto[]
+    | null
+  >(`/harnesses/${encodeURIComponent(harnessId)}/install`, {
+    method: "POST",
+  });
+  return parseHarnessList(result?.body ?? null);
+};
+
+/** `DELETE /harnesses/:id/install`: removes the managed install. */
+export const uninstallHarnessRequest = async (
+  harnessId: string
+): Promise<readonly HarnessAvailabilityDto[] | null> => {
+  const result = await request<
+    | { readonly harnesses?: readonly HarnessAvailabilityDto[] }
+    | readonly HarnessAvailabilityDto[]
+    | null
+  >(`/harnesses/${encodeURIComponent(harnessId)}/install`, {
+    method: "DELETE",
+  });
+  return parseHarnessList(result?.body ?? null);
+};
+
+/**
+ * `POST /harnesses/:id/verify`: probes override/PATH/managed candidates and
+ * returns the per-path diagnostics plus the detected version.
+ */
+export const verifyHarnessRequest = async (
+  harnessId: string
+): Promise<HarnessVerifyResultDto | null> => {
+  const result = await request<
+    HarnessVerifyResultDto | { readonly result?: HarnessVerifyResultDto } | null
+  >(`/harnesses/${encodeURIComponent(harnessId)}/verify`, {
+    method: "POST",
+  });
+  const body = result?.body ?? null;
+  if (body !== null && "harnessId" in body) {
+    return body;
+  }
+  return body?.result ?? null;
 };
 
 /** `GET /settings/profiles`: every Profile plus the active one. */

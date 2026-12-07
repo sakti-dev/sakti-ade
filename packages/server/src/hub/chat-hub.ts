@@ -45,6 +45,10 @@ import {
   type AcpContextUsage,
 } from "../harness/context-timeline.ts";
 import {
+  makeNoopHarnessInstaller,
+  type HarnessInstaller,
+} from "../harness/harness-contracts.ts";
+import {
   createHarnessRegistry,
   type CreateHarnessRegistryOptions,
   type HarnessRegistry,
@@ -733,6 +737,11 @@ export class ChatHub extends Context.Service<
     readonly harnessOptions?:
       | Omit<CreateHarnessRegistryOptions, "harnessScriptPath">
       | undefined;
+    /**
+     * Managed ACP provider installer (registry search, install/uninstall)
+     * for the Settings surface; defaults to a no-op installer when omitted.
+     */
+    readonly harnessInstaller?: HarnessInstaller | undefined;
     /** Root for managed Mission worktrees (`<userData>/worktrees`). */
     readonly worktreesRoot: string;
     /** Built-in `/mcp` server advertised on ACP `session/new`. */
@@ -920,6 +929,16 @@ export class ChatHub extends Context.Service<
         const storedOverrides = yield* Effect.orDie(
           historyStore.harnessBinaryOverrides()
         );
+        // Registered ACP providers (`registered_providers`, migration 11)
+        // hydrate from SQLite so registry/custom entries survive restarts;
+        // the managed installer drives install/uninstall from Settings.
+        const registeredProviders = yield* Effect.orDie(
+          historyStore.listRegisteredProviders()
+        );
+        const harnessInstaller =
+          options.harnessInstaller ??
+          options.harnessOptions?.installer ??
+          makeNoopHarnessInstaller();
         const harnesses = createHarnessRegistry({
           ...options.harnessOptions,
           ...(options.harnessScriptPath === undefined
@@ -929,6 +948,8 @@ export class ChatHub extends Context.Service<
             ...storedOverrides,
             ...(options.harnessOptions?.binaryOverrides ?? {}),
           },
+          registeredProviders,
+          installer: harnessInstaller,
         });
         // Per-workspace harness + permission mode. Both are hydrated from
         // SQLite on subscribe/first turn, and reset by `workspace.setHarness`.
@@ -4331,15 +4352,18 @@ export class ChatHub extends Context.Service<
 
         const settings = createSettingsSurface({
           applyRoleConfig,
+          broadcastInstallUpdated: (event) => broadcast(event),
           emitWorkspaceConfigSnapshot,
           harnessIdFor,
           harnesses,
           hasActiveTurn: (workspaceId) => activeTurns.has(workspaceId),
           historyStore,
+          installer: harnessInstaller,
           overridesProfileFor,
           stageProfileSync: (workspaceId) => {
             pendingProfileSync.add(workspaceId);
           },
+          withSpawner,
         });
 
         const handleCommand = (

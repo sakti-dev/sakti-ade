@@ -1,22 +1,32 @@
 import type {
+  AcpRegistryAgentDto,
   ConfigOptionChoiceDto,
   HarnessAvailabilityDto,
+  HarnessVerifyResultDto,
   ProfileDto,
   ProfileRoleConfig,
   ProfileRoleId,
   ProfileRoles,
+  RegisterHarnessInput,
 } from "@sakti-code/server";
 import { createSignal, flush } from "solid-js";
 
+import { onHarnessInstallUpdated } from "~/domains/chat/stores/chat-store";
 import {
   createProfileRequest,
   deleteProfileRequest,
   discoverHarnessModels,
   fetchHarnesses,
   fetchProfiles,
+  fetchRegistryHarnesses,
+  installHarnessRequest,
+  registerHarnessRequest,
   setActiveProfileRequest,
   setHarnessBinaryPathRequest,
+  uninstallHarnessRequest,
+  unregisterHarnessRequest,
   updateProfileRequest,
+  verifyHarnessRequest,
 } from "~/shared/lib/server-api";
 
 /**
@@ -71,7 +81,41 @@ const [harnessCatalog, setHarnessCatalog] = createSignal<
   readonly HarnessAvailabilityDto[]
 >([]);
 
-export { activeProfileId, harnessCatalog, profiles, setActiveProfileId };
+// Providers (registered ACP clients): registry browser + managed installs.
+const [registryAgents, setRegistryAgents] = createSignal<
+  readonly AcpRegistryAgentDto[]
+>([]);
+const [registryQuery, setRegistryQuery] = createSignal("");
+const [registryLoading, setRegistryLoading] = createSignal(false);
+/** Last `POST /harnesses/:id/verify` result per provider. */
+const [verifyResultsByHarness, setVerifyResultsByHarness] = createSignal<
+  Record<string, HarnessVerifyResultDto>
+>({});
+const [installingHarnesses, setInstallingHarnesses] = createSignal<
+  readonly string[]
+>([]);
+const [verifyingHarnesses, setVerifyingHarnesses] = createSignal<
+  readonly string[]
+>([]);
+const [providerActionError, setProviderActionError] = createSignal<
+  string | null
+>(null);
+
+export {
+  activeProfileId,
+  harnessCatalog,
+  installingHarnesses,
+  profiles,
+  providerActionError,
+  registryAgents,
+  registryLoading,
+  registryQuery,
+  setActiveProfileId,
+  setProviderActionError,
+  setRegistryQuery,
+  verifyingHarnesses,
+  verifyResultsByHarness,
+};
 
 const profileList = (): readonly ProfileDto[] => profiles() ?? [];
 
@@ -101,6 +145,151 @@ export const refreshHarnessCatalog = async (): Promise<void> => {
   }
   flush(() => {
     setHarnessCatalog(catalog);
+  });
+};
+
+const withId = (ids: readonly string[], id: string): readonly string[] =>
+  ids.includes(id) ? ids : [...ids, id];
+
+const withoutId = (ids: readonly string[], id: string): readonly string[] =>
+  ids.filter((item) => item !== id);
+
+/**
+ * Live managed-install progress: `harness.install.updated` patches the
+ * provider card's `installState` immediately, and a terminal state re-reads
+ * `/harnesses` once so the managed binary/version land on the card.
+ */
+onHarnessInstallUpdated((event) => {
+  flush(() => {
+    setHarnessCatalog((prev) =>
+      prev.map((entry) =>
+        entry.id === event.harnessId
+          ? {
+              ...entry,
+              installError: event.error ?? null,
+              installState: event.installState,
+              ...(event.managedVersion === null ||
+              event.managedVersion === undefined
+                ? {}
+                : { managedVersion: event.managedVersion }),
+            }
+          : entry
+      )
+    );
+  });
+  if (event.installState === "installed" || event.installState === "failed") {
+    void refreshHarnessCatalog();
+  }
+});
+
+/**
+ * Loads ACP Registry agents for the Providers browser (`q=` filters
+ * server-side; an empty query lists every agent). The synchronous signal
+ * writes skip `flush()` so it is safe to call from `onSettled`.
+ */
+export const loadRegistryAgents = async (query?: string): Promise<void> => {
+  if (query !== undefined) {
+    setRegistryQuery(query);
+  }
+  setRegistryLoading(true);
+  const agents = await fetchRegistryHarnesses(query);
+  flush(() => {
+    setRegistryLoading(false);
+    if (agents !== null) {
+      setRegistryAgents(agents);
+    }
+  });
+};
+
+/** Registers a provider (Registry agent or custom ACP command). */
+export const registerProvider = async (
+  input: RegisterHarnessInput
+): Promise<boolean> => {
+  const result = await registerHarnessRequest(input);
+  if (result === null) {
+    flush(() => {
+      setProviderActionError("server unavailable");
+    });
+    return false;
+  }
+  flush(() => {
+    setProviderActionError(result.error ?? null);
+    if (result.harnesses.length > 0) {
+      setHarnessCatalog(result.harnesses);
+    }
+    if (input.source === "registry" && input.registryAgentId !== undefined) {
+      const agentId = input.registryAgentId;
+      setRegistryAgents((prev) =>
+        prev.map((agent) =>
+          agent.id === agentId ? { ...agent, registered: true } : agent
+        )
+      );
+    }
+  });
+  return result.error === undefined;
+};
+
+/** Removes a non-builtin provider registration. */
+export const unregisterProvider = async (
+  harnessId: string
+): Promise<boolean> => {
+  const result = await unregisterHarnessRequest(harnessId);
+  if (result === null) {
+    flush(() => {
+      setProviderActionError("server unavailable");
+    });
+    return false;
+  }
+  flush(() => {
+    setProviderActionError(result.error ?? null);
+    if (result.harnesses.length > 0) {
+      setHarnessCatalog(result.harnesses);
+    }
+  });
+  return result.error === undefined;
+};
+
+/** Starts a managed (app-owned) install; progress streams via WS events. */
+export const installProvider = async (harnessId: string): Promise<void> => {
+  flush(() => {
+    setInstallingHarnesses((prev) => withId(prev, harnessId));
+  });
+  const updated = await installHarnessRequest(harnessId);
+  flush(() => {
+    setInstallingHarnesses((prev) => withoutId(prev, harnessId));
+    if (updated !== null) {
+      setHarnessCatalog(updated);
+      setProviderActionError(null);
+    }
+  });
+};
+
+/** Removes a managed install (falls back to PATH/override discovery). */
+export const uninstallProvider = async (harnessId: string): Promise<void> => {
+  flush(() => {
+    setInstallingHarnesses((prev) => withId(prev, harnessId));
+  });
+  const updated = await uninstallHarnessRequest(harnessId);
+  flush(() => {
+    setInstallingHarnesses((prev) => withoutId(prev, harnessId));
+    if (updated !== null) {
+      setHarnessCatalog(updated);
+      setProviderActionError(null);
+    }
+  });
+};
+
+/** Verifies one provider's connection and caches the per-path result. */
+export const verifyProvider = async (harnessId: string): Promise<void> => {
+  flush(() => {
+    setVerifyingHarnesses((prev) => withId(prev, harnessId));
+  });
+  const result = await verifyHarnessRequest(harnessId);
+  flush(() => {
+    setVerifyingHarnesses((prev) => withoutId(prev, harnessId));
+    if (result !== null) {
+      setVerifyResultsByHarness((prev) => ({ ...prev, [harnessId]: result }));
+    }
   });
 };
 

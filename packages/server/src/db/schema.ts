@@ -266,3 +266,24 @@ export const harnessSettings = sqliteTable("harness_settings", {
     .notNull()
     .default(sql`(CURRENT_TIMESTAMP)`),
 });
+
+/**
+ * Registered ACP providers (migration 11): the seeded built-ins
+ * (`vibe-acp`, `antigravity`) plus user-registered registry agents and
+ * custom command-line providers. `args_json` holds the launch args array.
+ */
+export const registeredProviders = sqliteTable("registered_providers", {
+  id: text("id").primaryKey(),
+  label: text("label").notNull(),
+  source: text("source", {
+    enum: ["builtin", "registry", "custom"],
+  }).notNull(),
+  registryAgentId: text("registry_agent_id"),
+  command: text("command").notNull(),
+  argsJson: text("args_json").notNull().default("[]"),
+  dialectId: text("dialect_id").notNull().default("vibe-acp"),
+  verified: integer("verified").notNull().default(0),
+  installable: integer("installable").notNull().default(0),
+  createdAt: text("created_at"),
+  updatedAt: text("updated_at"),
+});
