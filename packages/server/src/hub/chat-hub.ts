@@ -46,6 +46,7 @@ import {
   evaluatePhasePermission,
 } from "../mission/plan-whitelist.ts";
 import type { PermissionPolicyMode } from "../mission/plan-whitelist.ts";
+import { branchExists } from "../worktree/git.ts";
 import type {
   CreateMissionInput,
   CreateMissionResult,
@@ -545,6 +546,7 @@ const missionPromptContext = (row: WorkspaceRowDto, baseBranch: string): Mission
   goal: row.goal ?? row.name,
   name: row.name,
   specSummary: row.specSummary,
+  workflow: row.workflow ?? "full",
   worktreePath: row.worktreePath,
 });
 
@@ -640,7 +642,10 @@ export class ChatHub extends Context.Service<
     readonly missionAction: (
       workspaceId: string,
       action: MissionAction,
-      options?: { readonly mode?: BuildExecutionMode | undefined },
+      options?: {
+        readonly mode?: BuildExecutionMode | undefined;
+        readonly baseBranch?: string | undefined;
+      },
     ) => Effect.Effect<MissionActionOutcome, MissionError, ChildProcessSpawner.ChildProcessSpawner>;
     /** Mission row for HTTP/MCP reads; null when the id is unknown. */
     readonly getMissionRow: (workspaceId: string) => Effect.Effect<WorkspaceRowDto | null>;
@@ -3542,6 +3547,7 @@ export class ChatHub extends Context.Service<
               kind: "approve_mission",
               name: input.name,
               requestedAt: new Date().toISOString(),
+              workflow: input.workflow ?? "full",
             };
             const planWorkspace = yield* applyMissionUpdate({
               pendingApproval: approval,
@@ -3562,6 +3568,7 @@ export class ChatHub extends Context.Service<
          */
         const approveMissionCreation = (
           planWorkspaceId: string,
+          baseBranchOverride?: string,
         ): Effect.Effect<MissionActionOutcome, MissionError> =>
           Effect.gen(function* approveMissionCreation() {
             const plan = yield* requireWorkspaceRow(planWorkspaceId);
@@ -3579,10 +3586,25 @@ export class ChatHub extends Context.Service<
               );
             }
             const project = yield* requireProject(plan);
+            const trimmedOverride = baseBranchOverride?.trim();
+            const requestedBaseBranch =
+              trimmedOverride !== undefined && trimmedOverride.length > 0
+                ? trimmedOverride
+                : approval.baseBranch;
+            if (
+              trimmedOverride !== undefined &&
+              trimmedOverride.length > 0 &&
+              !branchExists(project.rootPath, requestedBaseBranch)
+            ) {
+              return yield* missionError(
+                "invalid_input",
+                `unknown base branch: ${requestedBaseBranch}`,
+              );
+            }
             const rows = yield* Effect.orDie(historyStore.listProjectWorkspaces(project.id));
             const missions = rows.filter((row) => row.kind === "mission");
             const created = createMissionWorktree({
-              baseBranch: approval.baseBranch,
+              baseBranch: requestedBaseBranch,
               missionName: approval.name,
               projectId: project.id,
               projectRootPath: project.rootPath,
@@ -3614,6 +3636,7 @@ export class ChatHub extends Context.Service<
               projectId: project.id,
               status: "todo",
               thinkingLevel: roleConfig?.thinkingLevel ?? null,
+              workflow: approval.workflow ?? "full",
               workspaceId,
               worktreePath: created.worktreePath,
             };
@@ -3760,6 +3783,7 @@ export class ChatHub extends Context.Service<
                 branch,
                 pendingApproval: approval,
                 specSummary,
+                ...(input.workflow === undefined ? {} : { workflow: input.workflow }),
                 workspaceId,
               });
               yield* broadcastProjectsChanged(updated.projectId, "mission_updated", workspaceId);
@@ -4019,11 +4043,14 @@ export class ChatHub extends Context.Service<
         const missionAction = (
           workspaceId: string,
           action: MissionAction,
-          actionOptions?: { readonly mode?: BuildExecutionMode | undefined },
+          actionOptions?: {
+            readonly mode?: BuildExecutionMode | undefined;
+            readonly baseBranch?: string | undefined;
+          },
         ): Effect.Effect<MissionActionOutcome, MissionError> => {
           switch (action) {
             case "approve_mission": {
-              return approveMissionCreation(workspaceId);
+              return approveMissionCreation(workspaceId, actionOptions?.baseBranch);
             }
             case "dismiss_mission": {
               return dismissMissionCreation(workspaceId);
@@ -4357,11 +4384,10 @@ export class ChatHub extends Context.Service<
             }
             case "mission.action": {
               return Effect.gen(function* handleCommand() {
-                const outcome = yield* missionAction(
-                  command.workspaceId,
-                  command.action,
-                  command.mode === undefined ? undefined : { mode: command.mode },
-                ).pipe(
+                const outcome = yield* missionAction(command.workspaceId, command.action, {
+                  ...(command.mode === undefined ? {} : { mode: command.mode }),
+                  ...(command.baseBranch === undefined ? {} : { baseBranch: command.baseBranch }),
+                }).pipe(
                   Effect.catch((error: MissionError) =>
                     Effect.gen(function* outcome() {
                       console.warn("[chat-hub] mission.action failed", {

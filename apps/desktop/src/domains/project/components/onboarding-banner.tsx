@@ -2,23 +2,17 @@ import { FiAlertTriangle } from "solid-icons/fi";
 import { createEffect, createMemo, Show } from "solid-js";
 
 import { sendMessage } from "~/domains/chat/stores/chat-store";
-import {
-  activeContextKey,
-  activeWorkspace,
-} from "~/domains/workspace/stores/workspace-store";
+import { activeContextKey, activeWorkspace } from "~/domains/workspace/stores/workspace-store";
 import { cn } from "~/shared/lib/cn";
 
-import {
-  needsOnboarding,
-  onboardingFor,
-  refreshOnboarding,
-} from "../stores/onboarding-store";
+import { needsOnboarding, onboardingFor, refreshOnboarding } from "../stores/onboarding-store";
 
 export const ONBOARDING_PROMPT = [
   "Onboard this project for Sakti Code:",
   "1. If the folder is not a git repository yet, run `git init` and create an initial commit.",
   "2. Author an AGENTS.md describing the project, its conventions, and how to build/test/lint it.",
   "3. Scaffold `.sakti/scripts.json` declaring the project's named run scripts (for example `dev`, `check`, `test`) mapped to their shell commands.",
+  "4. Inspect available skills in `.agents/skills/` and installed global skill folders, ask which skills/packs the user prefers per phase (Plan, Specify, Build, Verify), and record that phase skill mapping in `AGENTS.md`.",
   "Do not change any other files.",
 ].join("\n");
 
@@ -59,7 +53,7 @@ export const OnboardingBanner = () => {
       if (deps.isPlan && deps.workspaceId.length > 0) {
         void refreshOnboarding(deps.workspaceId);
       }
-    }
+    },
   );
 
   const status = createMemo(() => onboardingFor(workspaceId()));
@@ -69,11 +63,7 @@ export const OnboardingBanner = () => {
   });
   const show = () => {
     const current = status();
-    return (
-      activeWorkspace().type === "plan" &&
-      current !== undefined &&
-      needsOnboarding(current)
-    );
+    return activeWorkspace().type === "plan" && current !== undefined && needsOnboarding(current);
   };
 
   return (
@@ -86,14 +76,13 @@ export const OnboardingBanner = () => {
           <FiAlertTriangle size={14} />
         </span>
         <p class="text-muted-foreground min-w-0 flex-1 text-xs leading-relaxed">
-          This project is missing{" "}
-          <span class="text-foreground font-medium">{missing()}</span>. Run
+          This project is missing <span class="text-foreground font-medium">{missing()}</span>. Run
           onboarding to set up git, AGENTS.md, and project scripts.
         </p>
         <button
           class={cn(
             "border-input bg-secondary shrink-0 rounded-md border px-2.5 py-1",
-            "text-foreground hover:bg-accent text-xs font-medium transition-colors"
+            "text-foreground hover:bg-accent text-xs font-medium transition-colors",
           )}
           onClick={() => sendMessage(ONBOARDING_PROMPT)}
           type="button"

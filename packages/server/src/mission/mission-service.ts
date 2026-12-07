@@ -1,7 +1,7 @@
 import { Schema } from "effect";
 import type { Effect } from "effect";
 
-import type { ApproveMissionGateDto, WorkspaceRowDto } from "../protocol.ts";
+import type { ApproveMissionGateDto, MissionWorkflow, WorkspaceRowDto } from "../protocol.ts";
 
 /**
  * Mission lifecycle contract shared by the `/mcp` tool surface, the HTTP/WS
@@ -35,6 +35,7 @@ export const missionError = (code: MissionErrorCode, message: string): MissionEr
 export interface CreateMissionInput {
   readonly name: string;
   readonly goal: string;
+  readonly workflow?: MissionWorkflow | undefined;
   readonly harnessId?: string | undefined;
 }
 
@@ -43,6 +44,7 @@ export interface TransitionMissionInput {
   readonly to: "build" | "review";
   readonly specSummary?: string | undefined;
   readonly branchName?: string | undefined;
+  readonly workflow?: MissionWorkflow | undefined;
 }
 
 /** `create_mission` tool outcome: stages an Approve Mission gate on Plan. */

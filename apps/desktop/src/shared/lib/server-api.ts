@@ -16,6 +16,7 @@ import type {
   RegisterHarnessInput,
   ScriptStateDto,
   SettingsProfilesDto,
+  WorkspaceBranchesDto,
   WorkspaceFileTreeDto,
   WorkspaceContextDto,
   WorkspaceRowDto,
@@ -385,16 +386,33 @@ export interface MissionActionResult {
  * `Approve to Build`, `Complete & Merge`, `Mark Done`, `Archive`). Never
  * throws: callers render `error`/`conflict`.
  */
+export const fetchWorkspaceBranches = async (
+  workspaceId: string,
+): Promise<WorkspaceBranchesDto | null> => {
+  const result = await request<WorkspaceBranchesDto>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/branches`,
+  );
+  return result?.body ?? null;
+};
+
 export const runMissionAction = async (
   workspaceId: string,
   route: MissionActionRoute,
-  options?: { readonly mode?: BuildExecutionMode | undefined },
+  options?: {
+    readonly baseBranch?: string | undefined;
+    readonly mode?: BuildExecutionMode | undefined;
+  },
 ): Promise<MissionActionResult> => {
+  const payload = {
+    ...(options?.mode === undefined ? {} : { mode: options.mode }),
+    ...(options?.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
+  };
+  const hasPayload = Object.keys(payload).length > 0;
   const result = await request<{
     mission: WorkspaceRowDto;
     conflict: MissionConflictDto | null;
   }>(`/workspaces/${encodeURIComponent(workspaceId)}/${route}`, {
-    ...(options?.mode === undefined ? {} : { body: JSON.stringify({ mode: options.mode }) }),
+    ...(hasPayload ? { body: JSON.stringify(payload) } : {}),
     method: "POST",
   });
   if (result === null) {

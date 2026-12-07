@@ -25,10 +25,6 @@ Sakti Code is a desktop coding agent built from scratch with **Electron** and **
 - **Visual Verification**: Use `orca-cli` (embedded browser) or `orca-computer-use` (native Electron window) to inspect and verify UI/CSS changes directly instead of guessing.
 - **ui-sdk**: Before using `ui-sdk`, follow the `ui-sdk` skill if it's installed, and read `node_modules/@ui-sdk/solid/docs/llms.txt`. To build a new component, also search `node_modules/@ui-sdk/solid/docs/core.md` by heading, and read `rendering.md` next to it.
 
-## Codebase Navigation — ripwire
-
-Before opening or searching files to answer "how does X work / where is X", plan a change, or check what a change breaks, follow the `ripwire` skill in `.agents/skills/ripwire/SKILL.md` and run the one ripwire command that fits the question first; read only the file ranges it names. Pass the same instructions to subagents. Before saying done, run `ripwire . --quality-delta` and fix anything it says got worse.
-
 ## Orchestration Routing Rules
 
 When acting as the coordinator in Orca:

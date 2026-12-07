@@ -145,6 +145,7 @@ export interface MissionActionCommand {
   readonly workspaceId: string;
   readonly action: MissionAction;
   readonly mode?: BuildExecutionMode;
+  readonly baseBranch?: string;
 }
 
 export type ClientCommand =
@@ -579,6 +580,9 @@ export interface BlockDto {
  */
 export type MissionPhase = "specify" | "build" | "review" | "done";
 
+/** Scope/execution workflow for a Mission (`full` spec vs `hotfix` fast path). */
+export type MissionWorkflow = "full" | "hotfix";
+
 /**
  * Persisted **Approve Mission** gate staged on the project's Plan workspace
  * until the user confirms worktree allocation and starts `specify`.
@@ -587,6 +591,7 @@ export interface ApproveMissionGateDto {
   readonly kind: "approve_mission";
   readonly name: string;
   readonly goal: string;
+  readonly workflow?: MissionWorkflow;
   readonly branchPreview: string;
   readonly baseBranch: string;
   readonly harnessId: string | null;
@@ -608,6 +613,11 @@ export interface ApproveBuildGateDto {
 }
 
 export type MissionApprovalDto = ApproveMissionGateDto | ApproveBuildGateDto;
+
+export interface WorkspaceBranchesDto {
+  readonly branches: readonly string[];
+  readonly currentBranch: string | null;
+}
 
 /** Structured merge failure surfaced to the desktop (`in_review` recovery). */
 export interface MissionConflictDto {
@@ -663,6 +673,7 @@ export interface WorkspaceRowDto {
   readonly branch: string | null;
   readonly worktreePath: string | null;
   readonly phase: MissionPhase;
+  readonly workflow?: MissionWorkflow;
   readonly baseBranch: string | null;
   readonly goal: string | null;
   readonly specSummary: string | null;

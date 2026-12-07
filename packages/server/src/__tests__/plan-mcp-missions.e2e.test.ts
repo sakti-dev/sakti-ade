@@ -10,6 +10,7 @@ import type {
   ProjectWithWorkspacesDto,
   ServerEvent,
   TurnSummaryDto,
+  WorkspaceBranchesDto,
   WorkspaceRowDto,
 } from "../protocol.ts";
 import { startRuntime } from "../runtime.ts";
@@ -928,6 +929,9 @@ describe("Agent role directives & MCP tool contracts", () => {
       expect(echoed1).toContain("PRODUCT.md");
       expect(echoed1).toContain("DESIGN.md");
       expect(echoed1).toContain("never `.sakti/`");
+      expect(echoed1).toContain("Skill Placement Rule");
+      expect(echoed1).toContain("full");
+      expect(echoed1).toContain("hotfix");
       expect(echoed1).toContain("create_mission");
       expect(echoed1).toContain("list_missions");
       expect(echoed1).toContain("get_mission");
@@ -992,6 +996,112 @@ describe("Agent role directives & MCP tool contracts", () => {
       expect(echoed3).toContain("# Role Directive: Plan Agent");
     } finally {
       ws.close();
+      await runtime.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("supports hotfix workflow fast-path Specify and hotfix-to-full escalation via transition_mission", async () => {
+    const dir = makeTempDir("sakti-workflow-tier-");
+    const runtime = await startTestRuntime(dir);
+    const ws = await openWs(`${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`);
+    const collector = collectEvents(ws);
+    try {
+      const root = makeProjectRepo(dir);
+      const project = await registerProject(runtime.httpUrl, root);
+      const planId = `${project.id}:plan`;
+
+      const invalidWorkflow = await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Fix edge case",
+        name: "Bad Workflow",
+        workflow: "yolo",
+      });
+      expect(invalidWorkflow.isError).toBe(true);
+
+      const proposal = await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Fix null pointer in parser",
+        name: "Parser Null Fix",
+        workflow: "hotfix",
+      });
+      expect(proposal.isError).toBe(false);
+
+      const beforeApprove = await readProject(runtime.httpUrl, project.id);
+      const pending = beforeApprove.workspaces.find((w) => w.id === planId)?.pendingApproval;
+      expect(pending?.kind === "approve_mission" ? pending.workflow : undefined).toBe("hotfix");
+
+      const specifyEnd = collector.next(
+        (event) => event.type === "turn.end" && event.workspaceId === "repo:parser-null-fix",
+        "hotfix specify turn.end",
+      );
+      const mission = await approveMissionProposal(runtime.httpUrl, planId);
+      expect(mission.workflow).toBe("hotfix");
+      await specifyEnd;
+
+      const specifyText = turnText(await readTurns(runtime.httpUrl, mission.id));
+      expect(specifyText).toContain("Workflow: hotfix");
+      expect(specifyText).toContain("hotfix` — autonomous fast path");
+      expect(specifyText).toContain("Worker Handoff Reality (CRITICAL)");
+      expect(specifyText).toContain("Exhaustive Coupling Inventory");
+
+      // Escalate hotfix -> full when Specify discovers a spec/behavior change.
+      const escalated = await mcpCall(runtime.httpUrl, mission.id, "transition_mission", {
+        specSummary: "# Expanded Spec\n\nNeeds full behavior review.",
+        to: "build",
+        workflow: "full",
+      });
+      expect(escalated.isError).toBe(false);
+      expect((await readMission(runtime.httpUrl, mission.id)).workflow).toBe("full");
+    } finally {
+      ws.close();
+      await runtime.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("lists local branches and allows overriding approve-mission baseBranch", async () => {
+    const dir = makeTempDir("sakti-branch-select-");
+    const runtime = await startTestRuntime(dir);
+    try {
+      const root = makeProjectRepo(dir);
+      git(root, ["checkout", "-q", "-b", "feature/alt"]);
+      fs.writeFileSync(path.join(root, "alt.txt"), "from alt\n");
+      git(root, ["add", "alt.txt"]);
+      git(root, ["commit", "-q", "-m", "alt commit"]);
+      git(root, ["checkout", "-q", "main"]);
+
+      const project = await registerProject(runtime.httpUrl, root);
+      const planId = `${project.id}:plan`;
+
+      const branchesResponse = await fetch(
+        `${runtime.httpUrl}/workspaces/${encodeURIComponent(planId)}/branches`,
+        { headers: AUTH },
+      );
+      expect(branchesResponse.status).toBe(200);
+      const branchesDto = (await branchesResponse.json()) as WorkspaceBranchesDto;
+      expect(branchesDto.currentBranch).toBe("main");
+      expect(branchesDto.branches).toContain("main");
+      expect(branchesDto.branches).toContain("feature/alt");
+
+      const proposal = await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Branch off alt",
+        name: "Alt Branch Mission",
+      });
+      expect(proposal.isError).toBe(false);
+
+      const unknownBase = await postMissionAction(runtime.httpUrl, planId, "approve-mission", {
+        baseBranch: "does-not-exist",
+      });
+      expect(unknownBase.status).toBe(400);
+
+      const approved = await postMissionAction(runtime.httpUrl, planId, "approve-mission", {
+        baseBranch: "feature/alt",
+      });
+      expect(approved.status).toBe(200);
+      const mission = (approved.body as { mission: WorkspaceRowDto }).mission;
+      expect(mission.baseBranch).toBe("feature/alt");
+      expect(mission.worktreePath).toBeTruthy();
+      expect(fs.existsSync(path.join(mission.worktreePath!, "alt.txt"))).toBe(true);
+    } finally {
       await runtime.stop();
       fs.rmSync(dir, { recursive: true, force: true });
     }

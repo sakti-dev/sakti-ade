@@ -14,8 +14,10 @@ import { SpecViewer } from "../components/spec-viewer";
 import { activeTabId, CHAT_TAB_ID, openPlanSpecTab, resetTabs } from "../stores/tabs-store";
 
 const runMissionActionMock = vi.hoisted(() => vi.fn());
+const fetchWorkspaceBranchesMock = vi.hoisted(() => vi.fn());
 
 vi.mock(import("~/shared/lib/server-api"), () => ({
+  fetchWorkspaceBranches: (...args: unknown[]) => fetchWorkspaceBranchesMock(...args),
   runMissionAction: (...args: unknown[]) => runMissionActionMock(...args),
 }));
 
@@ -47,6 +49,11 @@ const gatedMission: WorkspaceRowDto = {
 describe(SpecViewer, () => {
   beforeEach(() => {
     runMissionActionMock.mockReset();
+    fetchWorkspaceBranchesMock.mockReset();
+    fetchWorkspaceBranchesMock.mockResolvedValue({
+      branches: ["main", "feat/custom"],
+      currentBranch: "main",
+    });
     resetWorkspaces();
     resetTabs();
     setActiveProjectId(projectId);
@@ -82,6 +89,69 @@ describe(SpecViewer, () => {
     });
 
     await fireEvent.click(screen.getByRole("button", { name: /Chat/ }));
+    expect(activeTabId()).toBe(CHAT_TAB_ID);
+  });
+
+  it("renders Plan Mission proposal as Proposal.md Markdown and lets the user create or dismiss", async () => {
+    const planId = `${projectId}:plan`;
+    const planWithProposal: WorkspaceRowDto = {
+      baseBranch: null,
+      branch: null,
+      goal: null,
+      id: planId,
+      kind: "plan",
+      name: "Plan",
+      overridesProfile: false,
+      pendingApproval: {
+        baseBranch: "main",
+        branchPreview: "sakti/clean-proposal",
+        goal: "## Scope\n\n- Keep Mission proposal readable in Markdown",
+        harnessId: null,
+        kind: "approve_mission",
+        name: "Clean Proposal",
+        requestedAt: "2026-01-01T00:00:00.000Z",
+      },
+      phase: "done",
+      projectId,
+      reviewRound: 0,
+      specSummary: null,
+      status: "todo",
+      worktreePath: "/tmp/wt",
+    };
+
+    fetchWorkspaceBranchesMock.mockReset();
+    fetchWorkspaceBranchesMock.mockResolvedValue({
+      branches: ["main", "feat/custom"],
+      currentBranch: "main",
+    });
+    resetWorkspaces();
+    resetTabs();
+    setActiveProjectId(projectId);
+    setProjectWorkspaces(projectId, [planWithProposal]);
+    setActiveWorkspaceId(planId);
+    openPlanSpecTab("Proposal.md");
+    flush();
+
+    runMissionActionMock.mockResolvedValue({
+      conflict: null,
+      error: null,
+      mission: { ...planWithProposal, pendingApproval: null },
+    });
+
+    render(() => <SpecViewer />);
+
+    expect(screen.getByText("Proposal.md")).toBeTruthy();
+    expect(screen.getByText("Clean Proposal")).toBeTruthy();
+    expect(screen.getByText("Keep Mission proposal readable in Markdown")).toBeTruthy();
+    expect(screen.getByText("sakti/clean-proposal")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Source branch" }).textContent).toContain("main");
+
+    await fireEvent.click(screen.getByRole("button", { name: /Dismiss/ }));
+    await waitFor(() => {
+      expect(runMissionActionMock).toHaveBeenCalledWith(planId, "dismiss-mission", {
+        mode: undefined,
+      });
+    });
     expect(activeTabId()).toBe(CHAT_TAB_ID);
   });
 });

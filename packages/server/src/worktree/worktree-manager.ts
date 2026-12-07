@@ -261,13 +261,17 @@ export const createMissionWorktree = (
     };
   }
 
+  const startPoint =
+    input.baseBranch !== null && input.baseBranch !== undefined && input.baseBranch.length > 0
+      ? preview.baseBranch
+      : (resolveCurrentBranch(input.projectRootPath) ?? "HEAD");
   const added = runGit(input.projectRootPath, [
     "worktree",
     "add",
     "-b",
     preview.branch,
     preview.worktreePath,
-    "HEAD",
+    startPoint,
   ]);
   if (!added.ok) {
     return {

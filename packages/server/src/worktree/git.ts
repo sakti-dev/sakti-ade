@@ -17,7 +17,7 @@ export interface GitOutcome {
 export const runGit = (
   cwd: string,
   args: readonly string[],
-  timeoutMs: number = DEFAULT_GIT_TIMEOUT_MS
+  timeoutMs: number = DEFAULT_GIT_TIMEOUT_MS,
 ): GitOutcome => {
   try {
     const stdout = execFileSync("git", [...args], {
@@ -36,9 +36,7 @@ export const runGit = (
     const stderr =
       typeof failure.stderr === "string"
         ? failure.stderr
-        : (failure.stderr?.toString("utf-8") ??
-          failure.message ??
-          "git failed");
+        : (failure.stderr?.toString("utf-8") ?? failure.message ?? "git failed");
     const stdout =
       typeof failure.stdout === "string"
         ? failure.stdout
@@ -48,8 +46,7 @@ export const runGit = (
 };
 
 /** True when `dir` is inside a git work tree at all (HEAD may be missing). */
-export const isGitRepository = (dir: string): boolean =>
-  runGit(dir, ["rev-parse", "--git-dir"]).ok;
+export const isGitRepository = (dir: string): boolean => runGit(dir, ["rev-parse", "--git-dir"]).ok;
 
 /** True when `dir` is a git repository with at least one commit. */
 export const isGitRepositoryWithHead = (dir: string): boolean =>
@@ -74,6 +71,28 @@ export const hasCleanWorktree = (dir: string): boolean => {
 export const branchExists = (dir: string, branch: string): boolean =>
   runGit(dir, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
 
+/** Lists local branches sorted by most recent commit, ensuring HEAD branch first if checked out. */
+export const listLocalBranches = (dir: string): readonly string[] => {
+  const result = runGit(dir, [
+    "for-each-ref",
+    "--sort=-committerdate",
+    "--format=%(refname:short)",
+    "refs/heads",
+  ]);
+  if (!result.ok) {
+    return [];
+  }
+  const branches = result.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const current = resolveCurrentBranch(dir);
+  if (current === null) {
+    return branches;
+  }
+  return [current, ...branches.filter((branch) => branch !== current)];
+};
+
 /** Paths left unmerged by a conflicted merge (empty when none). */
 export const listUnmergedPaths = (dir: string): readonly string[] => {
   const result = runGit(dir, ["diff", "--name-only", "--diff-filter=U"]);
@@ -87,11 +106,7 @@ export const listUnmergedPaths = (dir: string): readonly string[] => {
 };
 
 /** Diff `from..to` for the Adversarial Review prompt; empty when it fails. */
-export const readRangeDiff = (
-  dir: string,
-  from: string,
-  to: string
-): string => {
+export const readRangeDiff = (dir: string, from: string, to: string): string => {
   const result = runGit(dir, ["diff", `${from}..${to}`]);
   return result.ok ? result.stdout : "";
 };

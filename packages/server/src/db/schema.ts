@@ -1,11 +1,5 @@
 import { sql } from "drizzle-orm";
-import {
-  index,
-  integer,
-  sqliteTable,
-  text,
-  uniqueIndex,
-} from "drizzle-orm/sqlite-core";
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 /**
  * Normalized ADE-owned history schema. `content_json` keeps the typed block
@@ -27,7 +21,7 @@ export const projects = sqliteTable(
     // ALTER TABLE, which cannot attach a CURRENT_TIMESTAMP default.
     updatedAt: text("updated_at"),
   },
-  (table) => [uniqueIndex("projects_root_path_idx").on(table.rootPath)]
+  (table) => [uniqueIndex("projects_root_path_idx").on(table.rootPath)],
 );
 
 export const workspaces = sqliteTable(
@@ -54,6 +48,12 @@ export const workspaces = sqliteTable(
     })
       .notNull()
       .default("specify"),
+    /** Mission workflow tier (`full` interactive spec vs `hotfix` fast path). */
+    workflow: text("workflow", {
+      enum: ["full", "hotfix"],
+    })
+      .notNull()
+      .default("full"),
     /** Branch the Mission worktree merges back into (usually `main`). */
     baseBranch: text("base_branch"),
     goal: text("goal"),
@@ -87,7 +87,7 @@ export const workspaces = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [index("workspaces_project_idx").on(table.projectId)]
+  (table) => [index("workspaces_project_idx").on(table.projectId)],
 );
 
 export const turns = sqliteTable(
@@ -113,9 +113,7 @@ export const turns = sqliteTable(
       .default(sql`(CURRENT_TIMESTAMP)`),
     completedAt: text("completed_at"),
   },
-  (table) => [
-    uniqueIndex("turns_workspace_seq_idx").on(table.workspaceId, table.seq),
-  ]
+  (table) => [uniqueIndex("turns_workspace_seq_idx").on(table.workspaceId, table.seq)],
 );
 
 export const blocks = sqliteTable(
@@ -147,7 +145,7 @@ export const blocks = sqliteTable(
   (table) => [
     index("blocks_turn_seq_idx").on(table.turnId, table.seq),
     index("blocks_workspace_idx").on(table.workspaceId),
-  ]
+  ],
 );
 
 export const pendingPermissions = sqliteTable(
@@ -170,7 +168,7 @@ export const pendingPermissions = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [index("pending_permissions_status_idx").on(table.status)]
+  (table) => [index("pending_permissions_status_idx").on(table.status)],
 );
 
 /**
@@ -191,11 +189,8 @@ export const queuedMessages = sqliteTable(
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
   (table) => [
-    uniqueIndex("queued_messages_workspace_position_idx").on(
-      table.workspaceId,
-      table.position
-    ),
-  ]
+    uniqueIndex("queued_messages_workspace_position_idx").on(table.workspaceId, table.position),
+  ],
 );
 
 /**
@@ -237,12 +232,7 @@ export const workspaceHarnessSessions = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [
-    uniqueIndex("workspace_harness_sessions_pk").on(
-      table.workspaceId,
-      table.harnessId
-    ),
-  ]
+  (table) => [uniqueIndex("workspace_harness_sessions_pk").on(table.workspaceId, table.harnessId)],
 );
 
 /** App-wide JSON settings (`active_profile_id`). */

@@ -19,8 +19,10 @@ import {
 } from "../stores/workspace-store";
 
 const runMissionActionMock = vi.hoisted(() => vi.fn());
+const fetchWorkspaceBranchesMock = vi.hoisted(() => vi.fn());
 
 vi.mock(import("~/shared/lib/server-api"), () => ({
+  fetchWorkspaceBranches: (...args: unknown[]) => fetchWorkspaceBranchesMock(...args),
   runMissionAction: (...args: unknown[]) => runMissionActionMock(...args),
 }));
 
@@ -117,6 +119,11 @@ const answer = (result: MissionActionResult): void => {
 describe(MissionActions, () => {
   beforeEach(() => {
     runMissionActionMock.mockReset();
+    fetchWorkspaceBranchesMock.mockReset();
+    fetchWorkspaceBranchesMock.mockResolvedValue({
+      branches: ["main"],
+      currentBranch: "main",
+    });
     resetWorkspaces();
     resetTabs();
     setActiveProjectId(projectId);
@@ -134,7 +141,11 @@ describe(MissionActions, () => {
 
     expect(screen.getByTestId("approve-mission")).toBeTruthy();
     expect(screen.getByText("Timeline Divider")).toBeTruthy();
+    expect(screen.getByTestId("mission-workflow-badge").textContent).toBe("full");
     expect(screen.getByText("sakti/timeline-divider")).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("button", { name: /Open Proposal\.md/ }));
+    expect(activeTabId()).toBe(SPEC_TAB_ID);
 
     await fireEvent.click(screen.getByRole("button", { name: /Create Mission/i }));
 
@@ -243,5 +254,38 @@ describe(MissionActions, () => {
       "merge conflict in 1 file(s): README.md",
     );
     expect(missions()[0]?.status).toBe("in_review");
+  });
+
+  it("renders simplified footer copy and lets user pick a source branch before creating", async () => {
+    seedPlanProposal();
+    fetchWorkspaceBranchesMock.mockResolvedValue({
+      branches: ["main", "feat/custom"],
+      currentBranch: "main",
+    });
+    answer({
+      conflict: null,
+      error: null,
+      mission: missionRow({ baseBranch: "feat/custom" }),
+    });
+
+    render(() => <MissionActions />);
+
+    expect(screen.queryByText(/Creates worktree/i)).toBeNull();
+    expect(screen.queryByText(/Profile default/i)).toBeNull();
+    expect(screen.queryByText(/starts Specify/i)).toBeNull();
+    expect(screen.getByText("From")).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Source branch" }));
+    const customBranchItem = await screen.findByRole("menuitemradio", { name: "feat/custom" });
+    await fireEvent.click(customBranchItem);
+
+    await fireEvent.click(screen.getByRole("button", { name: /Create Mission/i }));
+
+    await waitFor(() => {
+      expect(runMissionActionMock).toHaveBeenCalledWith(`${projectId}:plan`, "approve-mission", {
+        baseBranch: "feat/custom",
+        mode: undefined,
+      });
+    });
   });
 });

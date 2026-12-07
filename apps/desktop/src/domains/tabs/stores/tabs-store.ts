@@ -88,7 +88,11 @@ const agentTabTarget = (tabId: string): AgentTabTarget | undefined => agentTabTa
 const openSingletonTab = (id: string, title: string): void => {
   updateScope((state) => {
     if (state.tabs.some((tab) => tab.id === id)) {
-      return { ...state, activeTabId: id };
+      return {
+        ...state,
+        activeTabId: id,
+        tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, title } : tab)),
+      };
     }
     return {
       tabs: [...state.tabs, { id, pinned: false, title }],
@@ -97,10 +101,10 @@ const openSingletonTab = (id: string, title: string): void => {
   });
 };
 
-/** Opens (or focuses) the virtual `Plan.md` Markdown spec viewer tab. */
-const openPlanSpecTab = (): void => {
+/** Opens (or focuses) the virtual Markdown spec/proposal viewer tab (`Plan.md` or `Proposal.md`). */
+const openPlanSpecTab = (title = "Plan.md"): void => {
   flush(() => {
-    openSingletonTab(SPEC_TAB_ID, "Plan.md");
+    openSingletonTab(SPEC_TAB_ID, title);
   });
 };
 

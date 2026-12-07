@@ -4,6 +4,7 @@ import type {
   MissionApprovalDto,
   MissionOrchestrationSnapshotDto,
   MissionPhase,
+  MissionWorkflow,
   WorkspaceRowDto,
 } from "@sakti-code/server";
 import { createMemo, createSignal, flush } from "solid-js";
@@ -42,6 +43,7 @@ export interface Mission {
   worktreePath?: string | null;
   /** Lifecycle phase; `specify` covers the Approve to Build gate. */
   phase: MissionPhase;
+  workflow?: MissionWorkflow;
   specSummary: string | null;
   reviewRound: number;
   /** Non-null while the Mission is paused at Approve to Build. */
@@ -70,6 +72,7 @@ const toMission = (row: WorkspaceRowDto): Mission => ({
   id: row.id,
   name: row.name,
   phase: row.phase,
+  workflow: row.workflow ?? "full",
   reviewRound: row.reviewRound,
   specSummary: row.specSummary,
   ...(row.goal === null ? {} : { goal: row.goal }),
@@ -88,6 +91,29 @@ const defaultState = (projectId: string): ProjectWorkspaces => ({
 const [workspacesByProject, setWorkspacesByProject] = createSignal<
   Record<string, ProjectWorkspaces>
 >({});
+const [proposalBaseBranches, setProposalBaseBranches] = createSignal<Record<string, string>>({});
+
+const proposalBaseBranchFor = (planId: string, fallback: string): string =>
+  proposalBaseBranches()[planId] ?? fallback;
+
+const clearProposalBaseBranch = (planId: string): void => {
+  flush(() => {
+    setProposalBaseBranches((prev) => {
+      if (prev[planId] === undefined) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[planId];
+      return next;
+    });
+  });
+};
+
+const setProposalBaseBranch = (planId: string, branch: string): void => {
+  flush(() => {
+    setProposalBaseBranches((prev) => ({ ...prev, [planId]: branch }));
+  });
+};
 
 const updateActiveProjectWorkspaces = (
   update: (workspaces: ProjectWorkspaces) => ProjectWorkspaces,
@@ -280,6 +306,9 @@ const setMissionFeedback = (missionId: string, feedback: MissionFeedback | null)
  */
 const applyMissionRow = (row: WorkspaceRowDto, options?: { readonly activate?: boolean }): void => {
   if (row.kind === "plan") {
+    if (row.pendingApproval === null) {
+      clearProposalBaseBranch(row.id);
+    }
     flush(() => {
       updateActiveProjectWorkspaces((workspaces) => ({
         ...workspaces,
@@ -328,17 +357,22 @@ const performMissionAction = async (
   missionId: string,
   route: MissionActionRoute,
   options?: {
-    readonly mode?: BuildExecutionMode | undefined;
     readonly activateCreatedMission?: boolean;
+    readonly baseBranch?: string | undefined;
+    readonly mode?: BuildExecutionMode | undefined;
   },
 ): Promise<void> => {
   clearMissionFeedback(missionId);
   setMissionActionPending(missionId, route);
   try {
     const result = await runMissionAction(missionId, route, {
+      ...(options?.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
       mode: options?.mode,
     });
     if (result.mission !== null) {
+      if (route === "approve-mission" || route === "dismiss-mission") {
+        clearProposalBaseBranch(missionId);
+      }
       applyMissionRow(
         result.mission,
         options?.activateCreatedMission === true ? { activate: true } : {},
@@ -359,10 +393,13 @@ const performMissionAction = async (
   }
 };
 
-const approveMissionCreation = (planId: string): Promise<void> =>
-  performMissionAction(planId, "approve-mission", {
+const approveMissionCreation = (planId: string, baseBranch?: string): Promise<void> => {
+  const selectedBranch = baseBranch ?? proposalBaseBranches()[planId];
+  return performMissionAction(planId, "approve-mission", {
     activateCreatedMission: true,
+    baseBranch: selectedBranch,
   });
+};
 
 const dismissMissionCreation = (planId: string): Promise<void> =>
   performMissionAction(planId, "dismiss-mission");
@@ -385,6 +422,7 @@ const resetWorkspaces = (): void => {
     setMissionFeedbackByWorkspace({});
     setPendingMissionAction({});
     setOrchestrationByWorkspace({});
+    setProposalBaseBranches({});
   });
 };
 
@@ -443,8 +481,10 @@ export {
   orchestrationForMission,
   planApproval,
   planWorkspaceId,
+  proposalBaseBranchFor,
   resetWorkspaces,
   setActiveWorkspaceId,
   setMissionOrchestrationSnapshot,
   setProjectWorkspaces,
+  setProposalBaseBranch,
 };

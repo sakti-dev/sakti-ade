@@ -1,4 +1,4 @@
-import type { ApproveMissionGateDto } from "@sakti-code/server";
+import type { ApproveMissionGateDto, MissionWorkflow } from "@sakti-code/server";
 import {
   FiAlertTriangle,
   FiEdit2,
@@ -21,13 +21,33 @@ import {
   missionFeedbackFor,
   planApproval,
   planWorkspaceId,
+  proposalBaseBranchFor,
+  setProposalBaseBranch,
 } from "../stores/workspace-store";
 import type { Mission } from "../stores/workspace-store";
+import { BranchSelect } from "./branch-select";
 import { BuildModeSplitButton } from "./build-mode-split-button";
 
 const secondaryButtonClass = cn(
   "border-border text-muted-foreground hover:bg-accent hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60",
 );
+
+const WorkflowBadge = (props: { readonly workflow?: MissionWorkflow | undefined }) => {
+  const value = () => props.workflow ?? "full";
+  return (
+    <span
+      class={cn(
+        "rounded border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide",
+        value() === "hotfix"
+          ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+          : "border-border bg-secondary text-muted-foreground",
+      )}
+      data-testid="mission-workflow-badge"
+    >
+      {value()}
+    </span>
+  );
+};
 
 const focusComposerInput = (): void => {
   if (typeof document === "undefined") {
@@ -84,18 +104,34 @@ const ApproveMissionCard = (props: {
           {props.approval.name}
         </span>
         <span class="text-muted-foreground text-[11px]">Mission proposal</span>
+        <WorkflowBadge workflow={props.approval.workflow} />
         <span class="border-border bg-secondary text-muted-foreground ml-auto truncate rounded border px-1.5 py-0.5 font-mono text-[10.5px]">
           {props.approval.branchPreview}
         </span>
       </div>
-      <p class="text-muted-foreground text-xs leading-relaxed">{props.approval.goal}</p>
+      <div class="flex items-start justify-between gap-3">
+        <p class="text-muted-foreground line-clamp-2 min-w-0 flex-1 text-xs leading-relaxed">
+          {props.approval.goal}
+        </p>
+        <button
+          class={secondaryButtonClass}
+          onClick={() => openPlanSpecTab("Proposal.md")}
+          type="button"
+        >
+          Open Proposal.md
+          <FiExternalLink aria-hidden="true" size={11} />
+        </button>
+      </div>
       <div class="border-border/70 flex flex-wrap items-center justify-between gap-2 border-t pt-2">
-        <span class="text-muted-foreground text-[11px]">
-          Creates worktree from{" "}
-          <span class="text-foreground font-mono">{props.approval.baseBranch}</span>
-          {props.approval.harnessId ? ` · ${props.approval.harnessId}` : " · Profile default"}
-          {" & starts Specify"}
-        </span>
+        <div class="text-muted-foreground flex flex-wrap items-center gap-1.5 text-[11px]">
+          <BranchSelect
+            disabled={busy()}
+            onChange={(branch) => setProposalBaseBranch(props.planId, branch)}
+            value={proposalBaseBranchFor(props.planId, props.approval.baseBranch)}
+            workspaceId={props.planId}
+          />
+          <Show when={props.approval.harnessId}>{(harnessId) => <span>· {harnessId()}</span>}</Show>
+        </div>
         <div class="flex items-center gap-1.5">
           <button
             class={secondaryButtonClass}
@@ -141,6 +177,7 @@ const ApproveToBuildCard = (props: { readonly mission: Mission }) => {
               <FiFileText aria-hidden="true" size={12} />
             </span>
             <span class="text-foreground flex-1 text-xs font-semibold">Specification Ready</span>
+            <WorkflowBadge workflow={props.mission.workflow} />
             <span class="border-border bg-secondary text-muted-foreground rounded border px-1.5 py-0.5 font-mono text-[10.5px]">
               {gate().branchName ?? props.mission.branch}
             </span>

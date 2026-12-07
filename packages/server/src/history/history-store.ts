@@ -18,6 +18,7 @@ import type {
   PermissionMode,
   MissionApprovalDto,
   MissionPhase,
+  MissionWorkflow,
   ProfileDto,
   ProfileRoles,
   ProjectDto,
@@ -587,6 +588,9 @@ const createInterruptedBackgroundStore = (sqlite: DatabaseSync): InterruptedBack
 const asOptionalString = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
 
+const asOptionalWorkflow = (value: unknown): MissionWorkflow | undefined =>
+  value === "full" || value === "hotfix" ? value : undefined;
+
 const parseApproveMissionGate = (parsed: Record<string, unknown>): MissionApprovalDto | null => {
   const name = asOptionalString(parsed.name);
   const goal = asOptionalString(parsed.goal);
@@ -600,6 +604,7 @@ const parseApproveMissionGate = (parsed: Record<string, unknown>): MissionApprov
   ) {
     return null;
   }
+  const workflow = asOptionalWorkflow(parsed.workflow);
   return {
     baseBranch,
     branchPreview,
@@ -608,6 +613,7 @@ const parseApproveMissionGate = (parsed: Record<string, unknown>): MissionApprov
     kind: "approve_mission",
     name,
     requestedAt: asOptionalString(parsed.requestedAt) ?? "",
+    ...(workflow === undefined ? {} : { workflow }),
   };
 };
 
@@ -654,6 +660,7 @@ export interface MissionRowUpdate {
   readonly workspaceId: string;
   readonly status?: "todo" | "in_progress" | "in_review" | "done" | "archived";
   readonly phase?: MissionPhase;
+  readonly workflow?: MissionWorkflow;
   readonly branch?: string | null;
   readonly worktreePath?: string | null;
   readonly specSummary?: string | null;
@@ -679,6 +686,7 @@ export interface MissionRowCreate {
   readonly goal: string;
   readonly status: "todo" | "in_progress" | "in_review" | "done" | "archived";
   readonly phase: MissionPhase;
+  readonly workflow?: MissionWorkflow | undefined;
 }
 
 const FLUSH_INTERVAL_MS = 250;
@@ -1973,6 +1981,7 @@ export class HistoryStore extends Context.Service<
           branch: row.branch ?? null,
           worktreePath: row.worktreePath ?? null,
           phase: row.phase,
+          workflow: row.workflow ?? "full",
           baseBranch: row.baseBranch ?? null,
           goal: row.goal ?? null,
           specSummary: row.specSummary ?? null,
@@ -2144,9 +2153,9 @@ export class HistoryStore extends Context.Service<
                 .prepare(
                   `INSERT INTO workspaces
                      (id, project_id, kind, name, branch, base_branch, worktree_path,
-                      status, phase, goal, harness_id, model_id, thinking_level,
+                      status, phase, workflow, goal, harness_id, model_id, thinking_level,
                       overrides_profile, review_round, created_at, updated_at)
-                   VALUES (?, ?, 'mission', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+                   VALUES (?, ?, 'mission', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
                 )
                 .run(
                   input.workspaceId,
@@ -2157,6 +2166,7 @@ export class HistoryStore extends Context.Service<
                   input.worktreePath,
                   input.status,
                   input.phase,
+                  input.workflow ?? "full",
                   input.goal,
                   input.harnessId ?? "vibe-acp",
                   input.modelId ?? null,
@@ -2189,6 +2199,9 @@ export class HistoryStore extends Context.Service<
               }
               if (input.phase !== undefined) {
                 assign("phase", input.phase);
+              }
+              if (input.workflow !== undefined) {
+                assign("workflow", input.workflow);
               }
               if (input.branch !== undefined) {
                 assign("branch", input.branch);

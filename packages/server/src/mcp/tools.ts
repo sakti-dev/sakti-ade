@@ -25,7 +25,8 @@ const createMissionTool: McpToolDefinition = {
     additionalProperties: false,
     properties: {
       goal: {
-        description: "What the Mission must accomplish, including constraints.",
+        description:
+          "Structured Markdown brief for the Mission (use headings/bullets for Scope, Acceptance Criteria, and Constraints; rendered as Proposal.md).",
         type: "string",
       },
       harnessId: {
@@ -34,6 +35,12 @@ const createMissionTool: McpToolDefinition = {
       },
       name: {
         description: "Short human-readable Mission name (used for its branch).",
+        type: "string",
+      },
+      workflow: {
+        description:
+          'Mission workflow tier: "full" (interactive spec/design for behavior or cross-cutting changes) or "hotfix" (autonomous fast path for clear bug fixes or small improvements without behavior/spec changes). Defaults to "full".',
+        enum: ["full", "hotfix"],
         type: "string",
       },
     },
@@ -83,6 +90,12 @@ const transitionMissionTool: McpToolDefinition = {
         type: "string",
       },
       to: { enum: ["build", "review"], type: "string" },
+      workflow: {
+        description:
+          'Optional workflow escalation while still specifying (`"full"` | `"hotfix"`), e.g. promoting a `hotfix` Mission to `"full"` when a spec/behavior change is discovered.',
+        enum: ["full", "hotfix"],
+        type: "string",
+      },
     },
     required: ["to"],
     type: "object",

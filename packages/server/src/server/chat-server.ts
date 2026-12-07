@@ -34,6 +34,7 @@ import type {
 import { isClientCommand } from "../protocol.ts";
 import { ScriptRunner, ScriptRunnerError } from "../scripts/script-runner.ts";
 import { inspectOnboarding } from "../workspace/onboarding.ts";
+import { listLocalBranches, resolveCurrentBranch } from "../worktree/git.ts";
 
 const textDecoder = new TextDecoder();
 
@@ -85,6 +86,16 @@ const parseApproveBuildMode = (body: unknown): BuildExecutionMode | undefined =>
     return mode;
   }
   return undefined;
+};
+
+const parseApproveMissionBaseBranch = (body: unknown): string | undefined => {
+  if (typeof body !== "object" || body === null) {
+    return undefined;
+  }
+  const { baseBranch } = body as { baseBranch?: unknown };
+  return typeof baseBranch === "string" && baseBranch.trim().length > 0
+    ? baseBranch.trim()
+    : undefined;
 };
 
 const missionErrorStatus = (error: MissionError): number => {
@@ -896,14 +907,18 @@ export const handleHttpRequest = (
       if (route === undefined) {
         return notFoundResponse(`unknown mission action: ${url.pathname}`);
       }
-      const mode =
-        route.action === "approve_build"
-          ? parseApproveBuildMode(
-              yield* request.json.pipe(Effect.catch(() => Effect.succeed(null))),
-            )
-          : undefined;
+      const body =
+        route.action === "approve_build" || route.action === "approve_mission"
+          ? yield* request.json.pipe(Effect.catch(() => Effect.succeed(null)))
+          : null;
+      const mode = route.action === "approve_build" ? parseApproveBuildMode(body) : undefined;
+      const baseBranch =
+        route.action === "approve_mission" ? parseApproveMissionBaseBranch(body) : undefined;
       return yield* Effect.matchEffect(
-        hub.missionAction(workspaceId, route.action, mode === undefined ? undefined : { mode }),
+        hub.missionAction(workspaceId, route.action, {
+          ...(mode === undefined ? {} : { mode }),
+          ...(baseBranch === undefined ? {} : { baseBranch }),
+        }),
         {
           onFailure: (error: MissionError) =>
             Effect.succeed(
@@ -923,6 +938,20 @@ export const handleHttpRequest = (
             ),
         },
       );
+    }
+
+    const branchesMatch = /^\/workspaces\/([^/]+)\/branches$/u.exec(url.pathname);
+    if (branchesMatch !== null && request.method === "GET") {
+      const historyStore = yield* HistoryStore;
+      const workspaceId = decodeURIComponent(branchesMatch[1] ?? "");
+      const location = yield* historyStore.getWorkspaceLocation(workspaceId);
+      if (location === null) {
+        return notFoundResponse(`unknown workspace: ${workspaceId}`);
+      }
+      return HttpServerResponse.jsonUnsafe({
+        branches: listLocalBranches(location.cwd),
+        currentBranch: resolveCurrentBranch(location.cwd),
+      }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
     }
 
     const missionReadMatch = /^\/workspaces\/([^/]+)\/mission$/u.exec(url.pathname);

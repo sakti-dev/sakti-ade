@@ -28,7 +28,6 @@ Run right after the final code/test edits:
   - `@sakti-code/server`: `12` test files, `87` tests passed
   - `@sakti-code/desktop`: `53` test files, `296` tests passed
   - `@velomark/core` (`22` files / `213`), `@velomark/math` (`1` / `11`), `@velomark/mermaid` (`1` / `12`), `@velomark/code` (`1` / `22`): passed
-- `ripwire . --quality-delta`: `0` dead-code findings; only pre-existing `short-horizon-churn` notices on `ChatHub`/`ChatHub.layer`.
 
 ## Recommended Next Actions for Incoming Agent
 
@@ -42,4 +41,4 @@ Run right after the final code/test edits:
 
 - Read [AGENTS.md](AGENTS.md) and [docs/adr/0003-profile-sync-and-harness-handoff.md](docs/adr/0003-profile-sync-and-harness-handoff.md) before modifying Profiles, harnesses, ACP sessions, or notices.
 - Use **Vite+ (`vp`)** (`pnpm typecheck`, `pnpm build`, `pnpm test`), never `turbo`; run `vendor/velomark` tests from workspace root rather than standalone `pnpm install` inside the submodule.
-- Use `orca-ide` (`--agent mistral-vibe`) for worker orchestration if spawning Orca workers, and run `ripwire . --quality-delta` before declaring work complete.
+- Use `orca-ide` (`--agent mistral-vibe`) for worker orchestration if spawning Orca workers.

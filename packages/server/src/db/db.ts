@@ -4,16 +4,12 @@ import { DatabaseSync } from "node:sqlite";
 
 import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 
-import {
-  DEFAULT_PROFILE_ID,
-  DEFAULT_PROFILE_SEEDS,
-} from "../profiles/profile-roles.ts";
+import { DEFAULT_PROFILE_ID, DEFAULT_PROFILE_SEEDS } from "../profiles/profile-roles.ts";
 
 export type Db = NodeSQLiteDatabase;
 
 /** SQL string literal with single quotes doubled for seed statements. */
-const sqlLiteral = (value: string): string =>
-  `'${value.replaceAll("'", "''")}'`;
+const sqlLiteral = (value: string): string => `'${value.replaceAll("'", "''")}'`;
 
 interface Migration {
   readonly id: number;
@@ -217,7 +213,7 @@ const MIGRATIONS: readonly Migration[] = [
         (seed) =>
           `INSERT INTO profiles (id, name, is_builtin, roles_json)
            VALUES (${sqlLiteral(seed.id)}, ${sqlLiteral(seed.name)}, 1, ${sqlLiteral(JSON.stringify(seed.roles))})
-           ON CONFLICT(id) DO NOTHING`
+           ON CONFLICT(id) DO NOTHING`,
       ),
       `INSERT INTO app_settings (key, value)
        VALUES ('active_profile_id', ${sqlLiteral(JSON.stringify(DEFAULT_PROFILE_ID))})
@@ -307,6 +303,11 @@ const MIGRATIONS: readonly Migration[] = [
        ON CONFLICT(id) DO NOTHING`,
     ],
   },
+  {
+    id: 12,
+    name: "mission-workflow-tier",
+    statements: ["ALTER TABLE workspaces ADD COLUMN workflow TEXT NOT NULL DEFAULT 'full'"],
+  },
 ];
 
 export interface OpenedDb {
@@ -328,14 +329,10 @@ export const openDb = (dbPath: string): OpenedDb => {
   )`);
 
   const applied = new Set(
-    (
-      sqlite.prepare("SELECT id FROM _migrations").all() as { id: number }[]
-    ).map((row) => row.id)
+    (sqlite.prepare("SELECT id FROM _migrations").all() as { id: number }[]).map((row) => row.id),
   );
 
-  const markApplied = sqlite.prepare(
-    "INSERT INTO _migrations (id, name) VALUES (?, ?)"
-  );
+  const markApplied = sqlite.prepare("INSERT INTO _migrations (id, name) VALUES (?, ?)");
 
   for (const migration of MIGRATIONS) {
     if (applied.has(migration.id)) {

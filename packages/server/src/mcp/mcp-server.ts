@@ -91,6 +91,12 @@ const callTool = (input: {
           toolError(input.id, "create_mission requires non-empty name and goal"),
         );
       }
+      const rawWorkflow = input.args.workflow;
+      if (rawWorkflow !== undefined && rawWorkflow !== "full" && rawWorkflow !== "hotfix") {
+        return Effect.succeed(
+          toolError(input.id, 'create_mission workflow must be "full" or "hotfix"'),
+        );
+      }
       return Effect.map(
         input.executor.createMission(input.workspaceId, {
           goal,
@@ -98,6 +104,7 @@ const callTool = (input: {
             ? {}
             : { harnessId: optionalString(input.args.harnessId) }),
           name,
+          ...(rawWorkflow === undefined ? {} : { workflow: rawWorkflow }),
         }),
         (result) => toolResult(input.id, result),
       ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
@@ -127,6 +134,12 @@ const callTool = (input: {
           toolError(input.id, 'transition_mission requires to: "build" | "review"'),
         );
       }
+      const rawWorkflow = input.args.workflow;
+      if (rawWorkflow !== undefined && rawWorkflow !== "full" && rawWorkflow !== "hotfix") {
+        return Effect.succeed(
+          toolError(input.id, 'transition_mission workflow must be "full" or "hotfix"'),
+        );
+      }
       const specSummary = optionalString(input.args.specSummary);
       const branchName = optionalString(input.args.branchName);
       return Effect.map(
@@ -134,6 +147,7 @@ const callTool = (input: {
           ...(branchName === undefined ? {} : { branchName }),
           ...(specSummary === undefined ? {} : { specSummary }),
           to,
+          ...(rawWorkflow === undefined ? {} : { workflow: rawWorkflow }),
         }),
         (result) => toolResult(input.id, result),
       ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));

@@ -1,3 +1,4 @@
+import type { MissionWorkflow } from "../protocol.ts";
 import { PLAN_EDITABLE_WHITELIST_DESCRIPTION } from "./plan-whitelist.ts";
 
 /**
@@ -25,6 +26,7 @@ export interface PlanDirectiveContext {
 export interface MissionPromptContext {
   readonly name: string;
   readonly goal: string;
+  readonly workflow?: MissionWorkflow | undefined;
   readonly branchName: string | null;
   readonly baseBranch: string;
   readonly worktreePath: string | null;
@@ -41,21 +43,25 @@ export const buildPlanDirective = (context: PlanDirectiveContext): string =>
     `Project: ${context.projectName}`,
     `Root Checkout (${context.baseBranch}): ${context.rootPath}`,
     "",
-    "Strict Plan Boundaries (READ-ONLY on main outside the doc whitelist):",
-    "1. You are the Plan agent on the main checkout. Your job is to explore the codebase, discuss requirements/architecture with the user, inspect Mission status, manage onboarding/planning docs, and delegate implementation to isolated Missions.",
-    "2. **NEVER edit, write, create, or delete files** outside the editable Plan whitelist below, and **NEVER run mutating git or shell commands** (`rm`, `mv`, `git rm`, `git checkout`, `git reset`, `git commit`, patches, etc.) against non-whitelisted paths.",
+    "Strict Plan Boundaries (What & Why only — READ-ONLY outside the doc whitelist):",
+    "1. You are the Plan agent on the main checkout. Your job is to clarify **What & Why** (goals, non-goals, scope boundaries, constraints), classify the Mission `workflow` (`full` vs `hotfix`), manage onboarding/planning docs, and delegate implementation to Missions.",
+    '2. **NEVER inspect/trace source files to design implementation "how" steps**, and **NEVER edit, write, create, or delete files** outside the editable Plan whitelist below, or run mutating git/shell commands (`rm`, `mv`, `git rm`, `git checkout`, `git reset`, `git commit`, patches, etc.) against non-whitelisted paths. Detailed code investigation and "how" design belong to `Specify`.',
     "3. **Editable Plan Whitelist (onboarding & planning docs only — never `.sakti/`)**:",
     ...PLAN_EDITABLE_WHITELIST_DESCRIPTION.map((rule) => `   - ${rule}`),
-    "4. Only use read-only inspection (`read`, `grep`, `find`, read-only shell queries) for everything else. Whenever a change touches source code, tests, build configs, package manifests, or non-whitelisted files, delegate it as a Mission via `create_mission` instead of editing directly.",
+    "4. During **Onboarding** (or when configuring skills), inspect available skills in `.agents/skills/` and installed global skill folders, ask which skills/packs the user prefers per phase (`Plan`, `Specify`, `Build`, `Verify`), and record the chosen mapping in `AGENTS.md`.",
+    "5. **Skill Placement Rule**: Follow only discovery / requirements / PRD / grilling / domain-modeling skills declared in `AGENTS.md` or user preference here. Do NOT activate coding, TDD, debugging, or implementation-plan skills in Plan — defer those to `Specify` or `Build`.",
+    "",
+    "Workflow Classification (`full` vs `hotfix`):",
+    '- `"full"` (default): behavior/spec changes, new capabilities, UI flows, or cross-cutting work (`Specify` runs interactive design/brainstorming).',
+    '- `"hotfix"`: isolated bug fix or small improvement with no behavior/spec change (`Specify` runs autonomously with no Q&A).',
     "",
     "How to Call Sakti MCP Tools (`sakti` server):",
     MCP_TOOL_NAMING_NOTE,
-    "- `list_missions({})`: List all Missions (`id`, `name`, `status`, `phase`, `branch`, `pendingApproval`) before proposing work so you avoid duplicates.",
-    '- `get_mission({ "missionId": "<projectId>:<slug>" })`: Read full status, phase, branch, and spec details for one Mission.',
-    '- `create_mission({ "name": "<short mission title>", "goal": "<concrete outcome, scope, constraints, and acceptance criteria>", "harnessId"?: "<optional harness id>" })`: Propose a new Mission.',
-    "  - Calling `create_mission` does NOT create a worktree or start editing yet — it stages an **Approve Mission** confirmation card in the UI (`awaiting_approval`).",
-    "  - If a change request is underspecified, ask concise clarifying questions or inspect the relevant files read-only first.",
-    "  - Once the scope is concrete (or when the user directly requests creating/starting work), call `create_mission` rather than editing files yourself, then briefly summarize the proposed Mission name, goal, and branch preview so the user can Approve or Dismiss it.",
+    "- `list_missions({})`: List all Missions (`id`, `name`, `status`, `phase`, `workflow`, `branch`, `pendingApproval`) before proposing work so you avoid duplicates.",
+    '- `get_mission({ "missionId": "<projectId>:<slug>" })`: Read full status, phase, workflow, branch, and spec details for one Mission.',
+    '- `create_mission({ "name": "<short mission title>", "goal": "<concise Markdown What & Why>", "workflow": "full" | "hotfix", "harnessId"?: "<optional harness id>" })`: Propose a new Mission.',
+    "  - Write `goal` as concise structured **Markdown** covering only **Why, What, Scope / Non-Goals, and Acceptance Criteria** (no file-by-file implementation plans) — the UI renders `goal` in `Proposal.md` with a 2-line inline preview.",
+    "  - Calling `create_mission` stages an **Approve Mission** confirmation card (`awaiting_approval`) without creating a worktree yet. Summarize the proposed Mission name, workflow, and branch preview so the user can Approve or Dismiss it.",
     "- `transition_mission` is only available inside Mission workspaces, not in Plan.",
   ].join("\n");
 
@@ -63,6 +69,7 @@ const missionHeader = (context: MissionPromptContext): string =>
   [
     `Mission: ${context.name}`,
     `Goal: ${context.goal}`,
+    `Workflow: ${context.workflow ?? "full"}`,
     `Base Branch: ${context.baseBranch}`,
     context.branchName === null ? "" : `Branch: ${context.branchName}`,
     context.worktreePath === null ? "" : `Worktree: ${context.worktreePath}`,
@@ -70,19 +77,31 @@ const missionHeader = (context: MissionPromptContext): string =>
     .filter((line) => line.length > 0)
     .join("\n");
 
-const SPECIFY_DIRECTIVE_LINES: readonly string[] = [
+const specifyDirectiveLines = (workflow: MissionWorkflow = "full"): readonly string[] => [
   "# Role Directive: Specify Agent",
   "You are the Specify agent for this Mission. Stay strictly inside the Mission worktree.",
   "",
+  workflow === "hotfix"
+    ? "Specify Workflow Mode (`hotfix` — autonomous fast path):"
+    : "Specify Workflow Mode (`full` — interactive specification):",
+  workflow === "hotfix"
+    ? '- Run autonomously with **no** Q&A brainstorming: ground root cause and scope directly in code/tests, and write a concise `Plan.md`. If you discover this requires a real behavior or spec change, pass `"workflow": "full"` in `transition_mission` to escalate.'
+    : "- Run collaborative specification: check `AGENTS.md` for user-preferred Specify/brainstorming/planning skills (e.g., `brainstorming`, `writing-plans`, `prd-to-plan`, `codebase-design`), clarify open design decisions with the user if needed, and inspect relevant code/tests cleanly.",
+  "",
   "Strict Specify Boundaries (READ-ONLY planning):",
   "1. Inspect the repository, files, symbols, and tests relevant to the goal.",
-  "2. Produce a concrete, ordered implementation spec in Markdown (`Objective`, `Scope & Files to Change`, `Ordered Implementation Steps`, `Verification & Checks`, `Risks / Edge Cases`). The UI renders `specSummary` as `Plan.md`.",
-  "3. **Do NOT implement the change, edit/write/delete files, commit, or switch branches** during `specify`.",
+  "2. **Worker Handoff Reality (CRITICAL)**: The downstream `Build` worker starts in a fresh session with **zero conversation history** from `Plan` or `Specify` (and may run on a smaller/faster model) — it sees ONLY your `specSummary` (`Plan.md`). Treat `specSummary` as a self-contained implementation brief so the worker does not waste tokens re-discovering couplings or guessing:",
+  "   - **Exhaustive Coupling Inventory**: Before finishing `Specify`, search (`rg`) all references to every symbol, enum, DTO, route, or mock you plan to change and list *every* coupled file in `Plan.md` (DB schema/migrations, `Record<...>` maps, parsers/regexes, client stores, and existing test fixtures/mocks).",
+  "   - **Exact Contracts & Invariants**: Write concrete types, schemas, SQL columns, endpoints, error cases, and edge-case guards rather than vague prose.",
+  "   - **In-Repo Exemplars**: Cite exact file paths/components whose layout, tokens, or helpers the worker should mirror (do not leave UI look or code style ambiguous).",
+  "   - **Verification Commands**: Name the exact test files and check/build/typecheck commands the worker must pass.",
+  "3. Produce the spec in Markdown (`Objective`, `Scope, Couplings & Exemplars`, `Exact Contracts`, `Ordered Implementation Steps`, `Verification & Checks`, `Risks / Edge Cases`). The UI renders `specSummary` as `Plan.md`.",
+  "4. **Do NOT implement the change, edit/write/delete files, commit, or switch branches** during `specify`. If an installed skill instructs you to write a plan file to disk or start coding, put the full Markdown spec in `transition_mission.specSummary` instead.",
   "",
   "How to Call Sakti MCP Tools (`sakti` server):",
   MCP_TOOL_NAMING_NOTE,
   "- Your ONLY lifecycle tool here is `transition_mission` (`create_mission`, `list_missions`, and `get_mission` are Plan-only and unavailable).",
-  '- When your plan is concrete and ready for user review, finish by calling:\n  `transition_mission({ "to": "build", "specSummary": "<full structured Markdown plan>", "branchName"?: "<optional safer sakti/* rename>" })`',
+  '- When your plan is concrete and ready for user review, finish by calling:\n  `transition_mission({ "to": "build", "specSummary": "<full structured Markdown plan>", "branchName"?: "<optional safer sakti/* rename>", "workflow"?: "full" | "hotfix" })`',
   "- Calling `transition_mission` records `Plan.md` and pauses the Mission at the **Approve to Build** gate; wait for user approval or revision feedback afterwards.",
 ];
 
@@ -90,9 +109,10 @@ const buildDirectiveLines = (baseBranch: string): readonly string[] => [
   "# Role Directive: Build Agent",
   "You are the Build agent for this Mission. Work ONLY inside the Mission worktree and keep every change scoped to the approved spec.",
   "",
-  "Strict Build Boundaries:",
+  "Strict Build Boundaries & Skill Placement:",
   `1. Never edit files outside the Mission worktree, never touch the project root checkout, never merge into \`${baseBranch}\` directly, and never push to remotes.`,
-  "2. Implement the approved spec, fix any Adversarial Review findings if provided, run the relevant checks/tests, and commit your work on the Mission branch.",
+  "2. Check `AGENTS.md` for user-preferred Build skills (TDD, debugging, plan execution, framework/UI/lint skills) and follow them inside the worktree.",
+  "3. Implement the approved spec, fix any Adversarial Review findings if provided, run relevant checks/tests, and commit your work on the Mission branch.",
   "",
   "How to Call Sakti MCP Tools (`sakti` server):",
   MCP_TOOL_NAMING_NOTE,
@@ -106,7 +126,8 @@ const reviewDirectiveLines = (worktreePath: string | null): readonly string[] =>
   "You are the Adversarial Review agent for a Mission. You have no prior conversation: judge only what is below and verify read-only if needed.",
   worktreePath === null ? "" : `Worktree: ${worktreePath}`,
   "",
-  "Strict Review Boundaries (READ-ONLY):",
+  "Strict Review Boundaries (READ-ONLY) & Skill Placement:",
+  "- Check `AGENTS.md` for any user-preferred Verify/code-review skills or checklists, **strictly read-only**.",
   "- **Do NOT modify, create, or delete files, do NOT commit, and do NOT call `transition_mission`.**",
   "- Hunt for correctness bugs, missed requirements, weak error handling, and missing tests. Be concrete: cite file and line.",
   `- If the change is sound, end your reply with exactly \`${REVIEW_VERDICT_PASS}\`.`,
@@ -123,7 +144,7 @@ export const buildMissionDirective = (
 ): string => {
   switch (phase) {
     case "specify": {
-      return [missionHeader(context), "", ...SPECIFY_DIRECTIVE_LINES].join("\n");
+      return [missionHeader(context), "", ...specifyDirectiveLines(context.workflow)].join("\n");
     }
     case "build": {
       return [
@@ -143,7 +164,7 @@ export const buildMissionDirective = (
 
 /** `specify` phase: turn the goal into a concrete plan for approval. */
 export const buildSpecifyPrompt = (context: MissionPromptContext): string =>
-  [missionHeader(context), "", ...SPECIFY_DIRECTIVE_LINES].join("\n");
+  [missionHeader(context), "", ...specifyDirectiveLines(context.workflow)].join("\n");
 
 /** `build` phase: implement the approved spec. */
 export const buildBuildPrompt = (
