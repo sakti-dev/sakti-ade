@@ -9,6 +9,7 @@ import { Context, Effect, Exit, Layer, Scope } from "effect";
 import { HttpServer } from "effect/http";
 import { ServeError } from "effect/http/HttpServerError";
 
+import { createHarnessInstaller } from "./harness/harness-installer.ts";
 import type { CreateHarnessRegistryOptions } from "./harness/harness-registry.ts";
 import { HistoryError } from "./history/history-store.ts";
 import { HistoryStore } from "./history/history-store.ts";
@@ -45,6 +46,11 @@ export interface RuntimeOptions {
    * Electron `userData` and temp-dir tests stay fully isolated.
    */
   readonly worktreesRoot?: string | undefined;
+  /**
+   * Root for app-managed ACP provider installs (`binary`/`npx`/`uvx` +
+   * standalone `uv`). Defaults to `<db dir>/harnesses`.
+   */
+  readonly harnessesRoot?: string | undefined;
   /** Graceful-cancel unwind timeout; defaults to ~3s per spec. */
   readonly cancelUnwindTimeoutMs?: number | undefined;
   /**
@@ -111,6 +117,14 @@ export const startRuntime = (
     const worktreesRoot =
       options.worktreesRoot ??
       path.join(path.dirname(options.dbPath), "worktrees");
+    const harnessesRoot =
+      options.harnessesRoot ??
+      path.join(path.dirname(options.dbPath), "harnesses");
+    const harnessInstaller =
+      options.harnessOptions?.installer ??
+      (options.harnessScriptPath === undefined
+        ? createHarnessInstaller({ harnessesRoot })
+        : undefined);
     // The listening port is only known after the layer is built, while the
     // ACP `session/new` mcpServers list is read lazily at first turn: a
     // mutable endpoint holder bridges the two without rebuilding layers.
@@ -130,6 +144,7 @@ export const startRuntime = (
           ...(options.harnessOptions === undefined
             ? {}
             : { harnessOptions: options.harnessOptions }),
+          ...(harnessInstaller === undefined ? {} : { harnessInstaller }),
           worktreesRoot,
           mcpServersFor: (workspaceId) =>
             mcpEndpoint.httpUrl.length === 0

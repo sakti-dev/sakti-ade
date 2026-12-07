@@ -31,6 +31,19 @@ export type {
   RegisteredProviderSpec,
 } from "./harness/harness-contracts.ts";
 export {
+  checkCompatibility,
+  VERIFIED_ACP_REGISTRY_AGENTS,
+} from "./harness/harness-compatibility.ts";
+export { createHarnessInstaller } from "./harness/harness-installer.ts";
+export type {
+  HarnessInstallerOptions,
+  HarnessInstallerPlatform,
+} from "./harness/harness-installer.ts";
+export {
+  runHarnessPreflight,
+  verifyHarnessConnection,
+} from "./harness/harness-preflight.ts";
+export {
   createHarnessRegistry,
   harnessBinaryCandidates,
   probeHarnessInitialize,

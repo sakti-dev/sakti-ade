@@ -516,8 +516,18 @@ const specForHarness = (
     readonly binaryPath?: string | undefined;
   }
 ): HarnessLaunchSpec => {
+  const binaryPath =
+    launchOptions.binaryPath ?? (current.candidates[0] as string);
+  // Registry `npx`/`uvx` providers record `[package]` as runner args; the
+  // managed install already resolves to the standalone package binary itself.
+  const effectiveBaseArgs =
+    !state.scriptMode &&
+    (current.binary === "npx" || current.binary === "uvx") &&
+    activeSourceFor(state, current, binaryPath) === "managed"
+      ? []
+      : current.baseArgs;
   const args = [
-    ...current.baseArgs,
+    ...effectiveBaseArgs,
     ...(launchOptions.skippedPermissions && current.supportsSkipPermissions
       ? ["--dangerously-skip-permissions"]
       : []),
@@ -529,13 +539,11 @@ const specForHarness = (
         ? { SAKTI_MOCK_HARNESS: "antigravity" }
         : {}),
     };
-    return resolveHarnessLaunchSpec(
-      launchOptions.binaryPath ?? (current.candidates[0] as string),
-      { args, env: scriptEnvironment }
-    );
+    return resolveHarnessLaunchSpec(binaryPath, {
+      args,
+      env: scriptEnvironment,
+    });
   }
-  const binaryPath =
-    launchOptions.binaryPath ?? (current.candidates[0] as string);
   const base = resolveHarnessLaunchSpec(binaryPath, { args });
   if (current.scrubEnvironment === undefined) {
     return base;
@@ -742,6 +750,12 @@ const availabilityEntry = (
     managedBinaryPath: null,
     managedVersion: null,
   };
+  const installable =
+    provider?.installable ?? (managed.installable || id === "vibe-acp");
+  const installState =
+    installable && managed.installState === "not_applicable"
+      ? "not_installed"
+      : managed.installState;
   const { reason, signInRequired } = availabilityReason(
     resolved,
     current.dialect
@@ -760,8 +774,8 @@ const availabilityEntry = (
     binaryPathOverride: state.binaryOverrides[id] ?? null,
     detectedVersion: resolved.detectedVersion,
     installError: managed.installError ?? null,
-    installState: managed.installState,
-    installable: managed.installable,
+    installState,
+    installable,
     managedBinaryPath: managed.managedBinaryPath ?? null,
     managedVersion: managed.managedVersion ?? null,
     skippedCandidates: resolved.skippedCandidates,

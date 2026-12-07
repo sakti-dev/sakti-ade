@@ -1336,9 +1336,10 @@ const installQueued = (
   onProgress: ((event: HarnessInstallProgress) => void) | undefined
 ): Effect.Effect<HarnessInstallResult, never> => {
   const previous = ctx.inFlight.get(spec.id) ?? Promise.resolve();
-  const runInstall = (): Promise<HarnessInstallResult> =>
-    performInstall(ctx, spec, onProgress);
-  const chained = previous.catch(() => runInstall()).then(runInstall);
+  const chained = previous.then(
+    () => performInstall(ctx, spec, onProgress),
+    () => performInstall(ctx, spec, onProgress)
+  );
   ctx.inFlight.set(spec.id, chained);
   void chained.finally(() => {
     if (ctx.inFlight.get(spec.id) === chained) {
