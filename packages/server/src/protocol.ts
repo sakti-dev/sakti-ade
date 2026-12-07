@@ -692,6 +692,18 @@ export type ProjectWithWorkspacesDto = ProjectDto & {
   readonly workspaces: readonly WorkspaceRowDto[];
 };
 
+/** One Markdown spec/ticket file discovered inside `.agents/missions/<slug>/`. */
+export interface MissionSpecFileDto {
+  readonly path: string;
+  readonly content: string;
+}
+
+/** Response from `GET /workspaces/:id/spec-files`. */
+export interface WorkspaceSpecFilesDto {
+  readonly dir: string;
+  readonly files: readonly MissionSpecFileDto[];
+}
+
 /**
  * One role slot of a **Profile**: the harness it runs on plus the model and
  * thinking level it pins. `null` model/thinking means the harness default.
