@@ -874,6 +874,10 @@ const handleServerEvent = (event: ServerEvent): void => {
     return;
   }
 
+  if (event.type === "harness.install.updated") {
+    return;
+  }
+
   const isActiveScope = event.workspaceId === scopeKey();
 
   if (event.type === "turn.ack") {

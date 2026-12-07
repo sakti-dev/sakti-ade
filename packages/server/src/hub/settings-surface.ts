@@ -11,11 +11,14 @@ import {
   roleForWorkspace,
 } from "../profiles/profile-roles.ts";
 import type {
+  AcpRegistryAgentDto,
   ConfigOptionDto,
   HarnessAvailabilityDto,
+  HarnessVerifyResultDto,
   ProfileDto,
   ProfileRoleId,
   ProfileRoles,
+  RegisterHarnessInput,
   SettingsProfilesDto,
 } from "../protocol.ts";
 
@@ -72,6 +75,27 @@ export interface SettingsSurface {
   readonly syncWorkspaceToActiveProfile: (
     workspaceId: string
   ) => Effect.Effect<void>;
+  readonly listRegistryHarnesses: (
+    query?: string | undefined
+  ) => Effect.Effect<readonly AcpRegistryAgentDto[]>;
+  readonly registerHarness: (input: RegisterHarnessInput) => Effect.Effect<{
+    readonly harnesses: readonly HarnessAvailabilityDto[];
+    readonly error?: string | undefined;
+  }>;
+  readonly unregisterHarness: (harnessId: string) => Effect.Effect<{
+    readonly ok: boolean;
+    readonly harnesses: readonly HarnessAvailabilityDto[];
+    readonly error?: string | undefined;
+  }>;
+  readonly installHarness: (
+    harnessId: string
+  ) => Effect.Effect<readonly HarnessAvailabilityDto[]>;
+  readonly uninstallHarness: (
+    harnessId: string
+  ) => Effect.Effect<readonly HarnessAvailabilityDto[]>;
+  readonly verifyHarness: (
+    harnessId: string
+  ) => Effect.Effect<HarnessVerifyResultDto>;
 }
 
 /** Resolves cached `configOptions` for a harness overlaid with saved prefs. */
@@ -357,8 +381,29 @@ export const createSettingsSurface = (
     applyPlanProfileDefaults,
     discoverHarness,
     harnessAvailability,
+    installHarness: () => harnessAvailability(),
+    listRegistryHarnesses: () => Effect.succeed([]),
+    registerHarness: () =>
+      harnessAvailability().pipe(
+        Effect.map((harnessesList) => ({ harnesses: harnessesList }))
+      ),
     setHarnessBinaryPath,
     settingsProfiles,
+    uninstallHarness: () => harnessAvailability(),
+    unregisterHarness: () =>
+      harnessAvailability().pipe(
+        Effect.map((harnessesList) => ({ ok: false, harnesses: harnessesList }))
+      ),
+    verifyHarness: (harnessId) =>
+      Effect.succeed({
+        harnessId,
+        ok: false,
+        activeSource: null,
+        binaryPath: null,
+        detectedVersion: null,
+        reason: "verifyHarness not implemented yet",
+        skippedCandidates: [],
+      }),
     ...createProfileMutations(deps),
   };
 };

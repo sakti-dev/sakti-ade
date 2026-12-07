@@ -16,9 +16,20 @@ export {
 export type {
   AcpDialect,
   AcpHarnessId,
+  BuiltinAcpHarnessId,
   InstructionsDelivery,
   ResumePreference,
 } from "./harness/acp-dialect.ts";
+export { makeNoopHarnessInstaller } from "./harness/harness-contracts.ts";
+export type {
+  HarnessCompatibilityVerdict,
+  HarnessInstallProgress,
+  HarnessInstallResult,
+  HarnessInstaller,
+  HarnessPreflightResult,
+  ManagedInstallStatus,
+  RegisteredProviderSpec,
+} from "./harness/harness-contracts.ts";
 export {
   createHarnessRegistry,
   harnessBinaryCandidates,

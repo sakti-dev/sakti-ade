@@ -78,16 +78,18 @@ import {
 } from "../profiles/profile-roles.ts";
 import type {
   AcpAvailableCommandDto,
+  AcpRegistryAgentDto,
   AcpToolKind,
   BlockPayload,
   BlockPayloadNotice,
   ClientCommand,
   ConfigOptionDto,
+  HarnessAvailabilityDto,
+  HarnessVerifyResultDto,
   InterruptedWorkspaceDto,
   MissionAction,
   MissionApprovalDto,
   MissionChangeReason,
-  HarnessAvailabilityDto,
   MissionConflictDto,
   PermissionMode,
   PermissionQuestionDto,
@@ -97,6 +99,7 @@ import type {
   ProfileRoles,
   ProjectWithWorkspacesDto,
   QuestionFieldDto,
+  RegisterHarnessInput,
   ServerEvent,
   SettingsProfilesDto,
   WorkspaceRowDto,
@@ -673,6 +676,33 @@ export class ChatHub extends Context.Service<
       never,
       ChildProcessSpawner.ChildProcessSpawner
     >;
+    readonly listRegistryHarnesses: (
+      query?: string | undefined
+    ) => Effect.Effect<readonly AcpRegistryAgentDto[], never>;
+    readonly registerHarness: (input: RegisterHarnessInput) => Effect.Effect<
+      {
+        readonly harnesses: readonly HarnessAvailabilityDto[];
+        readonly error?: string | undefined;
+      },
+      never
+    >;
+    readonly unregisterHarness: (harnessId: string) => Effect.Effect<
+      {
+        readonly ok: boolean;
+        readonly harnesses: readonly HarnessAvailabilityDto[];
+        readonly error?: string | undefined;
+      },
+      never
+    >;
+    readonly installHarness: (
+      harnessId: string
+    ) => Effect.Effect<readonly HarnessAvailabilityDto[], never>;
+    readonly uninstallHarness: (
+      harnessId: string
+    ) => Effect.Effect<readonly HarnessAvailabilityDto[], never>;
+    readonly verifyHarness: (
+      harnessId: string
+    ) => Effect.Effect<HarnessVerifyResultDto, never>;
     /**
      * Applies the active Profile's `plan` role to a freshly created Plan
      * workspace (only while it still has no harness/session of its own).
@@ -4705,6 +4735,12 @@ export class ChatHub extends Context.Service<
           setActiveProfile: settings.setActiveProfile,
           setHarnessBinaryPath: settings.setHarnessBinaryPath,
           discoverHarness: settings.discoverHarness,
+          listRegistryHarnesses: settings.listRegistryHarnesses,
+          registerHarness: settings.registerHarness,
+          unregisterHarness: settings.unregisterHarness,
+          installHarness: settings.installHarness,
+          uninstallHarness: settings.uninstallHarness,
+          verifyHarness: settings.verifyHarness,
           applyPlanProfileDefaults: settings.applyPlanProfileDefaults,
           availableCommands: (workspaceId: string) =>
             Effect.succeed(commandsByWorkspace.get(workspaceId) ?? []),

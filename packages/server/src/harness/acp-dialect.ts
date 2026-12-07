@@ -4,7 +4,8 @@
  * genuinely differs between them lives here instead of in `ChatHub` branches.
  */
 
-export type AcpHarnessId = "vibe-acp" | "antigravity";
+export type BuiltinAcpHarnessId = "vibe-acp" | "antigravity";
+export type AcpHarnessId = BuiltinAcpHarnessId | (string & {});
 
 /** `session/load` replays history; `session/resume` reattaches without it. */
 export type ResumePreference = "load" | "resume";
@@ -275,17 +276,17 @@ export const antigravityDialect: AcpDialect = {
   unauthenticated: { code: -32_000, message: ANTIGRAVITY_SIGN_IN_HINT },
 };
 
-export const ACP_DIALECTS: Record<AcpHarnessId, AcpDialect> = {
+export const ACP_DIALECTS: Record<BuiltinAcpHarnessId, AcpDialect> = {
   antigravity: antigravityDialect,
   "vibe-acp": vibeDialect,
 };
 
-export const ACP_HARNESS_IDS: readonly AcpHarnessId[] = [
+export const ACP_HARNESS_IDS: readonly BuiltinAcpHarnessId[] = [
   "vibe-acp",
   "antigravity",
 ];
 
-export const isAcpHarnessId = (value: unknown): value is AcpHarnessId =>
+export const isAcpHarnessId = (value: unknown): value is BuiltinAcpHarnessId =>
   value === "vibe-acp" || value === "antigravity";
 
 /** Dialect for a harness id, falling back to `vibe-acp` for unknown ids. */

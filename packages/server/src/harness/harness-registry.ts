@@ -3,13 +3,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import type { HarnessAvailabilityDto, PermissionMode } from "../protocol.ts";
+import type {
+  HarnessAvailabilityDto,
+  HarnessVerifyResultDto,
+  PermissionMode,
+} from "../protocol.ts";
 import type { AcpDialect, AcpHarnessId } from "./acp-dialect.ts";
 import {
   ACP_HARNESS_IDS,
   dialectForHarnessId,
   isAcpHarnessId,
 } from "./acp-dialect.ts";
+import type {
+  HarnessInstaller,
+  RegisteredProviderSpec,
+} from "./harness-contracts.ts";
 import type { HarnessLaunchSpec } from "./launch-spec.ts";
 import {
   isHarnessScriptPath,
@@ -89,6 +97,11 @@ export interface HarnessRegistry {
   readonly refreshBinaryOverrides: (
     overrides: Partial<Record<AcpHarnessId, string>>
   ) => void;
+  readonly refreshRegisteredProviders?: (
+    providers: readonly RegisteredProviderSpec[]
+  ) => void;
+  readonly refreshManagedInstalls?: () => void;
+  readonly verify?: (harnessId: string) => HarnessVerifyResultDto;
 }
 
 /**
@@ -291,6 +304,8 @@ export interface CreateHarnessRegistryOptions {
   /** Injectable `initialize` preflight; defaults to a real spawn. */
   readonly probe?: HarnessProbe | undefined;
   readonly defaultHarnessId?: AcpHarnessId | undefined;
+  readonly registeredProviders?: readonly RegisteredProviderSpec[] | undefined;
+  readonly installer?: HarnessInstaller | undefined;
 }
 
 const antigravityArgs = ["acp", "--disable-telemetry"] as const;

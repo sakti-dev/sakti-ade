@@ -363,6 +363,63 @@ export interface WorkspaceConfigEvent {
   readonly overridesProfile: boolean;
 }
 
+export type HarnessSource = "builtin" | "registry" | "custom";
+export type HarnessActiveSource = "override" | "path" | "managed";
+export type HarnessInstallState =
+  | "not_applicable"
+  | "not_installed"
+  | "installing"
+  | "installed"
+  | "failed";
+
+export interface HarnessSkippedCandidateDto {
+  readonly path: string;
+  readonly reason: string;
+  readonly blocked?: boolean | undefined;
+}
+
+export interface AcpRegistryAgentDto {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+  readonly distribution: "binary" | "npx" | "uvx";
+  readonly verified: boolean;
+  readonly registered: boolean;
+  readonly installState: HarnessInstallState;
+  readonly icon?: string | null | undefined;
+  readonly website?: string | null | undefined;
+  readonly repository?: string | null | undefined;
+}
+
+export interface RegisterHarnessInput {
+  readonly source: "registry" | "custom";
+  readonly id?: string | undefined;
+  readonly registryAgentId?: string | undefined;
+  readonly label?: string | undefined;
+  readonly command?: string | undefined;
+  readonly args?: readonly string[] | undefined;
+  readonly dialectId?: string | undefined;
+}
+
+export interface HarnessVerifyResultDto {
+  readonly harnessId: string;
+  readonly ok: boolean;
+  readonly activeSource: HarnessActiveSource | null;
+  readonly binaryPath: string | null;
+  readonly detectedVersion: string | null;
+  readonly reason?: string | undefined;
+  readonly skippedCandidates: readonly HarnessSkippedCandidateDto[];
+}
+
+export interface HarnessInstallUpdatedEvent {
+  readonly type: "harness.install.updated";
+  readonly harnessId: string;
+  readonly installState: HarnessInstallState;
+  readonly managedVersion?: string | null | undefined;
+  readonly error?: string | undefined;
+}
+
 /** One registered ACP harness plus its live availability/auth state. */
 export interface HarnessAvailabilityDto {
   readonly id: string;
@@ -383,6 +440,18 @@ export interface HarnessAvailabilityDto {
   readonly configOptions: readonly ConfigOptionDto[];
   /** User binary override persisted in `harness_settings.binary_path`. */
   readonly binaryPathOverride?: string | null;
+  readonly source?: HarnessSource | undefined;
+  readonly verified?: boolean | undefined;
+  readonly installable?: boolean | undefined;
+  readonly installState?: HarnessInstallState | undefined;
+  readonly activeSource?: HarnessActiveSource | null | undefined;
+  readonly detectedVersion?: string | null | undefined;
+  readonly managedVersion?: string | null | undefined;
+  readonly managedBinaryPath?: string | null | undefined;
+  readonly installError?: string | null | undefined;
+  readonly skippedCandidates?:
+    | readonly HarnessSkippedCandidateDto[]
+    | undefined;
 }
 
 /** Coalesced ACP `usage_update`: `null` means unknown (never a 0 reset). */
@@ -439,7 +508,8 @@ export type ServerEvent =
   | WorkspaceUsageEvent
   | ProjectsChangedEvent
   | ScriptOutputEvent
-  | ScriptStatusEvent;
+  | ScriptStatusEvent
+  | HarnessInstallUpdatedEvent;
 
 export interface TurnSummaryDto {
   readonly id: string;
