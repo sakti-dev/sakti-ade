@@ -15,9 +15,11 @@ import { activeTabId, CHAT_TAB_ID, openPlanSpecTab, resetTabs } from "../stores/
 
 const runMissionActionMock = vi.hoisted(() => vi.fn());
 const fetchWorkspaceBranchesMock = vi.hoisted(() => vi.fn());
+const fetchWorkspaceSpecFilesMock = vi.hoisted(() => vi.fn());
 
 vi.mock(import("~/shared/lib/server-api"), () => ({
   fetchWorkspaceBranches: (...args: unknown[]) => fetchWorkspaceBranchesMock(...args),
+  fetchWorkspaceSpecFiles: (...args: unknown[]) => fetchWorkspaceSpecFilesMock(...args),
   runMissionAction: (...args: unknown[]) => runMissionActionMock(...args),
 }));
 
@@ -53,6 +55,11 @@ describe(SpecViewer, () => {
     fetchWorkspaceBranchesMock.mockResolvedValue({
       branches: ["main", "feat/custom"],
       currentBranch: "main",
+    });
+    fetchWorkspaceSpecFilesMock.mockReset();
+    fetchWorkspaceSpecFilesMock.mockResolvedValue({
+      dir: ".agents/missions/timeline-divider",
+      files: [],
     });
     resetWorkspaces();
     resetTabs();
@@ -90,6 +97,33 @@ describe(SpecViewer, () => {
 
     await fireEvent.click(screen.getByRole("button", { name: /Chat/ }));
     expect(activeTabId()).toBe(CHAT_TAB_ID);
+  });
+
+  it("renders every spec file on disk and switches the Markdown body by pill", async () => {
+    fetchWorkspaceSpecFilesMock.mockResolvedValue({
+      dir: ".agents/missions/timeline-divider",
+      files: [
+        { content: "# Timeline Divider\n\n- Split the noise", path: "spec.md" },
+        { content: "# DB Ticket\n\n- Add the index", path: "tickets/01-db.md" },
+      ],
+    });
+
+    render(() => <SpecViewer />);
+
+    const specPill = await screen.findByRole("button", { name: "spec.md" });
+    const ticketPill = screen.getByRole("button", { name: "tickets/01-db.md" });
+    expect(specPill.getAttribute("aria-pressed")).toBe("true");
+    expect(ticketPill.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByText("2 files")).toBeTruthy();
+    expect(screen.getByText("Split the noise")).toBeTruthy();
+    expect(screen.queryByText("Add the index")).toBeNull();
+
+    await fireEvent.click(ticketPill);
+
+    expect(ticketPill.getAttribute("aria-pressed")).toBe("true");
+    expect(specPill.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByText("Add the index")).toBeTruthy();
+    expect(screen.queryByText("Split the noise")).toBeNull();
   });
 
   it("renders Plan Mission proposal as Proposal.md Markdown and lets the user create or dismiss", async () => {

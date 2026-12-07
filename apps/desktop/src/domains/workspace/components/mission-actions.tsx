@@ -244,8 +244,12 @@ const ApproveToBuildCard = (props: { readonly mission: Mission }) => {
             <p class="text-muted-foreground line-clamp-2 min-w-0 flex-1 text-xs leading-relaxed">
               {gate().shortSummary ?? gate().specSummary}
             </p>
-            <button class={secondaryButtonClass} onClick={() => openPlanSpecTab()} type="button">
-              Open Plan.md
+            <button
+              class={secondaryButtonClass}
+              onClick={() => openPlanSpecTab("Spec")}
+              type="button"
+            >
+              Open Spec
               <FiExternalLink aria-hidden="true" size={11} />
             </button>
           </div>

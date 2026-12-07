@@ -184,7 +184,7 @@ describe(MissionActions, () => {
     expect(missions()).toHaveLength(0);
   });
 
-  it("shows the compact Specification Ready gate, opens Plan.md, and approves seq build", async () => {
+  it("shows the compact Specification Ready gate, opens the spec, and approves seq build", async () => {
     seedMission(gatedRow);
     answer({
       conflict: null,
@@ -202,7 +202,7 @@ describe(MissionActions, () => {
     expect(screen.getByTestId("approve-to-build")).toBeTruthy();
     expect(screen.getByText("Split compaction noise into one divider.")).toBeTruthy();
 
-    await fireEvent.click(screen.getByRole("button", { name: /Open Plan\.md/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /Open Spec/ }));
     expect(activeTabId()).toBe(SPEC_TAB_ID);
 
     // Mode menu renders the 3 modes with Phase 2 items disabled.
