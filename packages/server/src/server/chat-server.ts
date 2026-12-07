@@ -29,6 +29,7 @@ import type {
   ClientCommand,
   MissionAction,
   ProfileRoles,
+  RegisterHarnessInput,
 } from "../protocol.ts";
 import { isClientCommand } from "../protocol.ts";
 import { ScriptRunner, ScriptRunnerError } from "../scripts/script-runner.ts";
@@ -195,6 +196,44 @@ const parseProfileBody = (
   };
 };
 
+/**
+ * `POST /harnesses` body: a registry (`registryAgentId`) or custom
+ * (`id`/`label`/`command`) provider registration. Semantic validation (empty
+ * fields, unknown agents) lives in the hub so errors surface as `400 { error }`.
+ */
+const parseRegisterHarnessInput = (
+  body: unknown
+): RegisterHarnessInput | null => {
+  if (typeof body !== "object" || body === null) {
+    return null;
+  }
+  const source = (body as { source?: unknown }).source;
+  if (source !== "registry" && source !== "custom") {
+    return null;
+  }
+  const raw = body as Record<string, unknown>;
+  const text = (value: unknown): string | undefined =>
+    typeof value === "string" && value.trim().length > 0
+      ? value.trim()
+      : undefined;
+  const args = Array.isArray(raw.args)
+    ? raw.args.filter((arg): arg is string => typeof arg === "string")
+    : undefined;
+  return {
+    source,
+    ...(text(raw.id) === undefined ? {} : { id: text(raw.id) }),
+    ...(text(raw.registryAgentId) === undefined
+      ? {}
+      : { registryAgentId: text(raw.registryAgentId) }),
+    ...(text(raw.label) === undefined ? {} : { label: text(raw.label) }),
+    ...(text(raw.command) === undefined ? {} : { command: text(raw.command) }),
+    ...(args === undefined ? {} : { args }),
+    ...(text(raw.dialectId) === undefined
+      ? {}
+      : { dialectId: text(raw.dialectId) }),
+  };
+};
+
 const scriptRunnerErrorStatus = (
   error: ScriptRunnerError | HistoryError
 ): number => {
@@ -234,9 +273,111 @@ const parseHistoryQuery = (
 };
 
 /**
+ * Registered-provider routes: registry search (`GET /harnesses/registry`),
+ * registration (`POST /harnesses`), removal (`DELETE /harnesses/:id`),
+ * managed install (`POST|DELETE /harnesses/:id/install`), and verification
+ * (`POST /harnesses/:id/verify`). Returns `null` for other routes.
+ */
+const handleProviderRoutes = (
+  request: HttpServerRequest.HttpServerRequest,
+  url: URL
+): Effect.Effect<
+  HttpServerResponse.HttpServerResponse | null,
+  never,
+  ChatHub
+> =>
+  Effect.gen(function* () {
+    // Registry search for the Providers UI (`GET /harnesses/registry?q=`):
+    // agents the installer knows, flagged with their registration state.
+    if (url.pathname === "/harnesses/registry" && request.method === "GET") {
+      const hub = yield* ChatHub;
+      const agents = yield* hub.listRegistryHarnesses(
+        url.searchParams.get("q") ?? undefined
+      );
+      return jsonWithCors({ agents });
+    }
+
+    // Register a registry or custom ACP provider (`POST /harnesses`).
+    if (url.pathname === "/harnesses" && request.method === "POST") {
+      const hub = yield* ChatHub;
+      const body = yield* request.json.pipe(
+        Effect.catch(() => Effect.succeed(undefined))
+      );
+      const input = parseRegisterHarnessInput(body);
+      if (input === null) {
+        return errorResponse(
+          "a harness needs source 'registry' (registryAgentId) or 'custom' (id, label, command)",
+          400
+        );
+      }
+      const result = yield* hub.registerHarness(input);
+      if (result.error !== undefined) {
+        return errorResponse(result.error, 400);
+      }
+      return jsonWithCors({ harnesses: result.harnesses });
+    }
+
+    // Unregister a provider (`DELETE /harnesses/:id`); built-ins refuse.
+    const harnessDeleteMatch = /^\/harnesses\/(?<harnessId>[^/]+)$/u.exec(
+      url.pathname
+    );
+    if (harnessDeleteMatch !== null && request.method === "DELETE") {
+      const hub = yield* ChatHub;
+      const harnessId = decodeURIComponent(
+        harnessDeleteMatch.groups?.harnessId ?? ""
+      );
+      const result = yield* hub.unregisterHarness(harnessId);
+      if (!result.ok) {
+        const status = result.error?.startsWith("unknown harness") ? 404 : 400;
+        return errorResponse(
+          result.error ?? `cannot unregister harness: ${harnessId}`,
+          status
+        );
+      }
+      return jsonWithCors({ harnesses: result.harnesses });
+    }
+
+    // Managed install lifecycle (`POST|DELETE /harnesses/:id/install`).
+    const harnessInstallMatch =
+      /^\/harnesses\/(?<harnessId>[^/]+)\/install$/u.exec(url.pathname);
+    if (harnessInstallMatch !== null) {
+      const hub = yield* ChatHub;
+      const harnessId = decodeURIComponent(
+        harnessInstallMatch.groups?.harnessId ?? ""
+      );
+      if (request.method === "POST") {
+        return jsonWithCors({
+          harnesses: yield* hub.installHarness(harnessId),
+        });
+      }
+      if (request.method === "DELETE") {
+        return jsonWithCors({
+          harnesses: yield* hub.uninstallHarness(harnessId),
+        });
+      }
+      return errorResponse("method not allowed", 405);
+    }
+
+    // Verify one harness's launch path (`POST /harnesses/:id/verify`).
+    const harnessVerifyMatch =
+      /^\/harnesses\/(?<harnessId>[^/]+)\/verify$/u.exec(url.pathname);
+    if (harnessVerifyMatch !== null && request.method === "POST") {
+      const hub = yield* ChatHub;
+      const result = yield* hub.verifyHarness(
+        decodeURIComponent(harnessVerifyMatch.groups?.harnessId ?? "")
+      );
+      return jsonWithCors({ result });
+    }
+
+    return null;
+  });
+
+/**
  * `#/settings` HTTP surface: Profile CRUD + the active Profile, per-harness
- * binary overrides, **Refresh Models** discovery, and the harness catalog
- * (`GET /harnesses`). Returns `null` when the path belongs to another route.
+ * binary overrides, **Refresh Models** discovery, the harness catalog
+ * (`GET /harnesses`), and registered provider lifecycle (registry search,
+ * register/unregister, managed install, verify). Returns `null` when the
+ * path belongs to another route.
  */
 const handleSettingsRoutes = (
   request: HttpServerRequest.HttpServerRequest,
@@ -247,6 +388,11 @@ const handleSettingsRoutes = (
   ChatHub | ChildProcessSpawner.ChildProcessSpawner
 > =>
   Effect.gen(function* () {
+    const providerResponse = yield* handleProviderRoutes(request, url);
+    if (providerResponse !== null) {
+      return providerResponse;
+    }
+
     // **Refresh Models**: `initialize` + ephemeral `session/new` in a scratch
     // dir, cached in `harness_settings.catalog_json` and returned.
     const harnessDiscoverMatch = /^\/harnesses\/([^/]+)\/discover$/u.exec(

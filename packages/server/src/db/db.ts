@@ -278,6 +278,35 @@ const MIGRATIONS: readonly Migration[] = [
       WHERE w.harness_id IS NOT NULL AND w.harness_session_id IS NOT NULL`,
     ],
   },
+  {
+    id: 11,
+    name: "registered-acp-providers",
+    statements: [
+      // Registered ACP providers: seeded built-ins plus user-registered
+      // registry agents and custom command-line providers. Built-ins are
+      // undeletable (`source = 'builtin'`); `args_json` holds the launch
+      // args array and `dialect_id` selects the ACP dialect.
+      `CREATE TABLE IF NOT EXISTS registered_providers (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('builtin', 'registry', 'custom')),
+        registry_agent_id TEXT,
+        command TEXT NOT NULL,
+        args_json TEXT NOT NULL DEFAULT '[]',
+        dialect_id TEXT NOT NULL DEFAULT 'vibe-acp',
+        verified INTEGER NOT NULL DEFAULT 0,
+        installable INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT,
+        updated_at TEXT
+      )`,
+      `INSERT INTO registered_providers
+         (id, label, source, registry_agent_id, command, args_json, dialect_id, verified, installable)
+       VALUES
+         ('vibe-acp', 'Mistral Vibe', 'builtin', 'mistral-vibe', 'vibe-acp', '[]', 'vibe-acp', 1, 1),
+         ('antigravity', 'Antigravity', 'builtin', NULL, 'agy', '["acp", "--disable-telemetry"]', 'antigravity', 1, 0)
+       ON CONFLICT(id) DO NOTHING`,
+    ],
+  },
 ];
 
 export interface OpenedDb {

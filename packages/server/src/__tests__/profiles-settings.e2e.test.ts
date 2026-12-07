@@ -7,8 +7,15 @@ import { Effect, Exit, Scope } from "effect";
 import { describe, expect, it } from "vite-plus/test";
 
 import type {
+  HarnessInstaller,
+  RegisteredProviderSpec,
+} from "../harness/harness-contracts.ts";
+import type {
+  AcpRegistryAgentDto,
   ConfigOptionDto,
   HarnessAvailabilityDto,
+  HarnessInstallState,
+  HarnessVerifyResultDto,
   ProfileDto,
   ProfileRoles,
   ProjectWithWorkspacesDto,
@@ -17,7 +24,11 @@ import type {
   TurnSummaryDto,
   WorkspaceRowDto,
 } from "../protocol.ts";
-import { startRuntime, type RuntimeHandle } from "../runtime.ts";
+import {
+  startRuntime,
+  type RuntimeHandle,
+  type RuntimeOptions,
+} from "../runtime.ts";
 
 const HARNESS_SCRIPT_PATH = path.resolve(
   import.meta.dirname,
@@ -53,7 +64,8 @@ interface TestRuntime {
 
 const startTestRuntime = async (
   dir: string,
-  label = "history"
+  label = "history",
+  harnessOptions?: RuntimeOptions["harnessOptions"]
 ): Promise<TestRuntime> => {
   const scope = Effect.runSync(Scope.make());
   const runtime = await Effect.runPromise(
@@ -61,6 +73,7 @@ const startTestRuntime = async (
       dbPath: path.join(dir, `${label}.sqlite3`),
       harnessScriptPath: HARNESS_SCRIPT_PATH,
       token: "test-token",
+      ...(harnessOptions === undefined ? {} : { harnessOptions }),
     }).pipe(Scope.provide(scope))
   );
   return {
@@ -224,6 +237,116 @@ const readHarnesses = async (
     "/harnesses"
   );
   return body?.harnesses ?? [];
+};
+
+/** `POST /harnesses` body plus the `{ harnesses }` / `{ error }` reply. */
+const registerProvider = async (
+  httpUrl: string,
+  input: Record<string, unknown>
+): Promise<{
+  readonly status: number;
+  readonly body: {
+    harnesses?: HarnessAvailabilityDto[];
+    error?: string;
+  } | null;
+}> => {
+  const { body, status } = await jsonRequest<{
+    harnesses: HarnessAvailabilityDto[];
+    error?: string;
+  }>(httpUrl, "/harnesses", {
+    body: JSON.stringify(input),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
+  return { body, status };
+};
+
+/** The one agent the mock managed installer knows. */
+const REGISTRY_AGENT: AcpRegistryAgentDto = {
+  description: "Example registry agent for provider tests",
+  distribution: "npx",
+  id: "example-agent",
+  installState: "not_installed",
+  name: "Example Agent",
+  registered: false,
+  verified: true,
+  version: "1.2.3",
+};
+
+/** Mock managed installer: records installs and tracks install state. */
+const makeMockInstaller = (): HarnessInstaller & {
+  readonly installs: RegisteredProviderSpec[];
+  readonly uninstalled: string[];
+} => {
+  const installs: RegisteredProviderSpec[] = [];
+  const uninstalled: string[] = [];
+  const installStates = new Map<string, HarnessInstallState>();
+  const managedStatus = (harnessId: string) => ({
+    harnessId,
+    installable: true,
+    installState: installStates.get(harnessId) ?? "not_installed",
+    managedBinaryPath: null,
+    managedVersion: null,
+    installError: null,
+  });
+  return {
+    getManagedBinaryPath: () => null,
+    getManagedStatus: managedStatus,
+    getRegistryAgent: (agentId) =>
+      Effect.succeed(
+        agentId === REGISTRY_AGENT.id ? { ...REGISTRY_AGENT } : null
+      ),
+    install: (spec, onProgress) =>
+      Effect.sync(() => {
+        installs.push(spec);
+        onProgress?.({ harnessId: spec.id, installState: "installing" });
+        installStates.set(spec.id, "installed");
+        return {
+          ok: true,
+          status: {
+            harnessId: spec.id,
+            installable: spec.installable,
+            installState: "installed",
+            managedBinaryPath: null,
+            managedVersion: "1.2.3",
+            installError: null,
+          },
+        };
+      }),
+    installs,
+    searchRegistry: (query, registeredIds) =>
+      Effect.succeed(
+        [REGISTRY_AGENT]
+          .filter(
+            (agent) =>
+              query === undefined ||
+              agent.name.toLowerCase().includes(query.toLowerCase()) ||
+              agent.id.toLowerCase().includes(query.toLowerCase())
+          )
+          .map((agent) => ({
+            ...agent,
+            installState:
+              registeredIds?.has(agent.id) === true
+                ? (installStates.get(agent.id) ?? agent.installState)
+                : agent.installState,
+            registered: registeredIds?.has(agent.id) ?? false,
+          }))
+      ),
+    uninstall: (harnessId) =>
+      Effect.sync(() => {
+        uninstalled.push(harnessId);
+        installStates.delete(harnessId);
+        return {
+          harnessId,
+          installable: true,
+          installState: "not_installed",
+          managedBinaryPath: null,
+          managedVersion: null,
+          installError: null,
+        };
+      }),
+    uninstalled,
+  };
 };
 
 const discoverHarness = async (
@@ -1474,6 +1597,228 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
         "Switched from Mistral Vibe to Antigravity",
         "after profile switch",
       ]);
+    } finally {
+      ws.close();
+      await runtime.stop();
+      fs.rmSync(dir, { force: true, recursive: true });
+    }
+  });
+});
+
+describe("Registered ACP providers", () => {
+  it("registers a custom provider, lists it in the catalog, deletes it, and refuses built-ins", async () => {
+    const dir = makeTempDir("sakti-providers-crud-");
+    const runtime = await startTestRuntime(dir, "providers");
+    try {
+      // Migration 11 seeds the two built-ins with their launch commands.
+      const before = await readHarnesses(runtime.httpUrl);
+      expect(before.map((entry) => entry.id)).toStrictEqual([
+        "vibe-acp",
+        "antigravity",
+      ]);
+      const vibe = before.find((entry) => entry.id === "vibe-acp");
+      expect(vibe?.source).toBe("builtin");
+      expect(vibe?.verified).toBe(true);
+      expect(vibe?.installable).toBe(true);
+      expect(before.find((entry) => entry.id === "antigravity")?.command).toBe(
+        "agy acp --disable-telemetry"
+      );
+
+      // Register a custom command-line provider.
+      const custom = await registerProvider(runtime.httpUrl, {
+        args: ["--acp"],
+        command: "example-agent",
+        id: "example-agent",
+        label: "Example Agent",
+        source: "custom",
+      });
+      expect(custom.status).toBe(200);
+      expect(
+        custom.body?.harnesses?.find((entry) => entry.id === "example-agent")
+      ).toMatchObject({
+        command: "example-agent --acp",
+        id: "example-agent",
+        installable: false,
+        label: "Example Agent",
+        source: "custom",
+        verified: false,
+      });
+
+      // Persisted in SQLite and surfaced by `GET /harnesses`.
+      const stored = await Effect.runPromise(
+        runtime.historyStore.listRegisteredProviders()
+      );
+      expect(stored.map((provider) => provider.id)).toContain("example-agent");
+      expect(
+        (await readHarnesses(runtime.httpUrl)).map((entry) => entry.id)
+      ).toContain("example-agent");
+
+      // Incomplete custom registration is rejected.
+      const invalid = await registerProvider(runtime.httpUrl, {
+        id: "half-registered",
+        source: "custom",
+      });
+      expect(invalid.status).toBe(400);
+      expect(invalid.body?.error).toContain("custom harness");
+
+      // DELETE removes the provider from SQLite and the catalog.
+      const deleted = await jsonRequest<{
+        harnesses: HarnessAvailabilityDto[];
+      }>(runtime.httpUrl, "/harnesses/example-agent", { method: "DELETE" });
+      expect(deleted.status).toBe(200);
+      const afterDelete = await Effect.runPromise(
+        runtime.historyStore.listRegisteredProviders()
+      );
+      expect(afterDelete.map((provider) => provider.id)).not.toContain(
+        "example-agent"
+      );
+      expect(
+        (await readHarnesses(runtime.httpUrl)).map((entry) => entry.id)
+      ).not.toContain("example-agent");
+
+      // Built-ins refuse deletion; unknown ids are 404.
+      for (const builtin of ["vibe-acp", "antigravity"]) {
+        const refused = await jsonRequest<{ error?: string }>(
+          runtime.httpUrl,
+          `/harnesses/${builtin}`,
+          { method: "DELETE" }
+        );
+        expect(refused.status).toBe(400);
+        expect(refused.body?.error).toContain("built-in");
+      }
+      const unknown = await jsonRequest(
+        runtime.httpUrl,
+        "/harnesses/never-registered",
+        { method: "DELETE" }
+      );
+      expect(unknown.status).toBe(404);
+    } finally {
+      await runtime.stop();
+      fs.rmSync(dir, { force: true, recursive: true });
+    }
+  });
+});
+
+describe("Provider registry, managed install, and verify", () => {
+  it("searches the registry, installs and uninstalls a registered agent, and verifies a harness", async () => {
+    const dir = makeTempDir("sakti-providers-managed-");
+    const installer = makeMockInstaller();
+    const runtime = await startTestRuntime(dir, "managed", {
+      installer,
+    });
+    const ws = await openWs(runtime.httpUrl);
+    const collector = collectEvents(ws);
+    try {
+      // Registry search lists the mock agent, unregistered by default.
+      const search = await jsonRequest<{ agents: AcpRegistryAgentDto[] }>(
+        runtime.httpUrl,
+        "/harnesses/registry?q=example"
+      );
+      expect(search.body?.agents).toHaveLength(1);
+      expect(search.body?.agents[0]).toMatchObject({
+        id: "example-agent",
+        registered: false,
+        verified: true,
+      });
+      const miss = await jsonRequest<{ agents: AcpRegistryAgentDto[] }>(
+        runtime.httpUrl,
+        "/harnesses/registry?q=nothing-matches"
+      );
+      expect(miss.body?.agents).toStrictEqual([]);
+
+      // Register the registry agent; the availability snapshot reflects it.
+      const registered = await registerProvider(runtime.httpUrl, {
+        registryAgentId: "example-agent",
+        source: "registry",
+      });
+      expect(registered.status).toBe(200);
+      expect(
+        registered.body?.harnesses?.find(
+          (harness) => harness.id === "example-agent"
+        )
+      ).toMatchObject({
+        command: "npx example-agent",
+        installState: "not_installed",
+        installable: true,
+        source: "registry",
+        verified: true,
+      });
+
+      // The registry search now flags the agent as registered.
+      const afterRegister = await jsonRequest<{
+        agents: AcpRegistryAgentDto[];
+      }>(runtime.httpUrl, "/harnesses/registry");
+      expect(afterRegister.body?.agents[0]?.registered).toBe(true);
+
+      // Install: progress rides the WS broadcast, the returned availability
+      // snapshot reports the managed install, and the installer saw the spec.
+      const installing = collector.next(
+        (event) =>
+          event.type === "harness.install.updated" &&
+          event.harnessId === "example-agent" &&
+          event.installState === "installing",
+        "installing progress broadcast"
+      );
+      const installedEvent = collector.next(
+        (event) =>
+          event.type === "harness.install.updated" &&
+          event.harnessId === "example-agent" &&
+          event.installState === "installed",
+        "installed broadcast"
+      );
+      const installed = await jsonRequest<{
+        harnesses: HarnessAvailabilityDto[];
+      }>(runtime.httpUrl, "/harnesses/example-agent/install", {
+        method: "POST",
+      });
+      expect(installed.status).toBe(200);
+      expect(
+        installed.body?.harnesses.find(
+          (harness) => harness.id === "example-agent"
+        )?.installState
+      ).toBe("installed");
+      expect(installer.installs.map((spec) => spec.id)).toStrictEqual([
+        "example-agent",
+      ]);
+      await installing;
+      const finalEvent = (await installedEvent) as Extract<
+        ServerEvent,
+        { type: "harness.install.updated" }
+      >;
+      expect(finalEvent.managedVersion).toBe("1.2.3");
+      expect(
+        (await readHarnesses(runtime.httpUrl)).find(
+          (harness) => harness.id === "example-agent"
+        )?.installState
+      ).toBe("installed");
+
+      // Uninstall resets the managed install state.
+      const uninstalled = await jsonRequest<{
+        harnesses: HarnessAvailabilityDto[];
+      }>(runtime.httpUrl, "/harnesses/example-agent/install", {
+        method: "DELETE",
+      });
+      expect(uninstalled.status).toBe(200);
+      expect(
+        uninstalled.body?.harnesses.find(
+          (harness) => harness.id === "example-agent"
+        )?.installState
+      ).toBe("not_installed");
+      expect(installer.uninstalled).toStrictEqual(["example-agent"]);
+
+      // Verify falls back to a live launch probe against the script harness.
+      const verified = await jsonRequest<{ result: HarnessVerifyResultDto }>(
+        runtime.httpUrl,
+        "/harnesses/vibe-acp/verify",
+        { method: "POST" }
+      );
+      expect(verified.status).toBe(200);
+      expect(verified.body?.result).toMatchObject({
+        activeSource: "path",
+        harnessId: "vibe-acp",
+        ok: true,
+      });
+      expect(verified.body?.result.binaryPath).toBeTruthy();
     } finally {
       ws.close();
       await runtime.stop();
