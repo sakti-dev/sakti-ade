@@ -18,6 +18,45 @@ const SESSION_ID = "mock-session-1";
 const AGY_MODE = process.env["SAKTI_MOCK_HARNESS"] === "antigravity";
 const AGY_SESSION_LOSS_FILE = process.env["SAKTI_MOCK_SESSION_LOSS_FILE"];
 
+// Resilience test triggers (Phases 3-5): hung handshake RPCs, a slow
+// `session/load` that streams replay updates then pauses before replying, a
+// silent `session/prompt`, a detached child process spawn for containment
+// tests, and background tool calls that outlive `session/prompt`
+// (`background_work` / `background_wake`, delay via `SAKTI_MOCK_BG_DELAY_MS`).
+const HANG_INITIALIZE = process.env["SAKTI_MOCK_HANG_INITIALIZE"] === "1";
+const HANG_LOAD = process.env["SAKTI_MOCK_HANG_LOAD"] === "1";
+const SLOW_LOAD_REPLAY = process.env["SAKTI_MOCK_SLOW_LOAD_REPLAY"] === "1";
+const SLOW_LOAD_REPLY_MS = Number(
+  process.env["SAKTI_MOCK_SLOW_LOAD_REPLY_MS"] ?? "1500"
+);
+const HANG_PROMPT = process.env["SAKTI_MOCK_HANG_PROMPT"] === "1";
+const CRASH_INIT_ONCE_FILE = process.env["SAKTI_MOCK_CRASH_INIT_ONCE_FILE"];
+const FAIL_FIRST_PROMPT_FILE = process.env["SAKTI_MOCK_FAIL_FIRST_PROMPT_FILE"];
+const UNIQUE_SESSIONS = process.env["SAKTI_MOCK_UNIQUE_SESSIONS"] === "1";
+
+const sleepMs = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+/**
+ * Streams a few replay `session/update` chunks, then pauses for
+ * `SLOW_LOAD_REPLY_MS` before answering `session/load` with `configOptions`:
+ * exercises provisional replay-idle readiness plus late config adoption.
+ */
+const slowLoadReplay = async (requestId: number | undefined): Promise<void> => {
+  for (let i = 0; i < 3; i += 1) {
+    emitAgentText(`REPLAY_CHUNK_${i} `);
+    await sleepMs(20);
+  }
+  await sleepMs(SLOW_LOAD_REPLY_MS);
+  send({
+    jsonrpc: "2.0",
+    id: requestId,
+    result: { configOptions: configOptionsPayload() },
+  });
+};
+
 const send = (message: unknown): void => {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 };
@@ -202,7 +241,48 @@ const respondPromptInner = async (
   requestId: number,
   promptText: string
 ): Promise<void> => {
+  if (HANG_PROMPT) {
+    // Never answers the prompt: exercises the prompt inactivity watchdog.
+    return;
+  }
+  if (
+    FAIL_FIRST_PROMPT_FILE &&
+    AGY_MODE &&
+    !existsSync(FAIL_FIRST_PROMPT_FILE)
+  ) {
+    writeFileSync(FAIL_FIRST_PROMPT_FILE, "failed");
+    send({
+      jsonrpc: "2.0",
+      id: requestId,
+      error: { code: -32_603, message: "transient first prompt error" },
+    });
+    return;
+  }
   promptCount += 1;
+  if (promptText.includes("spawn_child_sleep")) {
+    // Spawns a long-lived detached child (its own process-group leader, but
+    // still inside the harness's cgroup) and reports both pids, so
+    // containment tests can verify the whole tree is reaped on recycle.
+    const child =
+      process.platform === "win32"
+        ? spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+            detached: true,
+            stdio: "ignore",
+          })
+        : spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
+    child.unref();
+    emitAgentText(`PID: ${process.pid}`);
+    emitAgentText(`CHILD_PID: ${child.pid}`);
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("report_pid")) {
+    // Lets resilience tests grab the subprocess PID and `process.kill` it
+    // while idle to exercise crash detection / auto-respawn.
+    emitAgentText(`PID: ${process.pid}`);
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
   if (promptText.includes("report_argv")) {
     // Proves which spawn flags reached the harness (`agy` full access).
     emitAgentText(`ARGV: ${JSON.stringify(process.argv.slice(2))}`);
@@ -220,6 +300,7 @@ const respondPromptInner = async (
   }
   if (promptText.includes("resume_probe")) {
     emitAgentText(`RESUMED_SESSION: ${JSON.stringify(resumedSessionId)}`);
+    emitAgentText(` ACTIVE_SESSION: ${JSON.stringify(activeSessionId)}`);
     send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
     return;
   }
@@ -489,6 +570,66 @@ const respondPromptInner = async (
     return;
   }
 
+  if (promptText.includes("background_work")) {
+    // Phase 5: an Antigravity-style background command (`WaitMsBeforeAsync`)
+    // is reported as running BEFORE the prompt resolves; the prompt returns
+    // `end_turn` while the command still runs, then the terminal update and
+    // a follow-up reply stream in afterwards (post-settle).
+    const bgDelayMs = Number(process.env["SAKTI_MOCK_BG_DELAY_MS"] ?? "300");
+    // Lets resilience tests pin/evict-check the subprocess PID.
+    emitAgentText(`PID: ${process.pid}`);
+    emitSessionUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "tool-bg-1",
+      title: "bin/gates back",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { CommandLine: "bin/gates back", WaitMsBeforeAsync: 10000 },
+    });
+    emitAgentText("started background work");
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    setTimeout(() => {
+      emitSessionUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tool-bg-1",
+        title: "bin/gates back",
+        kind: "execute",
+        status: "completed",
+        rawOutput: { combinedOutput: "gates green", exit_code: 0 },
+      });
+      emitAgentText("Background work finished: gates green.");
+      emitUsageUpdate(1200, 8000);
+    }, bgDelayMs);
+    return;
+  }
+  if (promptText.includes("background_wake")) {
+    // Phase 5 continuation: the prompt resolves with nothing running, then a
+    // background wake arrives unsolicited (chunk + tool call + terminal
+    // update) while no turn is active — the hub must open a continuation
+    // turn for it.
+    const bgDelayMs = Number(process.env["SAKTI_MOCK_BG_DELAY_MS"] ?? "300");
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    setTimeout(() => {
+      emitAgentText("Woken by background work.");
+      emitSessionUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "tool-bg-wake",
+        title: "Run start_subagent",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { isBackground: true },
+      });
+      emitSessionUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tool-bg-wake",
+        title: "Run start_subagent",
+        kind: "other",
+        status: "completed",
+      });
+      emitUsageUpdate(1300, 8000);
+    }, bgDelayMs);
+    return;
+  }
   if (promptText.includes("needs_permission")) {
     emitToolCall("tool-perm-1", "Running ls", "pending");
     await sendRequest("session/request_permission", {
@@ -540,6 +681,14 @@ const handle = (message: JsonRpcMessage): void => {
   }
   switch (method) {
     case "initialize": {
+      if (CRASH_INIT_ONCE_FILE && !existsSync(CRASH_INIT_ONCE_FILE)) {
+        writeFileSync(CRASH_INIT_ONCE_FILE, "crashed");
+        process.exit(1);
+      }
+      if (HANG_INITIALIZE) {
+        // Never answers: exercises the startup handshake timeout.
+        return;
+      }
       send({
         jsonrpc: "2.0",
         id,
@@ -595,7 +744,9 @@ const handle = (message: JsonRpcMessage): void => {
       return;
     }
     case "session/new": {
-      activeSessionId = SESSION_ID;
+      activeSessionId = UNIQUE_SESSIONS
+        ? `mock-${AGY_MODE ? "agy" : "vibe"}-${process.pid}`
+        : SESSION_ID;
       resumedSessionId = null;
       sessionMcpServers = Array.isArray(params?.mcpServers)
         ? (params?.mcpServers ?? [])
@@ -643,7 +794,17 @@ const handle = (message: JsonRpcMessage): void => {
         });
         return;
       }
+      if (HANG_LOAD) {
+        // Never answers: exercises the session/load startup timeout and the
+        // session/new fallback.
+        return;
+      }
+      if (SLOW_LOAD_REPLAY) {
+        void slowLoadReplay(id);
+        return;
+      }
       activeSessionId = targetId;
+      resumedSessionId = targetId;
       // Simulate vibe-acp replaying prior session chunks during session/load.
       emitAgentText("REPLAYED_OLD_TEXT ");
       emitToolCall("replayed-tool", "Old tool call", "completed");
@@ -713,6 +874,7 @@ const handle = (message: JsonRpcMessage): void => {
   }
 };
 
+import { spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import readline from "node:readline";
 

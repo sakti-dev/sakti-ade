@@ -6,6 +6,7 @@ import {
   Duration,
   Effect,
   Exit,
+  Fiber,
   Layer,
   Scope,
   Schema,
@@ -31,6 +32,7 @@ import {
   isRecoverableSessionLoss,
   mapHarnessError,
   type AcpDialect,
+  type AcpFrameRecord,
   type AcpHarnessId,
 } from "../harness/acp-dialect.ts";
 import type {
@@ -123,7 +125,81 @@ export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
 /** Default wait for an in-flight `session/prompt` to unwind after cancel. */
 const DEFAULT_CANCEL_UNWIND_TIMEOUT_MS = 3000;
 
+/**
+ * Idle subprocess eviction defaults (T3-aligned): a harness that can
+ * natively reattach (`session/load` / `session/resume`) is reaped after the
+ * short idle TTL; one that cannot falls back to the long TTL so the SQLite
+ * handoff stays the only restore path. A workspace pinned by in-flight work
+ * (turn, steering, unclaimed permission) is evicted only once the pin budget
+ * expires.
+ */
+const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+const DEFAULT_NO_RESUME_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
+
+/**
+ * Phase 5 post-settle defaults: how long a held turn waits at most, and the
+ * quiet gap after the last background tool / permission before finalizing.
+ */
+const DEFAULT_POST_SETTLE_HOLD_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_POST_SETTLE_QUIET_DEBOUNCE_MS = 500;
+
+/** User-visible marker text for a post-settle continuation turn. */
+const POST_SETTLE_CONTINUATION_TEXT = "(background work continuation)";
+
+/** Tool-call statuses that end background-work tracking. */
+const TOOL_CALL_TERMINAL_STATUSES = new Set([
+  "completed",
+  "failed",
+  "error",
+  "cancelled",
+]);
+
 const CONTINUATION_PROMPT_MAX_CHARS = 500;
+
+/**
+ * Removes and interrupts a registered per-workspace background fiber unless
+ * the calling fiber is that fiber itself (e.g. an idle reaper or post-settle
+ * hold finalizing its own connection).
+ */
+const interruptTrackedFiber = (
+  fibers: Map<string, Fiber.Fiber<void, never>>,
+  workspaceId: string
+): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    const fiber = fibers.get(workspaceId);
+    if (fiber === undefined) {
+      return;
+    }
+    fibers.delete(workspaceId);
+    const currentFiberId = yield* Effect.fiberId;
+    if (fiber.id !== currentFiberId) {
+      yield* Fiber.interrupt(fiber).pipe(Effect.ignore);
+    }
+  });
+
+const PRE_DISPATCH_EXIT_PATTERNS = [
+  "exited",
+  "closed",
+  "stdin failed",
+  "stdout",
+  "epipe",
+  "broken pipe",
+  "killed",
+] as const;
+
+/**
+ * True when an `AcpConnectionError` reflects a subprocess/transport death
+ * before prompt dispatch (eligible for one automatic respawn retry), and false
+ * for timeouts, sign-in failures, or locally settled turns.
+ */
+const isPreDispatchConnectionExit = (message: string): boolean => {
+  const lower = message.toLowerCase();
+  if (lower.includes("timed out") || lower.includes("settled before prompt")) {
+    return false;
+  }
+  return PRE_DISPATCH_EXIT_PATTERNS.some((pattern) => lower.includes(pattern));
+};
 
 /**
  * Compact prompt sent to a workspace whose latest turn ended `interrupted`
@@ -468,10 +544,6 @@ const createWorkspaceHarnessSwitcher =
     readonly configByWorkspace: Map<string, readonly ConfigOptionDto[]>;
     readonly timelines: Map<string, AcpContextTimeline>;
     readonly initializedSessions: Set<string>;
-    readonly previousSessionByWorkspace: Map<
-      string,
-      { readonly harnessId: AcpHarnessId; readonly harnessSessionId: string }
-    >;
   }) =>
   (
     workspaceId: string,
@@ -482,37 +554,29 @@ const createWorkspaceHarnessSwitcher =
       const {
         configByWorkspace,
         harnessByWorkspace,
-        harnesses,
         historyStore,
         initializedSessions,
-        previousSessionByWorkspace,
         recycleConnection,
         timelines,
       } = deps;
-      const currentSession = yield* Effect.orDie(
-        historyStore.getWorkspaceSession(workspaceId)
-      );
       yield* recycleConnection(workspaceId);
       harnessByWorkspace.set(workspaceId, nextHarnessId);
       configByWorkspace.delete(workspaceId);
       timelines.delete(workspaceId);
       initializedSessions.delete(workspaceId);
 
-      const stashed = previousSessionByWorkspace.get(workspaceId);
-      let restoredSessionId: string | null = null;
-      if (stashed !== undefined && stashed.harnessId === nextHarnessId) {
-        restoredSessionId = stashed.harnessSessionId;
-        previousSessionByWorkspace.delete(workspaceId);
-      } else if (
-        stashed === undefined &&
-        currentSession?.harnessId != null &&
-        currentSession.harnessSessionId != null
-      ) {
-        previousSessionByWorkspace.set(workspaceId, {
-          harnessId: harnesses.normalize(currentSession.harnessId),
-          harnessSessionId: currentSession.harnessSessionId,
-        });
-      }
+      // Phase 7: restore the target harness's last confirmed native session
+      // from `workspace_harness_sessions` if one exists (`A -> B -> A`),
+      // leaving unconfirmed first-turn-failed sessions (`handoffPending &&
+      // lastSeenTurnSeq === 0`) unattached so the handoff runs cleanly.
+      const savedForNext = yield* Effect.orDie(
+        historyStore.getWorkspaceHarnessSession(workspaceId, nextHarnessId)
+      );
+      const restoredSessionId =
+        savedForNext !== null &&
+        (!savedForNext.handoffPending || savedForNext.lastSeenTurnSeq > 0)
+          ? savedForNext.harnessSessionId
+          : null;
 
       yield* Effect.orDie(
         historyStore.setWorkspaceSession({
@@ -532,7 +596,6 @@ const createWorkspaceHarnessSwitcher =
         );
       }
     });
-
 export class ChatHub extends Context.Service<
   ChatHub,
   {
@@ -647,6 +710,57 @@ export class ChatHub extends Context.Service<
       | ((workspaceId: string) => readonly AcpMcpServer[])
       | undefined;
     readonly cancelUnwindTimeoutMs?: number | undefined;
+    /**
+     * Idle TTL (ms) for evicting a live ACP subprocess whose harness supports
+     * native restore (`session/load` / `session/resume`); defaults to
+     * `2 * 60 * 1000`.
+     */
+    readonly idleTimeoutMs?: number | undefined;
+    /**
+     * Idle TTL (ms) for harnesses without native restore (the next turn
+     * replays the SQLite handoff); defaults to `30 * 60 * 1000`.
+     */
+    readonly noResumeIdleTimeoutMs?: number | undefined;
+    /**
+     * Maximum time (ms) a workspace may stay pinned (active turn, steering,
+     * unclaimed permission, background work) before the idle reaper evicts
+     * it anyway; defaults to `4 * 60 * 60 * 1000`.
+     */
+    readonly maxIdlePinMs?: number | undefined;
+    /**
+     * Bound (ms) for each ACP handshake RPC (`initialize`, `session/new`,
+     * `session/resume`, `session/load`); defaults to 30s. A hung handshake
+     * fails the turn cleanly (or falls back to `session/new`) instead of
+     * wedging the workspace.
+     */
+    readonly startupTimeoutMs?: number | undefined;
+    /**
+     * Replay-idle gap (ms) for `session/load` restore attempts; defaults to
+     * 2s. Once replayed `session/update` traffic starts, this much silence
+     * makes the session ready provisionally.
+     */
+    readonly sessionLoadReplayIdleGapMs?: number | undefined;
+    /**
+     * Prompt inactivity watchdog override (ms): an active `session/prompt`
+     * that goes silent for this long fails with
+     * `"prompt timed out due to inactivity"` and recycles the connection.
+     * Defaults to the dialect's `promptInactivityTimeoutMs` (15min on
+     * Antigravity, off on `vibe-acp`); set explicitly for fast tests.
+     */
+    readonly promptInactivityTimeoutMs?: number | undefined;
+    /**
+     * Post-settle hold safety bound (ms, Phase 5): a turn whose
+     * `session/prompt` resolved while background tools still run is
+     * finalized at the latest after this long. Defaults to the dialect's
+     * `postSettleHoldTimeoutMs` (30min on Antigravity).
+     */
+    readonly postSettleHoldTimeoutMs?: number | undefined;
+    /**
+     * Post-settle quiet debounce (ms, Phase 5): once no background tools or
+     * unclaimed permissions remain, wait this long for further frames before
+     * finalizing the held/continuation turn. Defaults to 500ms.
+     */
+    readonly postSettleQuietDebounceMs?: number | undefined;
   }): Layer.Layer<
     ChatHub,
     never,
@@ -673,6 +787,22 @@ export class ChatHub extends Context.Service<
           readonly dialect: AcpDialect;
           /** Spawned with `--dangerously-skip-permissions` (`agy` full access). */
           readonly launchedWithSkipPermissions: boolean;
+          /**
+           * Monotonic per-connection stamp: an `onExit` from a recycled
+           * predecessor must never evict the replacement connection.
+           */
+          readonly generation: number;
+          /**
+           * Whether the harness advertises native restore (`session/load` /
+           * `session/resume`); refreshed every time `ensureSession` resolves
+           * and selects the idle TTL.
+           */
+          supportsNativeRestore: boolean;
+          /**
+           * The session id this connection opened/resumed; post-settle
+           * continuation only accepts frames for this session.
+           */
+          sessionId: string | undefined;
         }
 
         interface PendingPermission {
@@ -693,6 +823,43 @@ export class ChatHub extends Context.Service<
         const pendingPermissions = new Map<string, PendingPermission>();
         const reattachingWorkspaces = new Set<string>();
         const initializedSessions = new Set<string>();
+        // Monotonic stamp handed to each spawned connection (see
+        // `WorkspaceConnection.generation`).
+        let connectionGenerationCounter = 0;
+        // Bounded idle eviction (TTL reaper + smart pinning): one pending
+        // timer fiber per workspace, guarded by a generation counter so a
+        // stale timer never evicts a rescheduled/replaced connection.
+        const idleEvictionFibers = new Map<string, Fiber.Fiber<void, never>>();
+        const idleGeneration = new Map<string, number>();
+        let idleGenerationCounter = 0;
+        const pinnedSinceMs = new Map<string, number>();
+        // Phase 5: background work tracking + post-settle continuation holds.
+        interface PostSettleHold {
+          readonly turnId: string;
+          readonly kind: "deferred" | "continuation";
+          readonly holdTimeoutMs: number;
+          readonly quietDebounceMs: number;
+          lastActivityAt: number;
+        }
+        const runningBackgroundTools = new Map<string, Map<string, string>>();
+        const postSettleHolds = new Map<string, PostSettleHold>();
+        const postSettleFibers = new Map<string, Fiber.Fiber<void, never>>();
+        const postSettleQuietDebounceMs =
+          options.postSettleQuietDebounceMs ??
+          DEFAULT_POST_SETTLE_QUIET_DEBOUNCE_MS;
+        const hasPendingBackgroundWork = (workspaceId: string): boolean =>
+          (runningBackgroundTools.get(workspaceId)?.size ?? 0) > 0 ||
+          postSettleHolds.has(workspaceId);
+        const notePostSettleActivity = (workspaceId: string): void => {
+          const hold = postSettleHolds.get(workspaceId);
+          if (hold !== undefined) {
+            hold.lastActivityAt = Date.now();
+          }
+        };
+        const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+        const noResumeIdleTimeoutMs =
+          options.noResumeIdleTimeoutMs ?? DEFAULT_NO_RESUME_IDLE_TIMEOUT_MS;
+        const maxIdlePinMs = options.maxIdlePinMs ?? DEFAULT_MAX_IDLE_PIN_MS;
         // When `build` calls `/mcp transition_mission({ to: "review" })`
         // inside its own active turn, defer launching the fresh review session
         // until that build turn unwinds in `endTurn` instead of killing it
@@ -743,15 +910,6 @@ export class ChatHub extends Context.Service<
         // Like Orca's staged `pendingProviderSwitch`: a Profile update or
         // activation while a turn streams waits until the turn goes idle.
         const pendingProfileSync = new Set<string>();
-        // Preserves the outgoing harness's native session id across an idle
-        // A -> B -> A switch-back before any turn opens a session on B.
-        const previousSessionByWorkspace = new Map<
-          string,
-          {
-            readonly harnessId: AcpHarnessId;
-            readonly harnessSessionId: string;
-          }
-        >();
         // Concurrent steering (`promptSteers` dialects): the workspace keeps its
         // active turn while a second `session/prompt` runs alongside it. The
         // steered turn is registered here until it is promoted (the active
@@ -1086,10 +1244,17 @@ export class ChatHub extends Context.Service<
           params: unknown
         ): Effect.Effect<unknown> =>
           Effect.gen(function* () {
-            const active = activeTurns.get(workspaceId);
+            const active =
+              activeTurns.get(workspaceId) ??
+              (yield* maybeOpenContinuationTurn(
+                workspaceId,
+                params,
+                "request_permission"
+              ));
             if (active === undefined) {
               return { action: "decline" };
             }
+            notePostSettleActivity(workspaceId);
             const message = (params as { message?: unknown } | undefined)
               ?.message;
             const question: PermissionQuestionDto = {
@@ -1121,6 +1286,9 @@ export class ChatHub extends Context.Service<
               turnId: active.turnId,
               workspaceId,
             });
+            // An unanswered permission pins the workspace: stop any pending
+            // idle eviction while we wait for the user's approval.
+            yield* cancelIdleEviction(workspaceId);
             console.log("[chat-hub] elicitation.request", {
               workspaceId,
               turnId: active.turnId,
@@ -1153,6 +1321,7 @@ export class ChatHub extends Context.Service<
             });
             const reply = yield* Deferred.await(deferred);
             pendingPermissions.delete(permissionId);
+            notePostSettleActivity(workspaceId);
             return reply;
           });
 
@@ -1208,40 +1377,60 @@ export class ChatHub extends Context.Service<
             );
             return Effect.void;
           }
-          const active = activeTurns.get(workspaceId);
-          if (active === undefined) {
-            return Effect.void;
+          if (
+            update.sessionUpdate === "tool_call" ||
+            update.sessionUpdate === "tool_call_update"
+          ) {
+            trackBackgroundTool(workspaceId, update);
           }
-          const chunkText =
-            update.content && !Array.isArray(update.content)
-              ? ((update.content as { text?: string }).text ?? "")
-              : "";
-          switch (update.sessionUpdate) {
-            case "agent_message_chunk": {
-              if (active.absorbCompaction) {
-                // Raw compaction churn stays out of normal chat bubbles; it
-                // settles into the single notice block at turn end.
-                return Effect.void;
+          return Effect.gen(function* () {
+            let active = activeTurns.get(workspaceId);
+            if (active === undefined) {
+              active = yield* maybeOpenContinuationTurn(
+                workspaceId,
+                params,
+                update.sessionUpdate ?? ""
+              );
+            }
+            if (active === undefined) {
+              return;
+            }
+            notePostSettleActivity(workspaceId);
+            const chunkText =
+              update.content && !Array.isArray(update.content)
+                ? ((update.content as { text?: string }).text ?? "")
+                : "";
+            switch (update.sessionUpdate) {
+              case "agent_message_chunk": {
+                if (active.absorbCompaction) {
+                  // Raw compaction churn stays out of normal chat bubbles; it
+                  // settles into the single notice block at turn end.
+                  return;
+                }
+                yield* handleChunk(workspaceId, active, "text", chunkText);
+                return;
               }
-              return handleChunk(workspaceId, active, "text", chunkText);
-            }
-            case "agent_thought_chunk": {
-              if (active.absorbCompaction) {
-                return Effect.void;
+              case "agent_thought_chunk": {
+                if (active.absorbCompaction) {
+                  return;
+                }
+                yield* handleChunk(workspaceId, active, "thinking", chunkText);
+                return;
               }
-              return handleChunk(workspaceId, active, "thinking", chunkText);
+              case "tool_call":
+              case "tool_call_update": {
+                yield* handleToolCall(workspaceId, active, update);
+                return;
+              }
+              case "request_permission": {
+                yield* handlePermissionRequest(workspaceId, active, update);
+                return;
+              }
+              default: {
+                return;
+              }
             }
-            case "tool_call":
-            case "tool_call_update": {
-              return handleToolCall(workspaceId, active, update);
-            }
-            case "request_permission": {
-              return handlePermissionRequest(workspaceId, active, update);
-            }
-            default: {
-              return Effect.void;
-            }
-          }
+          });
         };
 
         // Acquiring `socket.reader` performs the WebSocket handshake; it must
@@ -1298,6 +1487,38 @@ export class ChatHub extends Context.Service<
             }).pipe(Scope.provide(hubScope));
           });
 
+        /** True when the workspace has an unclaimed (unanswered) permission. */
+        const hasUnclaimedPendingPermission = (
+          workspaceId: string
+        ): boolean => {
+          for (const entry of pendingPermissions.values()) {
+            if (entry.workspaceId === workspaceId && !entry.claimed) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        /**
+         * Cancels every unclaimed pending permission of a workspace with a
+         * `cancelled` outcome so the harness-side request resolves instead of
+         * hanging. Used by `endTurn` and by the connection `onExit` path.
+         */
+        const cancelPendingPermissions = (
+          workspaceId: string
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            for (const [permId, entry] of pendingPermissions.entries()) {
+              if (entry.workspaceId === workspaceId && !entry.claimed) {
+                entry.claimed = true;
+                pendingPermissions.delete(permId);
+                yield* Deferred.succeed(entry.deferred, {
+                  outcome: { outcome: "cancelled" },
+                });
+              }
+            }
+          });
+
         const getOrCreateConnection = (
           workspaceId: string
         ): Effect.Effect<
@@ -1308,19 +1529,40 @@ export class ChatHub extends Context.Service<
           Effect.gen(function* () {
             const existing = connections.get(workspaceId);
             if (existing !== undefined) {
-              return existing.connection;
+              if (existing.connection.isAlive()) {
+                return existing.connection;
+              }
+              // The subprocess died (crash / external kill) while the handle
+              // was still cached: drop it eagerly so this turn spawns a fresh
+              // harness and reattaches instead of failing on a dead process.
+              console.log("[chat-hub] connection.dead", { workspaceId });
+              yield* recycleConnection(workspaceId);
             }
             const sessionInfo = yield* Effect.orDie(
               historyStore.getWorkspaceSession(workspaceId)
             );
+            const targetHarnessId = harnesses.normalize(
+              harnessByWorkspace.get(workspaceId) ?? sessionInfo?.harnessId
+            );
+            const savedHarnessSession = yield* Effect.orDie(
+              historyStore.getWorkspaceHarnessSession(
+                workspaceId,
+                targetHarnessId
+              )
+            );
+            const skipUnconfirmedSession =
+              savedHarnessSession !== null &&
+              savedHarnessSession.handoffPending &&
+              savedHarnessSession.lastSeenTurnSeq === 0;
+            const savedSessionId = skipUnconfirmedSession
+              ? null
+              : sessionInfo?.harnessSessionId;
             const permissionMode = permissionModeFor(workspaceId);
             // `--dangerously-skip-permissions` is decided at spawn time only:
             // a later escalation to full access answers requests in-process
             // instead of restarting the harness.
             const launched = harnesses.launch({
-              harnessId: harnesses.normalize(
-                harnessByWorkspace.get(workspaceId) ?? sessionInfo?.harnessId
-              ),
+              harnessId: targetHarnessId,
               permissionMode,
             });
             harnessByWorkspace.set(workspaceId, launched.harnessId);
@@ -1335,12 +1577,41 @@ export class ChatHub extends Context.Service<
                 : { unavailableReason: launched.unavailableReason }),
             });
             const scope = yield* Scope.make();
+            const generation = (connectionGenerationCounter += 1);
             const connection = yield* connect({
               command: harnessCommand(launched.spec),
               cwd: sessionInfo?.cwd,
-              savedSessionId: sessionInfo?.harnessSessionId,
+              savedSessionId,
               dialect: launched.dialect,
               mcpServers: options.mcpServersFor?.(workspaceId) ?? [],
+              ...(options.startupTimeoutMs === undefined
+                ? {}
+                : { startupTimeoutMs: options.startupTimeoutMs }),
+              ...(options.sessionLoadReplayIdleGapMs === undefined
+                ? {}
+                : {
+                    sessionLoadReplayIdleGapMs:
+                      options.sessionLoadReplayIdleGapMs,
+                  }),
+              ...(options.promptInactivityTimeoutMs === undefined
+                ? {}
+                : {
+                    promptInactivityTimeoutMs:
+                      options.promptInactivityTimeoutMs,
+                  }),
+              // A provisional (replay-idle) `session/load` win may be followed
+              // by the real response carrying `configOptions`: adopt them
+              // live, exactly like a freshly opened session.
+              onLateConfigOptions: (configOptions) =>
+                Effect.gen(function* () {
+                  yield* Effect.orDie(
+                    historyStore.setHarnessCatalog({
+                      configOptions,
+                      harnessId: harnessIdFor(workspaceId),
+                    })
+                  );
+                  yield* applyConfigOptions(workspaceId, configOptions);
+                }),
               onAttachChange: (attaching) => {
                 if (attaching) {
                   reattachingWorkspaces.add(workspaceId);
@@ -1348,6 +1619,72 @@ export class ChatHub extends Context.Service<
                   reattachingWorkspaces.delete(workspaceId);
                 }
               },
+              onExit: (info) =>
+                // Forked onto the hub scope: the exiting fiber lives in this
+                // connection's own scope, which `recycleConnection` closes —
+                // running the recycle inline would interrupt the caller.
+                Effect.forkIn(hubScope)(
+                  Effect.gen(function* () {
+                    const current = connections.get(workspaceId);
+                    if (
+                      current === undefined ||
+                      current.generation !== generation
+                    ) {
+                      // A replacement connection already took over.
+                      return;
+                    }
+                    console.log("[chat-hub] connection.exit", {
+                      workspaceId,
+                      exitCode: info.exitCode,
+                      message: info.message,
+                    });
+                    yield* cancelPendingPermissions(workspaceId);
+                    const held = postSettleHolds.get(workspaceId);
+                    if (held !== undefined) {
+                      const running = runningBackgroundTools.get(workspaceId);
+                      const hadRunningBg =
+                        running !== undefined && running.size > 0;
+                      if (hadRunningBg) {
+                        yield* Effect.orDie(
+                          historyStore.recordInterruptedBackgroundWork({
+                            workspaceId,
+                            entries: [...running.values()].map((title) => ({
+                              title,
+                              reason: "interrupted" as const,
+                            })),
+                          })
+                        );
+                      }
+                      yield* endTurn(
+                        workspaceId,
+                        held.turnId,
+                        hadRunningBg ? "interrupted" : "completed"
+                      ).pipe(
+                        Effect.provideService(
+                          ChildProcessSpawner.ChildProcessSpawner,
+                          spawner
+                        )
+                      );
+                      yield* recycleConnection(workspaceId);
+                      return;
+                    }
+                    const idle =
+                      !activeTurns.has(workspaceId) &&
+                      !unwindingByWorkspace.has(workspaceId) &&
+                      !steeringTurns.has(workspaceId);
+                    if (idle) {
+                      // Silent recycle: the SQLite `harnessSessionId` is kept
+                      // and no `server.error` is emitted, so the next turn
+                      // transparently respawns and reattaches
+                      // (`session/resume` / `session/load`, SQLite handoff
+                      // fallback).
+                      yield* recycleConnection(workspaceId);
+                    }
+                    // Busy: `runTurn`'s failure path settles the turn and
+                    // recycles; only the unclaimed permissions needed
+                    // cancelling here.
+                  })
+                ).pipe(Effect.asVoid),
               onNotification: (notification) =>
                 handleNotification(
                   workspaceId,
@@ -1362,10 +1699,17 @@ export class ChatHub extends Context.Service<
                   if (method !== "session/request_permission") {
                     return {};
                   }
-                  const active = activeTurns.get(workspaceId);
+                  const active =
+                    activeTurns.get(workspaceId) ??
+                    (yield* maybeOpenContinuationTurn(
+                      workspaceId,
+                      params,
+                      "request_permission"
+                    ));
                   if (active === undefined) {
                     return { outcome: { outcome: "cancelled" } };
                   }
+                  notePostSettleActivity(workspaceId);
                   const p = params as {
                     toolCall?: {
                       _meta?: Record<string, unknown>;
@@ -1452,6 +1796,9 @@ export class ChatHub extends Context.Service<
                     turnId: active.turnId,
                     workspaceId,
                   });
+                  // An unanswered permission pins the workspace: stop any
+                  // pending idle eviction while we wait for approval.
+                  yield* cancelIdleEviction(workspaceId);
                   console.log("[chat-hub] permission.request", {
                     workspaceId,
                     turnId: active.turnId,
@@ -1476,6 +1823,7 @@ export class ChatHub extends Context.Service<
                   });
                   const reply = yield* Deferred.await(deferred);
                   pendingPermissions.delete(permissionId);
+                  notePostSettleActivity(workspaceId);
                   return reply;
                 }),
             }).pipe(
@@ -1493,6 +1841,9 @@ export class ChatHub extends Context.Service<
               dialect: launched.dialect,
               harnessId: launched.harnessId,
               launchedWithSkipPermissions: launched.skippedPermissions,
+              generation,
+              supportsNativeRestore: false,
+              sessionId: undefined,
             });
             connectionScopes.set(workspaceId, scope);
             return connection;
@@ -1510,6 +1861,7 @@ export class ChatHub extends Context.Service<
           options?: { readonly preserveTurnId?: string | undefined }
         ): Effect.Effect<void> =>
           Effect.gen(function* () {
+            yield* cancelIdleEviction(workspaceId);
             const stuckTurnId = unwindingByWorkspace.get(workspaceId);
             if (
               stuckTurnId !== undefined &&
@@ -1528,12 +1880,427 @@ export class ChatHub extends Context.Service<
             connections.delete(workspaceId);
             initializedSessions.delete(workspaceId);
             reattachingWorkspaces.delete(workspaceId);
+            runningBackgroundTools.delete(workspaceId);
+            postSettleHolds.delete(workspaceId);
+            yield* interruptPostSettleFiber(workspaceId);
             if (scope !== undefined) {
               yield* Effect.ignore(Scope.close(scope, Exit.void));
             }
             console.log("[chat-hub] connection.recycled", { workspaceId });
           });
 
+        /**
+         * Stops any pending idle-eviction timer for a workspace (turn start,
+         * steering, permission request, config change, recycle). The
+         * generation counter is cleared so a timer that already fired becomes
+         * a no-op; the fiber itself is interrupted unless it is the caller
+         * (an eviction fiber recycling its own connection).
+         */
+        const cancelIdleEviction = (workspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            yield* interruptTrackedFiber(idleEvictionFibers, workspaceId);
+            idleGeneration.delete(workspaceId);
+            pinnedSinceMs.delete(workspaceId);
+          });
+
+        /** Idle TTL for the workspace's live connection (capability-aware). */
+        const idleTimeoutFor = (workspaceId: string): number => {
+          const live = connections.get(workspaceId);
+          return live !== undefined && live.supportsNativeRestore
+            ? idleTimeoutMs
+            : noResumeIdleTimeoutMs;
+        };
+
+        /**
+         * Arms the eviction timer: after `delayMs`, `evictIfStillIdle` runs
+         * under `generation` so reschedules/cancels invalidate stale timers.
+         */
+        const armIdleEviction = (
+          workspaceId: string,
+          generation: number,
+          delayMs: number
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const fiber = yield* Effect.sleep(Duration.millis(delayMs)).pipe(
+              Effect.andThen(evictIfStillIdle(workspaceId, generation)),
+              Effect.forkIn(hubScope)
+            );
+            idleEvictionFibers.set(workspaceId, fiber);
+          });
+
+        /**
+         * Timer-expiry check: evicts the workspace's subprocess when it is
+         * genuinely idle, or reschedules while it is pinned by in-flight work
+         * (bounded by `maxIdlePinMs`). Eviction recycles the connection
+         * WITHOUT clearing the SQLite `harnessSessionId`, so the next turn
+         * respawns and natively reattaches.
+         */
+        const evictIfStillIdle = (
+          workspaceId: string,
+          generation: number
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            // This fiber is the registered timer: drop the registration
+            // first so the recycle below never interrupts itself.
+            idleEvictionFibers.delete(workspaceId);
+            if (idleGeneration.get(workspaceId) !== generation) {
+              return;
+            }
+            if (connections.get(workspaceId) === undefined) {
+              return;
+            }
+            const pinned =
+              activeTurns.has(workspaceId) ||
+              unwindingByWorkspace.has(workspaceId) ||
+              steeringTurns.has(workspaceId) ||
+              hasUnclaimedPendingPermission(workspaceId) ||
+              hasPendingBackgroundWork?.(workspaceId) === true;
+            const evict = (): Effect.Effect<void> =>
+              Effect.gen(function* () {
+                idleGeneration.delete(workspaceId);
+                pinnedSinceMs.delete(workspaceId);
+                console.log("[chat-hub] idle.evict", {
+                  workspaceId,
+                  generation,
+                });
+                yield* recycleConnection(workspaceId);
+              });
+            if (!pinned) {
+              yield* evict();
+              return;
+            }
+            const now = Date.now();
+            const since = pinnedSinceMs.get(workspaceId);
+            if (since === undefined) {
+              pinnedSinceMs.set(workspaceId, now);
+            }
+            const pinElapsedMs = now - (since ?? now);
+            if (pinElapsedMs >= maxIdlePinMs) {
+              console.log("[chat-hub] idle.evict.pin_budget_expired", {
+                workspaceId,
+                pinElapsedMs,
+              });
+              yield* evict();
+              return;
+            }
+            // Pinned but within the pin budget: reschedule a recheck.
+            const recheckMs = Math.max(
+              Math.min(
+                idleTimeoutFor(workspaceId),
+                maxIdlePinMs - pinElapsedMs
+              ),
+              1
+            );
+            yield* armIdleEviction(workspaceId, generation, recheckMs);
+          });
+
+        /**
+         * (Re)schedules the idle eviction timer for a live connection:
+         * called when a turn goes idle, after a session opens, and after a
+         * live `workspace.setConfig`.
+         */
+        const scheduleIdleEviction = (
+          workspaceId: string
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            yield* cancelIdleEviction(workspaceId);
+            if (connections.get(workspaceId) === undefined) {
+              return;
+            }
+            const generation = (idleGenerationCounter += 1);
+            idleGeneration.set(workspaceId, generation);
+            yield* armIdleEviction(
+              workspaceId,
+              generation,
+              idleTimeoutFor(workspaceId)
+            );
+          });
+        // -----------------------------------------------------------------
+        // Phase 5: post-settle continuation & background work awareness.
+        // -----------------------------------------------------------------
+
+        /**
+         * Tracks background tools/subagents per workspace. A `tool_call` /
+         * `tool_call_update` frame matching the dialect's
+         * `isBackgroundToolCall`, or one whose toolCallId is already tracked,
+         * is kept (with its latest title) while non-terminal and dropped
+         * once it reaches a terminal state. Runs even outside a turn so
+         * post-settle frames keep the tracking (and the reaper pin) accurate.
+         */
+        const trackBackgroundTool = (
+          workspaceId: string,
+          update: AcpUpdateFrame
+        ): void => {
+          const toolCallId = update.toolCallId;
+          if (toolCallId === undefined || toolCallId.length === 0) {
+            return;
+          }
+          const tracked = runningBackgroundTools.get(workspaceId);
+          const isBackground =
+            tracked?.has(toolCallId) === true ||
+            dialectForWorkspace(workspaceId).isBackgroundToolCall?.(
+              update as unknown as AcpFrameRecord
+            ) === true;
+          if (!isBackground) {
+            return;
+          }
+          const status = update.status;
+          if (status !== undefined && TOOL_CALL_TERMINAL_STATUSES.has(status)) {
+            tracked?.delete(toolCallId);
+            return;
+          }
+          let running = runningBackgroundTools.get(workspaceId);
+          if (running === undefined) {
+            running = new Map<string, string>();
+            runningBackgroundTools.set(workspaceId, running);
+          }
+          const title =
+            update.title !== undefined && update.title.length > 0
+              ? update.title
+              : (running.get(toolCallId) ?? toolCallId);
+          running.set(toolCallId, title);
+        };
+
+        /** Interrupts the workspace's post-settle hold fiber (never itself). */
+        const interruptPostSettleFiber = (
+          workspaceId: string
+        ): Effect.Effect<void> =>
+          interruptTrackedFiber(postSettleFibers, workspaceId);
+
+        /** Clears the post-settle hold when `turnId` settles (any path). */
+        const clearPostSettleHoldForTurn = (
+          workspaceId: string,
+          turnId: string
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const hold = postSettleHolds.get(workspaceId);
+            if (hold === undefined || hold.turnId !== turnId) {
+              return;
+            }
+            postSettleHolds.delete(workspaceId);
+            yield* interruptPostSettleFiber(workspaceId);
+          });
+
+        /**
+         * Hold fiber body: finalizes the held turn once no background tools
+         * or unclaimed permissions remain and the quiet debounce elapsed,
+         * or when the hold timeout expires. Exits silently when the turn
+         * settled elsewhere (`chat.cancel`, recycle, replacement turn).
+         */
+        const settlePostSettleWhenQuiet = (
+          workspaceId: string,
+          turnId: string
+        ): Effect.Effect<
+          void,
+          never,
+          ChildProcessSpawner.ChildProcessSpawner
+        > =>
+          Effect.gen(function* () {
+            const hold = postSettleHolds.get(workspaceId);
+            if (hold === undefined || hold.turnId !== turnId) {
+              return;
+            }
+            const deadline = Date.now() + hold.holdTimeoutMs;
+            for (;;) {
+              const current = postSettleHolds.get(workspaceId);
+              if (current === undefined || current.turnId !== turnId) {
+                return;
+              }
+              const active = activeTurns.get(workspaceId);
+              if (active === undefined || active.turnId !== turnId) {
+                return;
+              }
+              const running =
+                runningBackgroundTools.get(workspaceId)?.size ?? 0;
+              if (
+                running === 0 &&
+                !hasUnclaimedPendingPermission(workspaceId)
+              ) {
+                const quietElapsedMs = Date.now() - current.lastActivityAt;
+                if (quietElapsedMs >= current.quietDebounceMs) {
+                  console.log("[chat-hub] post_settle.finalize", {
+                    workspaceId,
+                    turnId,
+                  });
+                  yield* endTurn(workspaceId, turnId, "completed");
+                  return;
+                }
+                yield* Effect.sleep(
+                  Duration.millis(
+                    Math.max(
+                      1,
+                      Math.min(
+                        current.quietDebounceMs - quietElapsedMs,
+                        deadline - Date.now()
+                      )
+                    )
+                  )
+                );
+                continue;
+              }
+              if (Date.now() >= deadline) {
+                console.log("[chat-hub] post_settle.hold_timeout", {
+                  workspaceId,
+                  turnId,
+                });
+                yield* endTurn(workspaceId, turnId, "completed");
+                return;
+              }
+              yield* Effect.sleep(
+                Duration.millis(
+                  Math.min(100, Math.max(1, deadline - Date.now()))
+                )
+              );
+            }
+          });
+
+        /**
+         * Opens (or joins) the post-settle hold for a turn: the turn stays
+         * active — frames keep flowing into it, the idle reaper stays pinned —
+         * until background work finishes and the quiet debounce elapsed, or
+         * the hold timeout expires.
+         */
+        const beginPostSettleHold = (
+          workspaceId: string,
+          turnId: string,
+          kind: PostSettleHold["kind"]
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const previous = postSettleHolds.get(workspaceId);
+            if (previous !== undefined) {
+              postSettleHolds.delete(workspaceId);
+              yield* interruptPostSettleFiber(workspaceId);
+            }
+            const dialect = dialectForWorkspace(workspaceId);
+            const holdTimeoutMs =
+              options.postSettleHoldTimeoutMs ??
+              dialect.postSettleHoldTimeoutMs ??
+              DEFAULT_POST_SETTLE_HOLD_TIMEOUT_MS;
+            postSettleHolds.set(workspaceId, {
+              turnId,
+              kind,
+              holdTimeoutMs,
+              quietDebounceMs: postSettleQuietDebounceMs,
+              lastActivityAt: Date.now(),
+            });
+            // The hold pins the workspace: no idle eviction while held.
+            yield* cancelIdleEviction(workspaceId);
+            const fiber = yield* settlePostSettleWhenQuiet(
+              workspaceId,
+              turnId
+            ).pipe(
+              Effect.provideService(
+                ChildProcessSpawner.ChildProcessSpawner,
+                spawner
+              ),
+              Effect.forkIn(hubScope)
+            );
+            postSettleFibers.set(workspaceId, fiber);
+            console.log("[chat-hub] post_settle.hold", {
+              workspaceId,
+              turnId,
+              kind,
+              holdTimeoutMs,
+            });
+          });
+
+        /**
+         * Phase 5 post-settle continuation: when an unsolicited frame for the
+         * live connection's active session arrives while no turn is active
+         * (and nothing is unwinding/reattaching/recycling), open a
+         * continuation turn so the frames are persisted and broadcast instead
+         * of dropped. Returns the turn to flow the frame into, or undefined.
+         */
+        const maybeOpenContinuationTurn = (
+          workspaceId: string,
+          params: unknown,
+          trigger: string
+        ): Effect.Effect<ActiveTurn | undefined> =>
+          Effect.gen(function* () {
+            const dialect = dialectForWorkspace(workspaceId);
+            if (dialect.enablePostSettleContinuation !== true) {
+              return undefined;
+            }
+            if (
+              trigger !== "agent_message_chunk" &&
+              trigger !== "tool_call" &&
+              trigger !== "tool_call_update" &&
+              trigger !== "request_permission"
+            ) {
+              return undefined;
+            }
+            const live = connections.get(workspaceId);
+            if (live === undefined || !live.connection.isAlive()) {
+              return undefined;
+            }
+            if (
+              unwindingByWorkspace.has(workspaceId) ||
+              reattachingWorkspaces.has(workspaceId)
+            ) {
+              return undefined;
+            }
+            const frameSessionId = (
+              params as { sessionId?: unknown } | undefined
+            )?.sessionId;
+            if (
+              live.sessionId !== undefined &&
+              typeof frameSessionId === "string" &&
+              frameSessionId !== live.sessionId
+            ) {
+              return undefined;
+            }
+            const existing = activeTurns.get(workspaceId);
+            if (existing !== undefined) {
+              return existing;
+            }
+            yield* cancelIdleEviction(workspaceId);
+            const created = yield* Effect.orDie(
+              historyStore.createTurn(
+                workspaceId,
+                POST_SETTLE_CONTINUATION_TEXT
+              )
+            );
+            yield* Effect.orDie(
+              historyStore.markTurnDispatched(created.turnId)
+            );
+            const active: ActiveTurn = {
+              turnId: created.turnId,
+              transcript: "",
+              cancelRequested: false,
+              absorbCompaction: false,
+              compactionNoticeWritten: false,
+              openBlocks: new Map(),
+              toolCalls: new Map(),
+            };
+            activeTurns.set(workspaceId, active);
+            console.log("[chat-hub] post_settle.continuation", {
+              workspaceId,
+              turnId: created.turnId,
+              trigger,
+            });
+            yield* broadcast({
+              type: "turn.ack",
+              workspaceId,
+              turnId: created.turnId,
+              seq: created.turnSeq,
+              userBlockId: created.userBlockId,
+              timestamp: created.createdAt,
+              userText: POST_SETTLE_CONTINUATION_TEXT,
+            });
+            yield* broadcast({
+              type: "workspace.status",
+              workspaceId,
+              status: "streaming",
+            });
+            // No `session/prompt` backs this turn, so no unwind deferred is
+            // registered; the hold finalizes it once things go quiet.
+            yield* beginPostSettleHold(
+              workspaceId,
+              created.turnId,
+              "continuation"
+            );
+            return active;
+          });
         const emitQueueUpdated = (workspaceId: string): Effect.Effect<void> =>
           Effect.gen(function* () {
             const messages = yield* Effect.orDie(
@@ -1760,7 +2527,6 @@ export class ChatHub extends Context.Service<
           harnesses,
           historyStore,
           initializedSessions,
-          previousSessionByWorkspace,
           recycleConnection,
           timelines,
         });
@@ -1986,6 +2752,9 @@ export class ChatHub extends Context.Service<
           ChildProcessSpawner.ChildProcessSpawner
         > =>
           Effect.gen(function* () {
+            // Phase 5: settling the turn releases its post-settle hold (the
+            // hold fiber may be the caller, so it never interrupts itself).
+            yield* clearPostSettleHoldForTurn(workspaceId, turnId);
             const active = activeTurns.get(workspaceId);
             if (active !== undefined) {
               for (const open of active.openBlocks.values()) {
@@ -2005,15 +2774,7 @@ export class ChatHub extends Context.Service<
                 yield* writeCompactionNotice(workspaceId, active, status);
               }
             }
-            for (const [permId, entry] of pendingPermissions.entries()) {
-              if (entry.workspaceId === workspaceId && !entry.claimed) {
-                entry.claimed = true;
-                pendingPermissions.delete(permId);
-                yield* Deferred.succeed(entry.deferred, {
-                  outcome: { outcome: "cancelled" },
-                });
-              }
-            }
+            yield* cancelPendingPermissions(workspaceId);
             yield* Effect.orDie(historyStore.completeTurn(turnId, status));
             const transcript = active?.transcript ?? "";
             const missionStep = active?.missionStep;
@@ -2044,6 +2805,10 @@ export class ChatHub extends Context.Service<
               workspaceId,
               status: "idle",
             });
+            // The workspace just went idle: arm the bounded idle eviction
+            // timer (a follow-up turn, steering, or permission request
+            // cancels it again).
+            yield* scheduleIdleEviction(workspaceId);
             // A `full_access` -> restricted downgrade waited for this turn to
             // unwind before recycling the `--dangerously-skip-permissions`
             // subprocess.
@@ -2133,6 +2898,63 @@ export class ChatHub extends Context.Service<
             });
           });
 
+        interface AttemptHandoffCache {
+          computed: boolean;
+          full: string | null;
+          delta: string | null;
+        }
+
+        const resolveTurnHandoff = (input: {
+          readonly workspaceId: string;
+          readonly turnId: string;
+          readonly harnessId: AcpHarnessId;
+          readonly alreadyOpened: boolean;
+          readonly suppressHandoff: boolean;
+          readonly handoffCache?: AttemptHandoffCache | undefined;
+        }): Effect.Effect<{
+          readonly full: string | null;
+          readonly delta: string | null;
+        }> =>
+          Effect.gen(function* () {
+            if (input.alreadyOpened || input.suppressHandoff) {
+              return { full: null, delta: null };
+            }
+            if (input.handoffCache?.computed) {
+              return {
+                full: input.handoffCache.full,
+                delta: input.handoffCache.delta,
+              };
+            }
+            const saved = yield* Effect.orDie(
+              historyStore.getWorkspaceHarnessSession(
+                input.workspaceId,
+                input.harnessId
+              )
+            );
+            const full = yield* Effect.orDie(
+              historyStore.buildHandoffSummary(input.workspaceId, input.turnId)
+            );
+            const delta =
+              saved !== null && saved.lastSeenTurnSeq > 0
+                ? yield* Effect.orDie(
+                    historyStore.buildHandoffSummary(
+                      input.workspaceId,
+                      input.turnId,
+                      {
+                        afterSeq: saved.lastSeenTurnSeq,
+                        includeBackgroundNote: false,
+                      }
+                    )
+                  )
+                : null;
+            if (input.handoffCache !== undefined) {
+              input.handoffCache.computed = true;
+              input.handoffCache.full = full;
+              input.handoffCache.delta = delta;
+            }
+            return { full, delta };
+          });
+
         /**
          * One prompt attempt on the workspace's live harness. Standing
          * instructions (the SQLite handoff) are handed to `ensureSession`, so
@@ -2143,7 +2965,11 @@ export class ChatHub extends Context.Service<
           workspaceId: string,
           turnId: string,
           text: string,
-          turnOptions?: { readonly suppressHandoff?: boolean | undefined }
+          turnOptions?: {
+            readonly suppressHandoff?: boolean | undefined;
+            readonly handoffCache?: AttemptHandoffCache | undefined;
+            readonly dispatchState?: { dispatched: boolean } | undefined;
+          }
         ): Effect.Effect<
           { readonly stopReason: string },
           ChatHubError | AcpConnectionError,
@@ -2168,16 +2994,21 @@ export class ChatHub extends Context.Service<
             const harnessId = yield* hydrateWorkspaceState(workspaceId);
             const connection = yield* getOrCreateConnection(workspaceId);
             const alreadyOpened = initializedSessions.has(workspaceId);
-            // A fresh session needs the compact SQLite handoff; review turns
-            // opt out so the reviewer starts with zero history.
-            const handoff =
-              alreadyOpened || turnOptions?.suppressHandoff === true
-                ? null
-                : yield* Effect.orDie(
-                    historyStore.buildHandoffSummary(workspaceId, turnId)
-                  );
+            const suppressHandoff = turnOptions?.suppressHandoff === true;
+            const { full: handoff, delta: reattachDelta } =
+              yield* resolveTurnHandoff({
+                workspaceId,
+                turnId,
+                harnessId,
+                alreadyOpened,
+                suppressHandoff,
+                handoffCache: turnOptions?.handoffCache,
+              });
             const session = yield* connection.ensureSession({
               ...(handoff === null ? {} : { instructions: handoff }),
+              ...(reattachDelta === null
+                ? {}
+                : { reattachDeltaInstructions: reattachDelta }),
             });
             yield* Effect.orDie(
               historyStore.setTurnHarnessSession({
@@ -2186,6 +3017,19 @@ export class ChatHub extends Context.Service<
                 harnessSessionId: session.sessionId,
               })
             );
+            // The fresh handshake tells us whether this harness can reattach
+            // natively; that picks the idle TTL. Arm the eviction timer here
+            // (session.opened) — it stays pinned while this turn runs and is
+            // rescheduled by `endTurn` once the workspace goes idle.
+            const liveConnection = connections.get(workspaceId);
+            if (liveConnection !== undefined) {
+              liveConnection.supportsNativeRestore =
+                session.supportsNativeRestore;
+              // Phase 5: post-settle continuation only accepts frames for
+              // this session id.
+              liveConnection.sessionId = session.sessionId;
+            }
+            yield* scheduleIdleEviction(workspaceId);
 
             const activeTurn = activeTurns.get(workspaceId);
             if (activeTurn !== undefined && activeTurn.absorbCompaction) {
@@ -2196,12 +3040,16 @@ export class ChatHub extends Context.Service<
 
             if (!alreadyOpened) {
               initializedSessions.add(workspaceId);
-              previousSessionByWorkspace.delete(workspaceId);
+              const deliveredViaSessionOpen =
+                session.kind === "new"
+                  ? handoff !== null
+                  : reattachDelta !== null;
               yield* Effect.orDie(
-                historyStore.setWorkspaceSession({
+                historyStore.recordWorkspaceHarnessSessionOpened({
                   workspaceId,
                   harnessId,
                   harnessSessionId: session.sessionId,
+                  handoffPending: !suppressHandoff && deliveredViaSessionOpen,
                 })
               );
               yield* emitDeferredSwitchNotice(workspaceId, turnId, harnessId);
@@ -2226,13 +3074,18 @@ export class ChatHub extends Context.Service<
                   ? { restoreError: session.restoreError }
                   : {}),
               });
-              if (handoff !== null) {
+              const injectedText =
+                session.kind === "new" ? handoff : reattachDelta;
+              if (injectedText !== null) {
                 console.log("[chat-hub] handoff_injected", {
                   workspaceId,
                   turnId,
                   harnessId,
-                  delivery: harnesses.dialect(harnessId).instructionsDelivery,
-                  handoffLength: handoff.length,
+                  delivery:
+                    session.kind === "new"
+                      ? harnesses.dialect(harnessId).instructionsDelivery
+                      : "first-turn-prefix",
+                  handoffLength: injectedText.length,
                 });
               }
             }
@@ -2244,6 +3097,10 @@ export class ChatHub extends Context.Service<
                 message: "turn settled before prompt started",
               });
             }
+            if (turnOptions?.dispatchState !== undefined) {
+              turnOptions.dispatchState.dispatched = true;
+            }
+            yield* Effect.orDie(historyStore.markTurnDispatched(turnId));
             unwindingByWorkspace.set(workspaceId, turnId);
             return yield* connection.prompt(text);
           });
@@ -2257,9 +3114,50 @@ export class ChatHub extends Context.Service<
           void,
           never,
           ChildProcessSpawner.ChildProcessSpawner
-        > =>
-          Effect.matchEffect(
-            attemptTurn(workspaceId, turnId, text, turnOptions).pipe(
+        > => {
+          const handoffCache: AttemptHandoffCache = {
+            computed: false,
+            delta: null,
+            full: null,
+          };
+          const dispatchState = { dispatched: false };
+          const attemptOptions = {
+            ...turnOptions,
+            handoffCache,
+            dispatchState,
+          };
+          return Effect.matchEffect(
+            attemptTurn(workspaceId, turnId, text, attemptOptions).pipe(
+              // Phase 6: if the subprocess dies mid-handshake (before
+              // `markTurnDispatched`), recycle once and retry cleanly without
+              // surfacing a transient spawn/init error.
+              Effect.catchIf(
+                (error) =>
+                  !dispatchState.dispatched &&
+                  error._tag === "AcpConnectionError" &&
+                  !mapHarnessError(dialectForWorkspace(workspaceId), {
+                    message: error.message,
+                    ...(error.code === undefined ? {} : { code: error.code }),
+                  }).signInRequired &&
+                  isPreDispatchConnectionExit(error.message),
+                (error) =>
+                  Effect.gen(function* () {
+                    console.warn("[chat-hub] handshake.retry", {
+                      workspaceId,
+                      turnId,
+                      error: error.message,
+                    });
+                    yield* recycleConnection(workspaceId, {
+                      preserveTurnId: turnId,
+                    });
+                    return yield* attemptTurn(
+                      workspaceId,
+                      turnId,
+                      text,
+                      attemptOptions
+                    );
+                  })
+              ),
               // A lost or poisoned `agy` session (`Session not found`,
               // `MODEL_PLACEHOLDER_*`, `Corrupted thought signature`) is
               // recovered once by replacing the subprocess and the stored
@@ -2277,13 +3175,20 @@ export class ChatHub extends Context.Service<
                       workspaceId,
                       turnId,
                     });
+                    const harnessId = harnessIdFor(workspaceId);
                     yield* recycleConnection(workspaceId, {
                       preserveTurnId: turnId,
                     });
                     yield* Effect.orDie(
+                      historyStore.clearWorkspaceHarnessSession(
+                        workspaceId,
+                        harnessId
+                      )
+                    );
+                    yield* Effect.orDie(
                       historyStore.setWorkspaceSession({
                         workspaceId,
-                        harnessId: harnessIdFor(workspaceId),
+                        harnessId,
                         harnessSessionId: null,
                       })
                     );
@@ -2291,7 +3196,7 @@ export class ChatHub extends Context.Service<
                       workspaceId,
                       turnId,
                       text,
-                      turnOptions
+                      attemptOptions
                     );
                   })
               )
@@ -2344,6 +3249,20 @@ export class ChatHub extends Context.Service<
               onSuccess: (result) =>
                 Effect.gen(function* () {
                   yield* signalUnwind(workspaceId, turnId);
+                  const live = connections.get(workspaceId);
+                  if (
+                    live?.sessionId !== undefined &&
+                    result.stopReason !== "cancelled"
+                  ) {
+                    yield* Effect.orDie(
+                      historyStore.markWorkspaceHarnessSessionDelivered({
+                        workspaceId,
+                        harnessId: live.harnessId,
+                        harnessSessionId: live.sessionId,
+                        turnId,
+                      })
+                    );
+                  }
                   const stillActive = activeTurns.get(workspaceId);
                   if (
                     stillActive === undefined ||
@@ -2353,16 +3272,29 @@ export class ChatHub extends Context.Service<
                     // recorded as cancelled, never overwritten to completed.
                     return;
                   }
-                  yield* endTurn(
-                    workspaceId,
-                    turnId,
+                  const status =
                     result.stopReason === "cancelled"
                       ? "cancelled"
-                      : "completed"
-                  );
+                      : "completed";
+                  // Phase 5 deferred finalization: when the dialect defers
+                  // for background work and tools/subagents still run, hold
+                  // the turn open (frames keep flowing into it, the idle
+                  // reaper stays pinned) until they finish + quiet debounce,
+                  // the hold timeout expires, or `chat.cancel` interrupts.
+                  if (
+                    status === "completed" &&
+                    dialectForWorkspace(workspaceId)
+                      .deferFinalizeForBackgroundWork === true &&
+                    (runningBackgroundTools.get(workspaceId)?.size ?? 0) > 0
+                  ) {
+                    yield* beginPostSettleHold(workspaceId, turnId, "deferred");
+                    return;
+                  }
+                  yield* endTurn(workspaceId, turnId, status);
                 }),
             }
           );
+        };
 
         const startTurn = (
           workspaceId: string,
@@ -2378,6 +3310,8 @@ export class ChatHub extends Context.Service<
           ChildProcessSpawner.ChildProcessSpawner
         > =>
           Effect.gen(function* () {
+            // A new turn pins the workspace: stop any pending idle eviction.
+            yield* cancelIdleEviction(workspaceId);
             if (activeTurns.has(workspaceId)) {
               yield* broadcast({
                 type: "server.error",
@@ -2500,6 +3434,8 @@ export class ChatHub extends Context.Service<
           ChildProcessSpawner.ChildProcessSpawner
         > =>
           Effect.gen(function* () {
+            // Steering pins the workspace: stop any pending idle eviction.
+            yield* cancelIdleEviction(workspaceId);
             if (steeringTurns.has(workspaceId)) {
               yield* Effect.orDie(
                 historyStore.enqueueQueuedMessage({ workspaceId, text })
@@ -2538,12 +3474,19 @@ export class ChatHub extends Context.Service<
                 Effect.gen(function* () {
                   const connection = yield* getOrCreateConnection(workspaceId);
                   const session = yield* connection.ensureSession();
+                  const live = connections.get(workspaceId);
+                  if (live !== undefined) {
+                    live.sessionId = session.sessionId;
+                  }
                   yield* Effect.orDie(
                     historyStore.setTurnHarnessSession({
                       turnId: created.turnId,
                       harnessId: harnessIdFor(workspaceId),
                       harnessSessionId: session.sessionId,
                     })
+                  );
+                  yield* Effect.orDie(
+                    historyStore.markTurnDispatched(created.turnId)
                   );
                   return yield* connection.prompt(text);
                 }),
@@ -2562,13 +3505,29 @@ export class ChatHub extends Context.Service<
                       }).message
                     ),
                   onSuccess: (result) =>
-                    settleSteeringTurn(
-                      workspaceId,
-                      created.turnId,
-                      result.stopReason === "cancelled"
-                        ? "cancelled"
-                        : "completed"
-                    ),
+                    Effect.gen(function* () {
+                      const live = connections.get(workspaceId);
+                      if (
+                        live?.sessionId !== undefined &&
+                        result.stopReason !== "cancelled"
+                      ) {
+                        yield* Effect.orDie(
+                          historyStore.markWorkspaceHarnessSessionDelivered({
+                            workspaceId,
+                            harnessId: live.harnessId,
+                            harnessSessionId: live.sessionId,
+                            turnId: created.turnId,
+                          })
+                        );
+                      }
+                      yield* settleSteeringTurn(
+                        workspaceId,
+                        created.turnId,
+                        result.stopReason === "cancelled"
+                          ? "cancelled"
+                          : "completed"
+                      );
+                    }),
                 }
               )
             );
@@ -2623,6 +3582,21 @@ export class ChatHub extends Context.Service<
             const live = connections.get(workspaceId);
             if (live !== undefined) {
               yield* Effect.ignore(live.connection.cancel());
+            }
+            // Phase 5: `chat.cancel` interrupting still-running background
+            // tools is recorded so the next handoff notes the cancelled work.
+            const running = runningBackgroundTools.get(workspaceId);
+            if (running !== undefined && running.size > 0) {
+              yield* Effect.orDie(
+                historyStore.recordInterruptedBackgroundWork({
+                  workspaceId,
+                  entries: [...running.values()].map((title) => ({
+                    title,
+                    reason: "cancelled" as const,
+                  })),
+                })
+              );
+              runningBackgroundTools.delete(workspaceId);
             }
             console.log("[chat-hub] chat.cancel", {
               workspaceId,
@@ -2907,9 +3881,13 @@ export class ChatHub extends Context.Service<
             // Drop the warm build subprocess and its stored session so the
             // reviewer cannot inherit the builder's assumptions.
             yield* recycleConnection(row.id);
+            const reviewHarnessId = harnessIdFor(row.id);
+            yield* Effect.orDie(
+              historyStore.clearWorkspaceHarnessSession(row.id, reviewHarnessId)
+            );
             yield* Effect.orDie(
               historyStore.setWorkspaceSession({
-                harnessId: harnessIdFor(row.id),
+                harnessId: reviewHarnessId,
                 harnessSessionId: null,
                 workspaceId: row.id,
               })
@@ -3465,6 +4443,9 @@ export class ChatHub extends Context.Service<
             case "workspace.setConfig": {
               return Effect.gen(function* () {
                 const { workspaceId, configId, value } = command;
+                // A config change pins the workspace: stop any pending idle
+                // eviction while the live session is updated.
+                yield* cancelIdleEviction(workspaceId);
                 // Persist first (model/thinking only; mode is runtime-only so
                 // it returns false without failing), then mirror into ACP.
                 const persisted = yield* Effect.orDie(
@@ -3502,6 +4483,8 @@ export class ChatHub extends Context.Service<
                       Effect.succeed<readonly ConfigOptionDto[]>([])
                     )
                   );
+                // Live config applied: restart the idle eviction countdown.
+                yield* scheduleIdleEviction(workspaceId);
                 if (updated.length > 0) {
                   yield* applyConfigOptions(workspaceId, updated);
                   return;

@@ -224,6 +224,60 @@ const MIGRATIONS: readonly Migration[] = [
        ON CONFLICT(key) DO NOTHING`,
     ],
   },
+  {
+    id: 8,
+    name: "interrupted-background-work-notes",
+    statements: [
+      // JSON array of `{ title, reason }` entries for background tools that
+      // were still running when the workspace lost its turn/connection; the
+      // next handoff summary appends a concise note and clears the column.
+      "ALTER TABLE workspaces ADD COLUMN interrupted_background_json TEXT",
+    ],
+  },
+  {
+    id: 9,
+    name: "pre-dispatch-crash-recovery",
+    statements: [
+      // Set immediately before `connection.prompt(text)` so crash recovery can
+      // separate sent turns (`interrupted`) from pre-dispatch crashes
+      // (cancelled + restored back into `queued_messages`).
+      "ALTER TABLE turns ADD COLUMN dispatched_at TEXT",
+    ],
+  },
+  {
+    id: 10,
+    name: "workspace-harness-sessions",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS workspace_harness_sessions (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        harness_id TEXT NOT NULL,
+        harness_session_id TEXT NOT NULL,
+        last_seen_turn_seq INTEGER NOT NULL DEFAULT 0,
+        handoff_pending INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        PRIMARY KEY (workspace_id, harness_id)
+      )`,
+      // Backfill existing workspace session pointers so upgrades keep their
+      // native session map accurate right away.
+      `INSERT OR IGNORE INTO workspace_harness_sessions (
+        workspace_id,
+        harness_id,
+        harness_session_id,
+        last_seen_turn_seq,
+        handoff_pending,
+        updated_at
+      )
+      SELECT
+        w.id,
+        w.harness_id,
+        w.harness_session_id,
+        COALESCE((SELECT MAX(t.seq) FROM turns t WHERE t.workspace_id = w.id), 0),
+        0,
+        w.updated_at
+      FROM workspaces w
+      WHERE w.harness_id IS NOT NULL AND w.harness_session_id IS NOT NULL`,
+    ],
+  },
 ];
 
 export interface OpenedDb {

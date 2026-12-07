@@ -74,6 +74,11 @@ export const workspaces = sqliteTable(
      * means it follows the active Profile's config for its current role.
      */
     overridesProfile: integer("overrides_profile").notNull().default(0),
+    /**
+     * JSON array of `{ title, reason }` for background tools interrupted by a
+     * cancel/restart; consumed (and cleared) by the next handoff summary.
+     */
+    interruptedBackgroundJson: text("interrupted_background_json"),
     nextSeq: integer("next_seq").notNull().default(1),
     createdAt: text("created_at")
       .notNull()
@@ -100,6 +105,7 @@ export const turns = sqliteTable(
       .default("streaming"),
     harnessId: text("harness_id"),
     harnessSessionId: text("harness_session_id"),
+    dispatchedAt: text("dispatched_at"),
     userText: text("user_text").notNull(),
     usageJson: text("usage_json"),
     createdAt: text("created_at")
@@ -209,6 +215,35 @@ export const profiles = sqliteTable("profiles", {
     .notNull()
     .default(sql`(CURRENT_TIMESTAMP)`),
 });
+
+/**
+ * Per-harness native session map (Phase 7): retains the last live
+ * `harness_session_id` and highest delivered `last_seen_turn_seq` per
+ * `(workspace_id, harness_id)` so `A -> B -> A` reattaches `A`'s native
+ * session with only `B`'s delta turns, and `handoff_pending` ensures failed
+ * first-turn handoffs are retried cleanly.
+ */
+export const workspaceHarnessSessions = sqliteTable(
+  "workspace_harness_sessions",
+  {
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    harnessId: text("harness_id").notNull(),
+    harnessSessionId: text("harness_session_id").notNull(),
+    lastSeenTurnSeq: integer("last_seen_turn_seq").notNull().default(0),
+    handoffPending: integer("handoff_pending").notNull().default(0),
+    updatedAt: text("updated_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    uniqueIndex("workspace_harness_sessions_pk").on(
+      table.workspaceId,
+      table.harnessId
+    ),
+  ]
+);
 
 /** App-wide JSON settings (`active_profile_id`). */
 export const appSettings = sqliteTable("app_settings", {

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
 import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
 import { Context, Effect, Layer, Schema } from "effect";
@@ -12,6 +13,7 @@ import {
   turns,
   workspaces,
 } from "../db/schema.ts";
+import { dialectForHarnessId } from "../harness/acp-dialect.ts";
 import type {
   BlockDto,
   BlockPayload,
@@ -103,8 +105,552 @@ export interface WorkspaceConfigPrefs {
   readonly thinkingLevel: string | null;
 }
 
-const MAX_HANDOFF_CHARS = 3000;
-const DEFAULT_HANDOFF_TURNS = 6;
+/**
+ * One background tool that was still running when the workspace lost it
+ * (`interrupted` = connection loss / restart, `cancelled` = `chat.cancel`).
+ * Consumed by the next `buildHandoffSummary`, which appends a concise note.
+ */
+export interface InterruptedBackgroundEntry {
+  readonly title: string;
+  readonly reason: "interrupted" | "cancelled";
+}
+
+/** Per-harness native session state stored in `workspace_harness_sessions`. */
+export interface WorkspaceHarnessSessionDto {
+  readonly workspaceId: string;
+  readonly harnessId: string;
+  readonly harnessSessionId: string;
+  readonly lastSeenTurnSeq: number;
+  readonly handoffPending: boolean;
+}
+
+/** Optional filters/bounds for `HistoryStore.buildHandoffSummary`. */
+export interface HandoffSummaryOptions {
+  readonly limit?: number | undefined;
+  readonly afterSeq?: number | undefined;
+  readonly includeBackgroundNote?: boolean | undefined;
+}
+
+const MAX_HANDOFF_CHARS = 48 * 1024;
+const DEFAULT_HANDOFF_TURNS = 24;
+const MAX_HANDOFF_TOOL_OUTPUT_CHARS = 2000;
+const MAX_HANDOFF_TEXT_CHARS = 4000;
+const MAX_INTERRUPTED_BACKGROUND_ENTRIES = 8;
+const CONTINUATION_MARKER_TEXT = "(background work continuation)";
+const SLASH_COMMAND_PATTERN = /(^|\s)\/([a-zA-Z][\w:-]*)(?=\s|$|[.,;:!?])/gu;
+
+/**
+ * Inserts U+2060 WORD JOINER after `/` on standalone slash tokens so harnesses
+ * like Antigravity do not execute historical `/compact` or `/init` commands
+ * when replaying handoff text.
+ */
+const quoteSlashCommands = (value: string): string =>
+  value.replaceAll(SLASH_COMMAND_PATTERN, "$1/\u2060$2");
+
+/**
+ * Appends the interrupted-background-work note (Phase 5) to a formatted
+ * handoff and respects the total char cap (keeping the note intact at the
+ * tail if truncation is ever needed for a single oversized turn).
+ */
+const appendHandoffNote = (formatted: string, note: string): string => {
+  if (formatted.length === 0) {
+    return note;
+  }
+  const withNote = note.length > 0 ? `${formatted}\n---\n${note}` : formatted;
+  if (withNote.length <= MAX_HANDOFF_CHARS) {
+    return withNote;
+  }
+  return withNote.slice(withNote.length - MAX_HANDOFF_CHARS);
+};
+
+/** Formats one `tool_call` block (output capped at 2,000 chars) for handoff. */
+const formatHandoffTool = (
+  payload: Extract<BlockPayload, { kind: "tool_call" }>
+): string | null => {
+  if (!payload.title) {
+    return null;
+  }
+  const statusPart =
+    payload.exitCode === undefined
+      ? payload.status
+      : `${payload.status}, exit ${payload.exitCode}`;
+  const header = `${payload.title} (${statusPart})`;
+  const rawOutput = payload.output?.trim();
+  if (!rawOutput) {
+    return header;
+  }
+  const clipped =
+    rawOutput.length <= MAX_HANDOFF_TOOL_OUTPUT_CHARS
+      ? rawOutput
+      : `${rawOutput.slice(0, MAX_HANDOFF_TOOL_OUTPUT_CHARS)}...[truncated]`;
+  return `${header}\nTool output: ${quoteSlashCommands(clipped)}`;
+};
+
+/** Formats one historical turn for cross-harness handoff injection. */
+const formatHandoffTurn = (
+  userText: string,
+  turnBlocks: readonly BlockDto[]
+): string => {
+  const texts: string[] = [];
+  const tools: string[] = [];
+  for (const block of turnBlocks.slice(1)) {
+    if (block.payload.kind === "text" && block.payload.text.trim()) {
+      texts.push(block.payload.text.trim());
+    } else if (block.payload.kind === "tool_call") {
+      const formatted = formatHandoffTool(block.payload);
+      if (formatted !== null) {
+        tools.push(formatted);
+      }
+    }
+  }
+  const parts = [`User: ${quoteSlashCommands(userText.trim())}`];
+  if (tools.length > 0) {
+    parts.push(`Tools:\n${tools.slice(-12).join("\n")}`);
+  }
+  if (texts.length > 0) {
+    const assistantCombined = texts.join("\n").trim();
+    const clippedAssistant =
+      assistantCombined.length <= MAX_HANDOFF_TEXT_CHARS
+        ? assistantCombined
+        : assistantCombined.slice(
+            assistantCombined.length - MAX_HANDOFF_TEXT_CHARS
+          );
+    parts.push(`Assistant: ${quoteSlashCommands(clippedAssistant)}`);
+  }
+  return parts.join("\n");
+};
+
+/**
+ * Packs pre-formatted turns newest-first on turn boundaries inside
+ * `budgetChars`, returning them in chronological order. If the newest single
+ * turn exceeds `budgetChars` on its own, it is kept (clipped to `budgetChars`)
+ * so a handoff is never empty.
+ */
+const selectHandoffTurnsNewestFirst = (
+  newestFirstTurns: readonly string[],
+  budgetChars: number
+): string => {
+  const selectedReversed: string[] = [];
+  let totalChars = 0;
+  for (const entry of newestFirstTurns) {
+    const separatorChars = selectedReversed.length > 0 ? 5 : 0; // "\n---\n"
+    if (totalChars + separatorChars + entry.length <= budgetChars) {
+      selectedReversed.push(entry);
+      totalChars += separatorChars + entry.length;
+      continue;
+    }
+    if (selectedReversed.length === 0) {
+      selectedReversed.push(
+        entry.length <= budgetChars
+          ? entry
+          : entry.slice(entry.length - budgetChars)
+      );
+    }
+    break;
+  }
+  return selectedReversed.reverse().join("\n---\n");
+};
+
+/**
+ * Phase 5 & 6 boot recovery: splits crashing `'streaming'` turns into:
+ * - Dispatched (`dispatched_at IS NOT NULL`): marked `'interrupted'` for
+ *   `"Resume All"` + Phase 5 unfinished background-work recovery.
+ * - Undispatched (`dispatched_at IS NULL`): marked `'cancelled'` and restored
+ *   into `queued_messages` (preserving FIFO ahead of queued follow-ups) so
+ *   unsent messages are never lost or turned into bogus `"Continue"` prompts.
+ */
+const recoverCrashingTurnsAtBoot = (
+  sqlite: DatabaseSync,
+  interruptedBackground: InterruptedBackgroundStore
+): void => {
+  const streamingTurns = sqlite
+    .prepare(
+      "SELECT id, workspace_id, user_text, dispatched_at FROM turns WHERE status = 'streaming' ORDER BY seq ASC"
+    )
+    .all() as {
+    id: string;
+    workspace_id: string;
+    user_text: string;
+    dispatched_at: string | null;
+  }[];
+  if (streamingTurns.length === 0) {
+    return;
+  }
+  const now = nowIso();
+  const dispatchedTurns: { id: string; workspace_id: string }[] = [];
+  const undispatchedByWorkspace = new Map<
+    string,
+    { id: string; user_text: string }[]
+  >();
+  for (const row of streamingTurns) {
+    if (row.dispatched_at !== null) {
+      dispatchedTurns.push({ id: row.id, workspace_id: row.workspace_id });
+      sqlite
+        .prepare(
+          "UPDATE turns SET status = 'interrupted', completed_at = ? WHERE id = ?"
+        )
+        .run(now, row.id);
+    } else {
+      sqlite
+        .prepare(
+          "UPDATE turns SET status = 'cancelled', completed_at = ? WHERE id = ?"
+        )
+        .run(now, row.id);
+      const list = undispatchedByWorkspace.get(row.workspace_id) ?? [];
+      list.push({ id: row.id, user_text: row.user_text });
+      undispatchedByWorkspace.set(row.workspace_id, list);
+    }
+  }
+  if (dispatchedTurns.length > 0) {
+    interruptedBackground.recover(dispatchedTurns);
+  }
+  for (const [workspaceId, turnsToRestore] of undispatchedByWorkspace) {
+    const restorable = turnsToRestore.filter(
+      (turn) =>
+        turn.user_text.trim().length > 0 &&
+        turn.user_text !== CONTINUATION_MARKER_TEXT
+    );
+    if (restorable.length === 0) {
+      continue;
+    }
+    runTx(sqlite, () => {
+      // Shift any existing queued items out of positions 1..k cleanly so
+      // unique(workspace_id, position) never collides while keeping FIFO.
+      sqlite
+        .prepare(
+          "UPDATE queued_messages SET position = position + 1000000 WHERE workspace_id = ?"
+        )
+        .run(workspaceId);
+      for (const [index, turn] of restorable.entries()) {
+        sqlite
+          .prepare(
+            "INSERT INTO queued_messages (id, workspace_id, position, text, created_at) VALUES (?, ?, ?, ?, ?)"
+          )
+          .run(randomUUID(), workspaceId, index + 1, turn.user_text, now);
+      }
+      const rows = sqlite
+        .prepare(
+          "SELECT id FROM queued_messages WHERE workspace_id = ? ORDER BY position"
+        )
+        .all(workspaceId) as { id: string }[];
+      for (const [index, row] of rows.entries()) {
+        sqlite
+          .prepare("UPDATE queued_messages SET position = ? WHERE id = ?")
+          .run(index + 1, row.id);
+      }
+    });
+  }
+};
+
+/**
+ * SQLite-backed per-harness native session map (`workspace_harness_sessions`).
+ */
+const createHarnessSessionStore = (sqlite: DatabaseSync) => {
+  const get = (
+    workspaceId: string,
+    harnessId: string
+  ): WorkspaceHarnessSessionDto | null => {
+    const row = sqlite
+      .prepare(
+        `SELECT workspace_id, harness_id, harness_session_id, last_seen_turn_seq, handoff_pending
+         FROM workspace_harness_sessions
+         WHERE workspace_id = ? AND harness_id = ?`
+      )
+      .get(workspaceId, harnessId) as
+      | {
+          workspace_id: string;
+          harness_id: string;
+          harness_session_id: string;
+          last_seen_turn_seq: number;
+          handoff_pending: number;
+        }
+      | undefined;
+    if (row === undefined) {
+      return null;
+    }
+    return {
+      workspaceId: row.workspace_id,
+      harnessId: row.harness_id,
+      harnessSessionId: row.harness_session_id,
+      lastSeenTurnSeq: row.last_seen_turn_seq,
+      handoffPending: row.handoff_pending === 1,
+    };
+  };
+
+  const recordOpened = (input: {
+    readonly workspaceId: string;
+    readonly harnessId: string;
+    readonly harnessSessionId: string;
+    readonly handoffPending: boolean;
+  }): void => {
+    const now = nowIso();
+    const existing = get(input.workspaceId, input.harnessId);
+    const sameSession =
+      existing !== null && existing.harnessSessionId === input.harnessSessionId;
+    const nextSeq = sameSession ? existing.lastSeenTurnSeq : 0;
+    sqlite
+      .prepare(
+        `INSERT INTO workspace_harness_sessions (
+           workspace_id, harness_id, harness_session_id, last_seen_turn_seq, handoff_pending, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workspace_id, harness_id) DO UPDATE SET
+           harness_session_id = excluded.harness_session_id,
+           last_seen_turn_seq = excluded.last_seen_turn_seq,
+           handoff_pending = excluded.handoff_pending,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.workspaceId,
+        input.harnessId,
+        input.harnessSessionId,
+        nextSeq,
+        input.handoffPending ? 1 : 0,
+        now
+      );
+    sqlite
+      .prepare(
+        "UPDATE workspaces SET harness_id = ?, harness_session_id = ?, updated_at = ? WHERE id = ?"
+      )
+      .run(input.harnessId, input.harnessSessionId, now, input.workspaceId);
+  };
+
+  const markDelivered = (input: {
+    readonly workspaceId: string;
+    readonly harnessId: string;
+    readonly harnessSessionId: string;
+    readonly turnId: string;
+  }): void => {
+    const turnRow = sqlite
+      .prepare("SELECT seq FROM turns WHERE id = ?")
+      .get(input.turnId) as { seq: number } | undefined;
+    const turnSeq = turnRow?.seq ?? 0;
+    const now = nowIso();
+    sqlite
+      .prepare(
+        `INSERT INTO workspace_harness_sessions (
+           workspace_id, harness_id, harness_session_id, last_seen_turn_seq, handoff_pending, updated_at
+         ) VALUES (?, ?, ?, ?, 0, ?)
+         ON CONFLICT(workspace_id, harness_id) DO UPDATE SET
+           harness_session_id = excluded.harness_session_id,
+           last_seen_turn_seq = CASE
+             WHEN workspace_harness_sessions.harness_session_id = excluded.harness_session_id
+               THEN MAX(workspace_harness_sessions.last_seen_turn_seq, excluded.last_seen_turn_seq)
+             ELSE excluded.last_seen_turn_seq
+           END,
+           handoff_pending = 0,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.workspaceId,
+        input.harnessId,
+        input.harnessSessionId,
+        turnSeq,
+        now
+      );
+  };
+
+  const clear = (workspaceId: string, harnessId: string): void => {
+    sqlite
+      .prepare(
+        "DELETE FROM workspace_harness_sessions WHERE workspace_id = ? AND harness_id = ?"
+      )
+      .run(workspaceId, harnessId);
+  };
+
+  return { clear, get, markDelivered, recordOpened };
+};
+
+/**
+ * SQLite-backed store for the per-workspace `interrupted_background_json`
+ * column (Phase 5). Kept at module scope so the `HistoryStore.layer` body
+ * stays small: `read`/`merge`/`write` power `recordInterruptedBackgroundWork`,
+ * `consumeNote` powers `buildHandoffSummary`, and `recover` runs at boot to
+ * record still-running background tools found on crashed turns.
+ */
+interface InterruptedBackgroundStore {
+  readonly read: (workspaceId: string) => InterruptedBackgroundEntry[];
+  readonly merge: (
+    workspaceId: string,
+    entries: readonly InterruptedBackgroundEntry[]
+  ) => void;
+  /** Reads, clears, and formats the note; the note is emitted exactly once. */
+  readonly consumeNote: (workspaceId: string) => string;
+  readonly recover: (
+    crashedTurns: readonly {
+      readonly id: string;
+      readonly workspace_id: string;
+    }[]
+  ) => void;
+}
+
+const createInterruptedBackgroundStore = (
+  sqlite: DatabaseSync
+): InterruptedBackgroundStore => {
+  const read = (workspaceId: string): InterruptedBackgroundEntry[] => {
+    const row = sqlite
+      .prepare(
+        "SELECT interrupted_background_json FROM workspaces WHERE id = ?"
+      )
+      .get(workspaceId) as
+      | { interrupted_background_json: string | null }
+      | undefined;
+    if (row?.interrupted_background_json == null) {
+      return [];
+    }
+    try {
+      const parsed: unknown = JSON.parse(row.interrupted_background_json);
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      return parsed.filter(
+        (entry): entry is InterruptedBackgroundEntry =>
+          typeof entry === "object" &&
+          entry !== null &&
+          typeof (entry as { title?: unknown }).title === "string" &&
+          ((entry as { reason?: unknown }).reason === "interrupted" ||
+            (entry as { reason?: unknown }).reason === "cancelled")
+      );
+    } catch {
+      return [];
+    }
+  };
+
+  const write = (
+    workspaceId: string,
+    entries: readonly InterruptedBackgroundEntry[]
+  ): void => {
+    sqlite
+      .prepare(
+        "UPDATE workspaces SET interrupted_background_json = ?, updated_at = ? WHERE id = ?"
+      )
+      .run(
+        entries.length === 0 ? null : JSON.stringify(entries),
+        nowIso(),
+        workspaceId
+      );
+  };
+
+  /** Merges new entries into the stored list (deduped by title). */
+  const merge = (
+    workspaceId: string,
+    entries: readonly InterruptedBackgroundEntry[]
+  ): void => {
+    const merged = read(workspaceId);
+    const known = new Set(merged.map((entry) => entry.title));
+    for (const entry of entries) {
+      if (entry.title.trim().length === 0 || known.has(entry.title)) {
+        continue;
+      }
+      merged.push(entry);
+      known.add(entry.title);
+      if (merged.length >= MAX_INTERRUPTED_BACKGROUND_ENTRIES) {
+        break;
+      }
+    }
+    write(workspaceId, merged);
+  };
+
+  /** Formats the concise handoff note for recorded background work. */
+  const formatNote = (
+    entries: readonly InterruptedBackgroundEntry[]
+  ): string => {
+    const titlesOf = (reason: InterruptedBackgroundEntry["reason"]): string[] =>
+      entries
+        .filter((entry) => entry.reason === reason)
+        .map((entry) => entry.title.slice(0, 120))
+        .slice(0, 6);
+    const parts: string[] = [];
+    const interrupted = titlesOf("interrupted");
+    if (interrupted.length > 0) {
+      parts.push(
+        `Background work interrupted by restart: ${interrupted.join(", ")}`
+      );
+    }
+    const cancelled = titlesOf("cancelled");
+    if (cancelled.length > 0) {
+      parts.push(`Background work cancelled: ${cancelled.join(", ")}`);
+    }
+    return parts.join("; ");
+  };
+
+  const consumeNote = (workspaceId: string): string => {
+    const entries = read(workspaceId);
+    write(workspaceId, []);
+    return formatNote(entries);
+  };
+
+  /**
+   * Phase 5 boot recovery: scans the tool_call blocks of turns that were
+   * still `streaming` at boot and records the ones the workspace's dialect
+   * classifies as background work and that never reached a terminal state.
+   */
+  const recover = (
+    crashedTurns: readonly {
+      readonly id: string;
+      readonly workspace_id: string;
+    }[]
+  ): void => {
+    if (crashedTurns.length === 0) {
+      return;
+    }
+    const blockRows = sqlite
+      .prepare(
+        `SELECT workspace_id, content_json FROM blocks
+         WHERE turn_id IN (${crashedTurns.map(() => "?").join(", ")})
+           AND kind = 'tool_call'`
+      )
+      .all(...crashedTurns.map((turn) => turn.id)) as {
+      workspace_id: string;
+      content_json: string;
+    }[];
+    const harnessIdByWorkspace = new Map<string, string | null>();
+    const entriesByWorkspace = new Map<string, InterruptedBackgroundEntry[]>();
+    for (const row of blockRows) {
+      let payload: BlockPayload;
+      try {
+        payload = JSON.parse(row.content_json) as BlockPayload;
+      } catch {
+        continue;
+      }
+      if (payload.kind !== "tool_call" || payload.status !== "pending") {
+        continue;
+      }
+      let harnessId = harnessIdByWorkspace.get(row.workspace_id);
+      if (harnessId === undefined) {
+        const workspaceRow = sqlite
+          .prepare("SELECT harness_id FROM workspaces WHERE id = ?")
+          .get(row.workspace_id) as { harness_id: string | null } | undefined;
+        harnessId = workspaceRow?.harness_id ?? null;
+        harnessIdByWorkspace.set(row.workspace_id, harnessId);
+      }
+      const dialect = dialectForHarnessId(harnessId);
+      const isBackground =
+        dialect.isBackgroundToolCall?.({
+          sessionUpdate: "tool_call_update",
+          toolCallId: payload.toolCallId,
+          title: payload.title,
+          kind: payload.toolKind,
+          toolName: payload.toolName,
+          rawInput: payload.rawInput,
+          status: payload.status,
+        }) === true;
+      if (!isBackground) {
+        continue;
+      }
+      const list = entriesByWorkspace.get(row.workspace_id) ?? [];
+      list.push({
+        title: payload.title || payload.toolCallId,
+        reason: "interrupted",
+      });
+      entriesByWorkspace.set(row.workspace_id, list);
+    }
+    for (const [workspaceId, entries] of entriesByWorkspace) {
+      merge(workspaceId, entries);
+    }
+  };
+
+  return { consumeNote, merge, read, recover };
+};
 
 /** Decodes the persisted Approve to Build gate; malformed JSON reads empty. */
 const parseApproval = (raw: string | null): MissionApprovalDto | null => {
@@ -287,11 +833,43 @@ export class HistoryStore extends Context.Service<
       readonly kind: BlockPayload["kind"];
       readonly payload: BlockPayload;
     }) => Effect.Effect<BlockWritten, HistoryError>;
+    readonly markTurnDispatched: (
+      turnId: string
+    ) => Effect.Effect<void, HistoryError>;
+    readonly getWorkspaceHarnessSession: (
+      workspaceId: string,
+      harnessId: string
+    ) => Effect.Effect<WorkspaceHarnessSessionDto | null, HistoryError>;
+    readonly recordWorkspaceHarnessSessionOpened: (input: {
+      readonly workspaceId: string;
+      readonly harnessId: string;
+      readonly harnessSessionId: string;
+      readonly handoffPending: boolean;
+    }) => Effect.Effect<void, HistoryError>;
+    readonly markWorkspaceHarnessSessionDelivered: (input: {
+      readonly workspaceId: string;
+      readonly harnessId: string;
+      readonly harnessSessionId: string;
+      readonly turnId: string;
+    }) => Effect.Effect<void, HistoryError>;
+    readonly clearWorkspaceHarnessSession: (
+      workspaceId: string,
+      harnessId: string
+    ) => Effect.Effect<void, HistoryError>;
     readonly buildHandoffSummary: (
       workspaceId: string,
       excludeTurnId: string,
-      limit?: number
+      limitOrOptions?: number | HandoffSummaryOptions
     ) => Effect.Effect<string | null, HistoryError>;
+    /**
+     * Records background tools that were still running when the workspace
+     * lost them (cancel or connection loss / restart). The next
+     * `buildHandoffSummary` appends a concise note for these and clears them.
+     */
+    readonly recordInterruptedBackgroundWork: (input: {
+      readonly workspaceId: string;
+      readonly entries: readonly InterruptedBackgroundEntry[];
+    }) => Effect.Effect<void, HistoryError>;
     readonly enqueueQueuedMessage: (input: {
       readonly workspaceId: string;
       readonly text: string;
@@ -441,11 +1019,9 @@ export class HistoryStore extends Context.Service<
               message: `failed to open database: ${String(error)}`,
             }),
         });
-        sqlite
-          .prepare(
-            "UPDATE turns SET status = 'interrupted', completed_at = ? WHERE status = 'streaming'"
-          )
-          .run(nowIso());
+        const interruptedBackground = createInterruptedBackgroundStore(sqlite);
+        const harnessSessionStore = createHarnessSessionStore(sqlite);
+        recoverCrashingTurnsAtBoot(sqlite, interruptedBackground);
         const profileStore = createProfileStore(sqlite);
 
         // Buffered streaming rows, flushed to SQLite every ~250ms and
@@ -1221,46 +1797,83 @@ export class HistoryStore extends Context.Service<
             return { blockId, seq };
           });
 
-        const formatHandoffTurn = (
-          userText: string,
-          turnBlocks: readonly BlockDto[]
-        ): string => {
-          const assistantBlocks = turnBlocks.slice(1);
-          const texts: string[] = [];
-          const tools: string[] = [];
-          for (const block of assistantBlocks) {
-            if (block.payload.kind === "text" && block.payload.text.trim()) {
-              texts.push(block.payload.text.trim());
-            } else if (
-              block.payload.kind === "tool_call" &&
-              block.payload.title
-            ) {
-              tools.push(`${block.payload.title} (${block.payload.status})`);
-            }
-          }
-          const parts = [`User: ${userText.trim()}`];
-          if (tools.length > 0) {
-            parts.push(`Tools: ${tools.slice(0, 6).join(", ")}`);
-          }
-          if (texts.length > 0) {
-            parts.push(`Assistant: ${texts.at(-1)?.slice(0, 400) ?? ""}`);
-          }
-          return parts.join("\n");
-        };
+        const markTurnDispatched = (
+          turnId: string
+        ): Effect.Effect<void, HistoryError> =>
+          runDb(() => {
+            sqlite
+              .prepare(
+                "UPDATE turns SET dispatched_at = COALESCE(dispatched_at, ?) WHERE id = ?"
+              )
+              .run(nowIso(), turnId);
+          });
+
+        const getWorkspaceHarnessSession = (
+          workspaceId: string,
+          harnessId: string
+        ): Effect.Effect<WorkspaceHarnessSessionDto | null, HistoryError> =>
+          runDb(() => harnessSessionStore.get(workspaceId, harnessId));
+
+        const recordWorkspaceHarnessSessionOpened = (input: {
+          readonly workspaceId: string;
+          readonly harnessId: string;
+          readonly harnessSessionId: string;
+          readonly handoffPending: boolean;
+        }): Effect.Effect<void, HistoryError> =>
+          runDb(() => harnessSessionStore.recordOpened(input));
+
+        const markWorkspaceHarnessSessionDelivered = (input: {
+          readonly workspaceId: string;
+          readonly harnessId: string;
+          readonly harnessSessionId: string;
+          readonly turnId: string;
+        }): Effect.Effect<void, HistoryError> =>
+          runDb(() => harnessSessionStore.markDelivered(input));
+
+        const clearWorkspaceHarnessSession = (
+          workspaceId: string,
+          harnessId: string
+        ): Effect.Effect<void, HistoryError> =>
+          runDb(() => harnessSessionStore.clear(workspaceId, harnessId));
+
+        const recordInterruptedBackgroundWork = (input: {
+          readonly workspaceId: string;
+          readonly entries: readonly InterruptedBackgroundEntry[];
+        }): Effect.Effect<void, HistoryError> =>
+          runDb(() =>
+            interruptedBackground.merge(input.workspaceId, input.entries)
+          );
 
         const buildHandoffSummary = (
           workspaceId: string,
           excludeTurnId: string,
-          limit = DEFAULT_HANDOFF_TURNS
+          limitOrOptions?: number | HandoffSummaryOptions
         ): Effect.Effect<string | null, HistoryError> =>
           Effect.gen(function* () {
+            const summaryOptions: HandoffSummaryOptions =
+              typeof limitOrOptions === "number"
+                ? { limit: limitOrOptions }
+                : (limitOrOptions ?? {});
+            const limit = summaryOptions.limit ?? DEFAULT_HANDOFF_TURNS;
+            const afterSeq = summaryOptions.afterSeq;
+            const includeBackgroundNote =
+              summaryOptions.includeBackgroundNote ?? true;
             yield* flush;
+            // Consume any recorded interrupted/cancelled background work
+            // unless explicitly omitted (e.g. secondary delta-only query).
+            const backgroundNote = includeBackgroundNote
+              ? yield* runDb(() =>
+                  interruptedBackground.consumeNote(workspaceId)
+                )
+              : "";
             const turnRows = yield* runDb(
               () =>
                 sqlite
                   .prepare(
                     `SELECT id, user_text FROM turns
                    WHERE workspace_id = ? AND id != ?
+                     ${afterSeq === undefined ? "" : "AND seq > ?"}
+                     AND NOT (status = 'cancelled' AND dispatched_at IS NULL)
                      AND EXISTS (
                        SELECT 1 FROM blocks b
                        WHERE b.turn_id = turns.id AND b.kind != 'notice'
@@ -1268,15 +1881,18 @@ export class HistoryStore extends Context.Service<
                    ORDER BY seq DESC
                    LIMIT ?`
                   )
-                  .all(workspaceId, excludeTurnId, limit) as {
+                  .all(
+                    ...(afterSeq === undefined
+                      ? [workspaceId, excludeTurnId, limit]
+                      : [workspaceId, excludeTurnId, afterSeq, limit])
+                  ) as {
                   id: string;
                   user_text: string;
                 }[]
             );
             if (turnRows.length === 0) {
-              return null;
+              return backgroundNote.length > 0 ? backgroundNote : null;
             }
-            const chronological = [...turnRows].reverse();
             const blockRows = yield* runDb(() =>
               db
                 .select()
@@ -1284,7 +1900,7 @@ export class HistoryStore extends Context.Service<
                 .where(
                   inArray(
                     blocks.turnId,
-                    chronological.map((r) => r.id)
+                    turnRows.map((r) => r.id)
                   )
                 )
                 .orderBy(asc(blocks.seq))
@@ -1296,15 +1912,16 @@ export class HistoryStore extends Context.Service<
               list.push(toBlockDto(row));
               blocksByTurn.set(row.turnId, list);
             }
-            const formatted = chronological
-              .map((row) =>
-                formatHandoffTurn(row.user_text, blocksByTurn.get(row.id) ?? [])
-              )
-              .join("\n---\n");
-            if (formatted.length <= MAX_HANDOFF_CHARS) {
-              return formatted;
-            }
-            return formatted.slice(formatted.length - MAX_HANDOFF_CHARS);
+            const formattedNewestFirst = turnRows.map((row) =>
+              formatHandoffTurn(row.user_text, blocksByTurn.get(row.id) ?? [])
+            );
+            const noteReservation =
+              backgroundNote.length > 0 ? backgroundNote.length + 5 : 0;
+            const selected = selectHandoffTurnsNewestFirst(
+              formattedNewestFirst,
+              Math.max(512, MAX_HANDOFF_CHARS - noteReservation)
+            );
+            return appendHandoffNote(selected, backgroundNote);
           });
 
         const toQueuedMessageDto = (
@@ -1819,6 +2436,12 @@ export class HistoryStore extends Context.Service<
           setWorkspaceConfigPref,
           appendSettledBlock,
           buildHandoffSummary,
+          markTurnDispatched,
+          getWorkspaceHarnessSession,
+          recordWorkspaceHarnessSessionOpened,
+          markWorkspaceHarnessSessionDelivered,
+          clearWorkspaceHarnessSession,
+          recordInterruptedBackgroundWork,
           enqueueQueuedMessage,
           listQueuedMessages,
           editQueuedMessage,

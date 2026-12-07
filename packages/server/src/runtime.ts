@@ -47,7 +47,61 @@ export interface RuntimeOptions {
   readonly worktreesRoot?: string | undefined;
   /** Graceful-cancel unwind timeout; defaults to ~3s per spec. */
   readonly cancelUnwindTimeoutMs?: number | undefined;
+  /**
+   * Idle TTL (ms) for evicting a live ACP subprocess whose harness supports
+   * native restore; defaults to `2 * 60 * 1000`.
+   */
+  readonly idleTimeoutMs?: number | undefined;
+  /**
+   * Idle TTL (ms) for harnesses without native restore; defaults to
+   * `30 * 60 * 1000`.
+   */
+  readonly noResumeIdleTimeoutMs?: number | undefined;
+  /**
+   * Max time (ms) a workspace may stay pinned by in-flight work before the
+   * idle reaper evicts it anyway; defaults to `4 * 60 * 60 * 1000`.
+   */
+  readonly maxIdlePinMs?: number | undefined;
+  /**
+   * Bound (ms) for each ACP handshake RPC (`initialize`, `session/new`,
+   * `session/resume`, `session/load`); defaults to 30s.
+   */
+  readonly startupTimeoutMs?: number | undefined;
+  /**
+   * Replay-idle gap (ms) for `session/load` restore attempts; defaults to 2s.
+   */
+  readonly sessionLoadReplayIdleGapMs?: number | undefined;
+  /**
+   * Prompt inactivity watchdog override (ms) for fast tests; defaults to the
+   * dialect's `promptInactivityTimeoutMs`.
+   */
+  readonly promptInactivityTimeoutMs?: number | undefined;
+  /**
+   * Post-settle hold safety bound (ms) override; defaults to the dialect's
+   * `postSettleHoldTimeoutMs` (30min on Antigravity).
+   */
+  readonly postSettleHoldTimeoutMs?: number | undefined;
+  /**
+   * Post-settle quiet debounce (ms) override for fast tests; defaults to
+   * 500ms.
+   */
+  readonly postSettleQuietDebounceMs?: number | undefined;
 }
+
+/** Phase 5 post-settle overrides forwarded to `ChatHub.layer`. */
+const postSettleLayerOptions = (
+  options: RuntimeOptions
+): {
+  readonly postSettleHoldTimeoutMs?: number | undefined;
+  readonly postSettleQuietDebounceMs?: number | undefined;
+} => ({
+  ...(options.postSettleHoldTimeoutMs === undefined
+    ? {}
+    : { postSettleHoldTimeoutMs: options.postSettleHoldTimeoutMs }),
+  ...(options.postSettleQuietDebounceMs === undefined
+    ? {}
+    : { postSettleQuietDebounceMs: options.postSettleQuietDebounceMs }),
+});
 
 export const startRuntime = (
   options: RuntimeOptions
@@ -94,6 +148,25 @@ export const startRuntime = (
           ...(options.cancelUnwindTimeoutMs !== undefined
             ? { cancelUnwindTimeoutMs: options.cancelUnwindTimeoutMs }
             : {}),
+          ...(options.idleTimeoutMs !== undefined
+            ? { idleTimeoutMs: options.idleTimeoutMs }
+            : {}),
+          ...(options.noResumeIdleTimeoutMs !== undefined
+            ? { noResumeIdleTimeoutMs: options.noResumeIdleTimeoutMs }
+            : {}),
+          ...(options.maxIdlePinMs !== undefined
+            ? { maxIdlePinMs: options.maxIdlePinMs }
+            : {}),
+          ...(options.startupTimeoutMs !== undefined
+            ? { startupTimeoutMs: options.startupTimeoutMs }
+            : {}),
+          ...(options.sessionLoadReplayIdleGapMs !== undefined
+            ? { sessionLoadReplayIdleGapMs: options.sessionLoadReplayIdleGapMs }
+            : {}),
+          ...(options.promptInactivityTimeoutMs !== undefined
+            ? { promptInactivityTimeoutMs: options.promptInactivityTimeoutMs }
+            : {}),
+          ...postSettleLayerOptions(options),
         })
       ),
       Layer.provideMerge(ScriptRunner.layer),

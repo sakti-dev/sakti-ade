@@ -5,11 +5,13 @@ import type { ConfigOptionDto } from "../protocol.ts";
 import { extractConfigOptions } from "./acp-config-options.ts";
 import { dialectForHarnessId, type AcpDialect } from "./acp-dialect.ts";
 import {
+  makeAcpReplayIdleTracker,
   setupAcpSession,
   type AcpMcpServer,
   type AcpSessionStarted,
 } from "./acp-session-setup.ts";
 import type { HarnessLaunchSpec } from "./launch-spec.ts";
+import { makeProcessContainment } from "./process-containment.ts";
 
 /**
  * A live ACP harness subprocess speaking newline-delimited JSON-RPC over
@@ -44,6 +46,30 @@ const PromptResultSchema = Schema.Struct({ stopReason: Schema.String });
 
 const textEncoder = new TextEncoder();
 
+/**
+ * Prompt inactivity watchdog loop: fails with `AcpConnectionError` once
+ * `timeoutMs` has passed since the last `session/update` activity, provided
+ * no permission/elicitation request (which pauses the clock) is in flight.
+ * Never succeeds; raced against the awaited prompt response.
+ */
+const promptInactivityWatchdog = (
+  timeoutMs: number,
+  readActivityAt: () => number | undefined,
+  countPendingRequests: () => number
+): Effect.Effect<never, AcpConnectionError> =>
+  Effect.gen(function* () {
+    while (true) {
+      const idleFor = Date.now() - (readActivityAt() ?? Date.now());
+      const remaining = timeoutMs - idleFor;
+      if (remaining <= 0 && countPendingRequests() === 0) {
+        return yield* new AcpConnectionError({
+          message: "prompt timed out due to inactivity",
+        });
+      }
+      yield* Effect.sleep(Math.min(Math.max(remaining, 25), 250));
+    }
+  });
+
 /** Standing instructions handed to a freshly created session. */
 export interface AcpEnsureSessionOptions {
   /**
@@ -52,6 +78,12 @@ export interface AcpEnsureSessionOptions {
    * the first prompt instead.
    */
   readonly instructions?: string | undefined;
+  /**
+   * Delta conversation context from intervening turns on another harness
+   * (Phase 7 `A -> B -> A`): framed onto the first prompt even when
+   * `setupAcpSession` reattaches (`session/load` / `session/resume`).
+   */
+  readonly reattachDeltaInstructions?: string | undefined;
 }
 
 export interface AcpConnection {
@@ -75,6 +107,11 @@ export interface AcpConnection {
     configId: string,
     value: string
   ) => Effect.Effect<ConfigOptionDto[], AcpConnectionError>;
+  /**
+   * False once the harness subprocess has exited (or its stdio pipes died):
+   * `request` fails fast instead of hanging on a dead process.
+   */
+  readonly isAlive: () => boolean;
 }
 
 const attachStderrLogger = (
@@ -114,6 +151,17 @@ export const connect = (options: {
    */
   readonly dialect?: AcpDialect | undefined;
   readonly onAttachChange?: ((attaching: boolean) => void) | undefined;
+  /**
+   * Invoked exactly once when the harness subprocess exits (or its stdio
+   * pipes terminate fatally). Idempotent: a recycled/replaced connection
+   * never re-triggers it.
+   */
+  readonly onExit?:
+    | ((info: {
+        readonly exitCode: number | null;
+        readonly message: string;
+      }) => Effect.Effect<void>)
+    | undefined;
   readonly onNotification: (
     notification: AcpNotificationFrame
   ) => Effect.Effect<void>;
@@ -121,6 +169,29 @@ export const connect = (options: {
     method: string,
     params: unknown
   ) => Effect.Effect<unknown>;
+  /**
+   * Bound (ms) for each handshake RPC (`initialize`, `session/new`,
+   * `session/resume`, `session/load`); defaults to 30s.
+   */
+  readonly startupTimeoutMs?: number | undefined;
+  /**
+   * Replay-idle gap (ms) for `session/load` restore attempts; defaults to 2s.
+   */
+  readonly sessionLoadReplayIdleGapMs?: number | undefined;
+  /**
+   * Prompt inactivity watchdog override (ms): an active `session/prompt` that
+   * goes silent for this long fails with `AcpConnectionError`. Defaults to the
+   * dialect's `promptInactivityTimeoutMs` (15min on Antigravity, off on
+   * `vibe-acp`).
+   */
+  readonly promptInactivityTimeoutMs?: number | undefined;
+  /**
+   * Invoked when a provisional (replay-idle) `session/load` response is later
+   * followed by the real one carrying `configOptions`.
+   */
+  readonly onLateConfigOptions?:
+    | ((configOptions: readonly ConfigOptionDto[]) => Effect.Effect<void>)
+    | undefined;
 }): Effect.Effect<
   AcpConnection,
   AcpConnectionError,
@@ -128,13 +199,25 @@ export const connect = (options: {
 > =>
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const proc = yield* spawner
-      .spawn(options.command)
-      .pipe(
-        Effect.catchTag("PlatformError", (error) =>
-          Effect.fail(new AcpConnectionError({ message: error.message }))
-        )
-      );
+    const connectionScope = yield* Scope.Scope;
+    // Descendant process containment: the harness runs as its own process
+    // group leader (cgroup-leased on Linux when possible), and closing this
+    // connection's scope reaps the entire tree — see process-containment.ts.
+    const containment = makeProcessContainment(options.command);
+    const proc = yield* spawner.spawn(containment.command).pipe(
+      Effect.catchTag("PlatformError", (error) =>
+        Effect.suspend(() => {
+          containment.dispose();
+          return Effect.fail(
+            new AcpConnectionError({ message: error.message })
+          );
+        })
+      )
+    );
+    containment.setPid(Number(proc.pid));
+    // Registered after the spawn's own release, so on scope close this tree
+    // teardown runs first, while the leader is still walkable in /proc.
+    yield* containment.addFinalizer(connectionScope);
 
     const stderrTail = yield* attachStderrLogger(proc.stderr);
 
@@ -144,6 +227,16 @@ export const connect = (options: {
     >();
     let nextRequestId = 1;
 
+    // `session/load` replay tracking: while a reattach is in progress, every
+    // `session/update` is replay traffic and feeds the replay-idle race.
+    const replayTracker = makeAcpReplayIdleTracker();
+    let reattaching = false;
+    // Prompt inactivity watchdog state: `lastPromptActivityAt` is reset on
+    // every `session/update` and while an `onRequest` (permission /
+    // elicitation) call is in flight the watchdog is paused.
+    let lastPromptActivityAt: number | undefined;
+    let pendingRequestCalls = 0;
+
     const failAllPending = (message: string): Effect.Effect<void> =>
       Effect.sync(() => {
         for (const [id, deferred] of pending.entries()) {
@@ -152,6 +245,28 @@ export const connect = (options: {
             deferred,
             Effect.fail(new AcpConnectionError({ message }))
           );
+        }
+      });
+
+    // Liveness is latched: once the subprocess exits (or a stdio pipe dies
+    // fatally) `alive` stays false and `onExit` fires exactly once.
+    let alive = true;
+    let exitNotified = false;
+    const markExited = (
+      exitCode: number | null,
+      message: string
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (!alive) {
+          return;
+        }
+        alive = false;
+        yield* failAllPending(message);
+        if (!exitNotified) {
+          exitNotified = true;
+          if (options.onExit !== undefined) {
+            yield* options.onExit({ exitCode, message });
+          }
         }
       });
 
@@ -171,6 +286,7 @@ export const connect = (options: {
             options.onRequest
           ) {
             const reqId = frame.id;
+            pendingRequestCalls += 1;
             yield* options.onRequest(frame.method, frame.params).pipe(
               Effect.flatMap((result) =>
                 write({ jsonrpc: "2.0", id: reqId, result })
@@ -182,9 +298,23 @@ export const connect = (options: {
                   error: { code: -32000, message: "permission handler failed" },
                 })
               ),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  pendingRequestCalls -= 1;
+                  // A permission/elicitation reply resumes agent work: the
+                  // inactivity clock restarts here.
+                  lastPromptActivityAt = Date.now();
+                })
+              ),
               Effect.forkScoped
             );
             return;
+          }
+          if (frame.method === "session/update") {
+            if (reattaching) {
+              replayTracker.noteReplayActivity();
+            }
+            lastPromptActivityAt = Date.now();
           }
           yield* options.onNotification({
             method: frame.method,
@@ -220,7 +350,7 @@ export const connect = (options: {
       .pipe(
         Effect.catchCause((cause) => {
           console.error("[acp-client] stdout failed", String(cause));
-          return failAllPending("harness stdout failed");
+          return markExited(null, "harness stdout failed");
         }),
         Effect.forkScoped
       );
@@ -230,7 +360,8 @@ export const connect = (options: {
         console.error("[acp-client] harness process exited", {
           exitCode: code,
         });
-        return failAllPending(
+        return markExited(
+          code,
           `harness process exited (code ${String(code)})${stderrTail()}`
         );
       }),
@@ -241,44 +372,80 @@ export const connect = (options: {
 
     yield* Stream.fromQueue(stdinQueue).pipe(
       Stream.run(proc.stdin),
-      Effect.catchCause(() => failAllPending("harness stdin failed")),
+      Effect.catchCause(() => markExited(null, "harness stdin failed")),
       Effect.forkScoped
     );
 
     const write = (frame: object): Effect.Effect<void, AcpConnectionError> =>
-      Queue.offer(
-        stdinQueue,
-        textEncoder.encode(`${JSON.stringify(frame)}\n`)
-      ).pipe(
-        Effect.asVoid,
-        Effect.mapError(
-          () =>
-            new AcpConnectionError({
-              message: "failed to write to harness stdin",
-            })
-        )
-      );
+      Effect.suspend(() => {
+        if (!alive) {
+          return Effect.fail(
+            new AcpConnectionError({ message: "harness process is not alive" })
+          );
+        }
+        return Queue.offer(
+          stdinQueue,
+          textEncoder.encode(`${JSON.stringify(frame)}\n`)
+        ).pipe(
+          Effect.asVoid,
+          Effect.mapError(
+            () =>
+              new AcpConnectionError({
+                message: "failed to write to harness stdin",
+              })
+          )
+        );
+      });
 
     const request = (
       method: string,
-      params: unknown
+      params: unknown,
+      inactivityTimeoutMs?: number | undefined
     ): Effect.Effect<unknown, AcpConnectionError> =>
       Effect.gen(function* () {
+        if (!alive) {
+          return yield* new AcpConnectionError({
+            message: "harness process is not alive",
+          });
+        }
         const id = nextRequestId;
         nextRequestId += 1;
         const deferred = yield* Deferred.make<unknown, AcpConnectionError>();
         pending.set(id, deferred);
         yield* write({ jsonrpc: "2.0", id, method, params });
-        return yield* Deferred.await(deferred);
+        if (inactivityTimeoutMs === undefined) {
+          return yield* Deferred.await(deferred);
+        }
+        // Prompt inactivity watchdog: while this request is active, silence
+        // (no `session/update`, no in-flight permission/elicitation call)
+        // longer than `inactivityTimeoutMs` fails the prompt so the hub can
+        // settle and recycle instead of hanging forever.
+        lastPromptActivityAt = Date.now();
+        const watchdog = promptInactivityWatchdog(
+          inactivityTimeoutMs,
+          () => lastPromptActivityAt,
+          () => pendingRequestCalls
+        );
+        // raceFirst: the watchdog *fails* the prompt on inactivity, so the
+        // first completion (success or failure) must win the race.
+        return yield* Effect.raceFirst(Deferred.await(deferred), watchdog).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              pending.delete(id);
+              lastPromptActivityAt = undefined;
+            })
+          )
+        );
       });
 
     let startedSession: AcpSessionStarted | null = null;
     const cwd = options.cwd ?? process.cwd();
     const dialect = options.dialect ?? dialectForHarnessId("vibe-acp");
-    // Standing instructions are delivered exactly once per session: through
-    // `session/new._meta` for `meta-append` dialects, or framed onto the first
-    // prompt for `first-turn-prefix` dialects.
+    // Standing context framed onto the first prompt when `session/new._meta`
+    // doesn't carry it (`vibe-acp`) or when delta turns must be re-injected
+    // into a reattached session (`A -> B -> A`).
     let pendingInstructions: string | null = null;
+    let forceInlinePrefix = false;
 
     const ensureSession = (
       sessionOptions?: AcpEnsureSessionOptions
@@ -288,7 +455,13 @@ export const connect = (options: {
           return startedSession;
         }
         const instructions = sessionOptions?.instructions?.trim() ?? "";
-        pendingInstructions = instructions.length > 0 ? instructions : null;
+        const fallbackInstructions =
+          instructions.length > 0 ? instructions : null;
+        const deltaRaw =
+          sessionOptions?.reattachDeltaInstructions?.trim() ?? "";
+        const deltaInstructions = deltaRaw.length > 0 ? deltaRaw : null;
+        pendingInstructions = fallbackInstructions;
+        forceInlinePrefix = false;
         const started = yield* setupAcpSession({
           cwd,
           savedSessionId: options.savedSessionId,
@@ -298,9 +471,9 @@ export const connect = (options: {
           ...(dialect.clientCapabilities === undefined
             ? {}
             : { clientCapabilities: dialect.clientCapabilities }),
-          ...(pendingInstructions === null
+          ...(fallbackInstructions === null
             ? {}
-            : { instructions: pendingInstructions }),
+            : { instructions: fallbackInstructions }),
           instructionsDelivery: dialect.instructionsDelivery,
           request,
           resumePreference: dialect.resumePreference,
@@ -308,14 +481,40 @@ export const connect = (options: {
             ? {}
             : { sessionLost: dialect.sessionLost }),
           errorMessage: (error) => error.message,
-          onAttachChange: options.onAttachChange,
+          ...(options.startupTimeoutMs === undefined
+            ? {}
+            : { startupTimeoutMs: options.startupTimeoutMs }),
+          ...(options.sessionLoadReplayIdleGapMs === undefined
+            ? {}
+            : {
+                sessionLoadReplayIdleGapMs: options.sessionLoadReplayIdleGapMs,
+              }),
+          timeoutError: (message) => new AcpConnectionError({ message }),
+          replayTracker,
+          loadScope: connectionScope,
+          ...(options.onLateConfigOptions === undefined
+            ? {}
+            : { onLateConfigOptions: options.onLateConfigOptions }),
+          onAttachChange: (attaching) => {
+            reattaching = attaching;
+            if (attaching) {
+              replayTracker.reset();
+            }
+            options.onAttachChange?.(attaching);
+          },
         });
         startedSession = started;
         if (started.kind !== "new") {
           // A reattached session (`session/load`/`session/resume`) already
-          // carries the conversation; framing the handoff onto its first
-          // prompt would duplicate history.
-          pendingInstructions = null;
+          // carries its own prior conversation; drop full fallback history
+          // to avoid duplication, but deliver delta turns from other
+          // harnesses (Phase 7 `A -> B -> A`).
+          if (deltaInstructions === null) {
+            pendingInstructions = null;
+          } else {
+            pendingInstructions = deltaInstructions;
+            forceInlinePrefix = true;
+          }
         }
         return started;
       });
@@ -323,18 +522,22 @@ export const connect = (options: {
     /**
      * Applies the dialect's first-turn instruction framing (once) so a fresh
      * `session/new` still receives the SQLite handoff on `vibe-acp`, where
-     * `session/new._meta` is not supported.
+     * `session/new._meta` is not supported, and reattached `A -> B -> A`
+     * sessions receive intervening delta turns.
      */
     const frameFirstTurn = (text: string): string => {
       if (
         pendingInstructions === null ||
-        dialect.instructionsDelivery !== "first-turn-prefix"
+        (dialect.instructionsDelivery !== "first-turn-prefix" &&
+          !forceInlinePrefix)
       ) {
         pendingInstructions = null;
+        forceInlinePrefix = false;
         return text;
       }
       const instructions = pendingInstructions;
       pendingInstructions = null;
+      forceInlinePrefix = false;
       return `Previous conversation context (restored after harness session reset):\n${instructions}\n\nCurrent user message:\n${text}`;
     };
 
@@ -343,10 +546,17 @@ export const connect = (options: {
     ): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
       Effect.gen(function* () {
         const session = yield* ensureSession();
-        const result = yield* request("session/prompt", {
-          sessionId: session.sessionId,
-          prompt: [{ type: "text", text: frameFirstTurn(text) }],
-        });
+        const inactivityTimeoutMs =
+          options.promptInactivityTimeoutMs ??
+          dialect.promptInactivityTimeoutMs;
+        const result = yield* request(
+          "session/prompt",
+          {
+            sessionId: session.sessionId,
+            prompt: [{ type: "text", text: frameFirstTurn(text) }],
+          },
+          inactivityTimeoutMs
+        );
         return yield* Effect.try({
           try: () =>
             Schema.decodeUnknownSync(PromptResultSchema)(
@@ -384,7 +594,13 @@ export const connect = (options: {
         return extractConfigOptions(result);
       });
 
-    return { ensureSession, prompt, cancel, setConfigOption };
+    return {
+      ensureSession,
+      prompt,
+      cancel,
+      setConfigOption,
+      isAlive: () => alive,
+    };
   });
 
 /**
