@@ -119,10 +119,25 @@ describe("harness selector and antigravity interactions", () => {
     resetNotificationQueues();
     seedActiveChatScope();
     globalThis.fetch = vi.fn(
-      async () =>
-        new Response(JSON.stringify({ harnesses: HARNESS_CATALOG }), {
+      async (input: RequestInfo | URL) => {
+        const url = String(input);
+        // A fully onboarded project keeps the docked OnboardingCard out of
+        // these chat assertions.
+        if (url.includes("/onboarding")) {
+          return new Response(
+            JSON.stringify({
+              hasAgentsMd: true,
+              hasAgentsScripts: true,
+              hasGitCommit: true,
+              scripts: [],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ harnesses: HARNESS_CATALOG }), {
           status: 200,
-        })
+        });
+      }
     ) as unknown as typeof fetch;
     setServerApiConfig({ baseUrl: "http://127.0.0.1:4000", token: "tok" });
   });
@@ -283,6 +298,80 @@ describe("harness selector and antigravity interactions", () => {
       permissionId: "perm-1",
       optionId: "accept",
       content: { engine: "sqlite", note: "because" },
+    });
+  });
+
+  it("toggles multi_select chips and submits a string array per field", async () => {
+    const mock = createMockWsClient();
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+    mock.emit(configEvent("vibe-acp", false));
+    render(() => <ChatView />);
+
+    mock.emit(
+      permissionEvent({
+        kind: "permission",
+        toolCallId: "elicitation_multi_1",
+        title: "Choose workflow skills per phase",
+        options: [
+          { optionId: "accept", label: "Submit" },
+          { optionId: "decline", label: "Decline" },
+        ],
+        question: {
+          message: "Choose workflow skills per phase",
+          fields: [
+            {
+              name: "plan",
+              label: "Plan",
+              type: "multi_select",
+              options: [
+                { value: "grill-with-docs", label: "$grill-with-docs" },
+                { value: "grilling", label: "$grilling" },
+              ],
+            },
+            {
+              name: "build",
+              label: "Build",
+              type: "multi_select",
+              options: [
+                { value: "implement", label: "$implement" },
+                { value: "tdd", label: "$tdd" },
+              ],
+            },
+          ],
+        },
+      })
+    );
+    await flush();
+
+    const grillWithDocs = screen.getByTestId("question-option-plan-grill-with-docs");
+    const implement = screen.getByTestId("question-option-build-implement");
+    const tdd = screen.getByTestId("question-option-build-tdd");
+    expect(grillWithDocs.getAttribute("aria-pressed")).toBe("false");
+    expect(grillWithDocs.className).toContain("bg-secondary");
+
+    await fireEvent.click(grillWithDocs);
+    await fireEvent.click(implement);
+    await fireEvent.click(tdd);
+    await flush();
+
+    expect(grillWithDocs.getAttribute("aria-pressed")).toBe("true");
+    expect(grillWithDocs.className).toContain("border-primary");
+    expect(implement.getAttribute("aria-pressed")).toBe("true");
+    expect(tdd.getAttribute("aria-pressed")).toBe("true");
+
+    // Toggling a selected chip off keeps the other selection in that field.
+    await fireEvent.click(tdd);
+    await flush();
+    expect(tdd.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(screen.getByTestId("question-submit"));
+    await flush();
+
+    expect(mock.sent).toContainEqual({
+      type: "permission.reply",
+      permissionId: "perm-1",
+      optionId: "accept",
+      content: { plan: ["grill-with-docs"], build: ["implement"] },
     });
   });
 

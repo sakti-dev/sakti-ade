@@ -373,6 +373,7 @@ export type MissionActionRoute =
   | "approve-build"
   | "complete-merge"
   | "mark-done"
+  | "start-onboarding"
   | "archive";
 
 export interface MissionActionResult {

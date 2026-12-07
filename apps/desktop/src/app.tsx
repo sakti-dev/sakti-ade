@@ -10,7 +10,6 @@ import {
   resumeInterruptedWorkspaces,
   switchWorkspace,
 } from "./domains/chat/stores/chat-store";
-import { OnboardingBanner } from "./domains/project/components/onboarding-banner";
 import { initializeDesktopRuntime } from "./domains/project/lib/runtime-sync";
 import { createLogger } from "./shared/lib/logger";
 import { createWsClient, type WsClient } from "./shared/lib/ws-client";
@@ -118,7 +117,6 @@ const Layout = (props: ParentProps) => {
 
 const Home = () => (
   <div class="flex h-full flex-col">
-    <OnboardingBanner />
     <div class="min-h-0 flex-1">
       <TabContent />
     </div>
