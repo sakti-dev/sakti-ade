@@ -6,10 +6,7 @@ import path from "node:path";
 import { Effect, Exit, Scope } from "effect";
 import { describe, expect, it } from "vite-plus/test";
 
-import type {
-  HarnessInstaller,
-  RegisteredProviderSpec,
-} from "../harness/harness-contracts.ts";
+import type { HarnessInstaller, RegisteredProviderSpec } from "../harness/harness-contracts.ts";
 import type {
   AcpRegistryAgentDto,
   ConfigOptionDto,
@@ -24,21 +21,15 @@ import type {
   TurnSummaryDto,
   WorkspaceRowDto,
 } from "../protocol.ts";
-import {
-  startRuntime,
-  type RuntimeHandle,
-  type RuntimeOptions,
-} from "../runtime.ts";
+import { startRuntime } from "../runtime.ts";
+import type { RuntimeHandle, RuntimeOptions } from "../runtime.ts";
 
-const HARNESS_SCRIPT_PATH = path.resolve(
-  import.meta.dirname,
-  "../harness/mock-acp-harness.ts"
-);
+const HARNESS_SCRIPT_PATH = path.resolve(import.meta.dirname, "../harness/mock-acp-harness.ts");
 
 const AUTH = { authorization: "Bearer test-token" };
 
 const git = (cwd: string, args: readonly string[]): string =>
-  execFileSync("git", [...args], { cwd, encoding: "utf8" });
+  execFileSync("git", [...args], { cwd, encoding: "utf-8" });
 
 const makeTempDir = (prefix: string): string =>
   fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -65,7 +56,7 @@ interface TestRuntime {
 const startTestRuntime = async (
   dir: string,
   label = "history",
-  harnessOptions?: RuntimeOptions["harnessOptions"]
+  harnessOptions?: RuntimeOptions["harnessOptions"],
 ): Promise<TestRuntime> => {
   const scope = Effect.runSync(Scope.make());
   const runtime = await Effect.runPromise(
@@ -74,7 +65,7 @@ const startTestRuntime = async (
       harnessScriptPath: HARNESS_SCRIPT_PATH,
       token: "test-token",
       ...(harnessOptions === undefined ? {} : { harnessOptions }),
-    }).pipe(Scope.provide(scope))
+    }).pipe(Scope.provide(scope)),
   );
   return {
     historyStore: runtime.historyStore,
@@ -86,7 +77,7 @@ const startTestRuntime = async (
 const waitFor = async (
   condition: () => boolean,
   label: string,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
 ): Promise<void> => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -99,9 +90,7 @@ const waitFor = async (
 };
 
 const openWs = async (httpUrl: string): Promise<WebSocket> => {
-  const ws = new WebSocket(
-    `${httpUrl.replace("http", "ws")}/ws?token=test-token`
-  );
+  const ws = new WebSocket(`${httpUrl.replace("http", "ws")}/ws?token=test-token`);
   await new Promise<void>((resolve, reject) => {
     ws.addEventListener("open", () => resolve(), { once: true });
     ws.addEventListener("error", () => reject(new Error("ws open failed")), {
@@ -116,7 +105,7 @@ interface EventCollector {
   readonly next: (
     predicate: (event: ServerEvent) => boolean,
     label: string,
-    timeoutMs?: number
+    timeoutMs?: number,
   ) => Promise<ServerEvent>;
 }
 
@@ -145,7 +134,7 @@ const collectEvents = (ws: WebSocket): EventCollector => {
   const next = (
     predicate: (event: ServerEvent) => boolean,
     label: string,
-    timeoutMs = 10_000
+    timeoutMs = 10_000,
   ): Promise<ServerEvent> =>
     new Promise((resolve, reject) => {
       const waiter = {
@@ -167,7 +156,7 @@ const collectEvents = (ws: WebSocket): EventCollector => {
 const jsonRequest = async <T>(
   httpUrl: string,
   route: string,
-  init?: RequestInit
+  init?: RequestInit,
 ): Promise<{ status: number; body: T | null }> => {
   const response = await fetch(`${httpUrl}${route}`, {
     ...init,
@@ -181,10 +170,7 @@ const jsonRequest = async <T>(
 };
 
 const readProfiles = async (httpUrl: string): Promise<SettingsProfilesDto> => {
-  const { body } = await jsonRequest<SettingsProfilesDto>(
-    httpUrl,
-    "/settings/profiles"
-  );
+  const { body } = await jsonRequest<SettingsProfilesDto>(httpUrl, "/settings/profiles");
   if (body === null) {
     throw new Error("no profiles body");
   }
@@ -193,7 +179,7 @@ const readProfiles = async (httpUrl: string): Promise<SettingsProfilesDto> => {
 
 const createProfile = async (
   httpUrl: string,
-  input: { name: string; roles: ProfileRoles }
+  input: { name: string; roles: ProfileRoles },
 ): Promise<ProfileDto> => {
   const { body, status } = await jsonRequest<{ profile: ProfileDto }>(
     httpUrl,
@@ -202,7 +188,7 @@ const createProfile = async (
       body: JSON.stringify(input),
       headers: { "content-type": "application/json" },
       method: "POST",
-    }
+    },
   );
   if (status !== 201 || body === null) {
     throw new Error(`create profile failed: ${status}`);
@@ -212,29 +198,23 @@ const createProfile = async (
 
 const activateProfile = async (
   httpUrl: string,
-  profileId: string
+  profileId: string,
 ): Promise<SettingsProfilesDto> => {
-  const { body } = await jsonRequest<SettingsProfilesDto>(
-    httpUrl,
-    "/settings/active-profile",
-    {
-      body: JSON.stringify({ profileId }),
-      headers: { "content-type": "application/json" },
-      method: "POST",
-    }
-  );
+  const { body } = await jsonRequest<SettingsProfilesDto>(httpUrl, "/settings/active-profile", {
+    body: JSON.stringify({ profileId }),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
   if (body === null) {
     throw new Error("no active-profile body");
   }
   return body;
 };
 
-const readHarnesses = async (
-  httpUrl: string
-): Promise<readonly HarnessAvailabilityDto[]> => {
+const readHarnesses = async (httpUrl: string): Promise<readonly HarnessAvailabilityDto[]> => {
   const { body } = await jsonRequest<{ harnesses: HarnessAvailabilityDto[] }>(
     httpUrl,
-    "/harnesses"
+    "/harnesses",
   );
   return body?.harnesses ?? [];
 };
@@ -242,7 +222,7 @@ const readHarnesses = async (
 /** `POST /harnesses` body plus the `{ harnesses }` / `{ error }` reply. */
 const registerProvider = async (
   httpUrl: string,
-  input: Record<string, unknown>
+  input: Record<string, unknown>,
 ): Promise<{
   readonly status: number;
   readonly body: {
@@ -293,9 +273,7 @@ const makeMockInstaller = (): HarnessInstaller & {
     getManagedBinaryPath: () => null,
     getManagedStatus: managedStatus,
     getRegistryAgent: (agentId) =>
-      Effect.succeed(
-        agentId === REGISTRY_AGENT.id ? { ...REGISTRY_AGENT } : null
-      ),
+      Effect.succeed(agentId === REGISTRY_AGENT.id ? { ...REGISTRY_AGENT } : null),
     install: (spec, onProgress) =>
       Effect.sync(() => {
         installs.push(spec);
@@ -321,7 +299,7 @@ const makeMockInstaller = (): HarnessInstaller & {
             (agent) =>
               query === undefined ||
               agent.name.toLowerCase().includes(query.toLowerCase()) ||
-              agent.id.toLowerCase().includes(query.toLowerCase())
+              agent.id.toLowerCase().includes(query.toLowerCase()),
           )
           .map((agent) => ({
             ...agent,
@@ -330,7 +308,7 @@ const makeMockInstaller = (): HarnessInstaller & {
                 ? (installStates.get(agent.id) ?? agent.installState)
                 : agent.installState,
             registered: registeredIds?.has(agent.id) ?? false,
-          }))
+          })),
       ),
     uninstall: (harnessId) =>
       Effect.sync(() => {
@@ -351,12 +329,12 @@ const makeMockInstaller = (): HarnessInstaller & {
 
 const discoverHarness = async (
   httpUrl: string,
-  harnessId: string
+  harnessId: string,
 ): Promise<readonly ConfigOptionDto[]> => {
   const { body } = await jsonRequest<{ configOptions: ConfigOptionDto[] }>(
     httpUrl,
     `/harnesses/${harnessId}/discover`,
-    { method: "POST" }
+    { method: "POST" },
   );
   return body?.configOptions ?? [];
 };
@@ -364,7 +342,7 @@ const discoverHarness = async (
 const setHarnessBinaryPath = async (
   httpUrl: string,
   harnessId: string,
-  binaryPath: string | null
+  binaryPath: string | null,
 ): Promise<readonly HarnessAvailabilityDto[]> => {
   const { body } = await jsonRequest<{ harnesses: HarnessAvailabilityDto[] }>(
     httpUrl,
@@ -373,24 +351,20 @@ const setHarnessBinaryPath = async (
       body: JSON.stringify({ binaryPath }),
       headers: { "content-type": "application/json" },
       method: "PUT",
-    }
+    },
   );
   return body?.harnesses ?? [];
 };
 
 const registerProject = async (
   httpUrl: string,
-  rootPath: string
+  rootPath: string,
 ): Promise<ProjectWithWorkspacesDto> => {
-  const { body } = await jsonRequest<{ project: ProjectWithWorkspacesDto }>(
-    httpUrl,
-    "/projects",
-    {
-      body: JSON.stringify({ rootPath }),
-      headers: { "content-type": "application/json" },
-      method: "POST",
-    }
-  );
+  const { body } = await jsonRequest<{ project: ProjectWithWorkspacesDto }>(httpUrl, "/projects", {
+    body: JSON.stringify({ rootPath }),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
   if (body === null) {
     throw new Error("no project body");
   }
@@ -399,7 +373,7 @@ const registerProject = async (
 
 const readProject = async (
   httpUrl: string,
-  projectId: string
+  projectId: string,
 ): Promise<ProjectWithWorkspacesDto> => {
   const { body } = await jsonRequest<{
     projects: ProjectWithWorkspacesDto[];
@@ -414,23 +388,20 @@ const readProject = async (
 const postMissionAction = async (
   httpUrl: string,
   workspaceId: string,
-  route: string
+  route: string,
 ): Promise<{ status: number; body: unknown }> => {
   const { body, status } = await jsonRequest<unknown>(
     httpUrl,
     `/workspaces/${encodeURIComponent(workspaceId)}/${route}`,
-    { method: "POST" }
+    { method: "POST" },
   );
   return { body, status };
 };
 
-const readWorkspaceRow = async (
-  httpUrl: string,
-  workspaceId: string
-): Promise<WorkspaceRowDto> => {
+const readWorkspaceRow = async (httpUrl: string, workspaceId: string): Promise<WorkspaceRowDto> => {
   const { body } = await jsonRequest<{ mission: WorkspaceRowDto }>(
     httpUrl,
-    `/workspaces/${encodeURIComponent(workspaceId)}/mission`
+    `/workspaces/${encodeURIComponent(workspaceId)}/mission`,
   );
   if (body === null) {
     throw new Error(`no workspace row for ${workspaceId}`);
@@ -440,11 +411,11 @@ const readWorkspaceRow = async (
 
 const readTurns = async (
   httpUrl: string,
-  workspaceId: string
+  workspaceId: string,
 ): Promise<readonly TurnSummaryDto[]> => {
   const { body } = await jsonRequest<{ turns: TurnSummaryDto[] }>(
     httpUrl,
-    `/workspaces/${encodeURIComponent(workspaceId)}/turns`
+    `/workspaces/${encodeURIComponent(workspaceId)}/turns`,
   );
   return body?.turns ?? [];
 };
@@ -453,7 +424,7 @@ const waitForLatestTurnSettled = async (
   httpUrl: string,
   workspaceId: string,
   label: string,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
 ): Promise<TurnSummaryDto> => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -471,7 +442,7 @@ const waitForMission = async (
   workspaceId: string,
   predicate: (mission: WorkspaceRowDto) => boolean,
   label: string,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
 ): Promise<WorkspaceRowDto> => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -495,7 +466,7 @@ const mcpCall = async (
   httpUrl: string,
   workspaceId: string,
   name: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
 ): Promise<{ isError: boolean; text: string }> => {
   const response = await fetch(`${httpUrl}/mcp`, {
     body: JSON.stringify({
@@ -519,12 +490,9 @@ const mcpCall = async (
   };
 };
 
-const findMission = (
-  project: ProjectWithWorkspacesDto,
-  name: string
-): WorkspaceRowDto => {
+const findMission = (project: ProjectWithWorkspacesDto, name: string): WorkspaceRowDto => {
   const mission = project.workspaces.find(
-    (workspace) => workspace.kind === "mission" && workspace.name === name
+    (workspace) => workspace.kind === "mission" && workspace.name === name,
   );
   if (mission === undefined) {
     throw new Error(`mission ${name} not found`);
@@ -532,10 +500,7 @@ const findMission = (
   return mission;
 };
 
-const seedPlanWorkspace = async (
-  runtime: TestRuntime,
-  workspaceId: string
-): Promise<void> => {
+const seedPlanWorkspace = async (runtime: TestRuntime, workspaceId: string): Promise<void> => {
   await Effect.runPromise(
     runtime.historyStore.seedWorkspace({
       projectId: `project-${workspaceId}`,
@@ -544,7 +509,7 @@ const seedPlanWorkspace = async (
       workspaceId,
       workspaceKind: "plan",
       workspaceName: "Plan",
-    })
+    }),
   );
 };
 
@@ -569,12 +534,10 @@ const profileRoles = (input: {
       : { harnessId: input.specify, modelId: null, thinkingLevel: null },
 });
 
-const configs = (
-  collector: EventCollector
-): Extract<ServerEvent, { type: "workspace.config" }>[] =>
+const configs = (collector: EventCollector): Extract<ServerEvent, { type: "workspace.config" }>[] =>
   collector.events.filter(
     (event): event is Extract<ServerEvent, { type: "workspace.config" }> =>
-      event.type === "workspace.config"
+      event.type === "workspace.config",
   );
 
 describe("Profiles CRUD over HTTP", () => {
@@ -589,9 +552,7 @@ describe("Profiles CRUD over HTTP", () => {
         "deep",
         "fast",
       ]);
-      expect(
-        initial.profiles.every((profile) => profile.isBuiltin)
-      ).toBeTruthy();
+      expect(initial.profiles.every((profile) => profile.isBuiltin)).toBeTruthy();
 
       // Seeds reference real harness ids and `null` model/thinking, never a
       // fake display label; an unset `specify` inherits `plan`.
@@ -639,7 +600,7 @@ describe("Profiles CRUD over HTTP", () => {
           }),
           headers: { "content-type": "application/json" },
           method: "PUT",
-        }
+        },
       );
       expect(updated.status).toBe(200);
       expect(updated.body?.profile.name).toBe("Ship Faster");
@@ -653,16 +614,12 @@ describe("Profiles CRUD over HTTP", () => {
       // Activate, then delete: the active pointer falls back to a built-in.
       const activated = await activateProfile(runtime.httpUrl, created.id);
       expect(activated.activeProfileId).toBe("ship-it");
-      const persisted = await Effect.runPromise(
-        runtime.historyStore.getActiveProfile()
-      );
+      const persisted = await Effect.runPromise(runtime.historyStore.getActiveProfile());
       expect(persisted?.id).toBe("ship-it");
 
-      const deleted = await jsonRequest(
-        runtime.httpUrl,
-        `/settings/profiles/${created.id}`,
-        { method: "DELETE" }
-      );
+      const deleted = await jsonRequest(runtime.httpUrl, `/settings/profiles/${created.id}`, {
+        method: "DELETE",
+      });
       expect(deleted.status).toBe(204);
       const after = await readProfiles(runtime.httpUrl);
       expect(after.profiles.map((profile) => profile.id)).toStrictEqual([
@@ -672,11 +629,9 @@ describe("Profiles CRUD over HTTP", () => {
       ]);
       expect(after.activeProfileId).toBe("balanced");
 
-      const unknown = await jsonRequest(
-        runtime.httpUrl,
-        "/settings/profiles/nope",
-        { method: "DELETE" }
-      );
+      const unknown = await jsonRequest(runtime.httpUrl, "/settings/profiles/nope", {
+        method: "DELETE",
+      });
       expect(unknown.status).toBe(404);
       const badActivation = await jsonRequest<unknown>(
         runtime.httpUrl,
@@ -685,7 +640,7 @@ describe("Profiles CRUD over HTTP", () => {
           body: JSON.stringify({ profileId: "nope" }),
           headers: { "content-type": "application/json" },
           method: "POST",
-        }
+        },
       );
       expect(badActivation.status).toBe(404);
     } finally {
@@ -701,54 +656,35 @@ describe("Harness model catalogs", () => {
     const runtime = await startTestRuntime(dir, "discover");
     try {
       const before = await readHarnesses(runtime.httpUrl);
-      expect(before.map((entry) => entry.id)).toStrictEqual([
-        "vibe-acp",
-        "antigravity",
-      ]);
+      expect(before.map((entry) => entry.id)).toStrictEqual(["vibe-acp", "antigravity"]);
       expect(before[0]?.configOptions).toStrictEqual([]);
       expect(before[0]?.binaryPathOverride).toBeNull();
 
       // Refresh Models: initialize + ephemeral session/new in a scratch dir.
       const discovered = await discoverHarness(runtime.httpUrl, "vibe-acp");
-      expect(discovered.map((option) => option.id)).toStrictEqual([
-        "model",
-        "thinking",
-        "mode",
-      ]);
+      expect(discovered.map((option) => option.id)).toStrictEqual(["model", "thinking", "mode"]);
       expect(
-        discovered
-          .find((option) => option.id === "model")
-          ?.options.map((choice) => choice.value)
+        discovered.find((option) => option.id === "model")?.options.map((choice) => choice.value),
       ).toStrictEqual(["mistral-large", "mistral-small"]);
 
       const cached = await readHarnesses(runtime.httpUrl);
       expect(
-        cached
-          .find((entry) => entry.id === "vibe-acp")
-          ?.configOptions.map((option) => option.id)
+        cached.find((entry) => entry.id === "vibe-acp")?.configOptions.map((option) => option.id),
       ).toStrictEqual(["model", "thinking", "mode"]);
       // The other harness keeps its empty placeholder catalog.
-      expect(
-        cached.find((entry) => entry.id === "antigravity")?.configOptions
-      ).toStrictEqual([]);
+      expect(cached.find((entry) => entry.id === "antigravity")?.configOptions).toStrictEqual([]);
 
       // Binary path overrides persist and re-resolve cleanly.
       const overridden = await setHarnessBinaryPath(
         runtime.httpUrl,
         "vibe-acp",
-        HARNESS_SCRIPT_PATH
+        HARNESS_SCRIPT_PATH,
       );
-      expect(
-        overridden.find((entry) => entry.id === "vibe-acp")?.binaryPathOverride
-      ).toBe(HARNESS_SCRIPT_PATH);
-      const cleared = await setHarnessBinaryPath(
-        runtime.httpUrl,
-        "vibe-acp",
-        null
+      expect(overridden.find((entry) => entry.id === "vibe-acp")?.binaryPathOverride).toBe(
+        HARNESS_SCRIPT_PATH,
       );
-      expect(
-        cleared.find((entry) => entry.id === "vibe-acp")?.binaryPathOverride
-      ).toBeNull();
+      const cleared = await setHarnessBinaryPath(runtime.httpUrl, "vibe-acp", null);
+      expect(cleared.find((entry) => entry.id === "vibe-acp")?.binaryPathOverride).toBeNull();
     } finally {
       await runtime.stop();
       fs.rmSync(dir, { force: true, recursive: true });
@@ -763,26 +699,15 @@ describe("Harness model catalogs", () => {
     const ws = await openWs(runtime.httpUrl);
     const collector = collectEvents(ws);
     try {
-      expect(
-        (await readHarnesses(runtime.httpUrl))[0]?.configOptions
-      ).toStrictEqual([]);
-      const ended = collector.next(
-        (event) => event.type === "turn.end",
-        "first turn"
-      );
-      ws.send(
-        JSON.stringify({ text: "hello", type: "chat.send", workspaceId })
-      );
+      expect((await readHarnesses(runtime.httpUrl))[0]?.configOptions).toStrictEqual([]);
+      const ended = collector.next((event) => event.type === "turn.end", "first turn");
+      ws.send(JSON.stringify({ text: "hello", type: "chat.send", workspaceId }));
       await ended;
 
       const catalog = (await readHarnesses(runtime.httpUrl)).find(
-        (entry) => entry.id === "vibe-acp"
+        (entry) => entry.id === "vibe-acp",
       )?.configOptions;
-      expect(catalog?.map((option) => option.id)).toStrictEqual([
-        "model",
-        "thinking",
-        "mode",
-      ]);
+      expect(catalog?.map((option) => option.id)).toStrictEqual(["model", "thinking", "mode"]);
     } finally {
       ws.close();
       await runtime.stop();
@@ -809,48 +734,34 @@ describe("Workspace precedence vs the active Profile", () => {
           type: "workspace.setConfig",
           value: "mistral-small",
           workspaceId,
-        })
+        }),
       );
       await waitFor(
-        () =>
-          configs(collector).some(
-            (event) => event.selected.modelId === "mistral-small"
-          ),
-        "model override replay"
+        () => configs(collector).some((event) => event.selected.modelId === "mistral-small"),
+        "model override replay",
       );
       expect(
-        configs(collector).find(
-          (event) => event.selected.modelId === "mistral-small"
-        )?.overridesProfile
+        configs(collector).find((event) => event.selected.modelId === "mistral-small")
+          ?.overridesProfile,
       ).toBe(true);
-      expect(
-        (await readWorkspaceRow(runtime.httpUrl, workspaceId)).overridesProfile
-      ).toBe(true);
+      expect((await readWorkspaceRow(runtime.httpUrl, workspaceId)).overridesProfile).toBe(true);
 
       // Back to the Profile default: Fast's `plan` role is Antigravity.
-      ws.send(
-        JSON.stringify({ type: "workspace.resetToProfile", workspaceId })
-      );
+      ws.send(JSON.stringify({ type: "workspace.resetToProfile", workspaceId }));
       await waitFor(
         () =>
           configs(collector).some(
-            (event) =>
-              event.overridesProfile === false &&
-              event.harnessId === "antigravity"
+            (event) => event.overridesProfile === false && event.harnessId === "antigravity",
           ),
-        "reset to profile default"
+        "reset to profile default",
       );
       const session = await Effect.runPromise(
-        runtime.historyStore.getWorkspaceSession(workspaceId)
+        runtime.historyStore.getWorkspaceSession(workspaceId),
       );
       expect(session?.harnessId).toBe("antigravity");
       expect(session?.harnessSessionId).toBeNull();
-      expect(
-        (await readWorkspaceRow(runtime.httpUrl, workspaceId)).overridesProfile
-      ).toBe(false);
-      const prefs = await Effect.runPromise(
-        runtime.historyStore.getWorkspaceConfig(workspaceId)
-      );
+      expect((await readWorkspaceRow(runtime.httpUrl, workspaceId)).overridesProfile).toBe(false);
+      const prefs = await Effect.runPromise(runtime.historyStore.getWorkspaceConfig(workspaceId));
       expect(prefs?.modelId).toBeNull();
       expect(prefs?.thinkingLevel).toBeNull();
     } finally {
@@ -880,39 +791,24 @@ describe("Workspace precedence vs the active Profile", () => {
       const planId = `${project.id}:plan`;
 
       // New Plan workspace inherits the active Profile's `plan` role.
-      const planSession = await Effect.runPromise(
-        runtime.historyStore.getWorkspaceSession(planId)
-      );
+      const planSession = await Effect.runPromise(runtime.historyStore.getWorkspaceSession(planId));
       expect(planSession?.harnessId).toBe("antigravity");
 
       // Mission without `harnessId` follows the `specify` role.
-      const createdMission = await mcpCall(
-        runtime.httpUrl,
-        planId,
-        "create_mission",
-        {
-          goal: "Spec on Antigravity",
-          name: "Spec Mission",
-        }
-      );
+      const createdMission = await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Spec on Antigravity",
+        name: "Spec Mission",
+      });
       expect(createdMission.isError, createdMission.text).toBe(false);
-      const specified = findMission(
-        await readProject(runtime.httpUrl, project.id),
-        "Spec Mission"
-      );
+      const approvedSpec = await postMissionAction(runtime.httpUrl, planId, "approve-mission");
+      expect(approvedSpec.status).toBe(200);
+      const specified = findMission(await readProject(runtime.httpUrl, project.id), "Spec Mission");
       expect(specified.overridesProfile).toBe(false);
       expect(
-        (
-          await Effect.runPromise(
-            runtime.historyStore.getWorkspaceSession(specified.id)
-          )
-        )?.harnessId
+        (await Effect.runPromise(runtime.historyStore.getWorkspaceSession(specified.id)))
+          ?.harnessId,
       ).toBe("antigravity");
-      await waitForLatestTurnSettled(
-        runtime.httpUrl,
-        specified.id,
-        "specify turn"
-      );
+      await waitForLatestTurnSettled(runtime.httpUrl, specified.id, "specify turn");
 
       // An explicit harness pins the Mission (`overridesProfile`).
       await mcpCall(runtime.httpUrl, planId, "create_mission", {
@@ -920,23 +816,14 @@ describe("Workspace precedence vs the active Profile", () => {
         harnessId: "vibe-acp",
         name: "Pinned Mission",
       });
-      const pinned = findMission(
-        await readProject(runtime.httpUrl, project.id),
-        "Pinned Mission"
-      );
+      const approvedPinned = await postMissionAction(runtime.httpUrl, planId, "approve-mission");
+      expect(approvedPinned.status).toBe(200);
+      const pinned = findMission(await readProject(runtime.httpUrl, project.id), "Pinned Mission");
       expect(pinned.overridesProfile).toBe(true);
       expect(
-        (
-          await Effect.runPromise(
-            runtime.historyStore.getWorkspaceSession(pinned.id)
-          )
-        )?.harnessId
+        (await Effect.runPromise(runtime.historyStore.getWorkspaceSession(pinned.id)))?.harnessId,
       ).toBe("vibe-acp");
-      await waitForLatestTurnSettled(
-        runtime.httpUrl,
-        pinned.id,
-        "pinned specify turn"
-      );
+      await waitForLatestTurnSettled(runtime.httpUrl, pinned.id, "pinned specify turn");
     } finally {
       await runtime.stop();
       fs.rmSync(dir, { force: true, recursive: true });
@@ -948,9 +835,7 @@ describe("Workspace precedence vs the active Profile", () => {
 const turnText = (turns: readonly TurnSummaryDto[]): string =>
   turns
     .flatMap((turn) =>
-      turn.blocks.map((block) =>
-        block.payload.kind === "text" ? block.payload.text : ""
-      )
+      turn.blocks.map((block) => (block.payload.kind === "text" ? block.payload.text : "")),
     )
     .join("\n");
 
@@ -959,7 +844,7 @@ const openMission = async (
   runtime: TestRuntime,
   dir: string,
   name: string,
-  goal: string
+  goal: string,
 ): Promise<{ missionId: string; projectId: string; planId: string }> => {
   const root = makeProjectRepo(dir);
   const project = await registerProject(runtime.httpUrl, root);
@@ -969,10 +854,9 @@ const openMission = async (
     name,
   });
   expect(created.isError, created.text).toBe(false);
-  const mission = findMission(
-    await readProject(runtime.httpUrl, project.id),
-    name
-  );
+  const approved = await postMissionAction(runtime.httpUrl, planId, "approve-mission");
+  expect(approved.status).toBe(200);
+  const mission = findMission(await readProject(runtime.httpUrl, project.id), name);
   await waitForLatestTurnSettled(runtime.httpUrl, mission.id, "specify turn");
   return { missionId: mission.id, planId, projectId: project.id };
 };
@@ -980,20 +864,14 @@ const openMission = async (
 const gateAndApprove = async (
   runtime: TestRuntime,
   missionId: string,
-  specSummary: string
+  specSummary: string,
 ): Promise<number> => {
-  const toBuild = await mcpCall(
-    runtime.httpUrl,
-    missionId,
-    "transition_mission",
-    { specSummary, to: "build" }
-  );
+  const toBuild = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+    specSummary,
+    to: "build",
+  });
   expect(toBuild.isError, toBuild.text).toBe(false);
-  const approved = await postMissionAction(
-    runtime.httpUrl,
-    missionId,
-    "approve-build"
-  );
+  const approved = await postMissionAction(runtime.httpUrl, missionId, "approve-build");
   return approved.status;
 };
 
@@ -1021,7 +899,7 @@ describe("Approve to Build role handoff", () => {
         runtime,
         dir,
         "Live Build",
-        "count-prompts live model switch"
+        "count-prompts live model switch",
       );
 
       // The build role's model lands through ACP, not a fresh subprocess:
@@ -1032,15 +910,11 @@ describe("Approve to Build role handoff", () => {
           event.type === "workspace.config" &&
           event.workspaceId === missionId &&
           event.selected.modelId === "mistral-small",
-        "build role model applied"
+        "build role model applied",
       );
-      expect(
-        await gateAndApprove(
-          runtime,
-          missionId,
-          "Live model switch. count-prompts"
-        )
-      ).toBe(200);
+      expect(await gateAndApprove(runtime, missionId, "Live model switch. count-prompts")).toBe(
+        200,
+      );
       await buildConfig;
 
       const lastConfig = configs(collector)
@@ -1050,24 +924,14 @@ describe("Approve to Build role handoff", () => {
       expect(lastConfig?.selected.thinkingLevel).toBe("high");
       expect(lastConfig?.overridesProfile).toBe(false);
 
-      const prefs = await Effect.runPromise(
-        runtime.historyStore.getWorkspaceConfig(missionId)
-      );
+      const prefs = await Effect.runPromise(runtime.historyStore.getWorkspaceConfig(missionId));
       expect(prefs?.modelId).toBe("mistral-small");
       expect(prefs?.thinkingLevel).toBe("high");
       expect(
-        (
-          await Effect.runPromise(
-            runtime.historyStore.getWorkspaceSession(missionId)
-          )
-        )?.harnessId
+        (await Effect.runPromise(runtime.historyStore.getWorkspaceSession(missionId)))?.harnessId,
       ).toBe("vibe-acp");
 
-      const buildTurn = await waitForLatestTurnSettled(
-        runtime.httpUrl,
-        missionId,
-        "build turn"
-      );
+      const buildTurn = await waitForLatestTurnSettled(runtime.httpUrl, missionId, "build turn");
       const text = turnText(await readTurns(runtime.httpUrl, missionId));
       expect(buildTurn.userText).toContain("Live model switch.");
       expect(text).toContain("count-2");
@@ -1099,51 +963,35 @@ describe("Approve to Build role handoff", () => {
         runtime,
         dir,
         "Cross Handoff",
-        "count-prompts cross-harness handoff"
+        "count-prompts cross-harness handoff",
       );
       expect(
-        (
-          await Effect.runPromise(
-            runtime.historyStore.getWorkspaceSession(missionId)
-          )
-        )?.harnessId
+        (await Effect.runPromise(runtime.historyStore.getWorkspaceSession(missionId)))?.harnessId,
       ).toBe("vibe-acp");
 
-      expect(
-        await gateAndApprove(
-          runtime,
-          missionId,
-          "Cross harness handoff. count-prompts"
-        )
-      ).toBe(200);
+      expect(await gateAndApprove(runtime, missionId, "Cross harness handoff. count-prompts")).toBe(
+        200,
+      );
       await waitFor(
         () =>
           configs(collector).some(
-            (event) =>
-              event.workspaceId === missionId &&
-              event.harnessId === "antigravity"
+            (event) => event.workspaceId === missionId && event.harnessId === "antigravity",
           ),
-        "build harness config"
+        "build harness config",
       );
 
-      const session = await Effect.runPromise(
-        runtime.historyStore.getWorkspaceSession(missionId)
-      );
+      const session = await Effect.runPromise(runtime.historyStore.getWorkspaceSession(missionId));
       expect(session?.harnessId).toBe("antigravity");
 
       const buildTurn = await waitForLatestTurnSettled(
         runtime.httpUrl,
         missionId,
-        "cross harness build turn"
+        "cross harness build turn",
       );
       expect(buildTurn.userText).toContain("Cross harness handoff.");
       // Fresh subprocess for the build role: the prompt counter restarts.
-      expect(turnText(await readTurns(runtime.httpUrl, missionId))).toContain(
-        "count-1"
-      );
-      expect(
-        (await readWorkspaceRow(runtime.httpUrl, missionId)).overridesProfile
-      ).toBe(false);
+      expect(turnText(await readTurns(runtime.httpUrl, missionId))).toContain("count-1");
+      expect((await readWorkspaceRow(runtime.httpUrl, missionId)).overridesProfile).toBe(false);
     } finally {
       ws.close();
       await runtime.stop();
@@ -1168,47 +1016,29 @@ describe("Adversarial Review role", () => {
       });
       await activateProfile(runtime.httpUrl, profile.id);
 
-      const { missionId } = await openMission(
-        runtime,
-        dir,
-        "Review Role",
-        "review on antigravity"
-      );
-      expect(
-        await gateAndApprove(runtime, missionId, "mock_review:pass Ship it.")
-      ).toBe(200);
+      const { missionId } = await openMission(runtime, dir, "Review Role", "review on antigravity");
+      expect(await gateAndApprove(runtime, missionId, "mock_review:pass Ship it.")).toBe(200);
       await waitForLatestTurnSettled(runtime.httpUrl, missionId, "build turn");
 
-      const toReview = await mcpCall(
-        runtime.httpUrl,
-        missionId,
-        "transition_mission",
-        { to: "review" }
-      );
+      const toReview = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        to: "review",
+      });
       expect(toReview.isError, toReview.text).toBe(false);
 
       await waitForMission(
         runtime.httpUrl,
         missionId,
         (mission) => mission.phase === "review",
-        "review phase"
+        "review phase",
       );
       expect(
-        (
-          await Effect.runPromise(
-            runtime.historyStore.getWorkspaceSession(missionId)
-          )
-        )?.harnessId
+        (await Effect.runPromise(runtime.historyStore.getWorkspaceSession(missionId)))?.harnessId,
       ).toBe("antigravity");
-      const reviewTurn = await waitForLatestTurnSettled(
-        runtime.httpUrl,
-        missionId,
-        "review turn"
-      );
+      const reviewTurn = await waitForLatestTurnSettled(runtime.httpUrl, missionId, "review turn");
       expect(reviewTurn.userText).toContain("Adversarial Review agent");
       // Fresh, zero-history session (recycled subprocess resets the counter).
       expect(turnText(await readTurns(runtime.httpUrl, missionId))).toContain(
-        "SESSION_PROMPT_COUNT:1"
+        "SESSION_PROMPT_COUNT:1",
       );
     } finally {
       await runtime.stop();
@@ -1224,31 +1054,24 @@ describe("CORS preflight for settings and workspace mutations", () => {
     try {
       await Promise.all(
         ["PUT", "DELETE"].map(async (method) => {
-          const preflight = await fetch(
-            `${runtime.httpUrl}/settings/profiles/balanced`,
-            {
-              headers: {
-                "access-control-request-headers": "authorization,content-type",
-                "access-control-request-method": method,
-                origin: "http://localhost:5173",
-              },
-              method: "OPTIONS",
-            }
-          );
+          const preflight = await fetch(`${runtime.httpUrl}/settings/profiles/balanced`, {
+            headers: {
+              "access-control-request-headers": "authorization,content-type",
+              "access-control-request-method": method,
+              origin: "http://localhost:5173",
+            },
+            method: "OPTIONS",
+          });
           expect(preflight.status).toBe(204);
-          const allowMethods = preflight.headers.get(
-            "access-control-allow-methods"
-          );
+          const allowMethods = preflight.headers.get("access-control-allow-methods");
           expect(allowMethods).toBeTruthy();
-          expect(
-            allowMethods?.split(",").map((entry) => entry.trim().toUpperCase())
-          ).toContain(method);
-          const allowHeaders = preflight.headers.get(
-            "access-control-allow-headers"
+          expect(allowMethods?.split(",").map((entry) => entry.trim().toUpperCase())).toContain(
+            method,
           );
+          const allowHeaders = preflight.headers.get("access-control-allow-headers");
           expect(allowHeaders?.toLowerCase()).toContain("authorization");
           expect(allowHeaders?.toLowerCase()).toContain("content-type");
-        })
+        }),
       );
     } finally {
       await runtime.stop();
@@ -1273,16 +1096,13 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
       const nullWorkspaceId = "ws-null-harness";
       await seedPlanWorkspace(runtime, nullWorkspaceId);
 
-      ws.send(
-        JSON.stringify({ type: "workspace.subscribe", workspaceId: planId })
-      );
+      ws.send(JSON.stringify({ type: "workspace.subscribe", workspaceId: planId }));
       await waitFor(
         () =>
           configs(collector).some(
-            (event) =>
-              event.workspaceId === planId && event.harnessId === "vibe-acp"
+            (event) => event.workspaceId === planId && event.harnessId === "vibe-acp",
           ),
-        "initial balanced vibe-acp config"
+        "initial balanced vibe-acp config",
       );
 
       // Update the active `balanced` Profile (`plan` + `specify` -> antigravity).
@@ -1300,7 +1120,7 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
           }),
           headers: { "content-type": "application/json" },
           method: "PUT",
-        }
+        },
       );
       expect(putRes.status).toBe(200);
 
@@ -1308,10 +1128,9 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
       await waitFor(
         () =>
           configs(collector).some(
-            (event) =>
-              event.workspaceId === planId && event.harnessId === "antigravity"
+            (event) => event.workspaceId === planId && event.harnessId === "antigravity",
           ),
-        "balanced update switches open plan workspace to antigravity"
+        "balanced update switches open plan workspace to antigravity",
       );
 
       // Subscribing to a NULL-harness workspace hydrates directly onto the
@@ -1320,16 +1139,14 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
         JSON.stringify({
           type: "workspace.subscribe",
           workspaceId: nullWorkspaceId,
-        })
+        }),
       );
       await waitFor(
         () =>
           configs(collector).some(
-            (event) =>
-              event.workspaceId === nullWorkspaceId &&
-              event.harnessId === "antigravity"
+            (event) => event.workspaceId === nullWorkspaceId && event.harnessId === "antigravity",
           ),
-        "null-harness workspace hydrates from balanced antigravity role"
+        "null-harness workspace hydrates from balanced antigravity role",
       );
 
       // Pin `nullWorkspaceId` manually to `vibe-acp`, then switch active
@@ -1339,7 +1156,7 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
           harnessId: "vibe-acp",
           type: "workspace.setHarness",
           workspaceId: nullWorkspaceId,
-        })
+        }),
       );
       await waitFor(
         () =>
@@ -1347,9 +1164,9 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
             (event) =>
               event.workspaceId === nullWorkspaceId &&
               event.overridesProfile === true &&
-              event.harnessId === "vibe-acp"
+              event.harnessId === "vibe-acp",
           ),
-        "manual pin on nullWorkspaceId"
+        "manual pin on nullWorkspaceId",
       );
 
       // Switch active Profile to Deep (`plan: vibe-acp`): non-overridden `planId` follows!
@@ -1358,7 +1175,7 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
         () =>
           configs(collector).at(-1)?.workspaceId === planId &&
           configs(collector).at(-1)?.harnessId === "vibe-acp",
-        "activating deep switches non-overridden planId back to vibe-acp"
+        "activating deep switches non-overridden planId back to vibe-acp",
       );
 
       // Switch active Profile to Fast (`plan: antigravity`): `planId` follows, pinned stays pinned.
@@ -1371,17 +1188,14 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
               event.harnessId === "antigravity" &&
               configs(collector).indexOf(event) >
                 configs(collector).findIndex(
-                  (e) => e.workspaceId === planId && e.harnessId === "vibe-acp"
-                )
+                  (e) => e.workspaceId === planId && e.harnessId === "vibe-acp",
+                ),
           ),
-        "activating fast switches planId to antigravity"
+        "activating fast switches planId to antigravity",
       );
       expect(
-        (
-          await Effect.runPromise(
-            runtime.historyStore.getWorkspaceSession(nullWorkspaceId)
-          )
-        )?.harnessId
+        (await Effect.runPromise(runtime.historyStore.getWorkspaceSession(nullWorkspaceId)))
+          ?.harnessId,
       ).toBe("vibe-acp");
     } finally {
       ws.close();
@@ -1405,13 +1219,10 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
       // Open a real Vibe session (`mock-session-1`) and set a Vibe model pref.
       ws.send(JSON.stringify({ type: "workspace.subscribe", workspaceId }));
       const turnDone = collector.next(
-        (event) =>
-          event.type === "turn.end" && event.workspaceId === workspaceId,
-        "initial vibe turn"
+        (event) => event.type === "turn.end" && event.workspaceId === workspaceId,
+        "initial vibe turn",
       );
-      ws.send(
-        JSON.stringify({ text: "hello vibe", type: "chat.send", workspaceId })
-      );
+      ws.send(JSON.stringify({ text: "hello vibe", type: "chat.send", workspaceId }));
       await turnDone;
       ws.send(
         JSON.stringify({
@@ -1419,17 +1230,14 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
           type: "workspace.setConfig",
           value: "mistral-small",
           workspaceId,
-        })
+        }),
       );
       await waitFor(
-        () =>
-          configs(collector).some(
-            (event) => event.selected.modelId === "mistral-small"
-          ),
-        "vibe model selected"
+        () => configs(collector).some((event) => event.selected.modelId === "mistral-small"),
+        "vibe model selected",
       );
       const vibeSessionBefore = await Effect.runPromise(
-        runtime.historyStore.getWorkspaceSession(workspaceId)
+        runtime.historyStore.getWorkspaceSession(workspaceId),
       );
       expect(vibeSessionBefore?.harnessSessionId).toBeTruthy();
 
@@ -1441,18 +1249,16 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
           harnessId: "antigravity",
           type: "workspace.setHarness",
           workspaceId,
-        })
+        }),
       );
       await waitFor(
         () =>
           configs(collector)
             .slice(beforeSwitchCount)
             .some(
-              (event) =>
-                event.workspaceId === workspaceId &&
-                event.harnessId === "antigravity"
+              (event) => event.workspaceId === workspaceId && event.harnessId === "antigravity",
             ),
-        "switched to antigravity"
+        "switched to antigravity",
       );
       const agyConfig = configs(collector)
         .slice(beforeSwitchCount)
@@ -1468,67 +1274,50 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
           harnessId: "vibe-acp",
           type: "workspace.setHarness",
           workspaceId,
-        })
+        }),
       );
       await waitFor(
         () =>
           configs(collector)
             .slice(beforeBackCount)
-            .some(
-              (event) =>
-                event.workspaceId === workspaceId &&
-                event.harnessId === "vibe-acp"
-            ),
-        "switched back to vibe-acp"
+            .some((event) => event.workspaceId === workspaceId && event.harnessId === "vibe-acp"),
+        "switched back to vibe-acp",
       );
       const restoredSession = await Effect.runPromise(
-        runtime.historyStore.getWorkspaceSession(workspaceId)
+        runtime.historyStore.getWorkspaceSession(workspaceId),
       );
       expect(restoredSession?.harnessId).toBe("vibe-acp");
-      expect(restoredSession?.harnessSessionId).toBe(
-        vibeSessionBefore?.harnessSessionId
-      );
+      expect(restoredSession?.harnessSessionId).toBe(vibeSessionBefore?.harnessSessionId);
       expect(
         collector.events.some(
-          (event) =>
-            event.type === "acp.update" && event.payload.kind === "notice"
-        )
+          (event) => event.type === "acp.update" && event.payload.kind === "notice",
+        ),
       ).toBe(false);
 
       // Sending a turn on vibe-acp after an idle A -> B -> A toggle does not emit a divider.
       const secondTurnDone = waitFor(
-        () =>
-          collector.events.filter((event) => event.type === "turn.end")
-            .length >= 2,
-        "second turn on vibe completes"
+        () => collector.events.filter((event) => event.type === "turn.end").length >= 2,
+        "second turn on vibe completes",
       );
-      ws.send(
-        JSON.stringify({ text: "hello again", type: "chat.send", workspaceId })
-      );
+      ws.send(JSON.stringify({ text: "hello again", type: "chat.send", workspaceId }));
       await secondTurnDone;
       expect(
         collector.events.some(
-          (event) =>
-            event.type === "acp.update" && event.payload.kind === "notice"
-        )
+          (event) => event.type === "acp.update" && event.payload.kind === "notice",
+        ),
       ).toBe(false);
 
       // Re-attach to the Profile (`resetToProfile`), update the active Profile's plan role
       // to Antigravity (no notice emitted while idle), and verify the divider splices right
       // before the next prompt.
       const beforeResetCount = configs(collector).length;
-      ws.send(
-        JSON.stringify({ type: "workspace.resetToProfile", workspaceId })
-      );
+      ws.send(JSON.stringify({ type: "workspace.resetToProfile", workspaceId }));
       await waitFor(
         () =>
           configs(collector)
             .slice(beforeResetCount)
-            .some(
-              (event) =>
-                event.workspaceId === workspaceId && !event.overridesProfile
-            ),
-        "workspace re-attached to active profile"
+            .some((event) => event.workspaceId === workspaceId && !event.overridesProfile),
+        "workspace re-attached to active profile",
       );
       const updateRes = await jsonRequest<{ profile: ProfileDto }>(
         runtime.httpUrl,
@@ -1544,38 +1333,34 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
           }),
           headers: { "content-type": "application/json" },
           method: "PUT",
-        }
+        },
       );
       expect(updateRes.status).toBe(200);
       await waitFor(
-        () => configs(collector).slice(-1)[0]?.harnessId === "antigravity",
-        "profile update switches idle plan workspace to antigravity"
+        () => configs(collector).at(-1)?.harnessId === "antigravity",
+        "profile update switches idle plan workspace to antigravity",
       );
       expect(
         collector.events.some(
-          (event) =>
-            event.type === "acp.update" && event.payload.kind === "notice"
-        )
+          (event) => event.type === "acp.update" && event.payload.kind === "notice",
+        ),
       ).toBe(false);
 
       const thirdTurnDone = waitFor(
-        () =>
-          collector.events.filter((event) => event.type === "turn.end")
-            .length >= 3,
-        "third turn on antigravity completes"
+        () => collector.events.filter((event) => event.type === "turn.end").length >= 3,
+        "third turn on antigravity completes",
       );
       ws.send(
         JSON.stringify({
           text: "after profile switch",
           type: "chat.send",
           workspaceId,
-        })
+        }),
       );
       await thirdTurnDone;
 
       const noticeEvents = collector.events.filter(
-        (event) =>
-          event.type === "acp.update" && event.payload.kind === "notice"
+        (event) => event.type === "acp.update" && event.payload.kind === "notice",
       );
       expect(noticeEvents).toHaveLength(1);
       expect(noticeEvents[0]).toMatchObject({
@@ -1612,16 +1397,13 @@ describe("Registered ACP providers", () => {
     try {
       // Migration 11 seeds the two built-ins with their launch commands.
       const before = await readHarnesses(runtime.httpUrl);
-      expect(before.map((entry) => entry.id)).toStrictEqual([
-        "vibe-acp",
-        "antigravity",
-      ]);
+      expect(before.map((entry) => entry.id)).toStrictEqual(["vibe-acp", "antigravity"]);
       const vibe = before.find((entry) => entry.id === "vibe-acp");
       expect(vibe?.source).toBe("builtin");
       expect(vibe?.verified).toBe(true);
       expect(vibe?.installable).toBe(true);
       expect(before.find((entry) => entry.id === "antigravity")?.command).toBe(
-        "agy acp --disable-telemetry"
+        "agy acp --disable-telemetry",
       );
 
       // Register a custom command-line provider.
@@ -1633,9 +1415,7 @@ describe("Registered ACP providers", () => {
         source: "custom",
       });
       expect(custom.status).toBe(200);
-      expect(
-        custom.body?.harnesses?.find((entry) => entry.id === "example-agent")
-      ).toMatchObject({
+      expect(custom.body?.harnesses?.find((entry) => entry.id === "example-agent")).toMatchObject({
         command: "example-agent --acp",
         id: "example-agent",
         installable: false,
@@ -1645,13 +1425,11 @@ describe("Registered ACP providers", () => {
       });
 
       // Persisted in SQLite and surfaced by `GET /harnesses`.
-      const stored = await Effect.runPromise(
-        runtime.historyStore.listRegisteredProviders()
-      );
+      const stored = await Effect.runPromise(runtime.historyStore.listRegisteredProviders());
       expect(stored.map((provider) => provider.id)).toContain("example-agent");
-      expect(
-        (await readHarnesses(runtime.httpUrl)).map((entry) => entry.id)
-      ).toContain("example-agent");
+      expect((await readHarnesses(runtime.httpUrl)).map((entry) => entry.id)).toContain(
+        "example-agent",
+      );
 
       // Incomplete custom registration is rejected.
       const invalid = await registerProvider(runtime.httpUrl, {
@@ -1666,31 +1444,25 @@ describe("Registered ACP providers", () => {
         harnesses: HarnessAvailabilityDto[];
       }>(runtime.httpUrl, "/harnesses/example-agent", { method: "DELETE" });
       expect(deleted.status).toBe(200);
-      const afterDelete = await Effect.runPromise(
-        runtime.historyStore.listRegisteredProviders()
+      const afterDelete = await Effect.runPromise(runtime.historyStore.listRegisteredProviders());
+      expect(afterDelete.map((provider) => provider.id)).not.toContain("example-agent");
+      expect((await readHarnesses(runtime.httpUrl)).map((entry) => entry.id)).not.toContain(
+        "example-agent",
       );
-      expect(afterDelete.map((provider) => provider.id)).not.toContain(
-        "example-agent"
-      );
-      expect(
-        (await readHarnesses(runtime.httpUrl)).map((entry) => entry.id)
-      ).not.toContain("example-agent");
 
       // Built-ins refuse deletion; unknown ids are 404.
       for (const builtin of ["vibe-acp", "antigravity"]) {
         const refused = await jsonRequest<{ error?: string }>(
           runtime.httpUrl,
           `/harnesses/${builtin}`,
-          { method: "DELETE" }
+          { method: "DELETE" },
         );
         expect(refused.status).toBe(400);
         expect(refused.body?.error).toContain("built-in");
       }
-      const unknown = await jsonRequest(
-        runtime.httpUrl,
-        "/harnesses/never-registered",
-        { method: "DELETE" }
-      );
+      const unknown = await jsonRequest(runtime.httpUrl, "/harnesses/never-registered", {
+        method: "DELETE",
+      });
       expect(unknown.status).toBe(404);
     } finally {
       await runtime.stop();
@@ -1712,7 +1484,7 @@ describe("Provider registry, managed install, and verify", () => {
       // Registry search lists the mock agent, unregistered by default.
       const search = await jsonRequest<{ agents: AcpRegistryAgentDto[] }>(
         runtime.httpUrl,
-        "/harnesses/registry?q=example"
+        "/harnesses/registry?q=example",
       );
       expect(search.body?.agents).toHaveLength(1);
       expect(search.body?.agents[0]).toMatchObject({
@@ -1722,7 +1494,7 @@ describe("Provider registry, managed install, and verify", () => {
       });
       const miss = await jsonRequest<{ agents: AcpRegistryAgentDto[] }>(
         runtime.httpUrl,
-        "/harnesses/registry?q=nothing-matches"
+        "/harnesses/registry?q=nothing-matches",
       );
       expect(miss.body?.agents).toStrictEqual([]);
 
@@ -1733,9 +1505,7 @@ describe("Provider registry, managed install, and verify", () => {
       });
       expect(registered.status).toBe(200);
       expect(
-        registered.body?.harnesses?.find(
-          (harness) => harness.id === "example-agent"
-        )
+        registered.body?.harnesses?.find((harness) => harness.id === "example-agent"),
       ).toMatchObject({
         command: "npx example-agent",
         installState: "not_installed",
@@ -1757,14 +1527,14 @@ describe("Provider registry, managed install, and verify", () => {
           event.type === "harness.install.updated" &&
           event.harnessId === "example-agent" &&
           event.installState === "installing",
-        "installing progress broadcast"
+        "installing progress broadcast",
       );
       const installedEvent = collector.next(
         (event) =>
           event.type === "harness.install.updated" &&
           event.harnessId === "example-agent" &&
           event.installState === "installed",
-        "installed broadcast"
+        "installed broadcast",
       );
       const installed = await jsonRequest<{
         harnesses: HarnessAvailabilityDto[];
@@ -1773,13 +1543,9 @@ describe("Provider registry, managed install, and verify", () => {
       });
       expect(installed.status).toBe(200);
       expect(
-        installed.body?.harnesses.find(
-          (harness) => harness.id === "example-agent"
-        )?.installState
+        installed.body?.harnesses.find((harness) => harness.id === "example-agent")?.installState,
       ).toBe("installed");
-      expect(installer.installs.map((spec) => spec.id)).toStrictEqual([
-        "example-agent",
-      ]);
+      expect(installer.installs.map((spec) => spec.id)).toStrictEqual(["example-agent"]);
       await installing;
       const finalEvent = (await installedEvent) as Extract<
         ServerEvent,
@@ -1787,9 +1553,8 @@ describe("Provider registry, managed install, and verify", () => {
       >;
       expect(finalEvent.managedVersion).toBe("1.2.3");
       expect(
-        (await readHarnesses(runtime.httpUrl)).find(
-          (harness) => harness.id === "example-agent"
-        )?.installState
+        (await readHarnesses(runtime.httpUrl)).find((harness) => harness.id === "example-agent")
+          ?.installState,
       ).toBe("installed");
 
       // Uninstall resets the managed install state.
@@ -1800,9 +1565,7 @@ describe("Provider registry, managed install, and verify", () => {
       });
       expect(uninstalled.status).toBe(200);
       expect(
-        uninstalled.body?.harnesses.find(
-          (harness) => harness.id === "example-agent"
-        )?.installState
+        uninstalled.body?.harnesses.find((harness) => harness.id === "example-agent")?.installState,
       ).toBe("not_installed");
       expect(installer.uninstalled).toStrictEqual(["example-agent"]);
 
@@ -1810,7 +1573,7 @@ describe("Provider registry, managed install, and verify", () => {
       const verified = await jsonRequest<{ result: HarnessVerifyResultDto }>(
         runtime.httpUrl,
         "/harnesses/vibe-acp/verify",
-        { method: "POST" }
+        { method: "POST" },
       );
       expect(verified.status).toBe(200);
       expect(verified.body?.result).toMatchObject({

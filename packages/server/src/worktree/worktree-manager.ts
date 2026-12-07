@@ -34,11 +34,7 @@ export const DEPENDENCY_DIR_LINKS = [
   "vendor/bundle",
 ] as const;
 
-export type WorktreeFailureReason =
-  | "not_git_repo"
-  | "no_head"
-  | "branch_taken"
-  | "git_failed";
+export type WorktreeFailureReason = "not_git_repo" | "no_head" | "branch_taken" | "git_failed";
 
 export interface CreateMissionWorktreeInput {
   readonly projectRootPath: string;
@@ -96,7 +92,7 @@ export const missionSlug = (name: string): string => {
 /** The base branch a Mission worktree branches from and merges back into. */
 export const resolveBaseBranch = (
   projectRootPath: string,
-  fallback?: string | null | undefined
+  fallback?: string | null | undefined,
 ): string => {
   if (fallback !== null && fallback !== undefined && fallback.length > 0) {
     return fallback;
@@ -130,10 +126,7 @@ const isGitIgnored = (rootPath: string, relativePath: string): boolean =>
  * Symlinks the project's present, gitignored dependency caches into the new
  * worktree so `node_modules`/`.venv`/`target` are shared without a reinstall.
  */
-const linkDependencyDirs = (
-  rootPath: string,
-  worktreePath: string
-): readonly string[] => {
+const linkDependencyDirs = (rootPath: string, worktreePath: string): readonly string[] => {
   const linked: string[] = [];
   for (const relativePath of DEPENDENCY_DIR_LINKS) {
     const source = path.join(rootPath, relativePath);
@@ -163,8 +156,7 @@ const allocateSlug = (input: {
   readonly takenSlugs: readonly string[];
 }): string | null => {
   for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt += 1) {
-    const slug =
-      attempt === 0 ? input.baseSlug : `${input.baseSlug}-${attempt + 1}`;
+    const slug = attempt === 0 ? input.baseSlug : `${input.baseSlug}-${attempt + 1}`;
     const branch = `sakti/${slug}`;
     const worktreePath = path.join(input.projectWorktreesDir, slug);
     const collides =
@@ -179,13 +171,27 @@ const allocateSlug = (input: {
   return null;
 };
 
+export type PreviewMissionWorktreeResult =
+  | {
+      readonly ok: true;
+      readonly branch: string;
+      readonly slug: string;
+      readonly worktreePath: string;
+      readonly baseBranch: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: WorktreeFailureReason;
+      readonly message: string;
+    };
+
 /**
- * Allocates `<worktreesRoot>/<projectId>/<slug>` on `sakti/<slug>` from the
- * project's current HEAD, auto-suffixing `-2`, `-3`… on any collision.
+ * Validates the project git repo/HEAD and computes the collision-free branch
+ * and worktree path without touching the filesystem.
  */
-export const createMissionWorktree = (
-  input: CreateMissionWorktreeInput
-): CreateMissionWorktreeResult => {
+export const previewMissionWorktree = (
+  input: CreateMissionWorktreeInput,
+): PreviewMissionWorktreeResult => {
   if (!isGitRepository(input.projectRootPath)) {
     return {
       message: `${input.projectRootPath} is not a git repository`,
@@ -203,7 +209,7 @@ export const createMissionWorktree = (
 
   const projectWorktreesDir = path.join(
     input.worktreesRoot,
-    input.projectId.replaceAll(/[^A-Za-z0-9._-]+/gu, "-")
+    input.projectId.replaceAll(/[^A-Za-z0-9._-]+/gu, "-"),
   );
   const slug = allocateSlug({
     baseSlug: missionSlug(input.missionName),
@@ -222,10 +228,29 @@ export const createMissionWorktree = (
 
   const branch = `sakti/${slug}`;
   const worktreePath = path.join(projectWorktreesDir, slug);
-  const baseBranch = resolveBaseBranch(
-    input.projectRootPath,
-    input.baseBranch ?? null
-  );
+  const baseBranch = resolveBaseBranch(input.projectRootPath, input.baseBranch ?? null);
+  return {
+    baseBranch,
+    branch,
+    ok: true,
+    slug,
+    worktreePath,
+  };
+};
+
+/**
+ * Allocates `<worktreesRoot>/<projectId>/<slug>` on `sakti/<slug>` from the
+ * project's current HEAD, auto-suffixing `-2`, `-3`… on any collision.
+ */
+export const createMissionWorktree = (
+  input: CreateMissionWorktreeInput,
+): CreateMissionWorktreeResult => {
+  const preview = previewMissionWorktree(input);
+  if (!preview.ok) {
+    return preview;
+  }
+
+  const projectWorktreesDir = path.dirname(preview.worktreePath);
   try {
     fs.mkdirSync(projectWorktreesDir, { recursive: true });
   } catch (error) {
@@ -240,8 +265,8 @@ export const createMissionWorktree = (
     "worktree",
     "add",
     "-b",
-    branch,
-    worktreePath,
+    preview.branch,
+    preview.worktreePath,
     "HEAD",
   ]);
   if (!added.ok) {
@@ -253,15 +278,12 @@ export const createMissionWorktree = (
   }
 
   return {
-    baseBranch,
-    branch,
-    linkedDependencyDirs: linkDependencyDirs(
-      input.projectRootPath,
-      worktreePath
-    ),
+    baseBranch: preview.baseBranch,
+    branch: preview.branch,
+    linkedDependencyDirs: linkDependencyDirs(input.projectRootPath, preview.worktreePath),
     ok: true,
-    slug,
-    worktreePath,
+    slug: preview.slug,
+    worktreePath: preview.worktreePath,
   };
 };
 
@@ -284,12 +306,7 @@ export const mergeMissionBranch = (input: {
     };
   }
 
-  const merged = runGit(input.projectRootPath, [
-    "merge",
-    "--no-ff",
-    "--no-edit",
-    input.branch,
-  ]);
+  const merged = runGit(input.projectRootPath, ["merge", "--no-ff", "--no-edit", input.branch]);
   if (merged.ok) {
     return { branch: input.branch, ok: true };
   }
@@ -299,8 +316,7 @@ export const mergeMissionBranch = (input: {
   // Mission merge (and the retry this ticket expects).
   runGit(input.projectRootPath, ["merge", "--abort"]);
   const conflicted = conflicts.length > 0;
-  const failureDetail =
-    merged.stderr.length > 0 ? merged.stderr : "git merge failed";
+  const failureDetail = merged.stderr.length > 0 ? merged.stderr : "git merge failed";
   return {
     conflicts,
     message: conflicted
@@ -320,12 +336,7 @@ export const renameMissionBranch = (input: {
   if (input.from === null || input.from === input.to) {
     return { ok: true };
   }
-  const result = runGit(input.worktreePath, [
-    "branch",
-    "-m",
-    input.from,
-    input.to,
-  ]);
+  const result = runGit(input.worktreePath, ["branch", "-m", input.from, input.to]);
   return result.ok ? { ok: true } : { message: result.stderr, ok: false };
 };
 

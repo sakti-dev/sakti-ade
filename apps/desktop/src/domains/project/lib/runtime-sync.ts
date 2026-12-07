@@ -5,20 +5,14 @@ import {
   connectContextRefresh,
   connectFilesRefresh,
 } from "~/domains/inspector/stores/inspector-store";
-import {
-  connectScriptsRuntime,
-  refreshScripts,
-} from "~/domains/tabs/stores/scripts-store";
+import { connectScriptsRuntime, refreshScripts } from "~/domains/tabs/stores/scripts-store";
 import {
   activeContextKey,
+  setMissionOrchestrationSnapshot,
   setProjectWorkspaces,
 } from "~/domains/workspace/stores/workspace-store";
 import { createLogger } from "~/shared/lib/logger";
-import {
-  createProjectRequest,
-  fetchProjects,
-  setServerApiConfig,
-} from "~/shared/lib/server-api";
+import { createProjectRequest, fetchProjects, setServerApiConfig } from "~/shared/lib/server-api";
 import type { ServerApiConfig } from "~/shared/lib/server-api";
 import type { WsClient } from "~/shared/lib/ws-client";
 
@@ -49,7 +43,7 @@ export const syncProjectsFromServer = async (): Promise<boolean> => {
 
 /** Folder-picker result → POST /projects → refresh sync. */
 export const addProjectFromFolder = async (
-  folderPath: string
+  folderPath: string,
 ): Promise<ProjectWithWorkspacesDto | null> => {
   const created = await createProjectRequest(folderPath);
   if (created === null) {
@@ -66,10 +60,7 @@ export const addProjectFromFolder = async (
  * sync, and onboarding re-checks after turns end (the agent may have just
  * onboarded the project).
  */
-export const initializeDesktopRuntime = (
-  config: ServerApiConfig,
-  wsClient: WsClient
-): void => {
+export const initializeDesktopRuntime = (config: ServerApiConfig, wsClient: WsClient): void => {
   setServerApiConfig(config);
   connectScriptsRuntime(wsClient);
   // Turn end and file-mutating tool calls invalidate the Files tree;
@@ -86,6 +77,9 @@ export const initializeDesktopRuntime = (
     // re-read `/projects` so the sidebar, archived list, and chat stay synced.
     if (event.type === "projects.changed") {
       void syncProjectsFromServer();
+    }
+    if (event.type === "mission.orchestration.updated") {
+      setMissionOrchestrationSnapshot(event.snapshot);
     }
   });
   void syncProjectsFromServer();

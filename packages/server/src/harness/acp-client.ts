@@ -30,7 +30,7 @@ export interface AcpPromptResult {
 
 export class AcpConnectionError extends Schema.TaggedError<AcpConnectionError>()(
   "AcpConnectionError",
-  { message: Schema.String, code: Schema.optional(Schema.Number) }
+  { message: Schema.String, code: Schema.optional(Schema.Number) },
 ) {}
 
 interface JsonRpcFrame {
@@ -55,7 +55,7 @@ const textEncoder = new TextEncoder();
 const promptInactivityWatchdog = (
   timeoutMs: number,
   readActivityAt: () => number | undefined,
-  countPendingRequests: () => number
+  countPendingRequests: () => number,
 ): Effect.Effect<never, AcpConnectionError> =>
   Effect.gen(function* () {
     while (true) {
@@ -70,8 +70,17 @@ const promptInactivityWatchdog = (
     }
   });
 
-/** Standing instructions handed to a freshly created session. */
+/** Standing instructions handed to a freshly created or restored session. */
 export interface AcpEnsureSessionOptions {
+  /**
+   * Role boundaries & `/mcp` tool instructions for the workspace/phase.
+   * `meta-append` dialects receive it on `session/new._meta`; `first-turn-prefix`
+   * dialects and restored (`load`/`resume`) connections frame it once before
+   * the prompt unless `suppressInlineDirective` is true.
+   */
+  readonly roleDirective?: string | undefined;
+  /** Skip inline prompt framing when the turn text itself already carries the phase brief. */
+  readonly suppressInlineDirective?: boolean | undefined;
   /**
    * Conversation context restored from SQLite. `meta-append` dialects receive
    * it on `session/new._meta`; `first-turn-prefix` dialects get it framed onto
@@ -88,11 +97,9 @@ export interface AcpEnsureSessionOptions {
 
 export interface AcpConnection {
   readonly ensureSession: (
-    options?: AcpEnsureSessionOptions
+    options?: AcpEnsureSessionOptions,
   ) => Effect.Effect<AcpSessionStarted, AcpConnectionError>;
-  readonly prompt: (
-    text: string
-  ) => Effect.Effect<AcpPromptResult, AcpConnectionError>;
+  readonly prompt: (text: string) => Effect.Effect<AcpPromptResult, AcpConnectionError>;
   /**
    * Graceful cancellation: notifies the agent via the ACP `session/cancel`
    * notification without killing the warm subprocess. The in-flight
@@ -105,7 +112,7 @@ export interface AcpConnection {
    */
   readonly setConfigOption: (
     configId: string,
-    value: string
+    value: string,
   ) => Effect.Effect<ConfigOptionDto[], AcpConnectionError>;
   /**
    * False once the harness subprocess has exited (or its stdio pipes died):
@@ -115,7 +122,7 @@ export interface AcpConnection {
 }
 
 const attachStderrLogger = (
-  stderr: ChildProcessSpawner.ChildProcessHandle["stderr"]
+  stderr: ChildProcessSpawner.ChildProcessHandle["stderr"],
 ): Effect.Effect<() => string, never, Scope.Scope> =>
   Effect.gen(function* () {
     const lines: string[] = [];
@@ -132,8 +139,8 @@ const attachStderrLogger = (
               }
               console.error("[acp-client:stderr]", line);
             }
-          })
-        )
+          }),
+        ),
       )
       .pipe(Effect.ignore, Effect.forkScoped);
     return () => (lines.length > 0 ? `: ${lines.slice(-3).join(" | ")}` : "");
@@ -162,13 +169,8 @@ export const connect = (options: {
         readonly message: string;
       }) => Effect.Effect<void>)
     | undefined;
-  readonly onNotification: (
-    notification: AcpNotificationFrame
-  ) => Effect.Effect<void>;
-  readonly onRequest?: (
-    method: string,
-    params: unknown
-  ) => Effect.Effect<unknown>;
+  readonly onNotification: (notification: AcpNotificationFrame) => Effect.Effect<void>;
+  readonly onRequest?: (method: string, params: unknown) => Effect.Effect<unknown>;
   /**
    * Bound (ms) for each handshake RPC (`initialize`, `session/new`,
    * `session/resume`, `session/load`); defaults to 30s.
@@ -208,11 +210,9 @@ export const connect = (options: {
       Effect.catchTag("PlatformError", (error) =>
         Effect.suspend(() => {
           containment.dispose();
-          return Effect.fail(
-            new AcpConnectionError({ message: error.message })
-          );
-        })
-      )
+          return Effect.fail(new AcpConnectionError({ message: error.message }));
+        }),
+      ),
     );
     containment.setPid(Number(proc.pid));
     // Registered after the spawn's own release, so on scope close this tree
@@ -221,10 +221,7 @@ export const connect = (options: {
 
     const stderrTail = yield* attachStderrLogger(proc.stderr);
 
-    const pending = new Map<
-      number,
-      Deferred.Deferred<unknown, AcpConnectionError>
-    >();
+    const pending = new Map<number, Deferred.Deferred<unknown, AcpConnectionError>>();
     let nextRequestId = 1;
 
     // `session/load` replay tracking: while a reattach is in progress, every
@@ -241,10 +238,7 @@ export const connect = (options: {
       Effect.sync(() => {
         for (const [id, deferred] of pending.entries()) {
           pending.delete(id);
-          Deferred.doneUnsafe(
-            deferred,
-            Effect.fail(new AcpConnectionError({ message }))
-          );
+          Deferred.doneUnsafe(deferred, Effect.fail(new AcpConnectionError({ message })));
         }
       });
 
@@ -252,10 +246,7 @@ export const connect = (options: {
     // fatally) `alive` stays false and `onExit` fires exactly once.
     let alive = true;
     let exitNotified = false;
-    const markExited = (
-      exitCode: number | null,
-      message: string
-    ): Effect.Effect<void> =>
+    const markExited = (exitCode: number | null, message: string): Effect.Effect<void> =>
       Effect.gen(function* () {
         if (!alive) {
           return;
@@ -270,33 +261,24 @@ export const connect = (options: {
         }
       });
 
-    const handleLine = (
-      line: string
-    ): Effect.Effect<void, AcpConnectionError, Scope.Scope> =>
+    const handleLine = (line: string): Effect.Effect<void, AcpConnectionError, Scope.Scope> =>
       Effect.gen(function* () {
         const frame = yield* Effect.try({
           try: () => JSON.parse(line) as JsonRpcFrame,
-          catch: () =>
-            new AcpConnectionError({ message: "malformed harness frame" }),
+          catch: () => new AcpConnectionError({ message: "malformed harness frame" }),
         });
         if (frame.method !== undefined) {
-          if (
-            frame.id !== undefined &&
-            frame.id !== null &&
-            options.onRequest
-          ) {
+          if (frame.id !== undefined && frame.id !== null && options.onRequest) {
             const reqId = frame.id;
             pendingRequestCalls += 1;
             yield* options.onRequest(frame.method, frame.params).pipe(
-              Effect.flatMap((result) =>
-                write({ jsonrpc: "2.0", id: reqId, result })
-              ),
+              Effect.flatMap((result) => write({ jsonrpc: "2.0", id: reqId, result })),
               Effect.catch(() =>
                 write({
                   jsonrpc: "2.0",
                   id: reqId,
                   error: { code: -32000, message: "permission handler failed" },
-                })
+                }),
               ),
               Effect.ensuring(
                 Effect.sync(() => {
@@ -304,9 +286,9 @@ export const connect = (options: {
                   // A permission/elicitation reply resumes agent work: the
                   // inactivity clock restarts here.
                   lastPromptActivityAt = Date.now();
-                })
+                }),
               ),
-              Effect.forkScoped
+              Effect.forkScoped,
             );
             return;
           }
@@ -331,9 +313,7 @@ export const connect = (options: {
           if (frame.error !== undefined) {
             Deferred.doneUnsafe(
               deferred,
-              Effect.fail(
-                new AcpConnectionError({ message: frame.error.message })
-              )
+              Effect.fail(new AcpConnectionError({ message: frame.error.message })),
             );
           } else {
             Deferred.doneUnsafe(deferred, Effect.succeed(frame.result));
@@ -342,17 +322,13 @@ export const connect = (options: {
       });
 
     yield* proc.stdout
-      .pipe(
-        Stream.decodeText(),
-        Stream.splitLines,
-        Stream.runForEach(handleLine)
-      )
+      .pipe(Stream.decodeText(), Stream.splitLines, Stream.runForEach(handleLine))
       .pipe(
         Effect.catchCause((cause) => {
           console.error("[acp-client] stdout failed", String(cause));
           return markExited(null, "harness stdout failed");
         }),
-        Effect.forkScoped
+        Effect.forkScoped,
       );
 
     yield* proc.exitCode.pipe(
@@ -360,12 +336,9 @@ export const connect = (options: {
         console.error("[acp-client] harness process exited", {
           exitCode: code,
         });
-        return markExited(
-          code,
-          `harness process exited (code ${String(code)})${stderrTail()}`
-        );
+        return markExited(code, `harness process exited (code ${String(code)})${stderrTail()}`);
       }),
-      Effect.forkScoped
+      Effect.forkScoped,
     );
 
     const stdinQueue = yield* Queue.unbounded<Uint8Array>();
@@ -373,34 +346,29 @@ export const connect = (options: {
     yield* Stream.fromQueue(stdinQueue).pipe(
       Stream.run(proc.stdin),
       Effect.catchCause(() => markExited(null, "harness stdin failed")),
-      Effect.forkScoped
+      Effect.forkScoped,
     );
 
     const write = (frame: object): Effect.Effect<void, AcpConnectionError> =>
       Effect.suspend(() => {
         if (!alive) {
-          return Effect.fail(
-            new AcpConnectionError({ message: "harness process is not alive" })
-          );
+          return Effect.fail(new AcpConnectionError({ message: "harness process is not alive" }));
         }
-        return Queue.offer(
-          stdinQueue,
-          textEncoder.encode(`${JSON.stringify(frame)}\n`)
-        ).pipe(
+        return Queue.offer(stdinQueue, textEncoder.encode(`${JSON.stringify(frame)}\n`)).pipe(
           Effect.asVoid,
           Effect.mapError(
             () =>
               new AcpConnectionError({
                 message: "failed to write to harness stdin",
-              })
-          )
+              }),
+          ),
         );
       });
 
     const request = (
       method: string,
       params: unknown,
-      inactivityTimeoutMs?: number | undefined
+      inactivityTimeoutMs?: number | undefined,
     ): Effect.Effect<unknown, AcpConnectionError> =>
       Effect.gen(function* () {
         if (!alive) {
@@ -424,7 +392,7 @@ export const connect = (options: {
         const watchdog = promptInactivityWatchdog(
           inactivityTimeoutMs,
           () => lastPromptActivityAt,
-          () => pendingRequestCalls
+          () => pendingRequestCalls,
         );
         // raceFirst: the watchdog *fails* the prompt on inactivity, so the
         // first completion (success or failure) must win the race.
@@ -433,53 +401,52 @@ export const connect = (options: {
             Effect.sync(() => {
               pending.delete(id);
               lastPromptActivityAt = undefined;
-            })
-          )
+            }),
+          ),
         );
       });
 
     let startedSession: AcpSessionStarted | null = null;
     const cwd = options.cwd ?? process.cwd();
     const dialect = options.dialect ?? dialectForHarnessId("vibe-acp");
-    // Standing context framed onto the first prompt when `session/new._meta`
-    // doesn't carry it (`vibe-acp`) or when delta turns must be re-injected
-    // into a reattached session (`A -> B -> A`).
-    let pendingInstructions: string | null = null;
+    // Standing role directive and SQLite handoff framed once per connection
+    // when `session/new._meta` doesn't carry them (`vibe-acp`) or when a
+    // saved session is restored via `session/load` / `session/resume`.
+    let pendingDirective: string | null = null;
+    let pendingHandoff: string | null = null;
     let forceInlinePrefix = false;
 
     const ensureSession = (
-      sessionOptions?: AcpEnsureSessionOptions
+      sessionOptions?: AcpEnsureSessionOptions,
     ): Effect.Effect<AcpSessionStarted, AcpConnectionError> =>
       Effect.gen(function* () {
         if (startedSession !== null) {
           return startedSession;
         }
+        const directiveRaw = sessionOptions?.roleDirective?.trim() ?? "";
+        const normalizedDirective = directiveRaw.length > 0 ? directiveRaw : null;
         const instructions = sessionOptions?.instructions?.trim() ?? "";
-        const fallbackInstructions =
-          instructions.length > 0 ? instructions : null;
-        const deltaRaw =
-          sessionOptions?.reattachDeltaInstructions?.trim() ?? "";
+        const fallbackInstructions = instructions.length > 0 ? instructions : null;
+        const deltaRaw = sessionOptions?.reattachDeltaInstructions?.trim() ?? "";
         const deltaInstructions = deltaRaw.length > 0 ? deltaRaw : null;
-        pendingInstructions = fallbackInstructions;
-        forceInlinePrefix = false;
+        const suppressInline = sessionOptions?.suppressInlineDirective === true;
+        const combinedMetaInstructions = [normalizedDirective, fallbackInstructions]
+          .filter((part): part is string => part !== null)
+          .join("\n\n");
         const started = yield* setupAcpSession({
           cwd,
           savedSessionId: options.savedSessionId,
-          ...(options.mcpServers === undefined
-            ? {}
-            : { mcpServers: options.mcpServers }),
+          ...(options.mcpServers === undefined ? {} : { mcpServers: options.mcpServers }),
           ...(dialect.clientCapabilities === undefined
             ? {}
             : { clientCapabilities: dialect.clientCapabilities }),
-          ...(fallbackInstructions === null
+          ...(combinedMetaInstructions.length === 0
             ? {}
-            : { instructions: fallbackInstructions }),
+            : { instructions: combinedMetaInstructions }),
           instructionsDelivery: dialect.instructionsDelivery,
           request,
           resumePreference: dialect.resumePreference,
-          ...(dialect.sessionLost === undefined
-            ? {}
-            : { sessionLost: dialect.sessionLost }),
+          ...(dialect.sessionLost === undefined ? {} : { sessionLost: dialect.sessionLost }),
           errorMessage: (error) => error.message,
           ...(options.startupTimeoutMs === undefined
             ? {}
@@ -505,65 +472,74 @@ export const connect = (options: {
         });
         startedSession = started;
         if (started.kind !== "new") {
-          // A reattached session (`session/load`/`session/resume`) already
-          // carries its own prior conversation; drop full fallback history
-          // to avoid duplication, but deliver delta turns from other
-          // harnesses (Phase 7 `A -> B -> A`).
-          if (deltaInstructions === null) {
-            pendingInstructions = null;
-          } else {
-            pendingInstructions = deltaInstructions;
-            forceInlinePrefix = true;
-          }
+          // A reattached session (`session/load`/`session/resume`) did not run
+          // `session/new._meta`: deliver the active role directive once and
+          // append any delta turns from other harnesses (Phase 7 `A -> B -> A`).
+          pendingDirective = suppressInline ? null : normalizedDirective;
+          pendingHandoff = deltaInstructions;
+          forceInlinePrefix = pendingDirective !== null || pendingHandoff !== null;
+        } else if (dialect.instructionsDelivery === "first-turn-prefix") {
+          pendingDirective = suppressInline ? null : normalizedDirective;
+          pendingHandoff = fallbackInstructions;
+          forceInlinePrefix = pendingDirective !== null || pendingHandoff !== null;
+        } else {
+          pendingDirective = null;
+          pendingHandoff = null;
+          forceInlinePrefix = false;
         }
         return started;
       });
 
     /**
-     * Applies the dialect's first-turn instruction framing (once) so a fresh
-     * `session/new` still receives the SQLite handoff on `vibe-acp`, where
-     * `session/new._meta` is not supported, and reattached `A -> B -> A`
-     * sessions receive intervening delta turns.
+     * Applies first-turn directive and handoff framing once per connection
+     * without intercepting slash commands (`/compact`, etc.).
      */
     const frameFirstTurn = (text: string): string => {
+      if (text.trim().startsWith("/")) {
+        return text;
+      }
       if (
-        pendingInstructions === null ||
-        (dialect.instructionsDelivery !== "first-turn-prefix" &&
-          !forceInlinePrefix)
+        (pendingDirective === null && pendingHandoff === null) ||
+        (dialect.instructionsDelivery !== "first-turn-prefix" && !forceInlinePrefix)
       ) {
-        pendingInstructions = null;
+        pendingDirective = null;
+        pendingHandoff = null;
         forceInlinePrefix = false;
         return text;
       }
-      const instructions = pendingInstructions;
-      pendingInstructions = null;
+      const sections: string[] = [];
+      if (pendingDirective !== null) {
+        sections.push(
+          `[Role Directive — follow these role rules and MCP tool instructions]\n${pendingDirective}`,
+        );
+      }
+      if (pendingHandoff !== null) {
+        sections.push(
+          `Previous conversation context (restored after harness session reset):\n${pendingHandoff}`,
+        );
+      }
+      pendingDirective = null;
+      pendingHandoff = null;
       forceInlinePrefix = false;
-      return `Previous conversation context (restored after harness session reset):\n${instructions}\n\nCurrent user message:\n${text}`;
+      return `${sections.join("\n\n")}\n\nCurrent user message:\n${text}`;
     };
 
-    const prompt = (
-      text: string
-    ): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
+    const prompt = (text: string): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
       Effect.gen(function* () {
         const session = yield* ensureSession();
         const inactivityTimeoutMs =
-          options.promptInactivityTimeoutMs ??
-          dialect.promptInactivityTimeoutMs;
+          options.promptInactivityTimeoutMs ?? dialect.promptInactivityTimeoutMs;
         const result = yield* request(
           "session/prompt",
           {
             sessionId: session.sessionId,
             prompt: [{ type: "text", text: frameFirstTurn(text) }],
           },
-          inactivityTimeoutMs
+          inactivityTimeoutMs,
         );
         return yield* Effect.try({
-          try: () =>
-            Schema.decodeUnknownSync(PromptResultSchema)(
-              result
-            ) as AcpPromptResult,
-          catch: () =>
-            new AcpConnectionError({ message: "invalid prompt result" }),
+          try: () => Schema.decodeUnknownSync(PromptResultSchema)(result) as AcpPromptResult,
+          catch: () => new AcpConnectionError({ message: "invalid prompt result" }),
         });
       });
 
@@ -582,7 +558,7 @@ export const connect = (options: {
 
     const setConfigOption = (
       configId: string,
-      value: string
+      value: string,
     ): Effect.Effect<ConfigOptionDto[], AcpConnectionError> =>
       Effect.gen(function* () {
         const session = yield* ensureSession();
@@ -609,15 +585,11 @@ export const connect = (options: {
  * `--dangerously-skip-permissions`) and, for dialects that must isolate their
  * environment (`agy`), the scrubbed environment to use verbatim.
  */
-export const harnessCommand = (
-  spec: HarnessLaunchSpec
-): ChildProcess.Command => {
+export const harnessCommand = (spec: HarnessLaunchSpec): ChildProcess.Command => {
   console.log("[acp-client] spawning harness", {
     command: spec.command,
     args: spec.args,
     envOverrides: spec.env === undefined ? 0 : Object.keys(spec.env).length,
   });
-  return ChildProcess.make(spec.command, [...spec.args], {
-    ...(spec.env ? { env: spec.env } : {}),
-  });
+  return ChildProcess.make(spec.command, [...spec.args], spec.env ? { env: spec.env } : {});
 };

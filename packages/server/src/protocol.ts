@@ -4,11 +4,7 @@
  * side only serves paginated history reads.
  */
 
-export type WorkspaceStatus =
-  | "idle"
-  | "streaming"
-  | "interrupted"
-  | "needs_approval";
+export type WorkspaceStatus = "idle" | "streaming" | "interrupted" | "needs_approval";
 
 export interface ChatSendCommand {
   readonly type: "chat.send";
@@ -128,8 +124,13 @@ export interface PermissionReplyCommand {
   readonly content?: Readonly<Record<string, string>>;
 }
 
+/** Build execution mode selected at the Approve to Build gate. */
+export type BuildExecutionMode = "seq" | "dag" | "max";
+
 /** Mission lifecycle action triggered from the desktop UI. */
 export type MissionAction =
+  | "approve_mission"
+  | "dismiss_mission"
   | "approve_build"
   | "complete_merge"
   | "mark_done"
@@ -143,6 +144,7 @@ export interface MissionActionCommand {
   readonly type: "mission.action";
   readonly workspaceId: string;
   readonly action: MissionAction;
+  readonly mode?: BuildExecutionMode;
 }
 
 export type ClientCommand =
@@ -449,9 +451,7 @@ export interface HarnessAvailabilityDto {
   readonly managedVersion?: string | null | undefined;
   readonly managedBinaryPath?: string | null | undefined;
   readonly installError?: string | null | undefined;
-  readonly skippedCandidates?:
-    | readonly HarnessSkippedCandidateDto[]
-    | undefined;
+  readonly skippedCandidates?: readonly HarnessSkippedCandidateDto[] | undefined;
 }
 
 /** Coalesced ACP `usage_update`: `null` means unknown (never a 0 reset). */
@@ -494,6 +494,47 @@ export interface InterruptedSummaryEvent {
   readonly workspaces: readonly InterruptedWorkspaceDto[];
 }
 
+export type OrchestratorNodeRole = "leader" | "worker" | "wire" | "verify";
+export type OrchestratorNodeStatus = "waiting" | "active" | "done" | "failed" | "parked";
+export type OrchestratorNodeHealth = "healthy" | "asking" | "struggling";
+export type OrchestratorEdgeState = "waiting" | "active" | "active-amber" | "steering" | "done";
+
+export interface OrchestratorNodeDto {
+  readonly id: string;
+  readonly role: OrchestratorNodeRole;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly status: OrchestratorNodeStatus;
+  readonly branch: string | null;
+  readonly detail: string | null;
+  readonly workerWorkspaceId?: string;
+  readonly missionStep?: "specify" | "build" | "review";
+  readonly health?: OrchestratorNodeHealth;
+  readonly attemptNumber?: number;
+  readonly lastAlert?: string;
+}
+
+export interface OrchestratorEdgeDto {
+  readonly from: string;
+  readonly to: string;
+  readonly state: OrchestratorEdgeState;
+}
+
+/** Shared Orchestrator DAG snapshot consumed by Phase 1 (`seq`) and Phase 2 (`dag` / `max`). */
+export interface MissionOrchestrationSnapshotDto {
+  readonly workspaceId: string;
+  readonly mode: BuildExecutionMode;
+  readonly phase: "specify" | "workers" | "wiring" | "verify" | "done";
+  readonly nodes: readonly OrchestratorNodeDto[];
+  readonly edges: readonly OrchestratorEdgeDto[];
+}
+
+export interface MissionOrchestrationUpdatedEvent {
+  readonly type: "mission.orchestration.updated";
+  readonly workspaceId: string;
+  readonly snapshot: MissionOrchestrationSnapshotDto;
+}
+
 export type ServerEvent =
   | TurnAckEvent
   | AcpUpdateEvent
@@ -507,6 +548,7 @@ export type ServerEvent =
   | WorkspaceConfigEvent
   | WorkspaceUsageEvent
   | ProjectsChangedEvent
+  | MissionOrchestrationUpdatedEvent
   | ScriptOutputEvent
   | ScriptStatusEvent
   | HarnessInstallUpdatedEvent;
@@ -514,12 +556,7 @@ export type ServerEvent =
 export interface TurnSummaryDto {
   readonly id: string;
   readonly seq: number;
-  readonly status:
-    | "streaming"
-    | "completed"
-    | "interrupted"
-    | "cancelled"
-    | "error";
+  readonly status: "streaming" | "completed" | "interrupted" | "cancelled" | "error";
   readonly userText: string;
   readonly createdAt: string;
   readonly completedAt: string | null;
@@ -543,15 +580,34 @@ export interface BlockDto {
 export type MissionPhase = "specify" | "build" | "review" | "done";
 
 /**
- * Persisted **Approve to Build** gate: the Mission paused after its `specify`
- * turn until the user approves the plan in chat.
+ * Persisted **Approve Mission** gate staged on the project's Plan workspace
+ * until the user confirms worktree allocation and starts `specify`.
  */
-export interface MissionApprovalDto {
-  readonly kind: "approve_build";
-  readonly specSummary: string;
-  readonly branchName: string | null;
+export interface ApproveMissionGateDto {
+  readonly kind: "approve_mission";
+  readonly name: string;
+  readonly goal: string;
+  readonly branchPreview: string;
+  readonly baseBranch: string;
+  readonly harnessId: string | null;
   readonly requestedAt: string;
 }
+
+/**
+ * Persisted **Approve to Build** gate: the Mission paused after its `specify`
+ * turn until the user approves the plan in chat or `Plan.md`.
+ */
+export interface ApproveBuildGateDto {
+  readonly kind: "approve_build";
+  readonly specSummary: string;
+  readonly shortSummary?: string;
+  readonly branchName: string | null;
+  readonly requestedAt: string;
+  readonly recommendedMode?: BuildExecutionMode;
+  readonly taskCount?: number;
+}
+
+export type MissionApprovalDto = ApproveMissionGateDto | ApproveBuildGateDto;
 
 /** Structured merge failure surfaced to the desktop (`in_review` recovery). */
 export interface MissionConflictDto {
@@ -882,7 +938,7 @@ export const isClientCommand = (value: unknown): value is ClientCommand => {
   if (typeof value !== "object" || value === null || !("type" in value)) {
     return false;
   }
-  const type = (value as { type: unknown }).type;
+  const { type } = value as { type: unknown };
   return (
     type === "chat.send" ||
     type === "chat.cancel" ||

@@ -12,17 +12,15 @@ import type {
   TurnSummaryDto,
   WorkspaceRowDto,
 } from "../protocol.ts";
-import { startRuntime, type RuntimeHandle } from "../runtime.ts";
+import { startRuntime } from "../runtime.ts";
+import type { RuntimeHandle } from "../runtime.ts";
 
-const HARNESS_SCRIPT_PATH = path.resolve(
-  import.meta.dirname,
-  "../harness/mock-acp-harness.ts"
-);
+const HARNESS_SCRIPT_PATH = path.resolve(import.meta.dirname, "../harness/mock-acp-harness.ts");
 
 const AUTH = { authorization: "Bearer test-token" };
 
 const git = (cwd: string, args: readonly string[]): string =>
-  execFileSync("git", [...args], { cwd, encoding: "utf8" });
+  execFileSync("git", [...args], { cwd, encoding: "utf-8" });
 
 const makeTempDir = (prefix: string): string =>
   fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -44,7 +42,7 @@ const makeProjectRepo = (dir: string): string => {
   });
   fs.writeFileSync(
     path.join(root, "node_modules", "left-pad", "index.js"),
-    "module.exports = 1;\n"
+    "module.exports = 1;\n",
   );
   git(root, ["add", "."]);
   git(root, ["commit", "-q", "-m", "init"]);
@@ -61,13 +59,10 @@ interface TestRuntime {
 /** Harness currently assigned to a workspace row (`workspaces.harness_id`). */
 const workspaceHarness = async (
   runtime: TestRuntime,
-  workspaceId: string
+  workspaceId: string,
 ): Promise<string | null> =>
-  (
-    await Effect.runPromise(
-      runtime.historyStore.getWorkspaceSession(workspaceId)
-    )
-  )?.harnessId ?? null;
+  (await Effect.runPromise(runtime.historyStore.getWorkspaceSession(workspaceId)))?.harnessId ??
+  null;
 
 const startTestRuntime = async (dir: string): Promise<TestRuntime> => {
   const scope = Effect.runSync(Scope.make());
@@ -76,7 +71,7 @@ const startTestRuntime = async (dir: string): Promise<TestRuntime> => {
       dbPath: path.join(dir, "history.sqlite3"),
       harnessScriptPath: HARNESS_SCRIPT_PATH,
       token: "test-token",
-    }).pipe(Scope.provide(scope))
+    }).pipe(Scope.provide(scope)),
   );
   return {
     historyStore: runtime.historyStore,
@@ -91,7 +86,7 @@ interface EventCollector {
   readonly next: (
     predicate: (event: ServerEvent) => boolean,
     label: string,
-    timeoutMs?: number
+    timeoutMs?: number,
   ) => Promise<ServerEvent>;
 }
 
@@ -131,7 +126,7 @@ const collectEvents = (ws: WebSocket): EventCollector => {
   const next = (
     predicate: (event: ServerEvent) => boolean,
     label: string,
-    timeoutMs = 10_000
+    timeoutMs = 10_000,
   ): Promise<ServerEvent> =>
     new Promise((resolve, reject) => {
       const waiter = {
@@ -165,7 +160,7 @@ const mcpPost = async (
   httpUrl: string,
   workspaceId: string,
   body: unknown,
-  token = "test-token"
+  token = "test-token",
 ): Promise<{ status: number; frame: McpFrame | null }> => {
   const response = await fetch(`${httpUrl}/mcp`, {
     body: JSON.stringify(body),
@@ -183,10 +178,7 @@ const mcpPost = async (
   };
 };
 
-const mcpTools = async (
-  httpUrl: string,
-  workspaceId: string
-): Promise<readonly string[]> => {
+const mcpTools = async (httpUrl: string, workspaceId: string): Promise<readonly string[]> => {
   const { frame } = await mcpPost(httpUrl, workspaceId, {
     id: 2,
     jsonrpc: "2.0",
@@ -199,7 +191,7 @@ const mcpCall = async (
   httpUrl: string,
   workspaceId: string,
   name: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
 ): Promise<{
   isError: boolean;
   text: string;
@@ -219,7 +211,7 @@ const mcpCall = async (
 
 const registerProject = async (
   httpUrl: string,
-  rootPath: string
+  rootPath: string,
 ): Promise<ProjectWithWorkspacesDto> => {
   const response = await fetch(`${httpUrl}/projects`, {
     body: JSON.stringify({ rootPath }),
@@ -234,7 +226,7 @@ const registerProject = async (
 
 const readProject = async (
   httpUrl: string,
-  projectId: string
+  projectId: string,
 ): Promise<ProjectWithWorkspacesDto> => {
   const response = await fetch(`${httpUrl}/projects`, { headers: AUTH });
   const body = (await response.json()) as {
@@ -247,14 +239,10 @@ const readProject = async (
   return project;
 };
 
-const readMission = async (
-  httpUrl: string,
-  workspaceId: string
-): Promise<WorkspaceRowDto> => {
-  const response = await fetch(
-    `${httpUrl}/workspaces/${encodeURIComponent(workspaceId)}/mission`,
-    { headers: AUTH }
-  );
+const readMission = async (httpUrl: string, workspaceId: string): Promise<WorkspaceRowDto> => {
+  const response = await fetch(`${httpUrl}/workspaces/${encodeURIComponent(workspaceId)}/mission`, {
+    headers: AUTH,
+  });
   const body = (await response.json()) as { mission: WorkspaceRowDto };
   return body.mission;
 };
@@ -265,7 +253,7 @@ const waitForMission = async (
   workspaceId: string,
   predicate: (mission: WorkspaceRowDto) => boolean,
   label: string,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
 ): Promise<WorkspaceRowDto> => {
   const deadline = Date.now() + timeoutMs;
   let last = await readMission(httpUrl, workspaceId);
@@ -281,7 +269,7 @@ const waitForMission = async (
       phase: last.phase,
       reviewRound: last.reviewRound,
       status: last.status,
-    })}`
+    })}`,
   );
 };
 
@@ -290,7 +278,7 @@ const waitForLatestTurnSettled = async (
   httpUrl: string,
   workspaceId: string,
   label: string,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
 ): Promise<TurnSummaryDto> => {
   const deadline = Date.now() + timeoutMs;
   let turns = await readTurns(httpUrl, workspaceId);
@@ -308,11 +296,16 @@ const waitForLatestTurnSettled = async (
 const postMissionAction = async (
   httpUrl: string,
   workspaceId: string,
-  route: string
+  route: string,
+  body?: unknown,
 ): Promise<{ status: number; body: unknown }> => {
   const response = await fetch(
     `${httpUrl}/workspaces/${encodeURIComponent(workspaceId)}/${route}`,
-    { headers: AUTH, method: "POST" }
+    {
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      headers: body === undefined ? AUTH : { ...AUTH, "content-type": "application/json" },
+      method: "POST",
+    },
   );
   const text = await response.text();
   return {
@@ -321,14 +314,24 @@ const postMissionAction = async (
   };
 };
 
+const approveMissionProposal = async (
+  httpUrl: string,
+  planId: string,
+): Promise<WorkspaceRowDto> => {
+  const res = await postMissionAction(httpUrl, planId, "approve-mission");
+  if (res.status !== 200) {
+    throw new Error(`approve-mission failed (${res.status}): ${JSON.stringify(res.body)}`);
+  }
+  return (res.body as { mission: WorkspaceRowDto }).mission;
+};
+
 const readTurns = async (
   httpUrl: string,
-  workspaceId: string
+  workspaceId: string,
 ): Promise<readonly TurnSummaryDto[]> => {
-  const response = await fetch(
-    `${httpUrl}/workspaces/${encodeURIComponent(workspaceId)}/turns`,
-    { headers: AUTH }
-  );
+  const response = await fetch(`${httpUrl}/workspaces/${encodeURIComponent(workspaceId)}/turns`, {
+    headers: AUTH,
+  });
   const body = (await response.json()) as { turns: TurnSummaryDto[] };
   return body.turns;
 };
@@ -337,18 +340,13 @@ const readTurns = async (
 const turnText = (turns: readonly TurnSummaryDto[]): string =>
   turns
     .flatMap((turn) =>
-      turn.blocks.map((block) =>
-        block.payload.kind === "text" ? block.payload.text : ""
-      )
+      turn.blocks.map((block) => (block.payload.kind === "text" ? block.payload.text : "")),
     )
     .join("\n");
 
-const findMission = (
-  project: ProjectWithWorkspacesDto,
-  name: string
-): WorkspaceRowDto => {
+const findMission = (project: ProjectWithWorkspacesDto, name: string): WorkspaceRowDto => {
   const mission = project.workspaces.find(
-    (workspace) => workspace.kind === "mission" && workspace.name === name
+    (workspace) => workspace.kind === "mission" && workspace.name === name,
   );
   if (mission === undefined) {
     throw new Error(`mission ${name} not found`);
@@ -356,22 +354,17 @@ const findMission = (
   return mission;
 };
 
-const waitForTurnEnd = (
-  collector: EventCollector,
-  workspaceId: string
-): Promise<ServerEvent> =>
+const waitForTurnEnd = (collector: EventCollector, workspaceId: string): Promise<ServerEvent> =>
   collector.next(
     (event) => event.type === "turn.end" && event.workspaceId === workspaceId,
-    `turn.end for ${workspaceId}`
+    `turn.end for ${workspaceId}`,
   );
 
 describe("/mcp role scoping", () => {
   it("authenticates by header, scopes tools per workspace kind, and rejects server/discover", async () => {
     const dir = makeTempDir("sakti-mcp-scope-");
     const runtime = await startTestRuntime(dir);
-    const ws = await openWs(
-      `${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`
-    );
+    const ws = await openWs(`${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`);
     try {
       const root = makeProjectRepo(dir);
       const project = await registerProject(runtime.httpUrl, root);
@@ -381,7 +374,7 @@ describe("/mcp role scoping", () => {
         runtime.httpUrl,
         planId,
         { jsonrpc: "2.0", method: "tools/list" },
-        "wrong-token"
+        "wrong-token",
       );
       expect(unauthorized.status).toBe(401);
 
@@ -403,7 +396,7 @@ describe("/mcp role scoping", () => {
       });
       expect(discover.status).toBe(200);
       expect(discover.frame?.error).toStrictEqual({
-        code: -32601,
+        code: -32_601,
         message: "Method not found: server/discover",
       });
 
@@ -431,52 +424,45 @@ describe("/mcp role scoping", () => {
       // starts in parallel, so watch for its end before delegating.
       const collector = collectEvents(ws);
       const specifyEnd = collector.next(
-        (event) =>
-          event.type === "turn.end" && event.workspaceId === "repo:scope-probe",
-        "specify turn.end"
+        (event) => event.type === "turn.end" && event.workspaceId === "repo:scope-probe",
+        "specify turn.end",
       );
-      const mission = await mcpCall(runtime.httpUrl, planId, "create_mission", {
+      const proposal = await mcpCall(runtime.httpUrl, planId, "create_mission", {
         goal: "Scope probe mission",
         name: "Scope probe",
       });
-      expect(mission.isError).toBe(false);
-      const missionRow = findMission(
-        await readProject(runtime.httpUrl, project.id),
-        "Scope probe"
-      );
-      expect(await mcpTools(runtime.httpUrl, missionRow.id)).toStrictEqual([
-        "transition_mission",
-      ]);
+      expect(proposal.isError).toBe(false);
+      expect(proposal.text).toContain("awaiting_approval");
+      // Before user confirmation, no Mission row or worktree exists yet.
+      const beforeApprove = await readProject(runtime.httpUrl, project.id);
+      expect(beforeApprove.workspaces.filter((w) => w.kind === "mission")).toHaveLength(0);
+      expect(beforeApprove.workspaces.find((w) => w.id === planId)?.pendingApproval).toMatchObject({
+        branchPreview: "sakti/scope-probe",
+        goal: "Scope probe mission",
+        kind: "approve_mission",
+        name: "Scope probe",
+      });
+
+      const missionRow = await approveMissionProposal(runtime.httpUrl, planId);
+      expect(missionRow.name).toBe("Scope probe");
+      expect(await mcpTools(runtime.httpUrl, missionRow.id)).toStrictEqual(["transition_mission"]);
 
       // Plan cannot transition a Mission, and a Mission cannot delegate.
-      const planTransition = await mcpCall(
-        runtime.httpUrl,
-        planId,
-        "transition_mission",
-        { to: "build" }
-      );
+      const planTransition = await mcpCall(runtime.httpUrl, planId, "transition_mission", {
+        to: "build",
+      });
       expect(planTransition.isError).toBe(true);
-      expect(planTransition.text).toContain(
-        "not available to a plan workspace"
-      );
-      const missionDelegate = await mcpCall(
-        runtime.httpUrl,
-        missionRow.id,
-        "create_mission",
-        { goal: "nope", name: "nope" }
-      );
+      expect(planTransition.text).toContain("not available to a plan workspace");
+      const missionDelegate = await mcpCall(runtime.httpUrl, missionRow.id, "create_mission", {
+        goal: "nope",
+        name: "nope",
+      });
       expect(missionDelegate.isError).toBe(true);
-      expect(missionDelegate.text).toContain(
-        "not available to a mission workspace"
-      );
+      expect(missionDelegate.text).toContain("not available to a mission workspace");
 
       await specifyEnd;
-      const specifyText = turnText(
-        await readTurns(runtime.httpUrl, missionRow.id)
-      );
-      expect(specifyText).toContain(
-        "You are the Specify agent for this Mission"
-      );
+      const specifyText = turnText(await readTurns(runtime.httpUrl, missionRow.id));
+      expect(specifyText).toContain("You are the Specify agent for this Mission");
       expect(specifyText).toContain("Scope probe mission");
     } finally {
       ws.close();
@@ -495,14 +481,33 @@ describe("Mission worktrees", () => {
       const project = await registerProject(runtime.httpUrl, root);
       const planId = `${project.id}:plan`;
 
+      // Staging a Mission proposal does not touch git worktrees until approved,
+      // and dismissing it clears the Plan gate cleanly.
+      const dismissedProposal = await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Should not be created",
+        name: "Dismiss Me",
+      });
+      expect(dismissedProposal.isError).toBe(false);
+      expect(fs.existsSync(path.join(runtime.worktreesRoot, project.id, "dismiss-me"))).toBe(false);
+      const dismissed = await postMissionAction(runtime.httpUrl, planId, "dismiss-mission");
+      expect(dismissed.status).toBe(200);
+      expect(
+        (await readProject(runtime.httpUrl, project.id)).workspaces.find((w) => w.id === planId)
+          ?.pendingApproval,
+      ).toBeNull();
+
       const created = await mcpCall(runtime.httpUrl, planId, "create_mission", {
         goal: "Add the worktree plumbing",
         name: "Worktree Plumbing",
       });
       expect(created.isError).toBe(false);
+      expect(fs.existsSync(path.join(runtime.worktreesRoot, project.id, "worktree-plumbing"))).toBe(
+        false,
+      );
 
+      const mission = await approveMissionProposal(runtime.httpUrl, planId);
       const project2 = await readProject(runtime.httpUrl, project.id);
-      const mission = findMission(project2, "Worktree Plumbing");
+      expect(project2.workspaces.find((w) => w.id === planId)?.pendingApproval).toBeNull();
       expect(mission.status).toBe("todo");
       expect(mission.phase).toBe("specify");
       expect(mission.goal).toBe("Add the worktree plumbing");
@@ -511,31 +516,23 @@ describe("Mission worktrees", () => {
       expect(mission.reviewRound).toBe(0);
       expect(mission.pendingApproval).toBeNull();
       expect(mission.worktreePath).toBe(
-        path.join(runtime.worktreesRoot, project.id, "worktree-plumbing")
+        path.join(runtime.worktreesRoot, project.id, "worktree-plumbing"),
       );
       expect(fs.existsSync(mission.worktreePath ?? "")).toBe(true);
-      expect(
-        fs.realpathSync(mission.worktreePath ?? "") === fs.realpathSync(root)
-      ).toBe(false);
+      expect(fs.realpathSync(mission.worktreePath ?? "") === fs.realpathSync(root)).toBe(false);
 
       // Branch lives on the Mission branch, HEAD committed by `worktree add`.
-      expect(
-        git(root, ["branch", "--list", "sakti/worktree-plumbing"])
-      ).toContain("sakti/worktree-plumbing");
-      expect(
-        git(mission.worktreePath ?? root, [
-          "rev-parse",
-          "--abbrev-ref",
-          "HEAD",
-        ]).trim()
-      ).toBe("sakti/worktree-plumbing");
+      expect(git(root, ["branch", "--list", "sakti/worktree-plumbing"])).toContain(
+        "sakti/worktree-plumbing",
+      );
+      expect(git(mission.worktreePath ?? root, ["rev-parse", "--abbrev-ref", "HEAD"]).trim()).toBe(
+        "sakti/worktree-plumbing",
+      );
 
       // Present, gitignored dependency caches are symlinked, not copied.
       const linked = path.join(mission.worktreePath ?? "", "node_modules");
       expect(fs.lstatSync(linked).isSymbolicLink()).toBe(true);
-      expect(fs.realpathSync(linked)).toBe(
-        fs.realpathSync(path.join(root, "node_modules"))
-      );
+      expect(fs.realpathSync(linked)).toBe(fs.realpathSync(path.join(root, "node_modules")));
 
       // Slug collisions auto-suffix instead of failing.
       const second = await mcpCall(runtime.httpUrl, planId, "create_mission", {
@@ -543,21 +540,14 @@ describe("Mission worktrees", () => {
         name: "Worktree Plumbing",
       });
       expect(second.isError).toBe(false);
+      await approveMissionProposal(runtime.httpUrl, planId);
       const project3 = await readProject(runtime.httpUrl, project.id);
       const branches = project3.workspaces
         .filter((workspace) => workspace.kind === "mission")
         .map((workspace) => workspace.branch);
-      expect(branches).toStrictEqual([
-        "sakti/worktree-plumbing",
-        "sakti/worktree-plumbing-2",
-      ]);
+      expect(branches).toStrictEqual(["sakti/worktree-plumbing", "sakti/worktree-plumbing-2"]);
 
-      const listed = await mcpCall(
-        runtime.httpUrl,
-        planId,
-        "list_missions",
-        {}
-      );
+      const listed = await mcpCall(runtime.httpUrl, planId, "list_missions", {});
       expect(listed.text).toContain("sakti/worktree-plumbing-2");
       const got = await mcpCall(runtime.httpUrl, planId, "get_mission", {
         missionId: mission.id,
@@ -566,42 +556,26 @@ describe("Mission worktrees", () => {
 
       // `create_mission({ harnessId })` assigns the Mission's harness while
       // the workspace row keeps the default when it is omitted.
-      const agyMissionResult = await mcpCall(
-        runtime.httpUrl,
-        planId,
-        "create_mission",
-        {
-          goal: "Run the mission on Antigravity",
-          harnessId: "antigravity",
-          name: "Antigravity Mission",
-        }
-      );
+      const agyMissionResult = await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Run the mission on Antigravity",
+        harnessId: "antigravity",
+        name: "Antigravity Mission",
+      });
       expect(agyMissionResult.isError).toBe(false);
-      const agyMission = findMission(
-        await readProject(runtime.httpUrl, project.id),
-        "Antigravity Mission"
-      );
-      expect(await workspaceHarness(runtime, agyMission.id)).toBe(
-        "antigravity"
-      );
+      const agyMission = await approveMissionProposal(runtime.httpUrl, planId);
+      expect(await workspaceHarness(runtime, agyMission.id)).toBe("antigravity");
       expect(await workspaceHarness(runtime, mission.id)).toBe("vibe-acp");
-      await waitForLatestTurnSettled(
-        runtime.httpUrl,
-        agyMission.id,
-        "agy specify"
-      );
+      await waitForLatestTurnSettled(runtime.httpUrl, agyMission.id, "agy specify");
 
       // A repo without commits cannot be delegated to.
       const emptyRepo = path.join(dir, "empty-repo");
       fs.mkdirSync(emptyRepo);
       git(emptyRepo, ["init", "-q", "-b", "main"]);
       const emptyProject = await registerProject(runtime.httpUrl, emptyRepo);
-      const rejected = await mcpCall(
-        runtime.httpUrl,
-        `${emptyProject.id}:plan`,
-        "create_mission",
-        { goal: "no head", name: "No Head" }
-      );
+      const rejected = await mcpCall(runtime.httpUrl, `${emptyProject.id}:plan`, "create_mission", {
+        goal: "no head",
+        name: "No Head",
+      });
       expect(rejected.isError).toBe(true);
       expect(rejected.text).toContain("no commits yet");
     } finally {
@@ -615,9 +589,7 @@ describe("Mission lifecycle", () => {
   it("gates Approve to Build, reviews in a fresh session, merges, and archives", async () => {
     const dir = makeTempDir("sakti-mission-lifecycle-");
     const runtime = await startTestRuntime(dir);
-    const ws = await openWs(
-      `${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`
-    );
+    const ws = await openWs(`${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`);
     const collector = collectEvents(ws);
     try {
       const root = makeProjectRepo(dir);
@@ -625,30 +597,25 @@ describe("Mission lifecycle", () => {
       const planId = `${project.id}:plan`;
 
       const createdWaiter = collector.next(
-        (event) =>
-          event.type === "projects.changed" &&
-          event.reason === "mission_created",
-        "projects.changed mission_created"
+        (event) => event.type === "projects.changed" && event.reason === "mission_created",
+        "projects.changed mission_created",
       );
       const specifyWaiter = collector.next(
-        (event) =>
-          event.type === "turn.end" &&
-          event.workspaceId === "repo:timeline-divider",
-        "specify turn.end"
+        (event) => event.type === "turn.end" && event.workspaceId === "repo:timeline-divider",
+        "specify turn.end",
       );
       await mcpCall(runtime.httpUrl, planId, "create_mission", {
         goal: "Ship the timeline divider",
         name: "Timeline Divider",
       });
+      await approveMissionProposal(runtime.httpUrl, planId);
       const changed = await createdWaiter;
-      expect(
-        changed.type === "projects.changed" ? changed.projectId : null
-      ).toBe(project.id);
+      expect(changed.type === "projects.changed" ? changed.projectId : null).toBe(project.id);
       await specifyWaiter;
 
       const missionId = findMission(
         await readProject(runtime.httpUrl, project.id),
-        "Timeline Divider"
+        "Timeline Divider",
       ).id;
       collector.events.length = 0;
 
@@ -659,15 +626,14 @@ describe("Mission lifecycle", () => {
           text: "mcp_probe",
           type: "chat.send",
           workspaceId: missionId,
-        })
+        }),
       );
       await probeEnd;
       const probeText = turnText(await readTurns(runtime.httpUrl, missionId));
       expect(probeText).toContain("MCP_SERVERS:");
       const mcpServers = JSON.parse(
-        probeText
-          .slice(probeText.indexOf("MCP_SERVERS:") + "MCP_SERVERS:".length)
-          .split("\n")[0] ?? "[]"
+        probeText.slice(probeText.indexOf("MCP_SERVERS:") + "MCP_SERVERS:".length).split("\n")[0] ??
+          "[]",
       ) as {
         type: string;
         name: string;
@@ -684,16 +650,10 @@ describe("Mission lifecycle", () => {
       ]);
 
       // specify → Approve to Build gate (persisted, replayed over HTTP).
-      const toBuild = await mcpCall(
-        runtime.httpUrl,
-        missionId,
-        "transition_mission",
-        {
-          specSummary:
-            "Split compaction noise into one divider.\nmock_review:issues-then-pass",
-          to: "build",
-        }
-      );
+      const toBuild = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        specSummary: "Split compaction noise into one divider.\nmock_review:issues-then-pass",
+        to: "build",
+      });
       expect(toBuild.isError).toBe(false);
       const gated = await readMission(runtime.httpUrl, missionId);
       expect(gated.status).toBe("todo");
@@ -704,13 +664,17 @@ describe("Mission lifecycle", () => {
         kind: "approve_build",
       });
 
+      // Phase 2 execution modes return 400 until implemented; `seq` starts the build.
+      const dagRejected = await postMissionAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "dag",
+      });
+      expect(dagRejected.status).toBe(400);
+
       // Approve to Build advances to In Progress and starts the build turn.
       const buildEnd = waitForTurnEnd(collector, missionId);
-      const approved = await postMissionAction(
-        runtime.httpUrl,
-        missionId,
-        "approve-build"
-      );
+      const approved = await postMissionAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "seq",
+      });
       expect(approved.status).toBe(200);
       const building = await readMission(runtime.httpUrl, missionId);
       expect(building.status).toBe("in_progress");
@@ -720,10 +684,7 @@ describe("Mission lifecycle", () => {
 
       // Commit work on the Mission branch so review has a real diff.
       const worktreePath = building.worktreePath ?? "";
-      fs.writeFileSync(
-        path.join(worktreePath, "divider.ts"),
-        "export const divider = true;\n"
-      );
+      fs.writeFileSync(path.join(worktreePath, "divider.ts"), "export const divider = true;\n");
       git(worktreePath, ["add", "."]);
       git(worktreePath, ["commit", "-q", "-m", "add divider"]);
 
@@ -735,7 +696,7 @@ describe("Mission lifecycle", () => {
         runtime.httpUrl,
         missionId,
         (mission) => mission.phase === "build" && mission.reviewRound === 1,
-        "review round 1 findings loop"
+        "review round 1 findings loop",
       );
       expect(afterReview1.status).toBe("in_progress");
 
@@ -743,7 +704,7 @@ describe("Mission lifecycle", () => {
       const buildTurn = await waitForLatestTurnSettled(
         runtime.httpUrl,
         missionId,
-        "findings build turn"
+        "findings build turn",
       );
       expect(buildTurn.userText).toContain("Adversarial review findings");
       expect(buildTurn.userText).toContain("src/app.ts:42");
@@ -756,7 +717,7 @@ describe("Mission lifecycle", () => {
         runtime.httpUrl,
         missionId,
         (mission) => mission.phase === "review" && mission.reviewRound === 2,
-        "review round 2 pass"
+        "review round 2 pass",
       );
       expect(reviewed.status).toBe("in_review");
       expect(reviewed.phase).toBe("review");
@@ -767,10 +728,8 @@ describe("Mission lifecycle", () => {
         .filter((turn) => turn.userText.includes("Adversarial Review agent"))
         .map((turn) =>
           turn.blocks
-            .map((block) =>
-              block.payload.kind === "text" ? block.payload.text : ""
-            )
-            .join("")
+            .map((block) => (block.payload.kind === "text" ? block.payload.text : ""))
+            .join(""),
         )
         .join("\n");
       expect(reviewText).toContain("REVIEW_VERDICT");
@@ -789,11 +748,7 @@ describe("Mission lifecycle", () => {
 
       // Complete & Merge fast-forwards the branch into main and drops the
       // worktree, keeping the Mission transcript readable.
-      const merged = await postMissionAction(
-        runtime.httpUrl,
-        missionId,
-        "complete-merge"
-      );
+      const merged = await postMissionAction(runtime.httpUrl, missionId, "complete-merge");
       expect(merged.status).toBe(200);
       const done = await readMission(runtime.httpUrl, missionId);
       expect(done.status).toBe("done");
@@ -802,24 +757,14 @@ describe("Mission lifecycle", () => {
       expect(fs.existsSync(path.join(root, "divider.ts"))).toBe(true);
 
       // Archive keeps the branch ref and the SQLite transcript.
-      const archived = await postMissionAction(
-        runtime.httpUrl,
-        missionId,
-        "archive"
-      );
+      const archived = await postMissionAction(runtime.httpUrl, missionId, "archive");
       expect(archived.status).toBe(200);
       const archivedRow = await readMission(runtime.httpUrl, missionId);
       expect(archivedRow.status).toBe("archived");
       expect(
-        git(root, [
-          "rev-parse",
-          "--verify",
-          "refs/heads/sakti/timeline-divider",
-        ]).trim()
+        git(root, ["rev-parse", "--verify", "refs/heads/sakti/timeline-divider"]).trim(),
       ).toHaveLength(40);
-      expect(
-        (await readTurns(runtime.httpUrl, missionId)).length
-      ).toBeGreaterThan(0);
+      expect((await readTurns(runtime.httpUrl, missionId)).length).toBeGreaterThan(0);
     } finally {
       ws.close();
       await runtime.stop();
@@ -832,9 +777,7 @@ describe("Mission merge conflicts", () => {
   it("aborts the merge on conflict, stays in review, and runs one worktree recovery turn", async () => {
     const dir = makeTempDir("sakti-mission-conflict-");
     const runtime = await startTestRuntime(dir);
-    const ws = await openWs(
-      `${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`
-    );
+    const ws = await openWs(`${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`);
     const collector = collectEvents(ws);
     try {
       const root = makeProjectRepo(dir);
@@ -842,18 +785,18 @@ describe("Mission merge conflicts", () => {
       const planId = `${project.id}:plan`;
 
       const specifyWaiter = collector.next(
-        (event) =>
-          event.type === "turn.end" && event.workspaceId === "repo:readme-hero",
-        "specify turn.end"
+        (event) => event.type === "turn.end" && event.workspaceId === "repo:readme-hero",
+        "specify turn.end",
       );
       await mcpCall(runtime.httpUrl, planId, "create_mission", {
         goal: "Rewrite the README hero",
         name: "README Hero",
       });
+      await approveMissionProposal(runtime.httpUrl, planId);
       await specifyWaiter;
       const missionId = findMission(
         await readProject(runtime.httpUrl, project.id),
-        "README Hero"
+        "README Hero",
       ).id;
 
       await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
@@ -879,9 +822,7 @@ describe("Mission merge conflicts", () => {
         to: "review",
       });
       await reviewEnd;
-      expect((await readMission(runtime.httpUrl, missionId)).status).toBe(
-        "in_review"
-      );
+      expect((await readMission(runtime.httpUrl, missionId)).status).toBe("in_review");
       collector.events.length = 0;
 
       // The conflicting merge must leave `main` pristine.
@@ -890,12 +831,12 @@ describe("Mission merge conflicts", () => {
           event.type === "workspace.status" &&
           event.workspaceId === missionId &&
           event.status === "streaming",
-        "recovery turn started"
+        "recovery turn started",
       );
       const conflictResponse = await postMissionAction(
         runtime.httpUrl,
         missionId,
-        "complete-merge"
+        "complete-merge",
       );
       expect(conflictResponse.status).toBe(200);
       const conflictBody = conflictResponse.body as {
@@ -917,47 +858,31 @@ describe("Mission merge conflicts", () => {
           } catch {
             return false;
           }
-        })()
+        })(),
       ).toBe(false);
-      expect(fs.readFileSync(path.join(root, "README.md"), "utf8")).toBe(
-        "main hero\n"
-      );
+      expect(fs.readFileSync(path.join(root, "README.md"), "utf-8")).toBe("main hero\n");
 
       // One recovery turn inside the Mission worktree (not the root).
       const recoveryTurns = await readTurns(runtime.httpUrl, missionId);
       expect(recoveryTurns.at(-1)?.userText).toContain(
-        "repairing a failed merge of sakti/readme-hero into main"
+        "repairing a failed merge of sakti/readme-hero into main",
       );
       expect(recoveryTurns.at(-1)?.userText).toContain("README.md");
-      expect(
-        collector.events.filter((event) => event.type === "turn.ack")
-      ).toHaveLength(1);
+      expect(collector.events.filter((event) => event.type === "turn.ack")).toHaveLength(1);
 
       // Mark Done without merging keeps the worktree and the branch.
-      const markDone = await postMissionAction(
-        runtime.httpUrl,
-        missionId,
-        "mark-done"
-      );
+      const markDone = await postMissionAction(runtime.httpUrl, missionId, "mark-done");
       expect(markDone.status).toBe(200);
       const marked = await readMission(runtime.httpUrl, missionId);
       expect(marked.status).toBe("done");
       expect(marked.branch).toBe("sakti/readme-hero");
       expect(fs.existsSync(worktreePath)).toBe(true);
 
-      const archive = await postMissionAction(
-        runtime.httpUrl,
-        missionId,
-        "archive"
-      );
+      const archive = await postMissionAction(runtime.httpUrl, missionId, "archive");
       expect(archive.status).toBe(200);
       expect(fs.existsSync(worktreePath)).toBe(false);
       expect(
-        git(root, [
-          "rev-parse",
-          "--verify",
-          "refs/heads/sakti/readme-hero",
-        ]).trim()
+        git(root, ["rev-parse", "--verify", "refs/heads/sakti/readme-hero"]).trim(),
       ).toHaveLength(40);
     } finally {
       ws.close();
@@ -965,4 +890,110 @@ describe("Mission merge conflicts", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe("Agent role directives & MCP tool contracts", () => {
+  it("frames Plan with a read-only + create_mission directive on vibe-acp and _meta systemPrompt on antigravity", async () => {
+    const dir = makeTempDir("sakti-role-directives-");
+    const runtime = await startTestRuntime(dir);
+    const ws = await openWs(`${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`);
+    const collector = collectEvents(ws);
+    try {
+      const root = makeProjectRepo(dir);
+      const project = await registerProject(runtime.httpUrl, root);
+      const planId = `${project.id}:plan`;
+
+      // 1. Fresh vibe-acp Plan turn receives the Plan directive + MCP tool instructions,
+      // while SQLite stores only the user's raw text.
+      const turn1End = collector.next(
+        (event) => event.type === "turn.end" && event.workspaceId === planId,
+        "plan turn 1 end",
+      );
+      ws.send(
+        JSON.stringify({
+          text: "please inspect and plan removing ripwire",
+          type: "chat.send",
+          workspaceId: planId,
+        }),
+      );
+      await turn1End;
+      const turns1 = await readTurns(runtime.httpUrl, planId);
+      expect(turns1[0]?.userText).toBe("please inspect and plan removing ripwire");
+      const echoed1 = turnText(turns1);
+      expect(echoed1).toContain("# Role Directive: Plan Agent");
+      expect(echoed1).toContain("NEVER edit, write, create, or delete files");
+      expect(echoed1).toContain("Editable Plan Whitelist");
+      expect(echoed1).toContain("AGENTS.md");
+      expect(echoed1).toContain(".agents/**");
+      expect(echoed1).toContain("PRODUCT.md");
+      expect(echoed1).toContain("DESIGN.md");
+      expect(echoed1).toContain("never `.sakti/`");
+      expect(echoed1).toContain("create_mission");
+      expect(echoed1).toContain("list_missions");
+      expect(echoed1).toContain("get_mission");
+      expect(echoed1).toContain("Current user message:\nplease inspect and plan removing ripwire");
+
+      // 2. Follow-up turn on the same open vibe-acp session does not duplicate the directive.
+      const turn2End = collector.next(
+        (event) => event.type === "turn.end" && event.workspaceId === planId,
+        "plan turn 2 end",
+      );
+      ws.send(
+        JSON.stringify({
+          text: "follow up question",
+          type: "chat.send",
+          workspaceId: planId,
+        }),
+      );
+      await turn2End;
+      const turns2 = await readTurns(runtime.httpUrl, planId);
+      const echoed2 =
+        turns2
+          .at(-1)
+          ?.blocks.map((b) => JSON.stringify(b.payload))
+          .join("\n") ?? "";
+      expect(echoed2).toContain("Echo: follow up question");
+      expect(echoed2).not.toContain("# Role Directive: Plan Agent");
+
+      // 3. Switching to antigravity delivers the Plan directive via _meta.systemPrompt.append.
+      ws.send(
+        JSON.stringify({
+          harnessId: "antigravity",
+          type: "workspace.setHarness",
+          workspaceId: planId,
+        }),
+      );
+      await collector.next(
+        (event) =>
+          event.type === "workspace.config" &&
+          event.workspaceId === planId &&
+          event.harnessId === "antigravity",
+        "antigravity switch config",
+      );
+      const turn3End = collector.next(
+        (event) => event.type === "turn.end" && event.workspaceId === planId,
+        "plan turn 3 end",
+      );
+      ws.send(
+        JSON.stringify({
+          text: "meta_probe",
+          type: "chat.send",
+          workspaceId: planId,
+        }),
+      );
+      await turn3End;
+      const turns3 = await readTurns(runtime.httpUrl, planId);
+      const echoed3 =
+        turns3
+          .at(-1)
+          ?.blocks.map((b) => JSON.stringify(b.payload))
+          .join("\n") ?? "";
+      expect(echoed3).toContain("SYSTEM_PROMPT_APPEND:");
+      expect(echoed3).toContain("# Role Directive: Plan Agent");
+    } finally {
+      ws.close();
+      await runtime.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

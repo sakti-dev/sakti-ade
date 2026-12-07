@@ -1,0 +1,342 @@
+import type {
+  MissionOrchestrationSnapshotDto,
+  OrchestratorEdgeDto,
+  OrchestratorNodeDto,
+} from "@sakti-code/server";
+import {
+  FiAlertTriangle,
+  FiChevronDown,
+  FiChevronRight,
+  FiCpu,
+  FiGitCommit,
+  FiShield,
+  FiTerminal,
+} from "solid-icons/fi";
+import { createMemo, createSignal, For, Show } from "solid-js";
+
+import { openAgentTab } from "~/domains/tabs/stores/tabs-store";
+import { cn } from "~/shared/lib/cn";
+
+import { activeWorkspace, orchestrationForMission } from "../stores/workspace-store";
+
+interface Point {
+  readonly x: number;
+  readonly y: number;
+}
+
+const SVG_WIDTH = 640;
+const TIER_Y: Record<OrchestratorNodeDto["role"], number> = {
+  leader: 34,
+  verify: 198,
+  wire: 152,
+  worker: 116,
+};
+
+const computeNodePositions = (nodes: readonly OrchestratorNodeDto[]): Record<string, Point> => {
+  const byRole = new Map<OrchestratorNodeDto["role"], OrchestratorNodeDto[]>();
+  for (const node of nodes) {
+    const list = byRole.get(node.role) ?? [];
+    list.push(node);
+    byRole.set(node.role, list);
+  }
+  const hasWire = (byRole.get("wire")?.length ?? 0) > 0;
+  const result: Record<string, Point> = {};
+  for (const [role, list] of byRole.entries()) {
+    const count = list.length;
+    const y = role === "verify" && !hasWire ? 190 : TIER_Y[role];
+    for (const [index, node] of list.entries()) {
+      const x = ((index + 1) / (count + 1)) * SVG_WIDTH;
+      result[node.id] = { x, y };
+    }
+  }
+  return result;
+};
+
+const bezierPath = (from: Point, to: Point): string => {
+  const dy = Math.max(24, (to.y - from.y) * 0.55);
+  return `M ${from.x} ${from.y} C ${from.x} ${from.y + dy}, ${to.x} ${to.y - dy}, ${to.x} ${to.y}`;
+};
+
+const EDGE_STYLE_BY_STATE: Record<
+  OrchestratorEdgeDto["state"],
+  { readonly stroke: string; readonly pulse: string | null }
+> = {
+  active: { pulse: "stroke-primary", stroke: "stroke-primary/45" },
+  "active-amber": { pulse: "stroke-warning", stroke: "stroke-warning/50" },
+  done: { pulse: null, stroke: "stroke-success/55" },
+  steering: { pulse: "stroke-violet-400", stroke: "stroke-violet-500/55" },
+  waiting: { pulse: null, stroke: "stroke-border" },
+};
+
+const statusBadge = (
+  node: OrchestratorNodeDto,
+): { readonly label: string; readonly className: string } => {
+  if (node.health === "struggling" || node.health === "asking") {
+    return {
+      className: "border-warning/40 bg-warning/15 text-warning",
+      label: node.lastAlert ?? "Needs Leader",
+    };
+  }
+  switch (node.status) {
+    case "active": {
+      return {
+        className: "border-primary/40 bg-primary/15 text-primary",
+        label: "Active",
+      };
+    }
+    case "done": {
+      return {
+        className: "border-success/40 bg-success/15 text-success",
+        label: "Done",
+      };
+    }
+    case "parked": {
+      return {
+        className: "border-warning/40 bg-warning/15 text-warning",
+        label: "Parked",
+      };
+    }
+    case "failed": {
+      return {
+        className: "border-destructive/40 bg-destructive/15 text-destructive",
+        label: "Failed",
+      };
+    }
+    case "waiting": {
+      return {
+        className: "border-border bg-secondary text-muted-foreground",
+        label: "Waiting",
+      };
+    }
+  }
+};
+
+const NodeIcon = (props: { readonly role: OrchestratorNodeDto["role"] }) => {
+  switch (props.role) {
+    case "leader": {
+      return <FiCpu aria-hidden="true" size={12} />;
+    }
+    case "worker": {
+      return <FiTerminal aria-hidden="true" size={12} />;
+    }
+    case "wire": {
+      return <FiGitCommit aria-hidden="true" size={12} />;
+    }
+    case "verify": {
+      return <FiShield aria-hidden="true" size={12} />;
+    }
+  }
+};
+
+const DagNodeButton = (props: {
+  readonly node: OrchestratorNodeDto;
+  readonly missionId: string;
+}) => {
+  const badge = () => statusBadge(props.node);
+  const isAlert = () => props.node.health === "asking" || props.node.health === "struggling";
+
+  return (
+    <button
+      class={cn(
+        "bg-card hover:bg-accent/70 flex max-w-[230px] min-w-[172px] cursor-pointer flex-col gap-1 rounded-md border px-2.5 py-1.5 text-left transition-colors",
+        isAlert()
+          ? "border-warning/50"
+          : props.node.status === "active"
+            ? "border-primary/50"
+            : "border-border",
+      )}
+      data-testid={`dag-node-${props.node.id}`}
+      onClick={() =>
+        openAgentTab({
+          id: props.node.id,
+          missionStep: props.node.missionStep,
+          title: props.node.title,
+          workspaceId: props.node.workerWorkspaceId ?? props.missionId,
+        })
+      }
+      type="button"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-foreground inline-flex min-w-0 items-center gap-1.5 text-[11.5px] font-semibold">
+          <span
+            class={cn(
+              "inline-flex shrink-0",
+              props.node.status === "active"
+                ? "text-primary"
+                : props.node.status === "done"
+                  ? "text-success"
+                  : "text-muted-foreground",
+            )}
+          >
+            <NodeIcon role={props.node.role} />
+          </span>
+          <span class="truncate">{props.node.title}</span>
+        </span>
+        <span
+          class={cn(
+            "inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] leading-none font-medium",
+            badge().className,
+          )}
+        >
+          <Show when={isAlert()}>
+            <FiAlertTriangle aria-hidden="true" size={9} />
+          </Show>
+          {badge().label}
+        </span>
+      </div>
+      <span class="text-muted-foreground truncate text-[10.5px]">{props.node.subtitle}</span>
+    </button>
+  );
+};
+
+/**
+ * Live Orchestrator DAG panel rendered inside Mission Chat during `build` and
+ * `review`. Displays Specify · Leader on top, worker node(s) below, Verify ·
+ * Judge at the bottom, and animated SVG bezier wires between them.
+ */
+export const OrchestratorDag = () => {
+  const [collapsed, setCollapsed] = createSignal(false);
+
+  const mission = createMemo(() => {
+    const active = activeWorkspace();
+    return active.type === "mission" ? active.mission : null;
+  });
+
+  const visible = createMemo(() => {
+    const current = mission();
+    if (current === null) {
+      return false;
+    }
+    return current.phase === "build" || current.phase === "review";
+  });
+
+  const snapshot = createMemo<MissionOrchestrationSnapshotDto | null>(() => {
+    const current = mission();
+    return current === null ? null : orchestrationForMission(current);
+  });
+
+  const leaderNodes = createMemo(() => snapshot()?.nodes.filter((n) => n.role === "leader") ?? []);
+  const workerNodes = createMemo(() => snapshot()?.nodes.filter((n) => n.role === "worker") ?? []);
+  const wireNodes = createMemo(() => snapshot()?.nodes.filter((n) => n.role === "wire") ?? []);
+  const verifyNodes = createMemo(() => snapshot()?.nodes.filter((n) => n.role === "verify") ?? []);
+
+  const edgesWithPositions = createMemo(() => {
+    const current = snapshot();
+    if (!current) {
+      return [];
+    }
+    const pos = computeNodePositions(current.nodes);
+    return current.edges
+      .map((edge) => {
+        const from = pos[edge.from];
+        const to = pos[edge.to];
+        if (!from || !to) {
+          return null;
+        }
+        const style = EDGE_STYLE_BY_STATE[edge.state];
+        return {
+          d: bezierPath(from, to),
+          pulseClass: style.pulse,
+          state: edge.state,
+          strokeClass: style.stroke,
+        };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+  });
+
+  return (
+    <Show when={visible() && snapshot()}>
+      {(graph) => (
+        <section
+          aria-label="Orchestrator DAG"
+          class="border-border bg-card/60 border-b px-4 py-2"
+          data-testid="orchestrator-dag"
+        >
+          <div class="mx-auto flex w-full max-w-[720px] flex-col gap-2">
+            <div class="flex items-center justify-between gap-2">
+              <button
+                aria-expanded={collapsed() ? "false" : "true"}
+                class="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium transition-colors"
+                onClick={() => setCollapsed((prev) => !prev)}
+                type="button"
+              >
+                <Show fallback={<FiChevronDown aria-hidden="true" size={12} />} when={collapsed()}>
+                  <FiChevronRight aria-hidden="true" size={12} />
+                </Show>
+                <span>Orchestrator DAG</span>
+                <span class="border-border bg-secondary text-muted-foreground rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase">
+                  {graph().mode}
+                </span>
+              </button>
+              <span class="text-muted-foreground text-[10.5px]">
+                Click any node to open its agent tab
+              </span>
+            </div>
+
+            <Show when={!collapsed()}>
+              <div class="relative mx-auto w-full max-w-[640px] py-1">
+                <svg
+                  aria-hidden="true"
+                  class="pointer-events-none absolute inset-0 h-full w-full"
+                  preserveAspectRatio="none"
+                  viewBox={`0 0 ${SVG_WIDTH} 225`}
+                >
+                  <For each={edgesWithPositions()}>
+                    {(edge) => (
+                      <>
+                        <path
+                          class={cn("fill-none", edge.strokeClass)}
+                          d={edge.d}
+                          stroke-dasharray={edge.state === "waiting" ? "4 4" : undefined}
+                          stroke-width="1.5"
+                        />
+                        <Show when={edge.pulseClass}>
+                          {(pulse) => (
+                            <path
+                              class={cn("dag-wire-pulse fill-none", pulse())}
+                              d={edge.d}
+                              stroke-linecap="round"
+                              stroke-width="2"
+                            />
+                          )}
+                        </Show>
+                      </>
+                    )}
+                  </For>
+                </svg>
+
+                <div class="relative z-10 flex flex-col gap-5">
+                  <div class="flex flex-wrap items-center justify-center gap-3">
+                    <For each={leaderNodes()}>
+                      {(node) => <DagNodeButton missionId={graph().workspaceId} node={node} />}
+                    </For>
+                  </div>
+
+                  <div class="flex flex-wrap items-center justify-center gap-3">
+                    <For each={workerNodes()}>
+                      {(node) => <DagNodeButton missionId={graph().workspaceId} node={node} />}
+                    </For>
+                  </div>
+
+                  <Show when={wireNodes().length > 0}>
+                    <div class="flex flex-wrap items-center justify-center gap-3">
+                      <For each={wireNodes()}>
+                        {(node) => <DagNodeButton missionId={graph().workspaceId} node={node} />}
+                      </For>
+                    </div>
+                  </Show>
+
+                  <div class="flex flex-wrap items-center justify-center gap-3">
+                    <For each={verifyNodes()}>
+                      {(node) => <DagNodeButton missionId={graph().workspaceId} node={node} />}
+                    </For>
+                  </div>
+                </div>
+              </div>
+            </Show>
+          </div>
+        </section>
+      )}
+    </Show>
+  );
+};

@@ -18,20 +18,18 @@ const fetchWorkspaceScriptsMock = vi.hoisted(() => vi.fn());
 const fetchOnboardingStatusMock = vi.hoisted(() => vi.fn());
 const controlScriptMock = vi.hoisted(() => vi.fn());
 
-vi.mock("~/shared/lib/server-api", () => ({
+vi.mock(import("~/shared/lib/server-api"), () => ({
   controlScript: (...args: unknown[]) => controlScriptMock(...args),
-  fetchOnboardingStatus: (...args: unknown[]) =>
-    fetchOnboardingStatusMock(...args),
+  fetchOnboardingStatus: (...args: unknown[]) => fetchOnboardingStatusMock(...args),
   fetchProjects: (...args: unknown[]) => fetchProjectsMock(...args),
-  fetchWorkspaceScripts: (...args: unknown[]) =>
-    fetchWorkspaceScriptsMock(...args),
-  setServerApiConfig: () => undefined,
+  fetchWorkspaceScripts: (...args: unknown[]) => fetchWorkspaceScriptsMock(...args),
+  setServerApiConfig: () => {},
 }));
 
 const projectId = "sakti-code";
 
 const projectDto = (
-  workspaces: ProjectWithWorkspacesDto["workspaces"]
+  workspaces: ProjectWithWorkspacesDto["workspaces"],
 ): ProjectWithWorkspacesDto => ({
   createdAt: "2026-01-01T00:00:00.000Z",
   defaultBranch: "main",
@@ -114,15 +112,13 @@ describe("mission server sync", () => {
     fetchWorkspaceScriptsMock.mockResolvedValue(null);
     fetchOnboardingStatusMock.mockResolvedValue(null);
     resetWorkspaces();
-    const { disconnectScriptsRuntime } =
-      await import("~/domains/tabs/stores/scripts-store");
+    const { disconnectScriptsRuntime } = await import("~/domains/tabs/stores/scripts-store");
     disconnectScriptsRuntime();
   });
 
   it("hydrates Mission phases and the Approve to Build gate from server rows", async () => {
     fetchProjectsMock.mockResolvedValue([projectDto([planRow, missionRow])]);
-    const { syncProjectsFromServer } =
-      await import("~/domains/project/lib/runtime-sync");
+    const { syncProjectsFromServer } = await import("~/domains/project/lib/runtime-sync");
 
     await syncProjectsFromServer();
     flush();
@@ -132,9 +128,7 @@ describe("mission server sync", () => {
     expect(mission?.id).toBe(`${projectId}:timeline-divider`);
     expect(mission?.phase).toBe("specify");
     expect(mission?.status).toBe("todo");
-    expect(mission?.specSummary).toBe(
-      "Split compaction noise into one divider."
-    );
+    expect(mission?.specSummary).toBe("Split compaction noise into one divider.");
     expect(mission?.reviewRound).toBe(0);
     expect(mission?.approval).toStrictEqual(missionRow.pendingApproval);
     expect(mission?.goal).toBe("Ship the timeline divider");
@@ -142,16 +136,12 @@ describe("mission server sync", () => {
 
   it("re-reads projects on projects.changed so the gate and phases stay live", async () => {
     fetchProjectsMock.mockResolvedValueOnce([projectDto([planRow])]);
-    const { initializeDesktopRuntime } =
-      await import("~/domains/project/lib/runtime-sync");
+    const { initializeDesktopRuntime } = await import("~/domains/project/lib/runtime-sync");
     const ws = createMockWsClient();
-    initializeDesktopRuntime(
-      { baseUrl: "http://127.0.0.1:1", token: "t" },
-      ws.client
-    );
+    initializeDesktopRuntime({ baseUrl: "http://127.0.0.1:1", token: "t" }, ws.client);
 
     await vi.waitFor(() => {
-      expect(fetchProjectsMock).toHaveBeenCalledTimes(1);
+      expect(fetchProjectsMock).toHaveBeenCalledOnce();
     });
     flush();
     expect(missions()).toHaveLength(0);
@@ -171,15 +161,16 @@ describe("mission server sync", () => {
     });
     flush();
     expect(missions()).toHaveLength(1);
-    expect(missions()[0]?.approval?.specSummary).toBe(
-      "Split compaction noise into one divider."
+    const approval = missions()[0]?.approval;
+    expect(approval?.kind).toBe("approve_build");
+    expect(approval?.kind === "approve_build" ? approval.specSummary : null).toBe(
+      "Split compaction noise into one divider.",
     );
   });
 
   it("moves an archived Mission out of the active list on the next sync", async () => {
     fetchProjectsMock.mockResolvedValue([projectDto([planRow, missionRow])]);
-    const { syncProjectsFromServer } =
-      await import("~/domains/project/lib/runtime-sync");
+    const { syncProjectsFromServer } = await import("~/domains/project/lib/runtime-sync");
     await syncProjectsFromServer();
     flush();
     expect(missions()).toHaveLength(1);

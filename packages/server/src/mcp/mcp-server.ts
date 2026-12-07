@@ -1,10 +1,7 @@
 import { Effect } from "effect";
 
-import {
-  missionError,
-  type McpWorkspaceKind,
-  type MissionToolExecutor,
-} from "../mission/mission-service.ts";
+import { missionError } from "../mission/mission-service.ts";
+import type { McpWorkspaceKind, MissionToolExecutor } from "../mission/mission-service.ts";
 import { findTool, toolsForKind } from "./tools.ts";
 
 /**
@@ -16,10 +13,10 @@ import { findTool, toolsForKind } from "./tools.ts";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 
-export const JSON_RPC_METHOD_NOT_FOUND = -32601;
-export const JSON_RPC_INVALID_PARAMS = -32602;
-export const JSON_RPC_PARSE_ERROR = -32700;
-export const JSON_RPC_UNAUTHORIZED = -32001;
+export const JSON_RPC_METHOD_NOT_FOUND = -32_601;
+export const JSON_RPC_INVALID_PARAMS = -32_602;
+export const JSON_RPC_PARSE_ERROR = -32_700;
+export const JSON_RPC_UNAUTHORIZED = -32_001;
 
 type JsonRpcId = string | number | null;
 
@@ -46,9 +43,7 @@ export type McpReply =
   | { readonly kind: "accepted" };
 
 const asRecord = (value: unknown): Record<string, unknown> =>
-  typeof value === "object" && value !== null
-    ? (value as Record<string, unknown>)
-    : {};
+  typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 
 const optionalString = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim().length > 0 ? value : undefined;
@@ -83,10 +78,7 @@ const callTool = (input: {
     // Role isolation is a hard boundary: a Plan session naming a Mission tool
     // is a protocol error, not a silent no-op.
     return Effect.succeed(
-      toolError(
-        input.id,
-        `tool ${input.name} is not available to a ${input.kind} workspace`
-      )
+      toolError(input.id, `tool ${input.name} is not available to a ${input.kind} workspace`),
     );
   }
 
@@ -96,7 +88,7 @@ const callTool = (input: {
       const goal = optionalString(input.args.goal);
       if (name === undefined || goal === undefined) {
         return Effect.succeed(
-          toolError(input.id, "create_mission requires non-empty name and goal")
+          toolError(input.id, "create_mission requires non-empty name and goal"),
         );
       }
       return Effect.map(
@@ -107,52 +99,32 @@ const callTool = (input: {
             : { harnessId: optionalString(input.args.harnessId) }),
           name,
         }),
-        (mission) => toolResult(input.id, { mission })
-      ).pipe(
-        Effect.catch((error) =>
-          Effect.succeed(toolError(input.id, error.message))
-        )
-      );
+        (result) => toolResult(input.id, result),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
     }
     case "list_missions": {
-      return Effect.map(
-        input.executor.listMissions(input.workspaceId),
-        (missions) => toolResult(input.id, { missions })
-      ).pipe(
-        Effect.catch((error) =>
-          Effect.succeed(toolError(input.id, error.message))
-        )
-      );
+      return Effect.map(input.executor.listMissions(input.workspaceId), (missions) =>
+        toolResult(input.id, { missions }),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
     }
     case "get_mission": {
       const missionId = optionalString(input.args.missionId);
       if (missionId === undefined) {
-        return Effect.succeed(
-          toolError(input.id, "get_mission requires missionId")
-        );
+        return Effect.succeed(toolError(input.id, "get_mission requires missionId"));
       }
-      return Effect.flatMap(
-        input.executor.getMission(input.workspaceId, missionId),
-        (mission) =>
-          Effect.succeed(
-            mission === null
-              ? toolError(input.id, `unknown mission: ${missionId}`)
-              : toolResult(input.id, { mission })
-          )
-      ).pipe(
-        Effect.catch((error) =>
-          Effect.succeed(toolError(input.id, error.message))
-        )
-      );
+      return Effect.flatMap(input.executor.getMission(input.workspaceId, missionId), (mission) =>
+        Effect.succeed(
+          mission === null
+            ? toolError(input.id, `unknown mission: ${missionId}`)
+            : toolResult(input.id, { mission }),
+        ),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
     }
     case "transition_mission": {
-      const to = input.args.to;
+      const { to } = input.args;
       if (to !== "build" && to !== "review") {
         return Effect.succeed(
-          toolError(
-            input.id,
-            'transition_mission requires to: "build" | "review"'
-          )
+          toolError(input.id, 'transition_mission requires to: "build" | "review"'),
         );
       }
       const specSummary = optionalString(input.args.specSummary);
@@ -163,17 +135,12 @@ const callTool = (input: {
           ...(specSummary === undefined ? {} : { specSummary }),
           to,
         }),
-        (mission) => toolResult(input.id, { mission })
-      ).pipe(
-        Effect.catch((error) =>
-          Effect.succeed(toolError(input.id, error.message))
-        )
-      );
+        (result) => toolResult(input.id, result),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
     }
-    default:
-      return Effect.succeed(
-        toolError(input.id, `unimplemented tool: ${input.name}`)
-      );
+    default: {
+      return Effect.succeed(toolError(input.id, `unimplemented tool: ${input.name}`));
+    }
   }
 };
 
@@ -209,7 +176,7 @@ export const handleMcpMessage = (input: {
 
   const params = asRecord(frame.params);
   switch (method) {
-    case "initialize":
+    case "initialize": {
       return Effect.succeed({
         id,
         kind: "result",
@@ -219,17 +186,21 @@ export const handleMcpMessage = (input: {
           serverInfo: { name: "sakti", version: "0.1.0" },
         },
       });
+    }
     case "notifications/initialized":
-    case "notifications/cancelled":
+    case "notifications/cancelled": {
       return Effect.succeed({ kind: "accepted" });
-    case "ping":
+    }
+    case "ping": {
       return Effect.succeed({ id, kind: "result", result: {} });
-    case "tools/list":
+    }
+    case "tools/list": {
       return Effect.succeed({
         id,
         kind: "result",
         result: { tools: toolsForKind(input.kind) },
       });
+    }
     case "tools/call": {
       const name = optionalString(params.name);
       if (name === undefined) {
@@ -249,29 +220,32 @@ export const handleMcpMessage = (input: {
         workspaceId: input.workspaceId,
       });
     }
-    default:
+    default: {
       return Effect.succeed({
         code: JSON_RPC_METHOD_NOT_FOUND,
         id,
         kind: "error",
         message: `Method not found: ${method}`,
       });
+    }
   }
 };
 
 /** Serializes a reply as an HTTP status + JSON body (202 has no body). */
 export const toMcpHttpResponse = (
-  reply: McpReply
+  reply: McpReply,
 ): { readonly status: number; readonly body: unknown } => {
   switch (reply.kind) {
-    case "accepted":
+    case "accepted": {
       return { body: undefined, status: 202 };
-    case "result":
+    }
+    case "result": {
       return {
         body: { id: reply.id, jsonrpc: "2.0", result: reply.result },
         status: 200,
       };
-    case "error":
+    }
+    case "error": {
       return {
         body: {
           error: { code: reply.code, message: reply.message },
@@ -280,14 +254,14 @@ export const toMcpHttpResponse = (
         },
         status: 200,
       };
+    }
   }
 };
 
 /** Exported for the transport's own argument validation tests. */
 export const validateToolCall = (
   kind: McpWorkspaceKind,
-  name: string
+  name: string,
 ): ReturnType<typeof findTool> => findTool(kind, name);
 
-export const invalidInput = (message: string) =>
-  missionError("invalid_input", message);
+export const invalidInput = (message: string) => missionError("invalid_input", message);

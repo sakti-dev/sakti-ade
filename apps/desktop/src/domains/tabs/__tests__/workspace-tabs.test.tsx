@@ -1,11 +1,5 @@
 import type { WorkspaceRowDto } from "@sakti-code/server";
-import {
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "@solidjs/testing-library";
+import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,14 +10,16 @@ import {
 } from "~/domains/workspace/stores/workspace-store";
 
 import { WorkspaceTabs } from "../components/workspace-tabs";
-import { closeTab, openTab, resetTabs, tabs } from "../stores/tabs-store";
+import { closeTab, openTab, resetTabs } from "../stores/tabs-store";
 
 const controlScriptMock = vi.hoisted(() => vi.fn());
 const fetchScriptsMock = vi.hoisted(() => vi.fn());
+const runMissionActionMock = vi.hoisted(() => vi.fn());
 
-vi.mock("~/shared/lib/server-api", () => ({
+vi.mock(import("~/shared/lib/server-api"), () => ({
   controlScript: (...args: unknown[]) => controlScriptMock(...args),
   fetchWorkspaceScripts: (...args: unknown[]) => fetchScriptsMock(...args),
+  runMissionAction: (...args: unknown[]) => runMissionActionMock(...args),
 }));
 
 const WS = "sakti-code:plan";
@@ -45,13 +41,13 @@ const planRow: WorkspaceRowDto = {
   worktreePath: "/tmp/sakti",
 };
 
-const getTablist = () =>
-  screen.getByRole("tablist", { name: "Workspace tabs" });
+const getTablist = () => screen.getByRole("tablist", { name: "Workspace tabs" });
 
 describe(WorkspaceTabs, () => {
   beforeEach(() => {
     controlScriptMock.mockReset();
     fetchScriptsMock.mockReset();
+    runMissionActionMock.mockReset();
     fetchScriptsMock.mockResolvedValue(null);
     resetTabs();
     setProjectWorkspaces("sakti-code", [planRow]);
@@ -68,17 +64,13 @@ describe(WorkspaceTabs, () => {
 
     expect(within(tabButtons[0]).getByText("Chat")).toBeTruthy();
     expect(tabButtons[0].getAttribute("aria-selected")).toBe("true");
-    expect(
-      within(tablist).queryByRole("button", { name: "Close Chat" })
-    ).toBeNull();
+    expect(within(tablist).queryByRole("button", { name: "Close Chat" })).toBeNull();
   });
 
   it("opens a tab via the new tab button and activates it", async () => {
     render(() => <WorkspaceTabs />);
 
-    await fireEvent.click(
-      within(getTablist()).getByRole("button", { name: "New tab" })
-    );
+    await fireEvent.click(within(getTablist()).getByRole("button", { name: "New tab" }));
 
     const tablist = getTablist();
     const tabButtons = within(tablist).getAllByRole("tab");
@@ -110,9 +102,7 @@ describe(WorkspaceTabs, () => {
     flush();
     render(() => <WorkspaceTabs />);
 
-    await fireEvent.click(
-      within(getTablist()).getByRole("button", { name: "Close session.ts" })
-    );
+    await fireEvent.click(within(getTablist()).getByRole("button", { name: "Close session.ts" }));
 
     const tabButtons = within(getTablist()).getAllByRole("tab");
     expect(tabButtons).toHaveLength(1);
@@ -164,23 +154,65 @@ describe(WorkspaceTabs, () => {
     expect(within(menu).getByText("server")).toBeTruthy();
     expect(within(menu).getByText("check")).toBeTruthy();
 
-    await fireEvent.click(
-      within(menu).getByRole("menuitem", { name: /server/ })
-    );
+    await fireEvent.click(within(menu).getByRole("menuitem", { name: /server/ }));
 
     // Launching opens the dedicated runner tab and starts the process.
     await waitFor(() => {
-      expect(
-        within(getTablist()).getByRole("tab", { name: "server" })
-      ).toBeTruthy();
+      expect(within(getTablist()).getByRole("tab", { name: "server" })).toBeTruthy();
     });
     expect(
-      within(getTablist())
-        .getByRole("tab", { name: "server" })
-        .getAttribute("aria-selected")
+      within(getTablist()).getByRole("tab", { name: "server" }).getAttribute("aria-selected"),
     ).toBe("true");
     await waitFor(() => {
       expect(controlScriptMock).toHaveBeenCalledWith(WS, "server", "start");
+    });
+  });
+
+  it("shows PR-style merge split button in header when Mission is in_review and supports Mark Done / Archive", async () => {
+    const missionId = "sakti-code:timeline-divider";
+    const inReviewMission: WorkspaceRowDto = {
+      baseBranch: "main",
+      branch: "sakti/timeline-divider",
+      goal: "Ship divider",
+      id: missionId,
+      kind: "mission",
+      name: "Timeline Divider",
+      overridesProfile: false,
+      pendingApproval: null,
+      phase: "review",
+      projectId: "sakti-code",
+      reviewRound: 1,
+      specSummary: "Spec",
+      status: "in_review",
+      worktreePath: "/tmp/wt",
+    };
+    setProjectWorkspaces("sakti-code", [planRow, inReviewMission]);
+    setActiveWorkspaceId(missionId);
+    flush();
+
+    runMissionActionMock.mockResolvedValue({
+      conflict: null,
+      error: null,
+      mission: { ...inReviewMission, phase: "done", status: "done" },
+    });
+
+    render(() => <WorkspaceTabs />);
+
+    expect(screen.getByTestId("header-mission-merge")).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("button", { name: "More merge actions" }));
+    const markDoneItem = await screen.findByRole("menuitem", {
+      name: "Mark Done",
+    });
+    await fireEvent.click(markDoneItem);
+
+    await waitFor(() => {
+      expect(runMissionActionMock).toHaveBeenCalledWith(missionId, "mark-done", {
+        mode: undefined,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("header-mission-archive")).toBeTruthy();
     });
   });
 });

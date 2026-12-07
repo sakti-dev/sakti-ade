@@ -39,10 +39,7 @@ export type {
   HarnessInstallerOptions,
   HarnessInstallerPlatform,
 } from "./harness/harness-installer.ts";
-export {
-  runHarnessPreflight,
-  verifyHarnessConnection,
-} from "./harness/harness-preflight.ts";
+export { runHarnessPreflight, verifyHarnessConnection } from "./harness/harness-preflight.ts";
 export {
   createHarnessRegistry,
   harnessBinaryCandidates,
@@ -63,11 +60,7 @@ export {
   type AcpContextUsage,
   type CompactionOutcome,
 } from "./harness/context-timeline.ts";
-export {
-  HistoryError,
-  HistoryStore,
-  planWorkspaceId,
-} from "./history/history-store.ts";
+export { HistoryError, HistoryStore, planWorkspaceId } from "./history/history-store.ts";
 export {
   DEFAULT_PROFILE_ID,
   DEFAULT_PROFILE_SEEDS,
@@ -79,17 +72,11 @@ export {
 export type { ProfileSeed } from "./profiles/profile-roles.ts";
 export { discoverHarnessConfigOptions } from "./harness/harness-discovery.ts";
 export type { DiscoverHarnessInput } from "./harness/harness-discovery.ts";
-export type {
-  WorkspaceConfigPrefs,
-  WorkspaceLocation,
-} from "./history/history-store.ts";
+export type { WorkspaceConfigPrefs, WorkspaceLocation } from "./history/history-store.ts";
 export { ChatHub, ChatHubError } from "./hub/chat-hub.ts";
 export { ScriptRunner, ScriptRunnerError } from "./scripts/script-runner.ts";
 export type { ScriptRunnerEvent } from "./scripts/script-runner.ts";
-export {
-  parseScriptsConfig,
-  readScriptsConfig,
-} from "./scripts/scripts-config.ts";
+export { parseScriptsConfig, readScriptsConfig } from "./scripts/scripts-config.ts";
 export { inspectOnboarding } from "./workspace/onboarding.ts";
 export {
   MAX_REVIEW_ROUNDS,
@@ -98,8 +85,13 @@ export {
   REVIEW_VERDICT_PASS,
 } from "./mission/mission-prompts.ts";
 export { MissionError, missionError } from "./mission/mission-service.ts";
+export {
+  buildSequentialOrchestrationSnapshot,
+  type SequentialOrchestrationInput,
+} from "./mission/orchestration-snapshot.ts";
 export type {
   CreateMissionInput,
+  CreateMissionResult,
   McpWorkspaceKind,
   MissionActionOutcome,
   MissionToolExecutor,
@@ -107,16 +99,13 @@ export type {
 } from "./mission/mission-service.ts";
 export { findTool, toolsForKind } from "./mcp/tools.ts";
 export type { McpToolDefinition } from "./mcp/tools.ts";
-export {
-  handleMcpMessage,
-  MCP_PROTOCOL_VERSION,
-  toMcpHttpResponse,
-} from "./mcp/mcp-server.ts";
+export { handleMcpMessage, MCP_PROTOCOL_VERSION, toMcpHttpResponse } from "./mcp/mcp-server.ts";
 export {
   archiveMissionWorktree,
   createMissionWorktree,
   mergeMissionBranch,
   missionSlug,
+  previewMissionWorktree,
   renameMissionBranch,
 } from "./worktree/worktree-manager.ts";
 export { handleHttpRequest, makeToken } from "./server/chat-server.ts";

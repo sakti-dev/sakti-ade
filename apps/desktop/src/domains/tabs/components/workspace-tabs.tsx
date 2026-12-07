@@ -4,14 +4,9 @@ import { cn } from "~/shared/lib/cn";
 
 import "./workspace-tabs.css";
 
-import {
-  activateTab,
-  activeTabId,
-  closeTab,
-  openTab,
-  tabs,
-} from "../stores/tabs-store";
+import { activateTab, activeTabId, closeTab, openTab, tabs } from "../stores/tabs-store";
 import type { Tab } from "../stores/tabs-store";
+import { MissionMergeControl } from "./mission-merge-control";
 import { RunMenu } from "./run-menu";
 
 const TabItem = (props: { tab: Tab }) => {
@@ -35,16 +30,10 @@ const TabItem = (props: { tab: Tab }) => {
     >
       <button
         aria-selected={isActive() ? "true" : "false"}
-        class={cn(
-          "ws-tab",
-          props.tab.pinned && "ws-tab-first",
-          isActive() && "ws-tab-active"
-        )}
+        class={cn("ws-tab", props.tab.pinned && "ws-tab-first", isActive() && "ws-tab-active")}
         onClick={() => activateTab(props.tab.id)}
         role="tab"
-        title={
-          props.tab.pinned ? `${props.tab.title} (pinned)` : props.tab.title
-        }
+        title={props.tab.pinned ? `${props.tab.title} (pinned)` : props.tab.title}
         type="button"
       >
         <Show when={props.tab.pinned}>
@@ -85,6 +74,9 @@ export const WorkspaceTabs = () => (
     >
       +
     </button>
-    <RunMenu />
+    <div class="ml-auto flex items-center gap-1.5">
+      <RunMenu />
+      <MissionMergeControl />
+    </div>
   </div>
 );

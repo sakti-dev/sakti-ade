@@ -1,5 +1,6 @@
 import type {
   AcpRegistryAgentDto,
+  BuildExecutionMode,
   ConfigOptionDto,
   FileContentDto,
   FileDiffDto,
@@ -45,7 +46,7 @@ export const getServerApiConfig = (): ServerApiConfig | null => config;
  */
 const request = async <T>(
   path: string,
-  init?: RequestInit
+  init?: RequestInit,
 ): Promise<{ status: number; body: T; error?: string } | null> => {
   if (!config || typeof fetch === "undefined") {
     return null;
@@ -54,9 +55,7 @@ const request = async <T>(
     const response = await fetch(`${config.baseUrl}${path}`, {
       ...init,
       headers: {
-        ...(init?.body === undefined
-          ? {}
-          : { "content-type": "application/json" }),
+        ...(init?.body === undefined ? {} : { "content-type": "application/json" }),
         authorization: `Bearer ${config.token}`,
         ...init?.headers,
       },
@@ -69,9 +68,7 @@ const request = async <T>(
         error?: { message?: string } | string;
       } | null;
       const message =
-        typeof failure?.error === "string"
-          ? failure.error
-          : (failure?.error?.message ?? undefined);
+        typeof failure?.error === "string" ? failure.error : (failure?.error?.message ?? undefined);
       return {
         body: null as T,
         status: response.status,
@@ -92,22 +89,18 @@ const request = async <T>(
  * Registered ACP harnesses plus availability/auth and the cached model
  * catalog (`GET /harnesses`).
  */
-export const fetchHarnesses = async (): Promise<
-  readonly HarnessAvailabilityDto[] | null
-> => {
-  const result = await request<{ harnesses: HarnessAvailabilityDto[] }>(
-    "/harnesses"
-  );
+export const fetchHarnesses = async (): Promise<readonly HarnessAvailabilityDto[] | null> => {
+  const result = await request<{ harnesses: HarnessAvailabilityDto[] }>("/harnesses");
   return result?.body?.harnesses ?? null;
 };
 
 /** `POST /harnesses/:id/discover` (**Refresh Models**). */
 export const discoverHarnessModels = async (
-  harnessId: string
+  harnessId: string,
 ): Promise<readonly ConfigOptionDto[] | null> => {
   const result = await request<{ configOptions: ConfigOptionDto[] }>(
     `/harnesses/${encodeURIComponent(harnessId)}/discover`,
-    { method: "POST" }
+    { method: "POST" },
   );
   return result?.body?.configOptions ?? null;
 };
@@ -115,14 +108,14 @@ export const discoverHarnessModels = async (
 /** `PUT /harnesses/:id/binary-path`: persists the user override. */
 export const setHarnessBinaryPathRequest = async (
   harnessId: string,
-  binaryPath: string | null
+  binaryPath: string | null,
 ): Promise<readonly HarnessAvailabilityDto[] | null> => {
   const result = await request<{ harnesses: HarnessAvailabilityDto[] }>(
     `/harnesses/${encodeURIComponent(harnessId)}/binary-path`,
     {
       body: JSON.stringify({ binaryPath }),
       method: "PUT",
-    }
+    },
   );
   return result?.body?.harnesses ?? null;
 };
@@ -143,7 +136,7 @@ const parseHarnessList = (
   body:
     | { readonly harnesses?: readonly HarnessAvailabilityDto[] }
     | readonly HarnessAvailabilityDto[]
-    | null
+    | null,
 ): readonly HarnessAvailabilityDto[] | null => {
   if (isResponseRecord(body)) {
     return body.harnesses ?? null;
@@ -154,22 +147,18 @@ const parseHarnessList = (
 /** First actionable failure message: transport error or in-body `error`. */
 const requestErrorMessage = (
   transport: string | undefined,
-  body: { readonly error?: string | undefined } | null
+  body: { readonly error?: string | undefined } | null,
 ): string | undefined => transport ?? body?.error ?? undefined;
 
 /** `GET /harnesses/registry?q=`: ACP Registry agents with install state. */
 export const fetchRegistryHarnesses = async (
-  query?: string
+  query?: string,
 ): Promise<readonly AcpRegistryAgentDto[] | null> => {
   const trimmed = query?.trim();
   const search =
-    trimmed === undefined || trimmed.length === 0
-      ? ""
-      : `?q=${encodeURIComponent(trimmed)}`;
+    trimmed === undefined || trimmed.length === 0 ? "" : `?q=${encodeURIComponent(trimmed)}`;
   const result = await request<
-    | { readonly agents?: readonly AcpRegistryAgentDto[] }
-    | readonly AcpRegistryAgentDto[]
-    | null
+    { readonly agents?: readonly AcpRegistryAgentDto[] } | readonly AcpRegistryAgentDto[] | null
   >(`/harnesses/registry${search}`);
   const body = result?.body ?? null;
   if (isResponseRecord(body)) {
@@ -183,7 +172,7 @@ export const fetchRegistryHarnesses = async (
  * returns the refreshed availability snapshot.
  */
 export const registerHarnessRequest = async (
-  input: RegisterHarnessInput
+  input: RegisterHarnessInput,
 ): Promise<{
   readonly harnesses: readonly HarnessAvailabilityDto[];
   readonly error?: string;
@@ -207,7 +196,7 @@ export const registerHarnessRequest = async (
 
 /** `DELETE /harnesses/:id`: removes a non-builtin provider registration. */
 export const unregisterHarnessRequest = async (
-  harnessId: string
+  harnessId: string,
 ): Promise<{
   readonly harnesses: readonly HarnessAvailabilityDto[];
   readonly error?: string;
@@ -230,7 +219,7 @@ export const unregisterHarnessRequest = async (
 
 /** `POST /harnesses/:id/install`: starts a managed (app-owned) install. */
 export const installHarnessRequest = async (
-  harnessId: string
+  harnessId: string,
 ): Promise<readonly HarnessAvailabilityDto[] | null> => {
   const result = await request<
     | { readonly harnesses?: readonly HarnessAvailabilityDto[] }
@@ -244,7 +233,7 @@ export const installHarnessRequest = async (
 
 /** `DELETE /harnesses/:id/install`: removes the managed install. */
 export const uninstallHarnessRequest = async (
-  harnessId: string
+  harnessId: string,
 ): Promise<readonly HarnessAvailabilityDto[] | null> => {
   const result = await request<
     | { readonly harnesses?: readonly HarnessAvailabilityDto[] }
@@ -261,7 +250,7 @@ export const uninstallHarnessRequest = async (
  * returns the per-path diagnostics plus the detected version.
  */
 export const verifyHarnessRequest = async (
-  harnessId: string
+  harnessId: string,
 ): Promise<HarnessVerifyResultDto | null> => {
   const result = await request<
     HarnessVerifyResultDto | { readonly result?: HarnessVerifyResultDto } | null
@@ -297,60 +286,48 @@ export const updateProfileRequest = async (
   input: {
     readonly name?: string;
     readonly roles?: ProfileRoles;
-  }
+  },
 ): Promise<ProfileDto | null> => {
   const result = await request<{ profile: ProfileDto }>(
     `/settings/profiles/${encodeURIComponent(profileId)}`,
-    { body: JSON.stringify(input), method: "PUT" }
+    { body: JSON.stringify(input), method: "PUT" },
   );
   return result?.body?.profile ?? null;
 };
 
-export const deleteProfileRequest = async (
-  profileId: string
-): Promise<boolean> => {
-  const result = await request(
-    `/settings/profiles/${encodeURIComponent(profileId)}`,
-    { method: "DELETE" }
-  );
+export const deleteProfileRequest = async (profileId: string): Promise<boolean> => {
+  const result = await request(`/settings/profiles/${encodeURIComponent(profileId)}`, {
+    method: "DELETE",
+  });
   return result?.status === 204;
 };
 
 export const setActiveProfileRequest = async (
-  profileId: string
+  profileId: string,
 ): Promise<SettingsProfilesDto | null> => {
-  const result = await request<SettingsProfilesDto>(
-    "/settings/active-profile",
-    { body: JSON.stringify({ profileId }), method: "POST" }
-  );
+  const result = await request<SettingsProfilesDto>("/settings/active-profile", {
+    body: JSON.stringify({ profileId }),
+    method: "POST",
+  });
   return result?.body ?? null;
 };
 
-export const fetchProjects = async (): Promise<
-  readonly ProjectWithWorkspacesDto[] | null
-> => {
-  const result = await request<{ projects: ProjectWithWorkspacesDto[] }>(
-    "/projects"
-  );
+export const fetchProjects = async (): Promise<readonly ProjectWithWorkspacesDto[] | null> => {
+  const result = await request<{ projects: ProjectWithWorkspacesDto[] }>("/projects");
   return result?.body?.projects ?? null;
 };
 
 export const createProjectRequest = async (
-  rootPath: string
+  rootPath: string,
 ): Promise<ProjectWithWorkspacesDto | null> => {
-  const result = await request<{ project: ProjectWithWorkspacesDto }>(
-    "/projects",
-    {
-      body: JSON.stringify({ rootPath }),
-      method: "POST",
-    }
-  );
+  const result = await request<{ project: ProjectWithWorkspacesDto }>("/projects", {
+    body: JSON.stringify({ rootPath }),
+    method: "POST",
+  });
   return result?.body?.project ?? null;
 };
 
-export const deleteProjectRequest = async (
-  projectId: string
-): Promise<boolean> => {
+export const deleteProjectRequest = async (projectId: string): Promise<boolean> => {
   const result = await request(`/projects/${encodeURIComponent(projectId)}`, {
     method: "DELETE",
   });
@@ -360,22 +337,16 @@ export const deleteProjectRequest = async (
 /** Shared GET for the plain (non-`files/*`) workspace-scoped read routes. */
 const fetchWorkspaceRoute = async <T>(
   workspaceId: string,
-  route: "context" | "onboarding" | "scripts"
+  route: "context" | "onboarding" | "scripts",
 ): Promise<T | null> => {
-  const result = await request<T>(
-    `/workspaces/${encodeURIComponent(workspaceId)}/${route}`
-  );
+  const result = await request<T>(`/workspaces/${encodeURIComponent(workspaceId)}/${route}`);
   return result?.body ?? null;
 };
 
-export const fetchOnboardingStatus = (
-  workspaceId: string
-): Promise<OnboardingStatusDto | null> =>
+export const fetchOnboardingStatus = (workspaceId: string): Promise<OnboardingStatusDto | null> =>
   fetchWorkspaceRoute<OnboardingStatusDto>(workspaceId, "onboarding");
 
-export const fetchWorkspaceScripts = (
-  workspaceId: string
-): Promise<WorkspaceScriptsDto | null> =>
+export const fetchWorkspaceScripts = (workspaceId: string): Promise<WorkspaceScriptsDto | null> =>
   fetchWorkspaceRoute<WorkspaceScriptsDto>(workspaceId, "scripts");
 
 export type ScriptAction = "restart" | "start" | "stop";
@@ -383,19 +354,21 @@ export type ScriptAction = "restart" | "start" | "stop";
 export const controlScript = async (
   workspaceId: string,
   scriptName: string,
-  action: ScriptAction
+  action: ScriptAction,
 ): Promise<ScriptStateDto | null> => {
   const result = await request<{ script: ScriptStateDto }>(
     `/workspaces/${encodeURIComponent(workspaceId)}/scripts/${encodeURIComponent(
-      scriptName
+      scriptName,
     )}/${action}`,
-    { method: "POST" }
+    { method: "POST" },
   );
   return result?.body?.script ?? null;
 };
 
 /** Mission action route suffix; mirrors the server's lifecycle endpoints. */
 export type MissionActionRoute =
+  | "approve-mission"
+  | "dismiss-mission"
   | "approve-build"
   | "complete-merge"
   | "mark-done"
@@ -408,17 +381,20 @@ export interface MissionActionResult {
 }
 
 /**
- * Runs one Mission lifecycle action (`Approve to Build`, `Complete & Merge`,
- * `Mark Done`, `Archive`). Never throws: callers render `error`/`conflict`.
+ * Runs one Mission lifecycle action (`Approve Mission`, `Dismiss Mission`,
+ * `Approve to Build`, `Complete & Merge`, `Mark Done`, `Archive`). Never
+ * throws: callers render `error`/`conflict`.
  */
 export const runMissionAction = async (
   workspaceId: string,
-  route: MissionActionRoute
+  route: MissionActionRoute,
+  options?: { readonly mode?: BuildExecutionMode | undefined },
 ): Promise<MissionActionResult> => {
   const result = await request<{
     mission: WorkspaceRowDto;
     conflict: MissionConflictDto | null;
   }>(`/workspaces/${encodeURIComponent(workspaceId)}/${route}`, {
+    ...(options?.mode === undefined ? {} : { body: JSON.stringify({ mode: options.mode }) }),
     method: "POST",
   });
   if (result === null) {
@@ -435,27 +411,25 @@ export const runMissionAction = async (
 const fetchWorkspaceFileRoute = async <T>(
   workspaceId: string,
   action: "content" | "diff" | "search" | "tree",
-  params: Record<string, string> = {}
+  params: Record<string, string> = {},
 ): Promise<T | null> => {
   const query = new URLSearchParams(params).toString();
   const result = await request<T>(
     `/workspaces/${encodeURIComponent(workspaceId)}/files/${action}${
       query.length > 0 ? `?${query}` : ""
-    }`
+    }`,
   );
   return result?.body ?? null;
 };
 
 /** `GET /workspaces/:id/files/tree`: names, git flags, folder summaries. */
-export const fetchWorkspaceFileTree = (
-  workspaceId: string
-): Promise<WorkspaceFileTreeDto | null> =>
+export const fetchWorkspaceFileTree = (workspaceId: string): Promise<WorkspaceFileTreeDto | null> =>
   fetchWorkspaceFileRoute<WorkspaceFileTreeDto>(workspaceId, "tree");
 
 /** `GET /workspaces/:id/files/search?q=`: grouped `rg --json` line hits. */
 export const fetchWorkspaceFileSearch = (
   workspaceId: string,
-  query: string
+  query: string,
 ): Promise<FileSearchResultDto | null> =>
   query.trim().length === 0
     ? Promise.resolve({ groups: [], query: "", truncated: false, workspaceId })
@@ -466,7 +440,7 @@ export const fetchWorkspaceFileSearch = (
 /** `GET /workspaces/:id/files/content?path=`: guarded text read. */
 export const fetchWorkspaceFileContent = (
   workspaceId: string,
-  relativePath: string
+  relativePath: string,
 ): Promise<FileContentDto | null> =>
   fetchWorkspaceFileRoute<FileContentDto>(workspaceId, "content", {
     path: relativePath,
@@ -476,7 +450,7 @@ export const fetchWorkspaceFileContent = (
 export const fetchWorkspaceFileDiff = (
   workspaceId: string,
   relativePath: string,
-  scope: FileDiffScope
+  scope: FileDiffScope,
 ): Promise<FileDiffDto | null> =>
   fetchWorkspaceFileRoute<FileDiffDto>(workspaceId, "diff", {
     path: relativePath,
@@ -488,7 +462,5 @@ export const fetchWorkspaceFileDiff = (
  * commands, canonical SQLite history, and the estimated usage split for the
  * **Context** (**Standard Memory**) pane.
  */
-export const fetchWorkspaceContext = (
-  workspaceId: string
-): Promise<WorkspaceContextDto | null> =>
+export const fetchWorkspaceContext = (workspaceId: string): Promise<WorkspaceContextDto | null> =>
   fetchWorkspaceRoute<WorkspaceContextDto>(workspaceId, "context");

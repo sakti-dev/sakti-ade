@@ -20,7 +20,7 @@ export interface McpToolDefinition {
 
 const createMissionTool: McpToolDefinition = {
   description:
-    "Delegate a piece of work to a new Mission: allocates an isolated git worktree and starts its specify turn. Use this instead of doing the implementation yourself.",
+    "Propose a new Mission for user confirmation (stages an Approve Mission gate on Plan; worktree allocation and the Specify turn start once the user approves). Use this instead of doing the implementation yourself.",
   inputSchema: {
     additionalProperties: false,
     properties: {
@@ -78,7 +78,8 @@ const transitionMissionTool: McpToolDefinition = {
         type: "string",
       },
       specSummary: {
-        description: "Concrete implementation plan produced by specify.",
+        description:
+          "Concrete Markdown implementation plan produced by specify (rendered as Plan.md in the UI).",
         type: "string",
       },
       to: { enum: ["build", "review"], type: "string" },
@@ -95,18 +96,11 @@ export const PLAN_TOOLS: readonly McpToolDefinition[] = [
   getMissionTool,
 ];
 
-export const MISSION_TOOLS: readonly McpToolDefinition[] = [
-  transitionMissionTool,
-];
+export const MISSION_TOOLS: readonly McpToolDefinition[] = [transitionMissionTool];
 
 /** Strict role scoping: Plan delegates, Mission reports its own lifecycle. */
-export const toolsForKind = (
-  kind: McpWorkspaceKind
-): readonly McpToolDefinition[] =>
+export const toolsForKind = (kind: McpWorkspaceKind): readonly McpToolDefinition[] =>
   kind === "plan" ? PLAN_TOOLS : MISSION_TOOLS;
 
-export const findTool = (
-  kind: McpWorkspaceKind,
-  name: string
-): McpToolDefinition | undefined =>
+export const findTool = (kind: McpWorkspaceKind, name: string): McpToolDefinition | undefined =>
   toolsForKind(kind).find((tool) => tool.name === name);
