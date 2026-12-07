@@ -2,11 +2,18 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
-import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt } from "drizzle-orm";
 import { Context, Effect, Layer, Schema } from "effect";
 
 import { openDb } from "../db/db.ts";
-import { blocks, projects, queuedMessages, turns, workspaces } from "../db/schema.ts";
+import {
+  blocks,
+  planProgressUpdates,
+  projects,
+  queuedMessages,
+  turns,
+  workspaces,
+} from "../db/schema.ts";
 import { dialectForHarnessId } from "../harness/acp-dialect.ts";
 import type { RegisteredProviderSpec } from "../harness/harness-contracts.ts";
 import type {
@@ -589,7 +596,48 @@ const asOptionalString = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
 
 const asOptionalWorkflow = (value: unknown): MissionWorkflow | undefined =>
-  value === "full" || value === "hotfix" ? value : undefined;
+  value === "full" || value === "hotfix" || value === "onboarding" ? value : undefined;
+
+/**
+ * Tolerant decode for a stored `plan_progress_updates.payload_json` row; any
+ * malformed payload reads `null` so one bad row cannot break Plan dispatch.
+ */
+const parseMissionProgressDigest = (raw: string): MissionProgressDigest | null => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  const missionId = asOptionalString(record.missionId);
+  const name = asOptionalString(record.name);
+  const workflow = asOptionalWorkflow(record.workflow);
+  const outcome = record.outcome;
+  if (
+    missionId === undefined ||
+    name === undefined ||
+    workflow === undefined ||
+    (outcome !== "merged" && outcome !== "done")
+  ) {
+    return null;
+  }
+  return {
+    baseBranch: asOptionalString(record.baseBranch) ?? null,
+    branch: asOptionalString(record.branch) ?? null,
+    completedAt: asOptionalString(record.completedAt) ?? "",
+    diffStat: asOptionalString(record.diffStat) ?? null,
+    goal: asOptionalString(record.goal) ?? null,
+    missionId,
+    name,
+    outcome,
+    summary: asOptionalString(record.summary) ?? null,
+    workflow,
+  };
+};
 
 const parseApproveMissionGate = (parsed: Record<string, unknown>): MissionApprovalDto | null => {
   const name = asOptionalString(parsed.name);
@@ -690,6 +738,25 @@ export interface MissionRowCreate {
 }
 
 const FLUSH_INTERVAL_MS = 250;
+
+/**
+ * Silent Plan progress report for one completed Mission. Enqueued when a
+ * Mission merges, is marked done, or finishes onboarding; injected into the
+ * next outbound Plan `session/prompt` as `<system_progress_update>` and never
+ * written into persisted turn text.
+ */
+export interface MissionProgressDigest {
+  readonly missionId: string;
+  readonly name: string;
+  readonly workflow: MissionWorkflow;
+  readonly outcome: "merged" | "done";
+  readonly branch: string | null;
+  readonly baseBranch: string | null;
+  readonly goal: string | null;
+  readonly summary: string | null;
+  readonly diffStat: string | null;
+  readonly completedAt: string;
+}
 
 export class HistoryStore extends Context.Service<
   HistoryStore,
@@ -969,6 +1036,32 @@ export class HistoryStore extends Context.Service<
      * the id is unknown or the provider is built-in.
      */
     readonly deleteRegisteredProvider: (providerId: string) => Effect.Effect<boolean, HistoryError>;
+    /** Queues one silent Plan progress digest for a completed Mission. */
+    readonly enqueuePlanProgressUpdate: (input: {
+      readonly projectId: string;
+      readonly missionId: string;
+      readonly digest: MissionProgressDigest;
+    }) => Effect.Effect<void, HistoryError>;
+    /**
+     * Undelivered digests for a project, oldest first, each with its queue row
+     * id so the caller can mark exactly those rows delivered.
+     */
+    readonly listUndeliveredPlanProgressUpdates: (
+      projectId: string,
+    ) => Effect.Effect<readonly (MissionProgressDigest & { readonly id: string })[], HistoryError>;
+    /**
+     * The most recent `limit` digests for a project (delivered or not),
+     * oldest first, for Plan system instructions on spawn/restart.
+     */
+    readonly listRecentPlanProgressUpdates: (
+      projectId: string,
+      limit: number,
+    ) => Effect.Effect<readonly MissionProgressDigest[], HistoryError>;
+    /** Stamps `delivered_turn_id`; call only after the prompt dispatched. */
+    readonly markPlanProgressUpdatesDelivered: (
+      ids: readonly string[],
+      turnId: string,
+    ) => Effect.Effect<void, HistoryError>;
     readonly flush: Effect.Effect<void, HistoryError>;
   }
 >()("@sakti/HistoryStore") {
@@ -2241,6 +2334,86 @@ export class HistoryStore extends Context.Service<
             return row === undefined ? null : readProject(row);
           });
 
+        const enqueuePlanProgressUpdate = (input: {
+          readonly projectId: string;
+          readonly missionId: string;
+          readonly digest: MissionProgressDigest;
+        }): Effect.Effect<void, HistoryError> =>
+          runDb(() => {
+            sqlite
+              .prepare(
+                `INSERT INTO plan_progress_updates
+                   (id, project_id, mission_id, payload_json, created_at, delivered_turn_id)
+                 VALUES (?, ?, ?, ?, ?, NULL)`,
+              )
+              .run(
+                randomUUID(),
+                input.projectId,
+                input.missionId,
+                JSON.stringify(input.digest),
+                input.digest.completedAt.length > 0 ? input.digest.completedAt : nowIso(),
+              );
+          });
+
+        const listUndeliveredPlanProgressUpdates = (
+          projectId: string,
+        ): Effect.Effect<
+          readonly (MissionProgressDigest & { readonly id: string })[],
+          HistoryError
+        > =>
+          runDb(() =>
+            db
+              .select()
+              .from(planProgressUpdates)
+              .where(
+                and(
+                  eq(planProgressUpdates.projectId, projectId),
+                  isNull(planProgressUpdates.deliveredTurnId),
+                ),
+              )
+              .orderBy(asc(planProgressUpdates.createdAt))
+              .all()
+              .flatMap((row) => {
+                const digest = parseMissionProgressDigest(row.payloadJson);
+                return digest === null ? [] : [{ ...digest, id: row.id }];
+              }),
+          );
+
+        const listRecentPlanProgressUpdates = (
+          projectId: string,
+          limit: number,
+        ): Effect.Effect<readonly MissionProgressDigest[], HistoryError> =>
+          runDb(() =>
+            db
+              .select()
+              .from(planProgressUpdates)
+              .where(eq(planProgressUpdates.projectId, projectId))
+              .orderBy(desc(planProgressUpdates.createdAt))
+              .limit(Math.max(0, limit))
+              .all()
+              .flatMap((row) => {
+                const digest = parseMissionProgressDigest(row.payloadJson);
+                return digest === null ? [] : [digest];
+              })
+              .reverse(),
+          );
+
+        const markPlanProgressUpdatesDelivered = (
+          ids: readonly string[],
+          turnId: string,
+        ): Effect.Effect<void, HistoryError> =>
+          runDb(() => {
+            if (ids.length === 0) {
+              return;
+            }
+            sqlite
+              .prepare(
+                `UPDATE plan_progress_updates SET delivered_turn_id = ?
+                 WHERE id IN (${ids.map(() => "?").join(", ")})`,
+              )
+              .run(turnId, ...ids);
+          });
+
         return {
           seedWorkspace,
           createTurn,
@@ -2309,6 +2482,10 @@ export class HistoryStore extends Context.Service<
             runDb(() => profileStore.upsertRegisteredProvider(spec)),
           deleteRegisteredProvider: (providerId) =>
             runDb(() => profileStore.deleteRegisteredProvider(providerId)),
+          enqueuePlanProgressUpdate,
+          listUndeliveredPlanProgressUpdates,
+          listRecentPlanProgressUpdates,
+          markPlanProgressUpdatesDelivered,
           flush,
         };
       }),

@@ -284,7 +284,10 @@ export const permissionModeFromAcpValue = (value: string): PermissionMode => {
 const elicitationReply = (
   command: Extract<ClientCommand, { type: "permission.reply" }>,
 ):
-  | { readonly action: "accept"; readonly content: Record<string, string> }
+  | {
+      readonly action: "accept";
+      readonly content: Readonly<Record<string, string | readonly string[]>>;
+    }
   | {
       readonly action: "decline";
     } =>
@@ -4063,6 +4066,16 @@ export class ChatHub extends Context.Service<
             }
             case "mark_done": {
               return markDone(workspaceId);
+            }
+            // Wired by the onboarding-Mission workstream; the action exists in
+            // the protocol so the renderer and router can type against it.
+            case "start_onboarding": {
+              return Effect.fail(
+                missionError(
+                  "invalid_input",
+                  "start_onboarding is not available in this build yet",
+                ),
+              );
             }
             case "archive": {
               return archiveMission(workspaceId);

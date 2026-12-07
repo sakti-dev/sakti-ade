@@ -128,9 +128,9 @@ const writeScriptsConfig = (
   dir: string,
   content: Record<string, unknown>
 ): void => {
-  fs.mkdirSync(path.join(dir, ".sakti"), { recursive: true });
+  fs.mkdirSync(path.join(dir, ".agents"), { recursive: true });
   fs.writeFileSync(
-    path.join(dir, ".sakti", "scripts.json"),
+    path.join(dir, ".agents", "scripts.json"),
     JSON.stringify(content)
   );
 };
@@ -269,7 +269,7 @@ describe("projects HTTP CRUD", () => {
 });
 
 describe("workspace onboarding inspection", () => {
-  it("reports missing git commit, AGENTS.md, and .sakti for uninitialized folders", async () => {
+  it("reports missing git commit, AGENTS.md, and .agents/scripts.json for uninitialized folders", async () => {
     const dir = makeTempDir("sakti-onboarding-");
     const { scope, runtime } = await startTestRuntime(dir);
     try {
@@ -289,13 +289,13 @@ describe("workspace onboarding inspection", () => {
       const status = (await response.json()) as {
         hasAgentsMd: boolean;
         hasGitCommit: boolean;
-        hasSaktiDir: boolean;
+        hasAgentsScripts: boolean;
         kind: string;
         scripts: unknown[];
       };
       expect(status.hasGitCommit).toBe(false);
       expect(status.hasAgentsMd).toBe(false);
-      expect(status.hasSaktiDir).toBe(false);
+      expect(status.hasAgentsScripts).toBe(false);
       expect(status.scripts).toStrictEqual([]);
       expect(status.kind).toBe("plan");
 
@@ -310,7 +310,7 @@ describe("workspace onboarding inspection", () => {
     }
   });
 
-  it("reports an onboarded folder with scripts from .sakti/scripts.json", async () => {
+  it("reports an onboarded folder with scripts from .agents/scripts.json", async () => {
     const dir = makeTempDir("sakti-onboarded-");
     const { scope, runtime } = await startTestRuntime(dir);
     try {
@@ -337,12 +337,12 @@ describe("workspace onboarding inspection", () => {
       const status = (await response.json()) as {
         hasAgentsMd: boolean;
         hasGitCommit: boolean;
-        hasSaktiDir: boolean;
+        hasAgentsScripts: boolean;
         scripts: { command: string; cwd?: string; name: string }[];
       };
       expect(status.hasGitCommit).toBe(true);
       expect(status.hasAgentsMd).toBe(true);
-      expect(status.hasSaktiDir).toBe(true);
+      expect(status.hasAgentsScripts).toBe(true);
       expect(status.scripts).toStrictEqual([
         { command: "pnpm check", name: "check" },
         { command: "vite", cwd: "apps/web", name: "server" },

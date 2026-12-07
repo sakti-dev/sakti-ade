@@ -308,6 +308,25 @@ const MIGRATIONS: readonly Migration[] = [
     name: "mission-workflow-tier",
     statements: ["ALTER TABLE workspaces ADD COLUMN workflow TEXT NOT NULL DEFAULT 'full'"],
   },
+  {
+    id: 13,
+    name: "plan-progress-updates",
+    statements: [
+      // Silent Plan progress digests: completed Missions enqueue a structured
+      // payload here; the server injects undelivered rows into the next
+      // outbound Plan `session/prompt` and stamps `delivered_turn_id`.
+      `CREATE TABLE IF NOT EXISTS plan_progress_updates (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        mission_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        delivered_turn_id TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_plan_progress_pending
+        ON plan_progress_updates(project_id, delivered_turn_id, created_at)`,
+    ],
+  },
 ];
 
 export interface OpenedDb {

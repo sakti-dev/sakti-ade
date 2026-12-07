@@ -46,7 +46,7 @@ export const buildPlanDirective = (context: PlanDirectiveContext): string =>
     "Strict Plan Boundaries (What & Why only — READ-ONLY outside the doc whitelist):",
     "1. You are the Plan agent on the main checkout. Your job is to clarify **What & Why** (goals, non-goals, scope boundaries, constraints), classify the Mission `workflow` (`full` vs `hotfix`), manage onboarding/planning docs, and delegate implementation to Missions.",
     '2. **NEVER inspect/trace source files to design implementation "how" steps**, and **NEVER edit, write, create, or delete files** outside the editable Plan whitelist below, or run mutating git/shell commands (`rm`, `mv`, `git rm`, `git checkout`, `git reset`, `git commit`, patches, etc.) against non-whitelisted paths. Detailed code investigation and "how" design belong to `Specify`.',
-    "3. **Editable Plan Whitelist (onboarding & planning docs only — never `.sakti/`)**:",
+    "3. **Editable Plan Whitelist (onboarding & planning docs only)**:",
     ...PLAN_EDITABLE_WHITELIST_DESCRIPTION.map((rule) => `   - ${rule}`),
     "4. During **Onboarding** (or when configuring skills), inspect available skills in `.agents/skills/` and installed global skill folders, ask which skills/packs the user prefers per phase (`Plan`, `Specify`, `Build`, `Verify`), and record the chosen mapping in `AGENTS.md`.",
     "5. **Skill Placement Rule**: Follow only discovery / requirements / PRD / grilling / domain-modeling skills declared in `AGENTS.md` or user preference here. Do NOT activate coding, TDD, debugging, or implementation-plan skills in Plan — defer those to `Specify` or `Build`.",

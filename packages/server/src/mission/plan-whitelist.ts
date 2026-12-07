@@ -3,7 +3,7 @@ import path from "node:path";
 /**
  * Workspace & Mission-phase editability policy for ACP `session/request_permission`.
  * - **Plan** (`main`): may only edit onboarding/planning docs (`AGENTS.md`,
- *   `.agents/**`, root `*.md`, `docs/.../*.md`); never `.sakti/**` or code.
+ *   `.agents/**`, root `*.md`, `docs/.../*.md`); never code.
  * - **Specify**: strictly read-only planning (writes `Plan.md` via MCP `transition_mission`).
  * - **Verify** (`review` turn): strictly read-only verification — file mutations
  *   and mutating shell commands are auto-rejected.
@@ -12,7 +12,7 @@ import path from "node:path";
 
 export const PLAN_EDITABLE_WHITELIST_DESCRIPTION: readonly string[] = [
   "Root-level Markdown docs & agent instructions: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `PRODUCT.md`, `DESIGN.md`, `GLOSSARY.md`, `README.md`, and other top-level `*.md` files.",
-  "Agent config, skills, commands, and references under `.agents/**` (never `.sakti/**`).",
+  "Agent config, skills, commands, rules, and references under `.agents/**`.",
   "Documentation and ADRs under `docs/**/*.md`.",
 ];
 
@@ -56,7 +56,7 @@ const normalizePosix = (relativePath: string): string =>
 /**
  * True when `candidatePath` resolves inside `projectRoot` and matches the
  * Plan editable whitelist (`*.md` at repo root, `.agents/**`, or `docs/.../*.md`),
- * explicitly excluding `.sakti/**`, `.git/**`, and `node_modules/**`.
+ * explicitly excluding `.git/**` and `node_modules/**`.
  */
 export const isPlanEditablePath = (candidatePath: string, projectRoot: string): boolean => {
   const trimmed = candidatePath.trim();
@@ -74,8 +74,6 @@ export const isPlanEditablePath = (candidatePath: string, projectRoot: string): 
   if (
     lower === ".git" ||
     lower.startsWith(".git/") ||
-    lower === ".sakti" ||
-    lower.startsWith(".sakti/") ||
     lower === "node_modules" ||
     lower.startsWith("node_modules/")
   ) {

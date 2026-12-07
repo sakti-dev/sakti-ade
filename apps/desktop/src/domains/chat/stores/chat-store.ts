@@ -1243,7 +1243,7 @@ const lastUserMessageForWorkspace = (workspaceId: string): string | undefined =>
 const replyPermission = (
   permission: QueuedPermission,
   optionId: string,
-  content?: Readonly<Record<string, string>>,
+  content?: Readonly<Record<string, string | readonly string[]>>,
 ): void => {
   removePermission(permission.id);
   chatLogger.info("permission_reply", {
@@ -1272,7 +1272,7 @@ const replyPermission = (
 const answerQuestion = (
   permission: QueuedPermission,
   optionId: string,
-  content: Readonly<Record<string, string>>,
+  content: Readonly<Record<string, string | readonly string[]>>,
 ): void => {
   replyPermission(permission, optionId, content);
 };

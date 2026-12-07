@@ -19,15 +19,15 @@ describe("isPlanEditablePath", () => {
     expect(isPlanEditablePath("GLOSSARY.md", root)).toBe(true);
     expect(isPlanEditablePath("README.md", root)).toBe(true);
     expect(isPlanEditablePath(".agents/references/HANDOFF.md", root)).toBe(true);
+    expect(isPlanEditablePath(".agents/scripts.json", root)).toBe(true);
+    expect(isPlanEditablePath(".agents/rules/style.md", root)).toBe(true);
     expect(isPlanEditablePath(`${root}/.agents/skills/ui-sdk/SKILL.md`, root)).toBe(true);
     expect(isPlanEditablePath("docs/adr/0003-profile-sync-and-harness-handoff.md", root)).toBe(
       true,
     );
   });
 
-  it("rejects .sakti, .git, source files, nested code Markdown, and path traversal", () => {
-    expect(isPlanEditablePath(".sakti/scripts.json", root)).toBe(false);
-    expect(isPlanEditablePath(".sakti/rules/style.md", root)).toBe(false);
+  it("rejects .git, source files, nested code Markdown, and path traversal", () => {
     expect(isPlanEditablePath(".git/config", root)).toBe(false);
     expect(isPlanEditablePath("packages/server/src/index.ts", root)).toBe(false);
     expect(isPlanEditablePath("apps/desktop/src/app.tsx", root)).toBe(false);
@@ -72,18 +72,18 @@ describe("evaluatePlanPermission", () => {
     expect(blockedCodeEdit.allowAutoApprove).toBe(false);
     expect(blockedCodeEdit.warning).toContain("Plan workspace whitelist restriction");
 
-    const blockedSaktiEdit = evaluatePlanPermission({
+    const blockedGitEdit = evaluatePlanPermission({
       params: {
         toolCall: {
           kind: "edit",
-          locations: [{ path: `${root}/.sakti/scripts.json` }],
+          locations: [{ path: `${root}/.git/config` }],
           toolName: "write",
         },
       },
       projectRoot: root,
     });
-    expect(blockedSaktiEdit.allowAutoApprove).toBe(false);
-    expect(blockedSaktiEdit.warning).toContain(".sakti/scripts.json");
+    expect(blockedGitEdit.allowAutoApprove).toBe(false);
+    expect(blockedGitEdit.warning).toContain(".git/config");
 
     const blockedShell = evaluatePlanPermission({
       knownRawInput: { command: "git rm .gemini/skills/ripwire/SKILL.md" },

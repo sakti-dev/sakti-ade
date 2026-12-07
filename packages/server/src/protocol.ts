@@ -98,7 +98,7 @@ export interface WorkspaceResetToProfileCommand {
 export interface QuestionFieldDto {
   readonly name: string;
   readonly label: string;
-  readonly type: "text" | "choice";
+  readonly type: "text" | "choice" | "multi_select";
   readonly options?: readonly {
     readonly value: string;
     readonly label: string;
@@ -121,7 +121,7 @@ export interface PermissionReplyCommand {
   readonly permissionId: string;
   readonly optionId: string;
   /** Answers for an `elicitation` question card, keyed by field name. */
-  readonly content?: Readonly<Record<string, string>>;
+  readonly content?: Readonly<Record<string, string | readonly string[]>>;
 }
 
 /** Build execution mode selected at the Approve to Build gate. */
@@ -134,6 +134,7 @@ export type MissionAction =
   | "approve_build"
   | "complete_merge"
   | "mark_done"
+  | "start_onboarding"
   | "archive";
 
 /**
@@ -575,13 +576,17 @@ export interface BlockDto {
 }
 
 /**
- * Mission lifecycle phase. `specify` covers Todo + the **Approve to Build**
- * gate, `build`/`review` are In Progress, and `done` covers Done/Archived.
+ * Mission lifecycle phase. `onboarding` is the standalone workspace-setup
+ * Mission, `specify` covers Todo + the **Approve to Build** gate,
+ * `build`/`review` are In Progress, and `done` covers Done/Archived.
  */
-export type MissionPhase = "specify" | "build" | "review" | "done";
+export type MissionPhase = "onboarding" | "specify" | "build" | "review" | "done";
 
-/** Scope/execution workflow for a Mission (`full` spec vs `hotfix` fast path). */
-export type MissionWorkflow = "full" | "hotfix";
+/**
+ * Scope/execution workflow for a Mission (`full` spec, `hotfix` fast path, or
+ * the standalone `onboarding` workspace-setup run).
+ */
+export type MissionWorkflow = "full" | "hotfix" | "onboarding";
 
 /**
  * Persisted **Approve Mission** gate staged on the project's Plan workspace
@@ -734,7 +739,7 @@ export interface HarnessSettingsDto {
   readonly updatedAt: string | null;
 }
 
-/** One named entry declared in a workspace's `.sakti/scripts.json`. */
+/** One named entry declared in a workspace's `.agents/scripts.json`. */
 export interface ScriptLaunchDto {
   readonly name: string;
   readonly command: string;
@@ -763,7 +768,7 @@ export interface WorkspaceScriptsDto {
 export interface OnboardingStatusDto {
   readonly hasGitCommit: boolean;
   readonly hasAgentsMd: boolean;
-  readonly hasSaktiDir: boolean;
+  readonly hasAgentsScripts: boolean;
   readonly scripts: readonly ScriptLaunchDto[];
 }
 

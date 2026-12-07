@@ -1,4 +1,5 @@
 import type {
+  MissionPhase,
   ProfileRoleConfig,
   ProfileRoleId,
   ProfileRoles,
@@ -77,7 +78,7 @@ export const DEFAULT_PROFILE_ID = "balanced";
 /** Role a workspace currently plays, used for Profile resets and handoffs. */
 export const roleForWorkspace = (input: {
   readonly kind: "plan" | "mission";
-  readonly phase: "specify" | "build" | "review" | "done";
+  readonly phase: MissionPhase;
 }): ProfileRoleId => {
   if (input.kind === "plan") {
     return "plan";
@@ -87,6 +88,9 @@ export const roleForWorkspace = (input: {
       return "specify";
     case "build":
     case "done":
+    case "onboarding":
+      // An onboarding Mission runs unrestricted in the project root, so it
+      // takes the Build role config.
       return "build";
     case "review":
       return "review";

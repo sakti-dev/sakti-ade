@@ -35,13 +35,13 @@ const pathExists = (candidate: string): boolean => {
 
 /**
  * Inspects a workspace directory for the v1 onboarding artifacts: a git
- * commit, `AGENTS.md`, the `.sakti/` directory, and declared scripts. Fails
+ * commit, `AGENTS.md`, `.agents/scripts.json`, and declared scripts. Fails
  * soft on every probe so uninitialized or unreadable folders still yield a
  * usable status instead of an error.
  */
 export const inspectOnboarding = (dir: string): OnboardingStatusDto => ({
   hasAgentsMd: pathExists(path.join(dir, "AGENTS.md")),
   hasGitCommit: pathExists(dir) && hasGitCommit(dir),
-  hasSaktiDir: pathExists(path.join(dir, ".sakti")),
+  hasAgentsScripts: pathExists(path.join(dir, ".agents", "scripts.json")),
   scripts: readScriptsConfig(dir),
 });

@@ -20,6 +20,9 @@ export interface SequentialOrchestrationInput {
 const PHASE_TO_GRAPH_PHASE: Record<MissionPhase, MissionOrchestrationSnapshotDto["phase"]> = {
   build: "workers",
   done: "done",
+  // Onboarding never runs the specify -> build -> review -> merge pipeline;
+  // the desktop hides the DAG for `workflow === "onboarding"`.
+  onboarding: "specify",
   review: "verify",
   specify: "specify",
 };
@@ -27,6 +30,7 @@ const PHASE_TO_GRAPH_PHASE: Record<MissionPhase, MissionOrchestrationSnapshotDto
 const WORKER_STATUS_BY_PHASE: Record<MissionPhase, OrchestratorNodeStatus> = {
   build: "active",
   done: "done",
+  onboarding: "waiting",
   review: "done",
   specify: "waiting",
 };
@@ -34,6 +38,7 @@ const WORKER_STATUS_BY_PHASE: Record<MissionPhase, OrchestratorNodeStatus> = {
 const VERIFY_STATUS_BY_PHASE: Record<MissionPhase, OrchestratorNodeStatus> = {
   build: "waiting",
   done: "done",
+  onboarding: "waiting",
   review: "active",
   specify: "waiting",
 };

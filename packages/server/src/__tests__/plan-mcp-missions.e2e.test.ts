@@ -928,7 +928,7 @@ describe("Agent role directives & MCP tool contracts", () => {
       expect(echoed1).toContain(".agents/**");
       expect(echoed1).toContain("PRODUCT.md");
       expect(echoed1).toContain("DESIGN.md");
-      expect(echoed1).toContain("never `.sakti/`");
+      expect(echoed1).toContain("Editable Plan Whitelist (onboarding & planning docs only)");
       expect(echoed1).toContain("Skill Placement Rule");
       expect(echoed1).toContain("full");
       expect(echoed1).toContain("hotfix");

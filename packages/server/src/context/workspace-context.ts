@@ -93,8 +93,8 @@ const listSkillFiles = (root: string, relativeDir: string): readonly string[] =>
 
 /**
  * Every file-backed **System** source the workspace declares: repo
- * instructions, `.sakti/` declarative config (scripts, rules, skills,
- * commands), and `.agents/` skills and commands.
+ * instructions plus `.agents/` declarative config (scripts, rules, skills,
+ * commands).
  */
 const discoverSources = (root: string): readonly SourceSpec[] => {
   const sources: SourceSpec[] = [];
@@ -108,34 +108,18 @@ const discoverSources = (root: string): readonly SourceSpec[] => {
       });
     }
   }
-  if (isFile(path.join(root, ".sakti", "scripts.json"))) {
+  if (isFile(path.join(root, ".agents", "scripts.json"))) {
     sources.push({
-      detail: ".sakti",
+      detail: ".agents",
       kind: "project_config",
       label: "scripts.json",
-      path: ".sakti/scripts.json",
+      path: ".agents/scripts.json",
     });
   }
-  for (const file of listFiles(root, ".sakti/rules")) {
+  for (const file of listFiles(root, ".agents/rules")) {
     sources.push({
-      detail: ".sakti/rules",
+      detail: ".agents/rules",
       kind: "rule",
-      label: path.posix.basename(file),
-      path: file,
-    });
-  }
-  for (const file of listSkillFiles(root, ".sakti/skills")) {
-    sources.push({
-      detail: ".sakti/skills",
-      kind: "skill",
-      label: file.split("/").at(-2) ?? file,
-      path: file,
-    });
-  }
-  for (const file of listFiles(root, ".sakti/commands")) {
-    sources.push({
-      detail: ".sakti/commands",
-      kind: "command",
       label: path.posix.basename(file),
       path: file,
     });

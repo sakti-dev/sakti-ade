@@ -11,7 +11,7 @@ export const ONBOARDING_PROMPT = [
   "Onboard this project for Sakti Code:",
   "1. If the folder is not a git repository yet, run `git init` and create an initial commit.",
   "2. Author an AGENTS.md describing the project, its conventions, and how to build/test/lint it.",
-  "3. Scaffold `.sakti/scripts.json` declaring the project's named run scripts (for example `dev`, `check`, `test`) mapped to their shell commands.",
+  "3. Scaffold `.agents/scripts.json` declaring the project's named run scripts (for example `dev`, `check`, `test`) mapped to their shell commands.",
   "4. Inspect available skills in `.agents/skills/` and installed global skill folders, ask which skills/packs the user prefers per phase (Plan, Specify, Build, Verify), and record that phase skill mapping in `AGENTS.md`.",
   "Do not change any other files.",
 ].join("\n");
@@ -19,7 +19,7 @@ export const ONBOARDING_PROMPT = [
 const missingLabels = (status: {
   hasAgentsMd: boolean;
   hasGitCommit: boolean;
-  hasSaktiDir: boolean;
+  hasAgentsScripts: boolean;
 }): string => {
   const missing: string[] = [];
   if (!status.hasGitCommit) {
@@ -28,15 +28,15 @@ const missingLabels = (status: {
   if (!status.hasAgentsMd) {
     missing.push("AGENTS.md");
   }
-  if (!status.hasSaktiDir) {
-    missing.push(".sakti/");
+  if (!status.hasAgentsScripts) {
+    missing.push(".agents/scripts.json");
   }
   return missing.join(", ");
 };
 
 /**
  * Non-blocking onboarding banner for Plan workspaces whose folder is missing
- * git commits / AGENTS.md / .sakti/. Running it dispatches an onboarding
+ * git commits / AGENTS.md / `.agents/scripts.json`. Running it dispatches an onboarding
  * prompt to the Plan chat.
  */
 export const OnboardingBanner = () => {

@@ -35,7 +35,7 @@ export const discoverHarnessConfigOptions = (
 > =>
   Effect.gen(function* () {
     // A fresh, empty directory keeps the probe away from any project, so the
-    // harness cannot pick up repo instructions or a `.sakti` config.
+    // harness cannot pick up repo instructions or a `.agents` config.
     const cwd = makeTempDir(input.harnessId);
     const scope = yield* Scope.make();
     const catalog = yield* connect({

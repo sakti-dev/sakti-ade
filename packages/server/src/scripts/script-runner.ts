@@ -147,7 +147,7 @@ export class ScriptRunner extends Context.Service<
           if (script === undefined) {
             return yield* new ScriptRunnerError({
               code: "unknown_script",
-              message: `script not declared in .sakti/scripts.json: ${scriptName}`,
+              message: `script not declared in .agents/scripts.json: ${scriptName}`,
             });
           }
           return { cwd: location.cwd, script };

@@ -130,7 +130,7 @@ describe(WorkspaceTabs, () => {
     expect(screen.queryByRole("button", { name: /Run scripts/ })).toBeNull();
   });
 
-  it("lists .sakti/scripts.json entries and opens a runner tab on launch", async () => {
+  it("lists .agents/scripts.json entries and opens a runner tab on launch", async () => {
     fetchScriptsMock.mockResolvedValue({
       scripts: [
         { command: "pnpm dev", name: "server" },

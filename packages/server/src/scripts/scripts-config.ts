@@ -4,7 +4,7 @@ import path from "node:path";
 import type { ScriptLaunchDto } from "../protocol.ts";
 
 /**
- * `.sakti/scripts.json` declares workspace-scoped run scripts. Two shapes are
+ * `.agents/scripts.json` declares workspace-scoped run scripts. Two shapes are
  * accepted:
  *
  *   { "scripts": { "check": "pnpm check", "server": "vite dev" } }
@@ -83,11 +83,11 @@ export const parseScriptsConfig = (
 };
 
 /**
- * Reads `.sakti/scripts.json` from `dir`; returns [] when the file is missing
+ * Reads `.agents/scripts.json` from `dir`; returns [] when the file is missing
  * or unreadable.
  */
 export const readScriptsConfig = (dir: string): readonly ScriptLaunchDto[] => {
-  const configPath = path.join(dir, ".sakti", "scripts.json");
+  const configPath = path.join(dir, ".agents", "scripts.json");
   let content: string;
   try {
     content = fs.readFileSync(configPath, "utf-8");

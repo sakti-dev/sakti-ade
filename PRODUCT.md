@@ -27,7 +27,7 @@ A desktop coding agent built from scratch to replace the previous `sakti-code` i
 
 - Must run as an Electron desktop app using SolidJS v2.
 - **Multi-harness ACP runtime**: Communicate with external coding agent harnesses (starting with Mistral Vibe) over ACP, running multiple Missions in parallel.
-- **ADE-owned persistence**: Store canonical chat history, Mission state, and pending permissions in local SQLite (`userData`), keeping user repos free of runtime state (`.sakti/` is reserved for declarative skills/commands/agents).
+- **ADE-owned persistence**: Store canonical chat history, Mission state, and pending permissions in local SQLite (`userData`), keeping user repos free of runtime state (`.agents/` is reserved for declarative skills, commands, rules, and scripts).
 - **Non-blocking parallel UX**: Surface cross-workspace permission requests and force-close **Resume All** recovery in a non-blocking top-right queue.
 
 ## Product Principles

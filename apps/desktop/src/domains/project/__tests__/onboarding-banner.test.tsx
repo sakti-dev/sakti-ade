@@ -31,8 +31,8 @@ const status = (
   partial: Partial<OnboardingStatusDto>
 ): OnboardingStatusDto => ({
   hasAgentsMd: false,
+  hasAgentsScripts: false,
   hasGitCommit: false,
-  hasSaktiDir: false,
   scripts: [],
   ...partial,
 });
@@ -65,7 +65,7 @@ describe(OnboardingBanner, () => {
     flush();
   });
 
-  it("shows for a Plan workspace missing git, AGENTS.md, and .sakti", () => {
+  it("shows for a Plan workspace missing git, AGENTS.md, and .agents/scripts.json", () => {
     setOnboardingByWorkspace({
       [WORKSPACE]: status({}),
     });
@@ -74,7 +74,7 @@ describe(OnboardingBanner, () => {
 
     const banner = screen.getByRole("region", { name: "Project onboarding" });
     expect(banner.textContent).toContain("AGENTS.md");
-    expect(banner.textContent).toContain(".sakti/");
+    expect(banner.textContent).toContain(".agents/scripts.json");
     expect(screen.getByRole("button", { name: "Run onboarding" })).toBeTruthy();
   });
 
@@ -94,8 +94,8 @@ describe(OnboardingBanner, () => {
     setOnboardingByWorkspace({
       [WORKSPACE]: status({
         hasAgentsMd: true,
+        hasAgentsScripts: true,
         hasGitCommit: true,
-        hasSaktiDir: true,
       }),
     });
 
@@ -126,6 +126,6 @@ describe(OnboardingBanner, () => {
     expect(sendMock).toHaveBeenCalledWith(ONBOARDING_PROMPT);
     expect(ONBOARDING_PROMPT).toContain("git init");
     expect(ONBOARDING_PROMPT).toContain("AGENTS.md");
-    expect(ONBOARDING_PROMPT).toContain(".sakti/scripts.json");
+    expect(ONBOARDING_PROMPT).toContain(".agents/scripts.json");
   });
 });

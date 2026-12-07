@@ -42,15 +42,18 @@ export const workspaces = sqliteTable(
       .default("todo"),
     harnessId: text("harness_id"),
     harnessSessionId: text("harness_session_id"),
-    /** Mission lifecycle phase (`specify` → `build` → `review` → `done`). */
+    /**
+     * Mission lifecycle phase (`onboarding` → `specify` → `build` → `review`
+     * → `done`).
+     */
     phase: text("phase", {
-      enum: ["specify", "build", "review", "done"],
+      enum: ["onboarding", "specify", "build", "review", "done"],
     })
       .notNull()
       .default("specify"),
-    /** Mission workflow tier (`full` interactive spec vs `hotfix` fast path). */
+    /** Mission workflow tier (`full` spec, `hotfix` fast path, `onboarding`). */
     workflow: text("workflow", {
-      enum: ["full", "hotfix"],
+      enum: ["full", "hotfix", "onboarding"],
     })
       .notNull()
       .default("full"),
@@ -277,3 +280,26 @@ export const registeredProviders = sqliteTable("registered_providers", {
   createdAt: text("created_at"),
   updatedAt: text("updated_at"),
 });
+
+/**
+ * Silent Plan progress digests (migration 13): completed Missions enqueue a
+ * structured payload that the server injects into the next outbound Plan
+ * `session/prompt` only, never into persisted turn text. `delivered_turn_id`
+ * is null until the prompt dispatch succeeds.
+ */
+export const planProgressUpdates = sqliteTable(
+  "plan_progress_updates",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    missionId: text("mission_id").notNull(),
+    payloadJson: text("payload_json").notNull(),
+    createdAt: text("created_at").notNull(),
+    deliveredTurnId: text("delivered_turn_id"),
+  },
+  (table) => [
+    index("idx_plan_progress_pending").on(table.projectId, table.deliveredTurnId, table.createdAt),
+  ],
+);
