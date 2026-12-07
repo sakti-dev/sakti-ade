@@ -23,6 +23,7 @@ import { HistoryStore, planWorkspaceId } from "../history/history-store.ts";
 import { ChatHub } from "../hub/chat-hub.ts";
 import { handleMcpMessage, toMcpHttpResponse } from "../mcp/mcp-server.ts";
 import type { MissionError } from "../mission/mission-service.ts";
+import { mcpWorkspaceKindFor } from "../mission/mission-service.ts";
 import {
   listMissionSpecFiles,
   missionSlugFromId,
@@ -711,10 +712,24 @@ export const handleHttpRequest = (
         ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
       }
       const body = yield* request.json.pipe(Effect.catch(() => Effect.succeed(undefined)));
+      const mcpKind = mcpWorkspaceKindFor(location.kind);
+      if (mcpKind === null) {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            error: {
+              code: -32_601,
+              message: `workspace kind ${location.kind} has no MCP tool surface`,
+            },
+            id: null,
+            jsonrpc: "2.0",
+          },
+          { status: 403 },
+        ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+      }
       const hub = yield* ChatHub;
       const reply = yield* handleMcpMessage({
         executor: hub.missionTools,
-        kind: location.kind,
+        kind: mcpKind,
         message: body,
         workspaceId,
       });

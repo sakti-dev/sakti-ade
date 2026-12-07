@@ -1,7 +1,12 @@
 import { Schema } from "effect";
 import type { Effect } from "effect";
 
-import type { ApproveMissionGateDto, MissionWorkflow, WorkspaceRowDto } from "../protocol.ts";
+import type {
+  ApproveMissionGateDto,
+  MissionWorkflow,
+  WorkspaceKind,
+  WorkspaceRowDto,
+} from "../protocol.ts";
 
 /**
  * Mission lifecycle contract shared by the `/mcp` tool surface, the HTTP/WS
@@ -10,6 +15,14 @@ import type { ApproveMissionGateDto, MissionWorkflow, WorkspaceRowDto } from "..
  */
 
 export type McpWorkspaceKind = "plan" | "mission";
+
+/**
+ * `/mcp` tool surface for a workspace kind. `worker` workspaces implement a
+ * single orchestration task and get their own role-scoped tools, so they have
+ * no Mission surface to expose.
+ */
+export const mcpWorkspaceKindFor = (kind: WorkspaceKind): McpWorkspaceKind | null =>
+  kind === "worker" ? null : kind;
 
 /** Structured Mission failure; `code` keeps tool errors machine-readable. */
 export class MissionError extends Schema.TaggedError<MissionError>()("MissionError", {

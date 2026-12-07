@@ -1,0 +1,422 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+
+import { describe, expect, it } from "vite-plus/test";
+
+import { openDb, type OpenedDb } from "../../db/db.ts";
+import { OrchestrationStore } from "../orchestration-store.ts";
+
+/** The seven Phase 2 tables migration 14 must create. */
+const ORCHESTRATION_TABLES = [
+  "orchestration_artifacts",
+  "orchestration_attempts",
+  "orchestration_messages",
+  "orchestration_mutation_receipts",
+  "orchestration_runs",
+  "orchestration_task_edges",
+  "orchestration_tasks",
+] as const;
+
+interface TestDb {
+  readonly opened: OpenedDb;
+  readonly store: OrchestrationStore;
+}
+
+/** Opens a throwaway history DB and closes it after the test body runs. */
+const withDb = (fn: (db: TestDb) => void): void => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-orchestration-"));
+  const opened = openDb(path.join(dir, "history.db"));
+  try {
+    fn({ opened, store: new OrchestrationStore(opened) });
+  } finally {
+    opened.sqlite.close();
+    fs.rmSync(dir, { force: true, recursive: true });
+  }
+};
+
+const tableNames = (sqlite: DatabaseSync): readonly string[] =>
+  (sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as unknown[]).map(
+    (row) => (row as { name: string }).name,
+  );
+
+const columnNames = (sqlite: DatabaseSync, table: string): readonly string[] =>
+  (sqlite.prepare(`PRAGMA table_info(${table})`).all() as unknown[]).map(
+    (row) => (row as { name: string }).name,
+  );
+
+/** Seeds the project + Mission a run hangs off (FK targets). */
+const seedMission = (sqlite: DatabaseSync): string => {
+  sqlite
+    .prepare("INSERT INTO projects (id, name, root_path) VALUES (?, ?, ?)")
+    .run("p1", "Sakti", "/repo");
+  sqlite
+    .prepare("INSERT INTO workspaces (id, project_id, kind, name) VALUES (?, ?, 'mission', ?)")
+    .run("ws-mission", "p1", "Mission");
+  return "ws-mission";
+};
+
+const seedWorkerWorkspace = (sqlite: DatabaseSync, taskKey: string): string => {
+  const id = `ws-worker-${taskKey}`;
+  sqlite
+    .prepare(
+      "INSERT INTO workspaces (id, project_id, kind, name, parent_workspace_id) VALUES (?, 'p1', 'worker', ?, 'ws-mission')",
+    )
+    .run(id, `Worker ${taskKey}`);
+  return id;
+};
+
+const taskStatuses = (store: OrchestrationStore, runId: string) =>
+  new Map(store.getRunSnapshot(runId)?.tasks.map((task) => [task.key, task.status]));
+
+describe("migration 14", () => {
+  it("creates the orchestration tables and the workspace columns", () => {
+    withDb(({ opened }) => {
+      expect(tableNames(opened.sqlite)).toEqual(expect.arrayContaining([...ORCHESTRATION_TABLES]));
+      expect(columnNames(opened.sqlite, "workspaces")).toEqual(
+        expect.arrayContaining(["kind", "parent_workspace_id", "orchestration_task_id"]),
+      );
+      expect(columnNames(opened.sqlite, "orchestration_task_edges")).toEqual(
+        expect.arrayContaining(["run_id", "from_task_id", "to_task_id", "kind"]),
+      );
+      expect(columnNames(opened.sqlite, "orchestration_mutation_receipts")).toEqual(
+        expect.arrayContaining(["scope_id", "request_id", "command_type", "result_json"]),
+      );
+    });
+  });
+
+  it("accepts worker workspaces and keeps foreign keys enforced", () => {
+    withDb(({ opened }) => {
+      const { sqlite } = opened;
+      expect(
+        (sqlite.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys,
+      ).toBe(1);
+      seedMission(sqlite);
+      const workerId = seedWorkerWorkspace(sqlite, "a");
+      expect(
+        (
+          sqlite
+            .prepare("SELECT kind, parent_workspace_id FROM workspaces WHERE id = ?")
+            .get(workerId) as { kind: string; parent_workspace_id: string }
+        ).kind,
+      ).toBe("worker");
+      // Deleting the parent Mission must cascade onto its worker workspaces.
+      sqlite.prepare("DELETE FROM workspaces WHERE id = 'ws-mission'").run();
+      expect(
+        (sqlite.prepare("SELECT COUNT(*) AS total FROM workspaces").get() as { total: number })
+          .total,
+      ).toBe(0);
+    });
+  });
+
+  it("rebuilds workspaces without dropping dependent history rows", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-orchestration-rebuild-"));
+    const dbPath = path.join(dir, "history.db");
+    try {
+      const first = openDb(dbPath);
+      first.sqlite
+        .prepare("INSERT INTO projects (id, name, root_path) VALUES ('p1', 'Sakti', '/repo')")
+        .run();
+      first.sqlite
+        .prepare(
+          `INSERT INTO workspaces
+             (id, project_id, kind, name, branch, worktree_path, phase, workflow, goal,
+              review_round, overrides_profile, next_seq)
+           VALUES ('ws-mission', 'p1', 'mission', 'Mission', 'mission/x', '/repo/x', 'build',
+              'hotfix', 'ship it', 2, 1, 7)`,
+        )
+        .run();
+      first.sqlite
+        .prepare(
+          "INSERT INTO turns (id, workspace_id, seq, user_text) VALUES ('t1', 'ws-mission', 1, 'hi')",
+        )
+        .run();
+      // Replay the rebuild migration against a populated database.
+      first.sqlite.prepare("DELETE FROM _migrations WHERE id = 14").run();
+      first.sqlite.close();
+
+      const second = openDb(dbPath);
+      try {
+        const row = second.sqlite
+          .prepare("SELECT * FROM workspaces WHERE id = 'ws-mission'")
+          .get() as Record<string, unknown>;
+        expect(row.kind).toBe("mission");
+        expect(row.branch).toBe("mission/x");
+        expect(row.worktree_path).toBe("/repo/x");
+        expect(row.phase).toBe("build");
+        expect(row.workflow).toBe("hotfix");
+        expect(row.goal).toBe("ship it");
+        expect(row.review_round).toBe(2);
+        expect(row.overrides_profile).toBe(1);
+        expect(row.next_seq).toBe(7);
+        expect(row.parent_workspace_id).toBeNull();
+        expect(row.orchestration_task_id).toBeNull();
+        expect(
+          (
+            second.sqlite
+              .prepare("SELECT COUNT(*) AS total FROM turns WHERE workspace_id = 'ws-mission'")
+              .get() as { total: number }
+          ).total,
+        ).toBe(1);
+        expect(
+          (second.sqlite.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number })
+            .foreign_keys,
+        ).toBe(1);
+      } finally {
+        second.sqlite.close();
+      }
+    } finally {
+      fs.rmSync(dir, { force: true, recursive: true });
+    }
+  });
+});
+
+describe("OrchestrationStore.createRunWithGraph", () => {
+  it("starts root tasks ready and dependent tasks pending", () => {
+    withDb(({ opened, store }) => {
+      const missionWorkspaceId = seedMission(opened.sqlite);
+      const { run, taskIds } = store.createRunWithGraph({
+        baseCommitSha: "abc123",
+        edges: [
+          { fromKey: "contract", toKey: "api" },
+          { fromKey: "contract", toKey: "ui" },
+        ],
+        missionWorkspaceId,
+        mode: "dag",
+        tasks: [
+          {
+            description: "Freeze the contract",
+            key: "contract",
+            role: "contract",
+            title: "Contract",
+          },
+          {
+            description: "Build the API",
+            key: "api",
+            ownedPaths: ["src/api"],
+            role: "worker",
+            title: "API",
+          },
+          { description: "Build the UI", key: "ui", role: "worker", title: "UI" },
+        ],
+      });
+
+      expect(run.status).toBe("running");
+      expect(run.maxConcurrent).toBe(4);
+      expect(run.maxDepth).toBe(2);
+      expect(taskIds.size).toBe(3);
+      const statuses = taskStatuses(store, run.id);
+      expect(statuses.size).toBe(3);
+      expect(statuses.get("contract")).toBe("ready");
+      expect(statuses.get("api")).toBe("pending");
+      expect(statuses.get("ui")).toBe("pending");
+
+      const ready = store.listReadyTasks(run.id);
+      expect(ready.map((task) => task.key)).toEqual(["contract"]);
+      expect(JSON.parse(ready[0]?.ownedPathsJson ?? "[]")).toEqual([]);
+      expect(store.getActiveRun(missionWorkspaceId)?.id).toBe(run.id);
+    });
+  });
+
+  it("rejects edges that reference keys outside the graph", () => {
+    withDb(({ opened, store }) => {
+      const missionWorkspaceId = seedMission(opened.sqlite);
+      expect(() =>
+        store.createRunWithGraph({
+          edges: [{ fromKey: "missing", toKey: "api" }],
+          missionWorkspaceId,
+          mode: "dag",
+          tasks: [{ description: "Build", key: "api", role: "worker", title: "API" }],
+        }),
+      ).toThrow(/outside this run's graph/u);
+    });
+  });
+});
+
+describe("OrchestrationStore.completeTaskAndPromote", () => {
+  it("promotes a diamond join only after every upstream task completes", () => {
+    withDb(({ opened, store }) => {
+      const missionWorkspaceId = seedMission(opened.sqlite);
+      const { run, taskIds } = store.createRunWithGraph({
+        edges: [
+          { fromKey: "left", toKey: "join" },
+          { fromKey: "right", toKey: "join" },
+        ],
+        missionWorkspaceId,
+        mode: "dag",
+        tasks: [
+          { description: "Left", key: "left", role: "worker", title: "Left" },
+          { description: "Right", key: "right", role: "worker", title: "Right" },
+          { description: "Join", key: "join", role: "wire", title: "Join" },
+        ],
+      });
+
+      const complete = (key: string) => {
+        const taskId = taskIds.get(key);
+        if (taskId === undefined) {
+          throw new Error(`unknown task ${key}`);
+        }
+        const attempt = store.recordAttemptStart({
+          branch: `mission/${key}`,
+          taskId,
+          workerWorkspaceId: seedWorkerWorkspace(opened.sqlite, key),
+          worktreePath: `/repo/.worktrees/${key}`,
+        });
+        return store.completeTaskAndPromote({
+          attemptId: attempt.id,
+          changedFiles: [`src/${key}.ts`],
+          commitSha: `sha-${key}`,
+          summary: `${key} done`,
+          taskId,
+        });
+      };
+
+      expect(complete("left").promotedTaskIds).toEqual([]);
+      expect(taskStatuses(store, run.id).get("join")).toBe("pending");
+
+      const promoted = complete("right");
+      expect(promoted.promotedTaskIds).toEqual([taskIds.get("join")]);
+      expect(taskStatuses(store, run.id).get("join")).toBe("ready");
+
+      const snapshot = store.getRunSnapshot(run.id);
+      expect(snapshot?.artifacts).toHaveLength(2);
+      expect(snapshot?.artifacts[0]?.changedFilesJson).toBe('["src/left.ts"]');
+      expect(snapshot?.tasks.find((task) => task.key === "join")?.status).toBe("ready");
+      expect(store.countRunningAttempts(run.id)).toBe(0);
+    });
+  });
+});
+
+describe("OrchestrationStore.recordAttemptFailure", () => {
+  it("circles back to ready, then trips the circuit breaker after maxRetries", () => {
+    withDb(({ opened, store }) => {
+      const missionWorkspaceId = seedMission(opened.sqlite);
+      const { run, taskIds } = store.createRunWithGraph({
+        missionWorkspaceId,
+        mode: "dag",
+        tasks: [
+          {
+            description: "Flaky",
+            key: "flaky",
+            maxRetries: 2,
+            role: "worker",
+            title: "Flaky",
+          },
+        ],
+      });
+      const taskId = taskIds.get("flaky");
+      if (taskId === undefined) {
+        throw new Error("task was not created");
+      }
+      const workerWorkspaceId = seedWorkerWorkspace(opened.sqlite, "flaky");
+      const start = () =>
+        store.recordAttemptStart({
+          branch: "mission/flaky",
+          taskId,
+          workerWorkspaceId,
+          worktreePath: "/repo/.worktrees/flaky",
+        });
+
+      const firstAttempt = start();
+      expect(store.countRunningAttempts(run.id)).toBe(1);
+      const first = store.recordAttemptFailure({
+        attemptId: firstAttempt.id,
+        failedStage: "execution",
+        lastError: "harness exited",
+      });
+      expect(first.circuitBroken).toBe(false);
+      expect(first.attempt.status).toBe("failed");
+      expect(first.task.status).toBe("ready");
+      expect(first.task.failureCount).toBe(1);
+
+      const second = store.recordAttemptFailure({
+        attemptId: start().id,
+        failedStage: "integration",
+      });
+      expect(second.circuitBroken).toBe(true);
+      expect(second.attempt.status).toBe("circuit_broken");
+      expect(second.attempt.failedStage).toBe("integration");
+      expect(second.task.status).toBe("failed");
+      expect(second.task.failureCount).toBe(2);
+      expect(store.countRunningAttempts(run.id)).toBe(0);
+    });
+  });
+});
+
+describe("OrchestrationStore.withIdempotentReceipt", () => {
+  it("replays the stored result instead of re-running the mutation", () => {
+    withDb(({ store }) => {
+      let calls = 0;
+      const mutate = () => {
+        calls += 1;
+        return { accepted: true, sequence: calls };
+      };
+      const receipt = { commandType: "manage_task", requestId: "req-1", scopeId: "run-1" };
+
+      const first = store.withIdempotentReceipt(receipt, mutate);
+      const replay = store.withIdempotentReceipt(receipt, mutate);
+      const otherRequest = store.withIdempotentReceipt({ ...receipt, requestId: "req-2" }, mutate);
+
+      expect(first).toEqual({ accepted: true, sequence: 1 });
+      expect(replay).toEqual(first);
+      expect(otherRequest).toEqual({ accepted: true, sequence: 2 });
+      expect(calls).toBe(2);
+    });
+  });
+
+  it("does not store a receipt when the mutation throws", () => {
+    withDb(({ store }) => {
+      const receipt = { commandType: "manage_task", requestId: "req-throw", scopeId: "run-1" };
+      expect(() =>
+        store.withIdempotentReceipt(receipt, () => {
+          throw new Error("boom");
+        }),
+      ).toThrow("boom");
+      expect(store.withIdempotentReceipt(receipt, () => "retried")).toBe("retried");
+    });
+  });
+});
+
+describe("OrchestrationStore messages", () => {
+  it("records pending messages and marks them delivered", () => {
+    withDb(({ opened, store }) => {
+      const missionWorkspaceId = seedMission(opened.sqlite);
+      const { run, taskIds } = store.createRunWithGraph({
+        missionWorkspaceId,
+        mode: "dag",
+        tasks: [{ description: "Work", key: "work", role: "worker", title: "Work" }],
+      });
+      const taskId = taskIds.get("work");
+      if (taskId === undefined) {
+        throw new Error("task was not created");
+      }
+      const question = store.recordMessage({
+        body: "Which schema version?",
+        kind: "question",
+        runId: run.id,
+        sender: "worker",
+        taskId,
+      });
+      const steer = store.recordMessage({
+        body: "Use migration 14",
+        kind: "steer",
+        metadataJson: '{"mode":"steer"}',
+        runId: run.id,
+        sender: "leader",
+        taskId,
+      });
+
+      expect(question.deliveryState).toBe("pending");
+      expect(store.getRunSnapshot(run.id)?.messages.map((row) => row.kind)).toEqual([
+        "question",
+        "steer",
+      ]);
+      expect(store.markMessagesDelivered([steer.id])).toBe(1);
+      expect(store.markMessagesDelivered([])).toBe(0);
+      expect(
+        store.getRunSnapshot(run.id)?.messages.find((row) => row.id === steer.id)?.deliveryState,
+      ).toBe("delivered");
+    });
+  });
+});

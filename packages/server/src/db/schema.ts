@@ -1,5 +1,14 @@
 import { sql } from "drizzle-orm";
-import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import {
+  index,
+  integer,
+  primaryKey,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
+
+import type { WorkspaceKind } from "../protocol.ts";
 
 /**
  * Normalized ADE-owned history schema. `content_json` keeps the typed block
@@ -31,7 +40,12 @@ export const workspaces = sqliteTable(
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
-    kind: text("kind", { enum: ["plan", "mission"] }).notNull(),
+    /**
+     * `plan` is the pinned project workspace, `mission` a worktree-scoped
+     * Mission, and `worker` a Mission-scoped task worktree spawned by Phase 2
+     * inner orchestration.
+     */
+    kind: text("kind").$type<WorkspaceKind>().notNull().default("plan"),
     name: text("name").notNull(),
     branch: text("branch"),
     worktreePath: text("worktree_path"),
@@ -89,6 +103,10 @@ export const workspaces = sqliteTable(
     updatedAt: text("updated_at")
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
+    /** Mission that owns a `worker` workspace (null for Plan and Missions). */
+    parentWorkspaceId: text("parent_workspace_id"),
+    /** Graph task a `worker` workspace is executing (null otherwise). */
+    orchestrationTaskId: text("orchestration_task_id"),
   },
   (table) => [index("workspaces_project_idx").on(table.projectId)],
 );
@@ -302,4 +320,223 @@ export const planProgressUpdates = sqliteTable(
   (table) => [
     index("idx_plan_progress_pending").on(table.projectId, table.deliveredTurnId, table.createdAt),
   ],
+);
+
+/**
+ * Phase 2 inner orchestration (migration 14). One row per Mission `build`
+ * sequencing strategy: `seq` keeps the Phase 1 leader loop while `dag` / `max`
+ * fan the validated task graph out across parallel worker workspaces.
+ */
+export const orchestrationRuns = sqliteTable(
+  "orchestration_runs",
+  {
+    id: text("id").primaryKey(),
+    missionWorkspaceId: text("mission_workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    mode: text("mode", { enum: ["seq", "dag", "max"] }).notNull(),
+    baseCommitSha: text("base_commit_sha"),
+    maxConcurrent: integer("max_concurrent").notNull().default(4),
+    maxDepth: integer("max_depth").notNull().default(2),
+    status: text("status", {
+      enum: ["running", "paused", "integrating", "completed", "failed", "cancelled"],
+    })
+      .notNull()
+      .default("running"),
+    /**
+     * Bumped whenever a supervisor (re)starts consuming this run so stale
+     * wake packets from an older consumer are ignored.
+     */
+    consumerGeneration: integer("consumer_generation").notNull().default(1),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+    completedAt: text("completed_at"),
+  },
+  (table) => [
+    index("orchestration_runs_mission_status_idx").on(table.missionWorkspaceId, table.status),
+  ],
+);
+
+/** One node of a run's task DAG; `key` is the stable spec key (`(runId, key)` unique). */
+export const orchestrationTasks = sqliteTable(
+  "orchestration_tasks",
+  {
+    id: text("id").primaryKey(),
+    runId: text("run_id")
+      .notNull()
+      .references(() => orchestrationRuns.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    title: text("title").notNull(),
+    description: text("description").notNull(),
+    role: text("role", { enum: ["contract", "worker", "wire", "verify"] }).notNull(),
+    status: text("status", {
+      enum: [
+        "pending",
+        "ready",
+        "running",
+        "parked",
+        "integrating",
+        "completed",
+        "failed",
+        "cancelled",
+      ],
+    })
+      .notNull()
+      .default("pending"),
+    ownedPathsJson: text("owned_paths_json").notNull().default("[]"),
+    outputSchemaJson: text("output_schema_json"),
+    maxRetries: integer("max_retries").notNull().default(2),
+    failureCount: integer("failure_count").notNull().default(0),
+    resultArtifactId: text("result_artifact_id"),
+    harnessId: text("harness_id"),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+    updatedAt: text("updated_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [uniqueIndex("orchestration_tasks_run_key_idx").on(table.runId, table.key)],
+);
+
+/**
+ * A directed dependency between two tasks of the same run. `depends_on` is a
+ * hard execution order; `contract_data` also carries the Step 0 contract
+ * payload into `max` mode workers.
+ */
+export const orchestrationTaskEdges = sqliteTable(
+  "orchestration_task_edges",
+  {
+    runId: text("run_id")
+      .notNull()
+      .references(() => orchestrationRuns.id, { onDelete: "cascade" }),
+    fromTaskId: text("from_task_id")
+      .notNull()
+      .references(() => orchestrationTasks.id, { onDelete: "cascade" }),
+    toTaskId: text("to_task_id")
+      .notNull()
+      .references(() => orchestrationTasks.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["depends_on", "contract_data"] })
+      .notNull()
+      .default("depends_on"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.fromTaskId, table.toTaskId] }),
+    index("orchestration_task_edges_run_to_idx").on(table.runId, table.toTaskId),
+    index("orchestration_task_edges_run_from_idx").on(table.runId, table.fromTaskId),
+  ],
+);
+
+/**
+ * One worker spawn attempt for a task. `failed_stage` records where a failed
+ * attempt died so the circuit breaker can tell a worktree problem from an
+ * execution problem.
+ */
+export const orchestrationAttempts = sqliteTable(
+  "orchestration_attempts",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => orchestrationTasks.id, { onDelete: "cascade" }),
+    attemptNumber: integer("attempt_number").notNull(),
+    workerWorkspaceId: text("worker_workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    branch: text("branch").notNull(),
+    worktreePath: text("worktree_path").notNull(),
+    status: text("status", {
+      enum: ["starting", "running", "parked", "completed", "failed", "circuit_broken", "cancelled"],
+    })
+      .notNull()
+      .default("starting"),
+    failedStage: text("failed_stage", {
+      enum: ["worktree_create", "session_start", "execution", "integration"],
+    }),
+    /** Whether the worker session is still alive per the last heartbeat. */
+    liveness: text("liveness", { enum: ["live", "exited", "unverifiable"] })
+      .notNull()
+      .default("live"),
+    lastError: text("last_error"),
+    startedAt: text("started_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+    endedAt: text("ended_at"),
+  },
+  (table) => [index("orchestration_attempts_task_idx").on(table.taskId)],
+);
+
+/** The result a completed task hands back: summary, output payload, and diff. */
+export const orchestrationArtifacts = sqliteTable(
+  "orchestration_artifacts",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => orchestrationTasks.id, { onDelete: "cascade" }),
+    attemptId: text("attempt_id")
+      .notNull()
+      .references(() => orchestrationAttempts.id, { onDelete: "cascade" }),
+    summary: text("summary").notNull(),
+    outputJson: text("output_json"),
+    commitSha: text("commit_sha"),
+    changedFilesJson: text("changed_files_json").notNull().default("[]"),
+    diffStatText: text("diff_stat_text"),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [index("orchestration_artifacts_task_idx").on(table.taskId)],
+);
+
+/**
+ * Durable worker <-> leader / watchdog conversation. `generation` mirrors the
+ * run's `consumer_generation` so a steer aimed at a dead consumer is dropped.
+ */
+export const orchestrationMessages = sqliteTable(
+  "orchestration_messages",
+  {
+    id: text("id").primaryKey(),
+    runId: text("run_id")
+      .notNull()
+      .references(() => orchestrationRuns.id, { onDelete: "cascade" }),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => orchestrationTasks.id, { onDelete: "cascade" }),
+    attemptId: text("attempt_id"),
+    sender: text("sender", { enum: ["worker", "leader", "watchdog"] }).notNull(),
+    kind: text("kind", {
+      enum: ["question", "stuck", "progress", "reply", "steer", "watchdog_alert"],
+    }).notNull(),
+    body: text("body").notNull(),
+    metadataJson: text("metadata_json"),
+    deliveryState: text("delivery_state", { enum: ["pending", "delivered", "acknowledged"] })
+      .notNull()
+      .default("pending"),
+    generation: integer("generation").notNull().default(1),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [index("orchestration_messages_run_idx").on(table.runId, table.createdAt)],
+);
+
+/**
+ * Idempotency ledger for orchestrator mutations: replaying a
+ * `(scopeId, requestId)` pair returns the stored result instead of re-running
+ * the command (worker retries, MCP reconnects, desktop double-submits).
+ */
+export const orchestrationMutationReceipts = sqliteTable(
+  "orchestration_mutation_receipts",
+  {
+    scopeId: text("scope_id").notNull(),
+    requestId: text("request_id").notNull(),
+    commandType: text("command_type").notNull(),
+    resultJson: text("result_json").notNull(),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [primaryKey({ columns: [table.scopeId, table.requestId] })],
 );
