@@ -30,9 +30,16 @@ import {
   integrateWorkerAttempt,
   removeWorkerWorktree,
 } from "./branch-integrator.ts";
-import type { NormalizedTaskSpec, TaskEdgeInput, TaskRole, TaskSpecInput } from "./dag-graph.ts";
-import { validateDagGraph } from "./dag-graph.ts";
 import type {
+  NormalizedTaskSpec,
+  OwnedPathOverlap,
+  TaskEdgeInput,
+  TaskRole,
+  TaskSpecInput,
+} from "./dag-graph.ts";
+import { detectOverlappingOwnedPaths, validateDagGraph } from "./dag-graph.ts";
+import type {
+  CreatedRunGraph,
   OrchestrationArtifactRow,
   OrchestrationAttemptRow,
   OrchestrationFailedStage,
@@ -43,6 +50,8 @@ import type {
   OrchestrationTaskRow,
   OrchestrationTaskStatus,
 } from "./orchestration-store.ts";
+import type { WatchdogAlert, WatchdogToolEvent } from "./struggle-watchdog.ts";
+import { StruggleWatchdog } from "./struggle-watchdog.ts";
 
 /**
  * Phase 2 `DagScheduler`: owns the DB-backed task DAG of one Mission `dag` /
@@ -60,6 +69,18 @@ export const DEFAULT_MAX_CONCURRENT = 4;
 
 /** Task role whose completion does not gate the review handoff. */
 const VERIFY_ROLE: TaskRole = "verify";
+
+/** Final integration/typecheck task `max` mode appends after every slice. */
+const WIRE_ROLE: TaskRole = "wire";
+
+/** Stable key of the wire task `max` mode appends to the graph. */
+export const WIRE_TASK_KEY = "wire-integrate";
+
+/** A task without an explicit `role` is a worker slice. */
+const DEFAULT_TASK_ROLE: TaskRole = "worker";
+
+/** A `steer` newer than this keeps the steered task's incoming edges amber. */
+const STEER_EDGE_RECENT_MS = 60_000;
 
 /** A `watchdog_alert` older than this no longer marks a worker `struggling`. */
 const WATCHDOG_ALERT_RECENT_MS = 120_000;
@@ -135,6 +156,8 @@ export interface DagSchedulerOptions {
   readonly store: OrchestrationStore;
   readonly db: Db;
   readonly callbacks: DagSchedulerCallbacks;
+  /** Injectable health tracker so tests can pin the clock and thresholds. */
+  readonly watchdog?: StruggleWatchdog | undefined;
 }
 
 /** What one scheduler command did, surfaced verbatim by the `/mcp` tools. */
@@ -248,14 +271,35 @@ export const buildDbOrchestrationSnapshot = (
 
   const nowMs = Date.now();
   const alerts = new Map<string, string>();
+  const alertAt = new Map<string, number>();
+  const steeredAt = new Map<string, number>();
   for (const message of snapshot.messages) {
-    if (message.kind !== "watchdog_alert") {
+    const createdAt = parseIsoMs(message.createdAt);
+    if (message.kind === "watchdog_alert") {
+      if (nowMs - createdAt > WATCHDOG_ALERT_RECENT_MS) {
+        continue;
+      }
+      alerts.set(message.taskId, message.body);
+      alertAt.set(message.taskId, createdAt);
       continue;
     }
-    if (nowMs - parseIsoMs(message.createdAt) > WATCHDOG_ALERT_RECENT_MS) {
-      continue;
+    if (message.kind === "steer") {
+      steeredAt.set(message.taskId, Math.max(steeredAt.get(message.taskId) ?? 0, createdAt));
     }
-    alerts.set(message.taskId, message.body);
+  }
+
+  // A steer newer than the alert means the Leader already intervened, so the
+  // node stops showing `struggling` and its incoming edges turn `steering`.
+  const steeredTaskIds = new Set<string>();
+  for (const [taskId, createdAt] of steeredAt) {
+    const alerted = alertAt.get(taskId);
+    if (alerted !== undefined && createdAt > alerted) {
+      alerts.delete(taskId);
+      alertAt.delete(taskId);
+    }
+    if (nowMs - createdAt <= STEER_EDGE_RECENT_MS) {
+      steeredTaskIds.add(taskId);
+    }
   }
 
   const nodes: OrchestratorNodeDto[] = snapshot.tasks.map((task) => {
@@ -293,7 +337,10 @@ export const buildDbOrchestrationSnapshot = (
     }
     edges.push({
       from: edge.fromTaskId,
-      state: EDGE_STATE_FOR_TARGET[target],
+      state:
+        target === "active" && steeredTaskIds.has(edge.toTaskId)
+          ? "steering"
+          : EDGE_STATE_FOR_TARGET[target],
       to: edge.toTaskId,
     });
   }
@@ -439,6 +486,38 @@ ${input.message.trim()}
 
 Reply with \`message_worker({ taskId: "${input.taskId}", mode: "reply", message: "..." })\` to resume the worker, or \`mode: "steer"\` to redirect it.`;
 
+const renderEntryList = (entries: readonly string[], empty: string): string =>
+  entries.length === 0 ? `- ${empty}` : entries.map((entry) => `- \`${entry}\``).join("\n");
+
+/**
+ * The Intervention Brief that wakes the Leader when the watchdog flags a
+ * worker, short enough to read in one glance and pointed at the two tools that
+ * actually fix the attempt.
+ */
+export const buildInterventionBriefPrompt = (input: {
+  readonly outOfScopePaths: readonly string[];
+  readonly reason: string;
+  readonly recentErrors: readonly string[];
+  readonly summary: string;
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly taskTitle: string;
+  readonly workerWorkspaceId: string;
+}): string => `# Intervention brief for task \`${input.taskKey}\`
+
+The struggle watchdog flagged worker \`${input.workerWorkspaceId}\` on task \`${input.taskTitle}\` (\`${input.taskId}\`).
+
+- Reason: \`${input.reason}\`
+- ${input.summary}
+- Recent errors:
+${renderEntryList(input.recentErrors, "none recorded")}
+- Out-of-scope edits:
+${renderEntryList(input.outOfScopePaths, "none recorded")}
+
+Redirect the live attempt instead of restarting it:
+- \`message_worker({ taskId: "${input.taskId}", message: "...", mode: "steer" })\` to push a correction into the running turn; the watchdog then gets a fresh budget.
+- \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` to drop the attempt, or \`action: "retry"\` to start it over.`;
+
 const matchesJsonType = (value: unknown, expected: string): boolean => {
   switch (expected) {
     case "array": {
@@ -556,6 +635,124 @@ export const dagFromSpecSummary = (specSummary: string): readonly TaskSpecInput[
   { description: specSummary, key: "build", role: "worker", title: "Build" },
 ];
 
+/** Overlap warning `max` mode carries into the run and the wire task. */
+export const buildOwnedPathOverlapWarning = (
+  overlaps: readonly OwnedPathOverlap[],
+): string | null => {
+  if (overlaps.length === 0) {
+    return null;
+  }
+  return [
+    "## Owned-path overlap warning",
+    "These tasks claim overlapping paths, so their slices can only merge through `wire-integrate`:",
+    ...overlaps.map(
+      (overlap) => `- \`${overlap.aKey}\` and \`${overlap.bKey}\` both claim \`${overlap.overlap}\``,
+    ),
+  ].join("\n");
+};
+
+const buildWireTaskDescription = (input: {
+  readonly leafKeys: readonly string[];
+  readonly missionBranch: string;
+  readonly overlapWarning: string | null;
+}): string => {
+  const lines = [
+    `Final integration pass: every slice below merged into \`${input.missionBranch}\`, so make the branch cohere again.`,
+    "",
+    "Slices you integrate:",
+    input.leafKeys.length === 0
+      ? "- (no upstream slice recorded)"
+      : input.leafKeys.map((key) => `- \`${key}\``).join("\n"),
+    "",
+    "1. Read the upstream artifacts for the exact files each slice touched.",
+    "2. Run the repo typecheck/build from this worktree and fix the cross-slice seams the parallel workers left behind (imports, barrels, shared types, duplicated helpers).",
+    "3. Keep every slice's behaviour; do not revert another worker's work.",
+    "4. Commit, then call `complete_task` so the Mission can move to Review.",
+  ];
+  if (input.overlapWarning !== null) {
+    lines.push("", input.overlapWarning);
+  }
+  return lines.join("\n");
+};
+
+/** Worker slices nothing else depends on: the wire task integrates exactly those. */
+const leafWorkerKeys = (
+  tasks: readonly TaskSpecInput[],
+  edges: readonly TaskEdgeInput[],
+): readonly string[] => {
+  const withOutgoing = new Set(edges.map((edge) => edge.fromKey.trim()));
+  return tasks
+    .filter((task) => (task.role ?? DEFAULT_TASK_ROLE) === DEFAULT_TASK_ROLE)
+    .map((task) => task.key.trim())
+    .filter((key) => !withOutgoing.has(key));
+};
+
+/** The graph `max` mode actually persists. */
+export interface MaxGraphAugmentation {
+  readonly edges: readonly TaskEdgeInput[];
+  readonly overlapWarning: string | null;
+  readonly tasks: readonly TaskSpecInput[];
+  /** Key of the wire task the run finishes with, or null when it has none. */
+  readonly wireTaskKey: string | null;
+}
+
+/**
+ * `max` contract-first augmentation: keep the caller's DAG, append one final
+ * `wire` task depending on every leaf worker slice when the caller supplied
+ * none, and carry the owned-path overlap warning into the wire task so the
+ * integration pass knows which slices collide.
+ */
+export const augmentMaxGraph = (input: {
+  readonly edges: readonly TaskEdgeInput[];
+  readonly missionBranch: string;
+  readonly tasks: readonly TaskSpecInput[];
+}): MaxGraphAugmentation => {
+  const overlapWarning = buildOwnedPathOverlapWarning(detectOverlappingOwnedPaths(input.tasks));
+  const existingWire = input.tasks.find((task) => (task.role ?? DEFAULT_TASK_ROLE) === WIRE_ROLE);
+
+  if (existingWire !== undefined) {
+    const tasks =
+      overlapWarning === null
+        ? input.tasks
+        : input.tasks.map((task) =>
+            task.key === existingWire.key
+              ? { ...task, description: `${task.description.trim()}\n\n${overlapWarning}` }
+              : task,
+          );
+    return {
+      edges: input.edges,
+      overlapWarning,
+      tasks,
+      wireTaskKey: existingWire.key.trim(),
+    };
+  }
+
+  const leafKeys = leafWorkerKeys(input.tasks, input.edges);
+  if (leafKeys.length < 2) {
+    return { edges: input.edges, overlapWarning, tasks: input.tasks, wireTaskKey: null };
+  }
+
+  const wireTask: TaskSpecInput = {
+    description: buildWireTaskDescription({
+      leafKeys,
+      missionBranch: input.missionBranch,
+      overlapWarning,
+    }),
+    key: WIRE_TASK_KEY,
+    role: WIRE_ROLE,
+    title: "Wire · Integrate",
+  };
+  const edges: readonly TaskEdgeInput[] = [
+    ...input.edges,
+    ...leafKeys.map((fromKey) => ({
+      fromKey,
+      kind: "depends_on" as const,
+      toKey: WIRE_TASK_KEY,
+    })),
+  ];
+  return { edges, overlapWarning, tasks: [...input.tasks, wireTask], wireTaskKey: WIRE_TASK_KEY };
+};
+
 /** Worker workspace id: one deterministic row per task attempt. */
 export const workerWorkspaceIdFor = (
   missionWorkspaceId: string,
@@ -605,6 +802,20 @@ export interface DagScheduler {
     readonly subtasks?: readonly TaskSpecInput[] | undefined;
   }) => Effect.Effect<DagSchedulerResult, MissionError>;
   readonly recoverActiveRunsOnStartup: () => Effect.Effect<void>;
+  /** Feeds one normalized ACP tool event of a live worker into the watchdog. */
+  readonly handleWatchdogToolEvent: (
+    workerWorkspaceId: string,
+    event: WatchdogToolEvent,
+  ) => Effect.Effect<void>;
+  /** Marks watchdog activity for streamed worker output. */
+  readonly handleWatchdogOutput: (workerWorkspaceId: string) => Effect.Effect<void>;
+  /** Pauses/resumes the inactivity timer around a permission wait. */
+  readonly handleWatchdogPermissionWait: (
+    workerWorkspaceId: string,
+    waiting: boolean,
+  ) => Effect.Effect<void>;
+  /** Inactivity sweep the `ChatHub` timer runs on a clean interval. */
+  readonly sweepInactivity: () => Effect.Effect<void>;
 }
 
 /**
@@ -633,21 +844,179 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     return run === undefined ? null : store.getRunSnapshot(run.id);
   };
 
+  const watchdog = options.watchdog ?? new StruggleWatchdog();
+  /** workerWorkspaceId -> the attempt the watchdog currently tracks. */
+  const watchdogAttempts = new Map<string, string>();
+
+  /** Starts watchdog tracking for one freshly spawned worker attempt. */
+  const registerWatchdogAttempt = (input: {
+    readonly attemptId: string;
+    readonly task: OrchestrationTaskRow;
+    readonly workerWorkspaceId: string;
+  }): void => {
+    watchdog.registerAttempt({
+      attemptId: input.attemptId,
+      ownedPaths: parseStringArray(input.task.ownedPathsJson),
+      taskId: input.task.id,
+      workerWorkspaceId: input.workerWorkspaceId,
+    });
+    watchdogAttempts.set(input.workerWorkspaceId, input.attemptId);
+  };
+
+  /** Stops watchdog tracking once a worker attempt settled or was cancelled. */
+  const clearWatchdogAttempt = (workerWorkspaceId: string): void => {
+    const attemptId = watchdogAttempts.get(workerWorkspaceId);
+    if (attemptId === undefined) {
+      return;
+    }
+    watchdog.clearAttempt(attemptId);
+    watchdogAttempts.delete(workerWorkspaceId);
+  };
+
+  /**
+   * Turns one `WatchdogAlert` into the three durable effects the Leader needs:
+   * an `orchestration_messages` row, a `mission.orchestration.updated`
+   * broadcast with the `struggling` health, and an Intervention Brief that
+   * wakes the Leader so it can `message_worker({ mode: "steer" })`.
+   */
+  const emitWatchdogAlert = (alert: WatchdogAlert): Effect.Effect<void> =>
+    Effect.gen(function* emitWatchdogAlert() {
+      const attempt = db
+        .select()
+        .from(orchestrationAttempts)
+        .where(eq(orchestrationAttempts.id, alert.attemptId))
+        .get();
+      if (attempt === undefined) {
+        return;
+      }
+      const task = requireTask(attempt.taskId);
+      const run = requireRun(task.runId);
+      store.recordMessage({
+        attemptId: attempt.id,
+        body: alert.snapshotAlert,
+        generation: run.consumerGeneration,
+        kind: "watchdog_alert",
+        metadataJson: JSON.stringify({
+          outOfScopePaths: alert.outOfScopePaths,
+          reason: alert.reason,
+          recentErrors: alert.recentErrors,
+          summary: alert.summary,
+        }),
+        runId: run.id,
+        sender: "watchdog",
+        taskId: task.id,
+      });
+      yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+      yield* callbacks.wakeLeader(
+        run.missionWorkspaceId,
+        buildInterventionBriefPrompt({
+          outOfScopePaths: alert.outOfScopePaths,
+          reason: alert.reason,
+          recentErrors: alert.recentErrors,
+          summary: alert.summary,
+          taskId: task.id,
+          taskKey: task.key,
+          taskTitle: task.title,
+          workerWorkspaceId: alert.workerWorkspaceId,
+        }),
+      );
+    });
+
+  /** Feeds one ACP tool frame of a worker into its attempt's health record. */
+  const handleWatchdogToolEvent = (
+    workerWorkspaceId: string,
+    event: WatchdogToolEvent,
+  ): Effect.Effect<void> => {
+    const attemptId = watchdogAttempts.get(workerWorkspaceId);
+    if (attemptId === undefined) {
+      return Effect.void;
+    }
+    const alert = watchdog.recordToolEvent(attemptId, event);
+    return alert === null ? Effect.void : emitWatchdogAlert(alert);
+  };
+
+  /** Streamed worker output clears the inactivity latch and timer. */
+  const handleWatchdogOutput = (workerWorkspaceId: string): Effect.Effect<void> => {
+    const attemptId = watchdogAttempts.get(workerWorkspaceId);
+    if (attemptId !== undefined) {
+      watchdog.recordOutputActivity(attemptId);
+    }
+    return Effect.void;
+  };
+
+  /** A blocked permission prompt is not struggle, so the idle timer pauses. */
+  const handleWatchdogPermissionWait = (
+    workerWorkspaceId: string,
+    waiting: boolean,
+  ): Effect.Effect<void> => {
+    const attemptId = watchdogAttempts.get(workerWorkspaceId);
+    if (attemptId !== undefined) {
+      watchdog.setWaitingForPermission(attemptId, waiting);
+    }
+    return Effect.void;
+  };
+
+  /** One inactivity sweep over every live worker attempt. */
+  const sweepInactivity = (): Effect.Effect<void> =>
+    Effect.gen(function* sweepInactivity() {
+      for (const attemptId of Array.from(watchdogAttempts.values())) {
+        const alert = watchdog.checkInactivity(attemptId);
+        if (alert !== null) {
+          yield* emitWatchdogAlert(alert);
+        }
+      }
+    });
+
+  /**
+   * A `max` run without a wire task still has to surface overlapping
+   * `ownedPaths`, so the warning lands on the run's first task.
+   */
+  const recordRunOverlapWarning = (
+    created: CreatedRunGraph,
+    augmentation: MaxGraphAugmentation,
+  ): void => {
+    if (augmentation.wireTaskKey !== null || augmentation.overlapWarning === null) {
+      return;
+    }
+    const firstTaskId = created.taskIds.values().next().value;
+    if (firstTaskId === undefined) {
+      return;
+    }
+    store.recordMessage({
+      body: augmentation.overlapWarning,
+      generation: created.run.consumerGeneration,
+      kind: "progress",
+      metadataJson: JSON.stringify({ overlapWarning: augmentation.overlapWarning }),
+      runId: created.run.id,
+      sender: "leader",
+      taskId: firstTaskId,
+    });
+  };
+
   /**
    * Persists the validated DAG, announces it, and fills every free worker slot
-   * with the run's root tasks.
+   * with the run's root tasks. `max` mode first augments the caller's graph
+   * with the overlap warning and the final `wire-integrate` task.
    */
   const startDagRun = (
     input: StartDagRunInput,
   ): Effect.Effect<OrchestrationRunRow, MissionError> => {
     return Effect.gen(function* startDagRun() {
-      const graph = validateDagSpec(input.tasks, input.edges ?? []);
-      if (!graph.ok) {
-        return yield* missionError("invalid_input", graph.message);
-      }
       const context = yield* callbacks.missionContext(input.missionId);
       if (context === null) {
         return yield* missionError("unknown_mission", `unknown mission: ${input.missionId}`);
+      }
+      const augmentation: MaxGraphAugmentation =
+        input.mode === "max"
+          ? augmentMaxGraph({
+              edges: input.edges ?? [],
+              missionBranch: context.missionBranch,
+              tasks: input.tasks,
+            })
+          : { edges: input.edges ?? [], overlapWarning: null, tasks: input.tasks, wireTaskKey: null };
+      const graph = validateDagSpec(augmentation.tasks, augmentation.edges);
+      if (!graph.ok) {
+        return yield* missionError("invalid_input", graph.message);
       }
       const baseCommitSha = revParse(context.projectRoot, context.missionBranch);
       const created = store.createRunWithGraph({
@@ -658,6 +1027,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         mode: input.mode,
         tasks: graph.tasks,
       });
+      recordRunOverlapWarning(created, augmentation);
       yield* callbacks.broadcastOrchestration(input.missionId);
       yield* scheduleReadyTasks(created.run.id).pipe(Effect.ignore);
       return created.run;
@@ -736,14 +1106,18 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       if (!integrated.ok) {
         return yield* handleIntegrationFailure({
           attempt,
+          changedFiles: integrated.changedFiles,
           context,
           conflictPaths: integrated.conflictPaths,
           detail: integrated.message,
+          diffStatText: integrated.diffStatText,
           run,
           task,
+          workerCommitSha: integrated.commitSha,
         });
       }
 
+      clearWatchdogAttempt(attempt.workerWorkspaceId);
       const completed = store.completeTaskAndPromote({
         attemptId: attempt.id,
         changedFiles: integrated.changedFiles,
@@ -811,6 +1185,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         failedStage: "execution",
         lastError: errorText ?? "worker turn ended without complete_task or message_leader",
       });
+      clearWatchdogAttempt(workerWorkspaceId);
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
 
       if (outcome.circuitBroken) {
@@ -968,6 +1343,9 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       }
 
       if (mode === "steer" || attempt.status === "running") {
+        // A steer grants the attempt a fresh struggle budget, then the steer is
+        // pushed straight into the live turn instead of queueing behind it.
+        watchdog.resetOnSteer(attempt.id);
         store.recordMessage({
           attemptId: attempt.id,
           body: input.message,
@@ -1210,6 +1588,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         workerWorkspaceId,
         worktreePath: allocated.worktreePath,
       });
+      registerWatchdogAttempt({ attemptId: attempt.id, task, workerWorkspaceId });
       store.recordMessage({
         attemptId: attempt.id,
         body: `spawned attempt ${attemptNumber} on ${allocated.branch}`,
@@ -1241,21 +1620,95 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     });
   };
 
+  /**
+   * `max` mode hands a conflicted slice to the final `wire` task instead of
+   * re-running the worker: the worker task completes with the conflict recorded
+   * on its artifact, and `wire-integrate` resolves the cross-slice merge on the
+   * Mission branch with the whole picture in front of it.
+   */
+  const handConflictToWireTask = (input: {
+    readonly attempt: OrchestrationAttemptRow;
+    readonly changedFiles: readonly string[];
+    readonly conflictPaths: readonly string[];
+    readonly context: DagMissionContext;
+    readonly diffStatText: string;
+    readonly run: OrchestrationRunRow;
+    readonly task: OrchestrationTaskRow;
+    readonly wireTask: OrchestrationTaskRow;
+    readonly workerCommitSha: string;
+  }): DagSchedulerResult => {
+    const conflict = {
+      paths: input.conflictPaths,
+      resolvedBy: input.wireTask.key,
+      workerBranch: input.attempt.branch,
+      workerCommitSha: input.workerCommitSha,
+    };
+    // The branch survives the worktree so the wire pass can inspect the
+    // conflicted slice; only the checkout is dropped.
+    removeWorkerWorktree({
+      keepBranch: true,
+      projectRoot: input.context.projectRoot,
+      workerBranch: input.attempt.branch,
+      workerWorktreePath: input.attempt.worktreePath,
+    });
+    const summary = `merge conflicted in ${input.conflictPaths.length} file(s); \`${input.wireTask.key}\` resolves it`;
+    store.completeTaskAndPromote({
+      attemptId: input.attempt.id,
+      changedFiles: input.changedFiles,
+      commitSha: input.workerCommitSha,
+      diffStatText: input.diffStatText,
+      outputJson: JSON.stringify({ conflict }),
+      summary,
+      taskId: input.task.id,
+    });
+    store.recordMessage({
+      attemptId: input.attempt.id,
+      body: `${summary}: ${input.conflictPaths.join(", ")}`,
+      generation: input.run.consumerGeneration,
+      kind: "progress",
+      metadataJson: JSON.stringify({ conflict }),
+      runId: input.run.id,
+      sender: "leader",
+      taskId: input.task.id,
+    });
+    setWorkerWorkspaceStatus(input.attempt.workerWorkspaceId, "done");
+    return {
+      detail: `merge conflicted; \`${input.wireTask.key}\` integrates ${input.attempt.branch} on ${input.context.missionBranch}`,
+      taskId: input.task.id,
+      taskStatus: "completed",
+    };
+  };
+
   /** Records an integration failure and decides repair vs. circuit break. */
   const handleIntegrationFailure = (input: {
     readonly attempt: OrchestrationAttemptRow;
+    readonly changedFiles: readonly string[];
     readonly context: DagMissionContext;
     readonly conflictPaths: readonly string[];
     readonly detail: string;
+    readonly diffStatText: string;
     readonly run: OrchestrationRunRow;
     readonly task: OrchestrationTaskRow;
+    readonly workerCommitSha: string;
   }): Effect.Effect<DagSchedulerResult, MissionError> => {
     return Effect.gen(function* handleIntegrationFailure() {
+      // In `max` mode a conflicted slice is the wire task's job, not a strike.
+      const wireTask = input.run.mode === "max" ? wireTaskForRun(input.run.id) : null;
+      if (wireTask !== null && input.conflictPaths.length > 0) {
+        const handedOff = handConflictToWireTask({ ...input, wireTask });
+        clearWatchdogAttempt(input.attempt.workerWorkspaceId);
+        yield* callbacks.releaseWorkerWorkspace(input.attempt.workerWorkspaceId);
+        yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
+        yield* scheduleReadyTasks(input.run.id).pipe(Effect.ignore);
+        return handedOff;
+      }
+
       const outcome = store.recordAttemptFailure({
         attemptId: input.attempt.id,
         failedStage: "integration",
         lastError: input.detail,
       });
+      clearWatchdogAttempt(input.attempt.workerWorkspaceId);
       yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
 
       if (outcome.circuitBroken) {
@@ -1291,6 +1744,11 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           taskId: input.task.id,
         });
         workerWorkspaces.add(input.attempt.workerWorkspaceId);
+        registerWatchdogAttempt({
+          attemptId: repair.id,
+          task: input.task,
+          workerWorkspaceId: input.attempt.workerWorkspaceId,
+        });
         yield* callbacks.startWorkerTurn(
           input.attempt.workerWorkspaceId,
           buildConflictRepairPrompt({
@@ -1375,6 +1833,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         if (input.context !== null) {
           dropWorkerWorktree(input.context, attempt);
         }
+        clearWatchdogAttempt(attempt.workerWorkspaceId);
         setWorkerWorkspaceStatus(attempt.workerWorkspaceId, "archived");
       }
       setTaskStatus(target.id, "cancelled");
@@ -1605,6 +2064,17 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       .where(and(eq(orchestrationTasks.runId, runId), eq(orchestrationTasks.key, key)))
       .get() !== undefined;
 
+  /** The final integration task of a `max` run, when it has one. */
+  const wireTaskForRun = (runId: string): OrchestrationTaskRow | null => {
+    const row = db
+      .select()
+      .from(orchestrationTasks)
+      .where(and(eq(orchestrationTasks.runId, runId), eq(orchestrationTasks.role, WIRE_ROLE)))
+      .orderBy(asc(orchestrationTasks.createdAt))
+      .get();
+    return row ?? null;
+  };
+
   const mergeLock = (missionWorkspaceId: string): Semaphore.Semaphore => {
     const existing = mergeLocks.get(missionWorkspaceId);
     if (existing !== undefined) {
@@ -1810,11 +2280,15 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     handleManageTask,
     handleMessageLeader,
     handleMessageWorker,
+    handleWatchdogOutput,
+    handleWatchdogPermissionWait,
+    handleWatchdogToolEvent,
     handleWorkerTurnEndedWithoutCompletion,
     isWorkerWorkspace,
     recoverActiveRunsOnStartup,
     scheduleReadyTasks,
     snapshotForMission,
     startDagRun,
+    sweepInactivity,
   };
 };

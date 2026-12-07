@@ -670,11 +670,12 @@ describe("Mission lifecycle", () => {
         kind: "approve_build",
       });
 
-      // `max` (contract-first) returns 400 until Slice 4; `seq` starts the build.
-      const dagRejected = await postMissionAction(runtime.httpUrl, missionId, "approve-build", {
-        mode: "max",
+      // An unknown execution mode is a 400 and leaves the gate intact; `seq`
+      // then starts the build.
+      const unknownMode = await postMissionAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "unknown",
       });
-      expect(dagRejected.status).toBe(400);
+      expect(unknownMode.status).toBe(400);
 
       // Approve to Build advances to In Progress and starts the build turn.
       const buildEnd = waitForTurnEnd(collector, missionId);

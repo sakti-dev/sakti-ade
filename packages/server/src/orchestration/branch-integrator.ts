@@ -266,6 +266,11 @@ export interface RemoveWorkerWorktreeInput {
   readonly projectRoot: string;
   readonly workerWorktreePath: string;
   readonly workerBranch: string;
+  /**
+   * Keeps `workerBranch` after the checkout is dropped; `max` mode keeps a
+   * conflicted slice around for the final `wire` task to inspect.
+   */
+  readonly keepBranch?: boolean;
 }
 
 /** Drops a worker worktree and its branch; both steps are best-effort. */
@@ -285,8 +290,10 @@ export const removeWorkerWorktree = (
     }
   }
   runGit(input.projectRoot, ["worktree", "prune"]);
-  // A branch still checked out elsewhere keeps its ref; that is fine, the
-  // attempt's commits are already in the Mission branch.
-  runGit(input.projectRoot, ["branch", "-D", input.workerBranch]);
+  if (input.keepBranch !== true) {
+    // A branch still checked out elsewhere keeps its ref; that is fine, the
+    // attempt's commits are already in the Mission branch.
+    runGit(input.projectRoot, ["branch", "-D", input.workerBranch]);
+  }
   return message === undefined ? { ok: true } : { message, ok: false };
 };

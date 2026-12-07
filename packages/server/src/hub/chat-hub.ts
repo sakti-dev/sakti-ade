@@ -65,6 +65,7 @@ import type {
   DagSchedulerCallbacks,
 } from "../orchestration/dag-scheduler.ts";
 import { OrchestrationStore } from "../orchestration/orchestration-store.ts";
+import type { WatchdogToolEvent } from "../orchestration/struggle-watchdog.ts";
 import { branchExists, resolveCurrentBranch } from "../worktree/git.ts";
 import type {
   CreateMissionInput,
@@ -280,6 +281,36 @@ const asAcpToolStatus = (status: string | undefined): "pending" | "completed" | 
     return "error";
   }
   return "pending";
+};
+
+/** How often `ChatHub` sweeps the watchdog for silent worker attempts. */
+const WATCHDOG_SWEEP_INTERVAL_MS = 15_000;
+
+/**
+ * Normalizes a settled ACP tool call into the watchdog's status vocabulary: a
+ * zero-exit `completed` command is progress, anything else that finished is a
+ * failure the watchdog counts.
+ */
+const toWatchdogToolEvent = (
+  payload: Extract<BlockPayload, { kind: "tool_call" }>,
+): WatchdogToolEvent => {
+  const settled =
+    payload.status === "pending"
+      ? "pending"
+      : payload.status === "error" ||
+          (payload.exitCode !== undefined && payload.exitCode !== 0)
+        ? "failed"
+        : "completed";
+  const errorText = settled === "failed" ? payload.output : undefined;
+  return {
+    ...(errorText === undefined ? {} : { errorText }),
+    ...(payload.locations === undefined
+      ? {}
+      : { filePaths: payload.locations.map((location) => location.path) }),
+    status: settled,
+    toolKind: payload.toolKind,
+    ...(payload.toolName === undefined ? {} : { toolName: payload.toolName }),
+  };
 };
 
 /** Maps the ACP `mode` option value back onto the client permission mode. */
@@ -971,6 +1002,10 @@ export class ChatHub extends Context.Service<
         // A `full_access` -> restricted downgrade must recycle only that
         // workspace's subprocess, and only once its in-flight turn unwinds.
         const pendingRecycles = new Set<string>();
+        // Worker workspaces whose live turn was cancelled by an immediate steer
+        // (Interrupt & send): the unwind is not a missing report, so the
+        // turn-stop heuristic must not count it as a failed attempt.
+        const steerCancels = new Set<string>();
         // Like Orca's staged `pendingProviderSwitch`: a Profile update or
         // activation while a turn streams waits until the turn goes idle.
         const pendingProfileSync = new Set<string>();
@@ -1174,6 +1209,9 @@ export class ChatHub extends Context.Service<
               payload,
               settled: payload.status !== "pending",
             });
+            // Worker attempts feed the struggle watchdog; every other
+            // workspace is simply not registered, so this is a cheap no-op.
+            yield* scheduler.handleWatchdogToolEvent(workspaceId, toWatchdogToolEvent(payload));
           });
 
         const handlePermissionRequest = (
@@ -1203,6 +1241,9 @@ export class ChatHub extends Context.Service<
               title: update.title ?? "Permission required",
               options: permissionOptions,
             });
+            // A worker blocked on a prompt is not struggling: pause its idle
+            // timer until the permission is answered or cancelled.
+            yield* scheduler.handleWatchdogPermissionWait(workspaceId, true);
             yield* broadcast({
               type: "workspace.status",
               workspaceId,
@@ -1429,6 +1470,7 @@ export class ChatHub extends Context.Service<
                   return;
                 }
                 yield* handleChunk(workspaceId, active, "text", chunkText);
+                yield* scheduler.handleWatchdogOutput(workspaceId);
                 return;
               }
               case "agent_thought_chunk": {
@@ -1436,6 +1478,7 @@ export class ChatHub extends Context.Service<
                   return;
                 }
                 yield* handleChunk(workspaceId, active, "thinking", chunkText);
+                yield* scheduler.handleWatchdogOutput(workspaceId);
                 return;
               }
               case "tool_call":
@@ -1530,6 +1573,7 @@ export class ChatHub extends Context.Service<
                 });
               }
             }
+            yield* scheduler.handleWatchdogPermissionWait(workspaceId, false);
           });
 
         const getOrCreateConnection = (
@@ -2741,8 +2785,12 @@ export class ChatHub extends Context.Service<
             // Phase 2 turn-stop heuristic: a worker turn that settled without
             // `complete_task` or `message_leader` never reported, so the
             // scheduler retries it or trips the circuit breaker. A completed,
-            // parked, or cancelled attempt makes this a no-op.
-            if (dagScheduler?.isWorkerWorkspace(workspaceId) === true) {
+            // parked, or cancelled attempt — or a cancel that an immediate
+            // steer caused — makes this a no-op.
+            if (
+              dagScheduler?.isWorkerWorkspace(workspaceId) === true &&
+              !steerCancels.delete(workspaceId)
+            ) {
               yield* dagScheduler.handleWorkerTurnEndedWithoutCompletion(
                 workspaceId,
                 status === "completed" ? undefined : `worker turn ended with status "${status}"`,
@@ -3690,7 +3738,7 @@ export class ChatHub extends Context.Service<
           steerWorkerTurn: (workerWorkspaceId, message) =>
             Effect.gen(function* steerWorkerTurn() {
               const live = connections.get(workerWorkspaceId);
-              if (live === undefined || !activeTurns.has(workerWorkspaceId)) {
+              if (live === undefined) {
                 yield* broadcast({
                   message: "worker session is not live; the steer was recorded only",
                   type: "server.error",
@@ -3698,7 +3746,32 @@ export class ChatHub extends Context.Service<
                 });
                 return;
               }
-              yield* Effect.ignore(live.connection.prompt(message));
+              const harnessId = yield* hydrateWorkspaceState(workerWorkspaceId);
+              if (harnesses.dialect(harnessId).promptSteers) {
+                // Concurrent steering harnesses accept the steer as a second
+                // in-flight prompt, so the running turn is never interrupted.
+                if (activeTurns.has(workerWorkspaceId)) {
+                  yield* withSpawner(startSteeringTurn(workerWorkspaceId, message));
+                  return;
+                }
+                yield* withSpawner(startTurn(workerWorkspaceId, message));
+                return;
+              }
+              // `vibe-acp` (Interrupt & send): cancel the live turn, wait for
+              // its prompt to unwind (recycling a hung harness), then start the
+              // steered turn immediately so the worker keeps its context. The
+              // cancel is a steer, not a missing report, so it must not count
+              // as a failed attempt.
+              steerCancels.add(workerWorkspaceId);
+              const cancelledTurnId = yield* withSpawner(requestCancel(workerWorkspaceId));
+              if (cancelledTurnId !== null) {
+                const unwound = yield* awaitUnwindTurn(cancelledTurnId);
+                if (!unwound) {
+                  yield* recycleConnection(workerWorkspaceId);
+                }
+              }
+              steerCancels.delete(workerWorkspaceId);
+              yield* withSpawner(startTurn(workerWorkspaceId, message));
             }),
           wakeLeader: (missionWorkspaceId, prompt) => startMissionTurn(missionWorkspaceId, prompt),
         };
@@ -4161,20 +4234,14 @@ export class ChatHub extends Context.Service<
         /**
          * Approve to Build: clears the gate and starts the build. `seq` keeps
          * the Phase 1 single-worker leader loop; `dag` fans the validated task
-         * DAG out across parallel worker workspaces. `max` (contract-first)
-         * arrives with Slice 4.
+         * DAG out across parallel worker workspaces; `max` (contract-first)
+         * does the same and appends the final `wire-integrate` task.
          */
         const approveBuild = (
           workspaceId: string,
           mode: BuildExecutionMode = "seq",
         ): Effect.Effect<MissionActionOutcome, MissionError> =>
           Effect.gen(function* approveBuild() {
-            if (mode === "max") {
-              return yield* missionError(
-                "invalid_input",
-                'execution mode "max" is scheduled for Slice 4; use "seq" or "dag"',
-              );
-            }
             const row = yield* requireMission(workspaceId);
             if (row.workflow === "onboarding") {
               return yield* missionError(
@@ -4190,8 +4257,8 @@ export class ChatHub extends Context.Service<
               );
             }
             const project = yield* requireProject(row);
-            if (mode === "dag") {
-              return yield* approveDagBuild({ approval, workspaceId });
+            if (mode === "dag" || mode === "max") {
+              return yield* approveDagBuild({ approval, mode, workspaceId });
             }
             const updated = yield* applyMissionUpdate({
               pendingApproval: null,
@@ -4219,12 +4286,15 @@ export class ChatHub extends Context.Service<
           });
 
         /**
-         * Approve to Build in `dag` mode: re-validates the DAG the specify turn
-         * planned (falling back to one worker task seeded from `specSummary`),
-         * opens the build phase, and lets the scheduler spawn the workers.
+         * Approve to Build in `dag` / `max` mode: re-validates the DAG the
+         * specify turn planned (falling back to one worker task seeded from
+         * `specSummary`), opens the build phase, and lets the scheduler spawn
+         * the workers. `max` additionally appends the final `wire-integrate`
+         * task inside `startDagRun`.
          */
         const approveDagBuild = (input: {
           readonly approval: ApproveBuildGateDto;
+          readonly mode: "dag" | "max";
           readonly workspaceId: string;
         }): Effect.Effect<MissionActionOutcome, MissionError> =>
           Effect.gen(function* approveDagBuild() {
@@ -4268,7 +4338,7 @@ export class ChatHub extends Context.Service<
               scheduler.startDagRun({
                 edges: graph.edges,
                 missionId: input.workspaceId,
-                mode: "dag",
+                mode: input.mode,
                 tasks: graph.tasks,
               }),
               {
@@ -4967,6 +5037,7 @@ export class ChatHub extends Context.Service<
                           },
                         };
                   yield* Deferred.succeed(entry.deferred, answer);
+                  yield* scheduler.handleWatchdogPermissionWait(entry.workspaceId, false);
                   yield* broadcast({
                     type: "workspace.status",
                     workspaceId: entry.workspaceId,
@@ -4985,6 +5056,17 @@ export class ChatHub extends Context.Service<
         // Phase 2 restart recovery: reconcile worker attempts a crash left
         // `running`, re-emit their DAG snapshots, and resume ready scheduling.
         yield* Effect.forkIn(hubScope)(scheduler.recoverActiveRunsOnStartup());
+        // Silence is the only watchdog trigger without an ACP event, so one
+        // clean interval sweeps every live worker attempt; forking on the hub
+        // scope stops the timer with the server.
+        yield* Effect.forkIn(hubScope)(
+          Effect.forever(
+            Effect.gen(function* watchdogSweep() {
+              yield* Effect.sleep(Duration.millis(WATCHDOG_SWEEP_INTERVAL_MS));
+              yield* scheduler.sweepInactivity();
+            }),
+          ),
+        );
 
         return {
           subscribe,
