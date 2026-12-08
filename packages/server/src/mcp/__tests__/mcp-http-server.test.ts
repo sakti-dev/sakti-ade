@@ -22,20 +22,33 @@ import type {
   TransitionMissionInput,
 } from "../../mission/mission-service.ts";
 import type { WorkspaceRowDto } from "../../protocol.ts";
-import { startRuntime } from "../../runtime.ts";
+import {
+  defaultMcpBridgePath,
+  mcpServersFor,
+  startRuntime,
+} from "../../runtime.ts";
+import { MCP_BRIDGE_ENV } from "../acp-mcp-stdio-bridge.ts";
+import { CORE_TOOLS } from "../mcp-tool-exposure.ts";
 import {
   acceptsEventStream,
   createMcpHttpHandler,
+  createMcpToolExposure,
   handleMcpHttpRequest,
   hasMcpToken,
   MCP_PATH,
   MCP_SERVER_NAME,
+  MCP_SESSION_ID_HEADER,
   MCP_TOKEN_HEADER,
   MCP_TOOL_EXPOSURE_HEADER,
   MCP_UNAUTHORIZED_CODE,
   MCP_WORKSPACE_HEADER,
   MCP_WORKSPACE_REQUIRED_CODE,
+  makeMcpToolExposure,
   parseExposureMode,
+} from "../mcp-http-server.ts";
+import type {
+  McpListChangedAnnouncement,
+  SaktiMcpToolExposure,
 } from "../mcp-http-server.ts";
 
 /**
@@ -176,6 +189,7 @@ const parseFrames = (
 
 interface PostOptions {
   readonly accept?: string;
+  readonly exposure?: string | undefined;
   readonly sessionId?: string | undefined;
   readonly token?: string | undefined;
   readonly workspaceId?: string | undefined;
@@ -202,6 +216,9 @@ const post = async (
       ...(options.workspaceId === undefined
         ? {}
         : { [MCP_WORKSPACE_HEADER]: options.workspaceId }),
+      ...(options.exposure === undefined
+        ? {}
+        : { [MCP_TOOL_EXPOSURE_HEADER]: options.exposure }),
       ...(options.sessionId === undefined
         ? {}
         : { "mcp-session-id": options.sessionId }),
@@ -225,12 +242,13 @@ const initializeParams = {
 /** Opens a Streamable HTTP session for `workspaceId` and returns its id. */
 const openSession = async (
   baseUrl: string,
-  workspaceId: string
+  workspaceId: string,
+  exposure?: string
 ): Promise<string> => {
   const initialized = await post(
     baseUrl,
     { id: 1, jsonrpc: "2.0", method: "initialize", params: initializeParams },
-    { workspaceId }
+    { exposure, workspaceId }
   );
   expect(initialized.status).toBe(200);
   expect(initialized.frames[0]?.result?.serverInfo?.name).toBe(MCP_SERVER_NAME);
@@ -241,7 +259,7 @@ const openSession = async (
   const acknowledged = await post(
     baseUrl,
     { jsonrpc: "2.0", method: "notifications/initialized" },
-    { sessionId, workspaceId }
+    { exposure, sessionId, workspaceId }
   );
   expect(acknowledged.status).toBe(202);
   return sessionId;
@@ -250,12 +268,13 @@ const openSession = async (
 const listTools = async (
   baseUrl: string,
   workspaceId: string,
-  sessionId: string
+  sessionId: string,
+  exposure?: string
 ): Promise<readonly string[]> => {
   const listed = await post(
     baseUrl,
     { id: 2, jsonrpc: "2.0", method: "tools/list" },
-    { sessionId, workspaceId }
+    { exposure, sessionId, workspaceId }
   );
   expect(listed.status).toBe(200);
   return (listed.frames[0]?.result?.tools ?? []).map((tool) => tool.name ?? "");
@@ -265,6 +284,7 @@ const callTool = async (
   baseUrl: string,
   input: {
     readonly args: Record<string, unknown>;
+    readonly exposure?: string | undefined;
     readonly name: string;
     readonly sessionId: string;
     readonly workspaceId: string;
@@ -278,7 +298,11 @@ const callTool = async (
       method: "tools/call",
       params: { arguments: input.args, name: input.name },
     },
-    { sessionId: input.sessionId, workspaceId: input.workspaceId }
+    {
+      exposure: input.exposure,
+      sessionId: input.sessionId,
+      workspaceId: input.workspaceId,
+    }
   );
   expect(called.status).toBe(200);
   const [frame] = called.frames;
@@ -286,6 +310,57 @@ const callTool = async (
     throw new Error("tools/call returned no JSON-RPC frame");
   }
   return frame;
+};
+
+/** JSON payload a `tools/call` frame carries, decoded from its text part. */
+const toolPayload = (frame: JsonRpcFrame): unknown => {
+  const text = frame.result?.content?.[0]?.text ?? "";
+  return JSON.parse(text);
+};
+
+/** Opens `GET /mcp` for one session and keeps reading until `isDone` hits. */
+const readSessionStream = async (
+  baseUrl: string,
+  input: {
+    readonly isDone: (text: string) => boolean;
+    readonly sessionId: string;
+    readonly workspaceId: string;
+  }
+): Promise<string> => {
+  const controller = new AbortController();
+  const response = await fetch(`${baseUrl}${MCP_PATH}`, {
+    headers: {
+      accept: "text/event-stream",
+      [MCP_SESSION_ID_HEADER]: input.sessionId,
+      [MCP_TOKEN_HEADER]: TOKEN,
+      [MCP_WORKSPACE_HEADER]: input.workspaceId,
+    },
+    method: "GET",
+    signal: controller.signal,
+  });
+  expect(response.status).toBe(200);
+  const reader = response.body?.getReader();
+  if (reader === undefined) {
+    controller.abort();
+    throw new Error("GET /mcp returned no stream");
+  }
+  const decoder = new TextDecoder();
+  const drain = async (text: string): Promise<string> => {
+    if (input.isDone(text)) {
+      return text;
+    }
+    const chunk = await reader.read();
+    if (chunk.done === true) {
+      throw new Error(`SSE stream closed before matching: ${text}`);
+    }
+    return drain(text + decoder.decode(chunk.value));
+  };
+  try {
+    return await drain("");
+  } finally {
+    await reader.cancel();
+    controller.abort();
+  }
 };
 
 interface Harness {
@@ -302,11 +377,16 @@ interface Harness {
  * builds it — inside a scope that lives until `stop`; rebuilding it per
  * request would drop every negotiated session.
  */
-const startHarness = async (): Promise<Harness> => {
+const startHarness = async (
+  options: { readonly exposure?: SaktiMcpToolExposure } = {}
+): Promise<Harness> => {
   const { calls, executor } = makeExecutor();
   const transportScope = Effect.runSync(Scope.make());
   const streamable = await Effect.runPromise(
     createMcpHttpHandler({
+      ...(options.exposure === undefined
+        ? {}
+        : { exposure: options.exposure }),
       historyStore,
       missionTools: executor,
       token: TOKEN,
@@ -319,6 +399,9 @@ const startHarness = async (): Promise<Harness> => {
         MCP_PATH,
         (request: HttpServerRequest.HttpServerRequest) =>
           handleMcpHttpRequest({
+            ...(options.exposure === undefined
+              ? {}
+              : { exposure: options.exposure }),
             historyStore,
             missionTools: executor,
             request,
@@ -566,6 +649,315 @@ describe("/mcp through the runtime", () => {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       fs.rmSync(dir, { force: true, recursive: true });
     }
+  });
+});
+
+describe("exposure strategies over /mcp", () => {
+  it("lists only the direct tools in deferred mode and announces list changes", async () => {
+    const harness = await startHarness();
+    try {
+      const planSession = await openSession(
+        harness.url,
+        PLAN_WORKSPACE,
+        "deferred"
+      );
+      expect(
+        await listTools(harness.url, PLAN_WORKSPACE, planSession, "deferred")
+      ).toStrictEqual([
+        "create_mission",
+        "list_missions",
+        "get_mission",
+        "tool_search",
+      ]);
+
+      // The harness holds the session's notification channel open while it
+      // searches, which is where `notifications/tools/list_changed` lands.
+      const stream = readSessionStream(harness.url, {
+        isDone: (text) => text.includes("notifications/tools/list_changed"),
+        sessionId: planSession,
+        workspaceId: PLAN_WORKSPACE,
+      });
+      const searched = await callTool(harness.url, {
+        args: { query: "" },
+        exposure: "deferred",
+        name: "tool_search",
+        sessionId: planSession,
+        workspaceId: PLAN_WORKSPACE,
+      });
+      expect(searched.error).toBeUndefined();
+      const result = toolPayload(searched) as {
+        readonly mode: string;
+        readonly tools: readonly { readonly name: string }[];
+      };
+      expect(result.mode).toBe("deferred");
+      expect(result.tools.map((tool) => tool.name)).toStrictEqual([
+        "create_mission",
+        "get_mission",
+        "list_missions",
+      ]);
+      expect(await stream).toContain("notifications/tools/list_changed");
+
+      // Discovery never adds clutter: the listing stays at the direct set, and
+      // every unlocked tool is callable straight away.
+      expect(
+        await listTools(harness.url, PLAN_WORKSPACE, planSession, "deferred")
+      ).toStrictEqual([
+        "create_mission",
+        "list_missions",
+        "get_mission",
+        "tool_search",
+      ]);
+      const proposed = await callTool(harness.url, {
+        args: { goal: "Defer the surface", name: "Deferred" },
+        exposure: "deferred",
+        name: "create_mission",
+        sessionId: planSession,
+        workspaceId: PLAN_WORKSPACE,
+      });
+      expect(proposed.error).toBeUndefined();
+      expect(harness.calls.createMission).toStrictEqual([
+        { goal: "Defer the surface", name: "Deferred" },
+      ]);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("proxies calls through tool_call in deferred-proxy mode within the byte budget", async () => {
+    const harness = await startHarness();
+    try {
+      const planSession = await openSession(
+        harness.url,
+        PLAN_WORKSPACE,
+        "deferred-proxy"
+      );
+      expect(
+        await listTools(
+          harness.url,
+          PLAN_WORKSPACE,
+          planSession,
+          "deferred-proxy"
+        )
+      ).toStrictEqual([
+        "create_mission",
+        "list_missions",
+        "get_mission",
+        "tool_search",
+        "tool_call",
+      ]);
+
+      const searched = await callTool(harness.url, {
+        args: { query: "" },
+        exposure: "deferred-proxy",
+        name: "tool_search",
+        sessionId: planSession,
+        workspaceId: PLAN_WORKSPACE,
+      });
+      expect(searched.error).toBeUndefined();
+      const result = toolPayload(searched) as {
+        readonly bytes: number;
+        readonly mode: string;
+        readonly tools: readonly {
+          readonly inputSchema?: Record<string, unknown>;
+          readonly name: string;
+        }[];
+      };
+      expect(result.mode).toBe("deferred-proxy");
+      expect(result.tools.map((tool) => tool.name)).toStrictEqual([
+        "create_mission",
+        "get_mission",
+        "list_missions",
+      ]);
+      // Antigravity truncates inline MCP results around 10 KB, so the packed
+      // schemas must stay under the advertised 8 KB budget.
+      expect(
+        new TextEncoder().encode(JSON.stringify(result.tools)).byteLength
+      ).toBeLessThanOrEqual(8000);
+      expect(result.bytes).toBeLessThanOrEqual(8000);
+      expect(result.tools[0]?.inputSchema).toBeDefined();
+
+      const proxied = await callTool(harness.url, {
+        args: {
+          arguments: { goal: "Proxy the surface", name: "Proxied" },
+          name: "create_mission",
+        },
+        exposure: "deferred-proxy",
+        name: "tool_call",
+        sessionId: planSession,
+        workspaceId: PLAN_WORKSPACE,
+      });
+      expect(proxied.error).toBeUndefined();
+      expect(proxied.result?.isError).not.toBe(true);
+      expect(harness.calls.createMission).toStrictEqual([
+        { goal: "Proxy the surface", name: "Proxied" },
+      ]);
+
+      // A proxied call is still an `McpToolAccess` call: a Plan session cannot
+      // reach a Mission tool, and the executor never sees it.
+      const refused = await callTool(harness.url, {
+        args: { arguments: { to: "build" }, name: "transition_mission" },
+        exposure: "deferred-proxy",
+        name: "tool_call",
+        sessionId: planSession,
+        workspaceId: PLAN_WORKSPACE,
+      });
+      expect(
+        refused.error?.message ?? refused.result?.content?.[0]?.text ?? ""
+      ).toContain("transition_mission");
+      expect(harness.calls.transitionMission).toStrictEqual([]);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("keeps the full surface and hides the discovery tools by default", async () => {
+    const harness = await startHarness();
+    try {
+      const missionSession = await openSession(harness.url, MISSION_WORKSPACE);
+      expect(
+        await listTools(harness.url, MISSION_WORKSPACE, missionSession)
+      ).toStrictEqual([
+        "transition_mission",
+        "message_worker",
+        "manage_task",
+      ]);
+      // `tool_search` is registered but hidden, so naming it is refused.
+      const hidden = await callTool(harness.url, {
+        args: { query: "" },
+        name: "tool_search",
+        sessionId: missionSession,
+        workspaceId: MISSION_WORKSPACE,
+      });
+      expect(hidden.error?.code).toBeDefined();
+      expect(hidden.result?.isError).not.toBe(true);
+    } finally {
+      await harness.stop();
+    }
+  });
+});
+
+describe("exposure state", () => {
+  it("shares the injected state with the route handler and its session", async () => {
+    const state = createMcpToolExposure();
+    expect(makeMcpToolExposure).toBe(createMcpToolExposure);
+    const announced: McpListChangedAnnouncement[] = [];
+    const unsubscribe = state.bus.subscribe((announcement) => {
+      announced.push(announcement);
+    });
+    const harness = await startHarness({ exposure: state });
+    try {
+      const planSession = await openSession(
+        harness.url,
+        PLAN_WORKSPACE,
+        "deferred"
+      );
+      await callTool(harness.url, {
+        args: { query: "" },
+        exposure: "deferred",
+        name: "tool_search",
+        sessionId: planSession,
+        workspaceId: PLAN_WORKSPACE,
+      });
+      // The announcer resolved the request's session, and its unlock landed in
+      // the same LRU the route handler's SSE streams filter on.
+      expect(announced).toStrictEqual([
+        {
+          method: "notifications/tools/list_changed",
+          sessionId: planSession,
+        },
+      ]);
+      expect(state.exposure.isListed(planSession, "create_mission", "deferred")).toBe(
+        true
+      );
+      expect(state.exposure.isListed(planSession, "transition_mission", "deferred")).toBe(
+        false
+      );
+    } finally {
+      unsubscribe();
+      await harness.stop();
+    }
+  });
+
+  it("only exposes the role's own tools through the catalog", async () => {
+    const state = createMcpToolExposure();
+    const result = await Effect.runPromise(
+      state.exposure.search(PLAN_WORKSPACE, "", {
+        allowedTools: CORE_TOOLS.plan,
+        mode: "deferred",
+      })
+    );
+    if (result.mode !== "deferred") {
+      throw new Error("expected a deferred result");
+    }
+    expect(new Set(result.tools.map((tool) => tool.name))).toStrictEqual(
+      new Set(CORE_TOOLS.plan)
+    );
+  });
+});
+
+describe("mcpServersFor", () => {
+  it("advertises the Streamable HTTP endpoint with token and workspace headers", () => {
+    expect(
+      mcpServersFor({ endpoint: "http://127.0.0.1:4321", token: TOKEN, workspaceId: PLAN_WORKSPACE })
+    ).toStrictEqual([
+      {
+        headers: [
+          { name: "x-sakti-token", value: TOKEN },
+          { name: "x-sakti-workspace-id", value: PLAN_WORKSPACE },
+        ],
+        name: "sakti",
+        type: "http",
+        url: "http://127.0.0.1:4321/mcp",
+      },
+    ]);
+  });
+
+  it("attaches the exposure header only when a strategy was configured", () => {
+    const [deferred] = mcpServersFor({
+      endpoint: "http://127.0.0.1:4321",
+      exposure: "deferred-proxy",
+      token: TOKEN,
+      workspaceId: PLAN_WORKSPACE,
+    });
+    expect(deferred).toMatchObject({
+      headers: [
+        { name: "x-sakti-token", value: TOKEN },
+        { name: "x-sakti-workspace-id", value: PLAN_WORKSPACE },
+        { name: MCP_TOOL_EXPOSURE_HEADER, value: "deferred-proxy" },
+      ],
+      type: "http",
+    });
+  });
+
+  it("spawns the stdio bridge for harnesses without HTTP MCP support", () => {
+    const [served] = mcpServersFor({
+      endpoint: "http://127.0.0.1:4321",
+      exposure: "deferred",
+      token: TOKEN,
+      transport: "stdio",
+      workspaceId: MISSION_WORKSPACE,
+    });
+    expect(served).toStrictEqual({
+      args: [defaultMcpBridgePath()],
+      command: process.execPath,
+      env: {
+        [MCP_BRIDGE_ENV.endpoint]: "http://127.0.0.1:4321/mcp",
+        [MCP_BRIDGE_ENV.token]: TOKEN,
+        [MCP_BRIDGE_ENV.toolExposure]: "deferred",
+        [MCP_BRIDGE_ENV.workspaceId]: MISSION_WORKSPACE,
+      },
+      name: "sakti",
+      type: "stdio",
+    });
+    expect(defaultMcpBridgePath().endsWith("acp-mcp-stdio-bridge.ts")).toBe(
+      true
+    );
+  });
+
+  it("emits nothing before the HTTP server knows its port", () => {
+    expect(
+      mcpServersFor({ endpoint: "", token: TOKEN, workspaceId: PLAN_WORKSPACE })
+    ).toStrictEqual([]);
   });
 });
 

@@ -1,6 +1,6 @@
-import { Effect, Layer, Result, Stream } from "effect";
-import type { Context, Scope } from "effect";
-import { McpProtocol, McpSchema, McpServer } from "effect/ai";
+import { Context, Effect, Layer, Option, Queue, Result, Stream } from "effect";
+import type { Scope } from "effect";
+import { McpProtocol, McpSchema, McpServer, Toolkit } from "effect/ai";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import type { HistoryStore } from "../history/history-store.ts";
@@ -19,10 +19,18 @@ import {
   writesWorker,
 } from "./mcp-tool-access.ts";
 import { handleMcpMessage, toMcpHttpResponse } from "./mcp-server.ts";
+import { McpToolExposure } from "./mcp-tool-exposure.ts";
+import type { AnnounceListChanged } from "./mcp-tool-exposure.ts";
 import { makeMissionHandlers } from "./toolkits/mission/handlers.ts";
 import { MissionToolkit } from "./toolkits/mission/tools.ts";
 import { makePlanHandlers } from "./toolkits/plan/handlers.ts";
 import { PlanToolkit } from "./toolkits/plan/tools.ts";
+import {
+  makeToolSearchHandlers,
+  makeToolkitInvoker,
+  toolSearchDeclarations,
+} from "./toolkits/tool-search/handlers.ts";
+import { ToolSearchToolkit } from "./toolkits/tool-search/tools.ts";
 import { makeWorkerHandlers } from "./toolkits/worker/handlers.ts";
 import { WorkerToolkit } from "./toolkits/worker/tools.ts";
 
@@ -32,8 +40,9 @@ import { WorkerToolkit } from "./toolkits/worker/tools.ts";
  * One module owns everything `/mcp`: the per-request scope middleware that
  * turns `x-sakti-token` / `Authorization: Bearer` plus `x-sakti-workspace-id`
  * into an `McpInvocationContext`, the per-role `McpServer.visibility` filters
- * that keep a Plan session from even seeing Mission tools, and the
- * `McpServer.layerHttp` mount that advertises the resulting `tools/list`.
+ * that keep a Plan session from even seeing Mission tools, the
+ * `McpToolExposure` strategy negotiated through `x-sakti-tool-exposure`, and
+ * the `McpServer.layerHttp` mount that advertises the resulting `tools/list`.
  *
  * Two client shapes reach this endpoint:
  *
@@ -45,7 +54,8 @@ import { WorkerToolkit } from "./toolkits/worker/tools.ts";
  *   single JSON body keep the pre-`layerHttp` framing (`handleMcpMessage`).
  *   Bundled ACP harnesses and the Mission e2e suite speak only this, so the
  *   fallback keeps them on the wire format they were built against instead of
- *   forcing every harness through session negotiation.
+ *   forcing every harness through session negotiation. It always lists the
+ *   role's `full` surface: only a negotiated session can defer tools.
  *
  * Both paths share one authentication/scope resolver (`scopeMcpRequest`) and
  * one role-enforcing handler set, so a stateless call cannot bypass
@@ -59,8 +69,10 @@ export const MCP_PATH = "/mcp";
 export const MCP_TOKEN_HEADER = "x-sakti-token";
 /** Workspace the call is scoped to; resolves its role (`plan`/`mission`/`worker`). */
 export const MCP_WORKSPACE_HEADER = "x-sakti-workspace-id";
-/** Optional exposure strategy; defaults to `full` until Slice 3 lands. */
+/** Negotiated exposure strategy; absent means `full`. */
 export const MCP_TOOL_EXPOSURE_HEADER = "x-sakti-tool-exposure";
+/** Streamable HTTP session id, used to scope SSE announcements. */
+export const MCP_SESSION_ID_HEADER = "mcp-session-id";
 
 export const MCP_SERVER_NAME = "sakti";
 export const MCP_SERVER_VERSION = "0.1.0";
@@ -82,6 +94,148 @@ const CORS_ORIGIN_HEADER = "Access-Control-Allow-Origin";
 const CORS_EXPOSE_HEADERS = "Mcp-Session-Id, Mcp-Protocol-Version";
 const SSE_KEEPALIVE = "20 seconds";
 
+/** JSON-RPC method announced when `tool_search` unlocks new tools. */
+const LIST_CHANGED_NOTIFICATION = "notifications/tools/list_changed";
+
+/**
+ * Streamable HTTP session the current frame belongs to.
+ *
+ * `McpToolExposure` keys unlocked tools by session, and only the transport
+ * knows the id, so it travels next to `McpInvocationContext`. A stateless
+ * `application/json` POST has no session and reports an empty id.
+ */
+class McpSessionScope extends Context.Service<
+  McpSessionScope,
+  { readonly sessionId: string }
+>()("@sakti/McpSessionScope") {}
+
+/** One `notifications/tools/list_changed` the endpoint announced. */
+export interface McpListChangedAnnouncement {
+  readonly method: typeof LIST_CHANGED_NOTIFICATION;
+  readonly sessionId: string;
+}
+
+/**
+ * Fan-out of list-changed announcements to the endpoint's open SSE streams.
+ *
+ * `McpToolExposure` can only announce "something changed", so the transport
+ * carries the session id itself and each `GET /mcp` stream filters on it.
+ */
+export interface McpListChangedBus {
+  readonly announce: (sessionId: string) => void;
+  readonly subscribe: (
+    listener: (announcement: McpListChangedAnnouncement) => void
+  ) => () => void;
+}
+
+const makeListChangedBus = (): McpListChangedBus => {
+  const listeners = new Set<(announcement: McpListChangedAnnouncement) => void>();
+  return {
+    announce: (sessionId) => {
+      const announcement: McpListChangedAnnouncement = {
+        method: LIST_CHANGED_NOTIFICATION,
+        sessionId,
+      };
+      for (const listener of listeners) {
+        listener(announcement);
+      }
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+};
+
+/**
+ * Publishes the MCP-level notification through `McpServer` when the transport
+ * exposes the service. It is forked because delivery can wait on a client
+ * acknowledgement, and a slow harness must not hold up `tool_search`.
+ */
+const publishListChanged = (): Effect.Effect<void> =>
+  Effect.serviceOption(McpServer.McpServer).pipe(
+    Effect.flatMap((server) =>
+      Option.isNone(server)
+        ? Effect.void
+        : Effect.asVoid(
+            Effect.forkChild(
+              server.value.notifications[LIST_CHANGED_NOTIFICATION]({})
+            )
+          )
+    ),
+    Effect.catchDefect(() => Effect.void)
+  );
+
+/** Construction options for {@link createMcpToolExposure}. */
+export interface SaktiMcpExposureOptions {
+  /** Additional announcer run after the transport's own fan-out. */
+  readonly announceListChanged?: AnnounceListChanged | undefined;
+  /** Reuse an existing bus instead of creating one. */
+  readonly bus?: McpListChangedBus | undefined;
+  /** Session LRU bound forwarded to `McpToolExposure`. */
+  readonly maxSessions?: number | undefined;
+}
+
+/**
+ * Exposure state of one `/mcp` transport: the shared session LRU plus the bus
+ * its SSE streams listen on. Both must be the same instances for the
+ * registrations and the route handler, so they are created together.
+ */
+export interface SaktiMcpToolExposure {
+  readonly bus: McpListChangedBus;
+  readonly exposure: McpToolExposure;
+}
+
+/**
+ * Builds the exposure state for one transport.
+ *
+ * The announcer resolves the session from the fiber the tool handler runs in,
+ * then announces on the bus (the harness's `GET /mcp` stream) and on the
+ * `McpServer` notification channel.
+ */
+export const createMcpToolExposure = (
+  options: SaktiMcpExposureOptions = {}
+): SaktiMcpToolExposure => {
+  const bus = options.bus ?? makeListChangedBus();
+  const exposure = new McpToolExposure({
+    announceListChanged: () =>
+      Effect.gen(function* announceListChanged() {
+        const session = yield* Effect.serviceOption(McpSessionScope);
+        bus.announce(Option.isNone(session) ? "" : session.value.sessionId);
+        yield* publishListChanged();
+        if (options.announceListChanged !== undefined) {
+          yield* options.announceListChanged();
+        }
+      }),
+    ...(options.maxSessions === undefined
+      ? {}
+      : { maxSessions: options.maxSessions }),
+  });
+  return { bus, exposure };
+};
+
+/** Alias for the `make*`-style construction helpers. */
+export const makeMcpToolExposure = createMcpToolExposure;
+
+/**
+ * Exposure state each built {@link McpStreamableHandler} owns.
+ *
+ * The chat server hands the route handler only the handler slot that
+ * `createMcpHttpHandler` filled, so the transport keeps the mapping itself
+ * rather than widening that slot.
+ */
+const TRANSPORT_EXPOSURE = new WeakMap<object, SaktiMcpToolExposure>();
+
+let sharedFallbackExposure: SaktiMcpToolExposure | undefined;
+
+/** Exposure state for a transport built outside this module (SSE bus only). */
+const fallbackExposure = (): SaktiMcpToolExposure => {
+  sharedFallbackExposure ??= createMcpToolExposure();
+  return sharedFallbackExposure;
+};
+
 type HistoryStoreShape = Context.Service.Shape<typeof HistoryStore>;
 
 /** Everything `/mcp` needs from the runtime; all of it is resolved once. */
@@ -91,6 +245,11 @@ export interface SaktiMcpOptions {
   readonly missionTools: MissionToolExecutor;
   /** Mount path; defaults to {@link MCP_PATH}. */
   readonly path?: HttpRouter.PathInput | undefined;
+  /**
+   * Exposure state shared with the route handler. Defaults to a fresh one per
+   * transport, so tests and the runtime see the same session LRU either way.
+   */
+  readonly exposure?: SaktiMcpToolExposure | undefined;
 }
 
 /** Identity a validated `/mcp` request carries into the toolkits. */
@@ -283,20 +442,43 @@ const methodNotAllowed = (
   );
 
 /**
- * `GET /mcp`: an idle server-to-client SSE channel.
+ * `GET /mcp`: the server-to-client SSE channel for one session.
  *
- * `McpServer.layerHttp` publishes notifications on the POST that caused them
- * and answers `GET` with `405`, so this stream carries only keep-alive
- * comments. Clients that open it (the revision allows a server to offer it)
- * get a live channel instead of a method error, which is where Slice 3's
- * `notifications/tools/list_changed` will land.
+ * `McpServer.layerHttp` answers `GET` with `405`, so the endpoint owns this
+ * stream: keep-alive comments plus every `notifications/tools/list_changed`
+ * the exposure layer announced for the caller's session, which is how a
+ * `"deferred"` harness learns that `tools/list` grew after `tool_search`.
  */
-const openSseStream = (): HttpServerResponse.HttpServerResponse => {
+const openSseStream = (
+  exposure: SaktiMcpToolExposure,
+  sessionId: string
+): HttpServerResponse.HttpServerResponse => {
   const encoder = new TextEncoder();
+  const listChanged = encoder.encode(
+    `event: message\ndata: ${JSON.stringify({
+      jsonrpc: "2.0",
+      method: LIST_CHANGED_NOTIFICATION,
+    })}\n\n`
+  );
+  const announcements = Stream.callback<Uint8Array>((queue) =>
+    Effect.acquireRelease(
+      Effect.sync(() =>
+        exposure.bus.subscribe((announcement) => {
+          if (announcement.sessionId === sessionId) {
+            Queue.offerUnsafe(queue, listChanged);
+          }
+        })
+      ),
+      (unsubscribe) => Effect.sync(unsubscribe)
+    )
+  );
   const body = Stream.concat(
     Stream.make(encoder.encode(": sakti /mcp stream open\n\n")),
-    Stream.tick(SSE_KEEPALIVE).pipe(
-      Stream.map(() => encoder.encode(": ping\n\n"))
+    Stream.merge(
+      Stream.tick(SSE_KEEPALIVE).pipe(
+        Stream.map(() => encoder.encode(": ping\n\n"))
+      ),
+      announcements
     )
   );
   return HttpServerResponse.stream(body, {
@@ -334,6 +516,23 @@ const WORKER_DECLARATIONS = {
 } as const;
 
 /**
+ * Every role toolkit merged into one, used only for `tool_call` delegation:
+ * a proxied call resolves its target here so the tools are reachable behind
+ * `McpToolAccess` even when `tools/list` never advertised them.
+ */
+const SaktiDomainToolkit = Toolkit.merge(
+  PlanToolkit,
+  MissionToolkit,
+  WorkerToolkit
+);
+
+const DOMAIN_DECLARATIONS = {
+  ...PLAN_DECLARATIONS,
+  ...MISSION_DECLARATIONS,
+  ...WORKER_DECLARATIONS,
+} as const;
+
+/**
  * Hides a toolkit from roles that may not call it, so `tools/list` never
  * advertises a tool the `McpToolAccess` prelude would reject.
  */
@@ -345,12 +544,36 @@ const visibleTo = (allowed: readonly McpWorkspaceKind[]) =>
   );
 
 /**
- * Registers `PlanToolkit`, `MissionToolkit`, and `WorkerToolkit` behind one
- * request-scope middleware and their per-role visibility filters.
+ * Hides a tool the negotiated exposure strategy has not advertised to this
+ * session, so `tools/list` matches `McpToolExposure.listedTools` exactly and a
+ * `tools/call` for an unlisted tool never reaches its handler.
+ *
+ * `"full"` lists the whole role surface, `"deferred"` adds only what this
+ * session discovered, and `"deferred-proxy"` stays at the fixed direct set.
+ */
+const visibleWhenListed = (exposure: McpToolExposure) =>
+  McpServer.visibility((options: McpServer.MiddlewareOptions) =>
+    Effect.gen(function* listedForSession() {
+      const scope = yield* McpInvocationContext;
+      const session = yield* McpSessionScope;
+      return exposure
+        .listedTools(session.sessionId, {
+          kind: scope.kind,
+          mode: scope.exposureMode,
+        })
+        .includes(options.target);
+    })
+  );
+
+/**
+ * Registers `PlanToolkit`, `MissionToolkit`, `WorkerToolkit`, and the
+ * discovery toolkit behind one request-scope middleware, their per-role
+ * visibility filters, and the negotiated exposure strategy.
  */
 const registrationsLayer = (
   input: SaktiMcpOptions,
-  requestScope: ReturnType<typeof scopeMiddleware>
+  requestScope: ReturnType<typeof scopeMiddleware>,
+  exposureState: SaktiMcpToolExposure
 ) => {
   /**
    * Handlers read the workspace from the request-scoped context rather than a
@@ -362,9 +585,37 @@ const registrationsLayer = (
     Effect.map((scope) => scope.workspaceId)
   ) as unknown as Effect.Effect<string>;
   const executor = input.missionTools;
+  const listed = visibleWhenListed(exposureState.exposure);
+  const domainHandlers = {
+    ...makeMissionHandlers(executor, workspaceId),
+    ...makePlanHandlers(executor, workspaceId),
+    ...makeWorkerHandlers(executor, workspaceId),
+  };
+  /**
+   * Delegation target for `tool_call`, resolved once: the guarded handlers
+   * read the request scope from the calling fiber, so one instance serves
+   * every request without capturing a workspace.
+   */
+  const searchHandlers = Effect.gen(function* buildSearchHandlers() {
+    const invoker = makeToolkitInvoker(yield* SaktiDomainToolkit);
+    return makeToolSearchHandlers({
+      exposure: exposureState.exposure,
+      invoke: invoker.invoke,
+      request: {
+        kind: McpInvocationContext.pipe(Effect.map((scope) => scope.kind)) as
+          unknown as Effect.Effect<McpWorkspaceKind>,
+        mode: McpInvocationContext.pipe(
+          Effect.map((scope) => scope.exposureMode)
+        ) as unknown as Effect.Effect<McpToolExposureMode>,
+        sessionId: McpSessionScope.pipe(
+          Effect.map((scope) => scope.sessionId)
+        ) as unknown as Effect.Effect<string>,
+      },
+    });
+  });
   return Layer.mergeAll(
     McpServer.toolkit(PlanToolkit).pipe(
-      Layer.provide(visibleTo(["plan"]).combine(requestScope).layer),
+      Layer.provide(visibleTo(["plan"]).combine(listed).combine(requestScope).layer),
       Layer.provide(
         toToolkitLayer(
           PlanToolkit,
@@ -374,7 +625,9 @@ const registrationsLayer = (
       )
     ),
     McpServer.toolkit(MissionToolkit).pipe(
-      Layer.provide(visibleTo(["mission"]).combine(requestScope).layer),
+      Layer.provide(
+        visibleTo(["mission"]).combine(listed).combine(requestScope).layer
+      ),
       Layer.provide(
         toToolkitLayer(
           MissionToolkit,
@@ -384,12 +637,31 @@ const registrationsLayer = (
       )
     ),
     McpServer.toolkit(WorkerToolkit).pipe(
-      Layer.provide(visibleTo(["worker"]).combine(requestScope).layer),
+      Layer.provide(
+        visibleTo(["worker"]).combine(listed).combine(requestScope).layer
+      ),
       Layer.provide(
         toToolkitLayer(
           WorkerToolkit,
           WORKER_DECLARATIONS,
           makeWorkerHandlers(executor, workspaceId)
+        )
+      )
+    ),
+    McpServer.toolkit(ToolSearchToolkit).pipe(
+      Layer.provide(listed.combine(requestScope).layer),
+      Layer.provide(
+        toToolkitLayer(
+          ToolSearchToolkit,
+          toolSearchDeclarations,
+          searchHandlers
+        )
+      ),
+      Layer.provide(
+        toToolkitLayer(
+          SaktiDomainToolkit,
+          DOMAIN_DECLARATIONS,
+          domainHandlers
         )
       )
     )
@@ -404,18 +676,25 @@ const registrationsLayer = (
  * `tools/list` and `tools/call`, which is where role isolation must hold.
  */
 const scopeMiddleware = (input: SaktiMcpOptions) =>
-  McpServer.middleware<{ provides: McpInvocationContext }>()(
-    Effect.succeed((effect, { headers }: McpServer.MiddlewareOptions) =>
-      scopeMcpRequest({
-        headers,
-        historyStore: input.historyStore,
-        token: input.token,
-      }).pipe(
-        Effect.mapError(scopeRejectionError),
-        Effect.flatMap((scope) =>
-          Effect.provideService(effect, McpInvocationContext, scope)
+  McpServer.middleware<{
+    provides: McpInvocationContext | McpSessionScope;
+  }>()(
+    Effect.succeed(
+      (effect, { headers, sessionId }: McpServer.MiddlewareOptions) =>
+        scopeMcpRequest({
+          headers,
+          historyStore: input.historyStore,
+          token: input.token,
+        }).pipe(
+          Effect.mapError(scopeRejectionError),
+          Effect.flatMap((scope) =>
+            Effect.provideService(
+              Effect.provideService(effect, McpInvocationContext, scope),
+              McpSessionScope,
+              { sessionId: sessionId ?? "" }
+            )
+          )
         )
-      )
     )
   );
 
@@ -423,18 +702,20 @@ const scopeMiddleware = (input: SaktiMcpOptions) =>
  * Mounts `/mcp` through `McpServer.layerHttp`.
  *
  * The layer carries no service requirements: the token, the history store used
- * to resolve workspace roles, and the Mission executor are closed over at
- * construction, so the transport can be built (and unit-tested) from a bare
- * `HttpRouter`.
+ * to resolve workspace roles, the Mission executor, and the exposure state are
+ * closed over at construction, so the transport can be built (and unit-tested)
+ * from a bare `HttpRouter`.
  */
-export const layerSaktiMcpHttp = (input: SaktiMcpOptions) => {
+export const layerSaktiMcpHttp = (
+  input: SaktiMcpOptions & { readonly exposure: SaktiMcpToolExposure }
+) => {
   const requestScope = scopeMiddleware(input);
   return McpServer.layerHttp({
     allowSessionTermination: true,
     name: MCP_SERVER_NAME,
     path: input.path ?? MCP_PATH,
     protocols: MCP_PROTOCOLS,
-    registrations: registrationsLayer(input, requestScope),
+    registrations: registrationsLayer(input, requestScope, input.exposure),
     version: MCP_SERVER_VERSION,
   });
 };
@@ -442,15 +723,25 @@ export const layerSaktiMcpHttp = (input: SaktiMcpOptions) => {
 /**
  * Builds the `McpServer.layerHttp` request handler once, for the lifetime of
  * the runtime.
+ *
+ * The exposure state the registrations use is remembered against the built
+ * handler, so the route handler recovers the same session LRU from the handler
+ * slot the chat server already threads through.
  */
 export const createMcpHttpHandler = (
   input: SaktiMcpOptions
-): Effect.Effect<McpStreamableHandler, never, Scope.Scope> =>
-  HttpRouter.toHttpEffect(layerSaktiMcpHttp(input)) as unknown as Effect.Effect<
-    McpStreamableHandler,
-    never,
-    Scope.Scope
-  >;
+): Effect.Effect<McpStreamableHandler, never, Scope.Scope> => {
+  const exposure = input.exposure ?? createMcpToolExposure();
+  return HttpRouter.toHttpEffect(
+    layerSaktiMcpHttp({ ...input, exposure })
+  ).pipe(
+    Effect.map((handler) => {
+      const streamable = handler as unknown as McpStreamableHandler;
+      TRANSPORT_EXPOSURE.set(streamable, exposure);
+      return streamable;
+    })
+  ) as unknown as Effect.Effect<McpStreamableHandler, never, Scope.Scope>;
+};
 
 /** Per-request inputs for {@link handleMcpHttpRequest}. */
 export interface McpHttpRouteRequest extends SaktiMcpOptions {
@@ -458,6 +749,25 @@ export interface McpHttpRouteRequest extends SaktiMcpOptions {
   /** The built `McpServer.layerHttp` handler, when the runtime installed one. */
   readonly streamable: McpStreamableHandler | undefined;
 }
+
+/**
+ * Exposure state of the transport serving this request.
+ *
+ * An explicit option wins; otherwise the state registered against the built
+ * handler is used, so the SSE stream shares the session LRU its registrations
+ * write to. A transport built elsewhere than `createMcpHttpHandler` gets the
+ * shared fallback, which only ever backs an idle stream.
+ */
+const exposureFor = (input: McpHttpRouteRequest): SaktiMcpToolExposure => {
+  if (input.exposure !== undefined) {
+    return input.exposure;
+  }
+  const registered =
+    input.streamable === undefined
+      ? undefined
+      : TRANSPORT_EXPOSURE.get(input.streamable);
+  return registered ?? fallbackExposure();
+};
 
 /**
  * Serves one `/mcp` request.
@@ -509,7 +819,12 @@ export const handleMcpHttpRequest = (
 
     switch (request.method) {
       case "GET": {
-        return withCors(openSseStream());
+        return withCors(
+          openSseStream(
+            exposureFor(input),
+            request.headers[MCP_SESSION_ID_HEADER] ?? ""
+          )
+        );
       }
       case "DELETE": {
         return input.streamable === undefined

@@ -1,5 +1,7 @@
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
@@ -11,13 +13,128 @@ import { ServeError } from "effect/http/HttpServerError";
 
 import { createHarnessInstaller } from "./harness/harness-installer.ts";
 import type { CreateHarnessRegistryOptions } from "./harness/harness-registry.ts";
+import type { AcpMcpServer } from "./harness/acp-session-setup.ts";
 import { HistoryError } from "./history/history-store.ts";
 import { HistoryStore } from "./history/history-store.ts";
 import { ChatHub } from "./hub/chat-hub.ts";
-import { createMcpHttpHandler } from "./mcp/mcp-http-server.ts";
+import { MCP_BRIDGE_ENV } from "./mcp/acp-mcp-stdio-bridge.ts";
+import {
+  createMcpHttpHandler,
+  MCP_SERVER_NAME,
+  MCP_TOOL_EXPOSURE_HEADER,
+} from "./mcp/mcp-http-server.ts";
+import type { McpToolExposureMode } from "./mcp/mcp-invocation-context.ts";
 import { ScriptRunner } from "./scripts/script-runner.ts";
 import type { McpHandlerSlot } from "./server/chat-server.ts";
 import { handleHttpRequest, makeToken } from "./server/chat-server.ts";
+
+/** How a harness reaches the built-in `/mcp` endpoint. */
+export type McpTransport = "http" | "stdio";
+
+/**
+ * The `sakti` MCP server entry a harness receives for one workspace.
+ *
+ * `stdio` exists for harnesses that cannot register HTTP MCP servers: they
+ * spawn `acp-mcp-stdio-bridge.ts` instead, which relays newline-delimited
+ * JSON-RPC to the same `/mcp` endpoint, so the tool surface is never
+ * reimplemented.
+ */
+export type SaktiMcpServer =
+  | AcpMcpServer
+  | {
+      readonly type: "stdio";
+      readonly name: string;
+      readonly command: string;
+      readonly args: readonly string[];
+      readonly env: Readonly<Record<string, string>>;
+    };
+
+/**
+ * Bridge entry point for `stdio` harnesses: the packaged module when the
+ * runtime runs from `dist`, otherwise the source Vite+ executes directly.
+ *
+ * Neither existing means the bridge was never built as a standalone entry, so
+ * the error names the file to add instead of letting the harness fail to spawn.
+ */
+export const defaultMcpBridgePath = (): string => {
+  const candidates = [
+    new URL("mcp/acp-mcp-stdio-bridge.mjs", import.meta.url),
+    new URL("mcp/acp-mcp-stdio-bridge.ts", import.meta.url),
+  ];
+  for (const candidate of candidates) {
+    const bridge = fileURLToPath(candidate);
+    if (fs.existsSync(bridge)) {
+      return bridge;
+    }
+  }
+  throw new Error(
+    "The Sakti MCP stdio bridge is missing: add src/mcp/acp-mcp-stdio-bridge.ts to the @sakti-code/server vite.config.ts pack.entry list"
+  );
+};
+
+export interface McpServerTarget {
+  /** Workspace the harness's calls are scoped to. */
+  readonly workspaceId: string;
+  /** Sakti token the harness sends as `x-sakti-token`. */
+  readonly token: string;
+  /** Origin of the Sakti HTTP server, e.g. `http://127.0.0.1:4321`. */
+  readonly endpoint: string;
+  /** Transport the harness can speak; defaults to `http`. */
+  readonly transport?: McpTransport | undefined;
+  /** Exposure strategy to negotiate; omitted means the server default (`full`). */
+  readonly exposure?: McpToolExposureMode | undefined;
+  /** Override for the stdio bridge entry point. */
+  readonly bridgePath?: string | undefined;
+}
+
+/**
+ * `session/new` `mcpServers` for one workspace.
+ *
+ * The exposure header is only attached when a strategy was configured, so the
+ * default `http` entry stays byte-identical for harnesses that never negotiate
+ * one.
+ */
+export const mcpServersFor = (
+  target: McpServerTarget
+): readonly SaktiMcpServer[] => {
+  if (target.endpoint.length === 0) {
+    return [];
+  }
+  const url = `${target.endpoint}/mcp`;
+  const { exposure } = target;
+  if (target.transport === "stdio") {
+    return [
+      {
+        args: [target.bridgePath ?? defaultMcpBridgePath()],
+        command: process.execPath,
+        env: {
+          [MCP_BRIDGE_ENV.endpoint]: url,
+          [MCP_BRIDGE_ENV.token]: target.token,
+          [MCP_BRIDGE_ENV.workspaceId]: target.workspaceId,
+          ...(exposure === undefined
+            ? {}
+            : { [MCP_BRIDGE_ENV.toolExposure]: exposure }),
+        },
+        name: MCP_SERVER_NAME,
+        type: "stdio",
+      },
+    ];
+  }
+  return [
+    {
+      headers: [
+        { name: "x-sakti-token", value: target.token },
+        { name: "x-sakti-workspace-id", value: target.workspaceId },
+        ...(exposure === undefined
+          ? []
+          : [{ name: MCP_TOOL_EXPOSURE_HEADER, value: exposure }]),
+      ],
+      name: MCP_SERVER_NAME,
+      type: "http",
+      url,
+    },
+  ];
+};
 
 export interface RuntimeHandle {
   readonly port: number;
@@ -94,6 +211,18 @@ export interface RuntimeOptions {
    * 500ms.
    */
   readonly postSettleQuietDebounceMs?: number | undefined;
+  /**
+   * Transport harnesses use for the built-in `/mcp` server; defaults to
+   * `http`. `stdio` spawns the bridge so stdio-only harnesses still reach it.
+   */
+  readonly mcpTransport?: McpTransport | undefined;
+  /**
+   * Exposure strategy advertised to harnesses; omitted means the server
+   * default (`full`), which lists every role tool inline.
+   */
+  readonly mcpToolExposure?: McpToolExposureMode | undefined;
+  /** Override for the `stdio` bridge entry point; defaults to the package. */
+  readonly mcpBridgePath?: string | undefined;
 }
 
 /** Phase 5 post-settle overrides forwarded to `ChatHub.layer`. */
@@ -152,20 +281,24 @@ export const startRuntime = (
             : { harnessOptions: options.harnessOptions }),
           ...(harnessInstaller === undefined ? {} : { harnessInstaller }),
           worktreesRoot,
+          // ACP forwards `mcpServers` as JSON, so a `stdio` entry reaches the
+          // harness unchanged even though `ChatHub` narrows the list type to
+          // `AcpMcpServer`.
           mcpServersFor: (workspaceId) =>
-            mcpEndpoint.httpUrl.length === 0
-              ? []
-              : [
-                  {
-                    type: "http",
-                    name: "sakti",
-                    url: `${mcpEndpoint.httpUrl}/mcp`,
-                    headers: [
-                      { name: "x-sakti-token", value: token },
-                      { name: "x-sakti-workspace-id", value: workspaceId },
-                    ],
-                  },
-                ],
+            mcpServersFor({
+              endpoint: mcpEndpoint.httpUrl,
+              ...(options.mcpBridgePath === undefined
+                ? {}
+                : { bridgePath: options.mcpBridgePath }),
+              ...(options.mcpToolExposure === undefined
+                ? {}
+                : { exposure: options.mcpToolExposure }),
+              ...(options.mcpTransport === undefined
+                ? {}
+                : { transport: options.mcpTransport }),
+              token,
+              workspaceId,
+            }) as unknown as readonly AcpMcpServer[],
           ...(options.cancelUnwindTimeoutMs !== undefined
             ? { cancelUnwindTimeoutMs: options.cancelUnwindTimeoutMs }
             : {}),
