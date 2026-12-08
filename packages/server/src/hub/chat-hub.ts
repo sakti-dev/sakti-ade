@@ -4,6 +4,7 @@ import { Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Scope, Schema 
 import { ChildProcessSpawner } from "effect/process";
 import type { Socket, SocketError } from "effect/socket/Socket";
 
+import { maybeCheckCodedbSoon } from "../codedb/codedb-bundle.ts";
 import { normalizeAvailableCommands } from "../harness/acp-available-commands.ts";
 import { connect, harnessCommand } from "../harness/acp-client.ts";
 import type { AcpConnection, AcpConnectionError } from "../harness/acp-client.ts";
@@ -3038,6 +3039,12 @@ export class ChatHub extends Context.Service<
             unwindingByWorkspace.set(workspaceId, turnId);
             const harnessId = yield* hydrateWorkspaceState(workspaceId);
             const connection = yield* getOrCreateConnection(workspaceId);
+            // A starting session is the natural moment to look for a newer
+            // `codedb`. The check is debounced, single-flight, and never
+            // awaited, so a download can't delay this turn's handshake.
+            yield* Effect.sync(() => {
+              void maybeCheckCodedbSoon();
+            });
             const alreadyOpened = initializedSessions.has(workspaceId);
             const suppressHandoff = turnOptions?.suppressHandoff === true;
             const roleDirective =

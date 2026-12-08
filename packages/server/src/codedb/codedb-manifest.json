@@ -1,0 +1,12 @@
+{
+  "repository": "justrach/codedb",
+  "tag": "v0.2.5866",
+  "version": "0.2.5866",
+  "checksums": {
+    "codedb-darwin-arm64": "1b997867f89411d987c17551bef4cecb1bb7472172451ef15cac78938ce66ba4",
+    "codedb-darwin-x86_64": "a09a461225b50df5b4f20ce1df0cbbacd92d88c25bc899530b8bce3bbbb44f1f",
+    "codedb-linux-arm64": "2d22727fc19df2e361ba200ff6fddfeaa68a32c866ea8a4bd7f74ffd2e216b54",
+    "codedb-linux-x86_64": "c79f0175b3e32fb45f4991bb6721b4b9ceb26419831a1baeddddf2b5c920f5d8",
+    "codedb-windows-x86_64.exe": "93198920be0d01906c81d9a86a7fe41093e0b8b41731ca286ffc2ff6545f7174"
+  }
+}

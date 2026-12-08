@@ -23,6 +23,10 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["src/**/__tests__/**/*.test.ts"],
+    // The suite must never reach GitHub or seed `~/.sakti`: the runtime boot
+    // and every session start would otherwise install a `codedb` binary. The
+    // provisioner's own tests inject explicit options instead of this env.
+    env: { SAKTI_CODEDB_AUTO_INSTALL: "0" },
     testTimeout: 20_000,
   },
 });
