@@ -34,6 +34,74 @@ const buildMission: WorkspaceRowDto = {
   worktreePath: "/tmp/wt",
 };
 
+/** Two parallel Work Slices with **Todos**: `worker-1` mid-flight, `worker-2` fully checked. */
+const seedTodoSlices = (): void => {
+  setMissionOrchestrationSnapshot({
+    edges: [
+      { from: "leader", state: "done", to: "worker-1" },
+      { from: "leader", state: "active", to: "worker-2" },
+      { from: "worker-1", state: "waiting", to: "verify" },
+      { from: "worker-2", state: "waiting", to: "verify" },
+    ],
+    mode: "max",
+    nodes: [
+      {
+        branch: "sakti/timeline-divider",
+        detail: "Plan",
+        id: "leader",
+        missionStep: "specify",
+        role: "leader",
+        status: "done",
+        subtitle: "Plan & Spec",
+        title: "Specify · Leader",
+      },
+      {
+        branch: "sakti/timeline-divider",
+        detail: "Slice",
+        id: "worker-1",
+        missionStep: "build",
+        role: "worker",
+        status: "active",
+        subtitle: "DB slice",
+        title: "Build · DB",
+        todos: [
+          { content: "Add todos_json column", status: "completed" },
+          { content: "Persist worker todos", status: "completed" },
+          { content: "Wire update_todos", status: "in_progress" },
+          { content: "Backfill snapshots", status: "pending" },
+        ],
+      },
+      {
+        branch: "sakti/timeline-divider",
+        detail: "Slice",
+        id: "worker-2",
+        missionStep: "build",
+        role: "worker",
+        status: "done",
+        subtitle: "API slice",
+        title: "Build · API",
+        todos: [
+          { content: "Expose todos DTO", status: "completed" },
+          { content: "Broadcast snapshot", status: "completed" },
+        ],
+      },
+      {
+        branch: "sakti/timeline-divider",
+        detail: null,
+        id: "verify",
+        missionStep: "review",
+        role: "verify",
+        status: "waiting",
+        subtitle: "Adversarial Review",
+        title: "Verify · Judge",
+      },
+    ],
+    phase: "workers",
+    workspaceId: missionId,
+  });
+  flush();
+};
+
 describe(OrchestratorDag, () => {
   beforeEach(() => {
     resetWorkspaces();
@@ -165,5 +233,94 @@ describe(OrchestratorDag, () => {
     render(() => <OrchestratorDag />);
 
     expect(screen.queryByTestId("orchestrator-dag")).toBeNull();
+  });
+
+  it("renders Todos progress on each Work Slice card", () => {
+    seedTodoSlices();
+
+    render(() => <OrchestratorDag />);
+
+    expect(screen.getByTestId("dag-node-todos-progress-worker-1").textContent).toBe("2/4 todos");
+    expect(screen.getByTestId("dag-node-todos-progress-worker-1").className).toContain(
+      "text-muted-foreground",
+    );
+    expect(screen.getByTestId("dag-node-todos-progress-worker-2").textContent).toBe("2/2 todos");
+    expect(screen.getByTestId("dag-node-todos-progress-worker-2").className).toContain(
+      "text-success",
+    );
+    // A node without Todos keeps the card bare.
+    expect(screen.queryByTestId("dag-node-todos-verify")).toBeNull();
+  });
+
+  it("renders each Todo step with its status indicator", () => {
+    seedTodoSlices();
+
+    render(() => <OrchestratorDag />);
+
+    const statuses = [0, 1, 2, 3].map(
+      (index) => screen.getByTestId(`dag-node-todo-worker-1-${index}`).dataset.status,
+    );
+    expect(statuses).toStrictEqual(["completed", "completed", "in_progress", "pending"]);
+    expect(screen.getByTestId("dag-node-todo-worker-1-2").textContent).toContain("Wire update_todos");
+    // Done steps carry a check glyph, queued steps keep a bare ring.
+    expect(screen.getByTestId("dag-node-todo-worker-1-0").querySelector("svg")).toBeTruthy();
+    expect(screen.getByTestId("dag-node-todo-worker-1-3").querySelector("svg")).toBeFalsy();
+  });
+
+  it("keeps the SVG wires when Todo cards grow the node rows", () => {
+    seedTodoSlices();
+
+    const { container } = render(() => <OrchestratorDag />);
+
+    expect(container.querySelectorAll("path[d]").length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("renders no Todos UI when node.todos is omitted or empty", () => {
+    setMissionOrchestrationSnapshot({
+      edges: [{ from: "leader", state: "active", to: "worker-1" }],
+      mode: "max",
+      nodes: [
+        {
+          branch: "sakti/timeline-divider",
+          detail: "Plan",
+          id: "leader",
+          missionStep: "specify",
+          role: "leader",
+          status: "done",
+          subtitle: "Plan & Spec",
+          title: "Specify · Leader",
+        },
+        {
+          branch: "sakti/timeline-divider",
+          detail: "Slice",
+          id: "worker-1",
+          missionStep: "build",
+          role: "worker",
+          status: "active",
+          subtitle: "Omitted todos",
+          title: "Build · Omitted",
+        },
+        {
+          branch: "sakti/timeline-divider",
+          detail: "Slice",
+          id: "worker-2",
+          missionStep: "build",
+          role: "worker",
+          status: "waiting",
+          subtitle: "Empty todos",
+          title: "Build · Empty",
+          todos: [],
+        },
+      ],
+      phase: "workers",
+      workspaceId: missionId,
+    });
+    flush();
+
+    const { container } = render(() => <OrchestratorDag />);
+
+    expect(screen.getByTestId("dag-node-worker-1")).toBeTruthy();
+    expect(screen.getByTestId("dag-node-worker-2")).toBeTruthy();
+    expect(container.querySelectorAll('[data-testid^="dag-node-todos"]')).toHaveLength(0);
   });
 });

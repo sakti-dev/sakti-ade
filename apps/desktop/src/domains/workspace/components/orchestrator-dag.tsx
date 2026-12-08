@@ -2,9 +2,12 @@ import type {
   MissionOrchestrationSnapshotDto,
   OrchestratorEdgeDto,
   OrchestratorNodeDto,
+  TaskTodoItemDto,
+  TaskTodoStatus,
 } from "@sakti-code/server";
 import {
   FiAlertTriangle,
+  FiCheck,
   FiChevronDown,
   FiChevronRight,
   FiCpu,
@@ -12,7 +15,7 @@ import {
   FiShield,
   FiTerminal,
 } from "solid-icons/fi";
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 
 import { openAgentTab } from "~/domains/tabs/stores/tabs-store";
 import { cn } from "~/shared/lib/cn";
@@ -25,6 +28,8 @@ interface Point {
 }
 
 const SVG_WIDTH = 640;
+/** Used until the panel has been measured (and in non-layouting test environments). */
+const SVG_FALLBACK_HEIGHT = 225;
 const TIER_Y: Record<OrchestratorNodeDto["role"], number> = {
   leader: 34,
   verify: 198,
@@ -73,6 +78,36 @@ const isAlertNode = (node: OrchestratorNodeDto): boolean =>
 
 const attemptLabel = (node: OrchestratorNodeDto): string | null =>
   node.attemptNumber !== undefined && node.attemptNumber > 1 ? `#${node.attemptNumber}` : null;
+
+interface MeasuredGeometry {
+  readonly height: number;
+  readonly points: Readonly<Record<string, Point>>;
+}
+
+interface TodoProgress {
+  readonly completed: number;
+  readonly list: readonly TaskTodoItemDto[];
+  readonly total: number;
+}
+
+const TODO_STATUS_STYLE: Record<TaskTodoStatus, { readonly dot: string; readonly text: string }> = {
+  completed: { dot: "border-success/60 bg-success/20 text-success", text: "text-muted-foreground" },
+  in_progress: { dot: "border-primary bg-primary/30", text: "text-foreground" },
+  pending: { dot: "border-border", text: "text-muted-foreground" },
+};
+
+/** Ordered **Todos** of a Work Slice, or `null` when it has none (no UI at all). */
+const todoProgress = (node: OrchestratorNodeDto): TodoProgress | null => {
+  const list = node.todos ?? [];
+  if (list.length === 0) {
+    return null;
+  }
+  return {
+    completed: list.filter((todo) => todo.status === "completed").length,
+    list,
+    total: list.length,
+  };
+};
 
 const statusBadge = (
   node: OrchestratorNodeDto,
@@ -141,6 +176,7 @@ const DagNodeButton = (props: {
   const badge = () => statusBadge(props.node);
   const isAlert = () => isAlertNode(props.node);
   const attempt = () => attemptLabel(props.node);
+  const todos = createMemo(() => todoProgress(props.node));
 
   return (
     <button
@@ -152,6 +188,7 @@ const DagNodeButton = (props: {
             ? "border-primary/50"
             : "border-border",
       )}
+      data-dag-node={props.node.id}
       data-testid={`dag-node-${props.node.id}`}
       onClick={() =>
         openAgentTab({
@@ -203,6 +240,54 @@ const DagNodeButton = (props: {
         </span>
       </div>
       <span class="text-muted-foreground truncate text-[10.5px]">{props.node.subtitle}</span>
+      <Show when={todos()}>
+        {(progress) => (
+          <div
+            class="border-border/70 mt-0.5 flex flex-col gap-[3px] border-t pt-1.5"
+            data-testid={`dag-node-todos-${props.node.id}`}
+          >
+            <span
+              class={cn(
+                "font-mono text-[9.5px] leading-none font-medium",
+                progress().completed === progress().total ? "text-success" : "text-muted-foreground",
+              )}
+              data-testid={`dag-node-todos-progress-${props.node.id}`}
+            >
+              {`${progress().completed}/${progress().total} todos`}
+            </span>
+            <For each={progress().list}>
+              {(todo, index) => (
+                <div
+                  class="flex items-start gap-1.5"
+                  data-status={todo.status}
+                  data-testid={`dag-node-todo-${props.node.id}-${index()}`}
+                >
+                  <span
+                    aria-hidden="true"
+                    class={cn(
+                      "mt-[2px] inline-flex size-[9px] shrink-0 items-center justify-center rounded-full border",
+                      TODO_STATUS_STYLE[todo.status].dot,
+                    )}
+                  >
+                    <Show when={todo.status === "completed"}>
+                      <FiCheck size={7} />
+                    </Show>
+                  </span>
+                  <span
+                    class={cn(
+                      "min-w-0 truncate text-[10px] leading-[12px]",
+                      TODO_STATUS_STYLE[todo.status].text,
+                    )}
+                    title={todo.content}
+                  >
+                    {todo.content}
+                  </span>
+                </div>
+              )}
+            </For>
+          </div>
+        )}
+      </Show>
     </button>
   );
 };
@@ -238,16 +323,67 @@ export const OrchestratorDag = () => {
   const wireNodes = createMemo(() => snapshot()?.nodes.filter((n) => n.role === "wire") ?? []);
   const verifyNodes = createMemo(() => snapshot()?.nodes.filter((n) => n.role === "verify") ?? []);
 
+  let graphRef: HTMLDivElement | undefined;
+  const [measured, setMeasured] = createSignal<MeasuredGeometry | null>(null);
+
+  const measure = (): void => {
+    const container = graphRef;
+    if (container === undefined) {
+      return;
+    }
+    const box = container.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) {
+      return;
+    }
+    const points: Record<string, Point> = {};
+    for (const element of container.querySelectorAll<HTMLElement>("[data-dag-node]")) {
+      const id = element.dataset.dagNode;
+      if (id === undefined) {
+        continue;
+      }
+      const rect = element.getBoundingClientRect();
+      points[id] = {
+        x: ((rect.left + rect.width / 2 - box.left) / box.width) * SVG_WIDTH,
+        y: rect.top + rect.height / 2 - box.top,
+      };
+    }
+    setMeasured({ height: box.height, points });
+  };
+
+  /**
+   * Work Slice **Todos** change node card heights, so wires anchor to measured card
+   * centers instead of the static tier rows. Unmeasured nodes fall back to `TIER_Y`,
+   * which also keeps SVG coordinates deterministic in non-layouting environments.
+   */
+  const geometry = createMemo<MeasuredGeometry>(() => {
+    const current = snapshot();
+    const fallback = current === null ? {} : computeNodePositions(current.nodes);
+    const box = measured();
+    if (box === null) {
+      return { height: SVG_FALLBACK_HEIGHT, points: fallback };
+    }
+    return { height: box.height, points: { ...fallback, ...box.points } };
+  });
+
+  createEffect(
+    () => ({ collapsed: collapsed(), graph: snapshot() }),
+    () => {
+      measure();
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    },
+  );
+
   const edgesWithPositions = createMemo(() => {
     const current = snapshot();
     if (!current) {
       return [];
     }
-    const pos = computeNodePositions(current.nodes);
+    const { points } = geometry();
     return current.edges
       .map((edge) => {
-        const from = pos[edge.from];
-        const to = pos[edge.to];
+        const from = points[edge.from];
+        const to = points[edge.to];
         if (!from || !to) {
           return null;
         }
@@ -292,12 +428,17 @@ export const OrchestratorDag = () => {
             </div>
 
             <Show when={!collapsed()}>
-              <div class="relative mx-auto w-full max-w-[640px] py-1">
+              <div
+                class="relative mx-auto w-full max-w-[640px] py-1"
+                ref={(el: HTMLDivElement) => {
+                  graphRef = el;
+                }}
+              >
                 <svg
                   aria-hidden="true"
                   class="pointer-events-none absolute inset-0 h-full w-full"
                   preserveAspectRatio="none"
-                  viewBox={`0 0 ${SVG_WIDTH} 225`}
+                  viewBox={`0 0 ${SVG_WIDTH} ${geometry().height}`}
                 >
                   <For each={edgesWithPositions()}>
                     {(edge) => (
