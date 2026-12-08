@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { pruneCodedbIndex } from "../codedb/codedb-index.ts";
 import {
   gitDiffStat,
   isGitRepositoryWithHead,
@@ -352,7 +353,7 @@ export interface RemoveWorkerWorktreeInput {
   readonly keepBranch?: boolean;
 }
 
-/** Drops a worker worktree and its branch; both steps are best-effort. */
+/** Drops a worker worktree, its cached `codedb` index, and its branch. */
 export const removeWorkerWorktree = (
   input: RemoveWorkerWorktreeInput,
 ): { readonly ok: boolean; readonly message?: string } => {
@@ -369,6 +370,12 @@ export const removeWorkerWorktree = (
     }
   }
   runGit(input.projectRoot, ["worktree", "prune"]);
+  if (
+    path.resolve(input.workerWorktreePath) !== path.resolve(input.projectRoot)
+  ) {
+    // The released Worker's index is its own cache, seeded from the Mission's.
+    pruneCodedbIndex(input.workerWorktreePath);
+  }
   if (input.keepBranch !== true) {
     // A branch still checked out elsewhere keeps its ref; that is fine, the
     // attempt's commits are already in the Mission branch.

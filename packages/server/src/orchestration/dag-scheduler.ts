@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
 import { Effect, Semaphore } from "effect";
 
+import { seedCodedbIndex } from "../codedb/codedb-index.ts";
 import type { Db } from "../db/db.ts";
 import {
   orchestrationArtifacts,
@@ -1762,6 +1763,13 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         sender: "leader",
         taskId: task.id,
       });
+      // Seed this slice's `codedb` index from the Mission's before its first
+      // turn: parallel Workers then inherit the whole repo index (and the
+      // frozen contracts) instead of each cold-scanning the tree. Single-flight
+      // per Mission, best-effort, never fails the spawn.
+      yield* Effect.promise(() =>
+        seedCodedbIndex(context.missionWorktreePath, allocated.worktreePath),
+      );
       yield* callbacks.startWorkerTurn(
         workerWorkspaceId,
         buildWorkerPrompt({

@@ -12,6 +12,7 @@ import type { HttpServerError, ServeError } from "effect/http/HttpServerError";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SocketError } from "effect/socket/Socket";
 
+import { warmCodedbIndex } from "../codedb/codedb-index.ts";
 import { buildWorkspaceContext } from "../context/workspace-context.ts";
 import { readWorkspaceFileContent } from "../files/content.ts";
 import { readWorkspaceFileDiff } from "../files/diff.ts";
@@ -791,6 +792,9 @@ export const handleHttpRequest = (
       // Registering the same folder twice returns the existing project.
       const existing = yield* historyStore.getProjectByRootPath(input.rootPath);
       if (existing !== null) {
+        // Re-opening a project warms its `codedb` index in the background, so
+        // the first Mission can be seeded from it without waiting.
+        warmCodedbIndex(existing.rootPath);
         return HttpServerResponse.jsonUnsafe({ project: existing }).pipe(
           HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
         );
@@ -799,6 +803,8 @@ export const handleHttpRequest = (
       // A fresh Plan workspace follows the active Profile's `plan` role.
       const hub = yield* ChatHub;
       yield* hub.applyPlanProfileDefaults(planWorkspaceId(project.id));
+      // Warm the root index off the request path: never delays registration.
+      warmCodedbIndex(project.rootPath);
       return HttpServerResponse.jsonUnsafe({ project }, { status: 201 }).pipe(
         HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
       );

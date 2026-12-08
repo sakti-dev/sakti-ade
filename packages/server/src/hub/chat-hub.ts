@@ -5,6 +5,7 @@ import { ChildProcessSpawner } from "effect/process";
 import type { Socket, SocketError } from "effect/socket/Socket";
 
 import { maybeCheckCodedbSoon } from "../codedb/codedb-bundle.ts";
+import { seedCodedbIndex } from "../codedb/codedb-index.ts";
 import { normalizeAvailableCommands } from "../harness/acp-available-commands.ts";
 import { connect, harnessCommand } from "../harness/acp-client.ts";
 import type { AcpConnection, AcpConnectionError } from "../harness/acp-client.ts";
@@ -4030,6 +4031,12 @@ export class ChatHub extends Context.Service<
             yield* broadcastProjectsChanged(project.id, "mission_updated", planWorkspaceId);
             yield* broadcastProjectsChanged(project.id, "mission_created", workspaceId);
             yield* broadcastMissionOrchestration(row);
+            // Give the Mission the project's warm `codedb` index (CoW clone)
+            // before its first turn, capped and best-effort: an absent `codedb`
+            // or an unindexed project only means the Mission starts cold.
+            yield* Effect.promise(() =>
+              seedCodedbIndex(project.rootPath, created.worktreePath),
+            );
             yield* startMissionTurn(
               workspaceId,
               buildSpecifyPrompt(missionPromptContext(row, created.baseBranch)),
