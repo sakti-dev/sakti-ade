@@ -11,7 +11,11 @@ import { Context, Effect, Exit, Layer, Scope } from "effect";
 import { HttpServer } from "effect/http";
 import { ServeError } from "effect/http/HttpServerError";
 
-import { keepCodedbCurrent } from "./codedb/codedb-bundle.ts";
+import {
+  keepCodedbCurrent,
+  resolveCodedbBinary,
+} from "./codedb/codedb-bundle.ts";
+import { codedbMcpServerFor } from "./codedb/codedb-workspace.ts";
 import { createHarnessInstaller } from "./harness/harness-installer.ts";
 import type { CreateHarnessRegistryOptions } from "./harness/harness-registry.ts";
 import type { AcpMcpServer } from "./harness/acp-session-setup.ts";
@@ -47,7 +51,8 @@ export type SaktiMcpServer =
       readonly name: string;
       readonly command: string;
       readonly args: readonly string[];
-      readonly env: Readonly<Record<string, string>>;
+      /** Extra environment for the child; omitted means inherit as-is. */
+      readonly env?: Readonly<Record<string, string>> | undefined;
     };
 
 /**
@@ -86,6 +91,14 @@ export interface McpServerTarget {
   readonly exposure?: McpToolExposureMode | undefined;
   /** Override for the stdio bridge entry point. */
   readonly bridgePath?: string | undefined;
+  /**
+   * Workspace root the harness will run in (Plan, Mission, or Worker). When
+   * omitted no `codedb` entry is advertised, which keeps every caller that
+   * predates per-workspace routing unchanged.
+   */
+  readonly workspaceCwd?: string | undefined;
+  /** Resolved `codedb` binary; omitted means discover one on this machine. */
+  readonly codedbCommand?: string | undefined;
 }
 
 /**
@@ -94,6 +107,10 @@ export interface McpServerTarget {
  * The exposure header is only attached when a strategy was configured, so the
  * default `http` entry stays byte-identical for harnesses that never negotiate
  * one.
+ *
+ * `codedb` is appended only for a `workspaceCwd` that holds a repository, so a
+ * harness working in a scratch or docs folder never pays for an index it cannot
+ * use.
  */
 export const mcpServersFor = (
   target: McpServerTarget
@@ -103,26 +120,24 @@ export const mcpServersFor = (
   }
   const url = `${target.endpoint}/mcp`;
   const { exposure } = target;
+  const servers: SaktiMcpServer[] = [];
   if (target.transport === "stdio") {
-    return [
-      {
-        args: [target.bridgePath ?? defaultMcpBridgePath()],
-        command: process.execPath,
-        env: {
-          [MCP_BRIDGE_ENV.endpoint]: url,
-          [MCP_BRIDGE_ENV.token]: target.token,
-          [MCP_BRIDGE_ENV.workspaceId]: target.workspaceId,
-          ...(exposure === undefined
-            ? {}
-            : { [MCP_BRIDGE_ENV.toolExposure]: exposure }),
-        },
-        name: MCP_SERVER_NAME,
-        type: "stdio",
+    servers.push({
+      args: [target.bridgePath ?? defaultMcpBridgePath()],
+      command: process.execPath,
+      env: {
+        [MCP_BRIDGE_ENV.endpoint]: url,
+        [MCP_BRIDGE_ENV.token]: target.token,
+        [MCP_BRIDGE_ENV.workspaceId]: target.workspaceId,
+        ...(exposure === undefined
+          ? {}
+          : { [MCP_BRIDGE_ENV.toolExposure]: exposure }),
       },
-    ];
-  }
-  return [
-    {
+      name: MCP_SERVER_NAME,
+      type: "stdio",
+    });
+  } else {
+    servers.push({
       headers: [
         { name: "x-sakti-token", value: target.token },
         { name: "x-sakti-workspace-id", value: target.workspaceId },
@@ -133,8 +148,20 @@ export const mcpServersFor = (
       name: MCP_SERVER_NAME,
       type: "http",
       url,
-    },
-  ];
+    });
+  }
+  if (target.workspaceCwd !== undefined) {
+    const codedb = codedbMcpServerFor({
+      cwd: target.workspaceCwd,
+      ...(target.codedbCommand === undefined
+        ? {}
+        : { codedbCommand: target.codedbCommand }),
+    });
+    if (codedb !== undefined) {
+      servers.push(codedb);
+    }
+  }
+  return servers;
 };
 
 export interface RuntimeHandle {
@@ -292,7 +319,7 @@ export const startRuntime = (
           // ACP forwards `mcpServers` as JSON, so a `stdio` entry reaches the
           // harness unchanged even though `ChatHub` narrows the list type to
           // `AcpMcpServer`.
-          mcpServersFor: (workspaceId) =>
+          mcpServersFor: (workspaceId, workspaceCwd) =>
             mcpServersFor({
               endpoint: mcpEndpoint.httpUrl,
               ...(options.mcpBridgePath === undefined
@@ -304,6 +331,14 @@ export const startRuntime = (
               ...(options.mcpTransport === undefined
                 ? {}
                 : { transport: options.mcpTransport }),
+              // Re-resolved per session so a `codedb` installed (or updated)
+              // after boot is the one a new harness gets.
+              ...(workspaceCwd === undefined
+                ? {}
+                : {
+                    codedbCommand: resolveCodedbBinary()?.path,
+                    workspaceCwd,
+                  }),
               token,
               workspaceId,
             }) as unknown as readonly AcpMcpServer[],
