@@ -8,7 +8,7 @@ import { Effect, Exit, Layer, ManagedRuntime, Scope } from "effect";
 import type { Context } from "effect";
 import { HttpRouter, HttpServer } from "effect/http";
 import type { HttpServerRequest } from "effect/http";
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import type { HistoryStore } from "../../history/history-store.ts";
 import type {
@@ -972,6 +972,29 @@ describe("exposure state", () => {
 });
 
 describe("mcpServersFor", () => {
+  const CODEDB_COMMAND = "/usr/local/bin/codedb";
+  const repoDirs: string[] = [];
+
+  /** A workspace root holding `count` TypeScript files. */
+  const makeRepo = (count: number): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-mcp-codedb-"));
+    repoDirs.push(dir);
+    const names = Array.from({ length: count }, (_, index) => `mod-${index}.ts`);
+    for (const name of names) {
+      fs.writeFileSync(path.join(dir, name), "export {};\n");
+    }
+    return dir;
+  };
+
+  afterEach(() => {
+    while (repoDirs.length > 0) {
+      const dir = repoDirs.pop();
+      if (dir !== undefined) {
+        fs.rmSync(dir, { force: true, recursive: true });
+      }
+    }
+  });
+
   it("advertises the Streamable HTTP endpoint with token and workspace headers", () => {
     expect(
       mcpServersFor({ endpoint: "http://127.0.0.1:4321", token: TOKEN, workspaceId: PLAN_WORKSPACE })
@@ -1034,6 +1057,105 @@ describe("mcpServersFor", () => {
     expect(
       mcpServersFor({ endpoint: "", token: TOKEN, workspaceId: PLAN_WORKSPACE })
     ).toStrictEqual([]);
+  });
+
+  it("appends codedb for a workspace that holds a repository", () => {
+    const workspaceCwd = makeRepo(8);
+
+    expect(
+      mcpServersFor({
+        codedbCommand: CODEDB_COMMAND,
+        endpoint: "http://127.0.0.1:4321",
+        token: TOKEN,
+        workspaceCwd,
+        workspaceId: PLAN_WORKSPACE,
+      })
+    ).toStrictEqual([
+      {
+        headers: [
+          { name: "x-sakti-token", value: TOKEN },
+          { name: "x-sakti-workspace-id", value: PLAN_WORKSPACE },
+        ],
+        name: "sakti",
+        type: "http",
+        url: "http://127.0.0.1:4321/mcp",
+      },
+      {
+        args: [workspaceCwd, "mcp"],
+        command: CODEDB_COMMAND,
+        name: "codedb",
+        type: "stdio",
+      },
+    ]);
+  });
+
+  it("leaves a workspace below the code-file minimum on the sakti server alone", () => {
+    const workspaceCwd = makeRepo(7);
+
+    expect(
+      mcpServersFor({
+        codedbCommand: CODEDB_COMMAND,
+        endpoint: "http://127.0.0.1:4321",
+        token: TOKEN,
+        workspaceCwd,
+        workspaceId: MISSION_WORKSPACE,
+      })
+    ).toHaveLength(1);
+  });
+
+  it("keeps callers that omit the workspace root byte-identical", () => {
+    expect(
+      mcpServersFor({
+        codedbCommand: CODEDB_COMMAND,
+        endpoint: "http://127.0.0.1:4321",
+        token: TOKEN,
+        workspaceId: PLAN_WORKSPACE,
+      })
+    ).toStrictEqual([
+      {
+        headers: [
+          { name: "x-sakti-token", value: TOKEN },
+          { name: "x-sakti-workspace-id", value: PLAN_WORKSPACE },
+        ],
+        name: "sakti",
+        type: "http",
+        url: "http://127.0.0.1:4321/mcp",
+      },
+    ]);
+  });
+
+  it("attaches codedb next to the stdio bridge without touching it", () => {
+    const workspaceCwd = makeRepo(9);
+    const servers = mcpServersFor({
+      codedbCommand: CODEDB_COMMAND,
+      endpoint: "http://127.0.0.1:4321",
+      token: TOKEN,
+      transport: "stdio",
+      workspaceCwd,
+      workspaceId: WORKER_WORKSPACE,
+    });
+
+    expect(servers.map((server) => server.name)).toStrictEqual([
+      "sakti",
+      "codedb",
+    ]);
+    expect(servers[0]).toStrictEqual({
+      args: [defaultMcpBridgePath()],
+      command: process.execPath,
+      env: {
+        [MCP_BRIDGE_ENV.endpoint]: "http://127.0.0.1:4321/mcp",
+        [MCP_BRIDGE_ENV.token]: TOKEN,
+        [MCP_BRIDGE_ENV.workspaceId]: WORKER_WORKSPACE,
+      },
+      name: "sakti",
+      type: "stdio",
+    });
+    expect(servers[1]).toStrictEqual({
+      args: [workspaceCwd, "mcp"],
+      command: CODEDB_COMMAND,
+      name: "codedb",
+      type: "stdio",
+    });
   });
 });
 

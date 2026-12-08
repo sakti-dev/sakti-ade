@@ -804,8 +804,18 @@ export class ChatHub extends Context.Service<
     readonly harnessInstaller?: HarnessInstaller | undefined;
     /** Root for managed Mission worktrees (`<userData>/worktrees`). */
     readonly worktreesRoot: string;
-    /** Built-in `/mcp` server advertised on ACP `session/new`. */
-    readonly mcpServersFor?: ((workspaceId: string) => readonly AcpMcpServer[]) | undefined;
+    /**
+     * Built-in `/mcp` server advertised on ACP `session/new`. The second
+     * argument is the workspace's resolved root, `undefined` before a workspace
+     * has one, so implementations can scope entries — such as `codedb` — to the
+     * directory the harness will actually run in.
+     */
+    readonly mcpServersFor?:
+      | ((
+          workspaceId: string,
+          workspaceCwd?: string | undefined,
+        ) => readonly AcpMcpServer[])
+      | undefined;
     readonly cancelUnwindTimeoutMs?: number | undefined;
     /**
      * Idle TTL (ms) for evicting a live ACP subprocess whose harness supports
@@ -1644,13 +1654,15 @@ export class ChatHub extends Context.Service<
                 : { unavailableReason: launched.unavailableReason }),
             });
             const scope = yield* Scope.make();
+            const workspaceCwd = sessionInfo?.cwd;
             const generation = (connectionGenerationCounter += 1);
             const connection = yield* connect({
               command: harnessCommand(launched.spec),
-              cwd: sessionInfo?.cwd,
+              cwd: workspaceCwd,
               savedSessionId,
               dialect: launched.dialect,
-              mcpServers: options.mcpServersFor?.(workspaceId) ?? [],
+              mcpServers:
+                options.mcpServersFor?.(workspaceId, workspaceCwd) ?? [],
               ...(options.startupTimeoutMs === undefined
                 ? {}
                 : { startupTimeoutMs: options.startupTimeoutMs }),
