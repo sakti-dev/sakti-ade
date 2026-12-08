@@ -13,7 +13,7 @@ import {
 import { openScriptTab } from "../stores/tabs-store";
 
 /**
- * Compact Run menu in the center tab bar. Lists `.sakti/scripts.json` entries
+ * Compact Run menu in the center tab bar. Lists `.agents/scripts.json` entries
  * for the active workspace; launching one opens its dedicated runner tab and
  * starts the process.
  */

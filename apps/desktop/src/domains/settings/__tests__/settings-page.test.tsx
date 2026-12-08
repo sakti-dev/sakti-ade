@@ -1,8 +1,11 @@
 import type {
+  AcpRegistryAgentDto,
   ConfigOptionDto,
   HarnessAvailabilityDto,
+  HarnessVerifyResultDto,
   ProfileDto,
   ProfileRoles,
+  RegisterHarnessInput,
   SettingsProfilesDto,
 } from "@sakti-code/server";
 import { createRouter, defineRoutes, hashHistory } from "@solidjs/router";
@@ -72,7 +75,10 @@ interface FakeServer {
   activeProfileId: string;
   profiles: ProfileDto[];
   harnesses: HarnessAvailabilityDto[];
+  registryAgents: AcpRegistryAgentDto[];
   readonly calls: string[];
+  readonly urls: string[];
+  readonly bodies: unknown[];
 }
 
 const makeHarnesses = (): HarnessAvailabilityDto[] => [
@@ -98,6 +104,55 @@ const makeHarnesses = (): HarnessAvailabilityDto[] => [
     promptSteers: true,
     reason: "Antigravity not signed in — run 'agy login'",
     signInRequired: true,
+  },
+  {
+    available: false,
+    binaryPath: null,
+    binaryPathOverride: null,
+    command: "gemini",
+    configOptions: [],
+    id: "gemini",
+    installable: true,
+    installState: "not_installed",
+    label: "Gemini CLI",
+    promptSteers: false,
+    reason: "gemini not found on PATH",
+    signInRequired: false,
+    skippedCandidates: [
+      {
+        blocked: true,
+        path: "/usr/bin/gemini",
+        reason: "version 0.1 is below the required 0.3",
+      },
+      {
+        path: "/usr/local/bin/gemini",
+        reason: "not executable",
+      },
+    ],
+    source: "registry",
+  },
+];
+
+const makeRegistryAgents = (): AcpRegistryAgentDto[] => [
+  {
+    description: "Qwen Code ACP adapter",
+    distribution: "binary",
+    id: "qwen-code",
+    installState: "not_installed",
+    name: "Qwen Code",
+    registered: false,
+    verified: true,
+    version: "1.4.0",
+  },
+  {
+    description: "Experimental community agent",
+    distribution: "uvx",
+    id: "zed-agent",
+    installState: "not_applicable",
+    name: "Zed Agent",
+    registered: false,
+    verified: false,
+    version: "0.1.0",
   },
 ];
 
@@ -139,12 +194,166 @@ const seedProfiles = (): ProfileDto[] => {
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status });
 
+/** Registers a registry agent: flips its `registered` flag and adds a card. */
+const registerRegistryAgent = (server: FakeServer, agentId: string): void => {
+  const agent = server.registryAgents.find((entry) => entry.id === agentId);
+  server.registryAgents = server.registryAgents.map((entry) =>
+    entry.id === agentId ? { ...entry, registered: true } : entry
+  );
+  if (
+    agent === undefined ||
+    server.harnesses.some((entry) => entry.id === agent.id)
+  ) {
+    return;
+  }
+  server.harnesses = [
+    ...server.harnesses,
+    {
+      available: true,
+      binaryPath: "/managed/bin/qwen-code",
+      binaryPathOverride: null,
+      command: "qwen-code",
+      configOptions: [],
+      id: agent.id,
+      label: agent.name,
+      promptSteers: false,
+      signInRequired: false,
+      source: "registry",
+      verified: agent.verified,
+    },
+  ];
+};
+
+/** Registers a custom ACP command as a new provider card. */
+const registerCustomProvider = (
+  server: FakeServer,
+  registration: RegisterHarnessInput
+): void => {
+  const id = registration.id ?? "";
+  const customCommand = [
+    registration.command ?? "",
+    ...(registration.args ?? []),
+  ].join(" ");
+  server.harnesses = [
+    ...server.harnesses,
+    {
+      available: true,
+      binaryPath: null,
+      binaryPathOverride: null,
+      command: customCommand,
+      configOptions: [],
+      id,
+      label: registration.label ?? id,
+      promptSteers: false,
+      signInRequired: false,
+      source: "custom",
+    },
+  ];
+};
+
+/** Registry routes (`GET /harnesses/registry`, `POST /harnesses`). */
+const handleRegistryRoutes = (
+  server: FakeServer,
+  url: string,
+  method: string,
+  body: unknown
+): Response | null => {
+  const pathname = new URL(url).pathname;
+  if (pathname.endsWith("/harnesses/registry") && method === "GET") {
+    const query = new URL(url).searchParams.get("q")?.toLowerCase() ?? "";
+    const agents = server.registryAgents.filter(
+      (agent) => query.length === 0 || agent.name.toLowerCase().includes(query)
+    );
+    return json({ agents });
+  }
+  if (!url.endsWith("/harnesses") || method !== "POST") {
+    return null;
+  }
+  const registration = body as RegisterHarnessInput;
+  if (registration.source === "registry") {
+    registerRegistryAgent(server, registration.registryAgentId ?? "");
+  } else {
+    registerCustomProvider(server, registration);
+  }
+  return json({ harnesses: server.harnesses });
+};
+
+/** Provider lifecycle routes (remove/install/uninstall/verify). */
+const handleLifecycleRoutes = (
+  server: FakeServer,
+  url: string,
+  method: string
+): Response | null => {
+  const removeMatch = /\/harnesses\/(?<harnessId>[^/]+)$/u.exec(url);
+  const removeId = removeMatch?.groups?.harnessId;
+  if (removeId !== undefined && method === "DELETE") {
+    const harnessId = decodeURIComponent(removeId);
+    server.harnesses = server.harnesses.filter(
+      (entry) => entry.id !== harnessId
+    );
+    return json({ harnesses: server.harnesses });
+  }
+  const installMatch = /\/harnesses\/(?<harnessId>[^/]+)\/install$/u.exec(url);
+  const installId = installMatch?.groups?.harnessId;
+  if (installId !== undefined && method === "POST") {
+    const harnessId = decodeURIComponent(installId);
+    server.harnesses = server.harnesses.map((entry) =>
+      entry.id === harnessId
+        ? {
+            ...entry,
+            activeSource: "managed",
+            available: true,
+            binaryPath: "/data/managed/gemini",
+            installState: "installed",
+            managedBinaryPath: "/data/managed/gemini",
+            managedVersion: "0.9.2",
+          }
+        : entry
+    );
+    return json({ harnesses: server.harnesses });
+  }
+  if (installId !== undefined && method === "DELETE") {
+    const harnessId = decodeURIComponent(installId);
+    server.harnesses = server.harnesses.map((entry) =>
+      entry.id === harnessId
+        ? {
+            ...entry,
+            activeSource: null,
+            available: false,
+            binaryPath: null,
+            installState: "not_installed",
+            managedBinaryPath: null,
+            managedVersion: null,
+          }
+        : entry
+    );
+    return json({ harnesses: server.harnesses });
+  }
+  const verifyMatch = /\/harnesses\/(?<harnessId>[^/]+)\/verify$/u.exec(url);
+  const verifyId = verifyMatch?.groups?.harnessId;
+  if (verifyId !== undefined && method === "POST") {
+    const result: HarnessVerifyResultDto = {
+      activeSource: "path",
+      binaryPath: "/usr/local/bin/gemini",
+      detectedVersion: "0.9.1",
+      harnessId: decodeURIComponent(verifyId),
+      ok: true,
+      skippedCandidates: [],
+    };
+    return json(result);
+  }
+  return null;
+};
+
 const installFakeServer = (): FakeServer => {
   const server: FakeServer = {
     activeProfileId: "balanced",
+    bodies: [],
     calls: [],
     harnesses: makeHarnesses(),
     profiles: seedProfiles(),
+    registryAgents: makeRegistryAgents(),
+    urls: [],
   };
 
   globalThis.fetch = vi.fn(
@@ -152,10 +361,12 @@ const installFakeServer = (): FakeServer => {
       const url = String(input);
       const method = init?.method ?? "GET";
       server.calls.push(`${method} ${new URL(url).pathname}`);
+      server.urls.push(url);
       const body =
         typeof init?.body === "string"
           ? (JSON.parse(init.body) as unknown)
           : null;
+      server.bodies.push(body);
 
       if (url.endsWith("/settings/profiles") && method === "GET") {
         return json({
@@ -237,6 +448,12 @@ const installFakeServer = (): FakeServer => {
             : entry
         );
         return json({ harnesses: server.harnesses });
+      }
+      const providerResponse =
+        handleRegistryRoutes(server, url, method, body) ??
+        handleLifecycleRoutes(server, url, method);
+      if (providerResponse !== null) {
+        return providerResponse;
       }
       return json({ error: "not found" }, 404);
     }
@@ -411,16 +628,16 @@ describe(SettingsPage, () => {
     expect(server.calls).toContain("DELETE /settings/profiles/focus");
   });
 
-  it("shows harness status, saves binary overrides, and refreshes models", async () => {
+  it("shows provider status, saves binary overrides, and refreshes models", async () => {
     const server = installFakeServer();
     await renderPage();
-    await openTab("Harnesses");
+    await openTab("Providers");
 
-    const vibeCard = screen.getByTestId("harness-card-vibe-acp");
+    const vibeCard = screen.getByTestId("provider-card-vibe-acp");
     expect(within(vibeCard).getByText("Mistral Vibe")).toBeTruthy();
-    expect(within(vibeCard).getByText("Available")).toBeTruthy();
+    expect(within(vibeCard).getByText("Available (PATH)")).toBeTruthy();
     expect(
-      within(screen.getByTestId("harness-card-antigravity")).getByText(
+      within(screen.getByTestId("provider-card-antigravity")).getByText(
         "Sign in required"
       )
     ).toBeTruthy();
@@ -435,7 +652,7 @@ describe(SettingsPage, () => {
     });
     await waitFor(() => {
       expect(
-        within(screen.getByTestId("harness-card-antigravity")).getByText(
+        within(screen.getByTestId("provider-card-antigravity")).getByText(
           "2 models discovered"
         )
       ).toBeTruthy();
@@ -454,5 +671,180 @@ describe(SettingsPage, () => {
       server.harnesses.find((entry) => entry.id === "vibe-acp")
         ?.binaryPathOverride
     ).toBe("/opt/vibe/bin/vibe-acp");
+  });
+
+  it("installs an installable provider and flips the card to Managed", async () => {
+    const server = installFakeServer();
+    await renderPage();
+    await openTab("Providers");
+
+    const geminiCard = screen.getByTestId("provider-card-gemini");
+    expect(within(geminiCard).getByText("Not installed")).toBeTruthy();
+    expect(within(geminiCard).queryByText("Uninstall")).toBeNull();
+
+    await fireEvent.click(
+      within(geminiCard).getByRole("button", { name: "Install Gemini CLI" })
+    );
+    await waitFor(() => {
+      expect(server.calls).toContain("POST /harnesses/gemini/install");
+    });
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("provider-card-gemini")).getByText(
+          "Available (Managed)"
+        )
+      ).toBeTruthy();
+    });
+    expect(
+      within(screen.getByTestId("provider-card-gemini")).getByRole("button", {
+        name: "Uninstall Gemini CLI",
+      })
+    ).toBeTruthy();
+  });
+
+  it("renders skipped and blocked PATH candidate diagnostics on the card", async () => {
+    await renderPage();
+    await openTab("Providers");
+
+    const geminiCard = screen.getByTestId("provider-card-gemini");
+    expect(
+      within(geminiCard).getByTestId("provider-diagnostics-gemini")
+    ).toBeTruthy();
+    expect(within(geminiCard).getByText(/usr\/bin\/gemini/u)).toBeTruthy();
+    expect(
+      within(geminiCard).getByText(/version 0\.1 is below the required 0\.3/u)
+    ).toBeTruthy();
+    expect(
+      within(geminiCard).getByTestId("provider-candidate-blocked-gemini")
+    ).toBeTruthy();
+    expect(within(geminiCard).getByText(/not executable/u)).toBeTruthy();
+  });
+
+  it("verifies a provider connection and renders the feedback", async () => {
+    const server = installFakeServer();
+    await renderPage();
+    await openTab("Providers");
+
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Verify Gemini CLI connection" })
+    );
+    await waitFor(() => {
+      expect(server.calls).toContain("POST /harnesses/gemini/verify");
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("provider-verify-gemini").textContent
+      ).toContain("Verified");
+    });
+    expect(screen.getByTestId("provider-verify-gemini").textContent).toContain(
+      "/usr/local/bin/gemini"
+    );
+  });
+
+  it("searches the registry, registers an agent, and registers a custom provider", async () => {
+    const server = installFakeServer();
+    await renderPage();
+    await openTab("Providers");
+
+    // Opening the Providers tab auto-loads the registry.
+    await waitFor(() => {
+      expect(server.calls).toContain("GET /harnesses/registry");
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Register Qwen Code" })
+      ).toBeTruthy();
+    });
+    // The auto-load disables Browse while in flight; wait it out.
+    await waitFor(() => {
+      expect(
+        (
+          screen.getByRole("button", {
+            name: "Browse Registry",
+          }) as HTMLButtonElement
+        ).disabled
+      ).toBe(false);
+    });
+
+    // Searching narrows the list server-side via ?q=.
+    await fireEvent.input(screen.getByLabelText("Registry search"), {
+      target: { value: "qwen" },
+    });
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Browse Registry" })
+    );
+    await waitFor(() => {
+      expect(
+        server.urls.some((url) => url.includes("/harnesses/registry?q=qwen"))
+      ).toBeTruthy();
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Register Qwen Code" })
+      ).toBeTruthy();
+      expect(
+        screen.queryByRole("button", { name: "Register Zed Agent" })
+      ).toBeNull();
+    });
+
+    // Registering a registry agent POSTs /harnesses and adds its card.
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Register Qwen Code" })
+    );
+    await waitFor(() => {
+      expect(server.calls).toContain("POST /harnesses");
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("provider-card-qwen-code")).toBeTruthy();
+    });
+    await waitFor(() => {
+      expect(
+        (
+          screen.getByRole("button", {
+            name: "Register Qwen Code",
+          }) as HTMLButtonElement
+        ).disabled
+      ).toBeTruthy();
+    });
+
+    // Registering a custom ACP command round-trips end-to-end.
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Add custom ACP command" })
+    );
+    await fireEvent.input(screen.getByLabelText("Custom provider id"), {
+      target: { value: "my-agent" },
+    });
+    await fireEvent.input(screen.getByLabelText("Custom provider label"), {
+      target: { value: "My Agent" },
+    });
+    await fireEvent.input(screen.getByLabelText("Custom provider command"), {
+      target: { value: "npx" },
+    });
+    await fireEvent.input(screen.getByLabelText("Custom provider arguments"), {
+      target: { value: "-y my-agent-acp --verbose" },
+    });
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Register custom provider" })
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("provider-card-my-agent")).toBeTruthy();
+    });
+    const registerBodies = server.bodies.filter(
+      (requestBody) =>
+        requestBody !== null &&
+        (requestBody as RegisterHarnessInput).source !== undefined
+    ) as RegisterHarnessInput[];
+    expect(registerBodies.at(-1)).toEqual({
+      args: ["-y", "my-agent-acp", "--verbose"],
+      command: "npx",
+      id: "my-agent",
+      label: "My Agent",
+      source: "custom",
+    });
+    expect(
+      within(screen.getByTestId("provider-card-my-agent")).getByRole("button", {
+        name: "Remove My Agent",
+      })
+    ).toBeTruthy();
   });
 });

@@ -1,7 +1,9 @@
 import type {
+  MissionPhase,
   ProfileRoleConfig,
   ProfileRoleId,
   ProfileRoles,
+  WorkspaceKind,
 } from "../protocol.ts";
 
 /**
@@ -74,19 +76,29 @@ export const DEFAULT_PROFILE_SEEDS: readonly ProfileSeed[] = [
 
 export const DEFAULT_PROFILE_ID = "balanced";
 
-/** Role a workspace currently plays, used for Profile resets and handoffs. */
+/**
+ * Role a workspace currently plays, used for Profile resets and handoffs.
+ * A `worker` workspace implements one orchestration task with write access, so
+ * it takes the Build role config.
+ */
 export const roleForWorkspace = (input: {
-  readonly kind: "plan" | "mission";
-  readonly phase: "specify" | "build" | "review" | "done";
+  readonly kind: WorkspaceKind;
+  readonly phase: MissionPhase;
 }): ProfileRoleId => {
   if (input.kind === "plan") {
     return "plan";
+  }
+  if (input.kind === "worker") {
+    return "build";
   }
   switch (input.phase) {
     case "specify":
       return "specify";
     case "build":
     case "done":
+    case "onboarding":
+      // An onboarding Mission runs unrestricted in the project root, so it
+      // takes the Build role config.
       return "build";
     case "review":
       return "review";

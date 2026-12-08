@@ -4,21 +4,24 @@ import { DatabaseSync } from "node:sqlite";
 
 import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 
-import {
-  DEFAULT_PROFILE_ID,
-  DEFAULT_PROFILE_SEEDS,
-} from "../profiles/profile-roles.ts";
+import { DEFAULT_PROFILE_ID, DEFAULT_PROFILE_SEEDS } from "../profiles/profile-roles.ts";
 
 export type Db = NodeSQLiteDatabase;
 
 /** SQL string literal with single quotes doubled for seed statements. */
-const sqlLiteral = (value: string): string =>
-  `'${value.replaceAll("'", "''")}'`;
+const sqlLiteral = (value: string): string => `'${value.replaceAll("'", "''")}'`;
 
 interface Migration {
   readonly id: number;
   readonly name: string;
   readonly statements: readonly string[];
+  /**
+   * SQLite's table-rebuild recipe needs foreign key enforcement off, which is
+   * a no-op inside a transaction: the runner disables it around the whole
+   * migration and validates `PRAGMA foreign_key_check` before switching it
+   * back on. Only needed when a rebuild drops a table other tables point at.
+   */
+  readonly disableForeignKeys?: boolean;
 }
 
 const MIGRATIONS: readonly Migration[] = [
@@ -217,12 +220,347 @@ const MIGRATIONS: readonly Migration[] = [
         (seed) =>
           `INSERT INTO profiles (id, name, is_builtin, roles_json)
            VALUES (${sqlLiteral(seed.id)}, ${sqlLiteral(seed.name)}, 1, ${sqlLiteral(JSON.stringify(seed.roles))})
-           ON CONFLICT(id) DO NOTHING`
+           ON CONFLICT(id) DO NOTHING`,
       ),
       `INSERT INTO app_settings (key, value)
        VALUES ('active_profile_id', ${sqlLiteral(JSON.stringify(DEFAULT_PROFILE_ID))})
        ON CONFLICT(key) DO NOTHING`,
     ],
+  },
+  {
+    id: 8,
+    name: "interrupted-background-work-notes",
+    statements: [
+      // JSON array of `{ title, reason }` entries for background tools that
+      // were still running when the workspace lost its turn/connection; the
+      // next handoff summary appends a concise note and clears the column.
+      "ALTER TABLE workspaces ADD COLUMN interrupted_background_json TEXT",
+    ],
+  },
+  {
+    id: 9,
+    name: "pre-dispatch-crash-recovery",
+    statements: [
+      // Set immediately before `connection.prompt(text)` so crash recovery can
+      // separate sent turns (`interrupted`) from pre-dispatch crashes
+      // (cancelled + restored back into `queued_messages`).
+      "ALTER TABLE turns ADD COLUMN dispatched_at TEXT",
+    ],
+  },
+  {
+    id: 10,
+    name: "workspace-harness-sessions",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS workspace_harness_sessions (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        harness_id TEXT NOT NULL,
+        harness_session_id TEXT NOT NULL,
+        last_seen_turn_seq INTEGER NOT NULL DEFAULT 0,
+        handoff_pending INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        PRIMARY KEY (workspace_id, harness_id)
+      )`,
+      // Backfill existing workspace session pointers so upgrades keep their
+      // native session map accurate right away.
+      `INSERT OR IGNORE INTO workspace_harness_sessions (
+        workspace_id,
+        harness_id,
+        harness_session_id,
+        last_seen_turn_seq,
+        handoff_pending,
+        updated_at
+      )
+      SELECT
+        w.id,
+        w.harness_id,
+        w.harness_session_id,
+        COALESCE((SELECT MAX(t.seq) FROM turns t WHERE t.workspace_id = w.id), 0),
+        0,
+        w.updated_at
+      FROM workspaces w
+      WHERE w.harness_id IS NOT NULL AND w.harness_session_id IS NOT NULL`,
+    ],
+  },
+  {
+    id: 11,
+    name: "registered-acp-providers",
+    statements: [
+      // Registered ACP providers: seeded built-ins plus user-registered
+      // registry agents and custom command-line providers. Built-ins are
+      // undeletable (`source = 'builtin'`); `args_json` holds the launch
+      // args array and `dialect_id` selects the ACP dialect.
+      `CREATE TABLE IF NOT EXISTS registered_providers (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('builtin', 'registry', 'custom')),
+        registry_agent_id TEXT,
+        command TEXT NOT NULL,
+        args_json TEXT NOT NULL DEFAULT '[]',
+        dialect_id TEXT NOT NULL DEFAULT 'vibe-acp',
+        verified INTEGER NOT NULL DEFAULT 0,
+        installable INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT,
+        updated_at TEXT
+      )`,
+      `INSERT INTO registered_providers
+         (id, label, source, registry_agent_id, command, args_json, dialect_id, verified, installable)
+       VALUES
+         ('vibe-acp', 'Mistral Vibe', 'builtin', 'mistral-vibe', 'vibe-acp', '[]', 'vibe-acp', 1, 1),
+         ('antigravity', 'Antigravity', 'builtin', NULL, 'agy', '["acp", "--disable-telemetry"]', 'antigravity', 1, 0)
+       ON CONFLICT(id) DO NOTHING`,
+    ],
+  },
+  {
+    id: 12,
+    name: "mission-workflow-tier",
+    statements: ["ALTER TABLE workspaces ADD COLUMN workflow TEXT NOT NULL DEFAULT 'full'"],
+  },
+  {
+    id: 13,
+    name: "plan-progress-updates",
+    statements: [
+      // Silent Plan progress digests: completed Missions enqueue a structured
+      // payload here; the server injects undelivered rows into the next
+      // outbound Plan `session/prompt` and stamps `delivered_turn_id`.
+      `CREATE TABLE IF NOT EXISTS plan_progress_updates (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        mission_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        delivered_turn_id TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_plan_progress_pending
+        ON plan_progress_updates(project_id, delivered_turn_id, created_at)`,
+    ],
+  },
+  {
+    id: 14,
+    name: "phase2-orchestration-graph",
+    // `workspaces.kind` shipped with CHECK (kind IN ('plan', 'mission')) and
+    // SQLite cannot alter a CHECK in place, so the column is rebuilt to admit
+    // `worker` while the two Phase 2 columns are added. Dropping a table other
+    // tables reference cascades deletes with foreign keys on, hence the
+    // documented rebuild with enforcement disabled by the runner.
+    disableForeignKeys: true,
+    statements: [
+      `CREATE TABLE workspaces_next (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL DEFAULT 'plan' CHECK (kind IN ('plan', 'mission', 'worker')),
+        name TEXT NOT NULL,
+        branch TEXT,
+        worktree_path TEXT,
+        status TEXT NOT NULL DEFAULT 'todo'
+          CHECK (status IN ('todo', 'in_progress', 'in_review', 'done', 'archived')),
+        harness_id TEXT,
+        harness_session_id TEXT,
+        phase TEXT NOT NULL DEFAULT 'specify',
+        workflow TEXT NOT NULL DEFAULT 'full',
+        base_branch TEXT,
+        goal TEXT,
+        spec_summary TEXT,
+        review_round INTEGER NOT NULL DEFAULT 0,
+        pending_approval_json TEXT,
+        model_id TEXT,
+        thinking_level TEXT,
+        permission_mode TEXT,
+        overrides_profile INTEGER NOT NULL DEFAULT 0,
+        interrupted_background_json TEXT,
+        next_seq INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        parent_workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+        orchestration_task_id TEXT
+      )`,
+      `INSERT INTO workspaces_next (
+        id,
+        project_id,
+        kind,
+        name,
+        branch,
+        worktree_path,
+        status,
+        harness_id,
+        harness_session_id,
+        phase,
+        workflow,
+        base_branch,
+        goal,
+        spec_summary,
+        review_round,
+        pending_approval_json,
+        model_id,
+        thinking_level,
+        permission_mode,
+        overrides_profile,
+        interrupted_background_json,
+        next_seq,
+        created_at,
+        updated_at
+      )
+      SELECT
+        id,
+        project_id,
+        kind,
+        name,
+        branch,
+        worktree_path,
+        status,
+        harness_id,
+        harness_session_id,
+        phase,
+        workflow,
+        base_branch,
+        goal,
+        spec_summary,
+        review_round,
+        pending_approval_json,
+        model_id,
+        thinking_level,
+        permission_mode,
+        overrides_profile,
+        interrupted_background_json,
+        next_seq,
+        created_at,
+        updated_at
+      FROM workspaces`,
+      "DROP TABLE workspaces",
+      "ALTER TABLE workspaces_next RENAME TO workspaces",
+      "CREATE INDEX IF NOT EXISTS workspaces_project_idx ON workspaces(project_id)",
+      // One row per Mission `build` sequencing strategy.
+      `CREATE TABLE IF NOT EXISTS orchestration_runs (
+        id TEXT PRIMARY KEY,
+        mission_workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL CHECK (mode IN ('seq', 'dag', 'max')),
+        base_commit_sha TEXT,
+        max_concurrent INTEGER NOT NULL DEFAULT 4,
+        max_depth INTEGER NOT NULL DEFAULT 2,
+        status TEXT NOT NULL DEFAULT 'running'
+          CHECK (status IN ('running', 'paused', 'integrating', 'completed', 'failed', 'cancelled')),
+        consumer_generation INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        completed_at TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS orchestration_runs_mission_status_idx
+        ON orchestration_runs(mission_workspace_id, status)`,
+      `CREATE TABLE IF NOT EXISTS orchestration_tasks (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+        key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('contract', 'worker', 'wire', 'verify')),
+        status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending', 'ready', 'running', 'parked', 'integrating', 'completed', 'failed', 'cancelled')),
+        owned_paths_json TEXT NOT NULL DEFAULT '[]',
+        output_schema_json TEXT,
+        max_retries INTEGER NOT NULL DEFAULT 2,
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        result_artifact_id TEXT,
+        harness_id TEXT,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS orchestration_tasks_run_key_idx
+        ON orchestration_tasks(run_id, key)`,
+      `CREATE TABLE IF NOT EXISTS orchestration_task_edges (
+        run_id TEXT NOT NULL REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+        from_task_id TEXT NOT NULL REFERENCES orchestration_tasks(id) ON DELETE CASCADE,
+        to_task_id TEXT NOT NULL REFERENCES orchestration_tasks(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL DEFAULT 'depends_on'
+          CHECK (kind IN ('depends_on', 'contract_data')),
+        PRIMARY KEY (from_task_id, to_task_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS orchestration_task_edges_run_to_idx
+        ON orchestration_task_edges(run_id, to_task_id)`,
+      `CREATE INDEX IF NOT EXISTS orchestration_task_edges_run_from_idx
+        ON orchestration_task_edges(run_id, from_task_id)`,
+      `CREATE TABLE IF NOT EXISTS orchestration_attempts (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES orchestration_tasks(id) ON DELETE CASCADE,
+        attempt_number INTEGER NOT NULL,
+        worker_workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        branch TEXT NOT NULL,
+        worktree_path TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'starting'
+          CHECK (status IN ('starting', 'running', 'parked', 'completed', 'failed', 'circuit_broken', 'cancelled')),
+        failed_stage TEXT
+          CHECK (failed_stage IS NULL
+            OR failed_stage IN ('worktree_create', 'session_start', 'execution', 'integration')),
+        liveness TEXT NOT NULL DEFAULT 'live'
+          CHECK (liveness IN ('live', 'exited', 'unverifiable')),
+        last_error TEXT,
+        started_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        ended_at TEXT
+      )`,
+      `CREATE INDEX IF NOT EXISTS orchestration_attempts_task_idx
+        ON orchestration_attempts(task_id)`,
+      `CREATE TABLE IF NOT EXISTS orchestration_artifacts (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES orchestration_tasks(id) ON DELETE CASCADE,
+        attempt_id TEXT NOT NULL REFERENCES orchestration_attempts(id) ON DELETE CASCADE,
+        summary TEXT NOT NULL,
+        output_json TEXT,
+        commit_sha TEXT,
+        changed_files_json TEXT NOT NULL DEFAULT '[]',
+        diff_stat_text TEXT,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      `CREATE INDEX IF NOT EXISTS orchestration_artifacts_task_idx
+        ON orchestration_artifacts(task_id)`,
+      `CREATE TABLE IF NOT EXISTS orchestration_messages (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL REFERENCES orchestration_tasks(id) ON DELETE CASCADE,
+        attempt_id TEXT,
+        sender TEXT NOT NULL CHECK (sender IN ('worker', 'leader', 'watchdog')),
+        kind TEXT NOT NULL
+          CHECK (kind IN ('question', 'stuck', 'progress', 'reply', 'steer', 'watchdog_alert')),
+        body TEXT NOT NULL,
+        metadata_json TEXT,
+        delivery_state TEXT NOT NULL DEFAULT 'pending'
+          CHECK (delivery_state IN ('pending', 'delivered', 'acknowledged')),
+        generation INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP)
+      )`,
+      `CREATE INDEX IF NOT EXISTS orchestration_messages_run_idx
+        ON orchestration_messages(run_id, created_at)`,
+      `CREATE TABLE IF NOT EXISTS orchestration_mutation_receipts (
+        scope_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        command_type TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        PRIMARY KEY (scope_id, request_id)
+      )`,
+    ],
+  },
+  {
+    id: 15,
+    name: "orchestration-run-contract-freeze",
+    // Contract Freeze context (`launch_workers` -> `startDagRun`) survives a
+    // server restart and worker retries so every worker prompt can still point
+    // at the shared interfaces the Leader already committed.
+    statements: [
+      "ALTER TABLE orchestration_runs ADD COLUMN contract_summary TEXT",
+      "ALTER TABLE orchestration_runs ADD COLUMN contract_files_json TEXT",
+    ],
+  },
+  {
+    id: 16,
+    name: "orchestration-task-todos",
+    // The ordered `{ content, status }[]` checklist of every Work Slice, so a
+    // worker's `update_todos` progress survives a restart and a task retry.
+    statements: ["ALTER TABLE orchestration_tasks ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'"],
+  },
+  {
+    id: 17,
+    name: "workspace-pending-max-build",
+    // The DAG planned at Approve to Build in `max` mode waits here while the
+    // Leader freezes contracts, so a restart mid-Contract-Freeze still knows
+    // which Work Slices `launch_workers` must fan out.
+    statements: ["ALTER TABLE workspaces ADD COLUMN pending_max_build_json TEXT"],
   },
 ];
 
@@ -230,6 +568,10 @@ export interface OpenedDb {
   readonly db: Db;
   readonly sqlite: DatabaseSync;
 }
+
+/** True when a rebuild migration left rows pointing at missing parents. */
+const hasForeignKeyViolation = (sqlite: DatabaseSync): boolean =>
+  (sqlite.prepare("PRAGMA foreign_key_check").all() as unknown[]).length > 0;
 
 export const openDb = (dbPath: string): OpenedDb => {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -245,29 +587,40 @@ export const openDb = (dbPath: string): OpenedDb => {
   )`);
 
   const applied = new Set(
-    (
-      sqlite.prepare("SELECT id FROM _migrations").all() as { id: number }[]
-    ).map((row) => row.id)
+    (sqlite.prepare("SELECT id FROM _migrations").all() as { id: number }[]).map((row) => row.id),
   );
 
-  const markApplied = sqlite.prepare(
-    "INSERT INTO _migrations (id, name) VALUES (?, ?)"
-  );
+  const markApplied = sqlite.prepare("INSERT INTO _migrations (id, name) VALUES (?, ?)");
 
   for (const migration of MIGRATIONS) {
     if (applied.has(migration.id)) {
       continue;
     }
-    sqlite.exec("BEGIN");
+    const rebuildsTables = migration.disableForeignKeys === true;
+    if (rebuildsTables) {
+      sqlite.exec("PRAGMA foreign_keys = OFF");
+    }
     try {
-      for (const statement of migration.statements) {
-        sqlite.exec(statement);
+      sqlite.exec("BEGIN");
+      try {
+        for (const statement of migration.statements) {
+          sqlite.exec(statement);
+        }
+        markApplied.run(migration.id, migration.name);
+        sqlite.exec("COMMIT");
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
       }
-      markApplied.run(migration.id, migration.name);
-      sqlite.exec("COMMIT");
-    } catch (error) {
-      sqlite.exec("ROLLBACK");
-      throw error;
+      if (rebuildsTables && hasForeignKeyViolation(sqlite)) {
+        throw new Error(
+          `migration ${migration.id} (${migration.name}) left foreign key violations`,
+        );
+      }
+    } finally {
+      if (rebuildsTables) {
+        sqlite.exec("PRAGMA foreign_keys = ON");
+      }
     }
   }
 

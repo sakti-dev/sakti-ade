@@ -1,5 +1,5 @@
-import { flush } from "solid-js";
-import { render, screen } from "@solidjs/testing-library";
+import { createStore, flush } from "solid-js";
+import { fireEvent, render, screen } from "@solidjs/testing-library";
 import { describe, expect, it } from "vitest";
 import type { ThinkingMessagePart } from "../thinking-helpers";
 import { ThinkingStep } from "../thinking-step";
@@ -71,5 +71,55 @@ describe("ThinkingStep", () => {
     trigger.click();
     flush();
     expect(content().style.getPropertyValue("grid-template-rows")).toBe("1fr");
+  });
+
+  it("auto-scrolls to bottom on streamed thinking updates unless user scrolled up", async () => {
+    const [state, setState] = createStore<{ part: ThinkingMessagePart }>({
+      part: {
+        startedAt: Date.now(),
+        text: "Initial line",
+        type: "thinking",
+      },
+    });
+
+    const { container } = render(() => (
+      <ThinkingStep isLast={true} isStreaming={true} part={state.part} />
+    ));
+
+    const scrollEl = container.querySelector("[data-slot='thinking-scroll']") as HTMLDivElement;
+    expect(scrollEl).toBeTruthy();
+
+    let height = 360;
+    Object.defineProperty(scrollEl, "clientHeight", { configurable: true, get: () => 200 });
+    Object.defineProperty(scrollEl, "scrollHeight", { configurable: true, get: () => height });
+
+    setState((draft) => {
+      draft.part.text += "\nSecond line";
+    });
+    flush();
+    expect(scrollEl.scrollTop).toBe(360);
+
+    // Clear selfScrolling with the simulated scroll event, then scroll up manually.
+    fireEvent.scroll(scrollEl);
+    scrollEl.scrollTop = 40;
+    fireEvent.scroll(scrollEl);
+
+    height = 520;
+    setState((draft) => {
+      draft.part.text += "\nThird line";
+    });
+    flush();
+    expect(scrollEl.scrollTop).toBe(40);
+
+    // Scrolling back near the bottom resumes auto-follow.
+    scrollEl.scrollTop = 310;
+    fireEvent.scroll(scrollEl);
+
+    height = 680;
+    setState((draft) => {
+      draft.part.text += "\nFourth line";
+    });
+    flush();
+    expect(scrollEl.scrollTop).toBe(680);
   });
 });

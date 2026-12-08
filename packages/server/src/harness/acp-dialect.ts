@@ -4,7 +4,8 @@
  * genuinely differs between them lives here instead of in `ChatHub` branches.
  */
 
-export type AcpHarnessId = "vibe-acp" | "antigravity";
+export type BuiltinAcpHarnessId = "vibe-acp" | "antigravity";
+export type AcpHarnessId = BuiltinAcpHarnessId | (string & {});
 
 /** `session/load` replays history; `session/resume` reattaches without it. */
 export type ResumePreference = "load" | "resume";
@@ -42,6 +43,39 @@ export interface AcpDialect {
     readonly code: number;
     readonly message: string;
   };
+  /**
+   * Prompt inactivity watchdog (ms): an active `session/prompt` that stops
+   * receiving `session/update` notifications for this long (and is not
+   * awaiting a permission/elicitation reply) fails with
+   * `AcpConnectionError("prompt timed out due to inactivity")` so the hub
+   * settles and recycles the connection instead of hanging forever.
+   */
+  readonly promptInactivityTimeoutMs?: number | undefined;
+  /**
+   * Post-settle continuation (Phase 5): unsolicited `agent_message_chunk` /
+   * `tool_call` / `tool_call_update` frames (or a `session/request_permission`)
+   * arriving for the live session after `session/prompt` resolved open a
+   * continuation turn instead of being dropped.
+   */
+  readonly enablePostSettleContinuation?: boolean | undefined;
+  /**
+   * Deferred finalization (Phase 5): when `session/prompt` resolves normally
+   * while background tools still run, `endTurn` waits until they reach a
+   * terminal state (+ quiet debounce) instead of settling immediately.
+   */
+  readonly deferFinalizeForBackgroundWork?: boolean | undefined;
+  /**
+   * Safety bound (ms) for the post-settle hold: finalization happens at the
+   * latest when this much time elapsed since the hold began.
+   */
+  readonly postSettleHoldTimeoutMs?: number | undefined;
+  /**
+   * True when a `tool_call` / `tool_call_update` frame describes a background
+   * tool (detached command, daemon, subagent) that can outlive `session/prompt`.
+   */
+  readonly isBackgroundToolCall?:
+    | ((update: AcpFrameRecord) => boolean)
+    | undefined;
 }
 
 /** `_meta` key Antigravity uses for its tool-call security warnings. */
@@ -161,6 +195,51 @@ const normalizeAntigravityToolUpdate = (
   };
 };
 
+/**
+ * Antigravity background-work markers: a command carrying `WaitMsBeforeAsync`
+ * runs detached from the prompt response (the agent replies when it
+ * finishes), explicit background/daemon flags mark never-self-terminating
+ * work, and subagent launch/control titles outlive the prompt as well.
+ */
+const ANTIGRAVITY_BACKGROUND_FLAG_KEYS = [
+  "isBackground",
+  "background",
+  "runInBackground",
+  "run_in_background",
+  "IsDaemon",
+] as const;
+
+const ANTIGRAVITY_SUBAGENT_PATTERN = /subagent|send_message|manage_subagents/iu;
+
+/**
+ * Classifies Antigravity `tool_call` / `tool_call_update` frames as background
+ * work. Foreground tools (plain `kind: "execute"` commands without any
+ * background marker) are NOT matched, so they never defer finalization.
+ */
+const isAntigravityBackgroundToolCall = (update: AcpFrameRecord): boolean => {
+  const sessionUpdate = update.sessionUpdate;
+  if (sessionUpdate !== "tool_call" && sessionUpdate !== "tool_call_update") {
+    return false;
+  }
+  const rawInput = asRecord(update.rawInput);
+  if (typeof rawInput.WaitMsBeforeAsync === "number") {
+    return true;
+  }
+  for (const key of ANTIGRAVITY_BACKGROUND_FLAG_KEYS) {
+    if (rawInput[key] === true) {
+      return true;
+    }
+  }
+  const title = typeof update.title === "string" ? update.title : "";
+  const name = typeof update.name === "string" ? update.name : "";
+  const toolName = typeof update.toolName === "string" ? update.toolName : "";
+  return (
+    ANTIGRAVITY_SUBAGENT_PATTERN.test(title) ||
+    ANTIGRAVITY_SUBAGENT_PATTERN.test(name) ||
+    ANTIGRAVITY_SUBAGENT_PATTERN.test(toolName)
+  );
+};
+
 /** `vibe-acp` (Mistral Vibe): one turn at a time, `session/load` replay. */
 export const vibeDialect: AcpDialect = {
   compactionUsageIsStale: false,
@@ -179,10 +258,15 @@ export const vibeDialect: AcpDialect = {
 export const antigravityDialect: AcpDialect = {
   clientCapabilities: { elicitation: { form: {} } },
   compactionUsageIsStale: true,
+  deferFinalizeForBackgroundWork: true,
+  enablePostSettleContinuation: true,
   id: "antigravity",
   instructionsDelivery: "meta-append",
+  isBackgroundToolCall: isAntigravityBackgroundToolCall,
   label: "Antigravity",
   normalizeToolUpdate: normalizeAntigravityToolUpdate,
+  postSettleHoldTimeoutMs: 30 * 60 * 1000,
+  promptInactivityTimeoutMs: 15 * 60 * 1000,
   promptSteers: true,
   replacesPoisonedSession: (message) =>
     includesAny(message, ANTIGRAVITY_POISONED_PATTERNS),
@@ -192,17 +276,17 @@ export const antigravityDialect: AcpDialect = {
   unauthenticated: { code: -32_000, message: ANTIGRAVITY_SIGN_IN_HINT },
 };
 
-export const ACP_DIALECTS: Record<AcpHarnessId, AcpDialect> = {
+export const ACP_DIALECTS: Record<BuiltinAcpHarnessId, AcpDialect> = {
   antigravity: antigravityDialect,
   "vibe-acp": vibeDialect,
 };
 
-export const ACP_HARNESS_IDS: readonly AcpHarnessId[] = [
+export const ACP_HARNESS_IDS: readonly BuiltinAcpHarnessId[] = [
   "vibe-acp",
   "antigravity",
 ];
 
-export const isAcpHarnessId = (value: unknown): value is AcpHarnessId =>
+export const isAcpHarnessId = (value: unknown): value is BuiltinAcpHarnessId =>
   value === "vibe-acp" || value === "antigravity";
 
 /** Dialect for a harness id, falling back to `vibe-acp` for unknown ids. */

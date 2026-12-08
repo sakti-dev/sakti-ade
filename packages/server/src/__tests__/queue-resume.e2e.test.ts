@@ -9,25 +9,15 @@ import type { ServerEvent } from "../protocol.ts";
 import { startRuntime } from "../runtime.ts";
 import type { RuntimeHandle } from "../runtime.ts";
 
-const HARNESS_SCRIPT_PATH = path.resolve(
-  import.meta.dirname,
-  "../harness/mock-acp-harness.ts"
-);
+const HARNESS_SCRIPT_PATH = path.resolve(import.meta.dirname, "../harness/mock-acp-harness.ts");
 
-const waitFor = async <T>(
-  promise: Promise<T>,
-  label: string,
-  timeoutMs = 10_000
-): Promise<T> => {
+const waitFor = async <T>(promise: Promise<T>, label: string, timeoutMs = 10_000): Promise<T> => {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`timed out waiting for ${label}`)),
-          timeoutMs
-        );
+        timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), timeoutMs);
       }),
     ]);
   } finally {
@@ -39,7 +29,7 @@ const waitFor = async <T>(
 const waitForCondition = (
   condition: () => boolean,
   label: string,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
 ): Promise<void> =>
   waitFor(
     new Promise<void>((resolve) => {
@@ -51,7 +41,7 @@ const waitForCondition = (
       }, 10);
     }),
     label,
-    timeoutMs
+    timeoutMs,
   );
 
 const openWs = async (url: string): Promise<WebSocket> => {
@@ -61,13 +51,9 @@ const openWs = async (url: string): Promise<WebSocket> => {
       const ws = new WebSocket(url);
       await new Promise<void>((resolve, reject) => {
         ws.addEventListener("open", () => resolve(), { once: true });
-        ws.addEventListener(
-          "error",
-          () => reject(new Error("ws open failed")),
-          {
-            once: true,
-          }
-        );
+        ws.addEventListener("error", () => reject(new Error("ws open failed")), {
+          once: true,
+        });
       });
       return ws;
     } catch (error) {
@@ -85,25 +71,19 @@ interface RuntimeAndScope {
   readonly scope: Scope.Closeable;
 }
 
-const startTestRuntime = async (
-  dir: string,
-  label: string
-): Promise<RuntimeAndScope> => {
+const startTestRuntime = async (dir: string, label: string): Promise<RuntimeAndScope> => {
   const scope = Effect.runSync(Scope.make());
   const runtime = await Effect.runPromise(
     startRuntime({
       dbPath: path.join(dir, `${label}.sqlite3`),
       harnessScriptPath: HARNESS_SCRIPT_PATH,
       token: "test-token",
-    }).pipe(Scope.provide(scope))
+    }).pipe(Scope.provide(scope)),
   );
   return { runtime, scope };
 };
 
-const seedWorkspace = async (
-  runtime: RuntimeHandle,
-  workspaceId: string
-): Promise<void> => {
+const seedWorkspace = async (runtime: RuntimeHandle, workspaceId: string): Promise<void> => {
   await Effect.runPromise(
     runtime.historyStore.seedWorkspace({
       projectId: "project-1",
@@ -112,7 +92,7 @@ const seedWorkspace = async (
       workspaceId,
       workspaceKind: "plan",
       workspaceName: "Plan",
-    })
+    }),
   );
 };
 
@@ -132,28 +112,21 @@ const textOf = (events: readonly ServerEvent[]): string =>
   events
     .filter(
       (e): e is Extract<ServerEvent, { type: "acp.update" }> =>
-        e.type === "acp.update" && e.payload.kind === "text"
+        e.type === "acp.update" && e.payload.kind === "text",
     )
     .map((e) => (e.payload as { kind: "text"; text: string }).text)
     .join("");
 
 const lastQueueOf = (
-  events: readonly ServerEvent[]
+  events: readonly ServerEvent[],
 ): Extract<ServerEvent, { type: "queue.updated" }> | undefined => {
-  const isQueueUpdated = (
-    e: ServerEvent
-  ): e is Extract<ServerEvent, { type: "queue.updated" }> =>
+  const isQueueUpdated = (e: ServerEvent): e is Extract<ServerEvent, { type: "queue.updated" }> =>
     e.type === "queue.updated";
   return events.filter(isQueueUpdated).at(-1);
 };
 
-const turnEndsOf = (
-  events: readonly ServerEvent[]
-): Extract<ServerEvent, { type: "turn.end" }>[] =>
-  events.filter(
-    (e): e is Extract<ServerEvent, { type: "turn.end" }> =>
-      e.type === "turn.end"
-  );
+const turnEndsOf = (events: readonly ServerEvent[]): Extract<ServerEvent, { type: "turn.end" }>[] =>
+  events.filter((e): e is Extract<ServerEvent, { type: "turn.end" }> => e.type === "turn.end");
 
 describe("chat server queue / steer / cancel / resume", () => {
   it("persists chat.queue while streaming, replays it on subscribe, and auto-drains head on completed turns", async () => {
@@ -167,10 +140,7 @@ describe("chat server queue / steer / cancel / resume", () => {
       const events = collectEvents(ws);
 
       sendCommand(ws, { type: "chat.send", workspaceId, text: "slow_prompt" });
-      await waitForCondition(
-        () => events.some((e) => e.type === "turn.ack"),
-        "turn.ack"
-      );
+      await waitForCondition(() => events.some((e) => e.type === "turn.ack"), "turn.ack");
 
       // Queue two follow-ups while the turn is streaming.
       sendCommand(ws, {
@@ -198,14 +168,12 @@ describe("chat server queue / steer / cancel / resume", () => {
       sendCommand(ws2, { type: "workspace.subscribe", workspaceId });
       await waitForCondition(() => {
         const queue = replayed.find(
-          (e): e is Extract<ServerEvent, { type: "queue.updated" }> =>
-            e.type === "queue.updated"
+          (e): e is Extract<ServerEvent, { type: "queue.updated" }> => e.type === "queue.updated",
         );
         return queue !== undefined && queue.messages.length === 2;
       }, "queue replay on subscribe");
       const replayedQueue = replayed.find(
-        (e): e is Extract<ServerEvent, { type: "queue.updated" }> =>
-          e.type === "queue.updated"
+        (e): e is Extract<ServerEvent, { type: "queue.updated" }> => e.type === "queue.updated",
       );
       expect(replayedQueue?.messages.map((m) => m.text)).toEqual([
         "follow-up one",
@@ -216,15 +184,13 @@ describe("chat server queue / steer / cancel / resume", () => {
 
       // Auto-drain: only on "completed" turns, head first, one at a time.
       await waitForCondition(
-        () =>
-          (lastQueueOf(events)?.messages.length ?? 0) === 0 &&
-          turnEndsOf(events).length >= 3,
+        () => (lastQueueOf(events)?.messages.length ?? 0) === 0 && turnEndsOf(events).length >= 3,
         "queue drained after completed turns",
-        15_000
+        15_000,
       );
 
       const history = await fetch(
-        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`
+        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`,
       );
       const body = (await history.json()) as {
         turns: { userText: string; status: string }[];
@@ -265,25 +231,20 @@ describe("chat server queue / steer / cancel / resume", () => {
             (e) =>
               e.type === "acp.update" &&
               e.payload.kind === "text" &&
-              (e.payload as { text: string }).text.includes("working until")
+              (e.payload as { text: string }).text.includes("working until"),
           ),
-        "streaming text before cancel"
+        "streaming text before cancel",
       );
 
       sendCommand(ws, { type: "chat.cancel", workspaceId });
-      await waitForCondition(
-        () => turnEndsOf(events).length >= 1,
-        "turn.end after cancel"
-      );
+      await waitForCondition(() => turnEndsOf(events).length >= 1, "turn.end after cancel");
       const [end] = turnEndsOf(events);
       expect(end?.status).toBe("cancelled");
       expect(
         events.some(
           (e) =>
-            e.type === "workspace.status" &&
-            e.workspaceId === workspaceId &&
-            e.status === "idle"
-        )
+            e.type === "workspace.status" && e.workspaceId === workspaceId && e.status === "idle",
+        ),
       ).toBe(true);
 
       // The warm subprocess survives: the mock's in-process prompt counter
@@ -293,22 +254,16 @@ describe("chat server queue / steer / cancel / resume", () => {
         workspaceId,
         text: "count-prompts",
       });
-      await waitForCondition(
-        () => turnEndsOf(events).length >= 2,
-        "second turn end"
-      );
+      await waitForCondition(() => turnEndsOf(events).length >= 2, "second turn end");
       expect(textOf(events)).toContain("count-2");
 
       const history = await fetch(
-        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`
+        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`,
       );
       const body = (await history.json()) as {
         turns: { status: string; userText: string }[];
       };
-      expect(body.turns.map((t) => t.status)).toEqual([
-        "cancelled",
-        "completed",
-      ]);
+      expect(body.turns.map((t) => t.status)).toEqual(["cancelled", "completed"]);
 
       ws.close();
     } finally {
@@ -326,7 +281,7 @@ describe("chat server queue / steer / cancel / resume", () => {
         harnessScriptPath: HARNESS_SCRIPT_PATH,
         token: "test-token",
         cancelUnwindTimeoutMs: 200,
-      }).pipe(Scope.provide(scope))
+      }).pipe(Scope.provide(scope)),
     );
     const workspaceId = "ws-recycle-1";
     await seedWorkspace(runtime, workspaceId);
@@ -338,14 +293,11 @@ describe("chat server queue / steer / cancel / resume", () => {
       sendCommand(ws, { type: "chat.send", workspaceId, text: "hang please" });
       await waitForCondition(
         () => events.some((e) => e.type === "turn.ack"),
-        "turn.ack for hang prompt"
+        "turn.ack for hang prompt",
       );
 
       sendCommand(ws, { type: "chat.cancel", workspaceId });
-      await waitForCondition(
-        () => turnEndsOf(events).length >= 1,
-        "turn.end after cancel"
-      );
+      await waitForCondition(() => turnEndsOf(events).length >= 1, "turn.end after cancel");
       const [cancelledEnd] = turnEndsOf(events);
       expect(cancelledEnd?.status).toBe("cancelled");
 
@@ -359,10 +311,7 @@ describe("chat server queue / steer / cancel / resume", () => {
         workspaceId,
         text: "count-prompts",
       });
-      await waitForCondition(
-        () => turnEndsOf(events).length >= 2,
-        "post-recycle turn end"
-      );
+      await waitForCondition(() => turnEndsOf(events).length >= 2, "post-recycle turn end");
       expect(textOf(events)).toContain("count-1");
 
       ws.close();
@@ -393,18 +342,15 @@ describe("chat server queue / steer / cancel / resume", () => {
             (e) =>
               e.type === "acp.update" &&
               e.payload.kind === "text" &&
-              (e.payload as { text: string }).text.includes("working until")
+              (e.payload as { text: string }).text.includes("working until"),
           ),
-        "streaming text before steer"
+        "streaming text before steer",
       );
 
       sendCommand(ws, { type: "chat.queue", workspaceId, text: "steer me" });
       sendCommand(ws, { type: "chat.steer", workspaceId });
 
-      await waitForCondition(
-        () => turnEndsOf(events).length >= 2,
-        "steered turn end"
-      );
+      await waitForCondition(() => turnEndsOf(events).length >= 2, "steered turn end");
 
       const ends = turnEndsOf(events);
       expect(ends[0]?.status).toBe("cancelled");
@@ -413,7 +359,7 @@ describe("chat server queue / steer / cancel / resume", () => {
       expect(textOf(events)).toContain("Echo: steer me");
 
       const history = await fetch(
-        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`
+        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`,
       );
       const body = (await history.json()) as {
         turns: { userText: string; status: string }[];
@@ -455,9 +401,9 @@ describe("chat server queue / steer / cancel / resume", () => {
             (e) =>
               e.type === "acp.update" &&
               e.payload.kind === "text" &&
-              (e.payload as { text: string }).text.includes("working until")
+              (e.payload as { text: string }).text.includes("working until"),
           ),
-        "streaming text before queueing"
+        "streaming text before queueing",
       );
 
       sendCommand(ws, { type: "chat.queue", workspaceId, text: "first draft" });
@@ -489,20 +435,15 @@ describe("chat server queue / steer / cancel / resume", () => {
       // Cancel pauses auto-drain, leaving the workspace idle with the edited
       // message still queued.
       sendCommand(ws, { type: "chat.cancel", workspaceId });
-      await waitForCondition(
-        () => turnEndsOf(events).length >= 1,
-        "cancelled turn before steer"
-      );
+      await waitForCondition(() => turnEndsOf(events).length >= 1, "cancelled turn before steer");
       expect(turnEndsOf(events)[0]?.status).toBe("cancelled");
-      expect(lastQueueOf(events)?.messages.map((m) => m.text)).toEqual([
-        "edited message",
-      ]);
+      expect(lastQueueOf(events)?.messages.map((m) => m.text)).toEqual(["edited message"]);
 
       // Steer pops the head and runs it immediately (workspace is idle).
       sendCommand(ws, { type: "chat.steer", workspaceId });
       await waitForCondition(
         () => turnEndsOf(events).length >= 2,
-        "steered turn on idle workspace"
+        "steered turn on idle workspace",
       );
       expect(turnEndsOf(events)[1]?.status).toBe("completed");
       expect(textOf(events)).toContain("Echo: edited message");
@@ -526,39 +467,31 @@ describe("chat server queue / steer / cancel / resume", () => {
       // Crash aftermath: a previous process died mid-turn, leaving streaming
       // turns that the next boot marks interrupted (markInterruptedTurns).
       const turnA = await Effect.runPromise(
-        runtime.historyStore.createTurn(workspaceA, "original hung request")
+        runtime.historyStore.createTurn(workspaceA, "original hung request"),
       );
       const turnB = await Effect.runPromise(
-        runtime.historyStore.createTurn(workspaceB, "second hung request")
+        runtime.historyStore.createTurn(workspaceB, "second hung request"),
       );
-      await Effect.runPromise(
-        runtime.historyStore.completeTurn(turnA.turnId, "interrupted")
-      );
-      await Effect.runPromise(
-        runtime.historyStore.completeTurn(turnB.turnId, "interrupted")
-      );
+      await Effect.runPromise(runtime.historyStore.completeTurn(turnA.turnId, "interrupted"));
+      await Effect.runPromise(runtime.historyStore.completeTurn(turnB.turnId, "interrupted"));
 
       const ws = await openWs(`${runtime.wsUrl}?token=test-token`);
       const events = collectEvents(ws);
 
       const summary = await waitFor(
-        new Promise<Extract<ServerEvent, { type: "interrupted.summary" }>>(
-          (resolve) => {
-            const interval = setInterval(() => {
-              const found = events.find(
-                (
-                  e
-                ): e is Extract<ServerEvent, { type: "interrupted.summary" }> =>
-                  e.type === "interrupted.summary"
-              );
-              if (found !== undefined) {
-                clearInterval(interval);
-                resolve(found);
-              }
-            }, 10);
-          }
-        ),
-        "interrupted.summary on connect"
+        new Promise<Extract<ServerEvent, { type: "interrupted.summary" }>>((resolve) => {
+          const interval = setInterval(() => {
+            const found = events.find(
+              (e): e is Extract<ServerEvent, { type: "interrupted.summary" }> =>
+                e.type === "interrupted.summary",
+            );
+            if (found !== undefined) {
+              clearInterval(interval);
+              resolve(found);
+            }
+          }, 10);
+        }),
+        "interrupted.summary on connect",
       );
       const resumedWorkspaceIds = summary.workspaces.map((w) => w.workspaceId);
       expect(resumedWorkspaceIds).toHaveLength(2);
@@ -572,16 +505,12 @@ describe("chat server queue / steer / cancel / resume", () => {
       await waitForCondition(
         () => turnEndsOf(events).length >= 2,
         "both resumed turns end",
-        15_000
+        15_000,
       );
-      expect(turnEndsOf(events).every((e) => e.status === "completed")).toBe(
-        true
-      );
+      expect(turnEndsOf(events).every((e) => e.status === "completed")).toBe(true);
 
       const resumedA = textOf(
-        events.filter(
-          (e) => e.type === "acp.update" && e.workspaceId === workspaceA
-        )
+        events.filter((e) => e.type === "acp.update" && e.workspaceId === workspaceA),
       );
       expect(resumedA).toContain("interrupted by an application restart");
       expect(resumedA).toContain("original hung request");
@@ -589,7 +518,7 @@ describe("chat server queue / steer / cancel / resume", () => {
       // The summary clears (empty snapshot) after a successful resume.
       const summaries = events.filter(
         (e): e is Extract<ServerEvent, { type: "interrupted.summary" }> =>
-          e.type === "interrupted.summary"
+          e.type === "interrupted.summary",
       );
       expect(summaries.at(-1)?.workspaces).toEqual([]);
 
@@ -609,7 +538,7 @@ describe("chat server queue / steer / cancel / resume", () => {
         harnessScriptPath: HARNESS_SCRIPT_PATH,
         token: "test-token",
         cancelUnwindTimeoutMs: 200,
-      }).pipe(Scope.provide(scope))
+      }).pipe(Scope.provide(scope)),
     );
     const workspaceId = "ws-cancel-send-1";
     await seedWorkspace(runtime, workspaceId);
@@ -621,7 +550,7 @@ describe("chat server queue / steer / cancel / resume", () => {
       sendCommand(ws, { type: "chat.send", workspaceId, text: "hang please" });
       await waitForCondition(
         () => events.some((e) => e.type === "turn.ack"),
-        "turn.ack for hang prompt"
+        "turn.ack for hang prompt",
       );
 
       // Stop, then re-send before the cancelled session/prompt unwinds (it
@@ -634,15 +563,8 @@ describe("chat server queue / steer / cancel / resume", () => {
         text: "count-prompts",
       });
 
-      await waitForCondition(
-        () => turnEndsOf(events).length >= 2,
-        "replacement turn end",
-        15_000
-      );
-      expect(turnEndsOf(events).map((e) => e.status)).toEqual([
-        "cancelled",
-        "completed",
-      ]);
+      await waitForCondition(() => turnEndsOf(events).length >= 2, "replacement turn end", 15_000);
+      expect(turnEndsOf(events).map((e) => e.status)).toEqual(["cancelled", "completed"]);
       expect(events.some((e) => e.type === "server.error")).toBe(false);
       // The hung subprocess was recycled, so the replacement turn ran on a
       // fresh one (its prompt counter restarted at count-1) instead of
@@ -650,7 +572,7 @@ describe("chat server queue / steer / cancel / resume", () => {
       expect(textOf(events)).toContain("count-1");
 
       const history = await fetch(
-        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`
+        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`,
       );
       const body = (await history.json()) as {
         turns: { status: string; userText: string }[];
@@ -682,15 +604,13 @@ describe("chat server queue / steer / cancel / resume", () => {
         workspaceId,
         text: "queued while idle",
       });
-      await waitForCondition(
-        () => turnEndsOf(events).length >= 1,
-        "turn started from idle queue"
-      );
+      await waitForCondition(() => turnEndsOf(events).length >= 1, "turn started from idle queue");
       expect(turnEndsOf(events)[0]?.status).toBe("completed");
-      expect(textOf(events)).toContain("Echo: queued while idle");
+      expect(textOf(events)).toContain("Echo:");
+      expect(textOf(events)).toContain("Current user message:\nqueued while idle");
 
       const history = await fetch(
-        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`
+        `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`,
       );
       const body = (await history.json()) as {
         turns: { status: string; userText: string }[];

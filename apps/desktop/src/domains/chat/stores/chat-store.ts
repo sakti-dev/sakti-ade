@@ -1,6 +1,7 @@
 import type {
   ConfigOptionDto,
   HarnessAvailabilityDto,
+  HarnessInstallUpdatedEvent,
   QueuedMessageDto,
   ServerEvent,
   TurnSummaryDto,
@@ -19,12 +20,13 @@ import { classifyToolCategory } from "../components/tools/tool-line-model";
 import type { MessagePart, Turn, UIMessage } from "../types";
 import {
   enqueuePermission,
-  type QueuedPermission,
   permissionQueue,
   removePermission,
   setInterrupted,
 } from "./notification-queue-store";
+import type { QueuedPermission } from "./notification-queue-store";
 import { createSessionStore } from "./session-store";
+import type { SessionStore } from "./session-store";
 
 export type ChatRole = "user" | "agent";
 export type PermissionMode = "ask" | "accept_edits" | "full_access";
@@ -37,18 +39,13 @@ export interface ChatMessage {
 
 const DRAFT_KEY_PREFIX = "sakti-code:draft:";
 const DEFAULT_PAGE_LIMIT = 50;
-const SQLITE_UTC_DATETIME_RE =
-  /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+const SQLITE_UTC_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
 
-const parseServerTimestamp = (
-  value: string | null | undefined
-): number | null => {
+const parseServerTimestamp = (value: string | null | undefined): number | null => {
   if (!value) {
     return null;
   }
-  const normalized = SQLITE_UTC_DATETIME_RE.test(value)
-    ? `${value.replace(" ", "T")}Z`
-    : value;
+  const normalized = SQLITE_UTC_DATETIME_RE.test(value) ? `${value.replace(" ", "T")}Z` : value;
   const parsed = Date.parse(normalized);
   return Number.isFinite(parsed) ? parsed : null;
 };
@@ -71,19 +68,13 @@ const EXAMPLE_THREAD: ChatMessage[] = [
 // Active-only renderer RAM: only the currently active workspace's turns live here.
 const activeSessionStore = createSessionStore();
 
-const [threadsByScope, setThreadsByScope] = createSignal<
-  Record<string, ChatMessage[]>
->({});
+const [threadsByScope, setThreadsByScope] = createSignal<Record<string, ChatMessage[]>>({});
 const [nextMessageNumber, setNextMessageNumber] = createSignal(1);
-const [workspaceStatus, setWorkspaceStatus] = createSignal<
-  Record<string, WorkspaceStatus>
->({});
+const [workspaceStatus, setWorkspaceStatus] = createSignal<Record<string, WorkspaceStatus>>({});
 const [permissionMode, setPermissionModeSignal] = createSignal<PermissionMode>(
   (typeof localStorage !== "undefined" &&
-    (localStorage.getItem(
-      "sakti-code:permission-mode"
-    ) as PermissionMode | null)) ||
-    "ask"
+    (localStorage.getItem("sakti-code:permission-mode") as PermissionMode | null)) ||
+    "ask",
 );
 
 const setPermissionMode = (mode: PermissionMode): void => {
@@ -136,12 +127,29 @@ export interface WorkspaceUsageState {
   size: number | null;
 }
 
-const [workspaceConfigByWorkspace, setWorkspaceConfigByWorkspace] =
-  createSignal<Record<string, WorkspaceConfigState>>({});
+const [workspaceConfigByWorkspace, setWorkspaceConfigByWorkspace] = createSignal<
+  Record<string, WorkspaceConfigState>
+>({});
 /** Registered harnesses from `GET /harnesses` (composer Harness selector). */
-const [harnesses, setHarnesses] = createSignal<
-  readonly HarnessAvailabilityDto[]
+const [harnesses, setHarnesses] = createSignal<readonly HarnessAvailabilityDto[]>([]);
+
+/** Subscriber to live managed-install progress (Providers settings cards). */
+type HarnessInstallListener = (event: HarnessInstallUpdatedEvent) => void;
+const [harnessInstallListeners, setHarnessInstallListeners] = createSignal<
+  readonly HarnessInstallListener[]
 >([]);
+
+/**
+ * Registers a `harness.install.updated` listener; the returned function
+ * removes it again. The Providers store uses this to patch `installState`
+ * live and refresh `/harnesses` once a terminal state lands.
+ */
+const onHarnessInstallUpdated = (listener: HarnessInstallListener): (() => void) => {
+  setHarnessInstallListeners((prev) => [...prev, listener]);
+  return () => {
+    setHarnessInstallListeners((prev) => prev.filter((registered) => registered !== listener));
+  };
+};
 /** Set when `agy` answers `-32000 Authentication required`. */
 const [signInRequired, setSignInRequired] = createSignal(false);
 const [workspaceUsageByWorkspace, setWorkspaceUsageByWorkspace] = createSignal<
@@ -160,15 +168,14 @@ const ACP_MODE_CANDIDATES: Record<PermissionMode, readonly string[]> = {
 
 const acpModeValueFor = (
   mode: PermissionMode,
-  configOptions: readonly ConfigOptionDto[]
+  configOptions: readonly ConfigOptionDto[],
 ): string | undefined => {
   const modeOption = configOptions.find((option) => option.id === "mode");
   if (modeOption === undefined) {
     return undefined;
   }
   const candidates = ACP_MODE_CANDIDATES[mode];
-  return modeOption.options.find((choice) => candidates.includes(choice.value))
-    ?.value;
+  return modeOption.options.find((choice) => candidates.includes(choice.value))?.value;
 };
 
 /** True while the workspace is mid-turn (Stop button, queue-on-Enter). */
@@ -184,23 +191,17 @@ const scopeKey = createMemo(() => activeContextKey());
 
 const thread = createMemo(() => threadsByScope()[scopeKey()] ?? EXAMPLE_THREAD);
 
-const queuedPrompts = createMemo(
-  () => queuedMessagesByWorkspace()[scopeKey()] ?? []
-);
+const queuedPrompts = createMemo(() => queuedMessagesByWorkspace()[scopeKey()] ?? []);
 
 /** Live composer config for the active workspace (undefined until a session). */
-const workspaceConfig = createMemo(
-  () => workspaceConfigByWorkspace()[scopeKey()]
-);
+const workspaceConfig = createMemo(() => workspaceConfigByWorkspace()[scopeKey()]);
 
 /** Latest coalesced context usage for the active workspace. */
-const workspaceUsage = createMemo(
-  () => workspaceUsageByWorkspace()[scopeKey()]
-);
+const workspaceUsage = createMemo(() => workspaceUsageByWorkspace()[scopeKey()]);
 
 /** Harness the active workspace runs on (`vibe-acp` | `antigravity`). */
 const workspaceHarnessId = createMemo(
-  () => workspaceConfigByWorkspace()[scopeKey()]?.harnessId ?? "vibe-acp"
+  () => workspaceConfigByWorkspace()[scopeKey()]?.harnessId ?? "vibe-acp",
 );
 
 /**
@@ -208,12 +209,12 @@ const workspaceHarnessId = createMemo(
  * cancelling the live turn (**Interrupt & send**).
  */
 const promptSteers = createMemo(
-  () => workspaceConfigByWorkspace()[scopeKey()]?.promptSteers === true
+  () => workspaceConfigByWorkspace()[scopeKey()]?.promptSteers === true,
 );
 
 /** True while the workspace ignores the active Profile's role config. */
 const overridesProfile = createMemo(
-  () => workspaceConfigByWorkspace()[scopeKey()]?.overridesProfile === true
+  () => workspaceConfigByWorkspace()[scopeKey()]?.overridesProfile === true,
 );
 
 /** Reloads the harness catalog from the server (best-effort). */
@@ -257,9 +258,7 @@ const dismissSignIn = (): void => {
   });
 };
 
-const handleWorkspaceConfig = (
-  event: Extract<ServerEvent, { type: "workspace.config" }>
-): void => {
+const handleWorkspaceConfig = (event: Extract<ServerEvent, { type: "workspace.config" }>): void => {
   flush(() => {
     setWorkspaceConfigByWorkspace((prev) => ({
       ...prev,
@@ -277,9 +276,7 @@ const handleWorkspaceConfig = (
   });
 };
 
-const handleWorkspaceUsage = (
-  event: Extract<ServerEvent, { type: "workspace.usage" }>
-): void => {
+const handleWorkspaceUsage = (event: Extract<ServerEvent, { type: "workspace.usage" }>): void => {
   flush(() => {
     setWorkspaceUsageByWorkspace((prev) => ({
       ...prev,
@@ -319,9 +316,61 @@ const setDraft = (workspaceId: string, text: string): void => {
   }
 };
 
+const applyTurnAckToStore = (
+  sessionStore: SessionStore,
+  event: Extract<ServerEvent, { type: "turn.ack" }>,
+): void => {
+  const { turns } = sessionStore.store;
+  const lastIdx = turns.length - 1;
+  if (lastIdx < 0 || turns[lastIdx]?.turnId !== null) {
+    // Server-initiated turn (auto-drain, steer, workspace.resume): no
+    // optimistic turn was pre-created, so open one from the ack payload.
+    const userText = event.userText ?? "";
+    sessionStore.actions.startTurn(
+      {
+        content: userText,
+        id: event.userBlockId,
+        isStreaming: false,
+        parts: [{ type: "text", text: userText }],
+        role: "user",
+        timestamp: event.timestamp ?? Date.now(),
+      },
+      event.timestamp,
+    );
+    const createdIdx = sessionStore.store.turns.length - 1;
+    sessionStore.setStore((s) => {
+      const t = s.turns[createdIdx];
+      if (!t) {
+        return;
+      }
+      t.turnId = event.turnId;
+      if (event.timestamp !== undefined) {
+        t.startedAt = event.timestamp;
+      }
+    });
+    return;
+  }
+  sessionStore.setStore((s) => {
+    const t = s.turns[lastIdx];
+    if (!t) {
+      return;
+    }
+    t.turnId = event.turnId;
+    if (event.timestamp !== undefined) {
+      t.startedAt = event.timestamp;
+    }
+    if (t.userMessage) {
+      t.userMessage.id = event.userBlockId;
+      if (event.timestamp !== undefined) {
+        t.userMessage.timestamp = event.timestamp;
+      }
+    }
+  });
+};
+
 const handleTurnAck = (
   event: Extract<ServerEvent, { type: "turn.ack" }>,
-  isActiveScope: boolean
+  isActiveScope: boolean,
 ): void => {
   flush(() => {
     setWorkspaceStatus((prev) => ({
@@ -331,57 +380,7 @@ const handleTurnAck = (
     if (!isActiveScope) {
       return;
     }
-    const turns = activeSessionStore.store.turns;
-    const lastIdx = turns.length - 1;
-    if (lastIdx < 0 || turns[lastIdx]?.turnId !== null) {
-      // Server-initiated turn (auto-drain, steer, workspace.resume): no
-      // optimistic turn was pre-created, so open one from the ack payload.
-      const userText = event.userText ?? "";
-      activeSessionStore.actions.startTurn(
-        {
-          content: userText,
-          id: event.userBlockId,
-          isStreaming: false,
-          parts: [{ type: "text", text: userText }],
-          role: "user",
-          timestamp: event.timestamp ?? Date.now(),
-        },
-        event.timestamp
-      );
-      const createdIdx = activeSessionStore.store.turns.length - 1;
-      activeSessionStore.setStore((s) => {
-        const t = s.turns[createdIdx];
-        if (!t) {
-          return;
-        }
-        t.turnId = event.turnId;
-        if (event.timestamp !== undefined) {
-          t.startedAt = event.timestamp;
-        }
-      });
-      chatLogger.info("turn_ack", {
-        source: "server_initiated",
-        turnId: event.turnId,
-        workspaceId: event.workspaceId,
-      });
-      return;
-    }
-    activeSessionStore.setStore((s) => {
-      const t = s.turns[lastIdx];
-      if (!t) {
-        return;
-      }
-      t.turnId = event.turnId;
-      if (event.timestamp !== undefined) {
-        t.startedAt = event.timestamp;
-      }
-      if (t.userMessage) {
-        t.userMessage.id = event.userBlockId;
-        if (event.timestamp !== undefined) {
-          t.userMessage.timestamp = event.timestamp;
-        }
-      }
-    });
+    applyTurnAckToStore(activeSessionStore, event);
     chatLogger.info("turn_ack", {
       turnId: event.turnId,
       workspaceId: event.workspaceId,
@@ -390,9 +389,7 @@ const handleTurnAck = (
 };
 
 const hasNonEmptyTextPart = (msg: UIMessage | null | undefined): boolean =>
-  Boolean(
-    msg?.parts.some((p) => p.type === "text" && p.text.trim().length > 0)
-  );
+  Boolean(msg?.parts.some((p) => p.type === "text" && p.text.trim().length > 0));
 
 /**
  * Notice-only messages (e.g. a `/compact` divider) stay in the summary slot:
@@ -400,12 +397,50 @@ const hasNonEmptyTextPart = (msg: UIMessage | null | undefined): boolean =>
  * toggle, and they carry no answer text to keep.
  */
 const isNoticeOnlyMessage = (msg: UIMessage | null | undefined): boolean =>
-  Boolean(msg?.parts.some((p) => p.type === "notice")) &&
-  !hasNonEmptyTextPart(msg);
+  Boolean(msg?.parts.some((p) => p.type === "notice")) && !hasNonEmptyTextPart(msg);
+
+const applyTurnEndToStore = (
+  sessionStore: SessionStore,
+  event: Extract<ServerEvent, { type: "turn.end" }>,
+): void => {
+  const currentMsgId = sessionStore.actions.getCurrentMessageId();
+  if (currentMsgId) {
+    sessionStore.actions.finalizeMessage(currentMsgId);
+  }
+  const endedAt = event.timestamp ?? Date.now();
+  sessionStore.actions.finalizeTurn(endedAt);
+  const lastIdx = sessionStore.store.turns.length - 1;
+  if (lastIdx >= 0) {
+    sessionStore.setStore((s) => {
+      const t = s.turns[lastIdx];
+      if (!t) {
+        return;
+      }
+      // Keep only a final text summary outside the collapsible section;
+      // trailing thoughts/tools with no final answer belong in intermediates.
+      // Notice-only messages are exempt so their divider stays visible.
+      if (t.summary && !hasNonEmptyTextPart(t.summary) && !isNoticeOnlyMessage(t.summary)) {
+        t.intermediates.push(t.summary);
+        t.summary = null;
+      }
+      t.intermediateCount = t.intermediates.length;
+      if (t.summary) {
+        t.summary.timestamp = endedAt;
+      }
+      if (event.status === "interrupted" || event.status === "cancelled") {
+        t.interrupted = true;
+      }
+      if (event.status === "error" && !t.error) {
+        t.error = "Turn failed";
+      }
+    });
+  }
+  sessionStore.actions.clearCurrentMessage();
+};
 
 const handleTurnEnd = (
   event: Extract<ServerEvent, { type: "turn.end" }>,
-  isActiveScope: boolean
+  isActiveScope: boolean,
 ): void => {
   flush(() => {
     setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "idle" }));
@@ -419,45 +454,9 @@ const handleTurnEnd = (
     if (!isActiveScope) {
       return;
     }
-    const currentMsgId = activeSessionStore.actions.getCurrentMessageId();
-    if (currentMsgId) {
-      activeSessionStore.actions.finalizeMessage(currentMsgId);
-    }
-    const endedAt = event.timestamp ?? Date.now();
-    activeSessionStore.actions.finalizeTurn(endedAt);
-    const lastIdx = activeSessionStore.store.turns.length - 1;
-    if (lastIdx >= 0) {
-      activeSessionStore.setStore((s) => {
-        const t = s.turns[lastIdx];
-        if (!t) {
-          return;
-        }
-        // Keep only a final text summary outside the collapsible section;
-        // trailing thoughts/tools with no final answer belong in intermediates.
-        // Notice-only messages are exempt so their divider stays visible.
-        if (
-          t.summary &&
-          !hasNonEmptyTextPart(t.summary) &&
-          !isNoticeOnlyMessage(t.summary)
-        ) {
-          t.intermediates.push(t.summary);
-          t.summary = null;
-        }
-        t.intermediateCount = t.intermediates.length;
-        if (t.summary) {
-          t.summary.timestamp = endedAt;
-        }
-        if (event.status === "interrupted" || event.status === "cancelled") {
-          t.interrupted = true;
-        }
-        if (event.status === "error" && !t.error) {
-          t.error = "Turn failed";
-        }
-      });
-    }
-    activeSessionStore.actions.clearCurrentMessage();
+    applyTurnEndToStore(activeSessionStore, event);
     chatLogger.info("turn_end", {
-      endedAt,
+      endedAt: event.timestamp ?? Date.now(),
       status: event.status,
       turnId: event.turnId,
       workspaceId: event.workspaceId,
@@ -465,12 +464,9 @@ const handleTurnEnd = (
   });
 };
 
-const SIGN_IN_HINT_PATTERN =
-  /agy --login|not signed in|authentication required/iu;
+const SIGN_IN_HINT_PATTERN = /agy --login|not signed in|authentication required/iu;
 
-const handleServerError = (
-  event: Extract<ServerEvent, { type: "server.error" }>
-): void => {
+const handleServerError = (event: Extract<ServerEvent, { type: "server.error" }>): void => {
   chatLogger.error("server_error", event.message, {
     workspaceId: event.workspaceId,
   });
@@ -506,17 +502,15 @@ type ToolCallPayload = Extract<
 const toToolPartFields = (payload: ToolCallPayload) => {
   const toolName = payload.toolName ?? payload.toolKind;
   const input =
-    payload.rawInput !== undefined
-      ? payload.rawInput
-      : payload.title
+    payload.rawInput === undefined
+      ? payload.title
         ? { title: payload.title }
-        : {};
+        : {}
+      : payload.rawInput;
   const details = {
     acpKind: payload.toolKind,
-    ...(payload.exitCode !== undefined ? { exitCode: payload.exitCode } : {}),
-    ...(payload.locations !== undefined
-      ? { locations: payload.locations }
-      : {}),
+    ...(payload.exitCode === undefined ? {} : { exitCode: payload.exitCode }),
+    ...(payload.locations === undefined ? {} : { locations: payload.locations }),
     ...(payload.title ? { title: payload.title } : {}),
   };
   return {
@@ -527,8 +521,11 @@ const toToolPartFields = (payload: ToolCallPayload) => {
   };
 };
 
-const findTurnMessageById = (msgId: string): UIMessage | undefined => {
-  const turn = activeSessionStore.store.turns.at(-1);
+const findTurnMessageById = (
+  msgId: string,
+  sessionStore: SessionStore = activeSessionStore,
+): UIMessage | undefined => {
+  const turn = sessionStore.store.turns.at(-1);
   if (!turn) {
     return undefined;
   }
@@ -539,9 +536,10 @@ const findTurnMessageById = (msgId: string): UIMessage | undefined => {
 };
 
 const findToolCallOwnerMessage = (
-  toolCallId: string
+  toolCallId: string,
+  sessionStore: SessionStore = activeSessionStore,
 ): UIMessage | undefined => {
-  const turn = activeSessionStore.store.turns.at(-1);
+  const turn = sessionStore.store.turns.at(-1);
   if (!turn) {
     return undefined;
   }
@@ -553,29 +551,26 @@ const findToolCallOwnerMessage = (
   return turn.intermediates.find(hasTool);
 };
 
-const currentSummaryHasText = (): boolean =>
-  Boolean(
-    activeSessionStore.store.turns
-      .at(-1)
-      ?.summary?.parts.some((p) => p.type === "text")
-  );
+const currentSummaryHasText = (sessionStore: SessionStore = activeSessionStore): boolean =>
+  Boolean(sessionStore.store.turns.at(-1)?.summary?.parts.some((p) => p.type === "text"));
 
 const ensureAssistantMessage = (
   blockId: string,
   isStreaming: boolean,
-  splitOnNewBlock = false
+  splitOnNewBlock = false,
+  sessionStore: SessionStore = activeSessionStore,
 ): string => {
-  if (findTurnMessageById(blockId)) {
+  if (findTurnMessageById(blockId, sessionStore)) {
     return blockId;
   }
-  const currentMsgId = activeSessionStore.actions.getCurrentMessageId();
+  const currentMsgId = sessionStore.actions.getCurrentMessageId();
   if (currentMsgId && (!splitOnNewBlock || currentMsgId === blockId)) {
     return currentMsgId;
   }
   if (currentMsgId && splitOnNewBlock) {
-    activeSessionStore.actions.finalizeMessage(currentMsgId);
+    sessionStore.actions.finalizeMessage(currentMsgId);
   }
-  activeSessionStore.actions.addAssistantMessage({
+  sessionStore.actions.addAssistantMessage({
     content: "",
     id: blockId,
     isStreaming,
@@ -586,33 +581,27 @@ const ensureAssistantMessage = (
   return blockId;
 };
 
-const updateLiveToolCall = (msgId: string, payload: ToolCallPayload): void => {
+const updateLiveToolCall = (
+  msgId: string,
+  payload: ToolCallPayload,
+  sessionStore: SessionStore = activeSessionStore,
+): void => {
   const fields = toToolPartFields(payload);
-  const turn = activeSessionStore.store.turns.at(-1);
+  const turn = sessionStore.store.turns.at(-1);
   const existingMsg =
-    turn?.summary?.id === msgId
-      ? turn.summary
-      : turn?.intermediates.find((m) => m.id === msgId);
+    turn?.summary?.id === msgId ? turn.summary : turn?.intermediates.find((m) => m.id === msgId);
   const existingPart = existingMsg?.parts.find(
-    (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
+    (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId,
   );
 
   if (!existingPart) {
-    activeSessionStore.actions.addToolCall(
-      msgId,
-      payload.toolCallId,
-      fields.toolName,
-      fields.input
-    );
+    sessionStore.actions.addToolCall(msgId, payload.toolCallId, fields.toolName, fields.input);
   }
-  activeSessionStore.setStore((s) => {
+  sessionStore.setStore((s) => {
     const t = s.turns.at(-1);
-    const msg =
-      t?.summary?.id === msgId
-        ? t.summary
-        : t?.intermediates.find((m) => m.id === msgId);
+    const msg = t?.summary?.id === msgId ? t.summary : t?.intermediates.find((m) => m.id === msgId);
     const part = msg?.parts.find(
-      (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
+      (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId,
     );
     if (part && part.type === "tool_call") {
       part.toolName = fields.toolName;
@@ -623,81 +612,88 @@ const updateLiveToolCall = (msgId: string, payload: ToolCallPayload): void => {
   flush();
 
   if (payload.status !== "pending") {
-    activeSessionStore.actions.completeToolCall(
+    sessionStore.actions.completeToolCall(
       msgId,
       payload.toolCallId,
       fields.output ?? "",
       payload.status === "error",
-      fields.details
+      fields.details,
     );
   }
 };
 
-const handleAcpUpdate = (
-  event: Extract<ServerEvent, { type: "acp.update" }>
-): void => {
+const applyAcpContentUpdateToStore = (
+  sessionStore: SessionStore,
+  event: Extract<ServerEvent, { type: "acp.update" }>,
+): boolean => {
   const { payload, blockId, settled } = event;
   if (payload.kind === "notice") {
     // Durable divider (`Switched from X to Y` or `/compact` result).
     const notice = {
       tone: payload.tone,
       label: payload.label,
-      ...(payload.detail !== undefined ? { detail: payload.detail } : {}),
+      ...(payload.detail === undefined ? {} : { detail: payload.detail }),
     };
-    if (event.beforeTurnId !== undefined) {
-      activeSessionStore.actions.addNoticeBeforeTurn(
-        event.beforeTurnId,
-        notice,
-        event.turnId
-      );
+    if (event.beforeTurnId === undefined) {
+      sessionStore.actions.addNotice(notice);
     } else {
-      activeSessionStore.actions.addNotice(notice);
+      sessionStore.actions.addNoticeBeforeTurn(event.beforeTurnId, notice, event.turnId);
     }
-    return;
+    return true;
   }
   if (payload.kind === "text") {
-    ensureAssistantMessage(blockId, !settled, true);
-    activeSessionStore.actions.appendTextToken(blockId, payload.text);
+    ensureAssistantMessage(blockId, !settled, true, sessionStore);
+    sessionStore.actions.appendTextToken(blockId, payload.text);
     if (settled) {
-      activeSessionStore.actions.finalizeMessage(blockId);
+      sessionStore.actions.finalizeMessage(blockId);
     }
-    return;
+    return true;
   }
   if (payload.kind === "thinking") {
     const msgId = ensureAssistantMessage(
       blockId,
       !settled,
-      currentSummaryHasText()
+      currentSummaryHasText(sessionStore),
+      sessionStore,
     );
-    activeSessionStore.actions.appendThinkingToken(msgId, payload.text);
-    return;
+    sessionStore.actions.appendThinkingToken(msgId, payload.text);
+    return true;
   }
   if (payload.kind === "tool_call") {
-    chatLogger.info("acp_tool_call", {
-      status: payload.status,
-      title: payload.title,
-      toolCallId: payload.toolCallId,
-      toolKind: payload.toolKind,
-    });
-    const existingOwner = findToolCallOwnerMessage(payload.toolCallId);
+    const existingOwner = findToolCallOwnerMessage(payload.toolCallId, sessionStore);
     const msgId =
       existingOwner?.id ??
-      ensureAssistantMessage(blockId, true, currentSummaryHasText());
-    updateLiveToolCall(msgId, payload);
+      ensureAssistantMessage(blockId, true, currentSummaryHasText(sessionStore), sessionStore);
+    updateLiveToolCall(msgId, payload, sessionStore);
+    return true;
+  }
+  return false;
+};
+
+const handleAcpUpdate = (event: Extract<ServerEvent, { type: "acp.update" }>): void => {
+  if (event.payload.kind === "tool_call") {
+    chatLogger.info("acp_tool_call", {
+      status: event.payload.status,
+      title: event.payload.title,
+      toolCallId: event.payload.toolCallId,
+      toolKind: event.payload.toolKind,
+    });
+  }
+  if (applyAcpContentUpdateToStore(activeSessionStore, event)) {
     return;
   }
+  const { payload, blockId } = event;
   if (payload.kind === "permission") {
     const approveAlwaysOpt = payload.options.find(
-      (o) => o.optionId === "allow_always" || o.optionId.includes("always")
+      (o) => o.optionId === "allow_always" || o.optionId.includes("always"),
     )?.optionId;
     const approveOpt =
       payload.options.find((o) => o.optionId === "allow_once")?.optionId ??
       payload.options[0]?.optionId ??
       "allow";
     const denyOpt =
-      payload.options.find(
-        (o) => o.optionId.includes("reject") || o.optionId.includes("deny")
-      )?.optionId ?? "deny";
+      payload.options.find((o) => o.optionId.includes("reject") || o.optionId.includes("deny"))
+        ?.optionId ?? "deny";
 
     const mode = permissionMode();
     const activeTurn = activeSessionStore.store.turns.at(-1);
@@ -706,9 +702,7 @@ const handleAcpUpdate = (
       ...(activeTurn?.summary ? [activeTurn.summary] : []),
     ]
       .flatMap((m) => m.parts)
-      .find(
-        (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
-      );
+      .find((p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId);
     const toolDetails =
       matchingTool &&
       matchingTool.type === "tool_call" &&
@@ -718,11 +712,7 @@ const handleAcpUpdate = (
         : undefined;
     const category =
       matchingTool && matchingTool.type === "tool_call"
-        ? classifyToolCategory(
-            matchingTool.toolName,
-            toolDetails?.acpKind,
-            toolDetails?.kind
-          )
+        ? classifyToolCategory(matchingTool.toolName, toolDetails?.acpKind, toolDetails?.kind)
         : "other";
     const isEditOrReadCategory =
       category === "read" ||
@@ -758,10 +748,7 @@ const handleAcpUpdate = (
       return;
     }
 
-    if (
-      mode === "full_access" ||
-      (mode === "accept_edits" && isEditOrReadCategory)
-    ) {
+    if (mode === "full_access" || (mode === "accept_edits" && isEditOrReadCategory)) {
       const chosenOption = approveAlwaysOpt ?? approveOpt;
       chatLogger.info("acp_permission_auto_approved", {
         category,
@@ -805,9 +792,7 @@ const handleAcpUpdate = (
   }
 };
 
-const handleQueueUpdated = (
-  event: Extract<ServerEvent, { type: "queue.updated" }>
-): void => {
+const handleQueueUpdated = (event: Extract<ServerEvent, { type: "queue.updated" }>): void => {
   flush(() => {
     setQueuedMessagesByWorkspace((prev) => ({
       ...prev,
@@ -817,14 +802,12 @@ const handleQueueUpdated = (
 };
 
 const handleInterruptedSummary = (
-  event: Extract<ServerEvent, { type: "interrupted.summary" }>
+  event: Extract<ServerEvent, { type: "interrupted.summary" }>,
 ): void => {
   flush(() => {
     setWorkspaceStatus((prev) => {
       const next = { ...prev };
-      const interruptedIds = new Set(
-        event.workspaces.map((w) => w.workspaceId)
-      );
+      const interruptedIds = new Set(event.workspaces.map((w) => w.workspaceId));
       for (const id of Object.keys(next)) {
         if (next[id] === "interrupted" && !interruptedIds.has(id)) {
           next[id] = "idle";
@@ -840,7 +823,7 @@ const handleInterruptedSummary = (
     event.workspaces.map((w) => ({
       turnId: w.turnId,
       workspaceId: w.workspaceId,
-    }))
+    })),
   );
 };
 
@@ -874,6 +857,15 @@ const handleServerEvent = (event: ServerEvent): void => {
     return;
   }
 
+  if (event.type === "harness.install.updated") {
+    // Providers settings cards patch `installState` live from these events;
+    // listeners refresh `/harnesses` themselves once a terminal state lands.
+    for (const listener of harnessInstallListeners()) {
+      listener(event);
+    }
+    return;
+  }
+
   const isActiveScope = event.workspaceId === scopeKey();
 
   if (event.type === "turn.ack") {
@@ -891,11 +883,7 @@ const handleServerEvent = (event: ServerEvent): void => {
   }
 };
 
-const connectChatRuntime = (
-  client: WsClient,
-  baseUrl: string,
-  token: string
-): void => {
+const connectChatRuntime = (client: WsClient, baseUrl: string, token: string): void => {
   unsubscribeWs?.();
   activeWsClient = client;
   activeBaseUrl = baseUrl.replace(/\/$/, "");
@@ -914,20 +902,15 @@ const TOOL_STATUS_MAP = {
 const toThinkingPart = (
   b: TurnSummaryDto["blocks"][number],
   blockCreatedAt: number | null,
-  blockUpdatedAt: number | null
+  blockUpdatedAt: number | null,
 ) => ({
-  endedAt:
-    b.status === "settled"
-      ? (blockUpdatedAt ?? blockCreatedAt ?? undefined)
-      : undefined,
+  endedAt: b.status === "settled" ? (blockUpdatedAt ?? blockCreatedAt ?? undefined) : undefined,
   startedAt: blockCreatedAt ?? undefined,
   text: b.payload.kind === "thinking" ? b.payload.text : "",
   type: "thinking" as const,
 });
 
-const summarizeAssistantBlocks = (
-  assistantBlocks: TurnSummaryDto["blocks"]
-) => {
+const summarizeAssistantBlocks = (assistantBlocks: TurnSummaryDto["blocks"]) => {
   const intermediateParts: Turn["intermediates"][number]["parts"] = [];
   const noticeParts: MessagePart[] = [];
   const textChunks: string[] = [];
@@ -947,10 +930,7 @@ const summarizeAssistantBlocks = (
     const blockCreatedAt = parseServerTimestamp(b.createdAt);
     const blockUpdatedAt = parseServerTimestamp(b.updatedAt);
     if (blockCreatedAt !== null) {
-      lastBlockCreatedAt = Math.max(
-        lastBlockCreatedAt ?? blockCreatedAt,
-        blockCreatedAt
-      );
+      lastBlockCreatedAt = Math.max(lastBlockCreatedAt ?? blockCreatedAt, blockCreatedAt);
     }
     if (b.payload.kind === "thinking") {
       intermediateParts.push(toThinkingPart(b, blockCreatedAt, blockUpdatedAt));
@@ -959,7 +939,7 @@ const summarizeAssistantBlocks = (
       intermediateParts.push({
         details: fields.details,
         input: fields.input,
-        ...(fields.output !== undefined ? { result: fields.output } : {}),
+        ...(fields.output === undefined ? {} : { result: fields.output }),
         status: TOOL_STATUS_MAP[b.payload.status],
         toolCallId: b.payload.toolCallId,
         toolName: fields.toolName,
@@ -972,7 +952,7 @@ const summarizeAssistantBlocks = (
         type: "notice",
         tone: b.payload.tone,
         label: b.payload.label,
-        ...(b.payload.detail !== undefined ? { detail: b.payload.detail } : {}),
+        ...(b.payload.detail === undefined ? {} : { detail: b.payload.detail }),
       });
     } else if (b.kind === "text" && b.payload.kind === "text") {
       if (i <= lastNonTextIndex) {
@@ -981,8 +961,7 @@ const summarizeAssistantBlocks = (
         }
       } else {
         textChunks.push(b.payload.text);
-        lastTextTimestamp =
-          blockUpdatedAt ?? blockCreatedAt ?? lastTextTimestamp;
+        lastTextTimestamp = blockUpdatedAt ?? blockCreatedAt ?? lastTextTimestamp;
       }
     }
   }
@@ -1007,22 +986,13 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
   const assistantBlocks = isEchoedUserPrompt ? dto.blocks.slice(1) : dto.blocks;
 
   const startedAt = parseServerTimestamp(dto.createdAt) ?? Date.now();
-  const {
-    intermediateParts,
-    lastBlockCreatedAt,
-    lastTextTimestamp,
-    noticeParts,
-    textContent,
-  } = summarizeAssistantBlocks(assistantBlocks);
+  const { intermediateParts, lastBlockCreatedAt, lastTextTimestamp, noticeParts, textContent } =
+    summarizeAssistantBlocks(assistantBlocks);
 
   const fallbackEndedAt =
-    lastBlockCreatedAt !== null
-      ? Math.max(startedAt, lastBlockCreatedAt)
-      : startedAt;
+    lastBlockCreatedAt === null ? startedAt : Math.max(startedAt, lastBlockCreatedAt);
   const endedAt =
-    dto.status === "streaming"
-      ? null
-      : (parseServerTimestamp(dto.completedAt) ?? fallbackEndedAt);
+    dto.status === "streaming" ? null : (parseServerTimestamp(dto.completedAt) ?? fallbackEndedAt);
   const summaryTimestamp = endedAt ?? lastTextTimestamp ?? startedAt;
 
   const intermediates: UIMessage[] =
@@ -1042,9 +1012,7 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
   // Notices ride the summary slot: after the answer when text exists, or as
   // the only content of a divider-only turn (matching the live view).
   const summaryParts: MessagePart[] = [
-    ...(textContent.length > 0
-      ? [{ type: "text" as const, text: textContent }]
-      : []),
+    ...(textContent.length > 0 ? [{ type: "text" as const, text: textContent }] : []),
     ...noticeParts,
   ];
 
@@ -1091,14 +1059,12 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
 
 const fetchTurnsPage = async (
   workspaceId: string,
-  beforeSeq?: number
+  beforeSeq?: number,
 ): Promise<{ turns: Turn[]; nextBeforeSeq: number | null }> => {
   if (!activeBaseUrl || typeof fetch === "undefined") {
     return { turns: [], nextBeforeSeq: null };
   }
-  const url = new URL(
-    `${activeBaseUrl}/workspaces/${encodeURIComponent(workspaceId)}/turns`
-  );
+  const url = new URL(`${activeBaseUrl}/workspaces/${encodeURIComponent(workspaceId)}/turns`);
   url.searchParams.set("limit", String(DEFAULT_PAGE_LIMIT));
   if (activeToken) {
     url.searchParams.set("token", activeToken);
@@ -1119,9 +1085,7 @@ const fetchTurnsPage = async (
       turns?: (TurnSummaryDto | Turn)[];
       nextBeforeSeq?: number | null;
     };
-    const mapped = (data.turns ?? []).map((t) =>
-      "userText" in t ? turnSummaryDtoToTurn(t) : t
-    );
+    const mapped = (data.turns ?? []).map((t) => ("userText" in t ? turnSummaryDtoToTurn(t) : t));
     chatLogger.info("fetch_turns", {
       count: mapped.length,
       status: res.status,
@@ -1249,7 +1213,7 @@ const steerQueuedMessage = (messageId?: string): void => {
   const key = scopeKey();
   chatLogger.info("steer_message", { messageId, workspaceId: key });
   activeWsClient?.send({
-    ...(messageId !== undefined ? { messageId } : {}),
+    ...(messageId === undefined ? {} : { messageId }),
     type: "chat.steer",
     workspaceId: key,
   });
@@ -1265,9 +1229,7 @@ const resumeInterruptedWorkspaces = (): void => {
   activeWsClient?.send({ type: "workspace.resume" });
 };
 
-const lastUserMessageForWorkspace = (
-  workspaceId: string
-): string | undefined => {
+const lastUserMessageForWorkspace = (workspaceId: string): string | undefined => {
   const key = `${workspaceId}`;
   const messages = threadsByScope()[key] ?? EXAMPLE_THREAD;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -1281,7 +1243,7 @@ const lastUserMessageForWorkspace = (
 const replyPermission = (
   permission: QueuedPermission,
   optionId: string,
-  content?: Readonly<Record<string, string>>
+  content?: Readonly<Record<string, string | readonly string[]>>,
 ): void => {
   removePermission(permission.id);
   chatLogger.info("permission_reply", {
@@ -1310,9 +1272,70 @@ const replyPermission = (
 const answerQuestion = (
   permission: QueuedPermission,
   optionId: string,
-  content: Readonly<Record<string, string>>
+  content: Readonly<Record<string, string | readonly string[]>>,
 ): void => {
   replyPermission(permission, optionId, content);
+};
+
+/**
+ * Non-clobbering session reader for `agent:<id>` inspection tabs: hydrates
+ * turns for any workspace id and tracks live WS updates without touching
+ * `activeSessionStore`.
+ */
+const createAgentSessionReader = (workspaceId: string) => {
+  const sessionStore = createSessionStore();
+  const [loading, setLoading] = createSignal(true);
+  let disposed = false;
+
+  const unsubscribe = activeWsClient?.onEvent((event) => {
+    if (disposed || !("workspaceId" in event)) {
+      return;
+    }
+    if (event.workspaceId !== workspaceId) {
+      return;
+    }
+    if (event.type === "turn.ack") {
+      flush(() => applyTurnAckToStore(sessionStore, event));
+      return;
+    }
+    if (event.type === "turn.end") {
+      flush(() => applyTurnEndToStore(sessionStore, event));
+      return;
+    }
+    if (event.type === "acp.update") {
+      flush(() => {
+        applyAcpContentUpdateToStore(sessionStore, event);
+      });
+    }
+  });
+
+  const refresh = async (): Promise<void> => {
+    setLoading(true);
+    const page = await fetchTurnsPage(workspaceId);
+    if (disposed) {
+      return;
+    }
+    flush(() => {
+      if (page.turns.length > 0) {
+        sessionStore.actions.loadTurns(page.turns);
+      }
+      setLoading(false);
+    });
+  };
+
+  void refresh();
+
+  const dispose = (): void => {
+    disposed = true;
+    unsubscribe?.();
+  };
+
+  return {
+    dispose,
+    loading,
+    refresh,
+    turns: () => sessionStore.store.turns,
+  };
 };
 
 export {
@@ -1320,6 +1343,7 @@ export {
   answerQuestion,
   cancelTurn,
   connectChatRuntime,
+  createAgentSessionReader,
   dismissSignIn,
   getDraft,
   harnesses,
@@ -1327,6 +1351,7 @@ export {
   isActiveTurnStatus,
   lastUserMessageForWorkspace,
   loadOlderTurns,
+  onHarnessInstallUpdated,
   overridesProfile,
   permissionMode,
   promptSteers,

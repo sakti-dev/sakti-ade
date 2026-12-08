@@ -4,11 +4,9 @@
  * side only serves paginated history reads.
  */
 
-export type WorkspaceStatus =
-  | "idle"
-  | "streaming"
-  | "interrupted"
-  | "needs_approval";
+import type { TaskEdgeInput, TaskSpecInput } from "./orchestration/dag-graph.ts";
+
+export type WorkspaceStatus = "idle" | "streaming" | "interrupted" | "needs_approval";
 
 export interface ChatSendCommand {
   readonly type: "chat.send";
@@ -102,7 +100,7 @@ export interface WorkspaceResetToProfileCommand {
 export interface QuestionFieldDto {
   readonly name: string;
   readonly label: string;
-  readonly type: "text" | "choice";
+  readonly type: "text" | "choice" | "multi_select";
   readonly options?: readonly {
     readonly value: string;
     readonly label: string;
@@ -125,14 +123,20 @@ export interface PermissionReplyCommand {
   readonly permissionId: string;
   readonly optionId: string;
   /** Answers for an `elicitation` question card, keyed by field name. */
-  readonly content?: Readonly<Record<string, string>>;
+  readonly content?: Readonly<Record<string, string | readonly string[]>>;
 }
+
+/** Build execution mode selected at the Approve to Build gate. */
+export type BuildExecutionMode = "seq" | "dag" | "max";
 
 /** Mission lifecycle action triggered from the desktop UI. */
 export type MissionAction =
+  | "approve_mission"
+  | "dismiss_mission"
   | "approve_build"
   | "complete_merge"
   | "mark_done"
+  | "start_onboarding"
   | "archive";
 
 /**
@@ -143,6 +147,8 @@ export interface MissionActionCommand {
   readonly type: "mission.action";
   readonly workspaceId: string;
   readonly action: MissionAction;
+  readonly mode?: BuildExecutionMode;
+  readonly baseBranch?: string;
 }
 
 export type ClientCommand =
@@ -363,6 +369,63 @@ export interface WorkspaceConfigEvent {
   readonly overridesProfile: boolean;
 }
 
+export type HarnessSource = "builtin" | "registry" | "custom";
+export type HarnessActiveSource = "override" | "path" | "managed";
+export type HarnessInstallState =
+  | "not_applicable"
+  | "not_installed"
+  | "installing"
+  | "installed"
+  | "failed";
+
+export interface HarnessSkippedCandidateDto {
+  readonly path: string;
+  readonly reason: string;
+  readonly blocked?: boolean | undefined;
+}
+
+export interface AcpRegistryAgentDto {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+  readonly distribution: "binary" | "npx" | "uvx";
+  readonly verified: boolean;
+  readonly registered: boolean;
+  readonly installState: HarnessInstallState;
+  readonly icon?: string | null | undefined;
+  readonly website?: string | null | undefined;
+  readonly repository?: string | null | undefined;
+}
+
+export interface RegisterHarnessInput {
+  readonly source: "registry" | "custom";
+  readonly id?: string | undefined;
+  readonly registryAgentId?: string | undefined;
+  readonly label?: string | undefined;
+  readonly command?: string | undefined;
+  readonly args?: readonly string[] | undefined;
+  readonly dialectId?: string | undefined;
+}
+
+export interface HarnessVerifyResultDto {
+  readonly harnessId: string;
+  readonly ok: boolean;
+  readonly activeSource: HarnessActiveSource | null;
+  readonly binaryPath: string | null;
+  readonly detectedVersion: string | null;
+  readonly reason?: string | undefined;
+  readonly skippedCandidates: readonly HarnessSkippedCandidateDto[];
+}
+
+export interface HarnessInstallUpdatedEvent {
+  readonly type: "harness.install.updated";
+  readonly harnessId: string;
+  readonly installState: HarnessInstallState;
+  readonly managedVersion?: string | null | undefined;
+  readonly error?: string | undefined;
+}
+
 /** One registered ACP harness plus its live availability/auth state. */
 export interface HarnessAvailabilityDto {
   readonly id: string;
@@ -383,6 +446,16 @@ export interface HarnessAvailabilityDto {
   readonly configOptions: readonly ConfigOptionDto[];
   /** User binary override persisted in `harness_settings.binary_path`. */
   readonly binaryPathOverride?: string | null;
+  readonly source?: HarnessSource | undefined;
+  readonly verified?: boolean | undefined;
+  readonly installable?: boolean | undefined;
+  readonly installState?: HarnessInstallState | undefined;
+  readonly activeSource?: HarnessActiveSource | null | undefined;
+  readonly detectedVersion?: string | null | undefined;
+  readonly managedVersion?: string | null | undefined;
+  readonly managedBinaryPath?: string | null | undefined;
+  readonly installError?: string | null | undefined;
+  readonly skippedCandidates?: readonly HarnessSkippedCandidateDto[] | undefined;
 }
 
 /** Coalesced ACP `usage_update`: `null` means unknown (never a 0 reset). */
@@ -425,6 +498,58 @@ export interface InterruptedSummaryEvent {
   readonly workspaces: readonly InterruptedWorkspaceDto[];
 }
 
+export type OrchestratorNodeRole = "leader" | "worker" | "wire" | "verify";
+export type OrchestratorNodeStatus = "waiting" | "active" | "done" | "failed" | "parked";
+export type OrchestratorNodeHealth = "healthy" | "asking" | "struggling";
+export type OrchestratorEdgeState = "waiting" | "active" | "active-amber" | "steering" | "done";
+
+/** Progress of one ordered Work Slice **Todo** step. */
+export type TaskTodoStatus = "pending" | "in_progress" | "completed";
+
+/** One **Todo** of a Work Slice, as persisted and rendered on its node. */
+export interface TaskTodoItemDto {
+  readonly content: string;
+  readonly status: TaskTodoStatus;
+}
+
+export interface OrchestratorNodeDto {
+  readonly id: string;
+  readonly role: OrchestratorNodeRole;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly status: OrchestratorNodeStatus;
+  readonly branch: string | null;
+  readonly detail: string | null;
+  readonly workerWorkspaceId?: string;
+  readonly missionStep?: "specify" | "build" | "review";
+  readonly health?: OrchestratorNodeHealth;
+  readonly attemptNumber?: number;
+  readonly lastAlert?: string;
+  /** Ordered **Todos** of this Work Slice; omitted when the slice has none. */
+  readonly todos?: readonly TaskTodoItemDto[];
+}
+
+export interface OrchestratorEdgeDto {
+  readonly from: string;
+  readonly to: string;
+  readonly state: OrchestratorEdgeState;
+}
+
+/** Shared Orchestrator DAG snapshot consumed by Phase 1 (`seq`) and Phase 2 (`dag` / `max`). */
+export interface MissionOrchestrationSnapshotDto {
+  readonly workspaceId: string;
+  readonly mode: BuildExecutionMode;
+  readonly phase: "specify" | "workers" | "wiring" | "verify" | "done";
+  readonly nodes: readonly OrchestratorNodeDto[];
+  readonly edges: readonly OrchestratorEdgeDto[];
+}
+
+export interface MissionOrchestrationUpdatedEvent {
+  readonly type: "mission.orchestration.updated";
+  readonly workspaceId: string;
+  readonly snapshot: MissionOrchestrationSnapshotDto;
+}
+
 export type ServerEvent =
   | TurnAckEvent
   | AcpUpdateEvent
@@ -438,18 +563,15 @@ export type ServerEvent =
   | WorkspaceConfigEvent
   | WorkspaceUsageEvent
   | ProjectsChangedEvent
+  | MissionOrchestrationUpdatedEvent
   | ScriptOutputEvent
-  | ScriptStatusEvent;
+  | ScriptStatusEvent
+  | HarnessInstallUpdatedEvent;
 
 export interface TurnSummaryDto {
   readonly id: string;
   readonly seq: number;
-  readonly status:
-    | "streaming"
-    | "completed"
-    | "interrupted"
-    | "cancelled"
-    | "error";
+  readonly status: "streaming" | "completed" | "interrupted" | "cancelled" | "error";
   readonly userText: string;
   readonly createdAt: string;
   readonly completedAt: string | null;
@@ -467,20 +589,55 @@ export interface BlockDto {
 }
 
 /**
- * Mission lifecycle phase. `specify` covers Todo + the **Approve to Build**
- * gate, `build`/`review` are In Progress, and `done` covers Done/Archived.
+ * Mission lifecycle phase. `onboarding` is the standalone workspace-setup
+ * Mission, `specify` covers Todo + the **Approve to Build** gate,
+ * `build`/`review` are In Progress, and `done` covers Done/Archived.
  */
-export type MissionPhase = "specify" | "build" | "review" | "done";
+export type MissionPhase = "onboarding" | "specify" | "build" | "review" | "done";
+
+/**
+ * Scope/execution workflow for a Mission (`full` spec, `hotfix` fast path, or
+ * the standalone `onboarding` workspace-setup run).
+ */
+export type MissionWorkflow = "full" | "hotfix" | "onboarding";
+
+/**
+ * Persisted **Approve Mission** gate staged on the project's Plan workspace
+ * until the user confirms worktree allocation and starts `specify`.
+ */
+export interface ApproveMissionGateDto {
+  readonly kind: "approve_mission";
+  readonly name: string;
+  readonly goal: string;
+  readonly workflow?: MissionWorkflow;
+  readonly branchPreview: string;
+  readonly baseBranch: string;
+  readonly harnessId: string | null;
+  readonly requestedAt: string;
+}
 
 /**
  * Persisted **Approve to Build** gate: the Mission paused after its `specify`
- * turn until the user approves the plan in chat.
+ * turn until the user approves the plan in chat or `Plan.md`.
  */
-export interface MissionApprovalDto {
+export interface ApproveBuildGateDto {
   readonly kind: "approve_build";
   readonly specSummary: string;
+  readonly shortSummary?: string;
   readonly branchName: string | null;
   readonly requestedAt: string;
+  readonly recommendedMode?: BuildExecutionMode;
+  readonly taskCount?: number;
+  /** Validated task DAG `transition_mission({ to: "build" })` planned. */
+  readonly tasks?: readonly TaskSpecInput[];
+  readonly edges?: readonly TaskEdgeInput[];
+}
+
+export type MissionApprovalDto = ApproveMissionGateDto | ApproveBuildGateDto;
+
+export interface WorkspaceBranchesDto {
+  readonly branches: readonly string[];
+  readonly currentBranch: string | null;
 }
 
 /** Structured merge failure surfaced to the desktop (`in_review` recovery). */
@@ -527,16 +684,23 @@ export interface ProjectDto {
   readonly updatedAt: string | null;
 }
 
+/**
+ * Workspace classification: the pinned Plan of a project, a Mission worktree,
+ * or a Mission-scoped `worker` worktree owned by one orchestration task.
+ */
+export type WorkspaceKind = "plan" | "mission" | "worker";
+
 /** Persisted workspace row (`workspaces` table), served over HTTP. */
 export interface WorkspaceRowDto {
   readonly id: string;
   readonly projectId: string;
-  readonly kind: "plan" | "mission";
+  readonly kind: WorkspaceKind;
   readonly name: string;
   readonly status: "todo" | "in_progress" | "in_review" | "done" | "archived";
   readonly branch: string | null;
   readonly worktreePath: string | null;
   readonly phase: MissionPhase;
+  readonly workflow?: MissionWorkflow;
   readonly baseBranch: string | null;
   readonly goal: string | null;
   readonly specSummary: string | null;
@@ -549,6 +713,18 @@ export interface WorkspaceRowDto {
 export type ProjectWithWorkspacesDto = ProjectDto & {
   readonly workspaces: readonly WorkspaceRowDto[];
 };
+
+/** One Markdown spec/ticket file discovered inside `.agents/missions/<slug>/`. */
+export interface MissionSpecFileDto {
+  readonly path: string;
+  readonly content: string;
+}
+
+/** Response from `GET /workspaces/:id/spec-files`. */
+export interface WorkspaceSpecFilesDto {
+  readonly dir: string;
+  readonly files: readonly MissionSpecFileDto[];
+}
 
 /**
  * One role slot of a **Profile**: the harness it runs on plus the model and
@@ -597,7 +773,7 @@ export interface HarnessSettingsDto {
   readonly updatedAt: string | null;
 }
 
-/** One named entry declared in a workspace's `.sakti/scripts.json`. */
+/** One named entry declared in a workspace's `.agents/scripts.json`. */
 export interface ScriptLaunchDto {
   readonly name: string;
   readonly command: string;
@@ -626,7 +802,7 @@ export interface WorkspaceScriptsDto {
 export interface OnboardingStatusDto {
   readonly hasGitCommit: boolean;
   readonly hasAgentsMd: boolean;
-  readonly hasSaktiDir: boolean;
+  readonly hasAgentsScripts: boolean;
   readonly scripts: readonly ScriptLaunchDto[];
 }
 
@@ -797,7 +973,7 @@ export interface WorkspaceContextUsageDto {
 export interface WorkspaceContextDto {
   readonly workspaceId: string;
   readonly name: string;
-  readonly kind: "plan" | "mission";
+  readonly kind: WorkspaceKind;
   /** Absolute workspace root (Mission worktree or project folder). */
   readonly root: string;
   readonly system: readonly WorkspaceContextItemDto[];
@@ -812,7 +988,7 @@ export const isClientCommand = (value: unknown): value is ClientCommand => {
   if (typeof value !== "object" || value === null || !("type" in value)) {
     return false;
   }
-  const type = (value as { type: unknown }).type;
+  const { type } = value as { type: unknown };
   return (
     type === "chat.send" ||
     type === "chat.cancel" ||

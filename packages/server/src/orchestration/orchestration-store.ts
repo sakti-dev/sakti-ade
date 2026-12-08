@@ -1,0 +1,742 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+
+import type { Db } from "../db/db.ts";
+import {
+  orchestrationArtifacts,
+  orchestrationAttempts,
+  orchestrationMessages,
+  orchestrationMutationReceipts,
+  orchestrationRuns,
+  orchestrationTaskEdges,
+  orchestrationTasks,
+} from "../db/schema.ts";
+import type { TaskTodoItemDto } from "../protocol.ts";
+
+/**
+ * SQLite-backed Phase 2 orchestration state: runs, task DAGs, worker attempts,
+ * result artifacts, worker <-> leader messages, and the idempotency ledger.
+ *
+ * Every mutation runs inside one `BEGIN`/`COMMIT` on the shared connection, so
+ * a scheduler crash can never leave a task `completed` without its artifact or
+ * a dependency promoted before all of its upstream tasks finished.
+ */
+
+/** The Drizzle handle plus the raw connection explicit transactions need. */
+export interface OrchestrationDb {
+  readonly db: Db;
+  readonly sqlite: DatabaseSync;
+}
+
+export type OrchestrationRunRow = typeof orchestrationRuns.$inferSelect;
+export type OrchestrationTaskRow = typeof orchestrationTasks.$inferSelect;
+export type OrchestrationEdgeRow = typeof orchestrationTaskEdges.$inferSelect;
+export type OrchestrationAttemptRow = typeof orchestrationAttempts.$inferSelect;
+export type OrchestrationArtifactRow = typeof orchestrationArtifacts.$inferSelect;
+export type OrchestrationMessageRow = typeof orchestrationMessages.$inferSelect;
+
+/** Row-derives unions so schema and store can never drift apart. */
+export type OrchestrationMode = OrchestrationRunRow["mode"];
+export type OrchestrationRunStatus = OrchestrationRunRow["status"];
+export type OrchestrationTaskRole = OrchestrationTaskRow["role"];
+export type OrchestrationTaskStatus = OrchestrationTaskRow["status"];
+export type OrchestrationEdgeKind = OrchestrationEdgeRow["kind"];
+export type OrchestrationAttemptStatus = OrchestrationAttemptRow["status"];
+export type OrchestrationLiveness = OrchestrationAttemptRow["liveness"];
+export type OrchestrationMessageSender = OrchestrationMessageRow["sender"];
+export type OrchestrationMessageKind = OrchestrationMessageRow["kind"];
+export type OrchestrationDeliveryState = OrchestrationMessageRow["deliveryState"];
+export type OrchestrationFailedStage = NonNullable<OrchestrationAttemptRow["failedStage"]>;
+
+/** Run statuses that still accept scheduler work. */
+const ACTIVE_RUN_STATUSES: readonly OrchestrationRunStatus[] = ["running", "paused", "integrating"];
+
+/** Attempt statuses that still occupy a concurrency slot. */
+const RUNNING_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = ["starting", "running"];
+
+/** Newest messages returned by `getRunSnapshot` per run. */
+const SNAPSHOT_MESSAGE_LIMIT = 50;
+
+const nowIso = (): string => new Date().toISOString();
+
+/** Narrows one stored **Todo** status to the three the protocol declares. */
+const isTodoStatus = (value: unknown): value is TaskTodoItemDto["status"] =>
+  value === "pending" || value === "in_progress" || value === "completed";
+
+const transaction = <T>(sqlite: DatabaseSync, fn: () => T): T => {
+  sqlite.exec("BEGIN");
+  try {
+    const result = fn();
+    sqlite.exec("COMMIT");
+    return result;
+  } catch (error) {
+    sqlite.exec("ROLLBACK");
+    throw error;
+  }
+};
+
+/**
+ * The Contract Freeze file list a run carries, decoded from
+ * `contractFilesJson`; `[]` when the run froze no contracts.
+ */
+export const contractFilesOf = (run: OrchestrationRunRow): readonly string[] => {
+  if (run.contractFilesJson === null) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(run.contractFilesJson);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter((entry): entry is string => typeof entry === "string");
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * The ordered **Todos** a task carries, decoded from `todosJson`; `[]` when the
+ * slice was authored without a checklist or the stored JSON is unreadable.
+ */
+export const todosOfTask = (task: OrchestrationTaskRow): readonly TaskTodoItemDto[] => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(task.todosJson);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  const todos: TaskTodoItemDto[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null) {
+      continue;
+    }
+    const { content, status } = entry as Record<string, unknown>;
+    if (typeof content !== "string" || !isTodoStatus(status)) {
+      continue;
+    }
+    todos.push({ content, status });
+  }
+  return todos;
+};
+
+/** Encodes a task's **Todos** for `orchestration_tasks.todos_json`. */
+export const encodeTodos = (todos: readonly TaskTodoItemDto[]): string =>
+  JSON.stringify(todos.map((todo) => ({ content: todo.content, status: todo.status })));
+
+/** Seeds a fresh checklist from the authored **Todo** strings, all `pending`. */
+export const seedTodosJson = (todos: readonly string[] | undefined): string =>
+  encodeTodos(
+    (todos ?? [])
+      .map((todo) => todo.trim())
+      .filter((todo) => todo.length > 0)
+      .map((content) => ({ content, status: "pending" as const })),
+  );
+
+/** One node of the graph a caller wants persisted. */
+export interface OrchestrationTaskInput {
+  readonly key: string;
+  readonly title: string;
+  readonly description: string;
+  readonly role: OrchestrationTaskRole;
+  /** Repo-relative paths this task owns; overlapping sets are a spec error. */
+  readonly ownedPaths?: readonly string[];
+  /** Ordered **Todo** steps the worker checklist is seeded from. */
+  readonly todos?: readonly string[];
+  readonly outputSchemaJson?: string | null;
+  readonly maxRetries?: number;
+  readonly harnessId?: string | null;
+}
+
+/** A dependency between two task keys of the same run. */
+export interface OrchestrationEdgeInput {
+  readonly fromKey: string;
+  readonly toKey: string;
+  readonly kind?: OrchestrationEdgeKind;
+}
+
+export interface CreateRunWithGraphInput {
+  readonly missionWorkspaceId: string;
+  readonly mode: OrchestrationMode;
+  readonly baseCommitSha?: string | null;
+  /** Contract Freeze prose the Leader froze on the Mission branch. */
+  readonly contractSummary?: string | null;
+  /** Repo-relative contract files frozen on the Mission branch. */
+  readonly contractFiles?: readonly string[];
+  readonly maxConcurrent?: number;
+  readonly maxDepth?: number;
+  readonly tasks: readonly OrchestrationTaskInput[];
+  readonly edges?: readonly OrchestrationEdgeInput[];
+}
+
+export interface CreatedRunGraph {
+  readonly run: OrchestrationRunRow;
+  readonly taskIds: ReadonlyMap<string, string>;
+}
+
+/** Everything the Orchestrator tab needs to render one run. */
+export interface OrchestrationRunSnapshot {
+  readonly run: OrchestrationRunRow;
+  readonly tasks: readonly OrchestrationTaskRow[];
+  readonly edges: readonly OrchestrationEdgeRow[];
+  readonly attempts: readonly OrchestrationAttemptRow[];
+  readonly artifacts: readonly OrchestrationArtifactRow[];
+  readonly messages: readonly OrchestrationMessageRow[];
+}
+
+export interface RecordAttemptStartInput {
+  readonly taskId: string;
+  readonly workerWorkspaceId: string;
+  readonly branch: string;
+  readonly worktreePath: string;
+  /** Defaults to one past the task's existing attempts. */
+  readonly attemptNumber?: number;
+}
+
+export interface RecordAttemptFailureInput {
+  readonly attemptId: string;
+  readonly failedStage: OrchestrationFailedStage;
+  readonly lastError?: string | null;
+}
+
+export interface AttemptFailureOutcome {
+  readonly attempt: OrchestrationAttemptRow;
+  readonly task: OrchestrationTaskRow;
+  /** True when this failure exhausted `maxRetries` and parked the task. */
+  readonly circuitBroken: boolean;
+}
+
+export interface CompleteTaskInput {
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly summary: string;
+  readonly outputJson?: string | null;
+  readonly commitSha?: string | null;
+  readonly changedFiles?: readonly string[];
+  readonly diffStatText?: string | null;
+}
+
+export interface CompleteTaskOutcome {
+  readonly artifact: OrchestrationArtifactRow;
+  readonly task: OrchestrationTaskRow;
+  /** Downstream tasks flipped to `ready` because every upstream finished. */
+  readonly promotedTaskIds: readonly string[];
+}
+
+export interface RecordMessageInput {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly attemptId?: string | null;
+  readonly sender: OrchestrationMessageSender;
+  readonly kind: OrchestrationMessageKind;
+  readonly body: string;
+  readonly metadataJson?: string | null;
+  readonly generation?: number;
+}
+
+export interface IdempotentReceiptInput {
+  readonly scopeId: string;
+  readonly requestId: string;
+  readonly commandType: string;
+}
+
+export class OrchestrationStore {
+  private readonly db: Db;
+  private readonly sqlite: DatabaseSync;
+
+  constructor(deps: OrchestrationDb) {
+    this.db = deps.db;
+    this.sqlite = deps.sqlite;
+  }
+
+  /**
+   * Inserts the run, its tasks, and its edges atomically. Root tasks
+   * (`in-degree === 0`) start `ready`; every other task waits `pending` for
+   * `completeTaskAndPromote` to release it.
+   */
+  createRunWithGraph(input: CreateRunWithGraphInput): CreatedRunGraph {
+    const edges = input.edges ?? [];
+    const keys = new Set(input.tasks.map((task) => task.key));
+    for (const edge of edges) {
+      if (!(keys.has(edge.fromKey) && keys.has(edge.toKey))) {
+        throw new Error(
+          `edge ${edge.fromKey} -> ${edge.toKey} references a task outside this run's graph`,
+        );
+      }
+    }
+
+    return transaction(this.sqlite, (): CreatedRunGraph => {
+      const createdAt = nowIso();
+      const inDegrees = new Map<string, number>();
+      for (const task of input.tasks) {
+        inDegrees.set(task.key, 0);
+      }
+      for (const edge of edges) {
+        inDegrees.set(edge.toKey, (inDegrees.get(edge.toKey) ?? 0) + 1);
+      }
+
+      const run: OrchestrationRunRow = {
+        baseCommitSha: input.baseCommitSha ?? null,
+        completedAt: null,
+        consumerGeneration: 1,
+        contractFilesJson:
+          input.contractFiles === undefined ? null : JSON.stringify(input.contractFiles),
+        contractSummary: input.contractSummary ?? null,
+        createdAt,
+        id: randomUUID(),
+        maxConcurrent: input.maxConcurrent ?? 4,
+        maxDepth: input.maxDepth ?? 2,
+        missionWorkspaceId: input.missionWorkspaceId,
+        mode: input.mode,
+        status: "running",
+      };
+      this.db.insert(orchestrationRuns).values(run).run();
+
+      const taskIds = new Map<string, string>();
+      for (const task of input.tasks) {
+        if (taskIds.has(task.key)) {
+          throw new Error(`duplicate task key in graph: ${task.key}`);
+        }
+        const taskId = randomUUID();
+        taskIds.set(task.key, taskId);
+        const isRoot = (inDegrees.get(task.key) ?? 0) === 0;
+        this.db
+          .insert(orchestrationTasks)
+          .values({
+            createdAt,
+            description: task.description,
+            failureCount: 0,
+            harnessId: task.harnessId ?? null,
+            id: taskId,
+            key: task.key,
+            maxRetries: task.maxRetries ?? 2,
+            outputSchemaJson: task.outputSchemaJson ?? null,
+            ownedPathsJson: JSON.stringify(task.ownedPaths ?? []),
+            resultArtifactId: null,
+            role: task.role,
+            runId: run.id,
+            status: isRoot ? "ready" : "pending",
+            title: task.title,
+            todosJson: seedTodosJson(task.todos),
+            updatedAt: createdAt,
+          })
+          .run();
+      }
+
+      for (const edge of edges) {
+        const fromTaskId = taskIds.get(edge.fromKey);
+        const toTaskId = taskIds.get(edge.toKey);
+        if (fromTaskId === undefined || toTaskId === undefined) {
+          throw new Error(`edge ${edge.fromKey} -> ${edge.toKey} lost its task id`);
+        }
+        this.db
+          .insert(orchestrationTaskEdges)
+          .values({
+            fromTaskId,
+            kind: edge.kind ?? "depends_on",
+            runId: run.id,
+            toTaskId,
+          })
+          .run();
+      }
+
+      return { run, taskIds };
+    });
+  }
+
+  /** The run a Mission is currently driving, newest first. */
+  getActiveRun(missionWorkspaceId: string): OrchestrationRunRow | null {
+    const row = this.db
+      .select()
+      .from(orchestrationRuns)
+      .where(
+        and(
+          eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId),
+          inArray(orchestrationRuns.status, [...ACTIVE_RUN_STATUSES]),
+        ),
+      )
+      .orderBy(desc(orchestrationRuns.createdAt))
+      .get();
+    return row ?? null;
+  }
+
+  /** Full DB-backed projection of one run, or null when it does not exist. */
+  getRunSnapshot(runId: string): OrchestrationRunSnapshot | null {
+    const run = this.db
+      .select()
+      .from(orchestrationRuns)
+      .where(eq(orchestrationRuns.id, runId))
+      .get();
+    if (run === undefined) {
+      return null;
+    }
+    const taskIds = this.db
+      .select({ id: orchestrationTasks.id })
+      .from(orchestrationTasks)
+      .where(eq(orchestrationTasks.runId, runId))
+      .all()
+      .map((task) => task.id);
+    const newestFirst = this.db
+      .select()
+      .from(orchestrationMessages)
+      .where(eq(orchestrationMessages.runId, runId))
+      .orderBy(desc(orchestrationMessages.createdAt))
+      .limit(SNAPSHOT_MESSAGE_LIMIT)
+      .all();
+    const attempts =
+      taskIds.length === 0
+        ? []
+        : this.db
+            .select()
+            .from(orchestrationAttempts)
+            .where(inArray(orchestrationAttempts.taskId, taskIds))
+            .orderBy(asc(orchestrationAttempts.startedAt))
+            .all();
+    const artifacts =
+      taskIds.length === 0
+        ? []
+        : this.db
+            .select()
+            .from(orchestrationArtifacts)
+            .where(inArray(orchestrationArtifacts.taskId, taskIds))
+            .orderBy(asc(orchestrationArtifacts.createdAt))
+            .all();
+    return {
+      artifacts,
+      attempts,
+      edges: this.db
+        .select()
+        .from(orchestrationTaskEdges)
+        .where(eq(orchestrationTaskEdges.runId, runId))
+        .all(),
+      messages: [...newestFirst].reverse(),
+      run,
+      tasks: this.db
+        .select()
+        .from(orchestrationTasks)
+        .where(eq(orchestrationTasks.runId, runId))
+        .orderBy(asc(orchestrationTasks.createdAt), asc(orchestrationTasks.key))
+        .all(),
+    };
+  }
+
+  /** Tasks the scheduler may spawn right now, oldest first. */
+  listReadyTasks(runId: string): readonly OrchestrationTaskRow[] {
+    return this.db
+      .select()
+      .from(orchestrationTasks)
+      .where(and(eq(orchestrationTasks.runId, runId), eq(orchestrationTasks.status, "ready")))
+      .orderBy(asc(orchestrationTasks.createdAt), asc(orchestrationTasks.key))
+      .all();
+  }
+
+  /** Live worker sessions for a run, used to enforce `maxConcurrent`. */
+  countRunningAttempts(runId: string): number {
+    const row = this.db
+      .select({ count: sql<number>`count(*)` })
+      .from(orchestrationAttempts)
+      .innerJoin(orchestrationTasks, eq(orchestrationTasks.id, orchestrationAttempts.taskId))
+      .where(
+        and(
+          eq(orchestrationTasks.runId, runId),
+          inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES]),
+        ),
+      )
+      .get();
+    return Number(row?.count ?? 0);
+  }
+
+  /** Records a worker spawn and marks its task `running`. */
+  recordAttemptStart(input: RecordAttemptStartInput): OrchestrationAttemptRow {
+    return transaction(this.sqlite, (): OrchestrationAttemptRow => {
+      const task = this.requireTask(input.taskId);
+      const attemptNumber =
+        input.attemptNumber ??
+        this.db
+          .select({ count: sql<number>`count(*)` })
+          .from(orchestrationAttempts)
+          .where(eq(orchestrationAttempts.taskId, task.id))
+          .get()?.count ??
+        0;
+      const attempt: OrchestrationAttemptRow = {
+        attemptNumber: Number(attemptNumber),
+        branch: input.branch,
+        endedAt: null,
+        failedStage: null,
+        id: randomUUID(),
+        lastError: null,
+        liveness: "live",
+        startedAt: nowIso(),
+        status: "starting",
+        taskId: task.id,
+        workerWorkspaceId: input.workerWorkspaceId,
+        worktreePath: input.worktreePath,
+      };
+      this.db.insert(orchestrationAttempts).values(attempt).run();
+      this.db
+        .update(orchestrationTasks)
+        .set({ status: "running", updatedAt: nowIso() })
+        .where(eq(orchestrationTasks.id, task.id))
+        .run();
+      return attempt;
+    });
+  }
+
+  /**
+   * Closes a failed attempt. The task either returns to `ready` for another
+   * worker or, once `failureCount` reaches `maxRetries`, trips the circuit
+   * breaker: the attempt is `circuit_broken` and the task `failed`.
+   */
+  recordAttemptFailure(input: RecordAttemptFailureInput): AttemptFailureOutcome {
+    return transaction(this.sqlite, (): AttemptFailureOutcome => {
+      const attempt = this.db
+        .select()
+        .from(orchestrationAttempts)
+        .where(eq(orchestrationAttempts.id, input.attemptId))
+        .get();
+      if (attempt === undefined) {
+        throw new Error(`orchestration attempt not found: ${input.attemptId}`);
+      }
+      const task = this.requireTask(attempt.taskId);
+      const endedAt = nowIso();
+      const failureCount = task.failureCount + 1;
+      const circuitBroken = failureCount >= task.maxRetries;
+      const nextAttempt: OrchestrationAttemptRow = {
+        ...attempt,
+        endedAt,
+        failedStage: input.failedStage,
+        lastError: input.lastError ?? null,
+        liveness: "exited",
+        status: circuitBroken ? "circuit_broken" : "failed",
+      };
+      this.db
+        .update(orchestrationAttempts)
+        .set({
+          endedAt: nextAttempt.endedAt,
+          failedStage: nextAttempt.failedStage,
+          lastError: nextAttempt.lastError,
+          liveness: nextAttempt.liveness,
+          status: nextAttempt.status,
+        })
+        .where(eq(orchestrationAttempts.id, attempt.id))
+        .run();
+      const nextTask: OrchestrationTaskRow = {
+        ...task,
+        failureCount,
+        status: circuitBroken ? "failed" : "ready",
+        updatedAt: endedAt,
+      };
+      this.db
+        .update(orchestrationTasks)
+        .set({
+          failureCount: nextTask.failureCount,
+          status: nextTask.status,
+          updatedAt: nextTask.updatedAt,
+        })
+        .where(eq(orchestrationTasks.id, task.id))
+        .run();
+      return { attempt: nextAttempt, circuitBroken, task: nextTask };
+    });
+  }
+
+  /**
+   * Stores the task's artifact, completes it (and its attempt), then promotes
+   * every downstream task whose incoming edges are all `completed`.
+   */
+  completeTaskAndPromote(input: CompleteTaskInput): CompleteTaskOutcome {
+    return transaction(this.sqlite, (): CompleteTaskOutcome => {
+      const task = this.requireTask(input.taskId);
+      const createdAt = nowIso();
+      const artifact: OrchestrationArtifactRow = {
+        attemptId: input.attemptId,
+        changedFilesJson: JSON.stringify(input.changedFiles ?? []),
+        commitSha: input.commitSha ?? null,
+        createdAt,
+        diffStatText: input.diffStatText ?? null,
+        id: randomUUID(),
+        outputJson: input.outputJson ?? null,
+        summary: input.summary,
+        taskId: task.id,
+      };
+      this.db.insert(orchestrationArtifacts).values(artifact).run();
+      const completedTask: OrchestrationTaskRow = {
+        ...task,
+        resultArtifactId: artifact.id,
+        status: "completed",
+        updatedAt: createdAt,
+      };
+      this.db
+        .update(orchestrationTasks)
+        .set({
+          resultArtifactId: artifact.id,
+          status: completedTask.status,
+          updatedAt: completedTask.updatedAt,
+        })
+        .where(eq(orchestrationTasks.id, task.id))
+        .run();
+      this.db
+        .update(orchestrationAttempts)
+        .set({ endedAt: createdAt, liveness: "exited", status: "completed" })
+        .where(eq(orchestrationAttempts.id, input.attemptId))
+        .run();
+
+      const promotedTaskIds: string[] = [];
+      const downstream = this.db
+        .select()
+        .from(orchestrationTaskEdges)
+        .where(
+          and(
+            eq(orchestrationTaskEdges.runId, task.runId),
+            eq(orchestrationTaskEdges.fromTaskId, task.id),
+          ),
+        )
+        .all();
+      for (const edge of downstream) {
+        if (this.promoteIfUnblocked(task.runId, edge.toTaskId)) {
+          promotedTaskIds.push(edge.toTaskId);
+        }
+      }
+      return { artifact, promotedTaskIds, task: completedTask };
+    });
+  }
+
+  /**
+   * Replaces one task's **Todos** with the worker's latest checklist. Returns
+   * the persisted list so the caller can broadcast exactly what SQLite holds.
+   */
+  updateTaskTodos(taskId: string, todos: readonly TaskTodoItemDto[]): readonly TaskTodoItemDto[] {
+    return transaction(this.sqlite, (): readonly TaskTodoItemDto[] => {
+      const task = this.requireTask(taskId);
+      const next: readonly TaskTodoItemDto[] = todos.map((todo) => ({
+        content: todo.content,
+        status: todo.status,
+      }));
+      this.db
+        .update(orchestrationTasks)
+        .set({ todosJson: encodeTodos(next), updatedAt: nowIso() })
+        .where(eq(orchestrationTasks.id, task.id))
+        .run();
+      return next;
+    });
+  }
+
+  /** Appends one durable worker/leader/watchdog message. */
+  recordMessage(input: RecordMessageInput): OrchestrationMessageRow {
+    const message: OrchestrationMessageRow = {
+      attemptId: input.attemptId ?? null,
+      body: input.body,
+      createdAt: nowIso(),
+      deliveryState: "pending",
+      generation: input.generation ?? 1,
+      id: randomUUID(),
+      kind: input.kind,
+      metadataJson: input.metadataJson ?? null,
+      runId: input.runId,
+      sender: input.sender,
+      taskId: input.taskId,
+    };
+    this.db.insert(orchestrationMessages).values(message).run();
+    return message;
+  }
+
+  /** Marks messages `delivered` once their consumer actually received them. */
+  markMessagesDelivered(messageIds: readonly string[]): number {
+    if (messageIds.length === 0) {
+      return 0;
+    }
+    const result = this.db
+      .update(orchestrationMessages)
+      .set({ deliveryState: "delivered" })
+      .where(inArray(orchestrationMessages.id, [...messageIds]))
+      .run();
+    return Number(result.changes);
+  }
+
+  /**
+   * Runs `fn` at most once per `(scopeId, requestId)`: a replay returns the
+   * stored JSON result instead of re-running the mutation. `fn` must return a
+   * JSON-serializable value and must be synchronous, because it executes inside
+   * the same SQLite transaction as the ledger write.
+   */
+  withIdempotentReceipt<T>(input: IdempotentReceiptInput, fn: () => T): T {
+    return transaction(this.sqlite, (): T => {
+      const existing = this.db
+        .select()
+        .from(orchestrationMutationReceipts)
+        .where(
+          and(
+            eq(orchestrationMutationReceipts.scopeId, input.scopeId),
+            eq(orchestrationMutationReceipts.requestId, input.requestId),
+          ),
+        )
+        .get();
+      if (existing !== undefined) {
+        return JSON.parse(existing.resultJson) as T;
+      }
+      const result = fn();
+      this.db
+        .insert(orchestrationMutationReceipts)
+        .values({
+          commandType: input.commandType,
+          createdAt: nowIso(),
+          requestId: input.requestId,
+          resultJson: JSON.stringify(result),
+          scopeId: input.scopeId,
+        })
+        .run();
+      return result;
+    });
+  }
+
+  /** Flips `taskId` to `ready` when every incoming edge's source is `completed`. */
+  private promoteIfUnblocked(runId: string, taskId: string): boolean {
+    const task = this.db
+      .select()
+      .from(orchestrationTasks)
+      .where(eq(orchestrationTasks.id, taskId))
+      .get();
+    if (task === undefined || task.status !== "pending") {
+      return false;
+    }
+    const incoming = this.db
+      .select()
+      .from(orchestrationTaskEdges)
+      .where(
+        and(eq(orchestrationTaskEdges.runId, runId), eq(orchestrationTaskEdges.toTaskId, taskId)),
+      )
+      .all();
+    const allUpstreamCompleted = incoming.every((edge) => {
+      const upstream = this.db
+        .select({ status: orchestrationTasks.status })
+        .from(orchestrationTasks)
+        .where(eq(orchestrationTasks.id, edge.fromTaskId))
+        .get();
+      return upstream?.status === "completed";
+    });
+    if (!allUpstreamCompleted) {
+      return false;
+    }
+    this.db
+      .update(orchestrationTasks)
+      .set({ status: "ready", updatedAt: nowIso() })
+      .where(eq(orchestrationTasks.id, taskId))
+      .run();
+    return true;
+  }
+
+  private requireTask(taskId: string): OrchestrationTaskRow {
+    const task = this.db
+      .select()
+      .from(orchestrationTasks)
+      .where(eq(orchestrationTasks.id, taskId))
+      .get();
+    if (task === undefined) {
+      throw new Error(`orchestration task not found: ${taskId}`);
+    }
+    return task;
+  }
+}

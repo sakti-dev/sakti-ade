@@ -4,8 +4,10 @@ import http from "node:http";
 import path from "node:path";
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import { Effect, Layer, Scope } from "effect";
-import { HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
+import type { Layer, Scope } from "effect";
+import { Effect } from "effect";
+import type { HttpServer } from "effect/http";
+import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import type { HttpServerError, ServeError } from "effect/http/HttpServerError";
 import type { ChildProcessSpawner } from "effect/process";
 import type { SocketError } from "effect/socket/Socket";
@@ -16,28 +18,49 @@ import { readWorkspaceFileDiff } from "../files/diff.ts";
 import { resolveContainedPath } from "../files/paths.ts";
 import { searchWorkspaceFiles } from "../files/search.ts";
 import { readWorkspaceTree } from "../files/tree.ts";
-import {
-  HistoryError,
-  HistoryStore,
-  planWorkspaceId,
-} from "../history/history-store.ts";
+import type { HistoryError } from "../history/history-store.ts";
+import { HistoryStore, planWorkspaceId } from "../history/history-store.ts";
 import { ChatHub } from "../hub/chat-hub.ts";
-import { handleMcpMessage, toMcpHttpResponse } from "../mcp/mcp-server.ts";
+import {
+  handleMcpHttpRequest,
+  MCP_PATH,
+} from "../mcp/mcp-http-server.ts";
+import type { McpStreamableHandler } from "../mcp/mcp-http-server.ts";
 import type { MissionError } from "../mission/mission-service.ts";
+import {
+  listMissionSpecFiles,
+  missionSlugFromId,
+  missionSpecDirRelative,
+} from "../mission/spec-files.ts";
 import { normalizeProfileRoles } from "../profiles/profile-roles.ts";
 import type {
+  BuildExecutionMode,
   ClientCommand,
   MissionAction,
   ProfileRoles,
+  RegisterHarnessInput,
 } from "../protocol.ts";
 import { isClientCommand } from "../protocol.ts";
 import { ScriptRunner, ScriptRunnerError } from "../scripts/script-runner.ts";
 import { inspectOnboarding } from "../workspace/onboarding.ts";
+import { listLocalBranches, resolveCurrentBranch } from "../worktree/git.ts";
 
 const textDecoder = new TextDecoder();
 
+/** Late-bound `McpServer.layerHttp` handler; the runtime installs it once built. */
+export interface McpHandlerSlot {
+  current?: McpStreamableHandler | undefined;
+}
+
 export interface ChatServerOptions {
   readonly token: string;
+  /**
+   * Holder for the built `McpServer.layerHttp` handler. The HTTP server and
+   * the MCP transport are built from the same layer graph, so the handler can
+   * only be published after the server exists — the slot bridges the two
+   * without rebuilding the server on every request.
+   */
+  readonly mcp?: McpHandlerSlot | undefined;
 }
 
 export const makeToken = (): string => randomUUID();
@@ -47,16 +70,10 @@ const readToken = (requestUrl: string): string | undefined => {
   return url.searchParams.get("token") ?? undefined;
 };
 
-const isAuthorized = (
-  request: HttpServerRequest.HttpServerRequest,
-  token: string
-): boolean =>
-  readToken(request.url) === token ||
-  request.headers["authorization"] === `Bearer ${token}`;
+const isAuthorized = (request: HttpServerRequest.HttpServerRequest, token: string): boolean =>
+  readToken(request.url) === token || request.headers["authorization"] === `Bearer ${token}`;
 
-const chunkToCommand = (
-  chunk: string | Uint8Array
-): ClientCommand | undefined => {
+const chunkToCommand = (chunk: string | Uint8Array): ClientCommand | undefined => {
   const text = typeof chunk === "string" ? chunk : textDecoder.decode(chunk);
   let parsed: unknown;
   try {
@@ -73,51 +90,85 @@ const MISSION_ACTION_ROUTES: Record<
   string,
   { readonly action: MissionAction; readonly route: string }
 > = {
+  "approve-mission": { action: "approve_mission", route: "approve-mission" },
+  "dismiss-mission": { action: "dismiss_mission", route: "dismiss-mission" },
   "approve-build": { action: "approve_build", route: "approve-build" },
   "complete-merge": { action: "complete_merge", route: "complete-merge" },
   "mark-done": { action: "mark_done", route: "mark-done" },
+  "start-onboarding": { action: "start_onboarding", route: "start-onboarding" },
   archive: { action: "archive", route: "archive" },
+};
+
+/**
+ * Build mode requested by `approve-build`: `default` when the body omits it,
+ * `invalid` when it names a mode the server does not know (a `400`), and
+ * `valid` for the three supported modes.
+ */
+type ApproveBuildModeInput =
+  | { readonly kind: "default" }
+  | { readonly kind: "invalid"; readonly raw: string }
+  | { readonly kind: "valid"; readonly mode: BuildExecutionMode };
+
+const parseApproveBuildMode = (body: unknown): ApproveBuildModeInput => {
+  if (typeof body !== "object" || body === null) {
+    return { kind: "default" };
+  }
+  const { mode } = body as { mode?: unknown };
+  if (mode === undefined || mode === null) {
+    return { kind: "default" };
+  }
+  if (mode === "seq" || mode === "dag" || mode === "max") {
+    return { kind: "valid", mode };
+  }
+  return { kind: "invalid", raw: typeof mode === "string" ? mode : JSON.stringify(mode) };
+};
+
+const parseApproveMissionBaseBranch = (body: unknown): string | undefined => {
+  if (typeof body !== "object" || body === null) {
+    return undefined;
+  }
+  const { baseBranch } = body as { baseBranch?: unknown };
+  return typeof baseBranch === "string" && baseBranch.trim().length > 0
+    ? baseBranch.trim()
+    : undefined;
 };
 
 const missionErrorStatus = (error: MissionError): number => {
   switch (error.code) {
     case "unknown_workspace":
-    case "unknown_mission":
+    case "unknown_mission": {
       return 404;
-    case "invalid_input":
+    }
+    case "invalid_input": {
       return 400;
+    }
     case "not_a_git_repository":
     case "worktree_creation_failed":
-    case "merge_failed":
+    case "merge_failed": {
       return 422;
+    }
     case "invalid_transition":
     case "wrong_workspace_kind":
-    case "mission_archived":
+    case "mission_archived": {
       return 409;
-    default:
+    }
+    default: {
       return 500;
+    }
   }
 };
 
-const jsonWithCors = (
-  body: unknown,
-  status = 200
-): HttpServerResponse.HttpServerResponse =>
+const jsonWithCors = (body: unknown, status = 200): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.jsonUnsafe(body, { status }).pipe(
-    HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+    HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
   );
 
-const notFoundResponse = (
-  message: string
-): HttpServerResponse.HttpServerResponse =>
+const notFoundResponse = (message: string): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.jsonUnsafe({ error: message }, { status: 404 }).pipe(
-    HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+    HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
   );
 
-const errorResponse = (
-  message: string,
-  status: number
-): HttpServerResponse.HttpServerResponse =>
+const errorResponse = (message: string, status: number): HttpServerResponse.HttpServerResponse =>
   jsonWithCors({ error: message }, status);
 
 const validateProjectRoot = (rootPath: unknown): string | null => {
@@ -139,7 +190,7 @@ const validateProjectRoot = (rootPath: unknown): string | null => {
 };
 
 const parseProjectBody = (
-  body: unknown
+  body: unknown,
 ): {
   readonly rootPath: string;
   readonly name?: string;
@@ -148,18 +199,14 @@ const parseProjectBody = (
   if (typeof body !== "object" || body === null) {
     return null;
   }
-  const rootPath = validateProjectRoot(
-    (body as { rootPath?: unknown }).rootPath
-  );
+  const rootPath = validateProjectRoot((body as { rootPath?: unknown }).rootPath);
   if (rootPath === null) {
     return null;
   }
   const rawName = (body as { name?: unknown }).name;
   const rawBranch = (body as { defaultBranch?: unknown }).defaultBranch;
   return {
-    ...(typeof rawName === "string" && rawName.trim().length > 0
-      ? { name: rawName.trim() }
-      : {}),
+    ...(typeof rawName === "string" && rawName.trim().length > 0 ? { name: rawName.trim() } : {}),
     ...(typeof rawBranch === "string" && rawBranch.trim().length > 0
       ? { defaultBranch: rawBranch.trim() }
       : rawBranch === null
@@ -171,7 +218,7 @@ const parseProjectBody = (
 
 /** Profile create/update body: a trimmed name and/or a role matrix. */
 const parseProfileBody = (
-  body: unknown
+  body: unknown,
 ): { readonly name?: string; readonly roles?: ProfileRoles } | null => {
   if (typeof body !== "object" || body === null) {
     return null;
@@ -179,13 +226,9 @@ const parseProfileBody = (
   const rawName = (body as { name?: unknown }).name;
   const rawRoles = (body as { roles?: unknown }).roles;
   const name =
-    typeof rawName === "string" && rawName.trim().length > 0
-      ? rawName.trim()
-      : undefined;
+    typeof rawName === "string" && rawName.trim().length > 0 ? rawName.trim() : undefined;
   const roles =
-    typeof rawRoles === "object" && rawRoles !== null
-      ? normalizeProfileRoles(rawRoles)
-      : undefined;
+    typeof rawRoles === "object" && rawRoles !== null ? normalizeProfileRoles(rawRoles) : undefined;
   if (name === undefined && roles === undefined) {
     return null;
   }
@@ -195,38 +238,63 @@ const parseProfileBody = (
   };
 };
 
-const scriptRunnerErrorStatus = (
-  error: ScriptRunnerError | HistoryError
-): number => {
+/**
+ * `POST /harnesses` body: a registry (`registryAgentId`) or custom
+ * (`id`/`label`/`command`) provider registration. Semantic validation (empty
+ * fields, unknown agents) lives in the hub so errors surface as `400 { error }`.
+ */
+const parseRegisterHarnessInput = (body: unknown): RegisterHarnessInput | null => {
+  if (typeof body !== "object" || body === null) {
+    return null;
+  }
+  const { source } = body as { source?: unknown };
+  if (source !== "registry" && source !== "custom") {
+    return null;
+  }
+  const raw = body as Record<string, unknown>;
+  const text = (value: unknown): string | undefined =>
+    typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+  const args = Array.isArray(raw.args)
+    ? raw.args.filter((arg): arg is string => typeof arg === "string")
+    : undefined;
+  return {
+    source,
+    ...(text(raw.id) === undefined ? {} : { id: text(raw.id) }),
+    ...(text(raw.registryAgentId) === undefined
+      ? {}
+      : { registryAgentId: text(raw.registryAgentId) }),
+    ...(text(raw.label) === undefined ? {} : { label: text(raw.label) }),
+    ...(text(raw.command) === undefined ? {} : { command: text(raw.command) }),
+    ...(args === undefined ? {} : { args }),
+    ...(text(raw.dialectId) === undefined ? {} : { dialectId: text(raw.dialectId) }),
+  };
+};
+
+const scriptRunnerErrorStatus = (error: ScriptRunnerError | HistoryError): number => {
   if (error instanceof ScriptRunnerError) {
-    return error.code === "unknown_workspace" || error.code === "unknown_script"
-      ? 404
-      : 500;
+    return error.code === "unknown_workspace" || error.code === "unknown_script" ? 404 : 500;
   }
   return 500;
 };
 
 const scriptErrorResponse = (
-  error: ScriptRunnerError | HistoryError
+  error: ScriptRunnerError | HistoryError,
 ): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
   Effect.succeed(
     scriptRunnerErrorStatus(error) === 404
       ? notFoundResponse(error.message)
-      : errorResponse(error.message, 500)
+      : errorResponse(error.message, 500),
   );
 
 const parseHistoryQuery = (
-  url: URL
+  url: URL,
 ): { readonly beforeSeq: number | undefined; readonly limit: number } => {
   const beforeSeqRaw = url.searchParams.get("beforeSeq");
   const limitRaw = url.searchParams.get("limit");
   const beforeSeq = beforeSeqRaw === null ? undefined : Number(beforeSeqRaw);
   const limit = limitRaw === null ? DEFAULT_HISTORY_LIMIT : Number(limitRaw);
   return {
-    beforeSeq:
-      beforeSeq !== undefined && Number.isFinite(beforeSeq)
-        ? beforeSeq
-        : undefined,
+    beforeSeq: beforeSeq !== undefined && Number.isFinite(beforeSeq) ? beforeSeq : undefined,
     limit: Number.isFinite(limit)
       ? Math.min(Math.max(Math.trunc(limit), 1), 200)
       : DEFAULT_HISTORY_LIMIT,
@@ -234,24 +302,110 @@ const parseHistoryQuery = (
 };
 
 /**
+ * Registered-provider routes: registry search (`GET /harnesses/registry`),
+ * registration (`POST /harnesses`), removal (`DELETE /harnesses/:id`),
+ * managed install (`POST|DELETE /harnesses/:id/install`), and verification
+ * (`POST /harnesses/:id/verify`). Returns `null` for other routes.
+ */
+const handleProviderRoutes = (
+  request: HttpServerRequest.HttpServerRequest,
+  url: URL,
+): Effect.Effect<HttpServerResponse.HttpServerResponse | null, never, ChatHub> =>
+  Effect.gen(function* handleProviderRoutes() {
+    // Registry search for the Providers UI (`GET /harnesses/registry?q=`):
+    // agents the installer knows, flagged with their registration state.
+    if (url.pathname === "/harnesses/registry" && request.method === "GET") {
+      const hub = yield* ChatHub;
+      const agents = yield* hub.listRegistryHarnesses(url.searchParams.get("q") ?? undefined);
+      return jsonWithCors({ agents });
+    }
+
+    // Register a registry or custom ACP provider (`POST /harnesses`).
+    if (url.pathname === "/harnesses" && request.method === "POST") {
+      const hub = yield* ChatHub;
+      const body = yield* request.json.pipe(Effect.catch(() => Effect.succeed(undefined)));
+      const input = parseRegisterHarnessInput(body);
+      if (input === null) {
+        return errorResponse(
+          "a harness needs source 'registry' (registryAgentId) or 'custom' (id, label, command)",
+          400,
+        );
+      }
+      const result = yield* hub.registerHarness(input);
+      if (result.error !== undefined) {
+        return errorResponse(result.error, 400);
+      }
+      return jsonWithCors({ harnesses: result.harnesses });
+    }
+
+    // Unregister a provider (`DELETE /harnesses/:id`); built-ins refuse.
+    const harnessDeleteMatch = /^\/harnesses\/(?<harnessId>[^/]+)$/u.exec(url.pathname);
+    if (harnessDeleteMatch !== null && request.method === "DELETE") {
+      const hub = yield* ChatHub;
+      const harnessId = decodeURIComponent(harnessDeleteMatch.groups?.harnessId ?? "");
+      const result = yield* hub.unregisterHarness(harnessId);
+      if (!result.ok) {
+        const status = result.error?.startsWith("unknown harness") ? 404 : 400;
+        return errorResponse(result.error ?? `cannot unregister harness: ${harnessId}`, status);
+      }
+      return jsonWithCors({ harnesses: result.harnesses });
+    }
+
+    // Managed install lifecycle (`POST|DELETE /harnesses/:id/install`).
+    const harnessInstallMatch = /^\/harnesses\/(?<harnessId>[^/]+)\/install$/u.exec(url.pathname);
+    if (harnessInstallMatch !== null) {
+      const hub = yield* ChatHub;
+      const harnessId = decodeURIComponent(harnessInstallMatch.groups?.harnessId ?? "");
+      if (request.method === "POST") {
+        return jsonWithCors({
+          harnesses: yield* hub.installHarness(harnessId),
+        });
+      }
+      if (request.method === "DELETE") {
+        return jsonWithCors({
+          harnesses: yield* hub.uninstallHarness(harnessId),
+        });
+      }
+      return errorResponse("method not allowed", 405);
+    }
+
+    // Verify one harness's launch path (`POST /harnesses/:id/verify`).
+    const harnessVerifyMatch = /^\/harnesses\/(?<harnessId>[^/]+)\/verify$/u.exec(url.pathname);
+    if (harnessVerifyMatch !== null && request.method === "POST") {
+      const hub = yield* ChatHub;
+      const result = yield* hub.verifyHarness(
+        decodeURIComponent(harnessVerifyMatch.groups?.harnessId ?? ""),
+      );
+      return jsonWithCors({ result });
+    }
+
+    return null;
+  });
+
+/**
  * `#/settings` HTTP surface: Profile CRUD + the active Profile, per-harness
- * binary overrides, **Refresh Models** discovery, and the harness catalog
- * (`GET /harnesses`). Returns `null` when the path belongs to another route.
+ * binary overrides, **Refresh Models** discovery, the harness catalog
+ * (`GET /harnesses`), and registered provider lifecycle (registry search,
+ * register/unregister, managed install, verify). Returns `null` when the
+ * path belongs to another route.
  */
 const handleSettingsRoutes = (
   request: HttpServerRequest.HttpServerRequest,
-  url: URL
+  url: URL,
 ): Effect.Effect<
   HttpServerResponse.HttpServerResponse | null,
   never,
   ChatHub | ChildProcessSpawner.ChildProcessSpawner
 > =>
-  Effect.gen(function* () {
+  Effect.gen(function* handleSettingsRoutes() {
+    const providerResponse = yield* handleProviderRoutes(request, url);
+    if (providerResponse !== null) {
+      return providerResponse;
+    }
+
     // **Refresh Models**: `initialize` + ephemeral `session/new` in a scratch
     // dir, cached in `harness_settings.catalog_json` and returned.
-    const harnessDiscoverMatch = /^\/harnesses\/([^/]+)\/discover$/u.exec(
-      url.pathname
-    );
+    const harnessDiscoverMatch = /^\/harnesses\/([^/]+)\/discover$/u.exec(url.pathname);
     if (harnessDiscoverMatch !== null && request.method === "POST") {
       const hub = yield* ChatHub;
       const harnessId = decodeURIComponent(harnessDiscoverMatch[1] ?? "");
@@ -264,31 +418,20 @@ const handleSettingsRoutes = (
 
     // User binary override: persisted in SQLite and pushed into the registry
     // so the next launch re-resolves candidates against it.
-    const harnessBinaryPathMatch = /^\/harnesses\/([^/]+)\/binary-path$/u.exec(
-      url.pathname
-    );
+    const harnessBinaryPathMatch = /^\/harnesses\/([^/]+)\/binary-path$/u.exec(url.pathname);
     if (harnessBinaryPathMatch !== null && request.method === "PUT") {
       const hub = yield* ChatHub;
       const harnessId = decodeURIComponent(harnessBinaryPathMatch[1] ?? "");
-      const body = yield* request.json.pipe(
-        Effect.catch(() => Effect.succeed(undefined))
-      );
-      const rawPath = (body as { binaryPath?: unknown } | undefined)
-        ?.binaryPath;
-      if (
-        rawPath !== null &&
-        rawPath !== undefined &&
-        typeof rawPath !== "string"
-      ) {
+      const body = yield* request.json.pipe(Effect.catch(() => Effect.succeed(undefined)));
+      const rawPath = (body as { binaryPath?: unknown } | undefined)?.binaryPath;
+      if (rawPath !== null && rawPath !== undefined && typeof rawPath !== "string") {
         return errorResponse("binaryPath must be a string or null", 400);
       }
       const binaryPath =
-        typeof rawPath === "string" && rawPath.trim().length > 0
-          ? rawPath.trim()
-          : null;
+        typeof rawPath === "string" && rawPath.trim().length > 0 ? rawPath.trim() : null;
       const harnesses = yield* hub.setHarnessBinaryPath(harnessId, binaryPath);
       return HttpServerResponse.jsonUnsafe({ harnesses }).pipe(
-        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
       );
     }
 
@@ -296,16 +439,12 @@ const handleSettingsRoutes = (
     if (url.pathname === "/settings/profiles") {
       const hub = yield* ChatHub;
       if (request.method === "GET") {
-        return HttpServerResponse.jsonUnsafe(
-          yield* hub.settingsProfiles()
-        ).pipe(
-          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        return HttpServerResponse.jsonUnsafe(yield* hub.settingsProfiles()).pipe(
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
         );
       }
       if (request.method === "POST") {
-        const body = yield* request.json.pipe(
-          Effect.catch(() => Effect.succeed(undefined))
-        );
+        const body = yield* request.json.pipe(Effect.catch(() => Effect.succeed(undefined)));
         const input = parseProfileBody(body);
         if (input === null) {
           return errorResponse("a Profile needs a name and a role matrix", 400);
@@ -315,7 +454,7 @@ const handleSettingsRoutes = (
           roles: input.roles ?? normalizeProfileRoles({}),
         });
         return HttpServerResponse.jsonUnsafe({ profile }, { status: 201 }).pipe(
-          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
         );
       }
     }
@@ -325,9 +464,7 @@ const handleSettingsRoutes = (
       const hub = yield* ChatHub;
       const profileId = decodeURIComponent(profileMatch[1] ?? "");
       if (request.method === "PUT") {
-        const body = yield* request.json.pipe(
-          Effect.catch(() => Effect.succeed(undefined))
-        );
+        const body = yield* request.json.pipe(Effect.catch(() => Effect.succeed(undefined)));
         const input = parseProfileBody(body);
         if (input === null) {
           return errorResponse("nothing to update", 400);
@@ -341,7 +478,7 @@ const handleSettingsRoutes = (
           return notFoundResponse(`unknown profile: ${profileId}`);
         }
         return HttpServerResponse.jsonUnsafe({ profile }).pipe(
-          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
         );
       }
       if (request.method === "DELETE") {
@@ -350,21 +487,15 @@ const handleSettingsRoutes = (
           return notFoundResponse(`unknown profile: ${profileId}`);
         }
         return HttpServerResponse.empty({ status: 204 }).pipe(
-          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
         );
       }
     }
 
-    if (
-      url.pathname === "/settings/active-profile" &&
-      request.method === "POST"
-    ) {
+    if (url.pathname === "/settings/active-profile" && request.method === "POST") {
       const hub = yield* ChatHub;
-      const body = yield* request.json.pipe(
-        Effect.catch(() => Effect.succeed(undefined))
-      );
-      const profileId = (body as { profileId?: unknown } | undefined)
-        ?.profileId;
+      const body = yield* request.json.pipe(Effect.catch(() => Effect.succeed(undefined)));
+      const profileId = (body as { profileId?: unknown } | undefined)?.profileId;
       if (typeof profileId !== "string" || profileId.length === 0) {
         return errorResponse("profileId is required", 400);
       }
@@ -373,14 +504,13 @@ const handleSettingsRoutes = (
         return notFoundResponse(`unknown profile: ${profileId}`);
       }
       return HttpServerResponse.jsonUnsafe(yield* hub.settingsProfiles()).pipe(
-        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
       );
     }
     return null;
   });
 
-const FILE_ROUTE_PATTERN =
-  /^\/workspaces\/([^/]+)\/files\/(tree|search|content|diff)$/u;
+const FILE_ROUTE_PATTERN = /^\/workspaces\/([^/]+)\/files\/(tree|search|content|diff)$/u;
 
 /**
  * Base branch for `scope=branch` diffs: the Mission's own base branch, else
@@ -389,18 +519,15 @@ const FILE_ROUTE_PATTERN =
 const resolveBaseBranch = (
   historyStore: HistoryStore["Service"],
   workspaceId: string,
-  projectId: string
+  projectId: string,
 ): Effect.Effect<string | null, HistoryError> =>
-  Effect.gen(function* () {
+  Effect.gen(function* resolveBaseBranch() {
     const row = yield* historyStore.getWorkspaceRow(workspaceId);
     if (row?.baseBranch !== null && row?.baseBranch !== undefined) {
       return row.baseBranch;
     }
     const projects = yield* historyStore.listProjects();
-    return (
-      projects.find((project) => project.id === projectId)?.defaultBranch ??
-      null
-    );
+    return projects.find((project) => project.id === projectId)?.defaultBranch ?? null;
   });
 
 /**
@@ -411,13 +538,9 @@ const resolveBaseBranch = (
  */
 const handleFileRoutes = (
   request: HttpServerRequest.HttpServerRequest,
-  url: URL
-): Effect.Effect<
-  HttpServerResponse.HttpServerResponse | null,
-  HistoryError,
-  HistoryStore
-> =>
-  Effect.gen(function* () {
+  url: URL,
+): Effect.Effect<HttpServerResponse.HttpServerResponse | null, HistoryError, HistoryStore> =>
+  Effect.gen(function* handleFileRoutes() {
     const match = FILE_ROUTE_PATTERN.exec(url.pathname);
     if (match === null || request.method !== "GET") {
       return null;
@@ -448,11 +571,7 @@ const handleFileRoutes = (
 
     if (action === "search") {
       return jsonWithCors(
-        searchWorkspaceFiles(
-          location.cwd,
-          workspaceId,
-          url.searchParams.get("q") ?? ""
-        )
+        searchWorkspaceFiles(location.cwd, workspaceId, url.searchParams.get("q") ?? ""),
       );
     }
 
@@ -464,15 +583,12 @@ const handleFileRoutes = (
     if (!contained.ok) {
       return errorResponse(
         `path is not inside the workspace: ${rawPath}`,
-        contained.reason === "invalid_path" ? 400 : 403
+        contained.reason === "invalid_path" ? 400 : 403,
       );
     }
 
     if (action === "content") {
-      const content = readWorkspaceFileContent(
-        contained.absolutePath,
-        contained.relativePath
-      );
+      const content = readWorkspaceFileContent(contained.absolutePath, contained.relativePath);
       if (content === null) {
         return notFoundResponse(`unknown file: ${contained.relativePath}`);
       }
@@ -483,11 +599,7 @@ const handleFileRoutes = (
     const scope = scopeParam === "branch" ? "branch" : "working";
     const baseBranch =
       scope === "branch"
-        ? yield* resolveBaseBranch(
-            historyStore,
-            workspaceId,
-            location.projectId
-          )
+        ? yield* resolveBaseBranch(historyStore, workspaceId, location.projectId)
         : null;
     return jsonWithCors(
       readWorkspaceFileDiff({
@@ -496,7 +608,7 @@ const handleFileRoutes = (
         root: location.cwd,
         scope,
         workspaceId,
-      })
+      }),
     );
   });
 
@@ -516,13 +628,13 @@ const CONTEXT_HISTORY_TURN_LIMIT = 100;
  */
 const handleContextRoute = (
   request: HttpServerRequest.HttpServerRequest,
-  url: URL
+  url: URL,
 ): Effect.Effect<
   HttpServerResponse.HttpServerResponse | null,
   HistoryError,
   HistoryStore | ChatHub
 > =>
-  Effect.gen(function* () {
+  Effect.gen(function* handleContextRoute() {
     const match = CONTEXT_ROUTE_PATTERN.exec(url.pathname);
     if (match === null || request.method !== "GET") {
       return null;
@@ -553,12 +665,12 @@ const handleContextRoute = (
         turns,
         usage,
         workspaceId,
-      })
+      }),
     );
   });
 
 export const handleHttpRequest = (
-  options: ChatServerOptions
+  options: ChatServerOptions,
 ): Effect.Effect<
   HttpServerResponse.HttpServerResponse,
   HistoryError | SocketError | HttpServerError,
@@ -569,97 +681,49 @@ export const handleHttpRequest = (
   | ChildProcessSpawner.ChildProcessSpawner
   | ScriptRunner
 > =>
-  Effect.gen(function* () {
+  Effect.gen(function* handleHttpRequest() {
     const request = yield* HttpServerRequest.HttpServerRequest;
     if (request.method === "OPTIONS") {
       return HttpServerResponse.empty({ status: 204 }).pipe(
         HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
         HttpServerResponse.setHeader(
           "Access-Control-Allow-Methods",
-          "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+          "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
         ),
         HttpServerResponse.setHeader(
           "Access-Control-Allow-Headers",
-          "Authorization, Content-Type, X-Sakti-Token, X-Sakti-Workspace-Id, Mcp-Session-Id, Mcp-Protocol-Version"
-        )
+          "Authorization, Content-Type, X-Sakti-Token, X-Sakti-Workspace-Id, X-Sakti-Tool-Exposure, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Name",
+        ),
+        HttpServerResponse.setHeader(
+          "Access-Control-Expose-Headers",
+          "Mcp-Session-Id, Mcp-Protocol-Version",
+        ),
       );
     }
     const url = new URL(request.url, "http://localhost");
 
     // Streamable HTTP `/mcp`: harnesses authenticate with `x-sakti-token`
-    // (Bearer also accepted) and scope every call with
-    // `x-sakti-workspace-id`, so one endpoint serves Plan and Missions with
-    // strictly different tool surfaces.
-    if (url.pathname === "/mcp") {
-      const headerToken = request.headers["x-sakti-token"];
-      const mcpAuthorized =
-        headerToken === options.token ||
-        request.headers["authorization"] === `Bearer ${options.token}`;
-      if (!mcpAuthorized) {
-        return HttpServerResponse.jsonUnsafe(
-          {
-            error: { code: -32_001, message: "unauthorized" },
-            id: null,
-            jsonrpc: "2.0",
-          },
-          { status: 401 }
-        ).pipe(
-          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
-        );
-      }
-      if (request.method !== "POST") {
-        return HttpServerResponse.text("method not allowed", {
-          status: 405,
-        }).pipe(
-          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
-        );
-      }
-      const workspaceId = request.headers["x-sakti-workspace-id"] ?? "";
+    // (Bearer also accepted) and scope every call with `x-sakti-workspace-id`,
+    // so one endpoint serves Plan and Missions with strictly different tool
+    // surfaces. `handleMcpHttpRequest` owns the HTTP policy (CORS, 401/400/403,
+    // SSE on GET) and routes the frame to either `McpServer.layerHttp` or the
+    // stateless JSON-RPC fallback.
+    if (url.pathname === MCP_PATH) {
       const historyStore = yield* HistoryStore;
-      const location =
-        workspaceId.length === 0
-          ? null
-          : yield* historyStore.getWorkspaceLocation(workspaceId);
-      if (location === null) {
-        return HttpServerResponse.jsonUnsafe(
-          {
-            error: {
-              code: -32_002,
-              message: "missing or unknown x-sakti-workspace-id header",
-            },
-            id: null,
-            jsonrpc: "2.0",
-          },
-          { status: 400 }
-        ).pipe(
-          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
-        );
-      }
-      const body = yield* request.json.pipe(
-        Effect.catch(() => Effect.succeed(undefined))
-      );
       const hub = yield* ChatHub;
-      const reply = yield* handleMcpMessage({
-        executor: hub.missionTools,
-        kind: location.kind,
-        message: body,
-        workspaceId,
+      return yield* handleMcpHttpRequest({
+        historyStore,
+        missionTools: hub.missionTools,
+        request,
+        streamable: options.mcp?.current,
+        token: options.token,
       });
-      const response = toMcpHttpResponse(reply);
-      return (
-        response.body === undefined
-          ? HttpServerResponse.empty({ status: response.status })
-          : HttpServerResponse.jsonUnsafe(response.body, {
-              status: response.status,
-            })
-      ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
     }
 
     if (!isAuthorized(request, options.token)) {
-      return HttpServerResponse.jsonUnsafe(
-        { error: "unauthorized" },
-        { status: 401 }
-      ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+      return HttpServerResponse.jsonUnsafe({ error: "unauthorized" }, { status: 401 }).pipe(
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+      );
     }
 
     if (url.pathname === "/health") {
@@ -673,7 +737,7 @@ export const handleHttpRequest = (
       const hub = yield* ChatHub;
       const harnesses = yield* hub.harnessAvailability();
       return HttpServerResponse.jsonUnsafe({ harnesses }).pipe(
-        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
       );
     }
 
@@ -690,7 +754,7 @@ export const handleHttpRequest = (
       yield* Effect.catchIf(
         hub.registerConnection(socket, chunkToCommand),
         () => true,
-        () => Effect.void
+        () => Effect.void,
       );
       return HttpServerResponse.empty();
     }
@@ -705,7 +769,7 @@ export const handleHttpRequest = (
         limit: query.limit,
       });
       return HttpServerResponse.jsonUnsafe({ turns }).pipe(
-        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
       );
     }
 
@@ -714,26 +778,21 @@ export const handleHttpRequest = (
       const historyStore = yield* HistoryStore;
       const projects = yield* historyStore.listProjects();
       return HttpServerResponse.jsonUnsafe({ projects }).pipe(
-        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
       );
     }
     if (projectsMatch && request.method === "POST") {
       const historyStore = yield* HistoryStore;
-      const body = yield* request.json.pipe(
-        Effect.catch(() => Effect.succeed(undefined))
-      );
+      const body = yield* request.json.pipe(Effect.catch(() => Effect.succeed(undefined)));
       const input = parseProjectBody(body);
       if (input === null) {
-        return errorResponse(
-          "rootPath must be an existing absolute directory",
-          400
-        );
+        return errorResponse("rootPath must be an existing absolute directory", 400);
       }
       // Registering the same folder twice returns the existing project.
       const existing = yield* historyStore.getProjectByRootPath(input.rootPath);
       if (existing !== null) {
         return HttpServerResponse.jsonUnsafe({ project: existing }).pipe(
-          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+          HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
         );
       }
       const project = yield* historyStore.createProject(input);
@@ -741,7 +800,7 @@ export const handleHttpRequest = (
       const hub = yield* ChatHub;
       yield* hub.applyPlanProfileDefaults(planWorkspaceId(project.id));
       return HttpServerResponse.jsonUnsafe({ project }, { status: 201 }).pipe(
-        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
       );
     }
 
@@ -760,16 +819,14 @@ export const handleHttpRequest = (
         (workspaceId) => scriptRunner.killWorkspace(workspaceId),
         {
           discard: true,
-        }
+        },
       );
       return HttpServerResponse.empty({ status: 204 }).pipe(
-        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
       );
     }
 
-    const onboardingMatch = /^\/workspaces\/([^/]+)\/onboarding$/u.exec(
-      url.pathname
-    );
+    const onboardingMatch = /^\/workspaces\/([^/]+)\/onboarding$/u.exec(url.pathname);
     if (onboardingMatch !== null && request.method === "GET") {
       const historyStore = yield* HistoryStore;
       const workspaceId = decodeURIComponent(onboardingMatch[1] ?? "");
@@ -807,16 +864,14 @@ export const handleHttpRequest = (
         onSuccess: (dto) =>
           Effect.succeed(
             HttpServerResponse.jsonUnsafe(dto).pipe(
-              HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
-            )
+              HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+            ),
           ),
       });
     }
 
     const scriptActionMatch =
-      /^\/workspaces\/([^/]+)\/scripts\/([^/]+)\/(start|stop|restart)$/u.exec(
-        url.pathname
-      );
+      /^\/workspaces\/([^/]+)\/scripts\/([^/]+)\/(start|stop|restart)$/u.exec(url.pathname);
     if (scriptActionMatch !== null && request.method === "POST") {
       const scriptRunner = yield* ScriptRunner;
       const workspaceId = decodeURIComponent(scriptActionMatch[1] ?? "");
@@ -833,15 +888,15 @@ export const handleHttpRequest = (
         onSuccess: (state) =>
           Effect.succeed(
             HttpServerResponse.jsonUnsafe({ script: state }).pipe(
-              HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
-            )
+              HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+            ),
           ),
       });
     }
 
     const missionActionMatch =
-      /^\/workspaces\/([^/]+)\/(approve-build|complete-merge|mark-done|archive)$/u.exec(
-        url.pathname
+      /^\/workspaces\/([^/]+)\/(approve-mission|dismiss-mission|approve-build|complete-merge|mark-done|start-onboarding|archive)$/u.exec(
+        url.pathname,
       );
     if (missionActionMatch !== null && request.method === "POST") {
       const hub = yield* ChatHub;
@@ -850,8 +905,31 @@ export const handleHttpRequest = (
       if (route === undefined) {
         return notFoundResponse(`unknown mission action: ${url.pathname}`);
       }
+      const body =
+        route.action === "approve_build" || route.action === "approve_mission"
+          ? yield* request.json.pipe(Effect.catch(() => Effect.succeed(null)))
+          : null;
+      const parsedMode: ApproveBuildModeInput =
+        route.action === "approve_build" ? parseApproveBuildMode(body) : { kind: "default" };
+      if (parsedMode.kind === "invalid") {
+        return jsonWithCors(
+          {
+            error: {
+              code: "invalid_input",
+              message: `unknown build execution mode: ${parsedMode.raw} (use "seq", "dag", or "max")`,
+            },
+          },
+          400,
+        );
+      }
+      const mode = parsedMode.kind === "valid" ? parsedMode.mode : undefined;
+      const baseBranch =
+        route.action === "approve_mission" ? parseApproveMissionBaseBranch(body) : undefined;
       return yield* Effect.matchEffect(
-        hub.missionAction(workspaceId, route.action),
+        hub.missionAction(workspaceId, route.action, {
+          ...(mode === undefined ? {} : { mode }),
+          ...(baseBranch === undefined ? {} : { baseBranch }),
+        }),
         {
           onFailure: (error: MissionError) =>
             Effect.succeed(
@@ -859,27 +937,50 @@ export const handleHttpRequest = (
                 {
                   error: { code: error.code, message: error.message },
                 },
-                { status: missionErrorStatus(error) }
-              ).pipe(
-                HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
-              )
+                { status: missionErrorStatus(error) },
+              ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")),
             ),
           onSuccess: (outcome) =>
             Effect.succeed(
               HttpServerResponse.jsonUnsafe({
                 conflict: outcome.conflict ?? null,
                 mission: outcome.mission,
-              }).pipe(
-                HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
-              )
+              }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")),
             ),
-        }
+        },
       );
     }
 
-    const missionReadMatch = /^\/workspaces\/([^/]+)\/mission$/u.exec(
-      url.pathname
-    );
+    const branchesMatch = /^\/workspaces\/([^/]+)\/branches$/u.exec(url.pathname);
+    if (branchesMatch !== null && request.method === "GET") {
+      const historyStore = yield* HistoryStore;
+      const workspaceId = decodeURIComponent(branchesMatch[1] ?? "");
+      const location = yield* historyStore.getWorkspaceLocation(workspaceId);
+      if (location === null) {
+        return notFoundResponse(`unknown workspace: ${workspaceId}`);
+      }
+      return HttpServerResponse.jsonUnsafe({
+        branches: listLocalBranches(location.cwd),
+        currentBranch: resolveCurrentBranch(location.cwd),
+      }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+    }
+
+    const specFilesMatch = /^\/workspaces\/([^/]+)\/spec-files$/u.exec(url.pathname);
+    if (specFilesMatch !== null && request.method === "GET") {
+      const historyStore = yield* HistoryStore;
+      const workspaceId = decodeURIComponent(specFilesMatch[1] ?? "");
+      const location = yield* historyStore.getWorkspaceLocation(workspaceId);
+      if (location === null) {
+        return notFoundResponse(`unknown workspace: ${workspaceId}`);
+      }
+      const missionSlug = missionSlugFromId(workspaceId);
+      return HttpServerResponse.jsonUnsafe({
+        dir: missionSpecDirRelative(missionSlug),
+        files: listMissionSpecFiles(location.cwd, missionSlug),
+      }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
+    }
+
+    const missionReadMatch = /^\/workspaces\/([^/]+)\/mission$/u.exec(url.pathname);
     if (missionReadMatch !== null && request.method === "GET") {
       const hub = yield* ChatHub;
       const workspaceId = decodeURIComponent(missionReadMatch[1] ?? "");
@@ -888,19 +989,17 @@ export const handleHttpRequest = (
         return notFoundResponse(`unknown workspace: ${workspaceId}`);
       }
       return HttpServerResponse.jsonUnsafe({ mission }).pipe(
-        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+        HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
       );
     }
 
     return HttpServerResponse.text("not found", { status: 404 }).pipe(
-      HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*")
+      HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
     );
   });
 
-export const nodeHttpServerLayer: Layer.Layer<
-  HttpServer.HttpServer,
-  ServeError
-> = NodeHttpServer.layer(() => http.createServer(), {
-  port: 0,
-  host: "127.0.0.1",
-});
+export const nodeHttpServerLayer: Layer.Layer<HttpServer.HttpServer, ServeError> =
+  NodeHttpServer.layer(() => http.createServer(), {
+    port: 0,
+    host: "127.0.0.1",
+  });

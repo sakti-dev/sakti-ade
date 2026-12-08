@@ -1,51 +1,67 @@
-import { FiAlertTriangle } from "solid-icons/fi";
-import { createEffect, createMemo, Show } from "solid-js";
+import type { OnboardingStatusDto } from "@sakti-code/server";
+import { FiTerminal } from "solid-icons/fi";
+import { createEffect, createMemo, createSignal, flush, Show } from "solid-js";
 
-import { sendMessage } from "~/domains/chat/stores/chat-store";
 import {
   activeContextKey,
   activeWorkspace,
+  isMissionActionPending,
+  missions,
+  startOnboardingMission,
 } from "~/domains/workspace/stores/workspace-store";
 import { cn } from "~/shared/lib/cn";
 
-import {
-  needsOnboarding,
-  onboardingFor,
-  refreshOnboarding,
-} from "../stores/onboarding-store";
+import { needsOnboarding, onboardingFor, refreshOnboarding } from "../stores/onboarding-store";
 
-export const ONBOARDING_PROMPT = [
-  "Onboard this project for Sakti Code:",
-  "1. If the folder is not a git repository yet, run `git init` and create an initial commit.",
-  "2. Author an AGENTS.md describing the project, its conventions, and how to build/test/lint it.",
-  "3. Scaffold `.sakti/scripts.json` declaring the project's named run scripts (for example `dev`, `check`, `test`) mapped to their shell commands.",
-  "Do not change any other files.",
-].join("\n");
+const secondaryButtonClass = cn(
+  "border-border text-muted-foreground hover:bg-accent hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+);
 
-const missingLabels = (status: {
-  hasAgentsMd: boolean;
-  hasGitCommit: boolean;
-  hasSaktiDir: boolean;
-}): string => {
-  const missing: string[] = [];
-  if (!status.hasGitCommit) {
-    missing.push("a git commit");
-  }
-  if (!status.hasAgentsMd) {
-    missing.push("AGENTS.md");
-  }
-  if (!status.hasSaktiDir) {
-    missing.push(".sakti/");
-  }
-  return missing.join(", ");
+const primaryButtonClass = cn(
+  "border-primary bg-primary hover:not-disabled:bg-primary/90 inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium text-white transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+);
+
+interface MissingArtifact {
+  readonly label: string;
+  readonly summary: string;
+}
+
+const missingArtifacts = (status: OnboardingStatusDto): readonly MissingArtifact[] => [
+  ...(status.hasGitCommit ? [] : [{ label: "git commit", summary: "a git commit" }]),
+  ...(status.hasAgentsMd ? [] : [{ label: "AGENTS.md", summary: "AGENTS.md" }]),
+  ...(status.hasAgentsScripts
+    ? []
+    : [{ label: ".agents/scripts.json", summary: ".agents/scripts.json" }]),
+];
+
+const [dismissedByWorkspace, setDismissedByWorkspace] = createSignal<Record<string, boolean>>({});
+
+const isDismissed = (workspaceId: string): boolean => dismissedByWorkspace()[workspaceId] === true;
+
+const dismissOnboardingCard = (workspaceId: string): void => {
+  flush(() => {
+    setDismissedByWorkspace((prev) => ({ ...prev, [workspaceId]: true }));
+  });
 };
 
+/** Clears local dismissals (test isolation; the card never resurfaces on its own). */
+export const resetOnboardingDismissals = (): void => {
+  flush(() => {
+    setDismissedByWorkspace({});
+  });
+};
+
+const hasActiveOnboardingMission = (): boolean =>
+  missions().some(
+    (mission) => mission.workflow === "onboarding" && mission.status !== "done",
+  );
+
 /**
- * Non-blocking onboarding banner for Plan workspaces whose folder is missing
- * git commits / AGENTS.md / .sakti/. Running it dispatches an onboarding
- * prompt to the Plan chat.
+ * Docked onboarding card above the Plan composer for folders missing a git
+ * commit, `AGENTS.md`, or `.agents/scripts.json`. Running it creates (or
+ * re-focuses) the project's Onboarding Mission and switches into it.
  */
-export const OnboardingBanner = () => {
+export const OnboardingCard = () => {
   const workspaceId = createMemo(() => activeContextKey());
 
   // Re-check when the Plan workspace changes; the WS turn-end hook in
@@ -59,48 +75,78 @@ export const OnboardingBanner = () => {
       if (deps.isPlan && deps.workspaceId.length > 0) {
         void refreshOnboarding(deps.workspaceId);
       }
-    }
+    },
   );
 
   const status = createMemo(() => onboardingFor(workspaceId()));
-  const missing = createMemo(() => {
+  const missing = createMemo<readonly MissingArtifact[]>(() => {
     const current = status();
-    return current === undefined ? "" : missingLabels(current);
+    return current === undefined ? [] : missingArtifacts(current);
   });
   const show = () => {
     const current = status();
     return (
       activeWorkspace().type === "plan" &&
       current !== undefined &&
-      needsOnboarding(current)
+      needsOnboarding(current) &&
+      !isDismissed(workspaceId()) &&
+      !hasActiveOnboardingMission()
     );
   };
 
   return (
     <Show when={show()}>
-      <section
-        aria-label="Project onboarding"
-        class="border-warning/40 bg-warning/10 text-foreground mx-3 mt-2 flex items-center gap-3 rounded-lg border px-3 py-2"
-      >
-        <span aria-hidden="true" class="text-warning shrink-0">
-          <FiAlertTriangle size={14} />
-        </span>
-        <p class="text-muted-foreground min-w-0 flex-1 text-xs leading-relaxed">
-          This project is missing{" "}
-          <span class="text-foreground font-medium">{missing()}</span>. Run
-          onboarding to set up git, AGENTS.md, and project scripts.
-        </p>
-        <button
-          class={cn(
-            "border-input bg-secondary shrink-0 rounded-md border px-2.5 py-1",
-            "text-foreground hover:bg-accent text-xs font-medium transition-colors"
-          )}
-          onClick={() => sendMessage(ONBOARDING_PROMPT)}
-          type="button"
-        >
-          Run onboarding
-        </button>
-      </section>
+      <div class="px-6 pt-2" data-workspace-id={workspaceId()}>
+        <div class="mx-auto max-w-[720px]">
+          <section
+            aria-label="Project onboarding"
+            class="border-border bg-card flex flex-col gap-2.5 rounded-lg border px-3.5 py-3"
+            data-testid="onboarding-card"
+          >
+            <div class="flex items-center gap-2">
+              <span class="bg-primary/15 text-primary inline-flex h-5 w-5 shrink-0 items-center justify-center rounded">
+                <FiTerminal aria-hidden="true" size={12} />
+              </span>
+              <span class="text-foreground min-w-0 truncate text-xs font-semibold">
+                Project onboarding
+              </span>
+              <span class="text-muted-foreground text-[11px]">Workspace setup</span>
+              <span class="border-border bg-secondary text-muted-foreground ml-auto truncate rounded border px-1.5 py-0.5 font-mono text-[10.5px]">
+                {missing().map((artifact) => artifact.label).join(" · ")}
+              </span>
+            </div>
+            <p class="text-muted-foreground line-clamp-2 min-w-0 flex-1 text-xs leading-relaxed">
+              Launch an Onboarding Mission on this project root to scan the repository and installed
+              skills, pick workflow skills per phase, and set up AGENTS.md and .agents/scripts.json.
+            </p>
+            <div class="border-border/70 flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+              <span class="text-muted-foreground text-[11px]">
+                Missing {missing().map((artifact) => artifact.summary).join(", ")}
+              </span>
+              <div class="flex items-center gap-1.5">
+                <button
+                  class={secondaryButtonClass}
+                  onClick={() => dismissOnboardingCard(workspaceId())}
+                  type="button"
+                >
+                  Dismiss
+                </button>
+                <button
+                  class={primaryButtonClass}
+                  disabled={isMissionActionPending(workspaceId())}
+                  onClick={() => void startOnboardingMission(workspaceId())}
+                  type="button"
+                >
+                  Run onboarding
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
     </Show>
   );
 };
+
+/** Backwards-compatible alias for the pre-docked banner export. */
+export const OnboardingBanner = OnboardingCard;

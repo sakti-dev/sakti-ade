@@ -25,9 +25,13 @@ Sakti Code is a desktop coding agent built from scratch with **Electron** and **
 - **Visual Verification**: Use `orca-cli` (embedded browser) or `orca-computer-use` (native Electron window) to inspect and verify UI/CSS changes directly instead of guessing.
 - **ui-sdk**: Before using `ui-sdk`, follow the `ui-sdk` skill if it's installed, and read `node_modules/@ui-sdk/solid/docs/llms.txt`. To build a new component, also search `node_modules/@ui-sdk/solid/docs/core.md` by heading, and read `rendering.md` next to it.
 
-## Codebase Navigation — ripwire
+## Code Exploration (`codedb`)
 
-Before opening or searching files to answer "how does X work / where is X", plan a change, or check what a change breaks, follow the `ripwire` skill in `.agents/skills/ripwire/SKILL.md` and run the one ripwire command that fits the question first; read only the file ranges it names. Pass the same instructions to subagents. Before saying done, run `ripwire . --quality-delta` and fix anything it says got worse.
+When `codedb` is available (via `codedb` MCP tools or `codedb` CLI in a worktree), prefer it over broad `rg`/directory scans to save tokens and surface exact couplings:
+- **`codedb_context` / `codedb context <task>`**: First move for task orientation; pass `semantic: "local"` (or `--local`) to keep retrieval 100% offline.
+- **`codedb_explain` / `codedb explain <symbol>`**: Definition + all call sites in one call before changing any symbol, enum, or DTO.
+- **`codedb_callpath` / `codedb callpath <from> <to>`**: Trace how execution reaches a callee.
+- **`codedb_list_dir` / `codedb deps <file>`**: Fast gitignored tree listing and import/blast-radius checks.
 
 ## Orchestration Routing Rules
 

@@ -1,8 +1,42 @@
-import { Effect } from "effect";
+import { Duration, Effect, Exit, Fiber, Scope } from "effect";
 
 import type { ConfigOptionDto } from "../protocol.ts";
 import { extractConfigOptions } from "./acp-config-options.ts";
 import type { InstructionsDelivery, ResumePreference } from "./acp-dialect.ts";
+
+/** Default bound for each handshake RPC (`initialize`, `session/new`, ...). */
+export const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
+/**
+ * Default replay-idle gap for `session/load`: once replayed `session/update`
+ * traffic starts, this much silence means the harness is ready provisionally.
+ */
+export const DEFAULT_SESSION_LOAD_REPLAY_IDLE_GAP_MS = 2_000;
+
+const REPLAY_IDLE_POLL_MS = 25;
+
+/**
+ * Shared mutable signal for `session/load` replay activity: the connection
+ * notes every `session/update` that arrives while a reattach is in progress,
+ * and the replay-idle race reads the last activity timestamp.
+ */
+export interface AcpReplayIdleTracker {
+  readonly noteReplayActivity: () => void;
+  readonly reset: () => void;
+  readonly lastReplayActivityAt: () => number | undefined;
+}
+
+export const makeAcpReplayIdleTracker = (): AcpReplayIdleTracker => {
+  let lastReplayActivityAt: number | undefined;
+  return {
+    noteReplayActivity: () => {
+      lastReplayActivityAt = Date.now();
+    },
+    reset: () => {
+      lastReplayActivityAt = undefined;
+    },
+    lastReplayActivityAt: () => lastReplayActivityAt,
+  };
+};
 
 export type AcpSessionStarted =
   | {
@@ -10,12 +44,20 @@ export type AcpSessionStarted =
       readonly sessionId: string;
       readonly cwd: string;
       readonly configOptions: readonly ConfigOptionDto[];
+      /**
+       * True when the harness advertises `loadSession` or
+       * `sessionCapabilities.resume`: a respawned subprocess can reattach to
+       * `sessionId` natively, so the idle reaper can use the short TTL.
+       */
+      readonly supportsNativeRestore: boolean;
     }
   | {
       readonly kind: "resume";
       readonly sessionId: string;
       readonly cwd: string;
       readonly configOptions: readonly ConfigOptionDto[];
+      /** See the `load` variant. */
+      readonly supportsNativeRestore: boolean;
     }
   | {
       readonly kind: "new";
@@ -24,6 +66,8 @@ export type AcpSessionStarted =
       readonly replacedPreviousSession: boolean;
       readonly restoreError?: string | undefined;
       readonly configOptions: readonly ConfigOptionDto[];
+      /** See the `load` variant. */
+      readonly supportsNativeRestore: boolean;
     };
 
 export interface AcpInitializeResult {
@@ -75,9 +119,157 @@ export interface AcpSetupOptions<E> {
   ) => Effect.Effect<unknown, E>;
   readonly errorMessage: (error: E) => string;
   readonly onAttachChange?: ((attaching: boolean) => void) | undefined;
+  /**
+   * Bound (ms) for each handshake RPC (`initialize`, `session/new`,
+   * `session/resume`, `session/load`); defaults to `DEFAULT_STARTUP_TIMEOUT_MS`.
+   */
+  readonly startupTimeoutMs?: number | undefined;
+  /**
+   * Builds the error a handshake RPC fails with when `startupTimeoutMs`
+   * elapses. When omitted, no timeout is applied.
+   */
+  readonly timeoutError?: ((message: string) => E) | undefined;
+  /**
+   * Replay-idle gap (ms) for `session/load`; defaults to
+   * `DEFAULT_SESSION_LOAD_REPLAY_IDLE_GAP_MS`.
+   */
+  readonly sessionLoadReplayIdleGapMs?: number | undefined;
+  /**
+   * Replay activity signal, fed by the connection while a reattach is in
+   * progress. When provided (with `loadScope`), `session/load` races the RPC
+   * response against a replay-idle gap — see `runLoadSessionWithReplayIdle`.
+   */
+  readonly replayTracker?: AcpReplayIdleTracker | undefined;
+  /**
+   * Scope owning the connection: the real `session/load` response fiber and
+   * the late-config adoption fiber are forked into it, so closing the
+   * connection (recycle/shutdown) cancels them cleanly.
+   */
+  readonly loadScope?: Scope.Scope | undefined;
+  /**
+   * Invoked when the real `session/load` response arrives after a provisional
+   * replay-idle win and carries `configOptions`.
+   */
+  readonly onLateConfigOptions?:
+    | ((configOptions: readonly ConfigOptionDto[]) => Effect.Effect<void>)
+    | undefined;
 }
 
 const MAX_SESSION_LIST_PAGES = 5;
+
+/**
+ * Wraps one handshake RPC with the configurable startup timeout, producing
+ * the caller-supplied error type when the bound elapses.
+ */
+const withStartupTimeout = <E>(
+  options: AcpSetupOptions<E>,
+  method: string,
+  effect: Effect.Effect<unknown, E>
+): Effect.Effect<unknown, E> => {
+  const timeoutError = options.timeoutError;
+  if (timeoutError === undefined) {
+    return effect;
+  }
+  const timeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+  return effect.pipe(
+    Effect.timeoutOrElse({
+      duration: Duration.millis(timeoutMs),
+      orElse: () =>
+        Effect.fail(
+          timeoutError(`ACP ${method} timed out after ${timeoutMs} ms`)
+        ),
+    })
+  );
+};
+
+/**
+ * Runs a `session/load` restore with replay-idle readiness:
+ *
+ * - The RPC response fiber is forked into `scope`, so a provisional win below
+ *   leaves the real request running (still bounded by `timeoutMs`).
+ * - Once replay activity has started (`replayTracker`), a silent gap of
+ *   `idleGapMs` wins the race provisionally: the caller treats the session as
+ *   loaded, clears the attach suppression, and proceeds with the turn.
+ * - When the provisional win happens, a scoped background fiber keeps awaiting
+ *   the real response and hands late `configOptions` to `onLateConfigOptions`;
+ *   closing the connection scope (recycle/shutdown) cancels it.
+ */
+export const runLoadSessionWithReplayIdle = <E>(options: {
+  readonly request: (
+    method: string,
+    params: unknown
+  ) => Effect.Effect<unknown, E>;
+  readonly params: unknown;
+  readonly replayTracker: AcpReplayIdleTracker;
+  readonly idleGapMs: number;
+  readonly timeoutMs: number;
+  readonly timeoutError: (message: string) => E;
+  readonly scope: Scope.Scope;
+  readonly onLateConfigOptions?:
+    | ((configOptions: readonly ConfigOptionDto[]) => Effect.Effect<void>)
+    | undefined;
+}): Effect.Effect<
+  { readonly result: unknown; readonly provisional: boolean },
+  E
+> =>
+  Effect.gen(function* () {
+    const { replayTracker, scope, timeoutError, timeoutMs } = options;
+    replayTracker.reset();
+    const responseFiber = yield* options
+      .request("session/load", options.params)
+      .pipe(
+        Effect.timeoutOrElse({
+          duration: Duration.millis(timeoutMs),
+          orElse: () =>
+            Effect.fail(
+              timeoutError(`ACP session/load timed out after ${timeoutMs} ms`)
+            ),
+        }),
+        Effect.forkIn(scope)
+      );
+    const awaitResponse = Fiber.join(responseFiber).pipe(
+      Effect.map((result) => ({ provisional: false, result }) as const)
+    );
+    const idleFiber = yield* Effect.gen(function* () {
+      while (true) {
+        const last = replayTracker.lastReplayActivityAt();
+        if (last !== undefined && Date.now() - last >= options.idleGapMs) {
+          return { provisional: true, result: {} } as const;
+        }
+        yield* Effect.sleep(REPLAY_IDLE_POLL_MS);
+      }
+    }).pipe(Effect.forkIn(scope));
+    const awaitReplayIdle = Fiber.join(idleFiber);
+    const winner = yield* Effect.raceFirst(awaitResponse, awaitReplayIdle).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(timeoutMs),
+        orElse: () =>
+          Effect.fail(
+            timeoutError(`ACP session/load timed out after ${timeoutMs} ms`)
+          ),
+      }),
+      Effect.ensuring(Fiber.interrupt(idleFiber).pipe(Effect.ignore)),
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit) && exit.value.provisional
+          ? Effect.void
+          : Fiber.interrupt(responseFiber).pipe(Effect.ignore)
+      )
+    );
+    if (winner.provisional && options.onLateConfigOptions !== undefined) {
+      const onLateConfigOptions = options.onLateConfigOptions;
+      yield* Fiber.join(responseFiber).pipe(
+        Effect.flatMap((result) => {
+          const configOptions = extractConfigOptions(result);
+          return configOptions.length > 0
+            ? onLateConfigOptions(configOptions)
+            : Effect.void;
+        }),
+        Effect.ignore,
+        Effect.forkIn(scope)
+      );
+    }
+    return winner;
+  });
 
 const findListedSessionCwd = <E>(
   request: AcpSetupOptions<E>["request"],
@@ -117,16 +309,13 @@ const findListedSessionCwd = <E>(
     return undefined;
   });
 
-const tryOpenSavedSession = <E>(options: {
-  readonly method: "session/load" | "session/resume";
-  readonly sessionId: string;
-  readonly cwd: string;
-  readonly supportsList: boolean;
-  readonly mcpServers: readonly AcpMcpServer[];
-  readonly request: AcpSetupOptions<E>["request"];
-  readonly errorMessage: AcpSetupOptions<E>["errorMessage"];
-  readonly onAttachChange?: ((attaching: boolean) => void) | undefined;
-}): Effect.Effect<
+const tryOpenSavedSession = <E>(
+  options: AcpSetupOptions<E> & {
+    readonly method: "session/load" | "session/resume";
+    readonly sessionId: string;
+    readonly supportsList: boolean;
+  }
+): Effect.Effect<
   | {
       readonly ok: true;
       readonly cwd: string;
@@ -136,6 +325,40 @@ const tryOpenSavedSession = <E>(options: {
   never
 > =>
   Effect.gen(function* () {
+    const runAttempt = (targetCwd: string): Effect.Effect<unknown, E> => {
+      const params = {
+        sessionId: options.sessionId,
+        cwd: targetCwd,
+        mcpServers: [...(options.mcpServers ?? [])],
+      };
+      if (
+        options.method === "session/load" &&
+        options.replayTracker !== undefined &&
+        options.loadScope !== undefined &&
+        options.timeoutError !== undefined
+      ) {
+        return runLoadSessionWithReplayIdle({
+          request: options.request,
+          params,
+          replayTracker: options.replayTracker,
+          idleGapMs:
+            options.sessionLoadReplayIdleGapMs ??
+            DEFAULT_SESSION_LOAD_REPLAY_IDLE_GAP_MS,
+          timeoutMs: options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
+          timeoutError: options.timeoutError,
+          scope: options.loadScope,
+          ...(options.onLateConfigOptions === undefined
+            ? {}
+            : { onLateConfigOptions: options.onLateConfigOptions }),
+        }).pipe(Effect.map(({ result }) => result));
+      }
+      return withStartupTimeout(
+        options,
+        options.method,
+        options.request(options.method, params)
+      );
+    };
+
     const attemptLoad = (
       targetCwd: string
     ): Effect.Effect<
@@ -151,23 +374,19 @@ const tryOpenSavedSession = <E>(options: {
         options.onAttachChange?.(true);
       }).pipe(
         Effect.andThen(
-          options
-            .request(options.method, {
-              sessionId: options.sessionId,
-              cwd: targetCwd,
-              mcpServers: [...options.mcpServers],
+          runAttempt(targetCwd).pipe(
+            Effect.match({
+              onFailure: (error) => ({ ok: false as const, error }),
+              onSuccess: (result) => ({
+                ok: true as const,
+                cwd: targetCwd,
+                configOptions: extractConfigOptions(result),
+              }),
             })
-            .pipe(
-              Effect.match({
-                onFailure: (error) => ({ ok: false as const, error }),
-                onSuccess: (result) => ({
-                  ok: true as const,
-                  cwd: targetCwd,
-                  configOptions: extractConfigOptions(result),
-                }),
-              })
-            )
+          )
         ),
+        // Any exit — success, RPC failure, or startup timeout — clears the
+        // attach suppression so the workspace is never left reattaching.
         Effect.ensuring(
           Effect.sync(() => {
             options.onAttachChange?.(false);
@@ -249,18 +468,23 @@ export const setupAcpSession = <E>(
 ): Effect.Effect<AcpSessionStarted, E> =>
   Effect.gen(function* () {
     const mcpServers = options.mcpServers ?? [];
-    const initRaw = yield* options.request("initialize", {
-      protocolVersion: 1,
-      clientInfo: { name: "sakti-code", version: "0.1.0" },
-      ...(options.clientCapabilities === undefined
-        ? {}
-        : { clientCapabilities: options.clientCapabilities }),
-    });
+    const initRaw = yield* withStartupTimeout(
+      options,
+      "initialize",
+      options.request("initialize", {
+        protocolVersion: 1,
+        clientInfo: { name: "sakti-code", version: "0.1.0" },
+        ...(options.clientCapabilities === undefined
+          ? {}
+          : { clientCapabilities: options.clientCapabilities }),
+      })
+    );
     const init = (initRaw ?? {}) as AcpInitializeResult;
     const caps = init.agentCapabilities;
     const supportsLoad = caps?.loadSession === true;
     const supportsResume = caps?.sessionCapabilities?.resume != null;
     const supportsList = caps?.sessionCapabilities?.list != null;
+    const supportsNativeRestore = supportsLoad || supportsResume;
 
     let restoreError: string | undefined;
     if (options.savedSessionId) {
@@ -271,14 +495,11 @@ export const setupAcpSession = <E>(
       });
       if (method !== undefined) {
         const opened = yield* tryOpenSavedSession({
+          ...options,
           method,
           sessionId: options.savedSessionId,
-          cwd: options.cwd,
-          mcpServers,
           supportsList,
-          request: options.request,
-          errorMessage: options.errorMessage,
-          onAttachChange: options.onAttachChange,
+          mcpServers,
         });
         if (opened.ok) {
           return {
@@ -286,6 +507,7 @@ export const setupAcpSession = <E>(
             sessionId: options.savedSessionId,
             cwd: opened.cwd,
             configOptions: opened.configOptions,
+            supportsNativeRestore,
           };
         }
         restoreError =
@@ -297,13 +519,17 @@ export const setupAcpSession = <E>(
       }
     }
 
-    const sessionResult = yield* options.request("session/new", {
-      cwd: options.cwd,
-      mcpServers: [...mcpServers],
-      ...(instructionsMeta(options) === undefined
-        ? {}
-        : { _meta: instructionsMeta(options) }),
-    });
+    const sessionResult = yield* withStartupTimeout(
+      options,
+      "session/new",
+      options.request("session/new", {
+        cwd: options.cwd,
+        mcpServers: [...mcpServers],
+        ...(instructionsMeta(options) === undefined
+          ? {}
+          : { _meta: instructionsMeta(options) }),
+      })
+    );
     const sessionIdValue = (
       sessionResult as { sessionId?: unknown } | undefined
     )?.sessionId;
@@ -318,6 +544,7 @@ export const setupAcpSession = <E>(
       cwd: options.cwd,
       replacedPreviousSession: Boolean(options.savedSessionId),
       configOptions: extractConfigOptions(sessionResult),
+      supportsNativeRestore,
       ...(restoreError !== undefined ? { restoreError } : {}),
     };
   });

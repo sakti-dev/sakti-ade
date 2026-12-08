@@ -51,3 +51,24 @@ An external coding agent runtime (such as Mistral Vibe or Antigravity) that Sakt
 ## Profile
 
 A named configuration preset (stored in SQLite and edited on `#/settings`) assigning default `(Harness, model, thinking level)` values across **Plan**, **Specify**, **Build**, and **Adversarial Review** roles.
+
+## Leader
+
+The **Mission**'s primary session that aligns on the spec during **Todo** (`specify`), authors the **Contract Freeze** in **Max Parallel** mode, and coordinates **Workers** (answering questions, steering, retrying, or splitting **Work Slices**) during **In Progress** (`build`).
+
+## Worker
+
+A short-lived, zero-history agent session spawned by the **Leader** inside its own git worktree to execute a single **Work Slice** and merge back into the **Mission** branch.
+
+## Work Slice
+
+One worktree-isolated unit of parallelizable work (stored as a DAG task) owned by a single **Worker**, with explicit `ownedPaths` and dependency edges.
+_Avoid_: Todo (for parallel worktree units)
+
+## Todos
+
+An ordered list of sequential implementation steps attached to a **Work Slice** (or **Mission**) that guides a **Worker** through execution and tracks step-by-step progress (`pending`, `in_progress`, `completed`).
+
+## Contract Freeze
+
+The initial **Leader** turn in **Max Parallel** mode (after **Approve to Build**) that writes and commits shared interfaces, schemas, DTOs, and compilable stubs on the **Mission** branch—verified by typecheck—before **Workers** cut their worktrees.

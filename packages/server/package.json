@@ -14,7 +14,12 @@
       "types": "./dist/index.d.mts",
       "import": "./dist/index.mjs"
     },
+    "./orchestration-snapshot": {
+      "types": "./dist/mission/orchestration-snapshot.d.mts",
+      "import": "./dist/mission/orchestration-snapshot.mjs"
+    },
     "./harness/mock-acp-harness.mjs": "./dist/harness/mock-acp-harness.mjs",
+    "./mcp/acp-mcp-stdio-bridge.mjs": "./dist/mcp/acp-mcp-stdio-bridge.mjs",
     "./package.json": "./package.json"
   },
   "scripts": {

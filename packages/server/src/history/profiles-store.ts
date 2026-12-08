@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 
 import { normalizeConfigOptions } from "../harness/acp-config-options.ts";
+import type { RegisteredProviderSpec } from "../harness/harness-contracts.ts";
 import {
   DEFAULT_PROFILE_ID,
   normalizeProfileRoles,
@@ -52,6 +53,46 @@ const toProfileDto = (row: ProfileRow): ProfileDto => ({
   updatedAt: row.updated_at,
 });
 
+/** Raw `registered_providers` row (snake_case, as `node:sqlite` returns it). */
+interface RegisteredProviderRow {
+  readonly id: string;
+  readonly label: string;
+  readonly source: "builtin" | "registry" | "custom";
+  readonly registry_agent_id: string | null;
+  readonly command: string;
+  readonly args_json: string;
+  readonly dialect_id: string;
+  readonly verified: number;
+  readonly installable: number;
+  readonly created_at: string | null;
+  readonly updated_at: string | null;
+}
+
+/** Stored `args_json` as a plain string array; malformed values read `[]`. */
+const parseArgsJson = (raw: string): readonly string[] => {
+  const parsed = parseJson(raw);
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  return parsed.filter((arg): arg is string => typeof arg === "string");
+};
+
+const toProviderSpec = (
+  row: RegisteredProviderRow
+): RegisteredProviderSpec => ({
+  args: parseArgsJson(row.args_json),
+  command: row.command,
+  dialectId: row.dialect_id,
+  id: row.id,
+  installable: row.installable === 1,
+  label: row.label,
+  ...(row.registry_agent_id === null
+    ? {}
+    : { registryAgentId: row.registry_agent_id }),
+  source: row.source,
+  verified: row.verified === 1,
+});
+
 export interface ProfileStore {
   readonly listProfiles: () => readonly ProfileDto[];
   readonly getProfile: (profileId: string) => ProfileDto | null;
@@ -88,9 +129,90 @@ export interface ProfileStore {
     readonly modelId: string | null;
     readonly thinkingLevel: string | null;
   }) => void;
+  /** Every registered ACP provider, built-ins first, ordered by creation. */
+  readonly listRegisteredProviders: () => readonly RegisteredProviderSpec[];
+  /** Upserts one registered provider by id. */
+  readonly upsertRegisteredProvider: (spec: RegisteredProviderSpec) => void;
+  /**
+   * Deletes one registered provider; built-ins are refused. False when the
+   * id is unknown or the provider is built-in.
+   */
+  readonly deleteRegisteredProvider: (providerId: string) => boolean;
 }
 
 const PROFILE_ORDER = "ORDER BY is_builtin DESC, created_at ASC, id ASC";
+
+/**
+ * SQLite CRUD for registered ACP providers (`registered_providers`,
+ * migration 11), split out of `createProfileStore` so each store stays
+ * focused. Built-ins refuse deletion here as a safety net; the Settings
+ * surface surfaces the reason before the store is reached.
+ */
+const createRegisteredProviderStore = (
+  sqlite: DatabaseSync
+): Pick<
+  ProfileStore,
+  | "deleteRegisteredProvider"
+  | "listRegisteredProviders"
+  | "upsertRegisteredProvider"
+> => ({
+  deleteRegisteredProvider: (providerId) => {
+    const row = sqlite
+      .prepare("SELECT source FROM registered_providers WHERE id = ?")
+      .get(providerId) as { source: string } | undefined;
+    if (row === undefined || row.source === "builtin") {
+      return false;
+    }
+    sqlite
+      .prepare("DELETE FROM registered_providers WHERE id = ?")
+      .run(providerId);
+    return true;
+  },
+
+  listRegisteredProviders: () =>
+    (
+      sqlite
+        .prepare(
+          `SELECT * FROM registered_providers
+           ORDER BY source = 'builtin' DESC, created_at ASC, id ASC`
+        )
+        .all() as unknown as RegisteredProviderRow[]
+    ).map(toProviderSpec),
+
+  upsertRegisteredProvider: (spec) => {
+    const now = nowIso();
+    sqlite
+      .prepare(
+        `INSERT INTO registered_providers (
+           id, label, source, registry_agent_id, command, args_json,
+           dialect_id, verified, installable, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           label = excluded.label,
+           source = excluded.source,
+           registry_agent_id = excluded.registry_agent_id,
+           command = excluded.command,
+           args_json = excluded.args_json,
+           dialect_id = excluded.dialect_id,
+           verified = excluded.verified,
+           installable = excluded.installable,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        spec.id,
+        spec.label,
+        spec.source,
+        spec.registryAgentId ?? null,
+        spec.command,
+        JSON.stringify(spec.args),
+        spec.dialectId,
+        spec.verified ? 1 : 0,
+        spec.installable ? 1 : 0,
+        now,
+        now
+      );
+  },
+});
 
 export const createProfileStore = (sqlite: DatabaseSync): ProfileStore => {
   const selectProfile = (profileId: string): ProfileDto | null => {
@@ -149,6 +271,8 @@ export const createProfileStore = (sqlite: DatabaseSync): ProfileStore => {
   };
 
   return {
+    ...createRegisteredProviderStore(sqlite),
+
     createProfile: (input) => {
       const id = allocateProfileId(input.name);
       const now = nowIso();

@@ -1,25 +1,12 @@
 import { randomUUID } from "node:crypto";
 
-import {
-  Context,
-  Deferred,
-  Duration,
-  Effect,
-  Exit,
-  Layer,
-  Scope,
-  Schema,
-} from "effect";
+import { Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Scope, Schema } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import type { Socket, SocketError } from "effect/socket/Socket";
 
 import { normalizeAvailableCommands } from "../harness/acp-available-commands.ts";
-import {
-  connect,
-  harnessCommand,
-  type AcpConnection,
-  type AcpConnectionError,
-} from "../harness/acp-client.ts";
+import { connect, harnessCommand } from "../harness/acp-client.ts";
+import type { AcpConnection, AcpConnectionError } from "../harness/acp-client.ts";
 import {
   isThinkingConfigId,
   normalizeConfigOptions,
@@ -30,63 +17,90 @@ import {
   extractSecurityWarning,
   isRecoverableSessionLoss,
   mapHarnessError,
-  type AcpDialect,
-  type AcpHarnessId,
 } from "../harness/acp-dialect.ts";
+import type { AcpDialect, AcpFrameRecord, AcpHarnessId } from "../harness/acp-dialect.ts";
+import type { AcpMcpServer, AcpSessionStarted } from "../harness/acp-session-setup.ts";
+import { AcpContextTimeline, toUsageEvent } from "../harness/context-timeline.ts";
+import type { AcpContextUsage } from "../harness/context-timeline.ts";
+import { makeNoopHarnessInstaller } from "../harness/harness-contracts.ts";
+import type { HarnessInstaller } from "../harness/harness-contracts.ts";
+import { createHarnessRegistry } from "../harness/harness-registry.ts";
+import type { CreateHarnessRegistryOptions, HarnessRegistry } from "../harness/harness-registry.ts";
+import { HistoryStore } from "../history/history-store.ts";
 import type {
-  AcpMcpServer,
-  AcpSessionStarted,
-} from "../harness/acp-session-setup.ts";
-import {
-  AcpContextTimeline,
-  toUsageEvent,
-  type AcpContextUsage,
-} from "../harness/context-timeline.ts";
-import {
-  createHarnessRegistry,
-  type CreateHarnessRegistryOptions,
-  type HarnessRegistry,
-} from "../harness/harness-registry.ts";
-import {
-  HistoryStore,
-  type MissionRowCreate,
-  type WorkspaceConfigPrefs,
+  MissionProgressDigest,
+  MissionRowCreate,
+  WorkspaceConfigPrefs,
 } from "../history/history-store.ts";
 import {
   buildBuildPrompt,
   buildConflictRecoveryPrompt,
+  buildContractFreezeNudgePrompt,
+  buildContractFreezePrompt,
+  buildMissionDirective,
+  buildOnboardingPrompt,
+  buildPlanDirective,
   buildReviewPrompt,
   buildSpecifyPrompt,
   extractReviewFindings,
+  formatPlanProgressUpdateXml,
   MAX_REVIEW_ROUNDS,
   parseReviewVerdict,
-  type MissionPromptContext,
 } from "../mission/mission-prompts.ts";
+import type { MissionPromptContext } from "../mission/mission-prompts.ts";
+import { missionError } from "../mission/mission-service.ts";
 import {
-  missionError,
-  type CreateMissionInput,
-  type MissionActionOutcome,
-  type MissionError,
-  type MissionToolExecutor,
-  type TransitionMissionInput,
+  buildPermissionRejectOutcome,
+  evaluatePhasePermission,
+  resolvePreToolUseRole,
+} from "../mission/plan-whitelist.ts";
+import { missionSlugFromId } from "../mission/spec-files.ts";
+import {
+  buildDbOrchestrationSnapshot,
+  createDagScheduler,
+  dagFromSpecSummary,
+  validateDagSpec,
+} from "../orchestration/dag-scheduler.ts";
+import type {
+  DagMissionContext,
+  DagScheduler,
+  DagSchedulerCallbacks,
+} from "../orchestration/dag-scheduler.ts";
+import { commitMissionContractChanges } from "../orchestration/branch-integrator.ts";
+import { OrchestrationStore } from "../orchestration/orchestration-store.ts";
+import type { WatchdogToolEvent } from "../orchestration/struggle-watchdog.ts";
+import { branchExists, resolveCurrentBranch } from "../worktree/git.ts";
+import type {
+  CreateMissionInput,
+  CreateMissionResult,
+  LaunchWorkersResult,
+  MissionActionOutcome,
+  MissionError,
+  MissionToolExecutor,
+  PendingMaxBuildPlan,
+  TransitionMissionInput,
 } from "../mission/mission-service.ts";
-import {
-  resolveProfileRole,
-  roleForWorkspace,
-} from "../profiles/profile-roles.ts";
+import { buildSequentialOrchestrationSnapshot } from "../mission/orchestration-snapshot.ts";
+import { resolveProfileRole, roleForWorkspace } from "../profiles/profile-roles.ts";
 import type {
   AcpAvailableCommandDto,
+  AcpRegistryAgentDto,
   AcpToolKind,
   BlockPayload,
   BlockPayloadNotice,
+  ApproveBuildGateDto,
+  ApproveMissionGateDto,
+  BuildExecutionMode,
   ClientCommand,
   ConfigOptionDto,
+  HarnessAvailabilityDto,
+  HarnessVerifyResultDto,
   InterruptedWorkspaceDto,
   MissionAction,
   MissionApprovalDto,
   MissionChangeReason,
-  HarnessAvailabilityDto,
   MissionConflictDto,
+  MissionOrchestrationSnapshotDto,
   PermissionMode,
   PermissionQuestionDto,
   ProfileDto,
@@ -95,16 +109,18 @@ import type {
   ProfileRoles,
   ProjectWithWorkspacesDto,
   QuestionFieldDto,
+  RegisterHarnessInput,
   ServerEvent,
   SettingsProfilesDto,
   WorkspaceRowDto,
 } from "../protocol.ts";
 import { ScriptRunner } from "../scripts/script-runner.ts";
-import { readRangeDiff } from "../worktree/git.ts";
+import { gitDiffStat, readRangeDiff } from "../worktree/git.ts";
 import {
   archiveMissionWorktree,
   createMissionWorktree,
   mergeMissionBranch,
+  previewMissionWorktree,
   renameMissionBranch,
 } from "../worktree/worktree-manager.ts";
 import {
@@ -113,17 +129,86 @@ import {
   resolveInitialWorkspaceHarness,
 } from "./settings-surface.ts";
 
-export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
-  "ChatHubError",
-  {
-    message: Schema.String,
-  }
-) {}
+export class ChatHubError extends Schema.TaggedError<ChatHubError>()("ChatHubError", {
+  message: Schema.String,
+}) {}
 
 /** Default wait for an in-flight `session/prompt` to unwind after cancel. */
 const DEFAULT_CANCEL_UNWIND_TIMEOUT_MS = 3000;
 
+/**
+ * Idle subprocess eviction defaults (T3-aligned): a harness that can
+ * natively reattach (`session/load` / `session/resume`) is reaped after the
+ * short idle TTL; one that cannot falls back to the long TTL so the SQLite
+ * handoff stays the only restore path. A workspace pinned by in-flight work
+ * (turn, steering, unclaimed permission) is evicted only once the pin budget
+ * expires.
+ */
+const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+const DEFAULT_NO_RESUME_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
+
+/**
+ * Phase 5 post-settle defaults: how long a held turn waits at most, and the
+ * quiet gap after the last background tool / permission before finalizing.
+ */
+const DEFAULT_POST_SETTLE_HOLD_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_POST_SETTLE_QUIET_DEBOUNCE_MS = 500;
+
+/** User-visible marker text for a post-settle continuation turn. */
+const POST_SETTLE_CONTINUATION_TEXT = "(background work continuation)";
+
+/** Tool-call statuses that end background-work tracking. */
+const TOOL_CALL_TERMINAL_STATUSES = new Set(["completed", "failed", "error", "cancelled"]);
+
 const CONTINUATION_PROMPT_MAX_CHARS = 500;
+
+/** Completed-Mission digests echoed to a freshly spawned Plan session. */
+const RECENT_PLAN_PROGRESS_LIMIT = 5;
+
+/**
+ * Removes and interrupts a registered per-workspace background fiber unless
+ * the calling fiber is that fiber itself (e.g. an idle reaper or post-settle
+ * hold finalizing its own connection).
+ */
+const interruptTrackedFiber = (
+  fibers: Map<string, Fiber.Fiber<void, never>>,
+  workspaceId: string,
+): Effect.Effect<void> =>
+  Effect.gen(function* interruptTrackedFiber() {
+    const fiber = fibers.get(workspaceId);
+    if (fiber === undefined) {
+      return;
+    }
+    fibers.delete(workspaceId);
+    const currentFiberId = yield* Effect.fiberId;
+    if (fiber.id !== currentFiberId) {
+      yield* Fiber.interrupt(fiber).pipe(Effect.ignore);
+    }
+  });
+
+const PRE_DISPATCH_EXIT_PATTERNS = [
+  "exited",
+  "closed",
+  "stdin failed",
+  "stdout",
+  "epipe",
+  "broken pipe",
+  "killed",
+] as const;
+
+/**
+ * True when an `AcpConnectionError` reflects a subprocess/transport death
+ * before prompt dispatch (eligible for one automatic respawn retry), and false
+ * for timeouts, sign-in failures, or locally settled turns.
+ */
+const isPreDispatchConnectionExit = (message: string): boolean => {
+  const lower = message.toLowerCase();
+  if (lower.includes("timed out") || lower.includes("settled before prompt")) {
+    return false;
+  }
+  return PRE_DISPATCH_EXIT_PATTERNS.some((pattern) => lower.includes(pattern));
+};
 
 /**
  * Compact prompt sent to a workspace whose latest turn ended `interrupted`
@@ -158,10 +243,7 @@ interface ActiveTurn {
   /** Failure detail captured from the failed prompt for the error notice. */
   compactionError?: string | undefined;
   compactionNoticeWritten: boolean;
-  openBlocks: Map<
-    "text" | "thinking",
-    { readonly blockId: string; readonly seq: number }
-  >;
+  openBlocks: Map<"text" | "thinking", { readonly blockId: string; readonly seq: number }>;
   toolCalls: Map<string, Extract<BlockPayload, { kind: "tool_call" }>>;
 }
 
@@ -172,9 +254,7 @@ interface AcpToolLocation {
 
 interface AcpUpdateFrame {
   readonly sessionUpdate?: string;
-  readonly content?:
-    | { readonly type?: string; readonly text?: string }
-    | readonly unknown[];
+  readonly content?: { readonly type?: string; readonly text?: string } | readonly unknown[];
   readonly toolCallId?: string;
   readonly title?: string;
   readonly name?: string;
@@ -198,9 +278,7 @@ interface AcpUpdateFrame {
   readonly availableCommands?: unknown;
 }
 
-const asAcpToolStatus = (
-  status: string | undefined
-): "pending" | "completed" | "error" => {
+const asAcpToolStatus = (status: string | undefined): "pending" | "completed" | "error" => {
   if (status === "completed") {
     return "completed";
   }
@@ -208,6 +286,36 @@ const asAcpToolStatus = (
     return "error";
   }
   return "pending";
+};
+
+/** How often `ChatHub` sweeps the watchdog for silent worker attempts. */
+const WATCHDOG_SWEEP_INTERVAL_MS = 15_000;
+
+/**
+ * Normalizes a settled ACP tool call into the watchdog's status vocabulary: a
+ * zero-exit `completed` command is progress, anything else that finished is a
+ * failure the watchdog counts.
+ */
+const toWatchdogToolEvent = (
+  payload: Extract<BlockPayload, { kind: "tool_call" }>,
+): WatchdogToolEvent => {
+  const settled =
+    payload.status === "pending"
+      ? "pending"
+      : payload.status === "error" ||
+          (payload.exitCode !== undefined && payload.exitCode !== 0)
+        ? "failed"
+        : "completed";
+  const errorText = settled === "failed" ? payload.output : undefined;
+  return {
+    ...(errorText === undefined ? {} : { errorText }),
+    ...(payload.locations === undefined
+      ? {}
+      : { filePaths: payload.locations.map((location) => location.path) }),
+    status: settled,
+    toolKind: payload.toolKind,
+    ...(payload.toolName === undefined ? {} : { toolName: payload.toolName }),
+  };
 };
 
 /** Maps the ACP `mode` option value back onto the client permission mode. */
@@ -219,11 +327,7 @@ const FULL_ACCESS_MODE_VALUES = new Set([
   "yolo",
 ]);
 
-const ACCEPT_EDITS_MODE_VALUES = new Set([
-  "accept_edits",
-  "accept-edits",
-  "acceptEdits",
-]);
+const ACCEPT_EDITS_MODE_VALUES = new Set(["accept_edits", "accept-edits", "acceptEdits"]);
 
 export const permissionModeFromAcpValue = (value: string): PermissionMode => {
   if (FULL_ACCESS_MODE_VALUES.has(value)) {
@@ -237,9 +341,12 @@ export const permissionModeFromAcpValue = (value: string): PermissionMode => {
 
 /** JSON-RPC result for an answered `elicitation/create` form request. */
 const elicitationReply = (
-  command: Extract<ClientCommand, { type: "permission.reply" }>
+  command: Extract<ClientCommand, { type: "permission.reply" }>,
 ):
-  | { readonly action: "accept"; readonly content: Record<string, string> }
+  | {
+      readonly action: "accept";
+      readonly content: Readonly<Record<string, string | readonly string[]>>;
+    }
   | {
       readonly action: "decline";
     } =>
@@ -261,22 +368,14 @@ const ACP_TOOL_KINDS = new Set<AcpToolKind>([
 ]);
 
 const asToolKind = (kind: string | undefined): AcpToolKind =>
-  kind && ACP_TOOL_KINDS.has(kind as AcpToolKind)
-    ? (kind as AcpToolKind)
-    : "other";
+  kind && ACP_TOOL_KINDS.has(kind as AcpToolKind) ? (kind as AcpToolKind) : "other";
 
 const extractToolOutput = (update: AcpUpdateFrame): string | undefined => {
   if (Array.isArray(update.content)) {
     const texts: string[] = [];
     for (const block of update.content) {
-      if (
-        block &&
-        typeof block === "object" &&
-        (block as { type?: unknown }).type === "content"
-      ) {
-        const inner = (
-          block as { content?: { type?: unknown; text?: unknown } }
-        ).content;
+      if (block && typeof block === "object" && (block as { type?: unknown }).type === "content") {
+        const inner = (block as { content?: { type?: unknown; text?: unknown } }).content;
         if (inner?.type === "text" && typeof inner.text === "string") {
           texts.push(inner.text);
         }
@@ -326,7 +425,7 @@ const inferToolName = (
   update: AcpUpdateFrame,
   prevToolName: string | undefined,
   title: string,
-  toolKind: AcpToolKind
+  toolKind: AcpToolKind,
 ): string | undefined => {
   if (typeof update.name === "string" && update.name.trim().length > 0) {
     return update.name.trim();
@@ -341,34 +440,23 @@ const inferToolName = (
       return prefix;
     }
   }
-  return toolKind === "execute"
-    ? "bash"
-    : toolKind === "other"
-      ? undefined
-      : toolKind;
+  return toolKind === "execute" ? "bash" : toolKind === "other" ? undefined : toolKind;
 };
 
 const mergeToolCallPayload = (
   prev: Extract<BlockPayload, { kind: "tool_call" }> | undefined,
-  update: AcpUpdateFrame
+  update: AcpUpdateFrame,
 ): Extract<BlockPayload, { kind: "tool_call" }> => {
   const title =
-    update.title !== undefined && update.title.length > 0
-      ? update.title
-      : (prev?.title ?? "");
+    update.title !== undefined && update.title.length > 0 ? update.title : (prev?.title ?? "");
   const toolKind =
-    update.kind !== undefined
-      ? asToolKind(update.kind)
-      : (prev?.toolKind ?? "other");
+    update.kind === undefined ? (prev?.toolKind ?? "other") : asToolKind(update.kind);
   const toolName = inferToolName(update, prev?.toolName, title, toolKind);
-  const rawInput =
-    update.rawInput !== undefined ? update.rawInput : prev?.rawInput;
+  const rawInput = update.rawInput === undefined ? prev?.rawInput : update.rawInput;
   const output = extractToolOutput(update) ?? prev?.output;
   const exitCode = extractExitCode(update.rawOutput) ?? prev?.exitCode;
   const locations =
-    update.locations && update.locations.length > 0
-      ? update.locations
-      : prev?.locations;
+    update.locations && update.locations.length > 0 ? update.locations : prev?.locations;
 
   return {
     kind: "tool_call",
@@ -376,11 +464,11 @@ const mergeToolCallPayload = (
     title,
     toolKind,
     status: asAcpToolStatus(update.status),
-    ...(toolName !== undefined ? { toolName } : {}),
-    ...(rawInput !== undefined ? { rawInput } : {}),
-    ...(output !== undefined ? { output } : {}),
-    ...(exitCode !== undefined ? { exitCode } : {}),
-    ...(locations !== undefined ? { locations } : {}),
+    ...(toolName === undefined ? {} : { toolName }),
+    ...(rawInput === undefined ? {} : { rawInput }),
+    ...(output === undefined ? {} : { output }),
+    ...(exitCode === undefined ? {} : { exitCode }),
+    ...(locations === undefined ? {} : { locations }),
   };
 };
 
@@ -390,7 +478,7 @@ const mergeToolCallPayload = (
  */
 const pendingConfigTargets = (
   options: readonly ConfigOptionDto[],
-  prefs: WorkspaceConfigPrefs
+  prefs: WorkspaceConfigPrefs,
 ): readonly { configId: string; value: string }[] => {
   const selected = selectedFromConfigOptions(options);
   const pending: { configId: string; value: string }[] = [];
@@ -400,13 +488,8 @@ const pendingConfigTargets = (
       pending.push({ configId: modelOption.id, value: prefs.modelId });
     }
   }
-  if (
-    prefs.thinkingLevel !== null &&
-    selected.thinkingLevel !== prefs.thinkingLevel
-  ) {
-    const thinkingOption = options.find((option) =>
-      isThinkingConfigId(option.id)
-    );
+  if (prefs.thinkingLevel !== null && selected.thinkingLevel !== prefs.thinkingLevel) {
+    const thinkingOption = options.find((option) => isThinkingConfigId(option.id));
     if (thinkingOption !== undefined) {
       pending.push({
         configId: thinkingOption.id,
@@ -424,33 +507,26 @@ const pendingConfigTargets = (
  */
 const createOverrideTracker = (
   historyStore: Context.Service.Shape<typeof HistoryStore>,
-  cache: Map<string, boolean>
+  cache: Map<string, boolean>,
 ): {
   readonly overridesProfileFor: (workspaceId: string) => Effect.Effect<boolean>;
-  readonly setOverridesProfile: (
-    workspaceId: string,
-    overrides: boolean
-  ) => Effect.Effect<void>;
+  readonly setOverridesProfile: (workspaceId: string, overrides: boolean) => Effect.Effect<void>;
 } => ({
   overridesProfileFor: (workspaceId) => {
     const cached = cache.get(workspaceId);
     if (cached !== undefined) {
       return Effect.succeed(cached);
     }
-    return Effect.gen(function* () {
-      const stored = yield* Effect.orDie(
-        historyStore.getWorkspaceOverridesProfile(workspaceId)
-      );
+    return Effect.gen(function* overridesProfileFor() {
+      const stored = yield* Effect.orDie(historyStore.getWorkspaceOverridesProfile(workspaceId));
       cache.set(workspaceId, stored);
       return stored;
     });
   },
   setOverridesProfile: (workspaceId, overrides) =>
-    Effect.gen(function* () {
+    Effect.gen(function* setOverridesProfile() {
       cache.set(workspaceId, overrides);
-      yield* Effect.orDie(
-        historyStore.setWorkspaceOverridesProfile({ overrides, workspaceId })
-      );
+      yield* Effect.orDie(historyStore.setWorkspaceOverridesProfile({ overrides, workspaceId }));
     }),
 });
 
@@ -468,58 +544,45 @@ const createWorkspaceHarnessSwitcher =
     readonly configByWorkspace: Map<string, readonly ConfigOptionDto[]>;
     readonly timelines: Map<string, AcpContextTimeline>;
     readonly initializedSessions: Set<string>;
-    readonly previousSessionByWorkspace: Map<
-      string,
-      { readonly harnessId: AcpHarnessId; readonly harnessSessionId: string }
-    >;
   }) =>
   (
     workspaceId: string,
     nextHarnessId: AcpHarnessId,
-    options?: { readonly clearPrefs?: boolean | undefined }
+    options?: { readonly clearPrefs?: boolean | undefined },
   ): Effect.Effect<void> =>
-    Effect.gen(function* () {
+    Effect.gen(function* createWorkspaceHarnessSwitcher() {
       const {
         configByWorkspace,
         harnessByWorkspace,
-        harnesses,
         historyStore,
         initializedSessions,
-        previousSessionByWorkspace,
         recycleConnection,
         timelines,
       } = deps;
-      const currentSession = yield* Effect.orDie(
-        historyStore.getWorkspaceSession(workspaceId)
-      );
       yield* recycleConnection(workspaceId);
       harnessByWorkspace.set(workspaceId, nextHarnessId);
       configByWorkspace.delete(workspaceId);
       timelines.delete(workspaceId);
       initializedSessions.delete(workspaceId);
 
-      const stashed = previousSessionByWorkspace.get(workspaceId);
-      let restoredSessionId: string | null = null;
-      if (stashed !== undefined && stashed.harnessId === nextHarnessId) {
-        restoredSessionId = stashed.harnessSessionId;
-        previousSessionByWorkspace.delete(workspaceId);
-      } else if (
-        stashed === undefined &&
-        currentSession?.harnessId != null &&
-        currentSession.harnessSessionId != null
-      ) {
-        previousSessionByWorkspace.set(workspaceId, {
-          harnessId: harnesses.normalize(currentSession.harnessId),
-          harnessSessionId: currentSession.harnessSessionId,
-        });
-      }
+      // Phase 7: restore the target harness's last confirmed native session
+      // from `workspace_harness_sessions` if one exists (`A -> B -> A`),
+      // leaving unconfirmed first-turn-failed sessions (`handoffPending &&
+      // lastSeenTurnSeq === 0`) unattached so the handoff runs cleanly.
+      const savedForNext = yield* Effect.orDie(
+        historyStore.getWorkspaceHarnessSession(workspaceId, nextHarnessId),
+      );
+      const restoredSessionId =
+        savedForNext !== null && (!savedForNext.handoffPending || savedForNext.lastSeenTurnSeq > 0)
+          ? savedForNext.harnessSessionId
+          : null;
 
       yield* Effect.orDie(
         historyStore.setWorkspaceSession({
           harnessId: nextHarnessId,
           harnessSessionId: restoredSessionId,
           workspaceId,
-        })
+        }),
       );
       if (options?.clearPrefs === true) {
         yield* Effect.orDie(
@@ -528,44 +591,126 @@ const createWorkspaceHarnessSwitcher =
             modelId: null,
             thinkingLevel: null,
             workspaceId,
-          })
+          }),
         );
       }
     });
+/** Maps a failed worktree preview/creation reason onto the Mission error taxonomy. */
+const worktreeErrorCode = (reason: string): "not_a_git_repository" | "worktree_creation_failed" =>
+  reason === "not_git_repo" || reason === "no_head"
+    ? "not_a_git_repository"
+    : "worktree_creation_failed";
+
+/** Prompt framing for one Mission row (never null for missions). */
+const missionPromptContext = (row: WorkspaceRowDto, baseBranch: string): MissionPromptContext => ({
+  baseBranch,
+  branchName: row.branch,
+  goal: row.goal ?? row.name,
+  missionSlug: missionSlugFromId(row.id),
+  name: row.name,
+  specSummary: row.specSummary,
+  workflow: row.workflow ?? "full",
+  worktreePath: row.worktreePath,
+});
+
+/** Branch name for a Mission rename request, normalized to `sakti/*`. */
+const toMissionBranch = (candidate: string): string => {
+  const trimmed = candidate.trim();
+  const withoutPrefix = trimmed.startsWith("sakti/") ? trimmed.slice("sakti/".length) : trimmed;
+  const slug = withoutPrefix
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]+/gu, "-")
+    .replaceAll(/^-+|-+$/gu, "")
+    .slice(0, 48);
+  return `sakti/${slug.length > 0 ? slug : "mission"}`;
+};
+
+const missionWorkspaceId = (
+  projectId: string,
+  slug: string,
+  rows: readonly WorkspaceRowDto[],
+): string => {
+  const base = `${projectId}:${slug}`;
+  let candidate = base;
+  let suffix = 1;
+  while (rows.some((row) => row.id === candidate)) {
+    suffix += 1;
+    candidate = `${base}-${suffix}`;
+  }
+  return candidate;
+};
+
+const orchestrationSnapshotFor = (row: WorkspaceRowDto): MissionOrchestrationSnapshotDto =>
+  buildSequentialOrchestrationSnapshot({
+    approval: row.pendingApproval,
+    branch: row.branch,
+    goal: row.goal,
+    id: row.id,
+    phase: row.phase,
+    reviewRound: row.reviewRound,
+    specSummary: row.specSummary,
+    status: row.status,
+  });
+
+/** Standing role directive and MCP tool instructions for one workspace row. */
+const roleDirectiveForRow = (
+  row: WorkspaceRowDto,
+  project: ProjectRow | null,
+  recentProgress?: readonly MissionProgressDigest[] | undefined,
+): string | null => {
+  if (row.kind === "plan") {
+    return buildPlanDirective({
+      baseBranch: project?.defaultBranch ?? "main",
+      projectName: project?.name ?? row.projectId,
+      rootPath: project?.rootPath ?? process.cwd(),
+      ...(recentProgress === undefined ? {} : { recentProgress }),
+    });
+  }
+  if (row.kind === "worker") {
+    // A worker implements exactly one orchestration task; its prompt already
+    // carries the task brief and the `message_leader` / `complete_task`
+    // instructions, so no Mission lifecycle directive may be layered on top.
+    return null;
+  }
+  if (
+    row.phase === "onboarding" ||
+    row.phase === "specify" ||
+    row.phase === "build" ||
+    row.phase === "review"
+  ) {
+    return buildMissionDirective(
+      row.phase,
+      missionPromptContext(row, row.baseBranch ?? project?.defaultBranch ?? "main"),
+    );
+  }
+  return null;
+};
 
 export class ChatHub extends Context.Service<
   ChatHub,
   {
-    readonly subscribe: (
-      subscriber: Subscriber
-    ) => Effect.Effect<void, never, Scope.Scope>;
+    readonly subscribe: (subscriber: Subscriber) => Effect.Effect<void, never, Scope.Scope>;
     readonly registerConnection: (
       socket: Socket,
-      readCommand: (chunk: string | Uint8Array) => ClientCommand | undefined
-    ) => Effect.Effect<
-      void,
-      SocketError,
-      ChildProcessSpawner.ChildProcessSpawner
-    >;
+      readCommand: (chunk: string | Uint8Array) => ClientCommand | undefined,
+    ) => Effect.Effect<void, SocketError, ChildProcessSpawner.ChildProcessSpawner>;
     readonly broadcast: (event: ServerEvent) => Effect.Effect<void>;
     readonly handleCommand: (
-      command: ClientCommand
+      command: ClientCommand,
     ) => Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner>;
     /** `/mcp` tool surface: Plan delegates, Mission reports its lifecycle. */
     readonly missionTools: MissionToolExecutor;
-    /** Desktop Mission actions (approve, merge, mark done, archive). */
+    /** Desktop Mission actions (approve, dismiss, merge, mark done, archive). */
     readonly missionAction: (
       workspaceId: string,
-      action: MissionAction
-    ) => Effect.Effect<
-      MissionActionOutcome,
-      MissionError,
-      ChildProcessSpawner.ChildProcessSpawner
-    >;
+      action: MissionAction,
+      options?: {
+        readonly mode?: BuildExecutionMode | undefined;
+        readonly baseBranch?: string | undefined;
+      },
+    ) => Effect.Effect<MissionActionOutcome, MissionError, ChildProcessSpawner.ChildProcessSpawner>;
     /** Mission row for HTTP/MCP reads; null when the id is unknown. */
-    readonly getMissionRow: (
-      workspaceId: string
-    ) => Effect.Effect<WorkspaceRowDto | null>;
+    readonly getMissionRow: (workspaceId: string) => Effect.Effect<WorkspaceRowDto | null>;
     /** Registered harnesses, availability/auth, and cached model catalogs. */
     readonly harnessAvailability: () => Effect.Effect<
       readonly HarnessAvailabilityDto[],
@@ -584,50 +729,63 @@ export class ChatHub extends Context.Service<
       readonly name?: string | undefined;
       readonly roles?: ProfileRoles | undefined;
     }) => Effect.Effect<ProfileDto | null, never>;
-    readonly deleteProfile: (
-      profileId: string
-    ) => Effect.Effect<boolean, never>;
+    readonly deleteProfile: (profileId: string) => Effect.Effect<boolean, never>;
     /** Selects the active Profile; false when the id is unknown. */
-    readonly setActiveProfile: (
-      profileId: string
-    ) => Effect.Effect<boolean, never>;
+    readonly setActiveProfile: (profileId: string) => Effect.Effect<boolean, never>;
     /**
      * `PUT /harnesses/:id/binary-path`: persists the override, refreshes the
      * registry candidates, and returns the new availability snapshot.
      */
     readonly setHarnessBinaryPath: (
       harnessId: string,
-      binaryPath: string | null
+      binaryPath: string | null,
     ) => Effect.Effect<readonly HarnessAvailabilityDto[], never>;
     /**
      * `POST /harnesses/:id/discover` (**Refresh Models**): one ephemeral
      * `initialize` + `session/new` probe, cached and returned.
      */
     readonly discoverHarness: (
-      harnessId: string
-    ) => Effect.Effect<
-      readonly ConfigOptionDto[],
-      never,
-      ChildProcessSpawner.ChildProcessSpawner
+      harnessId: string,
+    ) => Effect.Effect<readonly ConfigOptionDto[], never, ChildProcessSpawner.ChildProcessSpawner>;
+    readonly listRegistryHarnesses: (
+      query?: string | undefined,
+    ) => Effect.Effect<readonly AcpRegistryAgentDto[], never>;
+    readonly registerHarness: (input: RegisterHarnessInput) => Effect.Effect<
+      {
+        readonly harnesses: readonly HarnessAvailabilityDto[];
+        readonly error?: string | undefined;
+      },
+      never
     >;
+    readonly unregisterHarness: (harnessId: string) => Effect.Effect<
+      {
+        readonly ok: boolean;
+        readonly harnesses: readonly HarnessAvailabilityDto[];
+        readonly error?: string | undefined;
+      },
+      never
+    >;
+    readonly installHarness: (
+      harnessId: string,
+    ) => Effect.Effect<readonly HarnessAvailabilityDto[], never>;
+    readonly uninstallHarness: (
+      harnessId: string,
+    ) => Effect.Effect<readonly HarnessAvailabilityDto[], never>;
+    readonly verifyHarness: (harnessId: string) => Effect.Effect<HarnessVerifyResultDto, never>;
     /**
      * Applies the active Profile's `plan` role to a freshly created Plan
      * workspace (only while it still has no harness/session of its own).
      */
-    readonly applyPlanProfileDefaults: (
-      workspaceId: string
-    ) => Effect.Effect<void, never>;
+    readonly applyPlanProfileDefaults: (workspaceId: string) => Effect.Effect<void, never>;
     /**
      * Live ACP `available_commands_update` list for one workspace (empty until
      * the harness reports its slash commands).
      */
     readonly availableCommands: (
-      workspaceId: string
+      workspaceId: string,
     ) => Effect.Effect<readonly AcpAvailableCommandDto[]>;
     /** Last coalesced ACP `usage_update` for one workspace; null when unknown. */
-    readonly contextUsage: (
-      workspaceId: string
-    ) => Effect.Effect<AcpContextUsage | null>;
+    readonly contextUsage: (workspaceId: string) => Effect.Effect<AcpContextUsage | null>;
   }
 >()("@sakti/ChatHub") {
   static readonly layer = (options: {
@@ -637,16 +795,68 @@ export class ChatHub extends Context.Service<
      */
     readonly harnessScriptPath?: string | undefined;
     /** Harness registry tuning (binary overrides, injected preflight probe). */
-    readonly harnessOptions?:
-      | Omit<CreateHarnessRegistryOptions, "harnessScriptPath">
-      | undefined;
+    readonly harnessOptions?: Omit<CreateHarnessRegistryOptions, "harnessScriptPath"> | undefined;
+    /**
+     * Managed ACP provider installer (registry search, install/uninstall)
+     * for the Settings surface; defaults to a no-op installer when omitted.
+     */
+    readonly harnessInstaller?: HarnessInstaller | undefined;
     /** Root for managed Mission worktrees (`<userData>/worktrees`). */
     readonly worktreesRoot: string;
     /** Built-in `/mcp` server advertised on ACP `session/new`. */
-    readonly mcpServersFor?:
-      | ((workspaceId: string) => readonly AcpMcpServer[])
-      | undefined;
+    readonly mcpServersFor?: ((workspaceId: string) => readonly AcpMcpServer[]) | undefined;
     readonly cancelUnwindTimeoutMs?: number | undefined;
+    /**
+     * Idle TTL (ms) for evicting a live ACP subprocess whose harness supports
+     * native restore (`session/load` / `session/resume`); defaults to
+     * `2 * 60 * 1000`.
+     */
+    readonly idleTimeoutMs?: number | undefined;
+    /**
+     * Idle TTL (ms) for harnesses without native restore (the next turn
+     * replays the SQLite handoff); defaults to `30 * 60 * 1000`.
+     */
+    readonly noResumeIdleTimeoutMs?: number | undefined;
+    /**
+     * Maximum time (ms) a workspace may stay pinned (active turn, steering,
+     * unclaimed permission, background work) before the idle reaper evicts
+     * it anyway; defaults to `4 * 60 * 60 * 1000`.
+     */
+    readonly maxIdlePinMs?: number | undefined;
+    /**
+     * Bound (ms) for each ACP handshake RPC (`initialize`, `session/new`,
+     * `session/resume`, `session/load`); defaults to 30s. A hung handshake
+     * fails the turn cleanly (or falls back to `session/new`) instead of
+     * wedging the workspace.
+     */
+    readonly startupTimeoutMs?: number | undefined;
+    /**
+     * Replay-idle gap (ms) for `session/load` restore attempts; defaults to
+     * 2s. Once replayed `session/update` traffic starts, this much silence
+     * makes the session ready provisionally.
+     */
+    readonly sessionLoadReplayIdleGapMs?: number | undefined;
+    /**
+     * Prompt inactivity watchdog override (ms): an active `session/prompt`
+     * that goes silent for this long fails with
+     * `"prompt timed out due to inactivity"` and recycles the connection.
+     * Defaults to the dialect's `promptInactivityTimeoutMs` (15min on
+     * Antigravity, off on `vibe-acp`); set explicitly for fast tests.
+     */
+    readonly promptInactivityTimeoutMs?: number | undefined;
+    /**
+     * Post-settle hold safety bound (ms, Phase 5): a turn whose
+     * `session/prompt` resolved while background tools still run is
+     * finalized at the latest after this long. Defaults to the dialect's
+     * `postSettleHoldTimeoutMs` (30min on Antigravity).
+     */
+    readonly postSettleHoldTimeoutMs?: number | undefined;
+    /**
+     * Post-settle quiet debounce (ms, Phase 5): once no background tools or
+     * unclaimed permissions remain, wait this long for further frames before
+     * finalizing the held/continuation turn. Defaults to 500ms.
+     */
+    readonly postSettleQuietDebounceMs?: number | undefined;
   }): Layer.Layer<
     ChatHub,
     never,
@@ -654,7 +864,7 @@ export class ChatHub extends Context.Service<
   > =>
     Layer.effect(
       ChatHub,
-      Effect.gen(function* () {
+      Effect.gen(function* layer() {
         const historyStore = yield* HistoryStore;
         const scriptRunner = yield* ScriptRunner;
         // Captured so Mission helpers can fork turns without leaking the
@@ -673,6 +883,22 @@ export class ChatHub extends Context.Service<
           readonly dialect: AcpDialect;
           /** Spawned with `--dangerously-skip-permissions` (`agy` full access). */
           readonly launchedWithSkipPermissions: boolean;
+          /**
+           * Monotonic per-connection stamp: an `onExit` from a recycled
+           * predecessor must never evict the replacement connection.
+           */
+          readonly generation: number;
+          /**
+           * Whether the harness advertises native restore (`session/load` /
+           * `session/resume`); refreshed every time `ensureSession` resolves
+           * and selects the idle TTL.
+           */
+          supportsNativeRestore: boolean;
+          /**
+           * The session id this connection opened/resumed; post-settle
+           * continuation only accepts frames for this session.
+           */
+          sessionId: string | undefined;
         }
 
         interface PendingPermission {
@@ -693,11 +919,51 @@ export class ChatHub extends Context.Service<
         const pendingPermissions = new Map<string, PendingPermission>();
         const reattachingWorkspaces = new Set<string>();
         const initializedSessions = new Set<string>();
+        // Monotonic stamp handed to each spawned connection (see
+        // `WorkspaceConnection.generation`).
+        let connectionGenerationCounter = 0;
+        // Bounded idle eviction (TTL reaper + smart pinning): one pending
+        // timer fiber per workspace, guarded by a generation counter so a
+        // stale timer never evicts a rescheduled/replaced connection.
+        const idleEvictionFibers = new Map<string, Fiber.Fiber<void, never>>();
+        const idleGeneration = new Map<string, number>();
+        let idleGenerationCounter = 0;
+        const pinnedSinceMs = new Map<string, number>();
+        // Phase 5: background work tracking + post-settle continuation holds.
+        interface PostSettleHold {
+          readonly turnId: string;
+          readonly kind: "deferred" | "continuation";
+          readonly holdTimeoutMs: number;
+          readonly quietDebounceMs: number;
+          lastActivityAt: number;
+        }
+        const runningBackgroundTools = new Map<string, Map<string, string>>();
+        const postSettleHolds = new Map<string, PostSettleHold>();
+        const postSettleFibers = new Map<string, Fiber.Fiber<void, never>>();
+        const postSettleQuietDebounceMs =
+          options.postSettleQuietDebounceMs ?? DEFAULT_POST_SETTLE_QUIET_DEBOUNCE_MS;
+        const hasPendingBackgroundWork = (workspaceId: string): boolean =>
+          (runningBackgroundTools.get(workspaceId)?.size ?? 0) > 0 ||
+          postSettleHolds.has(workspaceId);
+        const notePostSettleActivity = (workspaceId: string): void => {
+          const hold = postSettleHolds.get(workspaceId);
+          if (hold !== undefined) {
+            hold.lastActivityAt = Date.now();
+          }
+        };
+        const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+        const noResumeIdleTimeoutMs =
+          options.noResumeIdleTimeoutMs ?? DEFAULT_NO_RESUME_IDLE_TIMEOUT_MS;
+        const maxIdlePinMs = options.maxIdlePinMs ?? DEFAULT_MAX_IDLE_PIN_MS;
         // When `build` calls `/mcp transition_mission({ to: "review" })`
         // inside its own active turn, defer launching the fresh review session
         // until that build turn unwinds in `endTurn` instead of killing it
         // mid-HTTP response.
         const pendingReviews = new Set<string>();
+        // Missions in `max` mode whose Leader already got its single **Contract
+        // Freeze** nudge, so a Leader that never calls `launch_workers` cannot
+        // spin `endTurn` into an endless wake-up loop.
+        const maxBuildNudged = new Set<string>();
         // One deferred per in-flight `session/prompt`, keyed by turnId and
         // resolved when that turn's prompt unwinds (success or failure).
         // `unwindingByWorkspace` tracks the per-workspace turnId whose prompt
@@ -707,10 +973,7 @@ export class ChatHub extends Context.Service<
         // The verdict matters: a prompt that unwound on its own ("unwound")
         // can be followed by a new prompt on the same warm harness, while one
         // released by a recycle ("recycled") must start on a fresh subprocess.
-        const unwinds = new Map<
-          string,
-          Deferred.Deferred<"unwound" | "recycled">
-        >();
+        const unwinds = new Map<string, Deferred.Deferred<"unwound" | "recycled">>();
         const unwindingByWorkspace = new Map<string, string>();
         // Turns whose prompt was force-released by a recycle: their unwind is
         // *not* a graceful unwind, so the replacement turn must spawn a fresh
@@ -720,9 +983,15 @@ export class ChatHub extends Context.Service<
           options.cancelUnwindTimeoutMs ?? DEFAULT_CANCEL_UNWIND_TIMEOUT_MS;
         // Per-harness binary overrides live in SQLite (`harness_settings`), so
         // they win over PATH discovery without any Settings plumbing.
-        const storedOverrides = yield* Effect.orDie(
-          historyStore.harnessBinaryOverrides()
-        );
+        const storedOverrides = yield* Effect.orDie(historyStore.harnessBinaryOverrides());
+        // Registered ACP providers (`registered_providers`, migration 11)
+        // hydrate from SQLite so registry/custom entries survive restarts;
+        // the managed installer drives install/uninstall from Settings.
+        const registeredProviders = yield* Effect.orDie(historyStore.listRegisteredProviders());
+        const harnessInstaller =
+          options.harnessInstaller ??
+          options.harnessOptions?.installer ??
+          makeNoopHarnessInstaller();
         const harnesses = createHarnessRegistry({
           ...options.harnessOptions,
           ...(options.harnessScriptPath === undefined
@@ -730,8 +999,10 @@ export class ChatHub extends Context.Service<
             : { harnessScriptPath: options.harnessScriptPath }),
           binaryOverrides: {
             ...storedOverrides,
-            ...(options.harnessOptions?.binaryOverrides ?? {}),
+            ...options.harnessOptions?.binaryOverrides,
           },
+          registeredProviders,
+          installer: harnessInstaller,
         });
         // Per-workspace harness + permission mode. Both are hydrated from
         // SQLite on subscribe/first turn, and reset by `workspace.setHarness`.
@@ -740,18 +1011,13 @@ export class ChatHub extends Context.Service<
         // A `full_access` -> restricted downgrade must recycle only that
         // workspace's subprocess, and only once its in-flight turn unwinds.
         const pendingRecycles = new Set<string>();
+        // Worker workspaces whose live turn was cancelled by an immediate steer
+        // (Interrupt & send): the unwind is not a missing report, so the
+        // turn-stop heuristic must not count it as a failed attempt.
+        const steerCancels = new Set<string>();
         // Like Orca's staged `pendingProviderSwitch`: a Profile update or
         // activation while a turn streams waits until the turn goes idle.
         const pendingProfileSync = new Set<string>();
-        // Preserves the outgoing harness's native session id across an idle
-        // A -> B -> A switch-back before any turn opens a session on B.
-        const previousSessionByWorkspace = new Map<
-          string,
-          {
-            readonly harnessId: AcpHarnessId;
-            readonly harnessSessionId: string;
-          }
-        >();
         // Concurrent steering (`promptSteers` dialects): the workspace keeps its
         // active turn while a second `session/prompt` runs alongside it. The
         // steered turn is registered here until it is promoted (the active
@@ -765,10 +1031,7 @@ export class ChatHub extends Context.Service<
         const configByWorkspace = new Map<string, readonly ConfigOptionDto[]>();
         // Live ACP `available_commands_update` cache: the harness owns the
         // slash-command list, and the Context pane replays it over HTTP.
-        const commandsByWorkspace = new Map<
-          string,
-          readonly AcpAvailableCommandDto[]
-        >();
+        const commandsByWorkspace = new Map<string, readonly AcpAvailableCommandDto[]>();
         // True once a workspace pinned its own Harness/Model/Thinking; hydrated
         // lazily from `workspaces.overrides_profile` and cleared by
         // `workspace.resetToProfile`.
@@ -789,30 +1052,26 @@ export class ChatHub extends Context.Service<
          * `full_access` before an app restart keeps its dialect
          * (`promptSteers`, `compactionUsageIsStale`) and spawn flag.
          */
-        const hydrateWorkspaceState = (
-          workspaceId: string
-        ): Effect.Effect<AcpHarnessId> =>
-          Effect.gen(function* () {
+        const hydrateWorkspaceState = (workspaceId: string): Effect.Effect<AcpHarnessId> =>
+          Effect.gen(function* hydrateWorkspaceState() {
             const cached = harnessByWorkspace.get(workspaceId);
             if (cached !== undefined) {
               return cached;
             }
-            const session = yield* Effect.orDie(
-              historyStore.getWorkspaceSession(workspaceId)
-            );
+            const session = yield* Effect.orDie(historyStore.getWorkspaceSession(workspaceId));
             const harnessId =
-              session?.harnessId != null
-                ? harnesses.normalize(session.harnessId)
-                : yield* resolveInitialWorkspaceHarness({
+              session?.harnessId == null
+                ? yield* resolveInitialWorkspaceHarness({
                     harnesses,
                     historyStore,
                     overridesProfileFor,
                     workspaceId,
-                  });
+                  })
+                : harnesses.normalize(session.harnessId);
             harnessByWorkspace.set(workspaceId, harnessId);
             if (!permissionModeByWorkspace.has(workspaceId)) {
               const stored = yield* Effect.orDie(
-                historyStore.getWorkspacePermissionMode(workspaceId)
+                historyStore.getWorkspacePermissionMode(workspaceId),
               );
               if (stored !== null) {
                 permissionModeByWorkspace.set(workspaceId, stored);
@@ -823,14 +1082,14 @@ export class ChatHub extends Context.Service<
 
         const persistPermissionMode = (
           workspaceId: string,
-          mode: PermissionMode
+          mode: PermissionMode,
         ): Effect.Effect<void> =>
-          Effect.orDie(
-            historyStore.setWorkspacePermissionMode(workspaceId, mode)
-          );
+          Effect.orDie(historyStore.setWorkspacePermissionMode(workspaceId, mode));
 
-        const { overridesProfileFor, setOverridesProfile } =
-          createOverrideTracker(historyStore, overridesProfileByWorkspace);
+        const { overridesProfileFor, setOverridesProfile } = createOverrideTracker(
+          historyStore,
+          overridesProfileByWorkspace,
+        );
 
         /** Active Profile, or null when every Profile was deleted. */
         const readActiveProfile = (): Effect.Effect<ProfileDto | null> =>
@@ -838,27 +1097,19 @@ export class ChatHub extends Context.Service<
 
         /** One role of the active Profile (`specify` inherits `plan`). */
         const profileRoleConfig = (
-          roleId: ProfileRoleId
+          roleId: ProfileRoleId,
         ): Effect.Effect<ProfileRoleConfig | null> =>
-          Effect.gen(function* () {
+          Effect.gen(function* profileRoleConfig() {
             const profile = yield* readActiveProfile();
-            return profile === null
-              ? null
-              : resolveProfileRole(profile.roles, roleId);
+            return profile === null ? null : resolveProfileRole(profile.roles, roleId);
           });
 
         const broadcast = (event: ServerEvent): Effect.Effect<void> =>
-          Effect.forEach(
-            [...subscribers],
-            (subscriber) => Effect.ignore(subscriber.send(event)),
-            {
-              discard: true,
-            }
-          );
+          Effect.forEach([...subscribers], (subscriber) => Effect.ignore(subscriber.send(event)), {
+            discard: true,
+          });
 
-        const subscribe = (
-          subscriber: Subscriber
-        ): Effect.Effect<void, never, Scope.Scope> =>
+        const subscribe = (subscriber: Subscriber): Effect.Effect<void, never, Scope.Scope> =>
           Effect.acquireRelease(
             Effect.sync(() => {
               subscribers.add(subscriber);
@@ -866,14 +1117,14 @@ export class ChatHub extends Context.Service<
             () =>
               Effect.sync(() => {
                 subscribers.delete(subscriber);
-              })
+              }),
           );
 
         const settleOpenBlock = (
           active: ActiveTurn,
-          kind: "text" | "thinking"
+          kind: "text" | "thinking",
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* settleOpenBlock() {
             const open = active.openBlocks.get(kind);
             if (open === undefined) {
               return;
@@ -886,9 +1137,9 @@ export class ChatHub extends Context.Service<
           workspaceId: string,
           active: ActiveTurn,
           kind: "text" | "thinking",
-          text: string
+          text: string,
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* handleChunk() {
             if (text.length === 0) {
               return;
             }
@@ -899,18 +1150,11 @@ export class ChatHub extends Context.Service<
             const otherKind = kind === "text" ? "thinking" : "text";
             yield* settleOpenBlock(active, otherKind);
             const payload: BlockPayload =
-              kind === "text"
-                ? { kind: "text", text }
-                : { kind: "thinking", text };
+              kind === "text" ? { kind: "text", text } : { kind: "thinking", text };
             const open = active.openBlocks.get(kind);
             if (open === undefined) {
               const written = yield* Effect.orDie(
-                historyStore.appendStreamingBlock(
-                  workspaceId,
-                  active.turnId,
-                  kind,
-                  payload
-                )
+                historyStore.appendStreamingBlock(workspaceId, active.turnId, kind, payload),
               );
               active.openBlocks.set(kind, {
                 blockId: written.blockId,
@@ -927,9 +1171,7 @@ export class ChatHub extends Context.Service<
               });
               return;
             }
-            yield* Effect.orDie(
-              historyStore.appendToStreamingBlock(open.blockId, payload)
-            );
+            yield* Effect.orDie(historyStore.appendToStreamingBlock(open.blockId, payload));
             yield* broadcast({
               type: "acp.update",
               workspaceId,
@@ -944,9 +1186,9 @@ export class ChatHub extends Context.Service<
         const handleToolCall = (
           workspaceId: string,
           active: ActiveTurn,
-          update: AcpUpdateFrame
+          update: AcpUpdateFrame,
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* handleToolCall() {
             if (update.toolCallId === undefined) {
               return;
             }
@@ -954,10 +1196,7 @@ export class ChatHub extends Context.Service<
             // gets its own blockId/seq instead of appending to pre-tool prose.
             yield* settleOpenBlock(active, "thinking");
             yield* settleOpenBlock(active, "text");
-            const payload = mergeToolCallPayload(
-              active.toolCalls.get(update.toolCallId),
-              update
-            );
+            const payload = mergeToolCallPayload(active.toolCalls.get(update.toolCallId), update);
             active.toolCalls.set(update.toolCallId, payload);
             console.log("[chat-hub] tool_call", {
               workspaceId,
@@ -968,12 +1207,7 @@ export class ChatHub extends Context.Service<
               status: payload.status,
             });
             const written = yield* Effect.orDie(
-              historyStore.upsertToolBlock(
-                workspaceId,
-                active.turnId,
-                update.toolCallId,
-                payload
-              )
+              historyStore.upsertToolBlock(workspaceId, active.turnId, update.toolCallId, payload),
             );
             yield* broadcast({
               type: "acp.update",
@@ -984,14 +1218,17 @@ export class ChatHub extends Context.Service<
               payload,
               settled: payload.status !== "pending",
             });
+            // Worker attempts feed the struggle watchdog; every other
+            // workspace is simply not registered, so this is a cheap no-op.
+            yield* scheduler.handleWatchdogToolEvent(workspaceId, toWatchdogToolEvent(payload));
           });
 
         const handlePermissionRequest = (
           workspaceId: string,
           active: ActiveTurn,
-          update: AcpUpdateFrame
+          update: AcpUpdateFrame,
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* handlePermissionRequest() {
             const permissionOptions = (update.options ?? []).map((option) => ({
               optionId: option.optionId,
               label: option.name,
@@ -1003,7 +1240,7 @@ export class ChatHub extends Context.Service<
                 toolCallId: update.toolCallId ?? "",
                 title: update.title ?? "Permission required",
                 options: permissionOptions,
-              })
+              }),
             );
             yield* broadcast({
               type: "permission.request",
@@ -1013,6 +1250,9 @@ export class ChatHub extends Context.Service<
               title: update.title ?? "Permission required",
               options: permissionOptions,
             });
+            // A worker blocked on a prompt is not struggling: pause its idle
+            // timer until the permission is answered or cancelled.
+            yield* scheduler.handleWatchdogPermissionWait(workspaceId, true);
             yield* broadcast({
               type: "workspace.status",
               workspaceId,
@@ -1026,8 +1266,7 @@ export class ChatHub extends Context.Service<
          * properties, optionally enumerated for choice questions.
          */
         const parseQuestionFields = (params: unknown): QuestionFieldDto[] => {
-          const schema = (params as { requestedSchema?: unknown } | undefined)
-            ?.requestedSchema as
+          const schema = (params as { requestedSchema?: unknown } | undefined)?.requestedSchema as
             | {
                 readonly properties?: Record<string, unknown>;
                 readonly required?: readonly string[];
@@ -1047,15 +1286,17 @@ export class ChatHub extends Context.Service<
                   })
                 : {};
             const label =
-              typeof property.title === "string" &&
-              property.title.trim().length > 0
+              typeof property.title === "string" && property.title.trim().length > 0
                 ? property.title
                 : name;
-            const rawOptions = Array.isArray(property.enum)
-              ? property.enum
-              : Array.isArray(property.items?.enum)
-                ? property.items.enum
-                : undefined;
+            const isMultiArray = property.type === "array" && Array.isArray(property.items?.enum);
+            const rawOptions = isMultiArray
+              ? property.items?.enum
+              : Array.isArray(property.enum)
+                ? property.enum
+                : Array.isArray(property.items?.enum)
+                  ? property.items.enum
+                  : undefined;
             const options = rawOptions
               ?.filter((option): option is string => typeof option === "string")
               .map((option) => ({ label: option, value: option }));
@@ -1065,10 +1306,11 @@ export class ChatHub extends Context.Service<
               type:
                 options === undefined || options.length === 0
                   ? "text"
-                  : "choice",
+                  : isMultiArray
+                    ? "multi_select"
+                    : "choice",
               ...(options === undefined ? {} : { options }),
-              ...(typeof property.description === "string" &&
-              property.description.length > 0
+              ...(typeof property.description === "string" && property.description.length > 0
                 ? { placeholder: property.description }
                 : {}),
             });
@@ -1083,15 +1325,17 @@ export class ChatHub extends Context.Service<
          */
         const handleElicitationRequest = (
           workspaceId: string,
-          params: unknown
+          params: unknown,
         ): Effect.Effect<unknown> =>
-          Effect.gen(function* () {
-            const active = activeTurns.get(workspaceId);
+          Effect.gen(function* handleElicitationRequest() {
+            const active =
+              activeTurns.get(workspaceId) ??
+              (yield* maybeOpenContinuationTurn(workspaceId, params, "request_permission"));
             if (active === undefined) {
               return { action: "decline" };
             }
-            const message = (params as { message?: unknown } | undefined)
-              ?.message;
+            notePostSettleActivity(workspaceId);
+            const message = (params as { message?: unknown } | undefined)?.message;
             const question: PermissionQuestionDto = {
               fields: parseQuestionFields(params),
               message:
@@ -1121,6 +1365,9 @@ export class ChatHub extends Context.Service<
               turnId: active.turnId,
               workspaceId,
             });
+            // An unanswered permission pins the workspace: stop any pending
+            // idle eviction while we wait for the user's approval.
+            yield* cancelIdleEviction(workspaceId);
             console.log("[chat-hub] elicitation.request", {
               workspaceId,
               turnId: active.turnId,
@@ -1153,34 +1400,33 @@ export class ChatHub extends Context.Service<
             });
             const reply = yield* Deferred.await(deferred);
             pendingPermissions.delete(permissionId);
+            notePostSettleActivity(workspaceId);
             return reply;
           });
 
         const handleNotification = (
           workspaceId: string,
           method: string,
-          params: unknown
+          params: unknown,
         ): Effect.Effect<void> => {
           if (method !== "session/update") {
             return Effect.void;
           }
-          const rawUpdate = (params as { update?: AcpUpdateFrame } | undefined)
-            ?.update;
+          const rawUpdate = (params as { update?: AcpUpdateFrame } | undefined)?.update;
           if (rawUpdate === undefined) {
             return Effect.void;
           }
           // Vendor tool frames (`CommandLine`, `Cwd`, `combinedOutput`,
           // `exit_code`) are normalized onto the canonical ACP keys before any
           // block is written, so timelines and diffs stay dialect-agnostic.
-          const normalize =
-            dialectForWorkspace(workspaceId).normalizeToolUpdate;
+          const normalize = dialectForWorkspace(workspaceId).normalizeToolUpdate;
           const update: AcpUpdateFrame =
             normalize === undefined ||
             (rawUpdate.sessionUpdate !== "tool_call" &&
               rawUpdate.sessionUpdate !== "tool_call_update")
               ? rawUpdate
               : (normalize(
-                  rawUpdate as unknown as Record<string, unknown>
+                  rawUpdate as unknown as Record<string, unknown>,
                 ) as unknown as AcpUpdateFrame);
           if (reattachingWorkspaces.has(workspaceId)) {
             return Effect.void;
@@ -1188,10 +1434,7 @@ export class ChatHub extends Context.Service<
           // Workspace-scoped updates flow outside turns as well (no active
           // turn required), never during `session/load` replay.
           if (update.sessionUpdate === "usage_update") {
-            return applyUsage(
-              workspaceId,
-              timelineFor(workspaceId).handleUsageUpdate(update)
-            );
+            return applyUsage(workspaceId, timelineFor(workspaceId).handleUsageUpdate(update));
           }
           if (update.sessionUpdate === "config_option_update") {
             return handleConfigOptionUpdate(workspaceId, update);
@@ -1203,45 +1446,64 @@ export class ChatHub extends Context.Service<
               workspaceId,
               normalizeAvailableCommands(
                 update.availableCommands,
-                commandsByWorkspace.get(workspaceId) ?? []
-              )
+                commandsByWorkspace.get(workspaceId) ?? [],
+              ),
             );
             return Effect.void;
           }
-          const active = activeTurns.get(workspaceId);
-          if (active === undefined) {
-            return Effect.void;
+          if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+            trackBackgroundTool(workspaceId, update);
           }
-          const chunkText =
-            update.content && !Array.isArray(update.content)
-              ? ((update.content as { text?: string }).text ?? "")
-              : "";
-          switch (update.sessionUpdate) {
-            case "agent_message_chunk": {
-              if (active.absorbCompaction) {
-                // Raw compaction churn stays out of normal chat bubbles; it
-                // settles into the single notice block at turn end.
-                return Effect.void;
+          return Effect.gen(function* handleNotification() {
+            let active = activeTurns.get(workspaceId);
+            if (active === undefined) {
+              active = yield* maybeOpenContinuationTurn(
+                workspaceId,
+                params,
+                update.sessionUpdate ?? "",
+              );
+            }
+            if (active === undefined) {
+              return;
+            }
+            notePostSettleActivity(workspaceId);
+            const chunkText =
+              update.content && !Array.isArray(update.content)
+                ? ((update.content as { text?: string }).text ?? "")
+                : "";
+            switch (update.sessionUpdate) {
+              case "agent_message_chunk": {
+                if (active.absorbCompaction) {
+                  // Raw compaction churn stays out of normal chat bubbles; it
+                  // settles into the single notice block at turn end.
+                  return;
+                }
+                yield* handleChunk(workspaceId, active, "text", chunkText);
+                yield* scheduler.handleWatchdogOutput(workspaceId);
+                return;
               }
-              return handleChunk(workspaceId, active, "text", chunkText);
-            }
-            case "agent_thought_chunk": {
-              if (active.absorbCompaction) {
-                return Effect.void;
+              case "agent_thought_chunk": {
+                if (active.absorbCompaction) {
+                  return;
+                }
+                yield* handleChunk(workspaceId, active, "thinking", chunkText);
+                yield* scheduler.handleWatchdogOutput(workspaceId);
+                return;
               }
-              return handleChunk(workspaceId, active, "thinking", chunkText);
+              case "tool_call":
+              case "tool_call_update": {
+                yield* handleToolCall(workspaceId, active, update);
+                return;
+              }
+              case "request_permission": {
+                yield* handlePermissionRequest(workspaceId, active, update);
+                return;
+              }
+              default: {
+                return;
+              }
             }
-            case "tool_call":
-            case "tool_call_update": {
-              return handleToolCall(workspaceId, active, update);
-            }
-            case "request_permission": {
-              return handlePermissionRequest(workspaceId, active, update);
-            }
-            default: {
-              return Effect.void;
-            }
-          }
+          });
         };
 
         // Acquiring `socket.reader` performs the WebSocket handshake; it must
@@ -1251,20 +1513,16 @@ export class ChatHub extends Context.Service<
         // so they outlive the request and die with the server.
         const registerConnection = (
           socket: Socket,
-          readCommand: (chunk: string | Uint8Array) => ClientCommand | undefined
-        ): Effect.Effect<
-          void,
-          SocketError,
-          ChildProcessSpawner.ChildProcessSpawner
-        > =>
-          Effect.gen(function* () {
+          readCommand: (chunk: string | Uint8Array) => ClientCommand | undefined,
+        ): Effect.Effect<void, SocketError, ChildProcessSpawner.ChildProcessSpawner> =>
+          Effect.gen(function* registerConnection() {
             const reader = yield* socket.reader.pipe(Scope.provide(hubScope));
             const writer = yield* socket.writer.pipe(Scope.provide(hubScope));
 
             const subscriber: Subscriber = {
               send: (event: ServerEvent) => writer.write(JSON.stringify(event)),
             };
-            yield* Effect.gen(function* () {
+            yield* Effect.gen(function* registerConnection() {
               yield* Effect.acquireRelease(
                 Effect.sync(() => {
                   subscribers.add(subscriber);
@@ -1272,7 +1530,7 @@ export class ChatHub extends Context.Service<
                 () =>
                   Effect.sync(() => {
                     subscribers.delete(subscriber);
-                  })
+                  }),
               );
               const pump: Effect.Effect<
                 void,
@@ -1282,14 +1540,14 @@ export class ChatHub extends Context.Service<
                 Effect.forEach(
                   batch,
                   (chunk) =>
-                    Effect.gen(function* () {
+                    Effect.gen(function* pump() {
                       const command = readCommand(chunk);
                       if (command !== undefined) {
                         yield* handleCommand(command);
                       }
                     }),
-                  { discard: true }
-                ).pipe(Effect.andThen(pump))
+                  { discard: true },
+                ).pipe(Effect.andThen(pump)),
               );
               yield* pump.pipe(Effect.forkIn(hubScope));
               // On every connect, surface workspaces whose latest turn ended
@@ -1298,30 +1556,80 @@ export class ChatHub extends Context.Service<
             }).pipe(Scope.provide(hubScope));
           });
 
+        /** True when the workspace has an unclaimed (unanswered) permission. */
+        const hasUnclaimedPendingPermission = (workspaceId: string): boolean => {
+          for (const entry of pendingPermissions.values()) {
+            if (entry.workspaceId === workspaceId && !entry.claimed) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        /**
+         * Cancels every unclaimed pending permission of a workspace with a
+         * `cancelled` outcome so the harness-side request resolves instead of
+         * hanging. Used by `endTurn` and by the connection `onExit` path.
+         */
+        const cancelPendingPermissions = (workspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* cancelPendingPermissions() {
+            for (const [permId, entry] of pendingPermissions.entries()) {
+              if (entry.workspaceId === workspaceId && !entry.claimed) {
+                entry.claimed = true;
+                pendingPermissions.delete(permId);
+                yield* Deferred.succeed(entry.deferred, {
+                  outcome: { outcome: "cancelled" },
+                });
+              }
+            }
+            yield* scheduler.handleWatchdogPermissionWait(workspaceId, false);
+          });
+
         const getOrCreateConnection = (
-          workspaceId: string
-        ): Effect.Effect<
-          AcpConnection,
-          ChatHubError,
-          ChildProcessSpawner.ChildProcessSpawner
-        > =>
-          Effect.gen(function* () {
+          workspaceId: string,
+        ): Effect.Effect<AcpConnection, ChatHubError, ChildProcessSpawner.ChildProcessSpawner> =>
+          Effect.gen(function* getOrCreateConnection() {
             const existing = connections.get(workspaceId);
             if (existing !== undefined) {
-              return existing.connection;
+              if (existing.connection.isAlive()) {
+                return existing.connection;
+              }
+              // The subprocess died (crash / external kill) while the handle
+              // was still cached: drop it eagerly so this turn spawns a fresh
+              // harness and reattaches instead of failing on a dead process.
+              console.log("[chat-hub] connection.dead", { workspaceId });
+              yield* recycleConnection(workspaceId);
             }
-            const sessionInfo = yield* Effect.orDie(
-              historyStore.getWorkspaceSession(workspaceId)
+            const sessionInfo = yield* Effect.orDie(historyStore.getWorkspaceSession(workspaceId));
+            const targetHarnessId = harnesses.normalize(
+              harnessByWorkspace.get(workspaceId) ?? sessionInfo?.harnessId,
             );
+            const savedHarnessSession = yield* Effect.orDie(
+              historyStore.getWorkspaceHarnessSession(workspaceId, targetHarnessId),
+            );
+            const skipUnconfirmedSession =
+              savedHarnessSession !== null &&
+              savedHarnessSession.handoffPending &&
+              savedHarnessSession.lastSeenTurnSeq === 0;
+            const savedSessionId = skipUnconfirmedSession ? null : sessionInfo?.harnessSessionId;
             const permissionMode = permissionModeFor(workspaceId);
+            const workspaceRow = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
+            const activePolicy = resolvePreToolUseRole(
+              workspaceRow,
+              activeTurns.get(workspaceId)?.missionStep,
+            );
             // `--dangerously-skip-permissions` is decided at spawn time only:
-            // a later escalation to full access answers requests in-process
-            // instead of restarting the harness.
+            // suppress bypass flags during read-only Specify & Verify turns so
+            // server-side permission guards stay enforceable, while allowing
+            // `full_access` in-process for Build & Conflict Recovery.
+            const spawnPermissionMode =
+              (activePolicy === "specify" || activePolicy === "verify") &&
+              permissionMode === "full_access"
+                ? "ask"
+                : permissionMode;
             const launched = harnesses.launch({
-              harnessId: harnesses.normalize(
-                harnessByWorkspace.get(workspaceId) ?? sessionInfo?.harnessId
-              ),
-              permissionMode,
+              harnessId: targetHarnessId,
+              permissionMode: spawnPermissionMode,
             });
             harnessByWorkspace.set(workspaceId, launched.harnessId);
             console.log("[chat-hub] harness.spawn", {
@@ -1335,12 +1643,39 @@ export class ChatHub extends Context.Service<
                 : { unavailableReason: launched.unavailableReason }),
             });
             const scope = yield* Scope.make();
+            const generation = (connectionGenerationCounter += 1);
             const connection = yield* connect({
               command: harnessCommand(launched.spec),
               cwd: sessionInfo?.cwd,
-              savedSessionId: sessionInfo?.harnessSessionId,
+              savedSessionId,
               dialect: launched.dialect,
               mcpServers: options.mcpServersFor?.(workspaceId) ?? [],
+              ...(options.startupTimeoutMs === undefined
+                ? {}
+                : { startupTimeoutMs: options.startupTimeoutMs }),
+              ...(options.sessionLoadReplayIdleGapMs === undefined
+                ? {}
+                : {
+                    sessionLoadReplayIdleGapMs: options.sessionLoadReplayIdleGapMs,
+                  }),
+              ...(options.promptInactivityTimeoutMs === undefined
+                ? {}
+                : {
+                    promptInactivityTimeoutMs: options.promptInactivityTimeoutMs,
+                  }),
+              // A provisional (replay-idle) `session/load` win may be followed
+              // by the real response carrying `configOptions`: adopt them
+              // live, exactly like a freshly opened session.
+              onLateConfigOptions: (configOptions) =>
+                Effect.gen(function* onLateConfigOptions() {
+                  yield* Effect.orDie(
+                    historyStore.setHarnessCatalog({
+                      configOptions,
+                      harnessId: harnessIdFor(workspaceId),
+                    }),
+                  );
+                  yield* applyConfigOptions(workspaceId, configOptions);
+                }),
               onAttachChange: (attaching) => {
                 if (attaching) {
                   reattachingWorkspaces.add(workspaceId);
@@ -1348,24 +1683,82 @@ export class ChatHub extends Context.Service<
                   reattachingWorkspaces.delete(workspaceId);
                 }
               },
+              onExit: (info) =>
+                // Forked onto the hub scope: the exiting fiber lives in this
+                // connection's own scope, which `recycleConnection` closes —
+                // running the recycle inline would interrupt the caller.
+                Effect.forkIn(hubScope)(
+                  Effect.gen(function* onExit() {
+                    const current = connections.get(workspaceId);
+                    if (current === undefined || current.generation !== generation) {
+                      // A replacement connection already took over.
+                      return;
+                    }
+                    console.log("[chat-hub] connection.exit", {
+                      workspaceId,
+                      exitCode: info.exitCode,
+                      message: info.message,
+                    });
+                    yield* cancelPendingPermissions(workspaceId);
+                    const held = postSettleHolds.get(workspaceId);
+                    if (held !== undefined) {
+                      const running = runningBackgroundTools.get(workspaceId);
+                      const hadRunningBg = running !== undefined && running.size > 0;
+                      if (hadRunningBg) {
+                        yield* Effect.orDie(
+                          historyStore.recordInterruptedBackgroundWork({
+                            workspaceId,
+                            entries: [...running.values()].map((title) => ({
+                              title,
+                              reason: "interrupted" as const,
+                            })),
+                          }),
+                        );
+                      }
+                      yield* endTurn(
+                        workspaceId,
+                        held.turnId,
+                        hadRunningBg ? "interrupted" : "completed",
+                      ).pipe(
+                        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                      );
+                      yield* recycleConnection(workspaceId);
+                      return;
+                    }
+                    const idle =
+                      !activeTurns.has(workspaceId) &&
+                      !unwindingByWorkspace.has(workspaceId) &&
+                      !steeringTurns.has(workspaceId);
+                    if (idle) {
+                      // Silent recycle: the SQLite `harnessSessionId` is kept
+                      // and no `server.error` is emitted, so the next turn
+                      // transparently respawns and reattaches
+                      // (`session/resume` / `session/load`, SQLite handoff
+                      // fallback).
+                      yield* recycleConnection(workspaceId);
+                    }
+                    // Busy: `runTurn`'s failure path settles the turn and
+                    // recycles; only the unclaimed permissions needed
+                    // cancelling here.
+                  }),
+                ).pipe(Effect.asVoid),
               onNotification: (notification) =>
-                handleNotification(
-                  workspaceId,
-                  notification.method,
-                  notification.params
-                ),
+                handleNotification(workspaceId, notification.method, notification.params),
               onRequest: (method, params) =>
-                Effect.gen(function* () {
+                Effect.gen(function* onRequest() {
                   if (method === "elicitation/create") {
                     return yield* handleElicitationRequest(workspaceId, params);
                   }
                   if (method !== "session/request_permission") {
                     return {};
                   }
-                  const active = activeTurns.get(workspaceId);
+                  const active =
+                    activeTurns.get(workspaceId) ??
+                    (yield* maybeOpenContinuationTurn(workspaceId, params, "request_permission"));
                   if (active === undefined) {
                     return { outcome: { outcome: "cancelled" } };
                   }
+                  notePostSettleActivity(workspaceId);
                   const p = params as {
                     toolCall?: {
                       _meta?: Record<string, unknown>;
@@ -1384,20 +1777,53 @@ export class ChatHub extends Context.Service<
                     label: o.name ?? o.optionId ?? "Allow",
                     optionId: o.optionId ?? "allow",
                   }));
+                  const knownTool = toolCallId ? active.toolCalls.get(toolCallId) : undefined;
+                  const resolvedTitle =
+                    p.toolCall?.title && p.toolCall.title.length > 0
+                      ? p.toolCall.title
+                      : knownTool?.title && knownTool.title.length > 0
+                        ? knownTool.title
+                        : "Permission requested";
+                  const [location, workspaceRow] = yield* Effect.orDie(
+                    Effect.all([
+                      historyStore.getWorkspaceLocation(workspaceId),
+                      historyStore.getWorkspaceRow(workspaceId),
+                    ]),
+                  );
+                  const policyMode = resolvePreToolUseRole(workspaceRow, active.missionStep);
+                  const phaseGuard =
+                    location === null
+                      ? { allowAutoApprove: true }
+                      : evaluatePhasePermission({
+                          knownRawInput: knownTool?.rawInput,
+                          missionSlug:
+                            workspaceRow === null ? undefined : missionSlugFromId(workspaceRow.id),
+                          params,
+                          policyMode,
+                          projectRoot: location.cwd,
+                          title: resolvedTitle,
+                          toolKind: knownTool?.toolKind,
+                          toolName: knownTool?.toolName,
+                        });
+                  if (phaseGuard.reject === true) {
+                    console.log("[chat-hub] permission.auto_rejected", {
+                      policyMode,
+                      toolCallId,
+                      workspaceId,
+                    });
+                    return buildPermissionRejectOutcome(p.options ?? []);
+                  }
                   // Full access auto-approves standard permission frames on the
-                  // server, but never `interaction_` prompts (standing
-                  // `ask_question` questionnaires the model raises).
+                  // server, except `interaction_` questionnaires and Plan / Specify
+                  // mutations guarded by lifecycle policy.
                   if (
                     permissionModeFor(workspaceId) === "full_access" &&
-                    !toolCallId.startsWith("interaction_")
+                    !toolCallId.startsWith("interaction_") &&
+                    phaseGuard.allowAutoApprove
                   ) {
                     const autoOption =
-                      permissionOptions.find((o) =>
-                        o.optionId.includes("always")
-                      ) ??
-                      permissionOptions.find((o) =>
-                        o.optionId.includes("allow")
-                      ) ??
+                      permissionOptions.find((o) => o.optionId.includes("always")) ??
+                      permissionOptions.find((o) => o.optionId.includes("allow")) ??
                       permissionOptions[0];
                     console.log("[chat-hub] permission.auto_approved", {
                       workspaceId,
@@ -1411,22 +1837,10 @@ export class ChatHub extends Context.Service<
                       },
                     };
                   }
-                  const knownTool = toolCallId
-                    ? active.toolCalls.get(toolCallId)
-                    : undefined;
-                  const resolvedTitle =
-                    p.toolCall?.title && p.toolCall.title.length > 0
-                      ? p.toolCall.title
-                      : knownTool?.title && knownTool.title.length > 0
-                        ? knownTool.title
-                        : "Permission requested";
                   const interaction = toolCallId.startsWith("interaction_");
                   const permissionId = randomUUID();
-                  const warning = extractSecurityWarning(params);
-                  const permissionPayload: Extract<
-                    BlockPayload,
-                    { kind: "permission" }
-                  > = {
+                  const warning = extractSecurityWarning(params) ?? phaseGuard.warning;
+                  const permissionPayload: Extract<BlockPayload, { kind: "permission" }> = {
                     kind: "permission",
                     toolCallId: toolCallId || permissionId,
                     title: resolvedTitle,
@@ -1452,6 +1866,9 @@ export class ChatHub extends Context.Service<
                     turnId: active.turnId,
                     workspaceId,
                   });
+                  // An unanswered permission pins the workspace: stop any
+                  // pending idle eviction while we wait for approval.
+                  yield* cancelIdleEviction(workspaceId);
                   console.log("[chat-hub] permission.request", {
                     workspaceId,
                     turnId: active.turnId,
@@ -1476,23 +1893,27 @@ export class ChatHub extends Context.Service<
                   });
                   const reply = yield* Deferred.await(deferred);
                   pendingPermissions.delete(permissionId);
+                  notePostSettleActivity(workspaceId);
                   return reply;
                 }),
             }).pipe(
               Scope.provide(scope),
               Effect.catchTag("AcpConnectionError", (error) =>
-                Effect.gen(function* () {
+                Effect.gen(function* connection() {
                   yield* Scope.close(scope, Exit.void);
                   connections.delete(workspaceId);
                   return yield* new ChatHubError({ message: error.message });
-                })
-              )
+                }),
+              ),
             );
             connections.set(workspaceId, {
               connection,
               dialect: launched.dialect,
               harnessId: launched.harnessId,
               launchedWithSkipPermissions: launched.skippedPermissions,
+              generation,
+              supportsNativeRestore: false,
+              sessionId: undefined,
             });
             connectionScopes.set(workspaceId, scope);
             return connection;
@@ -1507,14 +1928,12 @@ export class ChatHub extends Context.Service<
          */
         const recycleConnection = (
           workspaceId: string,
-          options?: { readonly preserveTurnId?: string | undefined }
+          options?: { readonly preserveTurnId?: string | undefined },
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* recycleConnection() {
+            yield* cancelIdleEviction(workspaceId);
             const stuckTurnId = unwindingByWorkspace.get(workspaceId);
-            if (
-              stuckTurnId !== undefined &&
-              stuckTurnId !== options?.preserveTurnId
-            ) {
+            if (stuckTurnId !== undefined && stuckTurnId !== options?.preserveTurnId) {
               unwindingByWorkspace.delete(workspaceId);
               recycledTurns.add(stuckTurnId);
               const stuck = unwinds.get(stuckTurnId);
@@ -1528,17 +1947,380 @@ export class ChatHub extends Context.Service<
             connections.delete(workspaceId);
             initializedSessions.delete(workspaceId);
             reattachingWorkspaces.delete(workspaceId);
+            runningBackgroundTools.delete(workspaceId);
+            postSettleHolds.delete(workspaceId);
+            yield* interruptPostSettleFiber(workspaceId);
             if (scope !== undefined) {
               yield* Effect.ignore(Scope.close(scope, Exit.void));
             }
             console.log("[chat-hub] connection.recycled", { workspaceId });
           });
 
-        const emitQueueUpdated = (workspaceId: string): Effect.Effect<void> =>
-          Effect.gen(function* () {
-            const messages = yield* Effect.orDie(
-              historyStore.listQueuedMessages(workspaceId)
+        /**
+         * Stops any pending idle-eviction timer for a workspace (turn start,
+         * steering, permission request, config change, recycle). The
+         * generation counter is cleared so a timer that already fired becomes
+         * a no-op; the fiber itself is interrupted unless it is the caller
+         * (an eviction fiber recycling its own connection).
+         */
+        const cancelIdleEviction = (workspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* cancelIdleEviction() {
+            yield* interruptTrackedFiber(idleEvictionFibers, workspaceId);
+            idleGeneration.delete(workspaceId);
+            pinnedSinceMs.delete(workspaceId);
+          });
+
+        /** Idle TTL for the workspace's live connection (capability-aware). */
+        const idleTimeoutFor = (workspaceId: string): number => {
+          const live = connections.get(workspaceId);
+          return live !== undefined && live.supportsNativeRestore
+            ? idleTimeoutMs
+            : noResumeIdleTimeoutMs;
+        };
+
+        /**
+         * Arms the eviction timer: after `delayMs`, `evictIfStillIdle` runs
+         * under `generation` so reschedules/cancels invalidate stale timers.
+         */
+        const armIdleEviction = (
+          workspaceId: string,
+          generation: number,
+          delayMs: number,
+        ): Effect.Effect<void> =>
+          Effect.gen(function* armIdleEviction() {
+            const fiber = yield* Effect.sleep(Duration.millis(delayMs)).pipe(
+              Effect.andThen(evictIfStillIdle(workspaceId, generation)),
+              Effect.forkIn(hubScope),
             );
+            idleEvictionFibers.set(workspaceId, fiber);
+          });
+
+        /**
+         * Timer-expiry check: evicts the workspace's subprocess when it is
+         * genuinely idle, or reschedules while it is pinned by in-flight work
+         * (bounded by `maxIdlePinMs`). Eviction recycles the connection
+         * WITHOUT clearing the SQLite `harnessSessionId`, so the next turn
+         * respawns and natively reattaches.
+         */
+        const evictIfStillIdle = (workspaceId: string, generation: number): Effect.Effect<void> =>
+          Effect.gen(function* evictIfStillIdle() {
+            // This fiber is the registered timer: drop the registration
+            // first so the recycle below never interrupts itself.
+            idleEvictionFibers.delete(workspaceId);
+            if (idleGeneration.get(workspaceId) !== generation) {
+              return;
+            }
+            if (connections.get(workspaceId) === undefined) {
+              return;
+            }
+            const pinned =
+              activeTurns.has(workspaceId) ||
+              unwindingByWorkspace.has(workspaceId) ||
+              steeringTurns.has(workspaceId) ||
+              hasUnclaimedPendingPermission(workspaceId) ||
+              hasPendingBackgroundWork?.(workspaceId) === true;
+            const evict = (): Effect.Effect<void> =>
+              Effect.gen(function* evict() {
+                idleGeneration.delete(workspaceId);
+                pinnedSinceMs.delete(workspaceId);
+                console.log("[chat-hub] idle.evict", {
+                  workspaceId,
+                  generation,
+                });
+                yield* recycleConnection(workspaceId);
+              });
+            if (!pinned) {
+              yield* evict();
+              return;
+            }
+            const now = Date.now();
+            const since = pinnedSinceMs.get(workspaceId);
+            if (since === undefined) {
+              pinnedSinceMs.set(workspaceId, now);
+            }
+            const pinElapsedMs = now - (since ?? now);
+            if (pinElapsedMs >= maxIdlePinMs) {
+              console.log("[chat-hub] idle.evict.pin_budget_expired", {
+                workspaceId,
+                pinElapsedMs,
+              });
+              yield* evict();
+              return;
+            }
+            // Pinned but within the pin budget: reschedule a recheck.
+            const recheckMs = Math.max(
+              Math.min(idleTimeoutFor(workspaceId), maxIdlePinMs - pinElapsedMs),
+              1,
+            );
+            yield* armIdleEviction(workspaceId, generation, recheckMs);
+          });
+
+        /**
+         * (Re)schedules the idle eviction timer for a live connection:
+         * called when a turn goes idle, after a session opens, and after a
+         * live `workspace.setConfig`.
+         */
+        const scheduleIdleEviction = (workspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* scheduleIdleEviction() {
+            yield* cancelIdleEviction(workspaceId);
+            if (connections.get(workspaceId) === undefined) {
+              return;
+            }
+            const generation = (idleGenerationCounter += 1);
+            idleGeneration.set(workspaceId, generation);
+            yield* armIdleEviction(workspaceId, generation, idleTimeoutFor(workspaceId));
+          });
+        // -----------------------------------------------------------------
+        // Phase 5: post-settle continuation & background work awareness.
+        // -----------------------------------------------------------------
+
+        /**
+         * Tracks background tools/subagents per workspace. A `tool_call` /
+         * `tool_call_update` frame matching the dialect's
+         * `isBackgroundToolCall`, or one whose toolCallId is already tracked,
+         * is kept (with its latest title) while non-terminal and dropped
+         * once it reaches a terminal state. Runs even outside a turn so
+         * post-settle frames keep the tracking (and the reaper pin) accurate.
+         */
+        const trackBackgroundTool = (workspaceId: string, update: AcpUpdateFrame): void => {
+          const { toolCallId } = update;
+          if (toolCallId === undefined || toolCallId.length === 0) {
+            return;
+          }
+          const tracked = runningBackgroundTools.get(workspaceId);
+          const isBackground =
+            tracked?.has(toolCallId) === true ||
+            dialectForWorkspace(workspaceId).isBackgroundToolCall?.(
+              update as unknown as AcpFrameRecord,
+            ) === true;
+          if (!isBackground) {
+            return;
+          }
+          const { status } = update;
+          if (status !== undefined && TOOL_CALL_TERMINAL_STATUSES.has(status)) {
+            tracked?.delete(toolCallId);
+            return;
+          }
+          let running = runningBackgroundTools.get(workspaceId);
+          if (running === undefined) {
+            running = new Map<string, string>();
+            runningBackgroundTools.set(workspaceId, running);
+          }
+          const title =
+            update.title !== undefined && update.title.length > 0
+              ? update.title
+              : (running.get(toolCallId) ?? toolCallId);
+          running.set(toolCallId, title);
+        };
+
+        /** Interrupts the workspace's post-settle hold fiber (never itself). */
+        const interruptPostSettleFiber = (workspaceId: string): Effect.Effect<void> =>
+          interruptTrackedFiber(postSettleFibers, workspaceId);
+
+        /** Clears the post-settle hold when `turnId` settles (any path). */
+        const clearPostSettleHoldForTurn = (
+          workspaceId: string,
+          turnId: string,
+        ): Effect.Effect<void> =>
+          Effect.gen(function* clearPostSettleHoldForTurn() {
+            const hold = postSettleHolds.get(workspaceId);
+            if (hold === undefined || hold.turnId !== turnId) {
+              return;
+            }
+            postSettleHolds.delete(workspaceId);
+            yield* interruptPostSettleFiber(workspaceId);
+          });
+
+        /**
+         * Hold fiber body: finalizes the held turn once no background tools
+         * or unclaimed permissions remain and the quiet debounce elapsed,
+         * or when the hold timeout expires. Exits silently when the turn
+         * settled elsewhere (`chat.cancel`, recycle, replacement turn).
+         */
+        const settlePostSettleWhenQuiet = (
+          workspaceId: string,
+          turnId: string,
+        ): Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner> =>
+          Effect.gen(function* settlePostSettleWhenQuiet() {
+            const hold = postSettleHolds.get(workspaceId);
+            if (hold === undefined || hold.turnId !== turnId) {
+              return;
+            }
+            const deadline = Date.now() + hold.holdTimeoutMs;
+            for (;;) {
+              const current = postSettleHolds.get(workspaceId);
+              if (current === undefined || current.turnId !== turnId) {
+                return;
+              }
+              const active = activeTurns.get(workspaceId);
+              if (active === undefined || active.turnId !== turnId) {
+                return;
+              }
+              const running = runningBackgroundTools.get(workspaceId)?.size ?? 0;
+              if (running === 0 && !hasUnclaimedPendingPermission(workspaceId)) {
+                const quietElapsedMs = Date.now() - current.lastActivityAt;
+                if (quietElapsedMs >= current.quietDebounceMs) {
+                  console.log("[chat-hub] post_settle.finalize", {
+                    workspaceId,
+                    turnId,
+                  });
+                  yield* endTurn(workspaceId, turnId, "completed");
+                  return;
+                }
+                yield* Effect.sleep(
+                  Duration.millis(
+                    Math.max(
+                      1,
+                      Math.min(current.quietDebounceMs - quietElapsedMs, deadline - Date.now()),
+                    ),
+                  ),
+                );
+                continue;
+              }
+              if (Date.now() >= deadline) {
+                console.log("[chat-hub] post_settle.hold_timeout", {
+                  workspaceId,
+                  turnId,
+                });
+                yield* endTurn(workspaceId, turnId, "completed");
+                return;
+              }
+              yield* Effect.sleep(
+                Duration.millis(Math.min(100, Math.max(1, deadline - Date.now()))),
+              );
+            }
+          });
+
+        /**
+         * Opens (or joins) the post-settle hold for a turn: the turn stays
+         * active — frames keep flowing into it, the idle reaper stays pinned —
+         * until background work finishes and the quiet debounce elapsed, or
+         * the hold timeout expires.
+         */
+        const beginPostSettleHold = (
+          workspaceId: string,
+          turnId: string,
+          kind: PostSettleHold["kind"],
+        ): Effect.Effect<void> =>
+          Effect.gen(function* beginPostSettleHold() {
+            const previous = postSettleHolds.get(workspaceId);
+            if (previous !== undefined) {
+              postSettleHolds.delete(workspaceId);
+              yield* interruptPostSettleFiber(workspaceId);
+            }
+            const dialect = dialectForWorkspace(workspaceId);
+            const holdTimeoutMs =
+              options.postSettleHoldTimeoutMs ??
+              dialect.postSettleHoldTimeoutMs ??
+              DEFAULT_POST_SETTLE_HOLD_TIMEOUT_MS;
+            postSettleHolds.set(workspaceId, {
+              turnId,
+              kind,
+              holdTimeoutMs,
+              quietDebounceMs: postSettleQuietDebounceMs,
+              lastActivityAt: Date.now(),
+            });
+            // The hold pins the workspace: no idle eviction while held.
+            yield* cancelIdleEviction(workspaceId);
+            const fiber = yield* settlePostSettleWhenQuiet(workspaceId, turnId).pipe(
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              Effect.forkIn(hubScope),
+            );
+            postSettleFibers.set(workspaceId, fiber);
+            console.log("[chat-hub] post_settle.hold", {
+              workspaceId,
+              turnId,
+              kind,
+              holdTimeoutMs,
+            });
+          });
+
+        /**
+         * Phase 5 post-settle continuation: when an unsolicited frame for the
+         * live connection's active session arrives while no turn is active
+         * (and nothing is unwinding/reattaching/recycling), open a
+         * continuation turn so the frames are persisted and broadcast instead
+         * of dropped. Returns the turn to flow the frame into, or undefined.
+         */
+        const maybeOpenContinuationTurn = (
+          workspaceId: string,
+          params: unknown,
+          trigger: string,
+        ): Effect.Effect<ActiveTurn | undefined> =>
+          Effect.gen(function* maybeOpenContinuationTurn() {
+            const dialect = dialectForWorkspace(workspaceId);
+            if (dialect.enablePostSettleContinuation !== true) {
+              return;
+            }
+            if (
+              trigger !== "agent_message_chunk" &&
+              trigger !== "tool_call" &&
+              trigger !== "tool_call_update" &&
+              trigger !== "request_permission"
+            ) {
+              return;
+            }
+            const live = connections.get(workspaceId);
+            if (live === undefined || !live.connection.isAlive()) {
+              return;
+            }
+            if (unwindingByWorkspace.has(workspaceId) || reattachingWorkspaces.has(workspaceId)) {
+              return;
+            }
+            const frameSessionId = (params as { sessionId?: unknown } | undefined)?.sessionId;
+            if (
+              live.sessionId !== undefined &&
+              typeof frameSessionId === "string" &&
+              frameSessionId !== live.sessionId
+            ) {
+              return;
+            }
+            const existing = activeTurns.get(workspaceId);
+            if (existing !== undefined) {
+              return existing;
+            }
+            yield* cancelIdleEviction(workspaceId);
+            const created = yield* Effect.orDie(
+              historyStore.createTurn(workspaceId, POST_SETTLE_CONTINUATION_TEXT),
+            );
+            yield* Effect.orDie(historyStore.markTurnDispatched(created.turnId));
+            const active: ActiveTurn = {
+              turnId: created.turnId,
+              transcript: "",
+              cancelRequested: false,
+              absorbCompaction: false,
+              compactionNoticeWritten: false,
+              openBlocks: new Map(),
+              toolCalls: new Map(),
+            };
+            activeTurns.set(workspaceId, active);
+            console.log("[chat-hub] post_settle.continuation", {
+              workspaceId,
+              turnId: created.turnId,
+              trigger,
+            });
+            yield* broadcast({
+              type: "turn.ack",
+              workspaceId,
+              turnId: created.turnId,
+              seq: created.turnSeq,
+              userBlockId: created.userBlockId,
+              timestamp: created.createdAt,
+              userText: POST_SETTLE_CONTINUATION_TEXT,
+            });
+            yield* broadcast({
+              type: "workspace.status",
+              workspaceId,
+              status: "streaming",
+            });
+            // No `session/prompt` backs this turn, so no unwind deferred is
+            // registered; the hold finalizes it once things go quiet.
+            yield* beginPostSettleHold(workspaceId, created.turnId, "continuation");
+            return active;
+          });
+        const emitQueueUpdated = (workspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* emitQueueUpdated() {
+            const messages = yield* Effect.orDie(historyStore.listQueuedMessages(workspaceId));
             yield* broadcast({ type: "queue.updated", workspaceId, messages });
           });
 
@@ -1554,8 +2336,7 @@ export class ChatHub extends Context.Service<
             return existing;
           }
           const timeline = new AcpContextTimeline({
-            compactionUsageIsStale:
-              dialectForWorkspace(workspaceId).compactionUsageIsStale,
+            compactionUsageIsStale: dialectForWorkspace(workspaceId).compactionUsageIsStale,
           });
           timelines.set(workspaceId, timeline);
           return timeline;
@@ -1564,18 +2345,16 @@ export class ChatHub extends Context.Service<
         /** Emits `workspace.usage` when the coalesced usage actually changed. */
         const applyUsage = (
           workspaceId: string,
-          usage: AcpContextUsage | null
+          usage: AcpContextUsage | null,
         ): Effect.Effect<void> =>
-          usage === null
-            ? Effect.void
-            : broadcast(toUsageEvent(workspaceId, usage));
+          usage === null ? Effect.void : broadcast(toUsageEvent(workspaceId, usage));
 
         /** Publishes live `workspace.config` and mirrors it into the cache. */
         const applyConfigOptions = (
           workspaceId: string,
-          configOptions: readonly ConfigOptionDto[]
+          configOptions: readonly ConfigOptionDto[],
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* applyConfigOptions() {
             configByWorkspace.set(workspaceId, configOptions);
             const harnessId = harnessIdFor(workspaceId);
             yield* broadcast({
@@ -1598,9 +2377,9 @@ export class ChatHub extends Context.Service<
          */
         const applyPermissionMode = (
           workspaceId: string,
-          mode: PermissionMode
+          mode: PermissionMode,
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* applyPermissionMode() {
             const previous = permissionModeFor(workspaceId);
             permissionModeByWorkspace.set(workspaceId, mode);
             if (previous === mode) {
@@ -1613,11 +2392,7 @@ export class ChatHub extends Context.Service<
             });
             yield* persistPermissionMode(workspaceId, mode);
             const live = connections.get(workspaceId);
-            if (
-              live === undefined ||
-              !live.launchedWithSkipPermissions ||
-              mode === "full_access"
-            ) {
+            if (live === undefined || !live.launchedWithSkipPermissions || mode === "full_access") {
               return;
             }
             if (activeTurns.has(workspaceId)) {
@@ -1635,16 +2410,16 @@ export class ChatHub extends Context.Service<
          */
         const persistSelection = (
           workspaceId: string,
-          selected: ReturnType<typeof selectedFromConfigOptions>
+          selected: ReturnType<typeof selectedFromConfigOptions>,
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* persistSelection() {
             if (selected.modelId !== undefined) {
               yield* Effect.orDie(
                 historyStore.setWorkspaceConfigPref({
                   workspaceId,
                   configId: "model",
                   value: selected.modelId,
-                })
+                }),
               );
             }
             if (selected.thinkingLevel !== undefined) {
@@ -1653,7 +2428,7 @@ export class ChatHub extends Context.Service<
                   workspaceId,
                   configId: "thinking",
                   value: selected.thinkingLevel,
-                })
+                }),
               );
             }
           });
@@ -1663,24 +2438,16 @@ export class ChatHub extends Context.Service<
          * saved SQLite preferences with an empty option list so the composer
          * can render its graceful placeholder state.
          */
-        const emitWorkspaceConfigSnapshot = (
-          workspaceId: string
-        ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+        const emitWorkspaceConfigSnapshot = (workspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* emitWorkspaceConfigSnapshot() {
             const live = configByWorkspace.get(workspaceId);
             if (live !== undefined) {
               yield* applyConfigOptions(workspaceId, live);
               return;
             }
-            const prefs = yield* Effect.orDie(
-              historyStore.getWorkspaceConfig(workspaceId)
-            );
+            const prefs = yield* Effect.orDie(historyStore.getWorkspaceConfig(workspaceId));
             const harnessId = harnessIdFor(workspaceId);
-            const cachedOptions = yield* cachedOptionsForHarness(
-              historyStore,
-              harnessId,
-              prefs
-            );
+            const cachedOptions = yield* cachedOptionsForHarness(historyStore, harnessId, prefs);
             yield* broadcast({
               type: "workspace.config",
               workspaceId,
@@ -1688,10 +2455,8 @@ export class ChatHub extends Context.Service<
               harnessId,
               promptSteers: harnesses.dialect(harnessId).promptSteers,
               selected: {
-                ...(prefs?.modelId != null ? { modelId: prefs.modelId } : {}),
-                ...(prefs?.thinkingLevel != null
-                  ? { thinkingLevel: prefs.thinkingLevel }
-                  : {}),
+                ...(prefs?.modelId == null ? {} : { modelId: prefs.modelId }),
+                ...(prefs?.thinkingLevel == null ? {} : { thinkingLevel: prefs.thinkingLevel }),
               },
               overridesProfile: yield* overridesProfileFor(workspaceId),
             });
@@ -1711,26 +2476,20 @@ export class ChatHub extends Context.Service<
         const applySessionConfigOptions = (
           workspaceId: string,
           session: AcpSessionStarted,
-          connection: AcpConnection
+          connection: AcpConnection,
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* applySessionConfigOptions() {
             let options = session.configOptions;
             if (options.length === 0) {
               yield* emitWorkspaceConfigSnapshot(workspaceId);
               return;
             }
-            const prefs = yield* Effect.orDie(
-              historyStore.getWorkspaceConfig(workspaceId)
-            );
+            const prefs = yield* Effect.orDie(historyStore.getWorkspaceConfig(workspaceId));
             if (prefs !== null) {
               for (const target of pendingConfigTargets(options, prefs)) {
                 const updated = yield* connection
                   .setConfigOption(target.configId, target.value)
-                  .pipe(
-                    Effect.catch(() =>
-                      Effect.succeed<readonly ConfigOptionDto[]>([])
-                    )
-                  );
+                  .pipe(Effect.catch(() => Effect.succeed<readonly ConfigOptionDto[]>([])));
                 options =
                   updated.length > 0
                     ? updated
@@ -1741,7 +2500,7 @@ export class ChatHub extends Context.Service<
               historyStore.setHarnessCatalog({
                 configOptions: options,
                 harnessId: harnessIdFor(workspaceId),
-              })
+              }),
             );
             yield* applyConfigOptions(workspaceId, options);
           });
@@ -1760,7 +2519,6 @@ export class ChatHub extends Context.Service<
           harnesses,
           historyStore,
           initializedSessions,
-          previousSessionByWorkspace,
           recycleConnection,
           timelines,
         });
@@ -1773,9 +2531,9 @@ export class ChatHub extends Context.Service<
          */
         const applyRoleConfig = (
           workspaceId: string,
-          roleId: ProfileRoleId
+          roleId: ProfileRoleId,
         ): Effect.Effect<boolean> =>
-          Effect.gen(function* () {
+          Effect.gen(function* applyRoleConfig() {
             const config = yield* profileRoleConfig(roleId);
             if (config === null) {
               return false;
@@ -1795,7 +2553,7 @@ export class ChatHub extends Context.Service<
                 modelId: config.modelId,
                 thinkingLevel: config.thinkingLevel,
                 workspaceId,
-              })
+              }),
             );
             const live = connections.get(workspaceId);
             if (!sameHarness || live === undefined) {
@@ -1818,11 +2576,7 @@ export class ChatHub extends Context.Service<
             for (const target of targets) {
               const updated = yield* live.connection
                 .setConfigOption(target.configId, target.value)
-                .pipe(
-                  Effect.catch(() =>
-                    Effect.succeed<readonly ConfigOptionDto[]>([])
-                  )
-                );
+                .pipe(Effect.catch(() => Effect.succeed<readonly ConfigOptionDto[]>([])));
               options =
                 updated.length > 0
                   ? updated
@@ -1837,9 +2591,9 @@ export class ChatHub extends Context.Service<
         /** Harness-driven config change (`config_option_update` notification). */
         const handleConfigOptionUpdate = (
           workspaceId: string,
-          update: AcpUpdateFrame
+          update: AcpUpdateFrame,
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* handleConfigOptionUpdate() {
             let next: readonly ConfigOptionDto[] | null = null;
             if (Array.isArray(update.configOptions)) {
               const refreshed = normalizeConfigOptions(update.configOptions);
@@ -1863,9 +2617,7 @@ export class ChatHub extends Context.Service<
             yield* applyConfigOptions(workspaceId, next);
             // Harness-side changes keep the SQLite preferences in sync; echo
             // updates from our own set_config_option calls are idempotent.
-            yield* Effect.orDie(
-              persistSelection(workspaceId, selectedFromConfigOptions(next))
-            );
+            yield* Effect.orDie(persistSelection(workspaceId, selectedFromConfigOptions(next)));
           });
 
         /**
@@ -1876,9 +2628,9 @@ export class ChatHub extends Context.Service<
         const writeCompactionNotice = (
           workspaceId: string,
           active: ActiveTurn,
-          status: "completed" | "interrupted" | "cancelled" | "error"
+          status: "completed" | "interrupted" | "cancelled" | "error",
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* writeCompactionNotice() {
             if (active.compactionNoticeWritten) {
               return;
             }
@@ -1905,7 +2657,7 @@ export class ChatHub extends Context.Service<
                 turnId: active.turnId,
                 kind: "notice",
                 payload,
-              })
+              }),
             );
             yield* broadcast({
               type: "acp.update",
@@ -1919,14 +2671,12 @@ export class ChatHub extends Context.Service<
           });
 
         const emitInterruptedSummary = (): Effect.Effect<void> =>
-          Effect.gen(function* () {
-            const workspaces = yield* Effect.orDie(
-              historyStore.listInterruptedWorkspaces()
-            );
+          Effect.gen(function* emitInterruptedSummary() {
+            const workspaces = yield* Effect.orDie(historyStore.listInterruptedWorkspaces());
             if (workspaces.length > 0) {
               console.log(
                 "[chat-hub] interrupted.summary",
-                workspaces.map((w) => w.workspaceId)
+                workspaces.map((w) => w.workspaceId),
               );
             }
             yield* broadcast({ type: "interrupted.summary", workspaces });
@@ -1960,11 +2710,8 @@ export class ChatHub extends Context.Service<
           return true;
         };
 
-        const signalUnwind = (
-          workspaceId: string,
-          turnId: string
-        ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+        const signalUnwind = (workspaceId: string, turnId: string): Effect.Effect<void> =>
+          Effect.gen(function* signalUnwind() {
             const unwind = unwinds.get(turnId);
             if (unwind !== undefined) {
               unwinds.delete(turnId);
@@ -1976,16 +2723,59 @@ export class ChatHub extends Context.Service<
             }
           });
 
+        /**
+         * Phase 2 `DagScheduler`, instantiated once the Mission helpers it
+         * calls back into exist (see the Mission section below). `endTurn` only
+         * runs after layer construction, so it is always populated by the time
+         * a worker turn settles.
+         */
+        let dagScheduler: DagScheduler | null = null;
+
+        /**
+         * **Contract Freeze** watchdog: a Leader turn that ends without
+         * `launch_workers` leaves a **Max Parallel** Mission parked in `build`
+         * with no orchestration run, so wake it exactly once with the
+         * `launch_workers` contract instead of stalling silently.
+         */
+        const nudgeStalledContractFreeze = (workspaceId: string): Effect.Effect<boolean> =>
+          Effect.gen(function* nudgeStalledContractFreeze() {
+            if (maxBuildNudged.has(workspaceId)) {
+              return false;
+            }
+            const row = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
+            if (
+              row === null ||
+              row.kind !== "mission" ||
+              row.phase !== "build" ||
+              row.status !== "in_progress" ||
+              orchestrationStore.getActiveRun(workspaceId) !== null
+            ) {
+              return false;
+            }
+            const pending = yield* Effect.orDie(historyStore.getPendingMaxBuild(workspaceId));
+            if (pending === null) {
+              return false;
+            }
+            maxBuildNudged.add(workspaceId);
+            const project = yield* Effect.orDie(historyStore.getProjectById(row.projectId));
+            yield* startMissionTurn(
+              workspaceId,
+              buildContractFreezeNudgePrompt(
+                missionPromptContext(row, row.baseBranch ?? project?.defaultBranch ?? "main"),
+              ),
+            );
+            return true;
+          });
+
         const endTurn = (
           workspaceId: string,
           turnId: string,
-          status: "completed" | "interrupted" | "cancelled" | "error"
-        ): Effect.Effect<
-          void,
-          never,
-          ChildProcessSpawner.ChildProcessSpawner
-        > =>
-          Effect.gen(function* () {
+          status: "completed" | "interrupted" | "cancelled" | "error",
+        ): Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner> =>
+          Effect.gen(function* endTurn() {
+            // Phase 5: settling the turn releases its post-settle hold (the
+            // hold fiber may be the caller, so it never interrupts itself).
+            yield* clearPostSettleHoldForTurn(workspaceId, turnId);
             const active = activeTurns.get(workspaceId);
             if (active !== undefined) {
               for (const open of active.openBlocks.values()) {
@@ -1998,22 +2788,11 @@ export class ChatHub extends Context.Service<
                     : status === "error"
                       ? ("failed" as const)
                       : ("cancelled" as const);
-                yield* applyUsage(
-                  workspaceId,
-                  timelineFor(workspaceId).endCompaction(outcome)
-                );
+                yield* applyUsage(workspaceId, timelineFor(workspaceId).endCompaction(outcome));
                 yield* writeCompactionNotice(workspaceId, active, status);
               }
             }
-            for (const [permId, entry] of pendingPermissions.entries()) {
-              if (entry.workspaceId === workspaceId && !entry.claimed) {
-                entry.claimed = true;
-                pendingPermissions.delete(permId);
-                yield* Deferred.succeed(entry.deferred, {
-                  outcome: { outcome: "cancelled" },
-                });
-              }
-            }
+            yield* cancelPendingPermissions(workspaceId);
             yield* Effect.orDie(historyStore.completeTurn(turnId, status));
             const transcript = active?.transcript ?? "";
             const missionStep = active?.missionStep;
@@ -2044,6 +2823,24 @@ export class ChatHub extends Context.Service<
               workspaceId,
               status: "idle",
             });
+            // The workspace just went idle: arm the bounded idle eviction
+            // timer (a follow-up turn, steering, or permission request
+            // cancels it again).
+            yield* scheduleIdleEviction(workspaceId);
+            // Phase 2 turn-stop heuristic: a worker turn that settled without
+            // `complete_task` or `message_leader` never reported, so the
+            // scheduler retries it or trips the circuit breaker. A completed,
+            // parked, or cancelled attempt — or a cancel that an immediate
+            // steer caused — makes this a no-op.
+            if (
+              dagScheduler?.isWorkerWorkspace(workspaceId) === true &&
+              !steerCancels.delete(workspaceId)
+            ) {
+              yield* dagScheduler.handleWorkerTurnEndedWithoutCompletion(
+                workspaceId,
+                status === "completed" ? undefined : `worker turn ended with status "${status}"`,
+              );
+            }
             // A `full_access` -> restricted downgrade waited for this turn to
             // unwind before recycling the `--dangerously-skip-permissions`
             // subprocess.
@@ -2059,21 +2856,17 @@ export class ChatHub extends Context.Service<
                   historyStore.updateMissionRow({
                     phase: "build",
                     workspaceId,
-                  })
+                  }),
                 );
               }
               return;
             }
             if (pendingReviews.delete(workspaceId)) {
-              const row = yield* Effect.orDie(
-                historyStore.getWorkspaceRow(workspaceId)
-              );
+              const row = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
               const project =
                 row === null
                   ? null
-                  : yield* Effect.orDie(
-                      historyStore.getProjectById(row.projectId)
-                    );
+                  : yield* Effect.orDie(historyStore.getProjectById(row.projectId));
               if (row !== null && project !== null) {
                 yield* Effect.ignore(launchReviewTurn(row, project));
                 return;
@@ -2085,11 +2878,14 @@ export class ChatHub extends Context.Service<
               yield* finishReviewTurn(workspaceId, transcript);
               return;
             }
+            // Contract Freeze watchdog: the Leader's turn ended without
+            // `launch_workers`, so give it one wake-up before the queue drain.
+            if (yield* nudgeStalledContractFreeze(workspaceId)) {
+              return;
+            }
             // Auto-drain: the next queued follow-up becomes the next turn.
             // Cancelled / interrupted / errored turns leave the queue paused.
-            const head = yield* Effect.orDie(
-              historyStore.takeQueuedMessage(workspaceId)
-            );
+            const head = yield* Effect.orDie(historyStore.takeQueuedMessage(workspaceId));
             if (head === null) {
               return;
             }
@@ -2100,16 +2896,16 @@ export class ChatHub extends Context.Service<
         const emitDeferredSwitchNotice = (
           workspaceId: string,
           targetTurnId: string,
-          harnessId: string
+          harnessId: string,
         ): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.gen(function* emitDeferredSwitchNotice() {
             const divider = yield* Effect.orDie(
               historyStore.recordHarnessSwitchNoticeBeforeTurn({
                 workspaceId,
                 targetTurnId,
                 toHarnessId: harnessId,
                 labelForHarness: (id) => harnesses.descriptor(id).label,
-              })
+              }),
             );
             if (divider === null) {
               return;
@@ -2133,23 +2929,98 @@ export class ChatHub extends Context.Service<
             });
           });
 
+        interface AttemptHandoffCache {
+          computed: boolean;
+          full: string | null;
+          delta: string | null;
+        }
+
+        const resolveTurnHandoff = (input: {
+          readonly workspaceId: string;
+          readonly turnId: string;
+          readonly harnessId: AcpHarnessId;
+          readonly alreadyOpened: boolean;
+          readonly suppressHandoff: boolean;
+          readonly handoffCache?: AttemptHandoffCache | undefined;
+        }): Effect.Effect<{
+          readonly full: string | null;
+          readonly delta: string | null;
+        }> =>
+          Effect.gen(function* resolveTurnHandoff() {
+            if (input.alreadyOpened || input.suppressHandoff) {
+              return { full: null, delta: null };
+            }
+            if (input.handoffCache?.computed) {
+              return {
+                full: input.handoffCache.full,
+                delta: input.handoffCache.delta,
+              };
+            }
+            const saved = yield* Effect.orDie(
+              historyStore.getWorkspaceHarnessSession(input.workspaceId, input.harnessId),
+            );
+            const full = yield* Effect.orDie(
+              historyStore.buildHandoffSummary(input.workspaceId, input.turnId),
+            );
+            const delta =
+              saved !== null && saved.lastSeenTurnSeq > 0
+                ? yield* Effect.orDie(
+                    historyStore.buildHandoffSummary(input.workspaceId, input.turnId, {
+                      afterSeq: saved.lastSeenTurnSeq,
+                      includeBackgroundNote: false,
+                    }),
+                  )
+                : null;
+            if (input.handoffCache !== undefined) {
+              input.handoffCache.computed = true;
+              input.handoffCache.full = full;
+              input.handoffCache.delta = delta;
+            }
+            return { full, delta };
+          });
+
+        const resolveRoleDirective = (workspaceId: string): Effect.Effect<string | null> =>
+          Effect.gen(function* resolveRoleDirective() {
+            const row = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
+            if (row === null) {
+              return null;
+            }
+            const project = yield* Effect.orDie(historyStore.getProjectById(row.projectId));
+            if (row.kind !== "plan") {
+              return roleDirectiveForRow(row, project);
+            }
+            // A freshly spawned/restarted Plan session also needs to know what
+            // recently completed Missions landed, so seed it from the same
+            // digest store the outbound prompt injection reads.
+            const recentProgress = yield* Effect.orDie(
+              historyStore.listRecentPlanProgressUpdates(row.projectId, RECENT_PLAN_PROGRESS_LIMIT),
+            );
+            return roleDirectiveForRow(row, project, recentProgress);
+          });
+
         /**
          * One prompt attempt on the workspace's live harness. Standing
-         * instructions (the SQLite handoff) are handed to `ensureSession`, so
-         * the dialect decides delivery: `_meta.antigravity.systemPrompt.append`
-         * on `session/new` (`agy`) or a first-turn prompt prefix (`vibe-acp`).
+         * instructions (the role directive and SQLite handoff) are handed to
+         * `ensureSession`, so the dialect decides delivery:
+         * `_meta.antigravity.systemPrompt.append` on `session/new` (`agy`) or a
+         * first-turn prompt prefix (`vibe-acp` and resumed sessions).
          */
         const attemptTurn = (
           workspaceId: string,
           turnId: string,
           text: string,
-          turnOptions?: { readonly suppressHandoff?: boolean | undefined }
+          turnOptions?: {
+            readonly suppressHandoff?: boolean | undefined;
+            readonly suppressInlineDirective?: boolean | undefined;
+            readonly handoffCache?: AttemptHandoffCache | undefined;
+            readonly dispatchState?: { dispatched: boolean } | undefined;
+          },
         ): Effect.Effect<
           { readonly stopReason: string },
           ChatHubError | AcpConnectionError,
           ChildProcessSpawner.ChildProcessSpawner
         > =>
-          Effect.gen(function* () {
+          Effect.gen(function* attemptTurn() {
             // A prior turn may still be setting up or unwinding its
             // `session/prompt` on this harness (cancel + immediate re-send):
             // wait for it, recycling the connection when it misses the
@@ -2168,24 +3039,44 @@ export class ChatHub extends Context.Service<
             const harnessId = yield* hydrateWorkspaceState(workspaceId);
             const connection = yield* getOrCreateConnection(workspaceId);
             const alreadyOpened = initializedSessions.has(workspaceId);
-            // A fresh session needs the compact SQLite handoff; review turns
-            // opt out so the reviewer starts with zero history.
-            const handoff =
-              alreadyOpened || turnOptions?.suppressHandoff === true
-                ? null
-                : yield* Effect.orDie(
-                    historyStore.buildHandoffSummary(workspaceId, turnId)
-                  );
+            const suppressHandoff = turnOptions?.suppressHandoff === true;
+            const roleDirective =
+              alreadyOpened || suppressHandoff ? null : yield* resolveRoleDirective(workspaceId);
+            const { full: handoff, delta: reattachDelta } = yield* resolveTurnHandoff({
+              workspaceId,
+              turnId,
+              harnessId,
+              alreadyOpened,
+              suppressHandoff,
+              handoffCache: turnOptions?.handoffCache,
+            });
             const session = yield* connection.ensureSession({
+              ...(roleDirective === null ? {} : { roleDirective }),
+              ...(turnOptions?.suppressInlineDirective === true
+                ? { suppressInlineDirective: true }
+                : {}),
               ...(handoff === null ? {} : { instructions: handoff }),
+              ...(reattachDelta === null ? {} : { reattachDeltaInstructions: reattachDelta }),
             });
             yield* Effect.orDie(
               historyStore.setTurnHarnessSession({
                 turnId,
                 harnessId,
                 harnessSessionId: session.sessionId,
-              })
+              }),
             );
+            // The fresh handshake tells us whether this harness can reattach
+            // natively; that picks the idle TTL. Arm the eviction timer here
+            // (session.opened) — it stays pinned while this turn runs and is
+            // rescheduled by `endTurn` once the workspace goes idle.
+            const liveConnection = connections.get(workspaceId);
+            if (liveConnection !== undefined) {
+              liveConnection.supportsNativeRestore = session.supportsNativeRestore;
+              // Phase 5: post-settle continuation only accepts frames for
+              // this session id.
+              liveConnection.sessionId = session.sessionId;
+            }
+            yield* scheduleIdleEviction(workspaceId);
 
             const activeTurn = activeTurns.get(workspaceId);
             if (activeTurn !== undefined && activeTurn.absorbCompaction) {
@@ -2196,22 +3087,20 @@ export class ChatHub extends Context.Service<
 
             if (!alreadyOpened) {
               initializedSessions.add(workspaceId);
-              previousSessionByWorkspace.delete(workspaceId);
+              const deliveredViaSessionOpen =
+                session.kind === "new" ? handoff !== null : reattachDelta !== null;
               yield* Effect.orDie(
-                historyStore.setWorkspaceSession({
+                historyStore.recordWorkspaceHarnessSessionOpened({
                   workspaceId,
                   harnessId,
                   harnessSessionId: session.sessionId,
-                })
+                  handoffPending: !suppressHandoff && deliveredViaSessionOpen,
+                }),
               );
               yield* emitDeferredSwitchNotice(workspaceId, turnId, harnessId);
               // Publish live configOptions, applying persisted preferences
               // via `session/set_config_option` before the prompt runs.
-              yield* applySessionConfigOptions(
-                workspaceId,
-                session,
-                connection
-              );
+              yield* applySessionConfigOptions(workspaceId, session, connection);
               console.log("[chat-hub] session.opened", {
                 workspaceId,
                 harnessId,
@@ -2219,20 +3108,22 @@ export class ChatHub extends Context.Service<
                 sessionId: session.sessionId,
                 cwd: session.cwd,
                 replacedPreviousSession:
-                  session.kind === "new"
-                    ? session.replacedPreviousSession
-                    : false,
+                  session.kind === "new" ? session.replacedPreviousSession : false,
                 ...(session.kind === "new" && session.restoreError
                   ? { restoreError: session.restoreError }
                   : {}),
               });
-              if (handoff !== null) {
+              const injectedText = session.kind === "new" ? handoff : reattachDelta;
+              if (injectedText !== null) {
                 console.log("[chat-hub] handoff_injected", {
                   workspaceId,
                   turnId,
                   harnessId,
-                  delivery: harnesses.dialect(harnessId).instructionsDelivery,
-                  handoffLength: handoff.length,
+                  delivery:
+                    session.kind === "new"
+                      ? harnesses.dialect(harnessId).instructionsDelivery
+                      : "first-turn-prefix",
+                  handoffLength: injectedText.length,
                 });
               }
             }
@@ -2244,22 +3135,83 @@ export class ChatHub extends Context.Service<
                 message: "turn settled before prompt started",
               });
             }
+            if (turnOptions?.dispatchState !== undefined) {
+              turnOptions.dispatchState.dispatched = true;
+            }
+            yield* Effect.orDie(historyStore.markTurnDispatched(turnId));
             unwindingByWorkspace.set(workspaceId, turnId);
-            return yield* connection.prompt(text);
+            // Silent Plan progress: completed-Mission digests ride ONLY the
+            // outbound prompt. They are marked delivered after dispatch, so a
+            // pre-dispatch handshake retry re-reads and keeps them.
+            const progressRow = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
+            const progressUpdates =
+              progressRow === null || progressRow.kind !== "plan" || text.trim().startsWith("/")
+                ? []
+                : yield* Effect.orDie(
+                    historyStore.listUndeliveredPlanProgressUpdates(progressRow.projectId),
+                  );
+            const outboundText =
+              progressUpdates.length === 0
+                ? text
+                : `${formatPlanProgressUpdateXml(progressUpdates)}\n\nCurrent user message:\n${text}`;
+            if (progressUpdates.length > 0) {
+              yield* Effect.orDie(
+                historyStore.markPlanProgressUpdatesDelivered(
+                  progressUpdates.map((update) => update.id),
+                  turnId,
+                ),
+              );
+            }
+            return yield* connection.prompt(outboundText);
           });
 
         const runTurn = (
           workspaceId: string,
           turnId: string,
           text: string,
-          turnOptions?: { readonly suppressHandoff?: boolean | undefined }
-        ): Effect.Effect<
-          void,
-          never,
-          ChildProcessSpawner.ChildProcessSpawner
-        > =>
-          Effect.matchEffect(
-            attemptTurn(workspaceId, turnId, text, turnOptions).pipe(
+          turnOptions?: {
+            readonly suppressHandoff?: boolean | undefined;
+            readonly suppressInlineDirective?: boolean | undefined;
+          },
+        ): Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner> => {
+          const handoffCache: AttemptHandoffCache = {
+            computed: false,
+            delta: null,
+            full: null,
+          };
+          const dispatchState = { dispatched: false };
+          const attemptOptions = {
+            ...turnOptions,
+            handoffCache,
+            dispatchState,
+          };
+          return Effect.matchEffect(
+            attemptTurn(workspaceId, turnId, text, attemptOptions).pipe(
+              // Phase 6: if the subprocess dies mid-handshake (before
+              // `markTurnDispatched`), recycle once and retry cleanly without
+              // surfacing a transient spawn/init error.
+              Effect.catchIf(
+                (error) =>
+                  !dispatchState.dispatched &&
+                  error._tag === "AcpConnectionError" &&
+                  !mapHarnessError(dialectForWorkspace(workspaceId), {
+                    message: error.message,
+                    ...(error.code === undefined ? {} : { code: error.code }),
+                  }).signInRequired &&
+                  isPreDispatchConnectionExit(error.message),
+                (error) =>
+                  Effect.gen(function* runTurn() {
+                    console.warn("[chat-hub] handshake.retry", {
+                      workspaceId,
+                      turnId,
+                      error: error.message,
+                    });
+                    yield* recycleConnection(workspaceId, {
+                      preserveTurnId: turnId,
+                    });
+                    return yield* attemptTurn(workspaceId, turnId, text, attemptOptions);
+                  }),
+              ),
               // A lost or poisoned `agy` session (`Session not found`,
               // `MODEL_PLACEHOLDER_*`, `Corrupted thought signature`) is
               // recovered once by replacing the subprocess and the stored
@@ -2267,52 +3219,44 @@ export class ChatHub extends Context.Service<
               Effect.catchIf(
                 (error) =>
                   error._tag === "AcpConnectionError" &&
-                  isRecoverableSessionLoss(
-                    dialectForWorkspace(workspaceId),
-                    error.message
-                  ),
+                  isRecoverableSessionLoss(dialectForWorkspace(workspaceId), error.message),
                 () =>
-                  Effect.gen(function* () {
+                  Effect.gen(function* runTurn() {
                     console.warn("[chat-hub] session.lost", {
                       workspaceId,
                       turnId,
                     });
+                    const harnessId = harnessIdFor(workspaceId);
                     yield* recycleConnection(workspaceId, {
                       preserveTurnId: turnId,
                     });
                     yield* Effect.orDie(
+                      historyStore.clearWorkspaceHarnessSession(workspaceId, harnessId),
+                    );
+                    yield* Effect.orDie(
                       historyStore.setWorkspaceSession({
                         workspaceId,
-                        harnessId: harnessIdFor(workspaceId),
+                        harnessId,
                         harnessSessionId: null,
-                      })
+                      }),
                     );
-                    return yield* attemptTurn(
-                      workspaceId,
-                      turnId,
-                      text,
-                      turnOptions
-                    );
-                  })
-              )
+                    return yield* attemptTurn(workspaceId, turnId, text, attemptOptions);
+                  }),
+              ),
             ),
             {
               onFailure: (error: ChatHubError | AcpConnectionError) =>
-                Effect.gen(function* () {
+                Effect.gen(function* onFailure() {
                   yield* signalUnwind(workspaceId, turnId);
                   // `agy` answers an unauthenticated `initialize`/prompt with
                   // `-32000 Authentication required`; the user needs the
                   // actionable `agy --login` instruction, not the raw code.
-                  const mapped = mapHarnessError(
-                    dialectForWorkspace(workspaceId),
-                    {
-                      message: error.message,
-                      ...(error._tag === "AcpConnectionError" &&
-                      error.code !== undefined
-                        ? { code: error.code }
-                        : {}),
-                    }
-                  );
+                  const mapped = mapHarnessError(dialectForWorkspace(workspaceId), {
+                    message: error.message,
+                    ...(error._tag === "AcpConnectionError" && error.code !== undefined
+                      ? { code: error.code }
+                      : {}),
+                  });
                   console.error("[chat-hub] runTurn failed", {
                     workspaceId,
                     turnId,
@@ -2320,14 +3264,8 @@ export class ChatHub extends Context.Service<
                     signInRequired: mapped.signInRequired,
                   });
                   const stillActive = activeTurns.get(workspaceId);
-                  if (
-                    stillActive !== undefined &&
-                    stillActive.turnId === turnId
-                  ) {
-                    if (
-                      stillActive.absorbCompaction &&
-                      stillActive.compactionError === undefined
-                    ) {
+                  if (stillActive !== undefined && stillActive.turnId === turnId) {
+                    if (stillActive.absorbCompaction && stillActive.compactionError === undefined) {
                       stillActive.compactionError = mapped.message;
                     }
                     yield* broadcast({
@@ -2342,27 +3280,44 @@ export class ChatHub extends Context.Service<
                   yield* recycleConnection(workspaceId);
                 }),
               onSuccess: (result) =>
-                Effect.gen(function* () {
+                Effect.gen(function* onSuccess() {
                   yield* signalUnwind(workspaceId, turnId);
+                  const live = connections.get(workspaceId);
+                  if (live?.sessionId !== undefined && result.stopReason !== "cancelled") {
+                    yield* Effect.orDie(
+                      historyStore.markWorkspaceHarnessSessionDelivered({
+                        workspaceId,
+                        harnessId: live.harnessId,
+                        harnessSessionId: live.sessionId,
+                        turnId,
+                      }),
+                    );
+                  }
                   const stillActive = activeTurns.get(workspaceId);
-                  if (
-                    stillActive === undefined ||
-                    stillActive.turnId !== turnId
-                  ) {
+                  if (stillActive === undefined || stillActive.turnId !== turnId) {
                     // Cancelled before the harness unwound: turn already
                     // recorded as cancelled, never overwritten to completed.
                     return;
                   }
-                  yield* endTurn(
-                    workspaceId,
-                    turnId,
-                    result.stopReason === "cancelled"
-                      ? "cancelled"
-                      : "completed"
-                  );
+                  const status = result.stopReason === "cancelled" ? "cancelled" : "completed";
+                  // Phase 5 deferred finalization: when the dialect defers
+                  // for background work and tools/subagents still run, hold
+                  // the turn open (frames keep flowing into it, the idle
+                  // reaper stays pinned) until they finish + quiet debounce,
+                  // the hold timeout expires, or `chat.cancel` interrupts.
+                  if (
+                    status === "completed" &&
+                    dialectForWorkspace(workspaceId).deferFinalizeForBackgroundWork === true &&
+                    (runningBackgroundTools.get(workspaceId)?.size ?? 0) > 0
+                  ) {
+                    yield* beginPostSettleHold(workspaceId, turnId, "deferred");
+                    return;
+                  }
+                  yield* endTurn(workspaceId, turnId, status);
                 }),
-            }
+            },
           );
+        };
 
         const startTurn = (
           workspaceId: string,
@@ -2371,13 +3326,13 @@ export class ChatHub extends Context.Service<
             readonly missionStep?: "review" | undefined;
             /** Mission lifecycle turns must not inherit build conversation. */
             readonly suppressHandoff?: boolean | undefined;
-          }
-        ): Effect.Effect<
-          void,
-          never,
-          ChildProcessSpawner.ChildProcessSpawner
-        > =>
-          Effect.gen(function* () {
+            /** Avoid double-printing when the turn prompt itself is the role brief. */
+            readonly suppressInlineDirective?: boolean | undefined;
+          },
+        ): Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner> =>
+          Effect.gen(function* startTurn() {
+            // A new turn pins the workspace: stop any pending idle eviction.
+            yield* cancelIdleEviction(workspaceId);
             if (activeTurns.has(workspaceId)) {
               yield* broadcast({
                 type: "server.error",
@@ -2386,9 +3341,7 @@ export class ChatHub extends Context.Service<
               });
               return;
             }
-            const created = yield* Effect.orDie(
-              historyStore.createTurn(workspaceId, text)
-            );
+            const created = yield* Effect.orDie(historyStore.createTurn(workspaceId, text));
             // Register the unwind signal before the turn becomes visible so a
             // cancel racing the prompt start still gets a watchdog target.
             const unwind = yield* Deferred.make<"unwound" | "recycled">();
@@ -2424,9 +3377,7 @@ export class ChatHub extends Context.Service<
               workspaceId,
               status: "streaming",
             });
-            yield* Effect.forkIn(hubScope)(
-              runTurn(workspaceId, created.turnId, text, turnOptions)
-            );
+            yield* Effect.forkIn(hubScope)(runTurn(workspaceId, created.turnId, text, turnOptions));
           });
 
         /**
@@ -2438,13 +3389,9 @@ export class ChatHub extends Context.Service<
           workspaceId: string,
           turnId: string,
           status: "completed" | "cancelled" | "error",
-          message?: string
-        ): Effect.Effect<
-          void,
-          never,
-          ChildProcessSpawner.ChildProcessSpawner
-        > =>
-          Effect.gen(function* () {
+          message?: string,
+        ): Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner> =>
+          Effect.gen(function* settleSteeringTurn() {
             if (activeTurns.get(workspaceId)?.turnId === turnId) {
               if (message !== undefined) {
                 yield* broadcast({
@@ -2493,23 +3440,17 @@ export class ChatHub extends Context.Service<
          */
         const startSteeringTurn = (
           workspaceId: string,
-          text: string
-        ): Effect.Effect<
-          void,
-          never,
-          ChildProcessSpawner.ChildProcessSpawner
-        > =>
-          Effect.gen(function* () {
+          text: string,
+        ): Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner> =>
+          Effect.gen(function* startSteeringTurn() {
+            // Steering pins the workspace: stop any pending idle eviction.
+            yield* cancelIdleEviction(workspaceId);
             if (steeringTurns.has(workspaceId)) {
-              yield* Effect.orDie(
-                historyStore.enqueueQueuedMessage({ workspaceId, text })
-              );
+              yield* Effect.orDie(historyStore.enqueueQueuedMessage({ workspaceId, text }));
               yield* emitQueueUpdated(workspaceId);
               return;
             }
-            const created = yield* Effect.orDie(
-              historyStore.createTurn(workspaceId, text)
-            );
+            const created = yield* Effect.orDie(historyStore.createTurn(workspaceId, text));
             steeringTurns.set(workspaceId, created.turnId);
             steeringActive.set(workspaceId, {
               absorbCompaction: isCompactionRequest(text),
@@ -2535,16 +3476,21 @@ export class ChatHub extends Context.Service<
             });
             yield* Effect.forkIn(hubScope)(
               Effect.matchEffect(
-                Effect.gen(function* () {
+                Effect.gen(function* startSteeringTurn() {
                   const connection = yield* getOrCreateConnection(workspaceId);
                   const session = yield* connection.ensureSession();
+                  const live = connections.get(workspaceId);
+                  if (live !== undefined) {
+                    live.sessionId = session.sessionId;
+                  }
                   yield* Effect.orDie(
                     historyStore.setTurnHarnessSession({
                       turnId: created.turnId,
                       harnessId: harnessIdFor(workspaceId),
                       harnessSessionId: session.sessionId,
-                    })
+                    }),
                   );
+                  yield* Effect.orDie(historyStore.markTurnDispatched(created.turnId));
                   return yield* connection.prompt(text);
                 }),
                 {
@@ -2555,22 +3501,32 @@ export class ChatHub extends Context.Service<
                       "error",
                       mapHarnessError(dialectForWorkspace(workspaceId), {
                         message: error.message,
-                        ...(error._tag === "AcpConnectionError" &&
-                        error.code !== undefined
+                        ...(error._tag === "AcpConnectionError" && error.code !== undefined
                           ? { code: error.code }
                           : {}),
-                      }).message
+                      }).message,
                     ),
                   onSuccess: (result) =>
-                    settleSteeringTurn(
-                      workspaceId,
-                      created.turnId,
-                      result.stopReason === "cancelled"
-                        ? "cancelled"
-                        : "completed"
-                    ),
-                }
-              )
+                    Effect.gen(function* onSuccess() {
+                      const live = connections.get(workspaceId);
+                      if (live?.sessionId !== undefined && result.stopReason !== "cancelled") {
+                        yield* Effect.orDie(
+                          historyStore.markWorkspaceHarnessSessionDelivered({
+                            workspaceId,
+                            harnessId: live.harnessId,
+                            harnessSessionId: live.sessionId,
+                            turnId: created.turnId,
+                          }),
+                        );
+                      }
+                      yield* settleSteeringTurn(
+                        workspaceId,
+                        created.turnId,
+                        result.stopReason === "cancelled" ? "cancelled" : "completed",
+                      );
+                    }),
+                },
+              ),
             );
           });
 
@@ -2581,7 +3537,7 @@ export class ChatHub extends Context.Service<
          * resolving against a replacement turn's unwind.
          */
         const awaitUnwindTurn = (turnId: string): Effect.Effect<boolean> =>
-          Effect.gen(function* () {
+          Effect.gen(function* awaitUnwindTurn() {
             const unwind = unwinds.get(turnId);
             if (unwind === undefined) {
               // A recycled turn never unwound gracefully: report it so the
@@ -2589,14 +3545,8 @@ export class ChatHub extends Context.Service<
               return !recycledTurns.delete(turnId);
             }
             return yield* Effect.race(
-              Effect.map(
-                Deferred.await(unwind),
-                (verdict) => verdict === "unwound"
-              ),
-              Effect.as(
-                Effect.sleep(Duration.millis(cancelUnwindTimeoutMs)),
-                false
-              )
+              Effect.map(Deferred.await(unwind), (verdict) => verdict === "unwound"),
+              Effect.as(Effect.sleep(Duration.millis(cancelUnwindTimeoutMs)), false),
             );
           });
 
@@ -2608,13 +3558,9 @@ export class ChatHub extends Context.Service<
          * workspace had no cancellable turn.
          */
         const requestCancel = (
-          workspaceId: string
-        ): Effect.Effect<
-          string | null,
-          never,
-          ChildProcessSpawner.ChildProcessSpawner
-        > =>
-          Effect.gen(function* () {
+          workspaceId: string,
+        ): Effect.Effect<string | null, never, ChildProcessSpawner.ChildProcessSpawner> =>
+          Effect.gen(function* requestCancel() {
             const active = activeTurns.get(workspaceId);
             if (active === undefined || active.cancelRequested) {
               return null;
@@ -2624,6 +3570,21 @@ export class ChatHub extends Context.Service<
             if (live !== undefined) {
               yield* Effect.ignore(live.connection.cancel());
             }
+            // Phase 5: `chat.cancel` interrupting still-running background
+            // tools is recorded so the next handoff notes the cancelled work.
+            const running = runningBackgroundTools.get(workspaceId);
+            if (running !== undefined && running.size > 0) {
+              yield* Effect.orDie(
+                historyStore.recordInterruptedBackgroundWork({
+                  workspaceId,
+                  entries: [...running.values()].map((title) => ({
+                    title,
+                    reason: "cancelled" as const,
+                  })),
+                }),
+              );
+              runningBackgroundTools.delete(workspaceId);
+            }
             console.log("[chat-hub] chat.cancel", {
               workspaceId,
               turnId: active.turnId,
@@ -2632,12 +3593,12 @@ export class ChatHub extends Context.Service<
             // The watchdog watches only this turn's unwind, so a replacement
             // turn's prompt can never be cut short by it.
             yield* Effect.forkIn(hubScope)(
-              Effect.gen(function* () {
+              Effect.gen(function* requestCancel() {
                 const unwound = yield* awaitUnwindTurn(active.turnId);
                 if (!unwound) {
                   yield* recycleConnection(workspaceId);
                 }
-              })
+              }),
             );
             return active.turnId;
           });
@@ -2650,19 +3611,14 @@ export class ChatHub extends Context.Service<
 
         /** Re-provides the spawner so mission helpers stay env-free. */
         const withSpawner = <A, E>(
-          effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>
+          effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>,
         ): Effect.Effect<A, E> =>
-          effect.pipe(
-            Effect.provideService(
-              ChildProcessSpawner.ChildProcessSpawner,
-              spawner
-            )
-          );
+          effect.pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
         const broadcastProjectsChanged = (
           projectId: string,
           reason: MissionChangeReason,
-          workspaceId?: string
+          workspaceId?: string,
         ): Effect.Effect<void> =>
           broadcast({
             type: "projects.changed",
@@ -2672,146 +3628,264 @@ export class ChatHub extends Context.Service<
           });
 
         const requireWorkspaceRow = (
-          workspaceId: string
+          workspaceId: string,
         ): Effect.Effect<WorkspaceRowDto, MissionError> =>
-          Effect.gen(function* () {
-            const row = yield* Effect.orDie(
-              historyStore.getWorkspaceRow(workspaceId)
-            );
+          Effect.gen(function* requireWorkspaceRow() {
+            const row = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
             if (row === null) {
-              return yield* missionError(
-                "unknown_workspace",
-                `unknown workspace: ${workspaceId}`
-              );
+              return yield* missionError("unknown_workspace", `unknown workspace: ${workspaceId}`);
             }
             return row;
           });
 
-        const requireProject = (
-          row: WorkspaceRowDto
-        ): Effect.Effect<ProjectRow, MissionError> =>
-          Effect.gen(function* () {
-            const project = yield* Effect.orDie(
-              historyStore.getProjectById(row.projectId)
-            );
+        const requireProject = (row: WorkspaceRowDto): Effect.Effect<ProjectRow, MissionError> =>
+          Effect.gen(function* requireProject() {
+            const project = yield* Effect.orDie(historyStore.getProjectById(row.projectId));
             if (project === null) {
-              return yield* missionError(
-                "unknown_workspace",
-                `unknown project: ${row.projectId}`
-              );
+              return yield* missionError("unknown_workspace", `unknown project: ${row.projectId}`);
             }
             return project;
           });
 
         const requireMission = (
-          workspaceId: string
+          workspaceId: string,
         ): Effect.Effect<WorkspaceRowDto, MissionError> =>
-          Effect.gen(function* () {
+          Effect.gen(function* requireMission() {
             const row = yield* requireWorkspaceRow(workspaceId);
             if (row.kind !== "mission") {
-              return yield* missionError(
-                "wrong_workspace_kind",
-                `${workspaceId} is not a Mission`
-              );
+              return yield* missionError("wrong_workspace_kind", `${workspaceId} is not a Mission`);
             }
             if (row.status === "archived") {
-              return yield* missionError(
-                "mission_archived",
-                `${workspaceId} is archived`
-              );
+              return yield* missionError("mission_archived", `${workspaceId} is archived`);
             }
             return row;
           });
 
-        /** Prompt framing for one Mission row (never null for missions). */
-        const missionPromptContext = (
-          row: WorkspaceRowDto,
-          baseBranch: string
-        ): MissionPromptContext => ({
-          baseBranch,
-          branchName: row.branch,
-          goal: row.goal ?? row.name,
-          name: row.name,
-          specSummary: row.specSummary,
-          worktreePath: row.worktreePath,
-        });
-
         const applyMissionUpdate = (
-          input: Parameters<typeof historyStore.updateMissionRow>[0]
+          input: Parameters<typeof historyStore.updateMissionRow>[0],
         ): Effect.Effect<WorkspaceRowDto, MissionError> =>
-          Effect.gen(function* () {
-            const updated = yield* Effect.orDie(
-              historyStore.updateMissionRow(input)
-            );
+          Effect.gen(function* applyMissionUpdate() {
+            const updated = yield* Effect.orDie(historyStore.updateMissionRow(input));
             if (updated === null) {
               return yield* missionError(
                 "unknown_mission",
-                `unknown mission: ${input.workspaceId}`
+                `unknown mission: ${input.workspaceId}`,
               );
             }
             return updated;
           });
 
-        const startMissionTurn = (
-          workspaceId: string,
-          prompt: string
-        ): Effect.Effect<void> =>
+        const startMissionTurn = (workspaceId: string, prompt: string): Effect.Effect<void> =>
           Effect.forkIn(hubScope)(
-            withSpawner(startTurn(workspaceId, prompt))
+            withSpawner(startTurn(workspaceId, prompt, { suppressInlineDirective: true })),
           ).pipe(Effect.asVoid);
 
-        /** Branch name for a Mission rename request, normalized to `sakti/*`. */
-        const toMissionBranch = (candidate: string): string => {
-          const trimmed = candidate.trim();
-          const withoutPrefix = trimmed.startsWith("sakti/")
-            ? trimmed.slice("sakti/".length)
-            : trimmed;
-          const slug = withoutPrefix
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/gu, "-")
-            .replace(/^-+|-+$/gu, "")
-            .slice(0, 48);
-          return `sakti/${slug.length > 0 ? slug : "mission"}`;
+        /**
+         * Orchestrator DAG snapshot of one Mission: the live DB projection when
+         * a Phase 2 run exists, otherwise the Phase 1 `seq` synthesis.
+         */
+        const orchestrationSnapshotForMission = (
+          row: WorkspaceRowDto,
+        ): MissionOrchestrationSnapshotDto => {
+          const runSnapshot = scheduler.snapshotForMission(row.id);
+          if (runSnapshot === null) {
+            return orchestrationSnapshotFor(row);
+          }
+          return buildDbOrchestrationSnapshot(runSnapshot, {
+            approval: row.pendingApproval,
+            branch: row.branch,
+            goal: row.goal,
+            id: row.id,
+            phase: row.phase,
+            reviewRound: row.reviewRound,
+            specSummary: row.specSummary,
+            status: row.status,
+          });
         };
 
-        const missionWorkspaceId = (
-          projectId: string,
-          slug: string,
-          rows: readonly WorkspaceRowDto[]
-        ): string => {
-          const base = `${projectId}:${slug}`;
-          let candidate = base;
-          let suffix = 1;
-          while (rows.some((row) => row.id === candidate)) {
-            suffix += 1;
-            candidate = `${base}-${suffix}`;
-          }
-          return candidate;
+        const broadcastMissionOrchestration = (row: WorkspaceRowDto): Effect.Effect<void> =>
+          broadcast({
+            snapshot: orchestrationSnapshotForMission(row),
+            type: "mission.orchestration.updated",
+            workspaceId: row.id,
+          });
+
+        // -----------------------------------------------------------------
+        // Phase 2 inner orchestration: one `OrchestrationStore` on the shared
+        // SQLite connection plus the `DagScheduler` that allocates worker
+        // worktrees, merges their branches behind a per-Mission mutex, and
+        // projects live DAG state into `mission.orchestration.updated`.
+        // -----------------------------------------------------------------
+
+        const orchestrationStore = new OrchestrationStore(historyStore.orchestrationDb);
+
+        /** Resolves the Mission's repo/worktree facts for the scheduler. */
+        const missionGitContext = (
+          missionWorkspaceId: string,
+        ): Effect.Effect<DagMissionContext | null> =>
+          Effect.gen(function* missionGitContext() {
+            const row = yield* Effect.orDie(historyStore.getWorkspaceRow(missionWorkspaceId));
+            if (row === null) {
+              return null;
+            }
+            const project = yield* Effect.orDie(historyStore.getProjectById(row.projectId));
+            if (project === null) {
+              return null;
+            }
+            return {
+              missionBranch: row.branch ?? row.baseBranch ?? project.defaultBranch ?? "main",
+              missionId: row.id,
+              missionWorktreePath: row.worktreePath ?? project.rootPath,
+              projectId: project.id,
+              projectRoot: project.rootPath,
+            };
+          });
+
+        /** Stops a worker's live turn (task cancel / split) without prompting. */
+        const stopWorkerTurn = (workerWorkspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* stopWorkerTurn() {
+            const active = activeTurns.get(workerWorkspaceId);
+            if (active === undefined) {
+              yield* recycleConnection(workerWorkspaceId);
+              return;
+            }
+            yield* withSpawner(requestCancel(workerWorkspaceId)).pipe(Effect.asVoid);
+          });
+
+        /** Drops a finished worker's scripts and harness subprocess. */
+        const releaseWorkerWorkspace = (workerWorkspaceId: string): Effect.Effect<void> =>
+          Effect.gen(function* releaseWorkerWorkspace() {
+            yield* scriptRunner.killWorkspace(workerWorkspaceId);
+            yield* recycleConnection(workerWorkspaceId);
+          });
+
+        const dagSchedulerCallbacks: DagSchedulerCallbacks = {
+          broadcastOrchestration: (missionWorkspaceId) =>
+            Effect.gen(function* broadcastOrchestration() {
+              const row = yield* Effect.orDie(historyStore.getWorkspaceRow(missionWorkspaceId));
+              if (row !== null && row.kind === "mission") {
+                yield* broadcastMissionOrchestration(row);
+              }
+            }),
+          cancelWorkerTurn: stopWorkerTurn,
+          missionContext: missionGitContext,
+          releaseWorkerWorkspace,
+          requestReview: (missionWorkspaceId) =>
+            transitionMission(missionWorkspaceId, { to: "review" }).pipe(Effect.ignore),
+          startWorkerTurn: (workerWorkspaceId, prompt, missionWorkspaceId) =>
+            Effect.gen(function* startWorkerTurn() {
+              // Workers follow the Mission's permission mode: the user already
+              // delegated the build, and a worker tab stalled on a permission
+              // prompt would hold its concurrency slot forever.
+              yield* hydrateWorkspaceState(missionWorkspaceId);
+              permissionModeByWorkspace.set(
+                workerWorkspaceId,
+                permissionModeFor(missionWorkspaceId),
+              );
+              yield* hydrateWorkspaceState(workerWorkspaceId);
+              yield* startMissionTurn(workerWorkspaceId, prompt);
+            }),
+          steerWorkerTurn: (workerWorkspaceId, message) =>
+            Effect.gen(function* steerWorkerTurn() {
+              const live = connections.get(workerWorkspaceId);
+              if (live === undefined) {
+                yield* broadcast({
+                  message: "worker session is not live; the steer was recorded only",
+                  type: "server.error",
+                  workspaceId: workerWorkspaceId,
+                });
+                return;
+              }
+              const harnessId = yield* hydrateWorkspaceState(workerWorkspaceId);
+              if (harnesses.dialect(harnessId).promptSteers) {
+                // Concurrent steering harnesses accept the steer as a second
+                // in-flight prompt, so the running turn is never interrupted.
+                if (activeTurns.has(workerWorkspaceId)) {
+                  yield* withSpawner(startSteeringTurn(workerWorkspaceId, message));
+                  return;
+                }
+                yield* withSpawner(startTurn(workerWorkspaceId, message));
+                return;
+              }
+              // `vibe-acp` (Interrupt & send): cancel the live turn, wait for
+              // its prompt to unwind (recycling a hung harness), then start the
+              // steered turn immediately so the worker keeps its context. The
+              // cancel is a steer, not a missing report, so it must not count
+              // as a failed attempt.
+              steerCancels.add(workerWorkspaceId);
+              const cancelledTurnId = yield* withSpawner(requestCancel(workerWorkspaceId));
+              if (cancelledTurnId !== null) {
+                const unwound = yield* awaitUnwindTurn(cancelledTurnId);
+                if (!unwound) {
+                  yield* recycleConnection(workerWorkspaceId);
+                }
+              }
+              steerCancels.delete(workerWorkspaceId);
+              yield* withSpawner(startTurn(workerWorkspaceId, message));
+            }),
+          wakeLeader: (missionWorkspaceId, prompt) => startMissionTurn(missionWorkspaceId, prompt),
         };
+
+        const scheduler = createDagScheduler({
+          callbacks: dagSchedulerCallbacks,
+          db: historyStore.orchestrationDb.db,
+          store: orchestrationStore,
+        });
+        dagScheduler = scheduler;
 
         /**
-         * Plan → Mission: validates git HEAD, allocates a managed worktree,
-         * persists the Mission (`todo`/`specify`), then immediately starts the
-         * `specify` turn in parallel so delegation is not serialized.
+         * Queues one completed-Mission report for the project's Plan session.
+         * Digests stay invisible in Plan's chat: they are delivered as a
+         * `<system_progress_update>` prefix on the next outbound ACP prompt
+         * and never stored as turn text.
+         */
+        const enqueueMissionProgress = (input: {
+          readonly projectId: string;
+          readonly mission: WorkspaceRowDto;
+          readonly outcome: MissionProgressDigest["outcome"];
+          readonly summary: string | null;
+          readonly diffStat: string | null;
+        }): Effect.Effect<void> =>
+          Effect.orDie(
+            historyStore.enqueuePlanProgressUpdate({
+              digest: {
+                baseBranch: input.mission.baseBranch,
+                branch: input.mission.branch,
+                completedAt: new Date().toISOString(),
+                diffStat: input.diffStat,
+                goal: input.mission.goal,
+                missionId: input.mission.id,
+                name: input.mission.name,
+                outcome: input.outcome,
+                summary: input.summary,
+                workflow: input.mission.workflow ?? "full",
+              },
+              missionId: input.mission.id,
+              projectId: input.projectId,
+            }),
+          );
+
+        /**
+         * Plan → Mission proposal: validates git HEAD and computes the
+         * collision-free branch preview, then stages an `approve_mission` gate
+         * on the Plan workspace without creating a worktree yet.
          */
         const createMission = (
           planWorkspaceId: string,
-          input: CreateMissionInput
-        ): Effect.Effect<WorkspaceRowDto, MissionError> =>
-          Effect.gen(function* () {
+          input: CreateMissionInput,
+        ): Effect.Effect<CreateMissionResult, MissionError> =>
+          Effect.gen(function* createMission() {
             const plan = yield* requireWorkspaceRow(planWorkspaceId);
             if (plan.kind !== "plan") {
               return yield* missionError(
                 "wrong_workspace_kind",
-                "create_mission is only available to a Plan workspace"
+                "create_mission is only available to a Plan workspace",
               );
             }
             const project = yield* requireProject(plan);
-            const rows = yield* Effect.orDie(
-              historyStore.listProjectWorkspaces(project.id)
-            );
+            const rows = yield* Effect.orDie(historyStore.listProjectWorkspaces(project.id));
             const missions = rows.filter((row) => row.kind === "mission");
-            const created = createMissionWorktree({
+            const preview = previewMissionWorktree({
               baseBranch: project.defaultBranch,
               missionName: input.name,
               projectId: project.id,
@@ -2819,79 +3893,160 @@ export class ChatHub extends Context.Service<
               takenBranches: missions
                 .map((row) => row.branch)
                 .filter((branch): branch is string => branch !== null),
-              takenSlugs: missions.map((row) =>
-                row.id.split(":").slice(1).join(":")
-              ),
+              takenSlugs: missions.map((row) => row.id.split(":").slice(1).join(":")),
+              worktreesRoot: options.worktreesRoot,
+            });
+            if (!preview.ok) {
+              return yield* missionError(worktreeErrorCode(preview.reason), preview.message);
+            }
+
+            const approval: ApproveMissionGateDto = {
+              baseBranch: preview.baseBranch,
+              branchPreview: preview.branch,
+              goal: input.goal,
+              harnessId: input.harnessId ?? null,
+              kind: "approve_mission",
+              name: input.name,
+              requestedAt: new Date().toISOString(),
+              workflow: input.workflow ?? "full",
+            };
+            const planWorkspace = yield* applyMissionUpdate({
+              pendingApproval: approval,
+              workspaceId: planWorkspaceId,
+            });
+            yield* broadcastProjectsChanged(project.id, "mission_updated", planWorkspaceId);
+            return {
+              approval,
+              planWorkspace,
+              status: "awaiting_approval",
+            };
+          });
+
+        /**
+         * User approved the Mission proposal on Plan: allocates the worktree,
+         * persists the Mission (`todo`/`specify`), clears the Plan gate, and
+         * starts the `specify` turn.
+         */
+        const approveMissionCreation = (
+          planWorkspaceId: string,
+          baseBranchOverride?: string,
+        ): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* approveMissionCreation() {
+            const plan = yield* requireWorkspaceRow(planWorkspaceId);
+            if (plan.kind !== "plan") {
+              return yield* missionError(
+                "wrong_workspace_kind",
+                "approve_mission is only available on a Plan workspace",
+              );
+            }
+            const approval = plan.pendingApproval;
+            if (approval === null || approval.kind !== "approve_mission") {
+              return yield* missionError(
+                "invalid_transition",
+                "this Plan workspace has no pending Mission proposal",
+              );
+            }
+            const project = yield* requireProject(plan);
+            const trimmedOverride = baseBranchOverride?.trim();
+            const requestedBaseBranch =
+              trimmedOverride !== undefined && trimmedOverride.length > 0
+                ? trimmedOverride
+                : approval.baseBranch;
+            if (
+              trimmedOverride !== undefined &&
+              trimmedOverride.length > 0 &&
+              !branchExists(project.rootPath, requestedBaseBranch)
+            ) {
+              return yield* missionError(
+                "invalid_input",
+                `unknown base branch: ${requestedBaseBranch}`,
+              );
+            }
+            const rows = yield* Effect.orDie(historyStore.listProjectWorkspaces(project.id));
+            const missions = rows.filter((row) => row.kind === "mission");
+            const created = createMissionWorktree({
+              baseBranch: requestedBaseBranch,
+              missionName: approval.name,
+              projectId: project.id,
+              projectRootPath: project.rootPath,
+              takenBranches: missions
+                .map((row) => row.branch)
+                .filter((branch): branch is string => branch !== null),
+              takenSlugs: missions.map((row) => row.id.split(":").slice(1).join(":")),
               worktreesRoot: options.worktreesRoot,
             });
             if (!created.ok) {
-              const code =
-                created.reason === "not_git_repo" ||
-                created.reason === "no_head"
-                  ? "not_a_git_repository"
-                  : "worktree_creation_failed";
-              return yield* missionError(code, created.message);
+              return yield* missionError(worktreeErrorCode(created.reason), created.message);
             }
 
-            const workspaceId = missionWorkspaceId(
-              project.id,
-              created.slug,
-              rows
-            );
-            // Precedence: an explicit `create_mission({ harnessId })` pins the
-            // harness (and marks the Mission as overriding), otherwise the
-            // active Profile's `specify` role decides harness/model/thinking.
-            const pinned = input.harnessId !== undefined;
-            const roleConfig = pinned
-              ? null
-              : yield* profileRoleConfig("specify");
+            const workspaceId = missionWorkspaceId(project.id, created.slug, rows);
+            const pinned = approval.harnessId !== null;
+            const roleConfig = pinned ? null : yield* profileRoleConfig("specify");
             const harnessId = harnesses.normalize(
-              input.harnessId ?? roleConfig?.harnessId ?? null
+              approval.harnessId ?? roleConfig?.harnessId ?? null,
             );
             const createInput: MissionRowCreate = {
               baseBranch: created.baseBranch,
               branch: created.branch,
-              goal: input.goal,
+              goal: approval.goal,
               harnessId,
               modelId: roleConfig?.modelId ?? null,
-              name: input.name,
+              name: approval.name,
               overridesProfile: pinned,
               phase: "specify",
               projectId: project.id,
               status: "todo",
               thinkingLevel: roleConfig?.thinkingLevel ?? null,
+              workflow: approval.workflow ?? "full",
               workspaceId,
               worktreePath: created.worktreePath,
             };
-            const row = yield* Effect.orDie(
-              historyStore.createMissionRow(createInput)
-            );
+            const row = yield* Effect.orDie(historyStore.createMissionRow(createInput));
+            yield* applyMissionUpdate({
+              pendingApproval: null,
+              workspaceId: planWorkspaceId,
+            });
             harnessByWorkspace.set(workspaceId, harnessId);
             overridesProfileByWorkspace.set(workspaceId, pinned);
-            yield* broadcastProjectsChanged(
-              project.id,
-              "mission_created",
-              workspaceId
-            );
+            yield* broadcastProjectsChanged(project.id, "mission_updated", planWorkspaceId);
+            yield* broadcastProjectsChanged(project.id, "mission_created", workspaceId);
+            yield* broadcastMissionOrchestration(row);
             yield* startMissionTurn(
               workspaceId,
-              buildSpecifyPrompt(missionPromptContext(row, created.baseBranch))
+              buildSpecifyPrompt(missionPromptContext(row, created.baseBranch)),
             );
-            return row;
+            return { mission: row };
+          });
+
+        /** Dismisses a staged Mission proposal on Plan without creating a worktree. */
+        const dismissMissionCreation = (
+          planWorkspaceId: string,
+        ): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* dismissMissionCreation() {
+            const plan = yield* requireWorkspaceRow(planWorkspaceId);
+            if (plan.kind !== "plan") {
+              return yield* missionError(
+                "wrong_workspace_kind",
+                "dismiss_mission is only available on a Plan workspace",
+              );
+            }
+            const updated = yield* applyMissionUpdate({
+              pendingApproval: null,
+              workspaceId: planWorkspaceId,
+            });
+            yield* broadcastProjectsChanged(updated.projectId, "mission_updated", planWorkspaceId);
+            return { mission: updated };
           });
 
         /** Fresh, zero-history review session: only spec + diff + worktree. */
         const launchReviewTurn = (
           row: WorkspaceRowDto,
-          project: ProjectRow
+          project: ProjectRow,
         ): Effect.Effect<void, MissionError> =>
-          Effect.gen(function* () {
-            const baseBranch =
-              row.baseBranch ?? project.defaultBranch ?? "main";
+          Effect.gen(function* launchReviewTurn() {
+            const baseBranch = row.baseBranch ?? project.defaultBranch ?? "main";
             const diff =
-              row.worktreePath === null
-                ? ""
-                : readRangeDiff(row.worktreePath, baseBranch, "HEAD");
+              row.worktreePath === null ? "" : readRangeDiff(row.worktreePath, baseBranch, "HEAD");
             const prompt = buildReviewPrompt({
               diff,
               maxRounds: MAX_REVIEW_ROUNDS,
@@ -2907,65 +4062,91 @@ export class ChatHub extends Context.Service<
             // Drop the warm build subprocess and its stored session so the
             // reviewer cannot inherit the builder's assumptions.
             yield* recycleConnection(row.id);
+            const reviewHarnessId = harnessIdFor(row.id);
+            yield* Effect.orDie(historyStore.clearWorkspaceHarnessSession(row.id, reviewHarnessId));
             yield* Effect.orDie(
               historyStore.setWorkspaceSession({
-                harnessId: harnessIdFor(row.id),
+                harnessId: reviewHarnessId,
                 harnessSessionId: null,
                 workspaceId: row.id,
-              })
+              }),
             );
             yield* Effect.forkIn(hubScope)(
               withSpawner(
                 startTurn(row.id, prompt, {
                   missionStep: "review",
                   suppressHandoff: true,
-                })
-              )
+                }),
+              ),
             ).pipe(Effect.asVoid);
           });
 
         /**
-         * Mission → build (`specSummary`) or → review. `build` only records the
-         * spec and opens the Approve to Build gate; `review` starts the fresh
-         * adversarial session immediately.
+         * Mission lifecycle transitions: `build` (`specSummary`) records the
+         * spec and opens the Approve to Build gate, `review` starts the fresh
+         * adversarial session immediately, and `done` completes an
+         * `onboarding` Mission with an optional `summary`.
          */
         const transitionMission = (
           workspaceId: string,
-          input: TransitionMissionInput
+          input: TransitionMissionInput,
         ): Effect.Effect<WorkspaceRowDto, MissionError> =>
-          Effect.gen(function* () {
+          Effect.gen(function* transitionMission() {
             const row = yield* requireMission(workspaceId);
             if (row.status === "done") {
-              return yield* missionError(
-                "invalid_transition",
-                "this Mission is already done"
-              );
+              return yield* missionError("invalid_transition", "this Mission is already done");
             }
             const project = yield* requireProject(row);
+
+            if (input.to === "done") {
+              if (row.phase !== "onboarding") {
+                return yield* missionError(
+                  "invalid_transition",
+                  'transition_mission({ to: "done" }) is only valid for onboarding Missions',
+                );
+              }
+              const summary = input.summary?.trim();
+              const updated = yield* applyMissionUpdate({
+                pendingApproval: null,
+                phase: "done",
+                specSummary:
+                  summary === undefined || summary.length === 0 ? row.specSummary : summary,
+                status: "done",
+                workspaceId,
+              });
+              yield* enqueueMissionProgress({
+                diffStat: null,
+                mission: updated,
+                outcome: "done",
+                projectId: updated.projectId,
+                summary: updated.specSummary,
+              });
+              yield* broadcastProjectsChanged(updated.projectId, "mission_updated", workspaceId);
+              return updated;
+            }
 
             if (input.to === "build") {
               if (row.phase !== "specify") {
                 return yield* missionError(
                   "invalid_transition",
-                  `Mission is already in ${row.phase}`
+                  `Mission is already in ${row.phase}`,
                 );
               }
               if (row.pendingApproval !== null) {
                 return yield* missionError(
                   "invalid_transition",
-                  "Mission is already awaiting Approve to Build"
+                  "Mission is already awaiting Approve to Build",
                 );
               }
               const specSummary =
-                input.specSummary?.trim() ??
-                (row.specSummary === null ? "" : row.specSummary);
+                input.specSummary?.trim() ?? (row.specSummary === null ? "" : row.specSummary);
               if (specSummary.length === 0) {
                 return yield* missionError(
                   "invalid_input",
-                  'transition_mission({ to: "build" }) requires specSummary'
+                  'transition_mission({ to: "build" }) requires specSummary',
                 );
               }
-              let branch = row.branch;
+              let { branch } = row;
               if (input.branchName !== undefined) {
                 const next = toMissionBranch(input.branchName);
                 const renamed = renameMissionBranch({
@@ -2976,46 +4157,59 @@ export class ChatHub extends Context.Service<
                 if (!renamed.ok) {
                   return yield* missionError(
                     "worktree_creation_failed",
-                    renamed.message ?? "branch rename failed"
+                    renamed.message ?? "branch rename failed",
                   );
                 }
                 branch = next;
+              }
+              // A planned task DAG is validated here, while the Mission is
+              // still specifying, so a cycle or a bad key never reaches
+              // `approveBuild` and the persisted gate carries the exact graph.
+              const plannedDag =
+                input.tasks === undefined
+                  ? null
+                  : validateDagSpec(input.tasks, input.edges ?? []);
+              if (plannedDag !== null && !plannedDag.ok) {
+                return yield* missionError("invalid_input", plannedDag.message);
               }
               const approval: MissionApprovalDto = {
                 branchName: branch,
                 kind: "approve_build",
                 requestedAt: new Date().toISOString(),
                 specSummary,
+                ...(plannedDag === null || !plannedDag.ok
+                  ? {}
+                  : {
+                      edges: plannedDag.edges,
+                      recommendedMode: plannedDag.tasks.length > 1 ? "dag" : "seq",
+                      taskCount: plannedDag.tasks.length,
+                      tasks: plannedDag.tasks,
+                    }),
               };
               const updated = yield* applyMissionUpdate({
                 branch,
                 pendingApproval: approval,
                 specSummary,
+                ...(input.workflow === undefined ? {} : { workflow: input.workflow }),
                 workspaceId,
               });
-              yield* broadcastProjectsChanged(
-                updated.projectId,
-                "mission_updated",
-                workspaceId
-              );
+              yield* broadcastProjectsChanged(updated.projectId, "mission_updated", workspaceId);
+              yield* broadcastMissionOrchestration(updated);
               return updated;
             }
 
             if (row.phase !== "build") {
               return yield* missionError(
                 "invalid_transition",
-                `transition_mission({ to: "review" }) requires the build phase (currently ${row.phase})`
+                `transition_mission({ to: "review" }) requires the build phase (currently ${row.phase})`,
               );
             }
             const reviewing = yield* applyMissionUpdate({
               phase: "review",
               workspaceId,
             });
-            yield* broadcastProjectsChanged(
-              reviewing.projectId,
-              "mission_updated",
-              workspaceId
-            );
+            yield* broadcastProjectsChanged(reviewing.projectId, "mission_updated", workspaceId);
+            yield* broadcastMissionOrchestration(reviewing);
             if (activeTurns.has(workspaceId)) {
               pendingReviews.add(workspaceId);
             } else {
@@ -3029,22 +4223,14 @@ export class ChatHub extends Context.Service<
          * **In Review**, findings loop back into `build` (bounded to
          * `MAX_REVIEW_ROUNDS`), and a capped Mission is handed to the user.
          */
-        const finishReviewTurn = (
-          workspaceId: string,
-          transcript: string
-        ): Effect.Effect<void> =>
-          Effect.gen(function* () {
-            const row = yield* Effect.orDie(
-              historyStore.getWorkspaceRow(workspaceId)
-            );
+        const finishReviewTurn = (workspaceId: string, transcript: string): Effect.Effect<void> =>
+          Effect.gen(function* finishReviewTurn() {
+            const row = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
             if (row === null || row.kind !== "mission") {
               return;
             }
-            const project = yield* Effect.orDie(
-              historyStore.getProjectById(row.projectId)
-            );
-            const baseBranch =
-              row.baseBranch ?? project?.defaultBranch ?? "main";
+            const project = yield* Effect.orDie(historyStore.getProjectById(row.projectId));
+            const baseBranch = row.baseBranch ?? project?.defaultBranch ?? "main";
             const round = row.reviewRound + 1;
             const verdict = parseReviewVerdict(transcript);
             const findings = extractReviewFindings(transcript);
@@ -3062,13 +4248,9 @@ export class ChatHub extends Context.Service<
                   reviewRound: round,
                   status: "in_review",
                   workspaceId,
-                })
+                }),
               );
-              yield* broadcastProjectsChanged(
-                row.projectId,
-                "mission_updated",
-                workspaceId
-              );
+              yield* broadcastProjectsChanged(row.projectId, "mission_updated", workspaceId);
               yield* broadcast({
                 type: "workspace.status",
                 workspaceId,
@@ -3077,6 +4259,7 @@ export class ChatHub extends Context.Service<
               if (updated === null) {
                 return;
               }
+              yield* broadcastMissionOrchestration(updated);
               return;
             }
 
@@ -3085,39 +4268,53 @@ export class ChatHub extends Context.Service<
                 phase: "build",
                 reviewRound: round,
                 workspaceId,
-              })
+              }),
             );
-            yield* broadcastProjectsChanged(
-              row.projectId,
-              "mission_updated",
-              workspaceId
-            );
+            yield* broadcastProjectsChanged(row.projectId, "mission_updated", workspaceId);
             if (updated === null) {
               return;
             }
+            yield* broadcastMissionOrchestration(updated);
             yield* startMissionTurn(
               workspaceId,
-              buildBuildPrompt(
-                missionPromptContext(updated, baseBranch),
-                findings
-              )
+              buildBuildPrompt(missionPromptContext(updated, baseBranch), findings),
             );
           });
 
-        /** Approve to Build: clears the gate and launches the build turn. */
+        /**
+         * Approve to Build: clears the gate and starts the build. `seq` keeps
+         * the Phase 1 single-worker leader loop; `dag` fans the validated task
+         * DAG out across parallel worker workspaces; `max` (contract-first)
+         * does the same and appends the final `wire-integrate` task.
+         */
         const approveBuild = (
-          workspaceId: string
+          workspaceId: string,
+          mode: BuildExecutionMode = "seq",
         ): Effect.Effect<MissionActionOutcome, MissionError> =>
-          Effect.gen(function* () {
+          Effect.gen(function* approveBuild() {
             const row = yield* requireMission(workspaceId);
-            const approval = row.pendingApproval;
-            if (approval === null) {
+            if (row.workflow === "onboarding") {
               return yield* missionError(
                 "invalid_transition",
-                "this Mission is not waiting for Approve to Build"
+                'an onboarding Mission completes with transition_mission({ to: "done" }) and never builds',
+              );
+            }
+            const approval = row.pendingApproval;
+            if (approval === null || approval.kind !== "approve_build") {
+              return yield* missionError(
+                "invalid_transition",
+                "this Mission is not waiting for Approve to Build",
               );
             }
             const project = yield* requireProject(row);
+            if (mode === "dag" || mode === "max") {
+              return yield* approveDagBuild({
+                approval,
+                baseBranch: project.defaultBranch ?? "main",
+                mode,
+                workspaceId,
+              });
+            }
             const updated = yield* applyMissionUpdate({
               pendingApproval: null,
               phase: "build",
@@ -3125,11 +4322,8 @@ export class ChatHub extends Context.Service<
               status: "in_progress",
               workspaceId,
             });
-            yield* broadcastProjectsChanged(
-              updated.projectId,
-              "mission_updated",
-              workspaceId
-            );
+            yield* broadcastProjectsChanged(updated.projectId, "mission_updated", workspaceId);
+            yield* broadcastMissionOrchestration(updated);
             // Approve to Build (specify → build): a workspace that has not
             // pinned its own settings follows the active Profile's `build`
             // role — live via `session/set_config_option` on the same harness,
@@ -3138,13 +4332,118 @@ export class ChatHub extends Context.Service<
             if (!(yield* overridesProfileFor(workspaceId))) {
               yield* applyRoleConfig(workspaceId, "build");
             }
-            const baseBranch =
-              updated.baseBranch ?? project.defaultBranch ?? "main";
+            const baseBranch = updated.baseBranch ?? project.defaultBranch ?? "main";
             yield* startMissionTurn(
               workspaceId,
-              buildBuildPrompt(missionPromptContext(updated, baseBranch))
+              buildBuildPrompt(missionPromptContext(updated, baseBranch)),
             );
             return { mission: updated };
+          });
+
+        /**
+         * Approve to Build in `dag` / `max` mode: re-validates the DAG the
+         * specify turn planned (falling back to one worker task seeded from
+         * `specSummary`). `dag` lets the scheduler spawn the workers
+         * immediately; `max` parks the DAG and runs a **Leader** **Contract
+         * Freeze** turn first, and only `launch_workers` starts the run.
+         */
+        const approveDagBuild = (input: {
+          readonly approval: ApproveBuildGateDto;
+          readonly baseBranch: string;
+          readonly mode: "dag" | "max";
+          readonly workspaceId: string;
+        }): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* approveDagBuild() {
+            const graph = validateDagSpec(
+              input.approval.tasks === undefined || input.approval.tasks.length === 0
+                ? dagFromSpecSummary(input.approval.specSummary)
+                : input.approval.tasks,
+              input.approval.edges ?? [],
+            );
+            if (!graph.ok) {
+              return yield* missionError("invalid_input", graph.message);
+            }
+            const activeRun = orchestrationStore.getActiveRun(input.workspaceId);
+            if (activeRun !== null) {
+              return yield* missionError(
+                "invalid_transition",
+                `this Mission already has a ${activeRun.mode} orchestration run`,
+              );
+            }
+            const plan: PendingMaxBuildPlan = {
+              edges: graph.edges,
+              specSummary: input.approval.specSummary,
+              tasks: graph.tasks,
+            };
+            const updated = yield* applyMissionUpdate({
+              pendingApproval: null,
+              ...(input.mode === "max" ? { pendingMaxBuild: plan } : {}),
+              phase: "build",
+              specSummary: input.approval.specSummary,
+              status: "in_progress",
+              workspaceId: input.workspaceId,
+            });
+            yield* broadcastProjectsChanged(
+              updated.projectId,
+              "mission_updated",
+              input.workspaceId,
+            );
+            yield* broadcastMissionOrchestration(updated);
+            // The Leader session still owns the DAG: it wakes on worker
+            // questions and failures, so it follows the `build` role.
+            if (!(yield* overridesProfileFor(input.workspaceId))) {
+              yield* applyRoleConfig(input.workspaceId, "build");
+            }
+            if (input.mode === "max") {
+              // Contract First: fanning out now would cut every worker
+              // worktree before the shared contracts exist on the branch.
+              maxBuildNudged.delete(input.workspaceId);
+              yield* startMissionTurn(
+                input.workspaceId,
+                buildContractFreezePrompt({
+                  context: missionPromptContext(
+                    updated,
+                    updated.baseBranch ?? input.baseBranch,
+                  ),
+                  edges: plan.edges,
+                  tasks: plan.tasks,
+                }),
+              );
+              return { mission: updated };
+            }
+            // A DAG that cannot be persisted reopens the Approve to Build gate
+            // instead of stranding the Mission in a build phase with no run.
+            return yield* Effect.matchEffect(
+              scheduler.startDagRun({
+                edges: graph.edges,
+                missionId: input.workspaceId,
+                mode: input.mode,
+                tasks: graph.tasks,
+              }),
+              {
+                onFailure: (error: MissionError) =>
+                  Effect.gen(function* approveDagBuild() {
+                    const restored = yield* applyMissionUpdate({
+                      pendingApproval: input.approval,
+                      phase: "specify",
+                      workspaceId: input.workspaceId,
+                    });
+                    yield* broadcast({
+                      message: error.message,
+                      type: "server.error",
+                      workspaceId: input.workspaceId,
+                    });
+                    yield* broadcastProjectsChanged(
+                      restored.projectId,
+                      "mission_updated",
+                      input.workspaceId,
+                    );
+                    yield* broadcastMissionOrchestration(restored);
+                    return { mission: restored };
+                  }),
+                onSuccess: () => Effect.succeed({ mission: updated }),
+              },
+            );
           });
 
         /**
@@ -3154,23 +4453,33 @@ export class ChatHub extends Context.Service<
          * the worktree before the user retries.
          */
         const completeMerge = (
-          workspaceId: string
+          workspaceId: string,
         ): Effect.Effect<MissionActionOutcome, MissionError> =>
-          Effect.gen(function* () {
+          Effect.gen(function* completeMerge() {
             const row = yield* requireMission(workspaceId);
+            if (row.workflow === "onboarding") {
+              return yield* missionError(
+                "invalid_transition",
+                'an onboarding Mission has no branch to merge; complete it with transition_mission({ to: "done" })',
+              );
+            }
             if (row.status !== "in_review") {
               return yield* missionError(
                 "invalid_transition",
-                "only an In Review Mission can be merged"
+                "only an In Review Mission can be merged",
               );
             }
             if (row.branch === null) {
-              return yield* missionError(
-                "merge_failed",
-                "this Mission has no branch to merge"
-              );
+              return yield* missionError("merge_failed", "this Mission has no branch to merge");
             }
             const project = yield* requireProject(row);
+            // Captured before the worktree is dropped: the Plan digest keeps a
+            // bounded diffstat of what landed on the base branch.
+            const diffStat = gitDiffStat(
+              project.rootPath,
+              row.baseBranch ?? project.defaultBranch ?? "main",
+              row.branch,
+            );
             const merged = mergeMissionBranch({
               branch: row.branch,
               projectRootPath: project.rootPath,
@@ -3191,11 +4500,15 @@ export class ChatHub extends Context.Service<
                 worktreePath: null,
                 workspaceId,
               });
-              yield* broadcastProjectsChanged(
-                updated.projectId,
-                "mission_merged",
-                workspaceId
-              );
+              yield* enqueueMissionProgress({
+                diffStat,
+                mission: updated,
+                outcome: "merged",
+                projectId: updated.projectId,
+                summary: updated.specSummary,
+              });
+              yield* broadcastProjectsChanged(updated.projectId, "mission_merged", workspaceId);
+              yield* broadcastMissionOrchestration(updated);
               return { mission: updated };
             }
 
@@ -3209,17 +4522,19 @@ export class ChatHub extends Context.Service<
               status: "in_review",
               workspaceId,
             });
-            yield* broadcastProjectsChanged(
-              updated.projectId,
-              "mission_updated",
-              workspaceId
-            );
+            yield* broadcastProjectsChanged(updated.projectId, "mission_updated", workspaceId);
             yield* broadcast({
               message: conflict.message,
               type: "server.error",
               workspaceId,
             });
             if (row.worktreePath !== null) {
+              // Conflict Recovery repairs conflicted files inside the worktree
+              // directly so retry merge succeeds without looping build → verify:
+              // restore the Build role when following the active Profile.
+              if (!(yield* overridesProfileFor(workspaceId))) {
+                yield* applyRoleConfig(workspaceId, "build");
+              }
               yield* startMissionTurn(
                 workspaceId,
                 buildConflictRecoveryPrompt({
@@ -3227,41 +4542,49 @@ export class ChatHub extends Context.Service<
                   branchName: row.branch,
                   conflicts: conflict.conflicts,
                   worktreePath: row.worktreePath,
-                })
+                }),
               );
             }
             return { conflict, mission: updated };
           });
 
         /** Mark Done without merging (external-PR workflow); keeps worktree. */
-        const markDone = (
-          workspaceId: string
-        ): Effect.Effect<MissionActionOutcome, MissionError> =>
-          Effect.gen(function* () {
+        const markDone = (workspaceId: string): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* markDone() {
             const row = yield* requireMission(workspaceId);
+            const project = yield* requireProject(row);
+            const diffStat =
+              row.branch === null || row.baseBranch === null
+                ? null
+                : gitDiffStat(project.rootPath, row.baseBranch, row.branch);
             const updated = yield* applyMissionUpdate({
               pendingApproval: null,
               phase: "done",
               status: "done",
               workspaceId,
             });
-            yield* broadcastProjectsChanged(
-              updated.projectId,
-              "mission_updated",
-              workspaceId
-            );
+            yield* enqueueMissionProgress({
+              diffStat,
+              mission: updated,
+              outcome: "done",
+              projectId: updated.projectId,
+              summary: updated.specSummary,
+            });
+            yield* broadcastProjectsChanged(updated.projectId, "mission_updated", workspaceId);
             return { mission: updated };
           });
 
         /** Archive: frees worktree disk, keeps branch ref + transcript. */
         const archiveMission = (
-          workspaceId: string
+          workspaceId: string,
         ): Effect.Effect<MissionActionOutcome, MissionError> =>
-          Effect.gen(function* () {
+          Effect.gen(function* archiveMission() {
             const row = yield* requireMission(workspaceId);
             const project = yield* requireProject(row);
             yield* scriptRunner.killWorkspace(workspaceId);
-            if (row.worktreePath !== null) {
+            // Onboarding Missions run in the project root (`worktreePath: null`);
+            // never hand the root checkout to `git worktree remove`.
+            if (row.worktreePath !== null && row.worktreePath !== project.rootPath) {
               archiveMissionWorktree({
                 projectRootPath: project.rootPath,
                 worktreePath: row.worktreePath,
@@ -3273,80 +4596,279 @@ export class ChatHub extends Context.Service<
               worktreePath: null,
               workspaceId,
             });
-            yield* broadcastProjectsChanged(
-              updated.projectId,
-              "mission_archived",
-              workspaceId
-            );
+            yield* broadcastProjectsChanged(updated.projectId, "mission_archived", workspaceId);
             return { mission: updated };
+          });
+
+        /**
+         * Plan → Onboarding Mission: one setup Mission on the project root that
+         * initializes git, writes `AGENTS.md` + `.agents/scripts.json`, and
+         * records the user's per-phase skill preferences. Idempotent: an active
+         * (`status !== "done"`, non-archived) onboarding Mission is returned
+         * instead of spawning a duplicate.
+         */
+        const startOnboarding = (
+          planWorkspaceId: string,
+        ): Effect.Effect<MissionActionOutcome, MissionError> =>
+          Effect.gen(function* startOnboarding() {
+            const plan = yield* requireWorkspaceRow(planWorkspaceId);
+            if (plan.kind !== "plan") {
+              return yield* missionError(
+                "wrong_workspace_kind",
+                "start_onboarding is only available on a Plan workspace",
+              );
+            }
+            const project = yield* requireProject(plan);
+            const rows = yield* Effect.orDie(historyStore.listProjectWorkspaces(project.id));
+            const existing = rows.find(
+              (candidate) =>
+                candidate.kind === "mission" &&
+                candidate.workflow === "onboarding" &&
+                candidate.status !== "done" &&
+                candidate.status !== "archived",
+            );
+            if (existing !== undefined) {
+              yield* broadcastProjectsChanged(project.id, "mission_updated", existing.id);
+              return { mission: existing };
+            }
+
+            const workspaceId = missionWorkspaceId(project.id, "project-onboarding", rows);
+            const currentBranch =
+              resolveCurrentBranch(project.rootPath) ?? project.defaultBranch ?? "main";
+            const roleConfig = yield* profileRoleConfig("build");
+            const harnessId = harnesses.normalize(roleConfig?.harnessId ?? null);
+            const row = yield* Effect.orDie(
+              historyStore.createMissionRow({
+                baseBranch: currentBranch,
+                branch: currentBranch,
+                goal: "Set up git, AGENTS.md, .agents/scripts.json, and workflow skill preferences.",
+                harnessId,
+                modelId: roleConfig?.modelId ?? null,
+                name: "Project Onboarding",
+                overridesProfile: false,
+                phase: "onboarding",
+                projectId: project.id,
+                status: "in_progress",
+                thinkingLevel: roleConfig?.thinkingLevel ?? null,
+                workflow: "onboarding",
+                workspaceId,
+                worktreePath: null,
+              }),
+            );
+            harnessByWorkspace.set(workspaceId, harnessId);
+            overridesProfileByWorkspace.set(workspaceId, false);
+            if (!(yield* overridesProfileFor(workspaceId))) {
+              yield* applyRoleConfig(workspaceId, "build");
+            }
+            yield* broadcastProjectsChanged(project.id, "mission_created", workspaceId);
+            yield* broadcastMissionOrchestration(row);
+            yield* startMissionTurn(
+              workspaceId,
+              buildOnboardingPrompt(missionPromptContext(row, currentBranch)),
+            );
+            return { mission: row };
           });
 
         const missionAction = (
           workspaceId: string,
-          action: MissionAction
+          action: MissionAction,
+          actionOptions?: {
+            readonly mode?: BuildExecutionMode | undefined;
+            readonly baseBranch?: string | undefined;
+          },
         ): Effect.Effect<MissionActionOutcome, MissionError> => {
           switch (action) {
-            case "approve_build":
-              return approveBuild(workspaceId);
-            case "complete_merge":
+            case "approve_mission": {
+              return approveMissionCreation(workspaceId, actionOptions?.baseBranch);
+            }
+            case "dismiss_mission": {
+              return dismissMissionCreation(workspaceId);
+            }
+            case "approve_build": {
+              return approveBuild(workspaceId, actionOptions?.mode);
+            }
+            case "complete_merge": {
               return completeMerge(workspaceId);
-            case "mark_done":
+            }
+            case "mark_done": {
               return markDone(workspaceId);
-            case "archive":
+            }
+            case "start_onboarding": {
+              return startOnboarding(workspaceId);
+            }
+            case "archive": {
               return archiveMission(workspaceId);
+            }
           }
         };
 
         const missionTools: MissionToolExecutor = {
+          completeTask: (workerWorkspaceId, input) =>
+            Effect.gen(function* completeTask() {
+              const worker = yield* requireWorkspaceRow(workerWorkspaceId);
+              if (worker.kind !== "worker") {
+                return yield* missionError(
+                  "wrong_workspace_kind",
+                  "complete_task is only available to a worker workspace",
+                );
+              }
+              return yield* scheduler.handleCompleteTask({
+                workerWorkspaceId,
+                summary: input.summary,
+                ...(input.outputJson === undefined ? {} : { outputJson: input.outputJson }),
+              });
+            }),
           createMission,
           getMission: (workspaceId, missionId) =>
-            Effect.gen(function* () {
+            Effect.gen(function* getMission() {
               yield* requireWorkspaceRow(workspaceId);
-              const row = yield* Effect.orDie(
-                historyStore.getWorkspaceRow(missionId)
-              );
+              const row = yield* Effect.orDie(historyStore.getWorkspaceRow(missionId));
               return row !== null && row.kind === "mission" ? row : null;
             }),
+          launchWorkers: (missionWorkspaceId, input) =>
+            Effect.gen(function* launchWorkers() {
+              const mission = yield* requireMission(missionWorkspaceId);
+              if (mission.phase !== "build") {
+                return yield* missionError(
+                  "invalid_phase",
+                  "launch_workers is only available once the Mission is building (Approve to Build → Max Parallel · Contract-First)",
+                );
+              }
+              const activeRun = orchestrationStore.getActiveRun(mission.id);
+              if (activeRun !== null) {
+                return yield* missionError(
+                  "invalid_transition",
+                  `this Mission already has a ${activeRun.mode} orchestration run`,
+                );
+              }
+              const pending = yield* Effect.orDie(historyStore.getPendingMaxBuild(mission.id));
+              const tasks = input.tasks ?? pending?.tasks;
+              if (tasks === undefined || tasks.length === 0) {
+                return yield* missionError(
+                  "invalid_transition",
+                  "launch_workers has no Work Slices to start: approve this Mission to build in Max Parallel mode first, or pass `tasks`",
+                );
+              }
+              const edges = input.edges ?? pending?.edges ?? [];
+              const project = yield* requireProject(mission);
+              // The freeze lands on the Mission branch before any worker
+              // worktree is cut, so every worker starts from `HEAD` with the
+              // shared contracts already on disk.
+              const frozen = commitMissionContractChanges({
+                missionBranch:
+                  mission.branch ?? mission.baseBranch ?? project.defaultBranch ?? "main",
+                missionWorktreePath: mission.worktreePath ?? project.rootPath,
+              });
+              if (!frozen.ok) {
+                return yield* missionError("contract_commit_failed", frozen.message);
+              }
+              const run = yield* scheduler.startDagRun({
+                contractSummary: input.contractSummary,
+                edges,
+                missionId: mission.id,
+                mode: "max",
+                tasks,
+                ...(input.contractFiles === undefined ? {} : { contractFiles: input.contractFiles }),
+              });
+              const cleared = yield* applyMissionUpdate({
+                pendingMaxBuild: null,
+                workspaceId: mission.id,
+              });
+              maxBuildNudged.delete(mission.id);
+              yield* broadcastMissionOrchestration(cleared);
+              return {
+                commitSha: frozen.commitSha,
+                committed: frozen.committed,
+                mission: cleared,
+                runId: run.id,
+                taskCount: tasks.length,
+              } satisfies LaunchWorkersResult;
+            }),
           listMissions: (planWorkspaceId) =>
-            Effect.gen(function* () {
+            Effect.gen(function* listMissions() {
               const plan = yield* requireWorkspaceRow(planWorkspaceId);
-              return yield* Effect.orDie(
-                historyStore.listProjectWorkspaces(plan.projectId)
-              ).pipe(
-                Effect.map((rows) =>
-                  rows.filter((row) => row.kind === "mission")
-                )
+              return yield* Effect.orDie(historyStore.listProjectWorkspaces(plan.projectId)).pipe(
+                Effect.map((rows) => rows.filter((row) => row.kind === "mission")),
               );
             }),
+          manageTask: (missionWorkspaceId, input) =>
+            Effect.gen(function* manageTask() {
+              const mission = yield* requireMission(missionWorkspaceId);
+              return yield* scheduler.handleManageTask({
+                action: input.action,
+                missionId: mission.id,
+                taskId: input.taskId,
+                ...(input.reason === undefined ? {} : { reason: input.reason }),
+                ...(input.subtasks === undefined ? {} : { subtasks: input.subtasks }),
+              });
+            }),
+          messageLeader: (workerWorkspaceId, input) =>
+            Effect.gen(function* messageLeader() {
+              const worker = yield* requireWorkspaceRow(workerWorkspaceId);
+              if (worker.kind !== "worker") {
+                return yield* missionError(
+                  "wrong_workspace_kind",
+                  "message_leader is only available to a worker workspace",
+                );
+              }
+              return yield* scheduler.handleMessageLeader({
+                kind: input.kind,
+                message: input.message,
+                workerWorkspaceId,
+              });
+            }),
+          messageWorker: (missionWorkspaceId, input) =>
+            Effect.gen(function* messageWorker() {
+              const mission = yield* requireMission(missionWorkspaceId);
+              return yield* scheduler.handleMessageWorker({
+                message: input.message,
+                missionId: mission.id,
+                taskId: input.taskId,
+                ...(input.mode === undefined ? {} : { mode: input.mode }),
+              });
+            }),
           transitionMission,
+          updateTodos: (workerWorkspaceId, input) =>
+            Effect.gen(function* updateTodos() {
+              const worker = yield* requireWorkspaceRow(workerWorkspaceId);
+              if (worker.kind !== "worker") {
+                return yield* missionError(
+                  "wrong_workspace_kind",
+                  "update_todos is only available to a worker workspace",
+                );
+              }
+              return yield* scheduler.updateWorkerTodos({
+                todos: input.todos,
+                workerWorkspaceId,
+              });
+            }),
         };
 
         const settings = createSettingsSurface({
           applyRoleConfig,
+          broadcastInstallUpdated: (event) => broadcast(event),
           emitWorkspaceConfigSnapshot,
           harnessIdFor,
           harnesses,
           hasActiveTurn: (workspaceId) => activeTurns.has(workspaceId),
           historyStore,
+          installer: harnessInstaller,
           overridesProfileFor,
           stageProfileSync: (workspaceId) => {
             pendingProfileSync.add(workspaceId);
           },
+          withSpawner,
         });
 
         const handleCommand = (
-          command: ClientCommand
-        ): Effect.Effect<
-          void,
-          never,
-          ChildProcessSpawner.ChildProcessSpawner
-        > => {
+          command: ClientCommand,
+        ): Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner> => {
           switch (command.type) {
             case "chat.send": {
               return startTurn(command.workspaceId, command.text);
             }
             case "chat.queue": {
-              return Effect.gen(function* () {
+              return Effect.gen(function* handleCommand() {
                 if (!activeTurns.has(command.workspaceId)) {
                   // Idle workspace: leaving the message in the durable queue
                   // would strand it until some later turn, so run it now.
@@ -3357,26 +4879,23 @@ export class ChatHub extends Context.Service<
                   historyStore.enqueueQueuedMessage({
                     workspaceId: command.workspaceId,
                     text: command.text,
-                  })
+                  }),
                 );
                 yield* emitQueueUpdated(command.workspaceId);
               });
             }
             case "chat.steer": {
-              return Effect.gen(function* () {
+              return Effect.gen(function* handleCommand() {
                 // Pop the steered message first so a concurrent auto-drain
                 // cannot double-take it.
                 const steered = yield* Effect.orDie(
-                  historyStore.takeQueuedMessage(
-                    command.workspaceId,
-                    command.messageId
-                  )
+                  historyStore.takeQueuedMessage(command.workspaceId, command.messageId),
                 );
                 yield* emitQueueUpdated(command.workspaceId);
                 if (steered === null) {
                   return;
                 }
-                const workspaceId = command.workspaceId;
+                const { workspaceId } = command;
                 const harnessId = yield* hydrateWorkspaceState(workspaceId);
                 const dialect = harnesses.dialect(harnessId);
                 if (dialect.promptSteers) {
@@ -3403,12 +4922,12 @@ export class ChatHub extends Context.Service<
               });
             }
             case "chat.queueEdit": {
-              return Effect.gen(function* () {
+              return Effect.gen(function* handleCommand() {
                 const workspaceId = yield* Effect.orDie(
                   historyStore.editQueuedMessage({
                     messageId: command.messageId,
                     text: command.text,
-                  })
+                  }),
                 );
                 if (workspaceId === null) {
                   return;
@@ -3417,9 +4936,9 @@ export class ChatHub extends Context.Service<
               });
             }
             case "chat.queueDelete": {
-              return Effect.gen(function* () {
+              return Effect.gen(function* handleCommand() {
                 const workspaceId = yield* Effect.orDie(
-                  historyStore.deleteQueuedMessage(command.messageId)
+                  historyStore.deleteQueuedMessage(command.messageId),
                 );
                 if (workspaceId === null) {
                   return;
@@ -3428,33 +4947,26 @@ export class ChatHub extends Context.Service<
               });
             }
             case "workspace.resume": {
-              return Effect.gen(function* () {
-                const interrupted = yield* Effect.orDie(
-                  historyStore.listInterruptedWorkspaces()
-                );
+              return Effect.gen(function* handleCommand() {
+                const interrupted = yield* Effect.orDie(historyStore.listInterruptedWorkspaces());
                 const targets =
                   command.workspaceIds === undefined
                     ? interrupted
-                    : interrupted.filter((w) =>
-                        command.workspaceIds?.includes(w.workspaceId)
-                      );
+                    : interrupted.filter((w) => command.workspaceIds?.includes(w.workspaceId));
                 console.log(
                   "[chat-hub] workspace.resume",
-                  targets.map((w) => w.workspaceId)
+                  targets.map((w) => w.workspaceId),
                 );
                 yield* Effect.forEach(
                   targets,
                   (info) =>
-                    Effect.gen(function* () {
+                    Effect.gen(function* handleCommand() {
                       if (activeTurns.has(info.workspaceId)) {
                         return;
                       }
-                      yield* startTurn(
-                        info.workspaceId,
-                        buildContinuationPrompt(info)
-                      );
+                      yield* startTurn(info.workspaceId, buildContinuationPrompt(info));
                     }),
-                  { concurrency: "unbounded", discard: true }
+                  { concurrency: "unbounded", discard: true },
                 );
                 yield* emitInterruptedSummary();
               });
@@ -3463,8 +4975,11 @@ export class ChatHub extends Context.Service<
               return requestCancel(command.workspaceId).pipe(Effect.asVoid);
             }
             case "workspace.setConfig": {
-              return Effect.gen(function* () {
+              return Effect.gen(function* handleCommand() {
                 const { workspaceId, configId, value } = command;
+                // A config change pins the workspace: stop any pending idle
+                // eviction while the live session is updated.
+                yield* cancelIdleEviction(workspaceId);
                 // Persist first (model/thinking only; mode is runtime-only so
                 // it returns false without failing), then mirror into ACP.
                 const persisted = yield* Effect.orDie(
@@ -3472,7 +4987,7 @@ export class ChatHub extends Context.Service<
                     workspaceId,
                     configId,
                     value,
-                  })
+                  }),
                 );
                 // A manual Model/Thinking edit is a local override: the
                 // workspace stops following the active Profile's role config
@@ -3483,10 +4998,7 @@ export class ChatHub extends Context.Service<
                 if (configId === "mode") {
                   // Permission mode is server state (spawn flag + request
                   // answering), not just an ACP option.
-                  yield* applyPermissionMode(
-                    workspaceId,
-                    permissionModeFromAcpValue(value)
-                  );
+                  yield* applyPermissionMode(workspaceId, permissionModeFromAcpValue(value));
                 }
                 const live = connections.get(workspaceId);
                 if (live === undefined) {
@@ -3497,37 +5009,27 @@ export class ChatHub extends Context.Service<
                 }
                 const updated = yield* live.connection
                   .setConfigOption(configId, value)
-                  .pipe(
-                    Effect.catch(() =>
-                      Effect.succeed<readonly ConfigOptionDto[]>([])
-                    )
-                  );
+                  .pipe(Effect.catch(() => Effect.succeed<readonly ConfigOptionDto[]>([])));
+                // Live config applied: restart the idle eviction countdown.
+                yield* scheduleIdleEviction(workspaceId);
                 if (updated.length > 0) {
                   yield* applyConfigOptions(workspaceId, updated);
                   return;
                 }
-                console.warn(
-                  "[chat-hub] set_config_option returned no options",
-                  {
-                    workspaceId,
-                    configId,
-                  }
-                );
+                console.warn("[chat-hub] set_config_option returned no options", {
+                  workspaceId,
+                  configId,
+                });
                 const current = configByWorkspace.get(workspaceId);
                 if (current !== undefined) {
-                  yield* applyConfigOptions(
-                    workspaceId,
-                    withConfigValue(current, configId, value)
-                  );
+                  yield* applyConfigOptions(workspaceId, withConfigValue(current, configId, value));
                 }
               });
             }
             case "workspace.setHarness": {
-              return Effect.gen(function* () {
+              return Effect.gen(function* handleCommand() {
                 const { workspaceId } = command;
-                if (
-                  !harnesses.ids.includes(command.harnessId as AcpHarnessId)
-                ) {
+                if (!harnesses.ids.includes(command.harnessId as AcpHarnessId)) {
                   yield* broadcast({
                     type: "server.error",
                     workspaceId,
@@ -3567,11 +5069,9 @@ export class ChatHub extends Context.Service<
               });
             }
             case "workspace.resetToProfile": {
-              return Effect.gen(function* () {
+              return Effect.gen(function* handleCommand() {
                 const { workspaceId } = command;
-                const row = yield* Effect.orDie(
-                  historyStore.getWorkspaceRow(workspaceId)
-                );
+                const row = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
                 if (row === null) {
                   yield* broadcast({
                     type: "server.error",
@@ -3584,8 +5084,7 @@ export class ChatHub extends Context.Service<
                   yield* broadcast({
                     type: "server.error",
                     workspaceId,
-                    message:
-                      "reset to the Profile default once this workspace is idle",
+                    message: "reset to the Profile default once this workspace is idle",
                   });
                   return;
                 }
@@ -3595,19 +5094,13 @@ export class ChatHub extends Context.Service<
               });
             }
             case "workspace.subscribe": {
-              return Effect.gen(function* () {
+              return Effect.gen(function* handleCommand() {
                 // Hydrate the persisted harness/permission mode before
                 // replaying config so the composer chip is correct on the
                 // first paint after a restart.
                 yield* hydrateWorkspaceState(command.workspaceId);
-                for (const [
-                  permissionId,
-                  entry,
-                ] of pendingPermissions.entries()) {
-                  if (
-                    !entry.claimed &&
-                    entry.workspaceId === command.workspaceId
-                  ) {
+                for (const [permissionId, entry] of pendingPermissions.entries()) {
+                  if (!entry.claimed && entry.workspaceId === command.workspaceId) {
                     console.log("[chat-hub] permission.replay", {
                       workspaceId: entry.workspaceId,
                       turnId: entry.turnId,
@@ -3637,16 +5130,22 @@ export class ChatHub extends Context.Service<
                 yield* emitWorkspaceConfigSnapshot(command.workspaceId);
                 yield* emitUsageSnapshot(command.workspaceId);
                 yield* emitInterruptedSummary();
+                const subscribedRow = yield* Effect.orDie(
+                  historyStore.getWorkspaceRow(command.workspaceId),
+                );
+                if (subscribedRow !== null && subscribedRow.kind === "mission") {
+                  yield* broadcastMissionOrchestration(subscribedRow);
+                }
               });
             }
             case "mission.action": {
-              return Effect.gen(function* () {
-                const outcome = yield* missionAction(
-                  command.workspaceId,
-                  command.action
-                ).pipe(
+              return Effect.gen(function* handleCommand() {
+                const outcome = yield* missionAction(command.workspaceId, command.action, {
+                  ...(command.mode === undefined ? {} : { mode: command.mode }),
+                  ...(command.baseBranch === undefined ? {} : { baseBranch: command.baseBranch }),
+                }).pipe(
                   Effect.catch((error: MissionError) =>
-                    Effect.gen(function* () {
+                    Effect.gen(function* outcome() {
                       console.warn("[chat-hub] mission.action failed", {
                         action: command.action,
                         code: error.code,
@@ -3658,8 +5157,8 @@ export class ChatHub extends Context.Service<
                         message: error.message,
                       });
                       return null;
-                    })
-                  )
+                    }),
+                  ),
                 );
                 if (outcome === null) {
                   return;
@@ -3677,7 +5176,7 @@ export class ChatHub extends Context.Service<
               });
               if (entry !== undefined && !entry.claimed) {
                 entry.claimed = true;
-                return Effect.gen(function* () {
+                return Effect.gen(function* handleCommand() {
                   // `elicitation/create` answers a form (accept/decline +
                   // content); plain permissions answer a selected option.
                   const answer =
@@ -3690,6 +5189,7 @@ export class ChatHub extends Context.Service<
                           },
                         };
                   yield* Deferred.succeed(entry.deferred, answer);
+                  yield* scheduler.handleWatchdogPermissionWait(entry.workspaceId, false);
                   yield* broadcast({
                     type: "workspace.status",
                     workspaceId: entry.workspaceId,
@@ -3705,6 +5205,20 @@ export class ChatHub extends Context.Service<
         // Announce interrupted workspaces at startup (no-op until the first
         // client connects; re-emitted on every WS connect and subscribe).
         yield* Effect.forkIn(hubScope)(emitInterruptedSummary());
+        // Phase 2 restart recovery: reconcile worker attempts a crash left
+        // `running`, re-emit their DAG snapshots, and resume ready scheduling.
+        yield* Effect.forkIn(hubScope)(scheduler.recoverActiveRunsOnStartup());
+        // Silence is the only watchdog trigger without an ACP event, so one
+        // clean interval sweeps every live worker attempt; forking on the hub
+        // scope stops the timer with the server.
+        yield* Effect.forkIn(hubScope)(
+          Effect.forever(
+            Effect.gen(function* watchdogSweep() {
+              yield* Effect.sleep(Duration.millis(WATCHDOG_SWEEP_INTERVAL_MS));
+              yield* scheduler.sweepInactivity();
+            }),
+          ),
+        );
 
         return {
           subscribe,
@@ -3715,13 +5229,18 @@ export class ChatHub extends Context.Service<
             Effect.orDie(historyStore.getWorkspaceRow(workspaceId)),
           harnessAvailability: settings.harnessAvailability,
           settingsProfiles: settings.settingsProfiles,
-          createProfile: (input) =>
-            Effect.orDie(historyStore.createProfile(input)),
+          createProfile: (input) => Effect.orDie(historyStore.createProfile(input)),
           updateProfile: settings.updateProfile,
           deleteProfile: settings.deleteProfile,
           setActiveProfile: settings.setActiveProfile,
           setHarnessBinaryPath: settings.setHarnessBinaryPath,
           discoverHarness: settings.discoverHarness,
+          listRegistryHarnesses: settings.listRegistryHarnesses,
+          registerHarness: settings.registerHarness,
+          unregisterHarness: settings.unregisterHarness,
+          installHarness: settings.installHarness,
+          uninstallHarness: settings.uninstallHarness,
+          verifyHarness: settings.verifyHarness,
           applyPlanProfileDefaults: settings.applyPlanProfileDefaults,
           availableCommands: (workspaceId: string) =>
             Effect.succeed(commandsByWorkspace.get(workspaceId) ?? []),
@@ -3730,6 +5249,6 @@ export class ChatHub extends Context.Service<
           missionAction,
           missionTools,
         };
-      })
+      }),
     );
 }

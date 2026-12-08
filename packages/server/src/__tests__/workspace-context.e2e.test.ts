@@ -121,10 +121,10 @@ const collectEvents = (ws: WebSocket): ServerEvent[] => {
 const repositoryFiles: Record<string, string> = {
   ".agents/commands/triage.md": "Group the failing checks by root cause.\n",
   ".agents/skills/review/SKILL.md": "# Review\nAudit the diff adversarially.\n",
-  ".sakti/commands/ship.md": "Ship the Mission.\n",
-  ".sakti/rules/style.md": "Prefer early returns and named booleans.\n",
-  ".sakti/scripts.json": '{"scripts":{"test":"pnpm test"}}\n',
-  ".sakti/skills/deploy/SKILL.md": "# Deploy\nRun the release workflow.\n",
+  ".agents/commands/ship.md": "Ship the Mission.\n",
+  ".agents/rules/style.md": "Prefer early returns and named booleans.\n",
+  ".agents/scripts.json": '{"scripts":{"test":"pnpm test"}}\n',
+  ".agents/skills/deploy/SKILL.md": "# Deploy\nRun the release workflow.\n",
   "AGENTS.md":
     "# Agent Instructions\nRead PRODUCT.md before changing behaviour.\n",
   "CLAUDE.md": "Claude-only notes.\n",
@@ -155,12 +155,12 @@ describe("workspace context", () => {
           .map((item) => [item.path as string, item])
       );
       expect([...byPath.keys()].sort()).toEqual([
+        ".agents/commands/ship.md",
         ".agents/commands/triage.md",
+        ".agents/rules/style.md",
+        ".agents/scripts.json",
+        ".agents/skills/deploy/SKILL.md",
         ".agents/skills/review/SKILL.md",
-        ".sakti/commands/ship.md",
-        ".sakti/rules/style.md",
-        ".sakti/scripts.json",
-        ".sakti/skills/deploy/SKILL.md",
         "AGENTS.md",
         "CLAUDE.md",
       ]);
@@ -173,9 +173,9 @@ describe("workspace context", () => {
       expect(agents?.chars).toBe(repositoryFiles["AGENTS.md"]?.length);
       expect(agents?.truncated).toBe(false);
 
-      expect(byPath.get(".sakti/scripts.json")?.kind).toBe("project_config");
-      expect(byPath.get(".sakti/rules/style.md")?.kind).toBe("rule");
-      expect(byPath.get(".sakti/skills/deploy/SKILL.md")?.kind).toBe("skill");
+      expect(byPath.get(".agents/scripts.json")?.kind).toBe("project_config");
+      expect(byPath.get(".agents/rules/style.md")?.kind).toBe("rule");
+      expect(byPath.get(".agents/skills/deploy/SKILL.md")?.kind).toBe("skill");
       expect(byPath.get(".agents/skills/review/SKILL.md")?.label).toBe(
         "review"
       );

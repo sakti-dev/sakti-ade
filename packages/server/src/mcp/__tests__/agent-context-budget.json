@@ -1,0 +1,75 @@
+{
+  "$comment": "Byte budgets for the /mcp tool declarations. Refresh deliberately with SAKTI_UPDATE_CONTEXT_BUDGET=1.",
+  "toolkits": {
+    "MissionToolkit": {
+      "advertised": 6916,
+      "raw": 7812
+    },
+    "PlanToolkit": {
+      "advertised": 1447,
+      "raw": 1503
+    },
+    "ToolSearchToolkit": {
+      "advertised": 989,
+      "raw": 989
+    },
+    "WorkerToolkit": {
+      "advertised": 1664,
+      "raw": 1692
+    }
+  },
+  "tools": {
+    "transition_mission": {
+      "advertised": 2681,
+      "raw": 3045
+    },
+    "launch_workers": {
+      "advertised": 2027,
+      "raw": 2307
+    },
+    "message_worker": {
+      "advertised": 635,
+      "raw": 663
+    },
+    "manage_task": {
+      "advertised": 1568,
+      "raw": 1792
+    },
+    "create_mission": {
+      "advertised": 1021,
+      "raw": 1077
+    },
+    "list_missions": {
+      "advertised": 159,
+      "raw": 159
+    },
+    "get_mission": {
+      "advertised": 263,
+      "raw": 263
+    },
+    "tool_search": {
+      "advertised": 488,
+      "raw": 488
+    },
+    "tool_call": {
+      "advertised": 498,
+      "raw": 498
+    },
+    "message_leader": {
+      "advertised": 434,
+      "raw": 434
+    },
+    "complete_task": {
+      "advertised": 493,
+      "raw": 521
+    },
+    "update_todos": {
+      "advertised": 733,
+      "raw": 733
+    }
+  },
+  "total": {
+    "advertised": 11013,
+    "raw": 11993
+  }
+}

@@ -19,7 +19,7 @@ export interface QueuedPermission {
 export interface PermissionQuestionField {
   name: string;
   label: string;
-  type: "text" | "choice";
+  type: "text" | "choice" | "multi_select";
   options?: readonly { value: string; label: string }[];
   placeholder?: string;
 }

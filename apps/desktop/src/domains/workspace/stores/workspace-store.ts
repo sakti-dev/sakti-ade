@@ -1,15 +1,17 @@
+import { buildSequentialOrchestrationSnapshot } from "@sakti-code/server/orchestration-snapshot";
 import type {
+  BuildExecutionMode,
   MissionApprovalDto,
+  MissionOrchestrationSnapshotDto,
   MissionPhase,
+  MissionWorkflow,
   WorkspaceRowDto,
 } from "@sakti-code/server";
 import { createMemo, createSignal, flush } from "solid-js";
 
 import { activeProjectId } from "~/domains/project/stores/project-store";
-import {
-  runMissionAction,
-  type MissionActionRoute,
-} from "~/shared/lib/server-api";
+import { runMissionAction } from "~/shared/lib/server-api";
+import type { MissionActionRoute } from "~/shared/lib/server-api";
 
 export type MissionStatus = "todo" | "in_progress" | "in_review" | "done";
 export type WorkspaceRowStatus = MissionStatus | "archived";
@@ -41,19 +43,20 @@ export interface Mission {
   worktreePath?: string | null;
   /** Lifecycle phase; `specify` covers the Approve to Build gate. */
   phase: MissionPhase;
+  workflow?: MissionWorkflow;
   specSummary: string | null;
   reviewRound: number;
   /** Non-null while the Mission is paused at Approve to Build. */
   approval: MissionApprovalDto | null;
 }
 
-export type ActiveWorkspace =
-  | { type: "plan" }
-  | { type: "mission"; mission: Mission };
+export type ActiveWorkspace = { type: "plan" } | { type: "mission"; mission: Mission };
 
 export interface ProjectWorkspaces {
   /** Server workspace id of the pinned Plan workspace. */
   planWorkspaceId: string;
+  /** Staged Approve Mission gate on the Plan workspace, if any. */
+  planApproval?: MissionApprovalDto | null;
   missions: Mission[];
   archived: Mission[];
   /** Verbatim selection; resolved against missions/plan when read. */
@@ -61,8 +64,7 @@ export interface ProjectWorkspaces {
 }
 
 /** The server auto-creates `<projectId>:plan` for every registered project. */
-export const planWorkspaceIdFor = (projectId: string): string =>
-  `${projectId}:plan`;
+export const planWorkspaceIdFor = (projectId: string): string => `${projectId}:plan`;
 
 const toMission = (row: WorkspaceRowDto): Mission => ({
   approval: row.pendingApproval,
@@ -70,6 +72,7 @@ const toMission = (row: WorkspaceRowDto): Mission => ({
   id: row.id,
   name: row.name,
   phase: row.phase,
+  workflow: row.workflow ?? "full",
   reviewRound: row.reviewRound,
   specSummary: row.specSummary,
   ...(row.goal === null ? {} : { goal: row.goal }),
@@ -81,15 +84,39 @@ const defaultState = (projectId: string): ProjectWorkspaces => ({
   activeWorkspaceId: null,
   archived: [],
   missions: [],
+  planApproval: null,
   planWorkspaceId: planWorkspaceIdFor(projectId),
 });
 
 const [workspacesByProject, setWorkspacesByProject] = createSignal<
   Record<string, ProjectWorkspaces>
 >({});
+const [proposalBaseBranches, setProposalBaseBranches] = createSignal<Record<string, string>>({});
+
+const proposalBaseBranchFor = (planId: string, fallback: string): string =>
+  proposalBaseBranches()[planId] ?? fallback;
+
+const clearProposalBaseBranch = (planId: string): void => {
+  flush(() => {
+    setProposalBaseBranches((prev) => {
+      if (prev[planId] === undefined) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[planId];
+      return next;
+    });
+  });
+};
+
+const setProposalBaseBranch = (planId: string, branch: string): void => {
+  flush(() => {
+    setProposalBaseBranches((prev) => ({ ...prev, [planId]: branch }));
+  });
+};
 
 const updateActiveProjectWorkspaces = (
-  update: (workspaces: ProjectWorkspaces) => ProjectWorkspaces
+  update: (workspaces: ProjectWorkspaces) => ProjectWorkspaces,
 ): void => {
   const projectId = activeProjectId();
   setWorkspacesByProject((prev) => {
@@ -104,6 +131,9 @@ const projectWorkspaces = createMemo<ProjectWorkspaces>(() => {
 });
 
 const planWorkspaceId = createMemo(() => projectWorkspaces().planWorkspaceId);
+const planApproval = createMemo<MissionApprovalDto | null>(
+  () => projectWorkspaces().planApproval ?? null,
+);
 
 const resolveActiveWorkspaceId = (state: ProjectWorkspaces): string => {
   const id = state.activeWorkspaceId;
@@ -121,9 +151,7 @@ const resolveActiveWorkspaceId = (state: ProjectWorkspaces): string => {
 const missions = createMemo(() => projectWorkspaces().missions);
 const archivedMissions = createMemo(() => projectWorkspaces().archived);
 
-const activeWorkspaceId = createMemo(() =>
-  resolveActiveWorkspaceId(projectWorkspaces())
-);
+const activeWorkspaceId = createMemo(() => resolveActiveWorkspaceId(projectWorkspaces()));
 
 const activeWorkspace = createMemo<ActiveWorkspace>(() => {
   const state = projectWorkspaces();
@@ -131,9 +159,7 @@ const activeWorkspace = createMemo<ActiveWorkspace>(() => {
   if (id === state.planWorkspaceId) {
     return { type: "plan" };
   }
-  const mission = [...state.missions, ...state.archived].find(
-    (candidate) => candidate.id === id
-  );
+  const mission = [...state.missions, ...state.archived].find((candidate) => candidate.id === id);
   return mission ? { type: "mission", mission } : { type: "plan" };
 });
 
@@ -168,23 +194,16 @@ const archiveMission = (missionId: string): void => {
         missions: workspaces.missions.filter((m) => m.id !== missionId),
         archived: [...workspaces.archived, mission],
         activeWorkspaceId:
-          workspaces.activeWorkspaceId === missionId
-            ? null
-            : workspaces.activeWorkspaceId,
+          workspaces.activeWorkspaceId === missionId ? null : workspaces.activeWorkspaceId,
       };
     });
   });
 };
 
 /** Applies the server's workspaces for one project, keeping a still-valid active id. */
-const setProjectWorkspaces = (
-  projectId: string,
-  rows: readonly WorkspaceRowDto[]
-): void => {
+const setProjectWorkspaces = (projectId: string, rows: readonly WorkspaceRowDto[]): void => {
   const plan = rows.find((row) => row.kind === "plan");
-  const missionRows = rows.filter(
-    (row) => row.kind === "mission" && row.status !== "archived"
-  );
+  const missionRows = rows.filter((row) => row.kind === "mission" && row.status !== "archived");
   const archivedRows = rows.filter((row) => row.status === "archived");
   const planId = plan?.id ?? planWorkspaceIdFor(projectId);
   setWorkspacesByProject((prev) => {
@@ -201,6 +220,7 @@ const setProjectWorkspaces = (
         activeWorkspaceId: stillValid ? active : planId,
         archived: archivedRows.map(toMission),
         missions: missionRows.map(toMission),
+        planApproval: plan?.pendingApproval ?? null,
         planWorkspaceId: planId,
       },
     };
@@ -213,12 +233,39 @@ export interface MissionFeedback {
   readonly tone: "error" | "conflict";
 }
 
-const [missionFeedbackByWorkspace, setMissionFeedbackByWorkspace] =
-  createSignal<Record<string, MissionFeedback>>({});
+const [missionFeedbackByWorkspace, setMissionFeedbackByWorkspace] = createSignal<
+  Record<string, MissionFeedback>
+>({});
 
 const [pendingMissionAction, setPendingMissionAction] = createSignal<
   Record<string, MissionActionRoute | null>
 >({});
+
+const [orchestrationByWorkspace, setOrchestrationByWorkspace] = createSignal<
+  Record<string, MissionOrchestrationSnapshotDto>
+>({});
+
+const setMissionOrchestrationSnapshot = (snapshot: MissionOrchestrationSnapshotDto): void => {
+  flush(() => {
+    setOrchestrationByWorkspace((prev) => ({
+      ...prev,
+      [snapshot.workspaceId]: snapshot,
+    }));
+  });
+};
+
+const orchestrationForMission = (mission: Mission): MissionOrchestrationSnapshotDto =>
+  orchestrationByWorkspace()[mission.id] ??
+  buildSequentialOrchestrationSnapshot({
+    approval: mission.approval,
+    branch: mission.branch,
+    goal: mission.goal ?? null,
+    id: mission.id,
+    phase: mission.phase,
+    reviewRound: mission.reviewRound,
+    specSummary: mission.specSummary,
+    status: mission.status,
+  });
 
 const missionFeedbackFor = (missionId: string): MissionFeedback | undefined =>
   missionFeedbackByWorkspace()[missionId];
@@ -239,10 +286,7 @@ const clearMissionFeedback = (missionId: string): void => {
   });
 };
 
-const setMissionFeedback = (
-  missionId: string,
-  feedback: MissionFeedback | null
-): void => {
+const setMissionFeedback = (missionId: string, feedback: MissionFeedback | null): void => {
   flush(() => {
     setMissionFeedbackByWorkspace((prev) => {
       const next = { ...prev };
@@ -260,33 +304,45 @@ const setMissionFeedback = (
  * Merges one server Mission row into the store: advancing phases keeps the
  * same id, and an archived row moves from Missions to the archived list.
  */
-const applyMissionRow = (row: WorkspaceRowDto): void => {
+const applyMissionRow = (row: WorkspaceRowDto, options?: { readonly activate?: boolean }): void => {
+  if (row.kind === "plan") {
+    if (row.pendingApproval === null) {
+      clearProposalBaseBranch(row.id);
+    }
+    flush(() => {
+      updateActiveProjectWorkspaces((workspaces) => ({
+        ...workspaces,
+        planApproval: row.pendingApproval,
+      }));
+    });
+    return;
+  }
   const mission = toMission(row);
   const archived = row.status === "archived";
   flush(() => {
     updateActiveProjectWorkspaces((workspaces) => {
       const kept = workspaces.missions.filter((m) => m.id !== mission.id);
-      const keptArchived = workspaces.archived.filter(
-        (m) => m.id !== mission.id
-      );
+      const keptArchived = workspaces.archived.filter((m) => m.id !== mission.id);
       const activeWasMission = workspaces.activeWorkspaceId === mission.id;
+      const nextActive = archived
+        ? activeWasMission
+          ? workspaces.planWorkspaceId
+          : workspaces.activeWorkspaceId
+        : options?.activate === true
+          ? mission.id
+          : workspaces.activeWorkspaceId;
       return {
         ...workspaces,
-        activeWorkspaceId:
-          archived && activeWasMission
-            ? workspaces.planWorkspaceId
-            : workspaces.activeWorkspaceId,
+        activeWorkspaceId: nextActive,
         archived: archived ? [...keptArchived, mission] : keptArchived,
         missions: archived ? kept : [...kept, mission],
+        ...(options?.activate === true ? { planApproval: null } : {}),
       };
     });
   });
 };
 
-const setMissionActionPending = (
-  missionId: string,
-  route: MissionActionRoute | null
-): void => {
+const setMissionActionPending = (missionId: string, route: MissionActionRoute | null): void => {
   flush(() => {
     setPendingMissionAction((prev) => ({ ...prev, [missionId]: route }));
   });
@@ -299,14 +355,28 @@ const setMissionActionPending = (
  */
 const performMissionAction = async (
   missionId: string,
-  route: MissionActionRoute
+  route: MissionActionRoute,
+  options?: {
+    readonly activateCreatedMission?: boolean;
+    readonly baseBranch?: string | undefined;
+    readonly mode?: BuildExecutionMode | undefined;
+  },
 ): Promise<void> => {
   clearMissionFeedback(missionId);
   setMissionActionPending(missionId, route);
   try {
-    const result = await runMissionAction(missionId, route);
+    const result = await runMissionAction(missionId, route, {
+      ...(options?.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
+      mode: options?.mode,
+    });
     if (result.mission !== null) {
-      applyMissionRow(result.mission);
+      if (route === "approve-mission" || route === "dismiss-mission") {
+        clearProposalBaseBranch(missionId);
+      }
+      applyMissionRow(
+        result.mission,
+        options?.activateCreatedMission === true ? { activate: true } : {},
+      );
     }
     if (result.conflict !== null) {
       setMissionFeedback(missionId, {
@@ -323,14 +393,32 @@ const performMissionAction = async (
   }
 };
 
-const approveMissionBuild = (missionId: string): Promise<void> =>
-  performMissionAction(missionId, "approve-build");
+const approveMissionCreation = (planId: string, baseBranch?: string): Promise<void> => {
+  const selectedBranch = baseBranch ?? proposalBaseBranches()[planId];
+  return performMissionAction(planId, "approve-mission", {
+    activateCreatedMission: true,
+    baseBranch: selectedBranch,
+  });
+};
+
+const dismissMissionCreation = (planId: string): Promise<void> =>
+  performMissionAction(planId, "dismiss-mission");
+
+const approveMissionBuild = (missionId: string, mode?: BuildExecutionMode): Promise<void> =>
+  performMissionAction(missionId, "approve-build", { mode });
 
 const completeMissionMerge = (missionId: string): Promise<void> =>
   performMissionAction(missionId, "complete-merge");
 
 const markMissionDone = (missionId: string): Promise<void> =>
   performMissionAction(missionId, "mark-done");
+
+/**
+ * Creates (or re-focuses) the project's Onboarding Mission from the Plan
+ * workspace and switches the active workspace into it.
+ */
+const startOnboardingMission = (planId: string): Promise<void> =>
+  performMissionAction(planId, "start-onboarding", { activateCreatedMission: true });
 
 const archiveMissionOnServer = (missionId: string): Promise<void> =>
   performMissionAction(missionId, "archive");
@@ -340,6 +428,8 @@ const resetWorkspaces = (): void => {
     setWorkspacesByProject({});
     setMissionFeedbackByWorkspace({});
     setPendingMissionAction({});
+    setOrchestrationByWorkspace({});
+    setProposalBaseBranches({});
   });
 };
 
@@ -383,18 +473,26 @@ export {
   addMission,
   applyMissionRow,
   approveMissionBuild,
+  approveMissionCreation,
   archivedMissions,
   archiveMission,
   archiveMissionOnServer,
   clearMissionFeedback,
   completeMissionMerge,
+  dismissMissionCreation,
   hydrateActiveWorkspaces,
   isMissionActionPending,
   markMissionDone,
   missionFeedbackFor,
   missions,
+  orchestrationForMission,
+  planApproval,
   planWorkspaceId,
+  proposalBaseBranchFor,
   resetWorkspaces,
   setActiveWorkspaceId,
+  setMissionOrchestrationSnapshot,
   setProjectWorkspaces,
+  setProposalBaseBranch,
+  startOnboardingMission,
 };
