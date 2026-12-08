@@ -6,7 +6,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vite-plus/test";
 
 import { openDb, type OpenedDb } from "../../db/db.ts";
-import { contractFilesOf, OrchestrationStore } from "../orchestration-store.ts";
+import {
+  contractFilesOf,
+  OrchestrationStore,
+  todosOfTask,
+} from "../orchestration-store.ts";
+import type { TaskTodoItemDto } from "../../protocol.ts";
 
 /** The seven Phase 2 tables migration 14 must create. */
 const ORCHESTRATION_TABLES = [
@@ -188,6 +193,92 @@ describe("migration 15", () => {
       for (const column of nullable) {
         expect(column.notnull).toBe(0);
       }
+    });
+  });
+});
+
+describe("migration 16", () => {
+  it("adds the todos_json column with an empty-list default", () => {
+    withDb(({ opened }) => {
+      const columns = opened.sqlite
+        .prepare("PRAGMA table_info(orchestration_tasks)")
+        .all() as { dflt_value: string | null; name: string; notnull: number }[];
+      const todos = columns.find((column) => column.name === "todos_json");
+      expect(todos).toBeDefined();
+      expect(todos?.notnull).toBe(1);
+      expect(todos?.dflt_value).toBe("'[]'");
+    });
+  });
+});
+
+describe("OrchestrationStore task todos", () => {
+  it("seeds every authored Todo as pending and keeps them in order", () => {
+    withDb(({ opened, store }) => {
+      const missionWorkspaceId = seedMission(opened.sqlite);
+      const { run } = store.createRunWithGraph({
+        missionWorkspaceId,
+        mode: "dag",
+        tasks: [
+          {
+            description: "Build the API",
+            key: "api",
+            role: "worker",
+            title: "API",
+            todos: ["  read the schema  ", "", "write the handler"],
+          },
+          { description: "Build the UI", key: "ui", role: "worker", title: "UI" },
+        ],
+      });
+
+      const tasks = store.getRunSnapshot(run.id)?.tasks ?? [];
+      const api = tasks.find((task) => task.key === "api");
+      expect(api === undefined ? [] : todosOfTask(api)).toStrictEqual([
+        { content: "read the schema", status: "pending" },
+        { content: "write the handler", status: "pending" },
+      ]);
+      const ui = tasks.find((task) => task.key === "ui");
+      expect(ui === undefined ? null : todosOfTask(ui)).toStrictEqual([]);
+      expect(ui?.todosJson).toBe("[]");
+    });
+  });
+
+  it("replaces the checklist and reads it back after a reopen", () => {
+    withDb(({ opened, store }) => {
+      const missionWorkspaceId = seedMission(opened.sqlite);
+      const { run, taskIds } = store.createRunWithGraph({
+        missionWorkspaceId,
+        mode: "dag",
+        tasks: [
+          {
+            description: "Build the API",
+            key: "api",
+            role: "worker",
+            title: "API",
+            todos: ["read the schema"],
+          },
+        ],
+      });
+      const taskId = taskIds.get("api") ?? "";
+      const next: readonly TaskTodoItemDto[] = [
+        { content: "read the schema", status: "completed" },
+        { content: "write the handler", status: "in_progress" },
+      ];
+
+      expect(store.updateTaskTodos(taskId, next)).toStrictEqual(next);
+      const stored = store.getRunSnapshot(run.id)?.tasks[0];
+      if (stored === undefined) {
+        throw new Error("the api task vanished from its run");
+      }
+      expect(todosOfTask(stored)).toStrictEqual(next);
+      // The mutation bumps updated_at so the Orchestrator can order refreshes.
+      expect(stored.updatedAt >= stored.createdAt).toBe(true);
+
+      // Garbage in the column reads as an empty checklist, never a throw.
+      opened.sqlite
+        .prepare("UPDATE orchestration_tasks SET todos_json = ? WHERE id = ?")
+        .run("{not json", taskId);
+      const corrupted = store.getRunSnapshot(run.id)?.tasks[0];
+      expect(corrupted === undefined ? null : todosOfTask(corrupted)).toStrictEqual([]);
     });
   });
 });

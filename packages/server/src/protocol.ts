@@ -503,6 +503,15 @@ export type OrchestratorNodeStatus = "waiting" | "active" | "done" | "failed" | 
 export type OrchestratorNodeHealth = "healthy" | "asking" | "struggling";
 export type OrchestratorEdgeState = "waiting" | "active" | "active-amber" | "steering" | "done";
 
+/** Progress of one ordered Work Slice **Todo** step. */
+export type TaskTodoStatus = "pending" | "in_progress" | "completed";
+
+/** One **Todo** of a Work Slice, as persisted and rendered on its node. */
+export interface TaskTodoItemDto {
+  readonly content: string;
+  readonly status: TaskTodoStatus;
+}
+
 export interface OrchestratorNodeDto {
   readonly id: string;
   readonly role: OrchestratorNodeRole;
@@ -516,6 +525,8 @@ export interface OrchestratorNodeDto {
   readonly health?: OrchestratorNodeHealth;
   readonly attemptNumber?: number;
   readonly lastAlert?: string;
+  /** Ordered **Todos** of this Work Slice; omitted when the slice has none. */
+  readonly todos?: readonly TaskTodoItemDto[];
 }
 
 export interface OrchestratorEdgeDto {

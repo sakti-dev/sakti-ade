@@ -32,4 +32,12 @@ export const makeWorkerHandlers = (
         workspaceId,
       });
     }),
+  update_todos: (input) =>
+    Effect.gen(function* updateTodos() {
+      const workspaceId = yield* getWorkspaceId;
+      return yield* executor.updateTodos(workspaceId, {
+        todos: input.todos,
+        workspaceId,
+      });
+    }),
 });

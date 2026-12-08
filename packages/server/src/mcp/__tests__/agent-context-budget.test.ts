@@ -191,6 +191,7 @@ describe("agent context budget", () => {
         "tool_call",
         "tool_search",
         "transition_mission",
+        "update_todos",
       ]),
     );
     // Compaction never inflates a declaration, or the snapshot is meaningless.

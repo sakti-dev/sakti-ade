@@ -17,6 +17,8 @@ export interface TaskSpecInput {
   readonly outputSchemaJson?: string | null;
   readonly maxRetries?: number;
   readonly harnessId?: string | null;
+  /** Ordered **Todo** steps the worker checklist starts from. */
+  readonly todos?: readonly string[];
 }
 
 export interface TaskEdgeInput {
@@ -39,6 +41,7 @@ export interface NormalizedTaskSpec {
   readonly outputSchemaJson: string | null;
   readonly maxRetries: number;
   readonly harnessId: string | null;
+  readonly todos: readonly string[];
 }
 
 export interface NormalizedTaskEdge {
@@ -92,6 +95,22 @@ const normalizeOwnedPaths = (paths: readonly string[] | undefined): readonly str
   return normalized;
 };
 
+/** Trimmed, non-empty **Todo** steps in authored order. */
+const normalizeTodos = (todos: readonly string[] | undefined): readonly string[] => {
+  if (!todos) {
+    return [];
+  }
+
+  const normalized: string[] = [];
+  for (const todo of todos) {
+    const trimmed = todo.trim();
+    if (trimmed.length > 0) {
+      normalized.push(trimmed);
+    }
+  }
+  return normalized;
+};
+
 const normalizeTask = (task: TaskSpecInput): NormalizedTaskSpec => ({
   description: task.description,
   harnessId: task.harnessId ?? null,
@@ -101,6 +120,7 @@ const normalizeTask = (task: TaskSpecInput): NormalizedTaskSpec => ({
   ownedPaths: normalizeOwnedPaths(task.ownedPaths),
   role: task.role ?? DEFAULT_ROLE,
   title: task.title.trim(),
+  todos: normalizeTodos(task.todos),
 });
 
 const isNestedPath = (prefix: string, path: string): boolean =>

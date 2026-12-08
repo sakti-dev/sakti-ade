@@ -13,6 +13,7 @@ import {
   orchestrationTaskEdges,
   orchestrationTasks,
 } from "../db/schema.ts";
+import type { TaskTodoItemDto } from "../protocol.ts";
 
 /**
  * SQLite-backed Phase 2 orchestration state: runs, task DAGs, worker attempts,
@@ -60,6 +61,10 @@ const SNAPSHOT_MESSAGE_LIMIT = 50;
 
 const nowIso = (): string => new Date().toISOString();
 
+/** Narrows one stored **Todo** status to the three the protocol declares. */
+const isTodoStatus = (value: unknown): value is TaskTodoItemDto["status"] =>
+  value === "pending" || value === "in_progress" || value === "completed";
+
 const transaction = <T>(sqlite: DatabaseSync, fn: () => T): T => {
   sqlite.exec("BEGIN");
   try {
@@ -91,6 +96,47 @@ export const contractFilesOf = (run: OrchestrationRunRow): readonly string[] => 
   }
 };
 
+/**
+ * The ordered **Todos** a task carries, decoded from `todosJson`; `[]` when the
+ * slice was authored without a checklist or the stored JSON is unreadable.
+ */
+export const todosOfTask = (task: OrchestrationTaskRow): readonly TaskTodoItemDto[] => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(task.todosJson);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  const todos: TaskTodoItemDto[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null) {
+      continue;
+    }
+    const { content, status } = entry as Record<string, unknown>;
+    if (typeof content !== "string" || !isTodoStatus(status)) {
+      continue;
+    }
+    todos.push({ content, status });
+  }
+  return todos;
+};
+
+/** Encodes a task's **Todos** for `orchestration_tasks.todos_json`. */
+export const encodeTodos = (todos: readonly TaskTodoItemDto[]): string =>
+  JSON.stringify(todos.map((todo) => ({ content: todo.content, status: todo.status })));
+
+/** Seeds a fresh checklist from the authored **Todo** strings, all `pending`. */
+export const seedTodosJson = (todos: readonly string[] | undefined): string =>
+  encodeTodos(
+    (todos ?? [])
+      .map((todo) => todo.trim())
+      .filter((todo) => todo.length > 0)
+      .map((content) => ({ content, status: "pending" as const })),
+  );
+
 /** One node of the graph a caller wants persisted. */
 export interface OrchestrationTaskInput {
   readonly key: string;
@@ -99,6 +145,8 @@ export interface OrchestrationTaskInput {
   readonly role: OrchestrationTaskRole;
   /** Repo-relative paths this task owns; overlapping sets are a spec error. */
   readonly ownedPaths?: readonly string[];
+  /** Ordered **Todo** steps the worker checklist is seeded from. */
+  readonly todos?: readonly string[];
   readonly outputSchemaJson?: string | null;
   readonly maxRetries?: number;
   readonly harnessId?: string | null;
@@ -273,6 +321,7 @@ export class OrchestrationStore {
             runId: run.id,
             status: isRoot ? "ready" : "pending",
             title: task.title,
+            todosJson: seedTodosJson(task.todos),
             updatedAt: createdAt,
           })
           .run();
@@ -552,6 +601,26 @@ export class OrchestrationStore {
         }
       }
       return { artifact, promotedTaskIds, task: completedTask };
+    });
+  }
+
+  /**
+   * Replaces one task's **Todos** with the worker's latest checklist. Returns
+   * the persisted list so the caller can broadcast exactly what SQLite holds.
+   */
+  updateTaskTodos(taskId: string, todos: readonly TaskTodoItemDto[]): readonly TaskTodoItemDto[] {
+    return transaction(this.sqlite, (): readonly TaskTodoItemDto[] => {
+      const task = this.requireTask(taskId);
+      const next: readonly TaskTodoItemDto[] = todos.map((todo) => ({
+        content: todo.content,
+        status: todo.status,
+      }));
+      this.db
+        .update(orchestrationTasks)
+        .set({ todosJson: encodeTodos(next), updatedAt: nowIso() })
+        .where(eq(orchestrationTasks.id, task.id))
+        .run();
+      return next;
     });
   }
 

@@ -49,7 +49,7 @@ const PROXY_DESCRIPTION_LIMITS = [160, 80] as const;
 export const CORE_TOOLS: Readonly<Record<McpWorkspaceKind, readonly string[]>> = {
   mission: ["transition_mission", "message_worker", "manage_task"],
   plan: ["create_mission", "list_missions", "get_mission"],
-  worker: ["message_leader", "complete_task"],
+  worker: ["message_leader", "complete_task", "update_todos"],
 };
 
 /** `"deferred"` listing for a role: its core tools plus `tool_search`. */

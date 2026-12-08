@@ -452,6 +452,10 @@ const makeExecutor = (): {
       record("transitionMission", { input, workspaceId });
       return Effect.succeed(row);
     },
+    updateTodos: (workspaceId, input) => {
+      record("updateTodos", { input, workspaceId });
+      return Effect.succeed(input.todos);
+    },
   };
   return { calls, executor };
 };

@@ -11,6 +11,7 @@ import type {
   MessageWorkerInput,
   MissionToolExecutor,
   TransitionMissionInput,
+  UpdateTodosInput,
 } from "../../mission/mission-service.ts";
 import { missionError } from "../../mission/mission-service.ts";
 import type { WorkspaceRowDto } from "../../protocol.ts";
@@ -27,6 +28,7 @@ interface RecordedCalls {
   readonly messageLeader: MessageLeaderInput[];
   readonly messageWorker: MessageWorkerInput[];
   readonly transitionMission: TransitionMissionInput[];
+  readonly updateTodos: UpdateTodosInput[];
 }
 
 interface Harness {
@@ -43,6 +45,7 @@ const makeHarness = (): Harness => {
     messageLeader: [],
     messageWorker: [],
     transitionMission: [],
+    updateTodos: [],
   };
   const executor: MissionToolExecutor = {
     completeTask: (_workspaceId, input) => {
@@ -70,6 +73,10 @@ const makeHarness = (): Harness => {
     transitionMission: (_workspaceId, input) => {
       calls.transitionMission.push(input);
       return Effect.succeed({} as WorkspaceRowDto);
+    },
+    updateTodos: (_workspaceId, input) => {
+      calls.updateTodos.push(input);
+      return Effect.succeed(input.todos);
     },
   };
   return { calls, executor };
@@ -145,12 +152,13 @@ describe("role-scoped tool catalogs", () => {
     ]);
   });
 
-  it("gives a worker workspace the leader-report and completion tools", () => {
+  it("gives a worker workspace the leader-report, completion, and Todo tools", () => {
     expect(toolsForKind("worker")).toBe(WORKER_TOOLS);
-    expect(WORKER_TOOLS).toHaveLength(2);
+    expect(WORKER_TOOLS).toHaveLength(3);
     expect(toolsForKind("worker").map((tool) => tool.name)).toStrictEqual([
       "message_leader",
       "complete_task",
+      "update_todos",
     ]);
   });
 
@@ -180,6 +188,7 @@ describe("role-scoped tool catalogs", () => {
       "ownedPaths",
       "role",
       "title",
+      "todos",
     ]);
 
     const edges = properties.edges as {

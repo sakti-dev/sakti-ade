@@ -513,6 +513,7 @@ const MISSION_DECLARATIONS = {
 const WORKER_DECLARATIONS = {
   complete_task: writesWorker(),
   message_leader: writesWorker(),
+  update_todos: writesWorker(),
 } as const;
 
 /**

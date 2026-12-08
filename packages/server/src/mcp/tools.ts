@@ -45,6 +45,12 @@ const taskSpecProperties: Record<string, unknown> = {
   },
   role: { enum: ["contract", "worker", "wire", "verify"], type: "string" },
   title: { description: "Short task title shown in the DAG.", type: "string" },
+  todos: {
+    description:
+      "Ordered Todo steps the worker's checklist starts from, rendered into its prompt and tracked with `update_todos`.",
+    items: { type: "string" },
+    type: "array",
+  },
 };
 
 /** One `TaskEdgeInput` (`fromKey` must finish before `toKey` starts). */
@@ -238,6 +244,35 @@ const completeTaskTool: McpToolDefinition = {
   name: "complete_task",
 };
 
+const updateTodosTool: McpToolDefinition = {
+  description:
+    "Replace this Work Slice's ordered Todos checklist. Mark each step `pending`, `in_progress` (one at a time), or `completed` so the Orchestrator shows live progress; unfinished Todos never block `complete_task`.",
+  inputSchema: {
+    additionalProperties: false,
+    properties: {
+      todos: {
+        description: "The full checklist after this update; it replaces the previous list.",
+        items: {
+          additionalProperties: false,
+          properties: {
+            content: {
+              description: "One concrete step of this slice, in the order it should run.",
+              type: "string",
+            },
+            status: { enum: ["pending", "in_progress", "completed"], type: "string" },
+          },
+          required: ["content", "status"],
+          type: "object",
+        },
+        type: "array",
+      },
+    },
+    required: ["todos"],
+    type: "object",
+  },
+  name: "update_todos",
+};
+
 export const PLAN_TOOLS: readonly McpToolDefinition[] = [
   createMissionTool,
   listMissionsTool,
@@ -250,7 +285,11 @@ export const MISSION_TOOLS: readonly McpToolDefinition[] = [
   manageTaskTool,
 ];
 
-export const WORKER_TOOLS: readonly McpToolDefinition[] = [messageLeaderTool, completeTaskTool];
+export const WORKER_TOOLS: readonly McpToolDefinition[] = [
+  messageLeaderTool,
+  completeTaskTool,
+  updateTodosTool,
+];
 
 /** Strict role scoping: Plan delegates, Mission orchestrates, worker reports. */
 export const toolsForKind = (kind: McpWorkspaceKind): readonly McpToolDefinition[] => {

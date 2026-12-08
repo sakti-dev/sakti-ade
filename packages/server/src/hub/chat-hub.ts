@@ -4690,6 +4690,20 @@ export class ChatHub extends Context.Service<
               });
             }),
           transitionMission,
+          updateTodos: (workerWorkspaceId, input) =>
+            Effect.gen(function* updateTodos() {
+              const worker = yield* requireWorkspaceRow(workerWorkspaceId);
+              if (worker.kind !== "worker") {
+                return yield* missionError(
+                  "wrong_workspace_kind",
+                  "update_todos is only available to a worker workspace",
+                );
+              }
+              return yield* scheduler.updateWorkerTodos({
+                todos: input.todos,
+                workerWorkspaceId,
+              });
+            }),
         };
 
         const settings = createSettingsSurface({

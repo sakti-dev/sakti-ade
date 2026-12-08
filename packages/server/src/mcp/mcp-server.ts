@@ -8,6 +8,7 @@ import type {
   TaskRole,
   TaskSpecInput,
 } from "../orchestration/dag-graph.ts";
+import type { TaskTodoItemDto } from "../protocol.ts";
 import { findTool, toolsForKind } from "./tools.ts";
 
 /**
@@ -97,15 +98,17 @@ const isTaskRole = (value: unknown): value is TaskRole =>
 const isTaskEdgeKind = (value: unknown): value is TaskEdgeKind =>
   value === "depends_on" || value === "contract_data";
 
-const parseOwnedPaths = (
+/** Decodes one list of non-empty strings, e.g. `ownedPaths` or `todos`. */
+const parseStringList = (
   value: unknown,
   path: string,
+  expectation: string,
 ): ParseResult<readonly string[] | undefined> => {
   if (value === undefined) {
     return { ok: true, value: undefined };
   }
   if (!Array.isArray(value)) {
-    return { message: `${path} must be an array of repo-relative paths`, ok: false };
+    return { message: `${path} must be an array of ${expectation}`, ok: false };
   }
   const paths: string[] = [];
   for (const [index, entry] of value.entries()) {
@@ -118,6 +121,42 @@ const parseOwnedPaths = (
   return { ok: true, value: paths };
 };
 
+const isTaskTodoStatus = (value: unknown): value is TaskTodoItemDto["status"] =>
+  value === "pending" || value === "in_progress" || value === "completed";
+
+/** Decodes one `update_todos` / `TaskSpec.todos` list of `{ content, status }`. */
+const parseTodoItems = (
+  value: unknown,
+  path: string,
+): ParseResult<readonly TaskTodoItemDto[] | undefined> => {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!Array.isArray(value)) {
+    return { message: `${path} must be an array of { content, status } objects`, ok: false };
+  }
+  const todos: TaskTodoItemDto[] = [];
+  for (const [index, entry] of value.entries()) {
+    const entryPath = `${path}[${index}]`;
+    if (!isRecord(entry)) {
+      return { message: `${entryPath} must be an object`, ok: false };
+    }
+    const content = optionalString(entry.content);
+    if (content === undefined) {
+      return { message: `${entryPath}.content must be a non-empty string`, ok: false };
+    }
+    const { status } = entry;
+    if (!isTaskTodoStatus(status)) {
+      return {
+        message: `${entryPath}.status must be "pending" | "in_progress" | "completed"`,
+        ok: false,
+      };
+    }
+    todos.push({ content, status });
+  }
+  return { ok: true, value: todos };
+};
+
 const parseNullableString = (
   value: unknown,
   path: string,
@@ -127,6 +166,17 @@ const parseNullableString = (
   }
   if (typeof value !== "string") {
     return { message: `${path} must be a string`, ok: false };
+  }
+  return { ok: true, value };
+};
+
+/** Decodes an optional `maxRetries`, rejecting fractional or negative counts. */
+const parseMaxRetries = (value: unknown, path: string): ParseResult<number | undefined> => {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    return { message: `${path} must be a non-negative integer`, ok: false };
   }
   return { ok: true, value };
 };
@@ -156,17 +206,23 @@ const parseTaskSpec = (value: unknown, path: string): ParseResult<TaskSpecInput>
     };
   }
 
-  const ownedPaths = parseOwnedPaths(value.ownedPaths, `${path}.ownedPaths`);
+  const ownedPaths = parseStringList(
+    value.ownedPaths,
+    `${path}.ownedPaths`,
+    "repo-relative paths",
+  );
   if (!ownedPaths.ok) {
     return ownedPaths;
   }
 
-  const { maxRetries } = value;
-  if (
-    maxRetries !== undefined &&
-    (typeof maxRetries !== "number" || !Number.isInteger(maxRetries) || maxRetries < 0)
-  ) {
-    return { message: `${path}.maxRetries must be a non-negative integer`, ok: false };
+  const todos = parseStringList(value.todos, `${path}.todos`, "Todo strings");
+  if (!todos.ok) {
+    return todos;
+  }
+
+  const maxRetries = parseMaxRetries(value.maxRetries, `${path}.maxRetries`);
+  if (!maxRetries.ok) {
+    return maxRetries;
   }
 
   const outputSchemaJson = parseNullableString(
@@ -188,12 +244,13 @@ const parseTaskSpec = (value: unknown, path: string): ParseResult<TaskSpecInput>
       key,
       title,
       ...(harnessId.value === undefined ? {} : { harnessId: harnessId.value }),
-      ...(maxRetries === undefined ? {} : { maxRetries }),
+      ...(maxRetries.value === undefined ? {} : { maxRetries: maxRetries.value }),
       ...(outputSchemaJson.value === undefined
         ? {}
         : { outputSchemaJson: outputSchemaJson.value }),
       ...(ownedPaths.value === undefined ? {} : { ownedPaths: ownedPaths.value }),
       ...(role === undefined ? {} : { role }),
+      ...(todos.value === undefined ? {} : { todos: todos.value }),
     },
   };
 };
@@ -252,8 +309,7 @@ const parseTaskEdges = (
   return { ok: true, value: edges };
 };
 
-const parseOutputJson = (
-  value: unknown,
+const parseOutputJson = (  value: unknown,
   path: string,
 ): ParseResult<Record<string, unknown> | undefined> => {
   if (value === undefined) {
@@ -458,6 +514,22 @@ const callTool = (input: {
           summary,
           workspaceId: input.workspaceId,
           ...(outputJson.value === undefined ? {} : { outputJson: outputJson.value }),
+        }),
+        (result) => toolResult(input.id, result),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
+    }
+    case "update_todos": {
+      const todos = parseTodoItems(input.args.todos, "update_todos.todos");
+      if (!todos.ok) {
+        return Effect.succeed(invalidParams(input.id, todos.message));
+      }
+      if (todos.value === undefined) {
+        return Effect.succeed(invalidParams(input.id, "update_todos requires todos"));
+      }
+      return Effect.map(
+        input.executor.updateTodos(input.workspaceId, {
+          todos: todos.value,
+          workspaceId: input.workspaceId,
         }),
         (result) => toolResult(input.id, result),
       ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));

@@ -52,6 +52,12 @@ const TaskSpec = Schema.Struct({
   title: Schema.String.pipe(
     Schema.annotate({ description: "Short task title shown in the DAG." })
   ),
+  todos: Schema.optional(Schema.Array(Schema.String)).pipe(
+    Schema.annotate({
+      description:
+        "Ordered Todo steps the worker's checklist starts from, rendered into its prompt and tracked with `update_todos`.",
+    })
+  ),
 });
 
 /** One `TaskEdgeInput` (`fromKey` must finish before `toKey` starts). */

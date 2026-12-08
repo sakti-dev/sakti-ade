@@ -314,6 +314,7 @@ describe("DAG spec validation", () => {
       runId: "r1",
       status: "running",
       title: "A",
+      todosJson: "[]",
       updatedAt: new Date().toISOString(),
     };
     expect(validateTaskOutput(task, undefined)).toContain("requires outputJson");
@@ -959,6 +960,159 @@ describe("DagScheduler contract freeze context", () => {
       expect(fs.existsSync(path.join(attempt?.worktreePath ?? "", CONTRACT_FILE))).toBe(false);
       // The prompt still points at the freeze, because the file list is metadata.
       expect(sandbox.calls.started[0]?.prompt).toContain(`\`${CONTRACT_FILE}\``);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("DagScheduler work slice todos", () => {
+  const SLICE: readonly TaskSpecInput[] = [
+    {
+      description: "Create alpha.ts",
+      key: "a",
+      ownedPaths: ["alpha.ts"],
+      title: "Alpha",
+      todos: ["read the schema", "write the handler"],
+    },
+  ];
+
+  it("renders the authored Todos in the worker prompt with update_todos guidance", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-todos-prompt-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: SLICE,
+        }),
+      );
+
+      expect(sandbox.calls.started).toHaveLength(1);
+      const prompt = sandbox.calls.started[0]?.prompt ?? "";
+      expect(prompt).toContain("## Todos");
+      expect(prompt).toContain("1. [ ] read the schema");
+      expect(prompt).toContain("2. [ ] write the handler");
+      expect(prompt).toContain("update_todos({ todos })");
+      expect(prompt).toContain("Unfinished");
+
+      // A slice authored without a checklist renders no Todo section at all.
+      const plain = makeDagSandbox("sakti-dag-todos-plain-");
+      try {
+        await run(
+          plain.scheduler.startDagRun({
+            missionId: plain.context.missionId,
+            mode: "dag",
+            tasks: [
+              {
+                description: "Create beta.ts",
+                key: "b",
+                ownedPaths: ["beta.ts"],
+                title: "Beta",
+              },
+            ],
+          }),
+        );
+        expect(plain.calls.started[0]?.prompt ?? "").not.toContain("## Todos");
+      } finally {
+        plain.dispose();
+      }
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("persists updateWorkerTodos, broadcasts once, and projects it on the node", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-todos-live-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: SLICE,
+        }),
+      );
+      const workerWorkspaceId = workerWorkspaceIdOf(sandbox, "a");
+      const broadcastsBefore = sandbox.calls.broadcasts.length;
+
+      const todos = [
+        { content: "read the schema", status: "completed" as const },
+        { content: "write the handler", status: "in_progress" as const },
+      ];
+      const persisted = await run(
+        sandbox.scheduler.updateWorkerTodos({ todos, workerWorkspaceId }),
+      );
+      expect(persisted).toStrictEqual(todos);
+      expect(sandbox.calls.broadcasts.length).toBe(broadcastsBefore + 1);
+      expect(sandbox.calls.broadcasts.at(-1)).toBe(sandbox.context.missionId);
+
+      const projection = buildDbOrchestrationSnapshot(
+        sandbox.snapshot() as OrchestrationRunSnapshot,
+        {
+          approval: null,
+          branch: sandbox.context.missionBranch,
+          goal: "Ship the Todos",
+          id: sandbox.context.missionId,
+          phase: "build",
+          reviewRound: 0,
+          specSummary: null,
+          status: "in_progress",
+        },
+      );
+      expect(projection.nodes[0]?.todos).toStrictEqual(todos);
+
+      // A worker that cannot be resolved never reaches SQLite.
+      await expect(
+        run(
+          sandbox.scheduler.updateWorkerTodos({
+            todos: [],
+            workerWorkspaceId: "no-such-worker",
+          }),
+        ),
+      ).rejects.toThrow(/no running orchestration attempt/u);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("completes the task even while Todos are still pending", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-todos-complete-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: SLICE,
+        }),
+      );
+      const workerWorkspaceId = workerWorkspaceIdOf(sandbox, "a");
+      await run(
+        sandbox.scheduler.updateWorkerTodos({
+          todos: [
+            { content: "read the schema", status: "completed" },
+            { content: "write the handler", status: "pending" },
+          ],
+          workerWorkspaceId,
+        }),
+      );
+
+      const completed = await writeAndComplete(sandbox, {
+        fileName: "alpha.ts",
+        key: "a",
+        summary: "alpha shipped with one Todo unchecked",
+      });
+      expect(completed.detail).toContain("merged");
+      expect(taskByKey(sandbox, "a").status).toBe("completed");
+
+      const attempt = sandbox.snapshot()?.attempts[0];
+      expect(attempt?.status).toBe("completed");
+      // The checklist survives completion, so the card keeps its final state.
+      const stored = sandbox.snapshot()?.tasks[0];
+      expect(stored?.todosJson).toContain("write the handler");
+      // A finished attempt can no longer update its checklist.
+      await expect(
+        run(sandbox.scheduler.updateWorkerTodos({ todos: [], workerWorkspaceId })),
+      ).rejects.toThrow(/no running orchestration attempt/u);
     } finally {
       sandbox.dispose();
     }

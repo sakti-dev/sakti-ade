@@ -28,6 +28,7 @@ import type {
   OrchestratorNodeHealth,
   OrchestratorNodeRole,
   OrchestratorNodeStatus,
+  TaskTodoItemDto,
 } from "../protocol.ts";
 import { runGit } from "../worktree/git.ts";
 import {
@@ -43,7 +44,7 @@ import type {
   TaskSpecInput,
 } from "./dag-graph.ts";
 import { detectOverlappingOwnedPaths, validateDagGraph } from "./dag-graph.ts";
-import { contractFilesOf } from "./orchestration-store.ts";
+import { contractFilesOf, seedTodosJson, todosOfTask } from "./orchestration-store.ts";
 import type {
   CreatedRunGraph,
   OrchestrationArtifactRow,
@@ -93,6 +94,13 @@ const WATCHDOG_ALERT_RECENT_MS = 120_000;
 
 /** Bounded `outputJson` preview embedded in downstream worker prompts. */
 const OUTPUT_PREVIEW_LIMIT = 400;
+
+/** Checklist marker rendered for each **Todo** status in a worker prompt. */
+const TODO_MARK: Readonly<Record<TaskTodoItemDto["status"], string>> = {
+  completed: "x",
+  in_progress: "~",
+  pending: " ",
+};
 
 /** Attempt statuses that still hold a concurrency slot. */
 const SLOT_HOLDING_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][] = [
@@ -341,6 +349,7 @@ export const buildDbOrchestrationSnapshot = (
   const nodes: OrchestratorNodeDto[] = snapshot.tasks.map((task) => {
     const attempt = latestAttempt.get(task.id);
     const alert = alerts.get(task.id);
+    const todos = todosOfTask(task);
     const health: OrchestratorNodeHealth =
       task.status === "parked" ? "asking" : alert === undefined ? "healthy" : "struggling";
     return {
@@ -358,6 +367,7 @@ export const buildDbOrchestrationSnapshot = (
         status: task.status,
       }),
       title: task.title,
+      ...(todos.length === 0 ? {} : { todos }),
       ...(attempt === undefined ? {} : { workerWorkspaceId: attempt.workerWorkspaceId }),
     };
   });
@@ -464,6 +474,25 @@ Read them before you write code and build against them exactly. Do not redefine 
 `;
 };
 
+/**
+ * `## Todos` section; empty when the slice was authored without a checklist.
+ * The single `in_progress` step tells the worker where to resume after a
+ * restart or a retry.
+ */
+const renderTodos = (todos: readonly TaskTodoItemDto[]): string => {
+  if (todos.length === 0) {
+    return "";
+  }
+  const list = todos
+    .map((todo, index) => `${index + 1}. [${TODO_MARK[todo.status]}] ${todo.content}`)
+    .join("\n");
+  return `
+## Todos
+Work through this checklist in order and keep it current with \`update_todos({ todos })\` — mark exactly one step \`in_progress\` while you work and \`completed\` as it lands.
+${list}
+`;
+};
+
 /** The prompt one worker receives when its attempt starts. */
 export const buildWorkerPrompt = (input: {
   readonly attemptNumber: number;
@@ -479,6 +508,7 @@ export const buildWorkerPrompt = (input: {
   readonly contractFiles?: readonly string[] | undefined;
   readonly contractSummary?: string | null | undefined;
   readonly specFiles?: readonly string[] | undefined;
+  readonly todos?: readonly TaskTodoItemDto[] | undefined;
 }): string => {
   const ownedPaths =
     input.ownedPaths.length === 0
@@ -494,6 +524,7 @@ export const buildWorkerPrompt = (input: {
     contractSummary: (input.contractSummary ?? "").trim(),
     missionBranch: input.missionBranch,
   });
+  const todosSection = renderTodos(input.todos ?? []);
 
   return `# Orchestration task \`${input.taskKey}\` — ${input.taskTitle}
 
@@ -512,7 +543,7 @@ ${ownedPaths}
 
 ## Upstream results you build on
 ${renderUpstream(input.upstream)}
-
+${todosSection}
 ## Before you report
 - Run the typecheck and the tests that cover your slice, and make sure they pass.
 - Commit your work in your worktree.
@@ -522,6 +553,7 @@ ${renderUpstream(input.upstream)}
 - \`message_leader({ kind: "progress", message })\` — post a short progress note without stopping.
 - \`message_leader({ kind: "question", message })\` — ask the leader and stop; your concurrency slot is released until it replies.
 - \`message_leader({ kind: "stuck", message })\` — escalate a blocker you cannot resolve within scope.
+- \`update_todos({ todos })\` — replace your **Todos** list with \`{ content, status }\` items, where \`status\` is \`"pending"\`, \`"in_progress"\`, or \`"completed"\`. Call it as each step starts and lands so the Orchestrator shows live progress; you may refine the steps if the work splits differently. Unfinished **Todos** never block \`complete_task\`.
 - \`complete_task({ summary, outputJson })\` — finish only after your checks pass; the leader merges your branch and unblocks downstream tasks.${schemaSection}`;
 };
 
@@ -883,6 +915,11 @@ export interface DagScheduler {
     readonly kind: "question" | "stuck" | "progress";
     readonly message: string;
   }) => Effect.Effect<DagSchedulerResult, MissionError>;
+  /** Worker → scheduler: replace this attempt's Work Slice **Todos**. */
+  readonly updateWorkerTodos: (input: {
+    readonly workerWorkspaceId: string;
+    readonly todos: readonly TaskTodoItemDto[];
+  }) => Effect.Effect<readonly TaskTodoItemDto[], MissionError>;
   readonly handleMessageWorker: (input: {
     readonly missionId: string;
     readonly taskId: string;
@@ -1387,6 +1424,31 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   };
 
   /**
+   * `update_todos`: replaces this attempt's Work Slice checklist and broadcasts
+   * the Orchestrator snapshot, so the desktop **Work Slice** card tracks the
+   * worker live. Unchecked **Todos** never block `complete_task`.
+   */
+  const updateWorkerTodos = (input: {
+    readonly workerWorkspaceId: string;
+    readonly todos: readonly TaskTodoItemDto[];
+  }): Effect.Effect<readonly TaskTodoItemDto[], MissionError> => {
+    return Effect.gen(function* updateWorkerTodos() {
+      const attempt = activeAttemptForWorker(input.workerWorkspaceId);
+      if (attempt === null) {
+        return yield* missionError(
+          "invalid_input",
+          `no running orchestration attempt for ${input.workerWorkspaceId}`,
+        );
+      }
+      const task = requireTask(attempt.taskId);
+      const run = requireRun(task.runId);
+      const todos = store.updateTaskTodos(task.id, input.todos);
+      yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+      return todos;
+    });
+  };
+
+  /**
    * `message_worker`: `reply` resumes a parked worker with the Leader's answer,
    * `steer` pushes a correction into the running turn without restarting it.
    */
@@ -1716,6 +1778,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           contractFiles: contractFilesOf(run),
           contractSummary: run.contractSummary,
           specFiles: specFilePaths(context, run.missionWorkspaceId),
+          todos: todosOfTask(task),
         }),
         run.missionWorkspaceId,
       );
@@ -2011,6 +2074,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           runId: input.run.id,
           status: upstreamCompleted ? "ready" : "pending",
           title: subtask.title,
+          todosJson: seedTodosJson(subtask.todos),
           updatedAt: createdAt,
         })
         .run();
@@ -2395,5 +2459,6 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     snapshotForMission,
     startDagRun,
     sweepInactivity,
+    updateWorkerTodos,
   };
 };

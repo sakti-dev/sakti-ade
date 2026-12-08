@@ -47,7 +47,31 @@ const CompleteTask = Tool.make("complete_task", {
   success: Schema.Unknown,
 });
 
-export const WorkerToolkit = Toolkit.make(MessageLeader, CompleteTask);
+const UpdateTodos = Tool.make("update_todos", {
+  description:
+    "Replace this Work Slice's ordered Todos checklist. Mark each step `pending`, `in_progress` (one at a time), or `completed` so the Orchestrator shows live progress; unfinished Todos never block `complete_task`.",
+  failure: MissionError,
+  parameters: Schema.Struct({
+    todos: Schema.Array(
+      Schema.Struct({
+        content: Schema.String.pipe(
+          Schema.annotate({
+            description: "One concrete step of this slice, in the order it should run.",
+          })
+        ),
+        status: Schema.Literals(["pending", "in_progress", "completed"]),
+      })
+    ).pipe(
+      Schema.annotate({
+        description:
+          "The full checklist after this update; it replaces the previous list.",
+      })
+    ),
+  }),
+  success: Schema.Unknown,
+});
+
+export const WorkerToolkit = Toolkit.make(MessageLeader, CompleteTask, UpdateTodos);
 
 export type WorkerToolHandlers = Toolkit.HandlersFrom<
   Toolkit.Tools<typeof WorkerToolkit>

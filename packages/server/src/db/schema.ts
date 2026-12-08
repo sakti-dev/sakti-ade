@@ -392,6 +392,8 @@ export const orchestrationTasks = sqliteTable(
       .notNull()
       .default("pending"),
     ownedPathsJson: text("owned_paths_json").notNull().default("[]"),
+    /** Ordered `{ content, status }[]` worker checklist for this Work Slice. */
+    todosJson: text("todos_json").notNull().default("[]"),
     outputSchemaJson: text("output_schema_json"),
     maxRetries: integer("max_retries").notNull().default(2),
     failureCount: integer("failure_count").notNull().default(0),

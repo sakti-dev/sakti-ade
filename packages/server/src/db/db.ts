@@ -547,6 +547,13 @@ const MIGRATIONS: readonly Migration[] = [
       "ALTER TABLE orchestration_runs ADD COLUMN contract_files_json TEXT",
     ],
   },
+  {
+    id: 16,
+    name: "orchestration-task-todos",
+    // The ordered `{ content, status }[]` checklist of every Work Slice, so a
+    // worker's `update_todos` progress survives a restart and a task retry.
+    statements: ["ALTER TABLE orchestration_tasks ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'"],
+  },
 ];
 
 export interface OpenedDb {

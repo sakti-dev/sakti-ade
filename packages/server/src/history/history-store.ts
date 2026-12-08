@@ -638,6 +638,9 @@ const parsePlannedTask = (value: unknown): TaskSpecInput | undefined => {
       : {}),
     ...(typeof record.maxRetries === "number" ? { maxRetries: record.maxRetries } : {}),
     ...(typeof record.harnessId === "string" ? { harnessId: record.harnessId } : {}),
+    ...(Array.isArray(record.todos)
+      ? { todos: record.todos.filter((todo): todo is string => typeof todo === "string") }
+      : {}),
   };
 };
 

@@ -12,6 +12,7 @@ import type {
   MessageWorkerInput,
   MissionToolExecutor,
   TransitionMissionInput,
+  UpdateTodosInput,
 } from "../../mission/mission-service.ts";
 import { MissionError } from "../../mission/mission-service.ts";
 import type { WorkspaceRowDto } from "../../protocol.ts";
@@ -24,7 +25,7 @@ import { WorkerToolkit } from "../toolkits/worker/tools.ts";
 
 /**
  * The three domain toolkits are merged here only so one harness can drive all
- * eight tools through Effect `Schema` validation. Slice 2 registers them with
+ * nine tools through Effect `Schema` validation. Slice 2 registers them with
  * `McpServer` per workspace kind instead.
  */
 const SaktiToolkit = Toolkit.merge(PlanToolkit, MissionToolkit, WorkerToolkit);
@@ -96,6 +97,10 @@ const makeHarness = (overrides: Partial<MissionToolExecutor> = {}): Harness => {
     transitionMission: (workspaceId, input) => {
       record("transitionMission", workspaceId, input);
       return Effect.succeed(MISSION_ROW);
+    },
+    updateTodos: (workspaceId, input) => {
+      record("updateTodos", workspaceId, input);
+      return Effect.succeed(input.todos);
     },
     ...overrides,
   };
@@ -185,7 +190,7 @@ const enumOf = (property: AdvertisedProperty): readonly string[] | undefined =>
   property.anyOf?.find((branch) => branch.enum !== undefined)?.enum;
 
 describe("toolkit schemas", () => {
-  it("advertises the docs contract for all 8 tools", () => {
+  it("advertises the docs contract for all 9 tools", () => {
     const create = PlanToolkit.tools.create_mission;
     const list = PlanToolkit.tools.list_missions;
     const get = PlanToolkit.tools.get_mission;
@@ -194,6 +199,7 @@ describe("toolkit schemas", () => {
     const manageTask = MissionToolkit.tools.manage_task;
     const messageLeader = WorkerToolkit.tools.message_leader;
     const completeTask = WorkerToolkit.tools.complete_task;
+    const updateTodos = WorkerToolkit.tools.update_todos;
 
     expect([
       create.name,
@@ -204,6 +210,7 @@ describe("toolkit schemas", () => {
       manageTask.name,
       messageLeader.name,
       completeTask.name,
+      updateTodos.name,
     ]).toStrictEqual([
       "create_mission",
       "list_missions",
@@ -213,6 +220,7 @@ describe("toolkit schemas", () => {
       "manage_task",
       "message_leader",
       "complete_task",
+      "update_todos",
     ]);
 
     expect(schemaOf(create).required).toStrictEqual(["goal", "name"]);
@@ -273,6 +281,7 @@ describe("toolkit schemas", () => {
         "ownedPaths",
         "role",
         "title",
+        "todos",
       ])
     );
 
@@ -282,6 +291,26 @@ describe("toolkit schemas", () => {
       "contract_data",
     ]);
     expect(edges?.required).toStrictEqual(["fromKey", "toKey"]);
+  });
+
+  it("advertises update_todos and the Work Slice Todo strings", () => {
+    const updateTodos = WorkerToolkit.tools.update_todos;
+    expect(schemaOf(updateTodos).required).toStrictEqual(["todos"]);
+
+    const todoItems = propertyOf(updateTodos, "todos").items;
+    expect(todoItems?.required).toStrictEqual(["content", "status"]);
+    expect(enumOf(todoItems?.properties?.status ?? {})).toStrictEqual([
+      "pending",
+      "in_progress",
+      "completed",
+    ]);
+
+    // A Work Slice carries its ordered Todo strings, not todo objects.
+    const tasks = propertyOf(MissionToolkit.tools.transition_mission, "tasks")
+      .anyOf?.[0]?.items;
+    const sliceTodos = tasks?.properties?.todos?.anyOf?.[0];
+    expect(sliceTodos?.type).toBe("array");
+    expect(sliceTodos?.items).toMatchObject({ type: "string" });
   });
 
   it("keeps tool descriptions on the tool and on every documented parameter", () => {
@@ -343,6 +372,9 @@ describe("toolkit schemas", () => {
       outputJson: "not-an-object",
       summary: "done",
     });
+    const badTodoStatus = await invoke(harness, "update_todos", {
+      todos: [{ content: "ship it", status: "done" }],
+    });
     const missingMissionId = await invoke(harness, "get_mission", {});
 
     for (const outcome of [
@@ -355,6 +387,7 @@ describe("toolkit schemas", () => {
       badMode,
       badKind,
       badOutputJson,
+      badTodoStatus,
       missingMissionId,
     ]) {
       expect(outcome.kind).toBe("invalid");
@@ -564,6 +597,33 @@ describe("toolkit schemas", () => {
       summary: "Done and verified",
       workspaceId: WORKSPACE_ID,
     } satisfies CompleteTaskInput);
+  });
+
+  it("forwards update_todos and keeps the executor's answer", async () => {
+    const harness = makeHarness();
+
+    const outcome = await invoke(harness, "update_todos", {
+      todos: [
+        { content: "read the schema", status: "completed" },
+        { content: "write the handler", status: "in_progress" },
+      ],
+    });
+
+    expect(outcome).toStrictEqual({
+      kind: "success",
+      value: [
+        { content: "read the schema", status: "completed" },
+        { content: "write the handler", status: "in_progress" },
+      ],
+    });
+    expect(harness.calls.map((call) => call.method)).toStrictEqual(["updateTodos"]);
+    expect(harness.calls[0]?.input).toStrictEqual({
+      todos: [
+        { content: "read the schema", status: "completed" },
+        { content: "write the handler", status: "in_progress" },
+      ],
+      workspaceId: WORKSPACE_ID,
+    } satisfies UpdateTodosInput);
   });
 
   it("surfaces an executor MissionError as a declared tool failure", async () => {

@@ -5,6 +5,7 @@ import type { TaskEdgeInput, TaskSpecInput } from "../orchestration/dag-graph.ts
 import type {
   ApproveMissionGateDto,
   MissionWorkflow,
+  TaskTodoItemDto,
   WorkspaceKind,
   WorkspaceRowDto,
 } from "../protocol.ts";
@@ -98,6 +99,12 @@ export interface CompleteTaskInput {
   readonly outputJson?: Record<string, unknown>;
 }
 
+/** `update_todos` tool input: a worker's replacement checklist. */
+export interface UpdateTodosInput {
+  readonly workspaceId: string;
+  readonly todos: readonly TaskTodoItemDto[];
+}
+
 /** `create_mission` tool outcome: stages an Approve Mission gate on Plan. */
 export interface CreateMissionResult {
   readonly status: "awaiting_approval";
@@ -146,6 +153,11 @@ export interface MissionToolExecutor {
     workspaceId: string,
     input: CompleteTaskInput,
   ) => Effect.Effect<unknown, MissionError>;
+  /** Worker → Mission: replace this Work Slice's ordered **Todos**. */
+  readonly updateTodos: (
+    workspaceId: string,
+    input: UpdateTodosInput,
+  ) => Effect.Effect<readonly TaskTodoItemDto[], MissionError>;
 }
 
 /** One Mission action result: the row plus any structured merge conflict. */

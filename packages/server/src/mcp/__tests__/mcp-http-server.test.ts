@@ -20,6 +20,7 @@ import type {
   MessageWorkerInput,
   MissionToolExecutor,
   TransitionMissionInput,
+  UpdateTodosInput,
 } from "../../mission/mission-service.ts";
 import type { WorkspaceRowDto } from "../../protocol.ts";
 import {
@@ -105,6 +106,7 @@ interface Calls {
   messageLeader: MessageLeaderInput[];
   messageWorker: MessageWorkerInput[];
   transitionMission: TransitionMissionInput[];
+  updateTodos: UpdateTodosInput[];
 }
 
 const makeExecutor = (): {
@@ -120,6 +122,7 @@ const makeExecutor = (): {
     messageLeader: [],
     messageWorker: [],
     transitionMission: [],
+    updateTodos: [],
   };
   const executor: MissionToolExecutor = {
     completeTask: (workspaceId, input) => {
@@ -153,6 +156,10 @@ const makeExecutor = (): {
     transitionMission: (workspaceId, input) => {
       calls.transitionMission.push(input);
       return Effect.succeed({ id: workspaceId } as WorkspaceRowDto);
+    },
+    updateTodos: (_workspaceId, input) => {
+      calls.updateTodos.push(input);
+      return Effect.succeed(input.todos);
     },
   };
   return { calls, executor };
@@ -464,7 +471,7 @@ describe("McpServer.layerHttp at /mcp", () => {
       const workerSession = await openSession(harness.url, WORKER_WORKSPACE);
       expect(
         await listTools(harness.url, WORKER_WORKSPACE, workerSession)
-      ).toStrictEqual(["message_leader", "complete_task"]);
+      ).toStrictEqual(["message_leader", "complete_task", "update_todos"]);
 
       const completed = await callTool(harness.url, {
         args: { summary: "Done" },
@@ -475,6 +482,23 @@ describe("McpServer.layerHttp at /mcp", () => {
       expect(completed.error).toBeUndefined();
       expect(harness.calls.completeTask).toStrictEqual([
         { summary: "Done", workspaceId: WORKER_WORKSPACE },
+      ]);
+
+      // The worker's live checklist travels through the same role-scoped call.
+      const todos = [
+        { content: "read the schema", status: "completed" },
+        { content: "write the handler", status: "in_progress" },
+      ];
+      const updated = await callTool(harness.url, {
+        args: { todos },
+        name: "update_todos",
+        sessionId: workerSession,
+        workspaceId: WORKER_WORKSPACE,
+      });
+      expect(updated.error).toBeUndefined();
+      expect(updated.result?.isError).not.toBe(true);
+      expect(harness.calls.updateTodos).toStrictEqual([
+        { todos, workspaceId: WORKER_WORKSPACE },
       ]);
     } finally {
       await harness.stop();

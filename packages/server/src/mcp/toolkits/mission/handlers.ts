@@ -18,6 +18,7 @@ const toTaskSpec = (input: {
   readonly ownedPaths?: readonly string[] | undefined;
   readonly role?: "contract" | "worker" | "wire" | "verify" | undefined;
   readonly title: string;
+  readonly todos?: readonly string[] | undefined;
 }): TaskSpecInput => ({
   description: input.description,
   key: input.key,
@@ -29,6 +30,7 @@ const toTaskSpec = (input: {
     : { outputSchemaJson: input.outputSchemaJson }),
   ...(input.ownedPaths === undefined ? {} : { ownedPaths: input.ownedPaths }),
   ...(input.role === undefined ? {} : { role: input.role }),
+  ...(input.todos === undefined ? {} : { todos: input.todos }),
 });
 
 const toTaskEdge = (input: {

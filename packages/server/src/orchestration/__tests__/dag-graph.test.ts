@@ -63,6 +63,7 @@ describe("validateDagGraph topologies", () => {
           ownedPaths: ["packages/server/src/", "  ", "packages/server/src/db"],
           role: "contract",
           title: "  Spec  ",
+          todos: ["  read the schema  ", "", "   ", "write the migration"],
         },
         task("build"),
       ],
@@ -78,6 +79,7 @@ describe("validateDagGraph topologies", () => {
       ownedPaths: ["packages/server/src", "packages/server/src/db"],
       role: "contract",
       title: "Spec",
+      todos: ["read the schema", "write the migration"],
     });
     expect(dag.tasks[1]).toStrictEqual({
       description: "Do build",
@@ -88,6 +90,7 @@ describe("validateDagGraph topologies", () => {
       ownedPaths: [],
       role: "worker",
       title: "Task build",
+      todos: [],
     });
     expect(dag.edges).toStrictEqual([{ fromKey: "spec", kind: "contract_data", toKey: "build" }]);
   });
