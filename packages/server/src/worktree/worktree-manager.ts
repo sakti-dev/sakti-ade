@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { pruneCodedbIndex } from "../codedb/codedb-index.ts";
 import {
   branchExists,
   hasCleanWorktree,
@@ -349,7 +350,8 @@ export const renameMissionBranch = (input: {
 
 /**
  * Removes a Mission's worktree directory while keeping its `sakti/<slug>`
- * branch ref and SQLite transcript intact.
+ * branch ref and SQLite transcript intact. The worktree's cached `codedb`
+ * index goes with it, unless the path is the project checkout itself.
  */
 export const archiveMissionWorktree = (input: {
   readonly projectRootPath: string;
@@ -367,6 +369,11 @@ export const archiveMissionWorktree = (input: {
   // Prune stale administrative entries either way: a half-removed worktree
   // must not block the next Mission allocation.
   runGit(input.projectRootPath, ["worktree", "prune"]);
+  if (path.resolve(input.worktreePath) !== path.resolve(input.projectRootPath)) {
+    // An archived Mission leaves no index cache behind; the project checkout's
+    // own warm index is shared, never pruned.
+    pruneCodedbIndex(input.worktreePath);
+  }
   if (removed.ok || !pathExists(input.worktreePath)) {
     return { ok: true };
   }
