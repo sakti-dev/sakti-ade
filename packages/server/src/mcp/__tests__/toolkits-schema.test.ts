@@ -7,6 +7,8 @@ import type {
   CompleteTaskInput,
   CreateMissionInput,
   CreateMissionResult,
+  LaunchWorkersInput,
+  LaunchWorkersResult,
   ManageTaskInput,
   MessageLeaderInput,
   MessageWorkerInput,
@@ -77,6 +79,14 @@ const makeHarness = (overrides: Partial<MissionToolExecutor> = {}): Harness => {
     getMission: (workspaceId, missionId) => {
       record("getMission", workspaceId, missionId);
       return Effect.succeed(MISSION_ROW);
+    },
+    launchWorkers: (workspaceId, input) => {
+      record("launchWorkers", workspaceId, input);
+      return Effect.succeed({
+        committed: true,
+        runId: "run-1",
+        taskCount: input.tasks?.length ?? 0,
+      } as LaunchWorkersResult);
     },
     listMissions: (workspaceId) => {
       record("listMissions", workspaceId, undefined);
@@ -195,6 +205,7 @@ describe("toolkit schemas", () => {
     const list = PlanToolkit.tools.list_missions;
     const get = PlanToolkit.tools.get_mission;
     const transition = MissionToolkit.tools.transition_mission;
+    const launchWorkers = MissionToolkit.tools.launch_workers;
     const messageWorker = MissionToolkit.tools.message_worker;
     const manageTask = MissionToolkit.tools.manage_task;
     const messageLeader = WorkerToolkit.tools.message_leader;
@@ -206,6 +217,7 @@ describe("toolkit schemas", () => {
       list.name,
       get.name,
       transition.name,
+      launchWorkers.name,
       messageWorker.name,
       manageTask.name,
       messageLeader.name,
@@ -216,6 +228,7 @@ describe("toolkit schemas", () => {
       "list_missions",
       "get_mission",
       "transition_mission",
+      "launch_workers",
       "message_worker",
       "manage_task",
       "message_leader",
@@ -227,6 +240,7 @@ describe("toolkit schemas", () => {
     expect(schemaOf(list).required).toBeUndefined();
     expect(schemaOf(get).required).toStrictEqual(["missionId"]);
     expect(schemaOf(transition).required).toStrictEqual(["to"]);
+    expect(schemaOf(launchWorkers).required).toStrictEqual(["contractSummary"]);
     expect(schemaOf(messageWorker).required).toStrictEqual([
       "message",
       "taskId",
@@ -507,6 +521,47 @@ describe("toolkit schemas", () => {
       to: "build",
       workflow: "full",
     } satisfies TransitionMissionInput);
+  });
+
+  it("forwards the Contract Freeze to launch_workers", async () => {
+    const harness = makeHarness();
+
+    const outcome = await invoke(harness, "launch_workers", {
+      contractFiles: ["packages/server/src/orchestration/dag-graph.ts"],
+      contractSummary: "Slices share `TaskSpecInput.todos`.",
+      edges: [{ fromKey: "db", kind: "depends_on", toKey: "api" }],
+      tasks: [
+        {
+          description: "Implement the db slice",
+          key: "db",
+          ownedPaths: ["packages/server/src/db"],
+          title: "DB",
+          todos: ["Add the column", "Migrate"],
+        },
+      ],
+    });
+
+    expect(outcome).toStrictEqual({
+      kind: "success",
+      value: { committed: true, runId: "run-1", taskCount: 1 },
+    });
+    expect(harness.calls).toHaveLength(1);
+    expect(harness.calls[0]?.method).toBe("launchWorkers");
+    expect(harness.calls[0]?.workspaceId).toBe(WORKSPACE_ID);
+    expect(harness.calls[0]?.input).toStrictEqual({
+      contractFiles: ["packages/server/src/orchestration/dag-graph.ts"],
+      contractSummary: "Slices share `TaskSpecInput.todos`.",
+      edges: [{ fromKey: "db", kind: "depends_on", toKey: "api" }],
+      tasks: [
+        {
+          description: "Implement the db slice",
+          key: "db",
+          ownedPaths: ["packages/server/src/db"],
+          title: "DB",
+          todos: ["Add the column", "Migrate"],
+        },
+      ],
+    } satisfies LaunchWorkersInput);
   });
 
   it("forwards message_worker and manage_task to the executor", async () => {

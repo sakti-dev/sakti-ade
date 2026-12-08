@@ -35,6 +35,8 @@ import type {
 import {
   buildBuildPrompt,
   buildConflictRecoveryPrompt,
+  buildContractFreezeNudgePrompt,
+  buildContractFreezePrompt,
   buildMissionDirective,
   buildOnboardingPrompt,
   buildPlanDirective,
@@ -64,15 +66,18 @@ import type {
   DagScheduler,
   DagSchedulerCallbacks,
 } from "../orchestration/dag-scheduler.ts";
+import { commitMissionContractChanges } from "../orchestration/branch-integrator.ts";
 import { OrchestrationStore } from "../orchestration/orchestration-store.ts";
 import type { WatchdogToolEvent } from "../orchestration/struggle-watchdog.ts";
 import { branchExists, resolveCurrentBranch } from "../worktree/git.ts";
 import type {
   CreateMissionInput,
   CreateMissionResult,
+  LaunchWorkersResult,
   MissionActionOutcome,
   MissionError,
   MissionToolExecutor,
+  PendingMaxBuildPlan,
   TransitionMissionInput,
 } from "../mission/mission-service.ts";
 import { buildSequentialOrchestrationSnapshot } from "../mission/orchestration-snapshot.ts";
@@ -955,6 +960,10 @@ export class ChatHub extends Context.Service<
         // until that build turn unwinds in `endTurn` instead of killing it
         // mid-HTTP response.
         const pendingReviews = new Set<string>();
+        // Missions in `max` mode whose Leader already got its single **Contract
+        // Freeze** nudge, so a Leader that never calls `launch_workers` cannot
+        // spin `endTurn` into an endless wake-up loop.
+        const maxBuildNudged = new Set<string>();
         // One deferred per in-flight `session/prompt`, keyed by turnId and
         // resolved when that turn's prompt unwinds (success or failure).
         // `unwindingByWorkspace` tracks the per-workspace turnId whose prompt
@@ -2722,6 +2731,42 @@ export class ChatHub extends Context.Service<
          */
         let dagScheduler: DagScheduler | null = null;
 
+        /**
+         * **Contract Freeze** watchdog: a Leader turn that ends without
+         * `launch_workers` leaves a **Max Parallel** Mission parked in `build`
+         * with no orchestration run, so wake it exactly once with the
+         * `launch_workers` contract instead of stalling silently.
+         */
+        const nudgeStalledContractFreeze = (workspaceId: string): Effect.Effect<boolean> =>
+          Effect.gen(function* nudgeStalledContractFreeze() {
+            if (maxBuildNudged.has(workspaceId)) {
+              return false;
+            }
+            const row = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
+            if (
+              row === null ||
+              row.kind !== "mission" ||
+              row.phase !== "build" ||
+              row.status !== "in_progress" ||
+              orchestrationStore.getActiveRun(workspaceId) !== null
+            ) {
+              return false;
+            }
+            const pending = yield* Effect.orDie(historyStore.getPendingMaxBuild(workspaceId));
+            if (pending === null) {
+              return false;
+            }
+            maxBuildNudged.add(workspaceId);
+            const project = yield* Effect.orDie(historyStore.getProjectById(row.projectId));
+            yield* startMissionTurn(
+              workspaceId,
+              buildContractFreezeNudgePrompt(
+                missionPromptContext(row, row.baseBranch ?? project?.defaultBranch ?? "main"),
+              ),
+            );
+            return true;
+          });
+
         const endTurn = (
           workspaceId: string,
           turnId: string,
@@ -2831,6 +2876,11 @@ export class ChatHub extends Context.Service<
             // In Review, or loop the findings back into a build turn.
             if (missionStep === "review") {
               yield* finishReviewTurn(workspaceId, transcript);
+              return;
+            }
+            // Contract Freeze watchdog: the Leader's turn ended without
+            // `launch_workers`, so give it one wake-up before the queue drain.
+            if (yield* nudgeStalledContractFreeze(workspaceId)) {
               return;
             }
             // Auto-drain: the next queued follow-up becomes the next turn.
@@ -4258,7 +4308,12 @@ export class ChatHub extends Context.Service<
             }
             const project = yield* requireProject(row);
             if (mode === "dag" || mode === "max") {
-              return yield* approveDagBuild({ approval, mode, workspaceId });
+              return yield* approveDagBuild({
+                approval,
+                baseBranch: project.defaultBranch ?? "main",
+                mode,
+                workspaceId,
+              });
             }
             const updated = yield* applyMissionUpdate({
               pendingApproval: null,
@@ -4288,12 +4343,13 @@ export class ChatHub extends Context.Service<
         /**
          * Approve to Build in `dag` / `max` mode: re-validates the DAG the
          * specify turn planned (falling back to one worker task seeded from
-         * `specSummary`), opens the build phase, and lets the scheduler spawn
-         * the workers. `max` additionally appends the final `wire-integrate`
-         * task inside `startDagRun`.
+         * `specSummary`). `dag` lets the scheduler spawn the workers
+         * immediately; `max` parks the DAG and runs a **Leader** **Contract
+         * Freeze** turn first, and only `launch_workers` starts the run.
          */
         const approveDagBuild = (input: {
           readonly approval: ApproveBuildGateDto;
+          readonly baseBranch: string;
           readonly mode: "dag" | "max";
           readonly workspaceId: string;
         }): Effect.Effect<MissionActionOutcome, MissionError> =>
@@ -4314,8 +4370,14 @@ export class ChatHub extends Context.Service<
                 `this Mission already has a ${activeRun.mode} orchestration run`,
               );
             }
+            const plan: PendingMaxBuildPlan = {
+              edges: graph.edges,
+              specSummary: input.approval.specSummary,
+              tasks: graph.tasks,
+            };
             const updated = yield* applyMissionUpdate({
               pendingApproval: null,
+              ...(input.mode === "max" ? { pendingMaxBuild: plan } : {}),
               phase: "build",
               specSummary: input.approval.specSummary,
               status: "in_progress",
@@ -4331,6 +4393,23 @@ export class ChatHub extends Context.Service<
             // questions and failures, so it follows the `build` role.
             if (!(yield* overridesProfileFor(input.workspaceId))) {
               yield* applyRoleConfig(input.workspaceId, "build");
+            }
+            if (input.mode === "max") {
+              // Contract First: fanning out now would cut every worker
+              // worktree before the shared contracts exist on the branch.
+              maxBuildNudged.delete(input.workspaceId);
+              yield* startMissionTurn(
+                input.workspaceId,
+                buildContractFreezePrompt({
+                  context: missionPromptContext(
+                    updated,
+                    updated.baseBranch ?? input.baseBranch,
+                  ),
+                  edges: plan.edges,
+                  tasks: plan.tasks,
+                }),
+              );
+              return { mission: updated };
             }
             // A DAG that cannot be persisted reopens the Approve to Build gate
             // instead of stranding the Mission in a build phase with no run.
@@ -4645,6 +4724,65 @@ export class ChatHub extends Context.Service<
               yield* requireWorkspaceRow(workspaceId);
               const row = yield* Effect.orDie(historyStore.getWorkspaceRow(missionId));
               return row !== null && row.kind === "mission" ? row : null;
+            }),
+          launchWorkers: (missionWorkspaceId, input) =>
+            Effect.gen(function* launchWorkers() {
+              const mission = yield* requireMission(missionWorkspaceId);
+              if (mission.phase !== "build") {
+                return yield* missionError(
+                  "invalid_phase",
+                  "launch_workers is only available once the Mission is building (Approve to Build → Max Parallel · Contract-First)",
+                );
+              }
+              const activeRun = orchestrationStore.getActiveRun(mission.id);
+              if (activeRun !== null) {
+                return yield* missionError(
+                  "invalid_transition",
+                  `this Mission already has a ${activeRun.mode} orchestration run`,
+                );
+              }
+              const pending = yield* Effect.orDie(historyStore.getPendingMaxBuild(mission.id));
+              const tasks = input.tasks ?? pending?.tasks;
+              if (tasks === undefined || tasks.length === 0) {
+                return yield* missionError(
+                  "invalid_transition",
+                  "launch_workers has no Work Slices to start: approve this Mission to build in Max Parallel mode first, or pass `tasks`",
+                );
+              }
+              const edges = input.edges ?? pending?.edges ?? [];
+              const project = yield* requireProject(mission);
+              // The freeze lands on the Mission branch before any worker
+              // worktree is cut, so every worker starts from `HEAD` with the
+              // shared contracts already on disk.
+              const frozen = commitMissionContractChanges({
+                missionBranch:
+                  mission.branch ?? mission.baseBranch ?? project.defaultBranch ?? "main",
+                missionWorktreePath: mission.worktreePath ?? project.rootPath,
+              });
+              if (!frozen.ok) {
+                return yield* missionError("contract_commit_failed", frozen.message);
+              }
+              const run = yield* scheduler.startDagRun({
+                contractSummary: input.contractSummary,
+                edges,
+                missionId: mission.id,
+                mode: "max",
+                tasks,
+                ...(input.contractFiles === undefined ? {} : { contractFiles: input.contractFiles }),
+              });
+              const cleared = yield* applyMissionUpdate({
+                pendingMaxBuild: null,
+                workspaceId: mission.id,
+              });
+              maxBuildNudged.delete(mission.id);
+              yield* broadcastMissionOrchestration(cleared);
+              return {
+                commitSha: frozen.commitSha,
+                committed: frozen.committed,
+                mission: cleared,
+                runId: run.id,
+                taskCount: tasks.length,
+              } satisfies LaunchWorkersResult;
             }),
           listMissions: (planWorkspaceId) =>
             Effect.gen(function* listMissions() {

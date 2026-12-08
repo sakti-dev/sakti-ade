@@ -41,6 +41,7 @@ export type MissionErrorCode =
   | "invalid_transition"
   | "invalid_phase"
   | "merge_failed"
+  | "contract_commit_failed"
   | "mission_archived";
 
 export const missionError = (code: MissionErrorCode, message: string): MissionError =>
@@ -74,6 +75,33 @@ export interface MessageWorkerInput {
   readonly taskId: string;
   readonly message: string;
   readonly mode?: "reply" | "steer";
+}
+
+/** `launch_workers` tool input: freeze the contracts and fan out the DAG. */
+export interface LaunchWorkersInput {
+  /** What the Leader froze: schemas, DTOs, interfaces, stubs, and where they live. */
+  readonly contractSummary: string;
+  /** Repo-relative contract files committed on the Mission branch. */
+  readonly contractFiles?: readonly string[] | undefined;
+  /** Refined slices; `undefined` reuses the DAG planned at Approve to Build. */
+  readonly tasks?: readonly TaskSpecInput[] | undefined;
+  readonly edges?: readonly TaskEdgeInput[] | undefined;
+}
+
+/** The planned **Max Parallel** DAG a Mission holds while its Leader freezes contracts. */
+export interface PendingMaxBuildPlan {
+  readonly specSummary: string;
+  readonly tasks: readonly TaskSpecInput[];
+  readonly edges: readonly TaskEdgeInput[];
+}
+
+/** `launch_workers` tool outcome: the frozen commit and the started run. */
+export interface LaunchWorkersResult {
+  readonly mission: WorkspaceRowDto;
+  readonly runId: string;
+  readonly taskCount: number;
+  readonly committed: boolean;
+  readonly commitSha: string | null;
 }
 
 /** `manage_task` tool input: cancel, retry, or split one orchestration task. */
@@ -143,6 +171,14 @@ export interface MissionToolExecutor {
     workspaceId: string,
     input: ManageTaskInput,
   ) => Effect.Effect<unknown, MissionError>;
+  /**
+   * Leader → scheduler (**Max Parallel · Contract-First**): commit the frozen
+   * contracts on the Mission branch and start the parallel Work Slice DAG.
+   */
+  readonly launchWorkers: (
+    workspaceId: string,
+    input: LaunchWorkersInput,
+  ) => Effect.Effect<LaunchWorkersResult, MissionError>;
   /** Worker → Mission: ask a question, report progress, or escalate being stuck. */
   readonly messageLeader: (
     workspaceId: string,

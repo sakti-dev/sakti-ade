@@ -14,48 +14,43 @@ import { MissionError } from "../../../mission/mission-service.ts";
 const TaskSpec = Schema.Struct({
   description: Schema.String.pipe(
     Schema.annotate({
-      description:
-        "Concrete Markdown instruction the worker receives for this task.",
+      description: "Markdown instruction this worker receives.",
     })
   ),
   harnessId: Schema.optional(Schema.String).pipe(
     Schema.annotate({
-      description:
-        "Optional harness override for the worker running this task.",
+      description: "Optional harness override.",
     })
   ),
   key: Schema.String.pipe(
     Schema.annotate({
-      description: "Stable, unique task key referenced by edges.",
+      description: "Unique task key referenced by edges.",
     })
   ),
   maxRetries: Schema.optional(Schema.Natural).pipe(
     Schema.annotate({
-      description:
-        "Attempts allowed before the task is circuit-broken (default 2).",
+      description: "Attempts before circuit-break (default 2).",
     })
   ),
   outputSchemaJson: Schema.optional(Schema.String).pipe(
     Schema.annotate({
-      description:
-        "Optional JSON Schema the worker's `complete_task` output must satisfy.",
+      description: "Optional JSON Schema for `complete_task` output.",
     })
   ),
   ownedPaths: Schema.optional(Schema.Array(Schema.String)).pipe(
     Schema.annotate({
-      description: "Repo-relative paths this task alone may edit.",
+      description: "Paths only this task may edit.",
     })
   ),
   role: Schema.optional(
     Schema.Literals(["contract", "worker", "wire", "verify"])
   ),
   title: Schema.String.pipe(
-    Schema.annotate({ description: "Short task title shown in the DAG." })
+    Schema.annotate({ description: "Short title shown in the DAG." })
   ),
   todos: Schema.optional(Schema.Array(Schema.String)).pipe(
     Schema.annotate({
-      description:
-        "Ordered Todo steps the worker's checklist starts from, rendered into its prompt and tracked with `update_todos`.",
+      description: "Ordered Todo steps for this slice (tracked via `update_todos`).",
     })
   ),
 });
@@ -164,8 +159,40 @@ const ManageTask = Tool.make("manage_task", {
   success: Schema.Unknown,
 });
 
+const LaunchWorkers = Tool.make("launch_workers", {
+  description:
+    "Contract Freeze is done (Max Parallel · Contract-First): commit the frozen shared contracts on the Mission branch when uncommitted, then start the parallel Work Slices. Pass `contractSummary`, the `contractFiles` you froze, and optional refined `tasks`/`edges`.",
+  failure: MissionError,
+  parameters: Schema.Struct({
+    contractFiles: Schema.optional(Schema.Array(Schema.String)).pipe(
+      Schema.annotate({
+        description: "Contract files you froze on this branch.",
+      })
+    ),
+    contractSummary: Schema.String.pipe(
+      Schema.annotate({
+        description:
+          "Markdown summary of the frozen schemas, DTOs, interfaces, and stubs.",
+      })
+    ),
+    edges: Schema.optional(Schema.Array(TaskEdge)).pipe(
+      Schema.annotate({
+        description: "Refined dependencies; omit to reuse specify's DAG.",
+      })
+    ),
+    tasks: Schema.optional(Schema.Array(TaskSpec)).pipe(
+      Schema.annotate({
+        description:
+          "Refined slices with `ownedPaths`/`todos`; omit to reuse specify's DAG.",
+      })
+    ),
+  }),
+  success: Schema.Unknown,
+});
+
 export const MissionToolkit = Toolkit.make(
   TransitionMission,
+  LaunchWorkers,
   MessageWorker,
   ManageTask
 );

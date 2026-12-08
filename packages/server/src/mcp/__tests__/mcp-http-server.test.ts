@@ -15,6 +15,8 @@ import type {
   CompleteTaskInput,
   CreateMissionInput,
   CreateMissionResult,
+  LaunchWorkersInput,
+  LaunchWorkersResult,
   ManageTaskInput,
   MessageLeaderInput,
   MessageWorkerInput,
@@ -101,6 +103,7 @@ interface Calls {
   completeTask: CompleteTaskInput[];
   createMission: CreateMissionInput[];
   getMission: string[];
+  launchWorkers: LaunchWorkersInput[];
   listMissions: number;
   manageTask: ManageTaskInput[];
   messageLeader: MessageLeaderInput[];
@@ -117,6 +120,7 @@ const makeExecutor = (): {
     completeTask: [],
     createMission: [],
     getMission: [],
+    launchWorkers: [],
     listMissions: 0,
     manageTask: [],
     messageLeader: [],
@@ -136,6 +140,10 @@ const makeExecutor = (): {
     getMission: (workspaceId, missionId) => {
       calls.getMission.push(`${workspaceId}/${missionId}`);
       return Effect.succeed(null);
+    },
+    launchWorkers: (_workspaceId, input) => {
+      calls.launchWorkers.push(input);
+      return Effect.succeed({ runId: "run-1", taskCount: 1 } as LaunchWorkersResult);
     },
     listMissions: () => {
       calls.listMissions += 1;
@@ -466,7 +474,50 @@ describe("McpServer.layerHttp at /mcp", () => {
       const missionSession = await openSession(harness.url, MISSION_WORKSPACE);
       expect(
         await listTools(harness.url, MISSION_WORKSPACE, missionSession)
-      ).toStrictEqual(["transition_mission", "message_worker", "manage_task"]);
+      ).toStrictEqual([
+        "transition_mission",
+        "launch_workers",
+        "message_worker",
+        "manage_task",
+      ]);
+
+      // The Contract Freeze hand-off round-trips through `McpServer` with the
+      // frozen summary, files, and refined slices intact.
+      const launched = await callTool(harness.url, {
+        args: {
+          contractFiles: ["src/contracts/api.ts"],
+          contractSummary: "Slices share the frozen ApiDto.",
+          edges: [{ fromKey: "db", toKey: "api" }],
+          tasks: [
+            {
+              description: "Implement the API slice.",
+              key: "api",
+              title: "API slice",
+              todos: ["Add route", "Add handler test"],
+            },
+          ],
+        },
+        name: "launch_workers",
+        sessionId: missionSession,
+        workspaceId: MISSION_WORKSPACE,
+      });
+      expect(launched.error).toBeUndefined();
+      expect(launched.result?.isError).not.toBe(true);
+      expect(harness.calls.launchWorkers).toStrictEqual([
+        {
+          contractFiles: ["src/contracts/api.ts"],
+          contractSummary: "Slices share the frozen ApiDto.",
+          edges: [{ fromKey: "db", toKey: "api" }],
+          tasks: [
+            {
+              description: "Implement the API slice.",
+              key: "api",
+              title: "API slice",
+              todos: ["Add route", "Add handler test"],
+            },
+          ],
+        },
+      ]);
 
       const workerSession = await openSession(harness.url, WORKER_WORKSPACE);
       expect(
@@ -842,6 +893,7 @@ describe("exposure strategies over /mcp", () => {
         await listTools(harness.url, MISSION_WORKSPACE, missionSession)
       ).toStrictEqual([
         "transition_mission",
+        "launch_workers",
         "message_worker",
         "manage_task",
       ]);

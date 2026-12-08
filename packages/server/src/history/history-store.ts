@@ -16,6 +16,7 @@ import {
 } from "../db/schema.ts";
 import { dialectForHarnessId } from "../harness/acp-dialect.ts";
 import type { TaskEdgeInput, TaskSpecInput } from "../orchestration/dag-graph.ts";
+import type { PendingMaxBuildPlan } from "../mission/mission-service.ts";
 import type { OrchestrationDb } from "../orchestration/orchestration-store.ts";
 import type { RegisteredProviderSpec } from "../harness/harness-contracts.ts";
 import type {
@@ -684,6 +685,33 @@ const parsePlannedEdgeList = (value: unknown): readonly TaskEdgeInput[] | undefi
 };
 
 /**
+ * Tolerant decode of a persisted `pending_max_build_json` row: a Mission whose
+ * freeze payload is unreadable simply has no pending plan, so `launch_workers`
+ * falls back to its explicit `tasks` instead of starting a broken run.
+ */
+const parsePendingMaxBuild = (raw: string | null): PendingMaxBuildPlan | null => {
+  if (raw === null) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+  const record = asOptionalRecord(parsed);
+  if (record === undefined) {
+    return null;
+  }
+  const specSummary = asOptionalString(record.specSummary) ?? "";
+  const tasks = parsePlannedTaskList(record.tasks);
+  if (tasks === undefined || tasks.length === 0) {
+    return null;
+  }
+  return { edges: parsePlannedEdgeList(record.edges) ?? [], specSummary, tasks };
+};
+
+/**
  * Tolerant decode for a stored `plan_progress_updates.payload_json` row; any
  * malformed payload reads `null` so one bad row cannot break Plan dispatch.
  */
@@ -804,6 +832,11 @@ export interface MissionRowUpdate {
   readonly reviewRound?: number;
   /** `null` clears the gate; `undefined` leaves it untouched. */
   readonly pendingApproval?: MissionApprovalDto | null;
+  /**
+   * **Max Parallel** DAG awaiting `launch_workers`; `null` clears it once the
+   * Leader starts the run, `undefined` leaves it untouched.
+   */
+  readonly pendingMaxBuild?: PendingMaxBuildPlan | null;
 }
 
 export interface MissionRowCreate {
@@ -1054,6 +1087,10 @@ export class HistoryStore extends Context.Service<
     readonly updateMissionRow: (
       input: MissionRowUpdate,
     ) => Effect.Effect<WorkspaceRowDto | null, HistoryError>;
+    /** The **Max Parallel** DAG awaiting `launch_workers`; null when none. */
+    readonly getPendingMaxBuild: (
+      workspaceId: string,
+    ) => Effect.Effect<PendingMaxBuildPlan | null, HistoryError>;
     /** One project row by id; null when the id is unknown. */
     readonly getProjectById: (
       projectId: string,
@@ -2410,6 +2447,12 @@ export class HistoryStore extends Context.Service<
                   input.pendingApproval === null ? null : JSON.stringify(input.pendingApproval),
                 );
               }
+              if (input.pendingMaxBuild !== undefined) {
+                assign(
+                  "pending_max_build_json",
+                  input.pendingMaxBuild === null ? null : JSON.stringify(input.pendingMaxBuild),
+                );
+              }
               assign("updated_at", nowIso());
               const result = sqlite
                 .prepare(`UPDATE workspaces SET ${assignments.join(", ")} WHERE id = ?`)
@@ -2429,6 +2472,11 @@ export class HistoryStore extends Context.Service<
             const row = db.select().from(projects).where(eq(projects.id, projectId)).get();
             return row === undefined ? null : readProject(row);
           });
+
+        const getPendingMaxBuild = (
+          workspaceId: string,
+        ): Effect.Effect<PendingMaxBuildPlan | null, HistoryError> =>
+          runDb(() => parsePendingMaxBuild(selectWorkspace(workspaceId)?.pendingMaxBuildJson ?? null));
 
         const enqueuePlanProgressUpdate = (input: {
           readonly projectId: string;
@@ -2550,6 +2598,7 @@ export class HistoryStore extends Context.Service<
           listProjectWorkspaces,
           createMissionRow,
           updateMissionRow,
+          getPendingMaxBuild,
           getProjectById,
           getWorkspacePermissionMode,
           setWorkspacePermissionMode,

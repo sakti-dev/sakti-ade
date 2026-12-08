@@ -157,6 +157,12 @@ const parseTodoItems = (
   return { ok: true, value: todos };
 };
 
+const parseOwnedPaths = (
+  value: unknown,
+  path: string,
+): ParseResult<readonly string[] | undefined> =>
+  parseStringList(value, path, "repo-relative paths");
+
 const parseNullableString = (
   value: unknown,
   path: string,
@@ -213,6 +219,10 @@ const parseTaskSpec = (value: unknown, path: string): ParseResult<TaskSpecInput>
   );
   if (!ownedPaths.ok) {
     return ownedPaths;
+  }
+  const todos = parseStringList(value.todos, `${path}.todos`, "ordered step strings");
+  if (!todos.ok) {
+    return todos;
   }
 
   const todos = parseStringList(value.todos, `${path}.todos`, "Todo strings");
@@ -416,6 +426,36 @@ const callTool = (input: {
           ...(tasks.value === undefined ? {} : { tasks: tasks.value }),
           to,
           ...(rawWorkflow === undefined ? {} : { workflow: rawWorkflow }),
+        }),
+        (result) => toolResult(input.id, result),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
+    }
+    case "launch_workers": {
+      const contractSummary = optionalString(input.args.contractSummary);
+      if (contractSummary === undefined) {
+        return Effect.succeed(invalidParams(input.id, "launch_workers requires contractSummary"));
+      }
+      const contractFiles = parseOwnedPaths(
+        input.args.contractFiles,
+        "launch_workers.contractFiles",
+      );
+      if (!contractFiles.ok) {
+        return Effect.succeed(invalidParams(input.id, contractFiles.message));
+      }
+      const tasks = parseTaskSpecs(input.args.tasks, "launch_workers.tasks");
+      if (!tasks.ok) {
+        return Effect.succeed(invalidParams(input.id, tasks.message));
+      }
+      const edges = parseTaskEdges(input.args.edges, "launch_workers.edges");
+      if (!edges.ok) {
+        return Effect.succeed(invalidParams(input.id, edges.message));
+      }
+      return Effect.map(
+        input.executor.launchWorkers(input.workspaceId, {
+          contractSummary,
+          ...(contractFiles.value === undefined ? {} : { contractFiles: contractFiles.value }),
+          ...(edges.value === undefined ? {} : { edges: edges.value }),
+          ...(tasks.value === undefined ? {} : { tasks: tasks.value }),
         }),
         (result) => toolResult(input.id, result),
       ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));

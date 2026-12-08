@@ -1,4 +1,5 @@
 import type { MissionProgressDigest } from "../history/history-store.ts";
+import type { TaskEdgeInput, TaskSpecInput } from "../orchestration/dag-graph.ts";
 import type { MissionWorkflow } from "../protocol.ts";
 import { PLAN_EDITABLE_WHITELIST_DESCRIPTION } from "./plan-whitelist.ts";
 import {
@@ -158,10 +159,17 @@ const specifyDirectiveLines = (
     `4. Produce the spec in Markdown (\`Objective\`, \`Scope, Couplings & Exemplars\`, \`Exact Contracts\`, \`Ordered Implementation Steps\`, \`Verification & Checks\`, \`Risks / Edge Cases\`). Write it as one or more files under \`${specDir}/\` and pass the same concise overview as \`specSummary\`; the UI renders \`specSummary\` and Build reads the spec files from the worktree.`,
     `5. **Do NOT implement the change, edit code, commit, or switch branches** during \`specify\`. If an installed skill instructs you to write a plan file, keep it inside \`${specDir}/\`; if it instructs you to start coding, put the spec in the spec files and \`specSummary\` instead.`,
     "",
+    "Work Slice DAG (what `Parallel · Wait for Unblocked` and `Max Parallel · Contract-First` run):",
+    "- Decompose a multi-domain feature into independent Work Slices so Build workers can run in parallel: split by domain and owned files (`db`, `api`, `ui`, `tests`), never by vague phase names or by \"frontend/backend work\" that edits the same files.",
+    "- Every slice carries: `key` (stable id referenced by `edges`), `title`, `description` (self-contained Markdown brief: exact files, contracts, and checks), `ownedPaths` (repo-relative paths that slice alone may edit — **no overlap between slices**), and `todos` (ordered, concrete checklist steps the worker marks off).",
+    '- `edges` order the slices: `{ "fromKey": "db", "toKey": "api" }` means `api` starts only after `db` merges. Prefer a fan-out/fan-in shape around one foundational slice over a long chain, and never emit a cycle.',
+    "- Slices that must touch the same file belong in **one** slice. Shared contracts (DB schema, protocol DTOs, service interfaces, client types/stubs) belong to the foundational `db`/`contract` slice, which every other slice depends on.",
+    "- Small or linear work: emit a single slice and no `edges`. Never invent slices whose scope you cannot describe concretely.",
+    "",
     "How to Call Sakti MCP Tools (`sakti` server):",
     MCP_TOOL_NAMING_NOTE,
     "- Your ONLY lifecycle tool here is `transition_mission` (`create_mission`, `list_missions`, and `get_mission` are Plan-only and unavailable).",
-    '- When your plan is concrete and ready for user review, finish by calling:\n  `transition_mission({ "to": "build", "specSummary": "<concise structured Markdown overview of the spec>", "branchName"?: "<optional safer sakti/* rename>", "workflow"?: "full" | "hotfix" })`',
+    '- When your plan is concrete and ready for user review, finish by calling:\n  `transition_mission({ "to": "build", "specSummary": "<concise structured Markdown overview of the spec>", "tasks"?: [<work slices>], "edges"?: [<dependencies>], "branchName"?: "<optional safer sakti/* rename>", "workflow"?: "full" | "hotfix" })`',
     `- \`specSummary\` stays required as the concise overview for the **Approve to Build** gate even when you wrote several files; \`hotfix\` may rely on \`specSummary\` only or on \`${specDir}/Plan.md\`.`,
     "- Calling `transition_mission` pauses the Mission at the **Approve to Build** gate; wait for user approval or revision feedback afterwards.",
   ];
@@ -311,6 +319,92 @@ export const buildBuildPrompt = (
     ...(findings === undefined || findings.trim().length === 0
       ? []
       : ["", "Adversarial review findings to fix before re-review:", findings.trim()]),
+  ].join("\n");
+
+/**
+ * One planned Work Slice as the Leader sees it during a Contract Freeze, so it
+ * can tailor the contracts (and the slice `ownedPaths`) to what it writes.
+ */
+const plannedSliceLines = (
+  tasks: readonly TaskSpecInput[],
+  edges: readonly TaskEdgeInput[],
+): readonly string[] => {
+  if (tasks.length === 0) {
+    return ["(specify planned no Work Slices: pass `tasks` and `edges` yourself)"];
+  }
+  const dependsOn = new Map<string, string[]>();
+  for (const edge of edges) {
+    const list = dependsOn.get(edge.toKey) ?? [];
+    list.push(edge.fromKey);
+    dependsOn.set(edge.toKey, list);
+  }
+  return tasks.flatMap((task) => {
+    const blockedBy = dependsOn.get(task.key) ?? [];
+    return [
+      `- \`${task.key}\` — ${task.title}`,
+      `  - Wait for: ${blockedBy.length === 0 ? "(nothing, starts immediately)" : blockedBy.join(", ")}`,
+      `  - Owns: ${task.ownedPaths === undefined || task.ownedPaths.length === 0 ? "(unspecified)" : task.ownedPaths.join(", ")}`,
+      ...(task.todos === undefined || task.todos.length === 0
+        ? []
+        : [`  - Todos: ${task.todos.join(" · ")}`]),
+    ];
+  });
+};
+
+/**
+ * `Max Parallel · Contract-First` build entry: the **Leader** freezes the
+ * scattered shared contracts on the Mission branch *before* any Work Slice
+ * worktree is cut, then calls `launch_workers` to fan the slices out.
+ */
+export const buildContractFreezePrompt = (input: {
+  readonly context: MissionPromptContext;
+  readonly tasks: readonly TaskSpecInput[];
+  readonly edges: readonly TaskEdgeInput[];
+}): string =>
+  [
+    missionHeader(input.context),
+    "",
+    "# Role Directive: Leader Agent (Contract Freeze)",
+    "You are the Leader of this Mission in **Max Parallel · Contract-First** mode. The user approved the build, so every parallel Work Slice worker will cut its worktree from this Mission branch — but they start with zero conversation history and cannot see each other's files. Your only job in this turn is to freeze the shared contracts they all depend on, then start them.",
+    "",
+    "Contract Freeze (do this, in order):",
+    `1. Work ONLY inside the Mission worktree${input.context.worktreePath === null ? "" : ` (\`${input.context.worktreePath}\`)`} on ${input.context.branchName === null ? "the Mission branch" : `\`${input.context.branchName}\``}. Never touch the project root checkout, never merge, never push.`,
+    "2. Read the spec below (and the spec files in the worktree) and write the **scattered shared contracts** every slice must agree on, in their real locations: DB schema/migrations, protocol DTOs and Zod/Effect schemas, service interfaces and function signatures, shared constants/routes, and client-side types/stubs. Throw `NotImplemented`-style stubs rather than implementing slice behavior.",
+    "3. Do **not** implement the Work Slices themselves, do not edit files that belong to exactly one slice beyond declaring the contracts they consume, and keep each slice's `ownedPaths` free of the contract files you just wrote.",
+    "4. Verify the freeze: run the project's typecheck/build command from `.agents/scripts.json` (or `AGENTS.md`) and fix every type error your contracts introduced. Never call `launch_workers` on a red typecheck.",
+    "5. Commit the contracts on this branch (`git add -A && git commit -m \"feat: freeze shared contracts\"`). If you leave changes uncommitted, `launch_workers` commits them for you.",
+    "6. Call `launch_workers` with what you froze: `contractSummary` (Markdown: each shared type/schema/interface, its file, and the invariants workers must honor), `contractFiles` (repo-relative paths you wrote), and optional refined `tasks`/`edges` if the contracts changed how the slices should be split or which paths each owns.",
+    "",
+    "How to Call Sakti MCP Tools (`sakti` server):",
+    MCP_TOOL_NAMING_NOTE,
+    '- Finish by calling exactly one of:\n  `launch_workers({ "contractSummary": "<Markdown contract freeze>", "contractFiles"?: ["<repo-relative path>"], "tasks"?: [<work slices>], "edges"?: [<dependencies>] })`\n  or, if something genuinely blocks you, reply with the blocker and ask the user (never jump to `transition_mission` or implement the slices yourself).',
+    "- `launch_workers` commits any uncommitted contract files on this branch, starts the parallel Work Slices from that frozen commit, and appends the `wire-integrate` slice. After it succeeds, stay in this session: you are the one who answers worker questions and merges their work.",
+    ...specFilesLines(input.context),
+    "",
+    "Work Slices planned by specify (refine them in `launch_workers` if the contracts changed the split):",
+    ...plannedSliceLines(input.tasks, input.edges),
+    "",
+    "Approved spec:",
+    input.context.specSummary ?? "(no spec summary recorded)",
+  ]
+    .filter((line) => line.length > 0)
+    .join("\n");
+
+/**
+ * One bounded nudge when a **Contract Freeze** turn ends without
+ * `launch_workers`: the Mission is in `build` with no orchestration run, so it
+ * would otherwise stall silently.
+ */
+export const buildContractFreezeNudgePrompt = (
+  context: MissionPromptContext,
+): string =>
+  [
+    missionHeader(context),
+    "Your Contract Freeze turn ended without calling `launch_workers`, so no Work Slice worker is running and this Mission is stalled.",
+    "Do exactly one of these now:",
+    '1. Contracts are written and typecheck passes: call `launch_workers({ "contractSummary": "<Markdown contract freeze>", "contractFiles"?: [...], "tasks"?: [...], "edges"?: [...] })`. It commits any uncommitted contract files on this branch and starts the parallel slices.',
+    "2. Something is blocking you: reply with the concrete blocker (failing check, missing decision, ambiguous contract) and ask the user, in two or three sentences.",
+    "Do not implement the Work Slices yourself and do not call `transition_mission`.",
   ].join("\n");
 
 /**

@@ -78,6 +78,12 @@ export const workspaces = sqliteTable(
     reviewRound: integer("review_round").notNull().default(0),
     /** Serialized Approve to Build gate, replayed on reconnect. */
     pendingApprovalJson: text("pending_approval_json"),
+    /**
+     * Serialized **Max Parallel** DAG a Mission holds while its Leader runs the
+     * **Contract Freeze** turn, so the planned Work Slices survive a restart
+     * instead of being lost between `launch_workers` and Approve to Build.
+     */
+    pendingMaxBuildJson: text("pending_max_build_json"),
     /** Persisted composer preference applied on the next session open. */
     modelId: text("model_id"),
     thinkingLevel: text("thinking_level"),

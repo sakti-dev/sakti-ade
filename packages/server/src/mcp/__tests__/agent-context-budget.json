@@ -2,8 +2,8 @@
   "$comment": "Byte budgets for the /mcp tool declarations. Refresh deliberately with SAKTI_UPDATE_CONTEXT_BUDGET=1.",
   "toolkits": {
     "MissionToolkit": {
-      "advertised": 5238,
-      "raw": 5854
+      "advertised": 6916,
+      "raw": 7812
     },
     "PlanToolkit": {
       "advertised": 1447,
@@ -20,16 +20,20 @@
   },
   "tools": {
     "transition_mission": {
-      "advertised": 2856,
-      "raw": 3220
+      "advertised": 2681,
+      "raw": 3045
+    },
+    "launch_workers": {
+      "advertised": 2027,
+      "raw": 2307
     },
     "message_worker": {
       "advertised": 635,
       "raw": 663
     },
     "manage_task": {
-      "advertised": 1743,
-      "raw": 1967
+      "advertised": 1568,
+      "raw": 1792
     },
     "create_mission": {
       "advertised": 1021,
@@ -65,7 +69,7 @@
     }
   },
   "total": {
-    "advertised": 9335,
-    "raw": 10035
+    "advertised": 11013,
+    "raw": 11993
   }
 }

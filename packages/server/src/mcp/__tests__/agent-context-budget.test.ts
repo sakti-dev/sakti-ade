@@ -184,6 +184,7 @@ describe("agent context budget", () => {
         "complete_task",
         "create_mission",
         "get_mission",
+        "launch_workers",
         "list_missions",
         "manage_task",
         "message_leader",

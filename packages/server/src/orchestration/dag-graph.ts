@@ -41,6 +41,7 @@ export interface NormalizedTaskSpec {
   readonly outputSchemaJson: string | null;
   readonly maxRetries: number;
   readonly harnessId: string | null;
+  /** Ordered step checklist, empty when the spec authored none. */
   readonly todos: readonly string[];
 }
 

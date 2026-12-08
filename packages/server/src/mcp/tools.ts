@@ -22,24 +22,24 @@ export interface McpToolDefinition {
 /** One `TaskSpecInput` as accepted by `transition_mission` / `manage_task`. */
 const taskSpecProperties: Record<string, unknown> = {
   description: {
-    description: "Concrete Markdown instruction the worker receives for this task.",
+    description: "Markdown instruction this worker receives.",
     type: "string",
   },
   harnessId: {
-    description: "Optional harness override for the worker running this task.",
+    description: "Optional harness override.",
     type: "string",
   },
-  key: { description: "Stable, unique task key referenced by edges.", type: "string" },
+  key: { description: "Unique task key referenced by edges.", type: "string" },
   maxRetries: {
-    description: "Attempts allowed before the task is circuit-broken (default 2).",
+    description: "Attempts before circuit-break (default 2).",
     type: "integer",
   },
   outputSchemaJson: {
-    description: "Optional JSON Schema the worker's `complete_task` output must satisfy.",
+    description: "Optional JSON Schema for `complete_task` output.",
     type: "string",
   },
   ownedPaths: {
-    description: "Repo-relative paths this task alone may edit.",
+    description: "Paths only this task may edit.",
     items: { type: "string" },
     type: "array",
   },
@@ -162,6 +162,39 @@ const transitionMissionTool: McpToolDefinition = {
   name: "transition_mission",
 };
 
+const launchWorkersTool: McpToolDefinition = {
+  description:
+    "Contract Freeze is done (Max Parallel · Contract-First): commit the frozen shared contracts on the Mission branch when uncommitted, then start the parallel Work Slices. Pass `contractSummary`, the `contractFiles` you froze, and optional refined `tasks`/`edges`.",
+  inputSchema: {
+    additionalProperties: false,
+    properties: {
+      contractFiles: {
+        description: "Contract files you froze on this branch.",
+        items: { type: "string" },
+        type: "array",
+      },
+      contractSummary: {
+        description:
+          "Markdown summary of the frozen schemas, DTOs, interfaces, and stubs.",
+        type: "string",
+      },
+      edges: {
+        description: "Refined dependencies; omit to reuse specify's DAG.",
+        items: { additionalProperties: false, properties: taskEdgeProperties, type: "object" },
+        type: "array",
+      },
+      tasks: {
+        description: "Refined slices with `ownedPaths`/`todos`; omit to reuse specify's DAG.",
+        items: { additionalProperties: false, properties: taskSpecProperties, type: "object" },
+        type: "array",
+      },
+    },
+    required: ["contractSummary"],
+    type: "object",
+  },
+  name: "launch_workers",
+};
+
 const messageWorkerTool: McpToolDefinition = {
   description:
     'Message a worker running one orchestration task. Use `mode: "reply"` to answer a question it asked, or `mode: "steer"` to course-correct a worker that is stuck or drifting.',
@@ -281,6 +314,7 @@ export const PLAN_TOOLS: readonly McpToolDefinition[] = [
 
 export const MISSION_TOOLS: readonly McpToolDefinition[] = [
   transitionMissionTool,
+  launchWorkersTool,
   messageWorkerTool,
   manageTaskTool,
 ];

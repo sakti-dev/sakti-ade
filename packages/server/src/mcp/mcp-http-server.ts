@@ -505,6 +505,7 @@ const PLAN_DECLARATIONS = {
 } as const;
 
 const MISSION_DECLARATIONS = {
+  launch_workers: writesMission(),
   manage_task: writesMission(),
   message_worker: writesMission(),
   transition_mission: writesMission(),

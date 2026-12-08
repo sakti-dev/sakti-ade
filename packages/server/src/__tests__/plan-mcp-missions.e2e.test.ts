@@ -449,6 +449,7 @@ describe("/mcp role scoping", () => {
       expect(missionRow.name).toBe("Scope probe");
       expect(await mcpTools(runtime.httpUrl, missionRow.id)).toStrictEqual([
         "transition_mission",
+        "launch_workers",
         "message_worker",
         "manage_task",
       ]);
@@ -772,6 +773,184 @@ describe("Mission lifecycle", () => {
         git(root, ["rev-parse", "--verify", "refs/heads/sakti/timeline-divider"]).trim(),
       ).toHaveLength(40);
       expect((await readTurns(runtime.httpUrl, missionId)).length).toBeGreaterThan(0);
+    } finally {
+      ws.close();
+      await runtime.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Max Parallel · Contract-First", () => {
+  it("freezes contracts, nudges a silent Leader once, then auto-commits and fans out the Work Slices", async () => {
+    const dir = makeTempDir("sakti-mission-contract-freeze-");
+    const runtime = await startTestRuntime(dir);
+    const ws = await openWs(`${runtime.httpUrl.replace("http", "ws")}/ws?token=test-token`);
+    const collector = collectEvents(ws);
+
+    /** Polls the Mission's turns until one whose prompt contains `needle` settles. */
+    const waitForSettledTurn = async (
+      workspaceId: string,
+      needle: string,
+      label: string,
+    ): Promise<TurnSummaryDto> => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const match = (await readTurns(runtime.httpUrl, workspaceId)).find(
+          (turn) => turn.status !== "streaming" && turn.userText.includes(needle),
+        );
+        if (match !== undefined) {
+          return match;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`timed out waiting for ${label}`);
+    };
+
+    try {
+      const root = makeProjectRepo(dir);
+      const project = await registerProject(runtime.httpUrl, root);
+      const planId = `${project.id}:plan`;
+
+      const createdWaiter = collector.next(
+        (event) => event.type === "projects.changed" && event.reason === "mission_created",
+        "projects.changed mission_created",
+      );
+      await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Split the ledger feature across DB and API slices",
+        name: "Ledger Split",
+      });
+      await approveMissionProposal(runtime.httpUrl, planId);
+      await createdWaiter;
+      const missionId = findMission(
+        await readProject(runtime.httpUrl, project.id),
+        "Ledger Split",
+      ).id;
+      await waitForLatestTurnSettled(runtime.httpUrl, missionId, "specify turn");
+      collector.events.length = 0;
+
+      // Specify hands back two independent Work Slices with owned paths + todos.
+      const toBuild = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        edges: [],
+        specSummary: "Split the ledger feature into a DB and an API slice.",
+        tasks: [
+          {
+            description: "Add the ledger table and migration.",
+            key: "db",
+            ownedPaths: ["db"],
+            title: "DB schema",
+            todos: ["Add the table", "Add the migration"],
+          },
+          {
+            description: "Expose the ledger routes.",
+            key: "api",
+            ownedPaths: ["api"],
+            title: "API routes",
+            todos: ["Add the route"],
+          },
+        ],
+        to: "build",
+      });
+      expect(toBuild.isError).toBe(false);
+
+      // Max Parallel parks the DAG and runs a Contract Freeze turn first.
+      const approved = await postMissionAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "max",
+      });
+      expect(approved.status).toBe(200);
+      const building = await readMission(runtime.httpUrl, missionId);
+      expect(building.phase).toBe("build");
+      expect(building.status).toBe("in_progress");
+      expect(building.pendingApproval).toBeNull();
+      const worktreePath = building.worktreePath ?? "";
+      expect(worktreePath.length).toBeGreaterThan(0);
+      // Nothing was fanned out yet: no worker branch was cut before the freeze.
+      expect(git(worktreePath, ["branch", "--list"])).not.toContain("sakti/w/");
+
+      const freezeTurn = await waitForSettledTurn(
+        missionId,
+        "Contract Freeze",
+        "contract freeze turn",
+      );
+      expect(freezeTurn.userText).toContain("launch_workers");
+      expect(freezeTurn.userText).toContain("`db`");
+      expect(freezeTurn.userText).toContain("`api`");
+      expect(freezeTurn.userText).toContain("Add the migration");
+
+      // The Leader answered without `launch_workers`, so it is nudged once.
+      const nudgeTurn = await waitForSettledTurn(
+        missionId,
+        "ended without calling `launch_workers`",
+        "contract freeze nudge",
+      );
+      expect(nudgeTurn.userText).toContain("launch_workers");
+      expect((await readMission(runtime.httpUrl, missionId)).phase).toBe("build");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(
+        (await readTurns(runtime.httpUrl, missionId)).filter((turn) =>
+          turn.userText.includes("ended without calling `launch_workers`"),
+        ),
+      ).toHaveLength(1);
+
+      // A dirty contract file is left uncommitted on purpose: `launch_workers`
+      // must commit it before any worker worktree is cut.
+      fs.writeFileSync(
+        path.join(worktreePath, "contracts.ts"),
+        "export interface LedgerRow {\n  readonly id: string;\n}\n",
+      );
+
+      const orchestrationWaiter = collector.next(
+        (event) =>
+          event.type === "mission.orchestration.updated" &&
+          event.workspaceId === missionId &&
+          event.snapshot.nodes.some((node) => node.workerWorkspaceId !== undefined),
+        "mission.orchestration.updated with a launched worker",
+        10_000,
+      );
+      const launched = await mcpCall(runtime.httpUrl, missionId, "launch_workers", {
+        contractFiles: ["contracts.ts"],
+        contractSummary: "`LedgerRow` is the frozen contract every slice follows.",
+      });
+      expect(launched.isError).toBe(false);
+      const result = JSON.parse(launched.text) as {
+        commitSha: string;
+        committed: boolean;
+        runId: string;
+        taskCount: number;
+      };
+      expect(result.committed).toBe(true);
+      expect(result.taskCount).toBe(2);
+      expect(result.runId.length).toBeGreaterThan(0);
+
+      // The frozen contracts are on the Mission branch, and the tree is clean.
+      expect(git(worktreePath, ["log", "-1", "--format=%s"]).trim()).toBe(
+        "chore: freeze contract interfaces",
+      );
+      expect(git(worktreePath, ["status", "--porcelain"]).trim()).toBe("");
+      expect(
+        git(worktreePath, ["show", "--name-only", "--format=", "HEAD"]).trim().split("\n"),
+      ).toContain("contracts.ts");
+
+      // The augmented `max` graph starts from the frozen commit: both slices
+      // plus the trailing `wire-integrate`, with a live worker attached.
+      const orchestration = await orchestrationWaiter;
+      const snapshot =
+        orchestration.type === "mission.orchestration.updated" ? orchestration.snapshot : null;
+      expect(snapshot?.mode).toBe("max");
+      const titles = (snapshot?.nodes ?? []).map((node) => node.title);
+      expect(titles).toStrictEqual(
+        expect.arrayContaining(["DB schema", "API routes", "Wire · Integrate"]),
+      );
+      expect(
+        (snapshot?.nodes ?? []).some((node) => node.workerWorkspaceId !== undefined),
+      ).toBe(true);
+
+      // Pending max-build state is consumed: a second launch is refused.
+      const again = await mcpCall(runtime.httpUrl, missionId, "launch_workers", {
+        contractSummary: "duplicate",
+      });
+      expect(again.isError).toBe(true);
+      expect(again.text).toContain("already has a max orchestration run");
     } finally {
       ws.close();
       await runtime.stop();

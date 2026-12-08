@@ -554,6 +554,14 @@ const MIGRATIONS: readonly Migration[] = [
     // worker's `update_todos` progress survives a restart and a task retry.
     statements: ["ALTER TABLE orchestration_tasks ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'"],
   },
+  {
+    id: 17,
+    name: "workspace-pending-max-build",
+    // The DAG planned at Approve to Build in `max` mode waits here while the
+    // Leader freezes contracts, so a restart mid-Contract-Freeze still knows
+    // which Work Slices `launch_workers` must fan out.
+    statements: ["ALTER TABLE workspaces ADD COLUMN pending_max_build_json TEXT"],
+  },
 ];
 
 export interface OpenedDb {

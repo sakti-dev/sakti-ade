@@ -4,7 +4,10 @@ import type { Tool } from "effect/ai";
 import { Toolkit } from "effect/ai";
 import { describe, expect, it } from "vite-plus/test";
 
-import type { MissionToolExecutor } from "../../mission/mission-service.ts";
+import type {
+  LaunchWorkersResult,
+  MissionToolExecutor,
+} from "../../mission/mission-service.ts";
 import type { WorkspaceRowDto } from "../../protocol.ts";
 import { McpInvocationContext } from "../mcp-invocation-context.ts";
 import type {
@@ -432,6 +435,10 @@ const makeExecutor = (): {
       record("getMission", { missionId, workspaceId });
       return Effect.succeed(row);
     },
+    launchWorkers: (workspaceId, input) => {
+      record("launchWorkers", { input, workspaceId });
+      return Effect.succeed({ runId: "run-1", taskCount: 1 } as LaunchWorkersResult);
+    },
     listMissions: (workspaceId) => {
       record("listMissions", workspaceId);
       return Effect.succeed([row]);
@@ -469,6 +476,7 @@ const makeDomainLayer = (executor: MissionToolExecutor) =>
     {
       create_mission: writesPlan(),
       get_mission: reads(["plan"]),
+      launch_workers: writesMission(),
       list_missions: reads(["plan"]),
       manage_task: writesMission(),
       message_worker: writesMission(),

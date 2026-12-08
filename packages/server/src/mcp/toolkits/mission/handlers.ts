@@ -52,6 +52,22 @@ export const makeMissionHandlers = (
   executor: MissionToolExecutor,
   getWorkspaceId: Effect.Effect<string>
 ): MissionToolHandlers => ({
+  launch_workers: (input) =>
+    Effect.gen(function* launchWorkers() {
+      const workspaceId = yield* getWorkspaceId;
+      return yield* executor.launchWorkers(workspaceId, {
+        contractSummary: input.contractSummary,
+        ...(input.contractFiles === undefined
+          ? {}
+          : { contractFiles: input.contractFiles }),
+        ...(input.edges === undefined
+          ? {}
+          : { edges: input.edges.map(toTaskEdge) }),
+        ...(input.tasks === undefined
+          ? {}
+          : { tasks: input.tasks.map(toTaskSpec) }),
+      });
+    }),
   manage_task: (input) =>
     Effect.gen(function* manageTask() {
       const workspaceId = yield* getWorkspaceId;

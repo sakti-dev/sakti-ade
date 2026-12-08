@@ -5,6 +5,8 @@ import type {
   CompleteTaskInput,
   CreateMissionInput,
   CreateMissionResult,
+  LaunchWorkersInput,
+  LaunchWorkersResult,
   ManageTaskInput,
   McpWorkspaceKind,
   MessageLeaderInput,
@@ -24,6 +26,7 @@ const WORKSPACE_ID = "ws-1";
 interface RecordedCalls {
   readonly completeTask: CompleteTaskInput[];
   readonly createMission: CreateMissionInput[];
+  readonly launchWorkers: LaunchWorkersInput[];
   readonly manageTask: ManageTaskInput[];
   readonly messageLeader: MessageLeaderInput[];
   readonly messageWorker: MessageWorkerInput[];
@@ -41,6 +44,7 @@ const makeHarness = (): Harness => {
   const calls: RecordedCalls = {
     completeTask: [],
     createMission: [],
+    launchWorkers: [],
     manageTask: [],
     messageLeader: [],
     messageWorker: [],
@@ -57,6 +61,10 @@ const makeHarness = (): Harness => {
       return Effect.succeed({} as CreateMissionResult);
     },
     getMission: () => Effect.succeed(null),
+    launchWorkers: (_workspaceId, input) => {
+      calls.launchWorkers.push(input);
+      return Effect.succeed({ runId: "run-1", taskCount: 1 } as LaunchWorkersResult);
+    },
     listMissions: () => Effect.succeed([]),
     manageTask: (_workspaceId, input) => {
       calls.manageTask.push(input);
@@ -144,9 +152,10 @@ describe("role-scoped tool catalogs", () => {
 
   it("gives a mission workspace its lifecycle plus leader tools", () => {
     expect(toolsForKind("mission")).toBe(MISSION_TOOLS);
-    expect(MISSION_TOOLS).toHaveLength(3);
+    expect(MISSION_TOOLS).toHaveLength(4);
     expect(toolsForKind("mission").map((tool) => tool.name)).toStrictEqual([
       "transition_mission",
+      "launch_workers",
       "message_worker",
       "manage_task",
     ]);
@@ -306,6 +315,67 @@ describe("transition_mission tasks and edges", () => {
     });
     expect(notAnArray.code).toBe(-32_602);
     expect(harness.calls.transitionMission).toHaveLength(0);
+  });
+});
+
+describe("launch_workers", () => {
+  it("forwards the frozen contract plus refined slices to the executor", async () => {
+    const harness = makeHarness();
+    const outcome = await callTool(harness, "mission", "launch_workers", {
+      contractFiles: ["packages/server/src/orchestration/dag-graph.ts"],
+      contractSummary: "Slices share `TaskSpecInput.todos`.",
+      edges: [{ fromKey: "db", toKey: "api" }],
+      tasks: [
+        {
+          description: "Implement the API slice",
+          key: "api",
+          ownedPaths: ["packages/server/src/api"],
+          title: "API",
+          todos: ["Add the route", "Add the handler test"],
+        },
+      ],
+    });
+
+    expect(outcome.isError).toBe(false);
+    expect(harness.calls.launchWorkers).toStrictEqual([
+      {
+        contractFiles: ["packages/server/src/orchestration/dag-graph.ts"],
+        contractSummary: "Slices share `TaskSpecInput.todos`.",
+        edges: [{ fromKey: "db", toKey: "api" }],
+        tasks: [
+          {
+            description: "Implement the API slice",
+            key: "api",
+            ownedPaths: ["packages/server/src/api"],
+            title: "API",
+            todos: ["Add the route", "Add the handler test"],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("accepts the contract freeze alone and leaves the DAG to the Mission", async () => {
+    const harness = makeHarness();
+    const outcome = await callTool(harness, "mission", "launch_workers", {
+      contractSummary: "Nothing else to refine.",
+    });
+
+    expect(outcome.isError).toBe(false);
+    expect(harness.calls.launchWorkers).toStrictEqual([
+      { contractSummary: "Nothing else to refine." },
+    ]);
+  });
+
+  it("rejects a call without contractSummary with -32602", async () => {
+    const harness = makeHarness();
+    const outcome = await callTool(harness, "mission", "launch_workers", {
+      contractFiles: ["a.ts"],
+    });
+
+    expect(outcome.code).toBe(-32_602);
+    expect(outcome.text).toContain("contractSummary");
+    expect(harness.calls.launchWorkers).toHaveLength(0);
   });
 });
 
