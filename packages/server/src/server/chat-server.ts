@@ -21,9 +21,12 @@ import { readWorkspaceTree } from "../files/tree.ts";
 import type { HistoryError } from "../history/history-store.ts";
 import { HistoryStore, planWorkspaceId } from "../history/history-store.ts";
 import { ChatHub } from "../hub/chat-hub.ts";
-import { handleMcpMessage, toMcpHttpResponse } from "../mcp/mcp-server.ts";
+import {
+  handleMcpHttpRequest,
+  MCP_PATH,
+} from "../mcp/mcp-http-server.ts";
+import type { McpStreamableHandler } from "../mcp/mcp-http-server.ts";
 import type { MissionError } from "../mission/mission-service.ts";
-import { mcpWorkspaceKindFor } from "../mission/mission-service.ts";
 import {
   listMissionSpecFiles,
   missionSlugFromId,
@@ -44,8 +47,20 @@ import { listLocalBranches, resolveCurrentBranch } from "../worktree/git.ts";
 
 const textDecoder = new TextDecoder();
 
+/** Late-bound `McpServer.layerHttp` handler; the runtime installs it once built. */
+export interface McpHandlerSlot {
+  current?: McpStreamableHandler | undefined;
+}
+
 export interface ChatServerOptions {
   readonly token: string;
+  /**
+   * Holder for the built `McpServer.layerHttp` handler. The HTTP server and
+   * the MCP transport are built from the same layer graph, so the handler can
+   * only be published after the server exists — the slot bridges the two
+   * without rebuilding the server on every request.
+   */
+  readonly mcp?: McpHandlerSlot | undefined;
 }
 
 export const makeToken = (): string => randomUUID();
@@ -677,83 +692,32 @@ export const handleHttpRequest = (
         ),
         HttpServerResponse.setHeader(
           "Access-Control-Allow-Headers",
-          "Authorization, Content-Type, X-Sakti-Token, X-Sakti-Workspace-Id, Mcp-Session-Id, Mcp-Protocol-Version",
+          "Authorization, Content-Type, X-Sakti-Token, X-Sakti-Workspace-Id, X-Sakti-Tool-Exposure, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Name",
+        ),
+        HttpServerResponse.setHeader(
+          "Access-Control-Expose-Headers",
+          "Mcp-Session-Id, Mcp-Protocol-Version",
         ),
       );
     }
     const url = new URL(request.url, "http://localhost");
 
     // Streamable HTTP `/mcp`: harnesses authenticate with `x-sakti-token`
-    // (Bearer also accepted) and scope every call with
-    // `x-sakti-workspace-id`, so one endpoint serves Plan and Missions with
-    // strictly different tool surfaces.
-    if (url.pathname === "/mcp") {
-      const headerToken = request.headers["x-sakti-token"];
-      const mcpAuthorized =
-        headerToken === options.token ||
-        request.headers["authorization"] === `Bearer ${options.token}`;
-      if (!mcpAuthorized) {
-        return HttpServerResponse.jsonUnsafe(
-          {
-            error: { code: -32_001, message: "unauthorized" },
-            id: null,
-            jsonrpc: "2.0",
-          },
-          { status: 401 },
-        ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
-      }
-      if (request.method !== "POST") {
-        return HttpServerResponse.text("method not allowed", {
-          status: 405,
-        }).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
-      }
-      const workspaceId = request.headers["x-sakti-workspace-id"] ?? "";
+    // (Bearer also accepted) and scope every call with `x-sakti-workspace-id`,
+    // so one endpoint serves Plan and Missions with strictly different tool
+    // surfaces. `handleMcpHttpRequest` owns the HTTP policy (CORS, 401/400/403,
+    // SSE on GET) and routes the frame to either `McpServer.layerHttp` or the
+    // stateless JSON-RPC fallback.
+    if (url.pathname === MCP_PATH) {
       const historyStore = yield* HistoryStore;
-      const location =
-        workspaceId.length === 0 ? null : yield* historyStore.getWorkspaceLocation(workspaceId);
-      if (location === null) {
-        return HttpServerResponse.jsonUnsafe(
-          {
-            error: {
-              code: -32_002,
-              message: "missing or unknown x-sakti-workspace-id header",
-            },
-            id: null,
-            jsonrpc: "2.0",
-          },
-          { status: 400 },
-        ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
-      }
-      const body = yield* request.json.pipe(Effect.catch(() => Effect.succeed(undefined)));
-      const mcpKind = mcpWorkspaceKindFor(location.kind);
-      if (mcpKind === null) {
-        return HttpServerResponse.jsonUnsafe(
-          {
-            error: {
-              code: -32_601,
-              message: `workspace kind ${location.kind} has no MCP tool surface`,
-            },
-            id: null,
-            jsonrpc: "2.0",
-          },
-          { status: 403 },
-        ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
-      }
       const hub = yield* ChatHub;
-      const reply = yield* handleMcpMessage({
-        executor: hub.missionTools,
-        kind: mcpKind,
-        message: body,
-        workspaceId,
+      return yield* handleMcpHttpRequest({
+        historyStore,
+        missionTools: hub.missionTools,
+        request,
+        streamable: options.mcp?.current,
+        token: options.token,
       });
-      const response = toMcpHttpResponse(reply);
-      return (
-        response.body === undefined
-          ? HttpServerResponse.empty({ status: response.status })
-          : HttpServerResponse.jsonUnsafe(response.body, {
-              status: response.status,
-            })
-      ).pipe(HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"));
     }
 
     if (!isAuthorized(request, options.token)) {

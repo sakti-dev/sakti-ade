@@ -14,7 +14,9 @@ import type { CreateHarnessRegistryOptions } from "./harness/harness-registry.ts
 import { HistoryError } from "./history/history-store.ts";
 import { HistoryStore } from "./history/history-store.ts";
 import { ChatHub } from "./hub/chat-hub.ts";
+import { createMcpHttpHandler } from "./mcp/mcp-http-server.ts";
 import { ScriptRunner } from "./scripts/script-runner.ts";
+import type { McpHandlerSlot } from "./server/chat-server.ts";
 import { handleHttpRequest, makeToken } from "./server/chat-server.ts";
 
 export interface RuntimeHandle {
@@ -129,7 +131,11 @@ export const startRuntime = (
     // ACP `session/new` mcpServers list is read lazily at first turn: a
     // mutable endpoint holder bridges the two without rebuilding layers.
     const mcpEndpoint = { httpUrl: "" };
-    const layer = HttpServer.serve(handleHttpRequest({ token })).pipe(
+    // `McpServer.layerHttp` is built from the runtime's own context once the
+    // HTTP server exists (it needs the history store and the Mission executor),
+    // so the `/mcp` route reads the handler from this slot per request.
+    const mcp: McpHandlerSlot = {};
+    const layer = HttpServer.serve(handleHttpRequest({ mcp, token })).pipe(
       Layer.provideMerge(
         NodeHttpServer.layer(() => http.createServer(), {
           port: 0,
@@ -195,6 +201,13 @@ export const startRuntime = (
     const historyStore = Context.get(context, HistoryStore);
     const chatHub = Context.get(context, ChatHub);
     const scriptRunner = Context.get(context, ScriptRunner);
+    // Installed before the endpoint is advertised, so no harness can reach
+    // `/mcp` while the Streamable HTTP transport is still missing.
+    mcp.current = yield* createMcpHttpHandler({
+      historyStore,
+      missionTools: chatHub.missionTools,
+      token,
+    });
     // Script lifecycle/output events ride the same WS broadcast as chat
     // events; the renderer filters by workspace and script name.
     scriptRunner.onEvent((event) => {
