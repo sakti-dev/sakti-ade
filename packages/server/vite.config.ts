@@ -14,6 +14,7 @@ export default defineConfig({
       "src/index.ts",
       "src/mission/orchestration-snapshot.ts",
       "src/harness/mock-acp-harness.ts",
+      "src/mcp/acp-mcp-stdio-bridge.ts",
     ],
     dts: {},
     exports: false,
