@@ -8,6 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { hasCleanWorktree, listUnmergedPaths, runGit } from "../../worktree/git.ts";
 import {
   allocateWorkerWorktree,
+  commitMissionContractChanges,
   integrateWorkerAttempt,
   removeWorkerWorktree,
 } from "../branch-integrator.ts";
@@ -227,6 +228,108 @@ describe("integrateWorkerAttempt", () => {
     ).toBe(false);
     expect(fs.readFileSync(path.join(fixture.missionWorktree, "README.md"), "utf-8")).toBe(
       "mission\n",
+    );
+  });
+});
+
+describe("commitMissionContractChanges", () => {
+  const CONTRACT_FILE = "src/contracts.ts";
+
+  it("commits dirty contract files onto the mission branch", () => {
+    const fixture = makeFixture();
+    fs.mkdirSync(path.join(fixture.missionWorktree, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fixture.missionWorktree, CONTRACT_FILE),
+      "export type Frozen = 1;\n",
+    );
+    fs.writeFileSync(path.join(fixture.missionWorktree, "README.md"), "frozen\n");
+
+    const committed = commitMissionContractChanges({
+      message: "chore(contract): freeze auth interfaces",
+      missionBranch: MISSION_BRANCH,
+      missionWorktreePath: fixture.missionWorktree,
+    });
+    if (!committed.ok) {
+      throw new Error(committed.message);
+    }
+
+    expect(committed.committed).toBe(true);
+    expect(committed.commitSha).not.toBe(fixture.baseSha);
+    // The freeze must land on the Mission branch itself: workers cut their
+    // worktrees from that ref, not from the dirty working tree.
+    expect(branchSha(fixture.root, MISSION_BRANCH)).toBe(committed.commitSha);
+    expect(hasCleanWorktree(fixture.missionWorktree)).toBe(true);
+    expect(
+      git(fixture.root, ["ls-tree", "-r", "--name-only", committed.commitSha]).split("\n"),
+    ).toEqual(expect.arrayContaining([CONTRACT_FILE, "README.md"]));
+    expect(git(fixture.root, ["show", `${committed.commitSha}:README.md`])).toBe("frozen\n");
+    expect(git(fixture.root, ["log", "-1", "--format=%s", committed.commitSha]).trim()).toBe(
+      "chore(contract): freeze auth interfaces",
+    );
+
+    // A second dirty batch without an explicit message uses the default one.
+    fs.writeFileSync(path.join(fixture.missionWorktree, "protocol.ts"), "export type Dto = 2;\n");
+    const defaulted = commitMissionContractChanges({
+      missionBranch: MISSION_BRANCH,
+      missionWorktreePath: fixture.missionWorktree,
+    });
+    if (!defaulted.ok) {
+      throw new Error(defaulted.message);
+    }
+    expect(defaulted.committed).toBe(true);
+    expect(branchSha(fixture.root, MISSION_BRANCH)).toBe(defaulted.commitSha);
+    expect(git(fixture.root, ["log", "-1", "--format=%s", defaulted.commitSha]).trim()).toBe(
+      "chore: freeze contract interfaces",
+    );
+  });
+
+  it("is a no-op that returns HEAD when the mission worktree is clean", () => {
+    const fixture = makeFixture();
+
+    const result = commitMissionContractChanges({
+      missionBranch: MISSION_BRANCH,
+      missionWorktreePath: fixture.missionWorktree,
+    });
+    if (!result.ok) {
+      throw new Error(result.message);
+    }
+    expect(result.committed).toBe(false);
+    expect(result.commitSha).toBe(fixture.baseSha);
+    expect(branchSha(fixture.root, MISSION_BRANCH)).toBe(fixture.baseSha);
+  });
+
+  it("fails cleanly for a non-git path and for unresolved merge conflicts", () => {
+    const fixture = makeFixture();
+    const plainDir = path.join(fixture.dir, "not-a-repo");
+    fs.mkdirSync(plainDir);
+
+    const outsideRepo = commitMissionContractChanges({
+      missionBranch: MISSION_BRANCH,
+      missionWorktreePath: plainDir,
+    });
+    if (outsideRepo.ok) {
+      throw new Error("expected a non-git path to fail the freeze commit");
+    }
+    expect(outsideRepo.message).toContain("not a git repository");
+
+    // Leave a real merge conflict behind and refuse to commit that tree.
+    fs.writeFileSync(path.join(fixture.missionWorktree, "README.md"), "mission\n");
+    git(fixture.missionWorktree, ["commit", "-q", "-m", "mission side", "README.md"]);
+    fs.writeFileSync(path.join(fixture.root, "README.md"), "main side\n");
+    git(fixture.root, ["commit", "-q", "-m", "main side", "README.md"]);
+    expect(runGit(fixture.missionWorktree, ["merge", "main"]).ok).toBe(false);
+    expect(listUnmergedPaths(fixture.missionWorktree)).toStrictEqual(["README.md"]);
+
+    const conflicted = commitMissionContractChanges({
+      missionBranch: MISSION_BRANCH,
+      missionWorktreePath: fixture.missionWorktree,
+    });
+    if (conflicted.ok) {
+      throw new Error("expected a conflicted mission worktree to fail the freeze commit");
+    }
+    expect(conflicted.message).toContain("unresolved merge conflicts");
+    expect(git(fixture.missionWorktree, ["rev-parse", "HEAD"]).trim()).toBe(
+      branchSha(fixture.root, MISSION_BRANCH),
     );
   });
 });

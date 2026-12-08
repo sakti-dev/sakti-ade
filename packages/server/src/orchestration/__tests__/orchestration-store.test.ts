@@ -6,7 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vite-plus/test";
 
 import { openDb, type OpenedDb } from "../../db/db.ts";
-import { OrchestrationStore } from "../orchestration-store.ts";
+import { contractFilesOf, OrchestrationStore } from "../orchestration-store.ts";
 
 /** The seven Phase 2 tables migration 14 must create. */
 const ORCHESTRATION_TABLES = [
@@ -172,6 +172,26 @@ describe("migration 14", () => {
   });
 });
 
+describe("migration 15", () => {
+  it("adds the nullable contract freeze columns to orchestration_runs", () => {
+    withDb(({ opened }) => {
+      expect(columnNames(opened.sqlite, "orchestration_runs")).toEqual(
+        expect.arrayContaining(["contract_summary", "contract_files_json"]),
+      );
+      const nullable = (
+        opened.sqlite.prepare("PRAGMA table_info(orchestration_runs)").all() as {
+          name: string;
+          notnull: number;
+        }[]
+      ).filter((column) => column.name.startsWith("contract_"));
+      expect(nullable).toHaveLength(2);
+      for (const column of nullable) {
+        expect(column.notnull).toBe(0);
+      }
+    });
+  });
+});
+
 describe("OrchestrationStore.createRunWithGraph", () => {
   it("starts root tasks ready and dependent tasks pending", () => {
     withDb(({ opened, store }) => {
@@ -230,6 +250,46 @@ describe("OrchestrationStore.createRunWithGraph", () => {
           tasks: [{ description: "Build", key: "api", role: "worker", title: "API" }],
         }),
       ).toThrow(/outside this run's graph/u);
+    });
+  });
+
+  it("persists the contract freeze summary and files of a run", () => {
+    withDb(({ opened, store }) => {
+      const missionWorkspaceId = seedMission(opened.sqlite);
+      const { run } = store.createRunWithGraph({
+        contractFiles: ["src/db/schema.ts", "src/protocol.ts"],
+        contractSummary: "Froze the task DTOs and the orchestration schema.",
+        missionWorkspaceId,
+        mode: "max",
+        tasks: [{ description: "Build", key: "api", role: "worker", title: "API" }],
+      });
+
+      const snapshot = store.getRunSnapshot(run.id);
+      expect(snapshot?.run.contractSummary).toBe(
+        "Froze the task DTOs and the orchestration schema.",
+      );
+      expect(contractFilesOf(snapshot?.run ?? run)).toStrictEqual([
+        "src/db/schema.ts",
+        "src/protocol.ts",
+      ]);
+      expect(
+        (
+          opened.sqlite
+            .prepare("SELECT contract_files_json FROM orchestration_runs WHERE id = ?")
+            .get(run.id) as { contract_files_json: string }
+        ).contract_files_json,
+      ).toBe('["src/db/schema.ts","src/protocol.ts"]');
+
+      // A run created without a Contract Freeze stores nulls, not empty strings.
+      const plain = store.createRunWithGraph({
+        missionWorkspaceId,
+        mode: "dag",
+        tasks: [{ description: "Build", key: "api", role: "worker", title: "API" }],
+      });
+      const plainRun = store.getRunSnapshot(plain.run.id)?.run;
+      expect(plainRun?.contractSummary).toBeNull();
+      expect(plainRun?.contractFilesJson).toBeNull();
+      expect(contractFilesOf(plainRun ?? plain.run)).toStrictEqual([]);
     });
   });
 });

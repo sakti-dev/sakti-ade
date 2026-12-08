@@ -89,6 +89,90 @@ const checkoutMissionBranch = (
   return checkedOut.ok ? { ok: true } : { message: checkedOut.stderr, ok: false };
 };
 
+/** Commit message used when the Leader left the Contract Freeze uncommitted. */
+const CONTRACT_FREEZE_COMMIT_MESSAGE = "chore: freeze contract interfaces";
+
+export interface CommitMissionContractChangesInput {
+  readonly missionWorktreePath: string;
+  readonly missionBranch: string;
+  readonly message?: string;
+}
+
+export type CommitMissionContractChangesResult =
+  | {
+      readonly ok: true;
+      /** `HEAD` of the Mission branch after the freeze, dirty or not. */
+      readonly commitSha: string;
+      /** False when the Mission branch already had nothing to commit. */
+      readonly committed: boolean;
+    }
+  | { readonly ok: false; readonly message: string };
+
+/**
+ * Commits whatever the Leader's Contract Freeze turn left dirty on the Mission
+ * branch, so worker worktrees cut afterwards inherit the shared interfaces.
+ *
+ * A clean worktree is a no-op that returns the current `HEAD`; unresolved merge
+ * conflicts and non-git paths fail instead of committing a half-merged tree.
+ */
+export const commitMissionContractChanges = (
+  input: CommitMissionContractChangesInput,
+): CommitMissionContractChangesResult => {
+  if (!isGitRepositoryWithHead(input.missionWorktreePath)) {
+    return {
+      message: `${input.missionWorktreePath} is not a git repository with commits`,
+      ok: false,
+    };
+  }
+  const onMissionBranch = checkoutMissionBranch(input.missionWorktreePath, input.missionBranch);
+  if (!onMissionBranch.ok) {
+    return {
+      message: onMissionBranch.message ?? `cannot check out ${input.missionBranch}`,
+      ok: false,
+    };
+  }
+
+  const unmerged = listUnmergedPaths(input.missionWorktreePath);
+  if (unmerged.length > 0) {
+    return {
+      message: `unresolved merge conflicts on ${input.missionBranch}: ${unmerged.join(", ")}`,
+      ok: false,
+    };
+  }
+
+  const head = runGit(input.missionWorktreePath, ["rev-parse", "HEAD"]);
+  if (!head.ok) {
+    return { message: head.stderr, ok: false };
+  }
+  const currentSha = head.stdout.trim();
+
+  const status = runGit(input.missionWorktreePath, ["status", "--porcelain"]);
+  if (!status.ok) {
+    return { message: status.stderr, ok: false };
+  }
+  if (status.stdout.trim().length === 0) {
+    return { commitSha: currentSha, committed: false, ok: true };
+  }
+
+  const staged = runGit(input.missionWorktreePath, ["add", "-A"]);
+  if (!staged.ok) {
+    return { message: staged.stderr, ok: false };
+  }
+  const committed = runGit(input.missionWorktreePath, [
+    "commit",
+    "-m",
+    input.message ?? CONTRACT_FREEZE_COMMIT_MESSAGE,
+  ]);
+  if (!committed.ok) {
+    return { message: committed.stderr, ok: false };
+  }
+  const committedHead = runGit(input.missionWorktreePath, ["rev-parse", "HEAD"]);
+  if (!committedHead.ok) {
+    return { message: committedHead.stderr, ok: false };
+  }
+  return { commitSha: committedHead.stdout.trim(), committed: true, ok: true };
+};
+
 export interface AllocateWorkerWorktreeInput {
   readonly projectRoot: string;
   readonly missionBranch: string;
@@ -207,13 +291,8 @@ export const integrateWorkerAttempt = (
     };
   }
   const commitSha = head.stdout.trim();
-  const changedFiles = readRangeFiles(
-    input.workerWorktreePath,
-    input.baseCommitSha,
-    commitSha,
-  );
-  const diffStatText =
-    gitDiffStat(input.workerWorktreePath, input.baseCommitSha, commitSha) ?? "";
+  const changedFiles = readRangeFiles(input.workerWorktreePath, input.baseCommitSha, commitSha);
+  const diffStatText = gitDiffStat(input.workerWorktreePath, input.baseCommitSha, commitSha) ?? "";
 
   const onMissionBranch = checkoutMissionBranch(input.missionWorktreePath, input.missionBranch);
   if (!onMissionBranch.ok) {

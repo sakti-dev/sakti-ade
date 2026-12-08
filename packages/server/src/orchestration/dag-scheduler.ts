@@ -15,6 +15,11 @@ import {
 import { missionError } from "../mission/mission-service.ts";
 import type { MissionError } from "../mission/mission-service.ts";
 import type { SequentialOrchestrationInput } from "../mission/orchestration-snapshot.ts";
+import {
+  listMissionSpecFiles,
+  missionSlugFromId,
+  missionSpecDirRelative,
+} from "../mission/spec-files.ts";
 import type {
   MissionOrchestrationSnapshotDto,
   OrchestratorEdgeDto,
@@ -38,6 +43,7 @@ import type {
   TaskSpecInput,
 } from "./dag-graph.ts";
 import { detectOverlappingOwnedPaths, validateDagGraph } from "./dag-graph.ts";
+import { contractFilesOf } from "./orchestration-store.ts";
 import type {
   CreatedRunGraph,
   OrchestrationArtifactRow,
@@ -117,6 +123,10 @@ export interface StartDagRunInput {
   readonly tasks: readonly TaskSpecInput[];
   readonly edges?: readonly TaskEdgeInput[] | undefined;
   readonly maxConcurrent?: number | undefined;
+  /** Contract Freeze prose the Leader froze before this run (optional). */
+  readonly contractSummary?: string | undefined;
+  /** Repo-relative contract files frozen on the Mission branch (optional). */
+  readonly contractFiles?: readonly string[] | undefined;
 }
 
 /** Git/repo facts the scheduler needs for one Mission. */
@@ -126,6 +136,11 @@ export interface DagMissionContext {
   readonly projectRoot: string;
   readonly missionBranch: string;
   readonly missionWorktreePath: string;
+  /**
+   * Spec/ticket paths of `.agents/missions/<slug>/` handed to every worker
+   * prompt. Omitted contexts are filled from disk on demand.
+   */
+  readonly specFiles?: readonly string[] | undefined;
 }
 
 /** The `ChatHub` capabilities the scheduler drives (no env requirements). */
@@ -250,6 +265,27 @@ const parseStringArray = (json: string): readonly string[] => {
   } catch {
     return [];
   }
+};
+
+/**
+ * Spec/ticket paths a worker prompt lists: the Mission context's own list when
+ * the caller resolved it, otherwise read from `.agents/missions/<slug>/` in the
+ * Mission worktree so every worker still gets the approved spec on disk.
+ */
+const specFilePaths = (
+  context: DagMissionContext,
+  missionWorkspaceId: string,
+): readonly string[] => {
+  if (context.specFiles !== undefined) {
+    return context.specFiles;
+  }
+  const slug = missionSlugFromId(missionWorkspaceId);
+  if (slug.length === 0) {
+    return [];
+  }
+  return listMissionSpecFiles(context.missionWorktreePath, slug).map(
+    (file) => `${missionSpecDirRelative(slug)}/${file.path}`,
+  );
 };
 
 /**
@@ -384,6 +420,50 @@ const renderUpstream = (upstream: readonly UpstreamArtifactPointer[]): string =>
     .join("\n");
 };
 
+/** `## Mission spec files` section; empty when the Mission has no spec files. */
+const renderSpecFiles = (specFiles: readonly string[]): string => {
+  if (specFiles.length === 0) {
+    return "";
+  }
+  const list = specFiles.map((file) => `- \`${file}\``).join("\n");
+  return `
+## Mission spec files
+Read these first — they are the Mission's approved spec and work slices:
+${list}
+`;
+};
+
+/**
+ * `## Frozen contract` section; empty when the run froze no shared interfaces.
+ * A worker that redefines one of these files cannot typecheck against the rest
+ * of the build, so the section doubles as the reason to ask instead of edit.
+ */
+const renderFrozenContract = (input: {
+  readonly contractFiles: readonly string[];
+  readonly contractSummary: string;
+  readonly missionBranch: string;
+}): string => {
+  const { contractFiles, contractSummary } = input;
+  if (contractSummary.length === 0 && contractFiles.length === 0) {
+    return "";
+  }
+  const parts: string[] = [];
+  if (contractSummary.length > 0) {
+    parts.push(contractSummary);
+  }
+  if (contractFiles.length > 0) {
+    parts.push(`Frozen files:\n${contractFiles.map((file) => `- \`${file}\``).join("\n")}`);
+  }
+  return `
+## Frozen contract
+The Leader wrote and committed these shared interfaces on \`${input.missionBranch}\` before your worktree was cut, so they exist on disk in your worktree right now.
+
+${parts.join("\n\n")}
+
+Read them before you write code and build against them exactly. Do not redefine shared interfaces these files already declare (DB schemas, protocol DTOs, service signatures, client stubs); if one does not fit your slice, call \`message_leader\` instead of changing it unilaterally.
+`;
+};
+
 /** The prompt one worker receives when its attempt starts. */
 export const buildWorkerPrompt = (input: {
   readonly attemptNumber: number;
@@ -396,6 +476,9 @@ export const buildWorkerPrompt = (input: {
   readonly taskTitle: string;
   readonly upstream: readonly UpstreamArtifactPointer[];
   readonly worktreePath: string;
+  readonly contractFiles?: readonly string[] | undefined;
+  readonly contractSummary?: string | null | undefined;
+  readonly specFiles?: readonly string[] | undefined;
 }): string => {
   const ownedPaths =
     input.ownedPaths.length === 0
@@ -405,6 +488,12 @@ export const buildWorkerPrompt = (input: {
     input.outputSchemaJson === null
       ? ""
       : `\n\`complete_task\` output must satisfy this JSON Schema:\n\`\`\`json\n${input.outputSchemaJson}\n\`\`\`\n`;
+  const specFilesSection = renderSpecFiles(input.specFiles ?? []);
+  const contractSection = renderFrozenContract({
+    contractFiles: input.contractFiles ?? [],
+    contractSummary: (input.contractSummary ?? "").trim(),
+    missionBranch: input.missionBranch,
+  });
 
   return `# Orchestration task \`${input.taskKey}\` — ${input.taskTitle}
 
@@ -414,7 +503,7 @@ You are one worker in a parallel Mission build. Implement exactly this task in y
 - Mission: \`${input.missionId}\` on branch \`${input.missionBranch}\`
 - Your worktree: \`${input.worktreePath}\` (attempt ${input.attemptNumber})
 - Other workers run in parallel in their own worktrees. Never touch files outside your owned paths and never run \`git merge\`, \`git rebase\`, or \`git checkout\` of another branch.
-
+${specFilesSection}${contractSection}
 ## Task
 ${input.taskDescription.trim()}
 
@@ -424,11 +513,16 @@ ${ownedPaths}
 ## Upstream results you build on
 ${renderUpstream(input.upstream)}
 
+## Before you report
+- Run the typecheck and the tests that cover your slice, and make sure they pass.
+- Commit your work in your worktree.
+- Then call \`complete_task\`.
+
 ## Report back with the Mission MCP tools
 - \`message_leader({ kind: "progress", message })\` — post a short progress note without stopping.
 - \`message_leader({ kind: "question", message })\` — ask the leader and stop; your concurrency slot is released until it replies.
 - \`message_leader({ kind: "stuck", message })\` — escalate a blocker you cannot resolve within scope.
-- \`complete_task({ summary, outputJson })\` — commit first, then finish; the leader merges your branch and unblocks downstream tasks.${schemaSection}`;
+- \`complete_task({ summary, outputJson })\` — finish only after your checks pass; the leader merges your branch and unblocks downstream tasks.${schemaSection}`;
 };
 
 /** The prompt that continues an attempt whose branch conflicted on merge. */
@@ -646,7 +740,8 @@ export const buildOwnedPathOverlapWarning = (
     "## Owned-path overlap warning",
     "These tasks claim overlapping paths, so their slices can only merge through `wire-integrate`:",
     ...overlaps.map(
-      (overlap) => `- \`${overlap.aKey}\` and \`${overlap.bKey}\` both claim \`${overlap.overlap}\``,
+      (overlap) =>
+        `- \`${overlap.aKey}\` and \`${overlap.bKey}\` both claim \`${overlap.overlap}\``,
     ),
   ].join("\n");
 };
@@ -1013,7 +1108,12 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
               missionBranch: context.missionBranch,
               tasks: input.tasks,
             })
-          : { edges: input.edges ?? [], overlapWarning: null, tasks: input.tasks, wireTaskKey: null };
+          : {
+              edges: input.edges ?? [],
+              overlapWarning: null,
+              tasks: input.tasks,
+              wireTaskKey: null,
+            };
       const graph = validateDagSpec(augmentation.tasks, augmentation.edges);
       if (!graph.ok) {
         return yield* missionError("invalid_input", graph.message);
@@ -1026,6 +1126,8 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         missionWorkspaceId: input.missionId,
         mode: input.mode,
         tasks: graph.tasks,
+        ...(input.contractSummary === undefined ? {} : { contractSummary: input.contractSummary }),
+        ...(input.contractFiles === undefined ? {} : { contractFiles: input.contractFiles }),
       });
       recordRunOverlapWarning(created, augmentation);
       yield* callbacks.broadcastOrchestration(input.missionId);
@@ -1611,6 +1713,9 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           taskTitle: task.title,
           upstream: upstreamPointers(task),
           worktreePath: allocated.worktreePath,
+          contractFiles: contractFilesOf(run),
+          contractSummary: run.contractSummary,
+          specFiles: specFilePaths(context, run.missionWorkspaceId),
         }),
         run.missionWorkspaceId,
       );

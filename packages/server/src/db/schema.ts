@@ -336,6 +336,13 @@ export const orchestrationRuns = sqliteTable(
       .references(() => workspaces.id, { onDelete: "cascade" }),
     mode: text("mode", { enum: ["seq", "dag", "max"] }).notNull(),
     baseCommitSha: text("base_commit_sha"),
+    /**
+     * Contract Freeze context the Leader handed to `launch_workers`
+     * (migration 15): the prose summary of the frozen shared interfaces and the
+     * repo-relative contract files every worker prompt points at.
+     */
+    contractSummary: text("contract_summary"),
+    contractFilesJson: text("contract_files_json"),
     maxConcurrent: integer("max_concurrent").notNull().default(4),
     maxDepth: integer("max_depth").notNull().default(2),
     status: text("status", {

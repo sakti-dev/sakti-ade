@@ -72,6 +72,25 @@ const transaction = <T>(sqlite: DatabaseSync, fn: () => T): T => {
   }
 };
 
+/**
+ * The Contract Freeze file list a run carries, decoded from
+ * `contractFilesJson`; `[]` when the run froze no contracts.
+ */
+export const contractFilesOf = (run: OrchestrationRunRow): readonly string[] => {
+  if (run.contractFilesJson === null) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(run.contractFilesJson);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed.filter((entry): entry is string => typeof entry === "string");
+  } catch {
+    return [];
+  }
+};
+
 /** One node of the graph a caller wants persisted. */
 export interface OrchestrationTaskInput {
   readonly key: string;
@@ -96,6 +115,10 @@ export interface CreateRunWithGraphInput {
   readonly missionWorkspaceId: string;
   readonly mode: OrchestrationMode;
   readonly baseCommitSha?: string | null;
+  /** Contract Freeze prose the Leader froze on the Mission branch. */
+  readonly contractSummary?: string | null;
+  /** Repo-relative contract files frozen on the Mission branch. */
+  readonly contractFiles?: readonly string[];
   readonly maxConcurrent?: number;
   readonly maxDepth?: number;
   readonly tasks: readonly OrchestrationTaskInput[];
@@ -212,6 +235,9 @@ export class OrchestrationStore {
         baseCommitSha: input.baseCommitSha ?? null,
         completedAt: null,
         consumerGeneration: 1,
+        contractFilesJson:
+          input.contractFiles === undefined ? null : JSON.stringify(input.contractFiles),
+        contractSummary: input.contractSummary ?? null,
         createdAt,
         id: randomUUID(),
         maxConcurrent: input.maxConcurrent ?? 4,

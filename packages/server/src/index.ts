@@ -86,7 +86,7 @@ export {
 } from "./mission/mission-prompts.ts";
 export { MissionError, missionError } from "./mission/mission-service.ts";
 export { mcpWorkspaceKindFor } from "./mission/mission-service.ts";
-export { OrchestrationStore } from "./orchestration/orchestration-store.ts";
+export { contractFilesOf, OrchestrationStore } from "./orchestration/orchestration-store.ts";
 export type {
   AttemptFailureOutcome,
   CompleteTaskInput,
@@ -135,6 +135,7 @@ export type {
 } from "./mission/mission-service.ts";
 export {
   allocateWorkerWorktree,
+  commitMissionContractChanges,
   integrateWorkerAttempt,
   removeWorkerWorktree,
   workerSlug,
@@ -142,6 +143,8 @@ export {
 export type {
   AllocateWorkerWorktreeInput,
   AllocateWorkerWorktreeResult,
+  CommitMissionContractChangesInput,
+  CommitMissionContractChangesResult,
   IntegrateWorkerAttemptInput,
   IntegrateWorkerAttemptResult,
   RemoveWorkerWorktreeInput,

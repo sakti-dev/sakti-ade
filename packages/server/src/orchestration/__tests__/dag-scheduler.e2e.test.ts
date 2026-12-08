@@ -12,6 +12,7 @@ import type { ProjectWithWorkspacesDto, WorkspaceRowDto } from "../../protocol.t
 import { startRuntime } from "../../runtime.ts";
 import type { RuntimeHandle } from "../../runtime.ts";
 import { createMissionWorktree } from "../../worktree/worktree-manager.ts";
+import { commitMissionContractChanges } from "../branch-integrator.ts";
 import type { TaskEdgeInput, TaskSpecInput } from "../dag-graph.ts";
 import {
   buildDbOrchestrationSnapshot,
@@ -26,7 +27,7 @@ import type {
   OrchestrationRunSnapshot,
   OrchestrationTaskRow,
 } from "../orchestration-store.ts";
-import { OrchestrationStore } from "../orchestration-store.ts";
+import { contractFilesOf, OrchestrationStore } from "../orchestration-store.ts";
 
 const HARNESS_SCRIPT_PATH = path.resolve(import.meta.dirname, "../../harness/mock-acp-harness.ts");
 const AUTH = { authorization: "Bearer test-token" };
@@ -638,10 +639,16 @@ describe("DagScheduler struggle watchdog", () => {
 
       // Two failures stay under the threshold: no alert, no leader wake.
       await run(
-        sandbox.scheduler.handleWatchdogToolEvent(workerWorkspaceId, failingCommand("tsc: error 1")),
+        sandbox.scheduler.handleWatchdogToolEvent(
+          workerWorkspaceId,
+          failingCommand("tsc: error 1"),
+        ),
       );
       await run(
-        sandbox.scheduler.handleWatchdogToolEvent(workerWorkspaceId, failingCommand("tsc: error 2")),
+        sandbox.scheduler.handleWatchdogToolEvent(
+          workerWorkspaceId,
+          failingCommand("tsc: error 2"),
+        ),
       );
       expect(sandbox.calls.wakeLeader).toHaveLength(0);
       expect(
@@ -650,7 +657,10 @@ describe("DagScheduler struggle watchdog", () => {
 
       // The third consecutive failure trips the watchdog.
       await run(
-        sandbox.scheduler.handleWatchdogToolEvent(workerWorkspaceId, failingCommand("tsc: error 3")),
+        sandbox.scheduler.handleWatchdogToolEvent(
+          workerWorkspaceId,
+          failingCommand("tsc: error 3"),
+        ),
       );
       const alerts = (sandbox.snapshot()?.messages ?? []).filter(
         (message) => message.kind === "watchdog_alert",
@@ -715,7 +725,9 @@ describe("DagScheduler struggle watchdog", () => {
 
       // `resetOnSteer` also grants a fresh budget: three more failures alert again.
       for (const errorText of ["boom 1", "boom 2", "boom 3"]) {
-        await run(sandbox.scheduler.handleWatchdogToolEvent(workerWorkspaceId, failingCommand(errorText)));
+        await run(
+          sandbox.scheduler.handleWatchdogToolEvent(workerWorkspaceId, failingCommand(errorText)),
+        );
       }
       expect(
         (sandbox.snapshot()?.messages ?? []).filter((m) => m.kind === "watchdog_alert"),
@@ -760,11 +772,12 @@ describe("DagScheduler max contract-first run", () => {
       expect(wireTask.role).toBe("wire");
       expect(wireTask.status).toBe("pending");
       expect(sandbox.calls.started).toHaveLength(2);
-      expect(sandbox.snapshot()?.tasks.map((task) => task.key).sort()).toStrictEqual([
-        "slice-a",
-        "slice-b",
-        "wire-integrate",
-      ]);
+      expect(
+        sandbox
+          .snapshot()
+          ?.tasks.map((task) => task.key)
+          .sort(),
+      ).toStrictEqual(["slice-a", "slice-b", "wire-integrate"]);
       const wireEdges = (sandbox.snapshot()?.edges ?? []).filter(
         (edge) => edge.toTaskId === wireTask.id,
       );
@@ -803,9 +816,9 @@ describe("DagScheduler max contract-first run", () => {
       // The wire worker runs in its own worktree cut from the Mission branch,
       // so it sees both merged slices.
       const wireAttempt = attemptsFor(sandbox, taskByKey(sandbox, "wire-integrate").id).at(-1);
-      expect(fs.existsSync(path.join(wireAttempt?.worktreePath ?? "", "packages/slices/alpha.ts"))).toBe(
-        true,
-      );
+      expect(
+        fs.existsSync(path.join(wireAttempt?.worktreePath ?? "", "packages/slices/alpha.ts")),
+      ).toBe(true);
       expect(wirePrompt).toContain(sandbox.context.missionBranch);
 
       // Completing the wire task finishes the run and hands it to Review.
@@ -835,7 +848,125 @@ describe("DagScheduler max contract-first run", () => {
   });
 });
 
-describe("ChatHub dag approval", () => {  const mcpPost = async (
+describe("DagScheduler contract freeze context", () => {
+  const CONTRACT_FILE = "src/contracts.ts";
+  const CONTRACT_SUMMARY = "Froze the shared orchestration DTOs and the worker contract types.";
+  const SPEC_FILE = ".agents/missions/dag-mission/Plan.md";
+  const SLICES: readonly TaskSpecInput[] = [
+    {
+      description: "Create alpha.ts",
+      key: "a",
+      ownedPaths: ["alpha.ts"],
+      title: "Alpha",
+    },
+    {
+      description: "Create beta.ts",
+      key: "b",
+      ownedPaths: ["beta.ts"],
+      title: "Beta",
+    },
+  ];
+
+  it("cuts worker worktrees from the committed freeze and renders it in the prompt", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-contract-");
+    try {
+      // The Mission spec and the contract the Leader froze on disk, plus the
+      // auto-commit a `launch_workers` call performs when the Leader forgot.
+      const specPath = path.join(sandbox.context.missionWorktreePath, SPEC_FILE);
+      fs.mkdirSync(path.dirname(specPath), { recursive: true });
+      fs.writeFileSync(specPath, "# Plan\n\nShip the frozen contract.\n");
+      const contractPath = path.join(sandbox.context.missionWorktreePath, CONTRACT_FILE);
+      fs.mkdirSync(path.dirname(contractPath), { recursive: true });
+      fs.writeFileSync(contractPath, "export type Frozen = { readonly id: string };\n");
+
+      const frozen = commitMissionContractChanges({
+        missionBranch: sandbox.context.missionBranch,
+        missionWorktreePath: sandbox.context.missionWorktreePath,
+      });
+      if (!frozen.ok) {
+        throw new Error(frozen.message);
+      }
+      expect(frozen.committed).toBe(true);
+
+      const runRow = await run(
+        sandbox.scheduler.startDagRun({
+          contractFiles: [CONTRACT_FILE],
+          contractSummary: CONTRACT_SUMMARY,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: SLICES,
+        }),
+      );
+      expect(runRow.contractSummary).toBe(CONTRACT_SUMMARY);
+      expect(contractFilesOf(runRow)).toStrictEqual([CONTRACT_FILE]);
+      expect(runRow.baseCommitSha).toBe(frozen.commitSha);
+
+      // Every worker worktree is cut after the freeze commit, so the shared
+      // interfaces exist on disk before `tsc` runs inside the slice.
+      expect(sandbox.calls.started).toHaveLength(2);
+      for (const attempt of sandbox.snapshot()?.attempts ?? []) {
+        expect(fs.readFileSync(path.join(attempt.worktreePath, CONTRACT_FILE), "utf-8")).toContain(
+          "Frozen",
+        );
+      }
+
+      for (const call of sandbox.calls.started) {
+        expect(call.prompt).toContain("## Mission spec files");
+        expect(call.prompt).toContain(`\`${SPEC_FILE}\``);
+        expect(call.prompt).toContain("## Frozen contract");
+        expect(call.prompt).toContain(CONTRACT_SUMMARY);
+        expect(call.prompt).toContain(`\`${CONTRACT_FILE}\``);
+        expect(call.prompt).toContain("Do not redefine shared interfaces");
+        expect(call.prompt).toContain("## Before you report");
+        expect(call.prompt).toContain("Run the typecheck and the tests that cover your slice");
+        expect(call.prompt).toContain("`complete_task`");
+      }
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("no-ops a clean freeze and keeps an uncommitted contract off worker worktrees", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-contract-dirty-");
+    try {
+      const clean = commitMissionContractChanges({
+        missionBranch: sandbox.context.missionBranch,
+        missionWorktreePath: sandbox.context.missionWorktreePath,
+      });
+      if (!clean.ok) {
+        throw new Error(clean.message);
+      }
+      expect(clean.committed).toBe(false);
+      expect(clean.commitSha).toBe(
+        git(sandbox.context.missionWorktreePath, ["rev-parse", "HEAD"]).trim(),
+      );
+
+      // Leave the contract uncommitted: worker branches start at the old tip.
+      const contractPath = path.join(sandbox.context.missionWorktreePath, CONTRACT_FILE);
+      fs.mkdirSync(path.dirname(contractPath), { recursive: true });
+      fs.writeFileSync(contractPath, "export type Frozen = { readonly id: string };\n");
+
+      await run(
+        sandbox.scheduler.startDagRun({
+          contractFiles: [CONTRACT_FILE],
+          contractSummary: CONTRACT_SUMMARY,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: SLICES.slice(0, 1),
+        }),
+      );
+      const attempt = sandbox.snapshot()?.attempts[0];
+      expect(fs.existsSync(path.join(attempt?.worktreePath ?? "", CONTRACT_FILE))).toBe(false);
+      // The prompt still points at the freeze, because the file list is metadata.
+      expect(sandbox.calls.started[0]?.prompt).toContain(`\`${CONTRACT_FILE}\``);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("ChatHub dag approval", () => {
+  const mcpPost = async (
     httpUrl: string,
     workspaceId: string,
     body: unknown,

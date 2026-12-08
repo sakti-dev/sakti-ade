@@ -536,6 +536,17 @@ const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    id: 15,
+    name: "orchestration-run-contract-freeze",
+    // Contract Freeze context (`launch_workers` -> `startDagRun`) survives a
+    // server restart and worker retries so every worker prompt can still point
+    // at the shared interfaces the Leader already committed.
+    statements: [
+      "ALTER TABLE orchestration_runs ADD COLUMN contract_summary TEXT",
+      "ALTER TABLE orchestration_runs ADD COLUMN contract_files_json TEXT",
+    ],
+  },
 ];
 
 export interface OpenedDb {
