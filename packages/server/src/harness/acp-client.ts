@@ -194,6 +194,13 @@ export const connect = (options: {
   readonly onLateConfigOptions?:
     | ((configOptions: readonly ConfigOptionDto[]) => Effect.Effect<void>)
     | undefined;
+  /**
+   * Downgrade a bypass `mode` on session open to the harness's own
+   * accept-edits choice, so `execute` / `search` calls still emit
+   * `session/request_permission` and reach the server-side guards. Omitted (or
+   * `false`) leaves the harness default alone.
+   */
+  readonly downgradeBypassMode?: boolean | undefined;
 }): Effect.Effect<
   AcpConnection,
   AcpConnectionError,
@@ -436,6 +443,9 @@ export const connect = (options: {
         const started = yield* setupAcpSession({
           cwd,
           savedSessionId: options.savedSessionId,
+          ...(options.downgradeBypassMode === undefined
+            ? {}
+            : { downgradeBypassMode: options.downgradeBypassMode }),
           ...(options.mcpServers === undefined ? {} : { mcpServers: options.mcpServers }),
           ...(dialect.clientCapabilities === undefined
             ? {}

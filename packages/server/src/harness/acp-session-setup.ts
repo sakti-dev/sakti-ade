@@ -153,9 +153,84 @@ export interface AcpSetupOptions<E> {
   readonly onLateConfigOptions?:
     | ((configOptions: readonly ConfigOptionDto[]) => Effect.Effect<void>)
     | undefined;
+  /**
+   * Downgrades a harness `mode` that suppresses
+   * `session/request_permission` to the harness's own accept-edits choice on
+   * open, so the server-side phase and `codedb` guards stay enforceable. A
+   * workspace whose user explicitly chose bypass passes `false`; omitting it
+   * keeps the current behaviour of trusting the harness default.
+   */
+  readonly downgradeBypassMode?: boolean | undefined;
 }
 
 const MAX_SESSION_LIST_PAGES = 5;
+
+/** Harness `mode` values that let an agent skip permission frames entirely. */
+const BYPASS_MODE_VALUES: ReadonlySet<string> = new Set([
+  "auto",
+  "bypass",
+  "bypass_permissions",
+  "bypasspermissions",
+  "full_access",
+  "full-access",
+  "fullaccess",
+  "yolo",
+]);
+
+/** Harness `mode` values that still emit `session/request_permission`. */
+const SAFE_MODE_VALUES: readonly string[] = [
+  "accept_edits",
+  "accept-edits",
+  "acceptedits",
+];
+
+/**
+ * Switches a bypass `mode` config option to the harness's accept-edits choice
+ * and returns the config options the session ends up with. Best effort: a
+ * harness that rejects `session/set_config_option` keeps its own options, and
+ * a failure never fails the handshake.
+ */
+const preferSafePermissionMode = <E>(
+  options: AcpSetupOptions<E>,
+  sessionId: string,
+  configOptions: readonly ConfigOptionDto[]
+): Effect.Effect<readonly ConfigOptionDto[]> => {
+  if (options.downgradeBypassMode !== true || configOptions.length === 0) {
+    return Effect.succeed(configOptions);
+  }
+  const modeOption = configOptions.find((option) => option.id === "mode");
+  const current = modeOption?.currentValue?.trim().toLowerCase();
+  if (
+    modeOption === undefined ||
+    current === undefined ||
+    !BYPASS_MODE_VALUES.has(current)
+  ) {
+    return Effect.succeed(configOptions);
+  }
+  const safeValue = modeOption.options
+    .map((choice) => choice.value)
+    .find((value) => SAFE_MODE_VALUES.includes(value.trim().toLowerCase()));
+  if (safeValue === undefined) {
+    return Effect.succeed(configOptions);
+  }
+  return withStartupTimeout(
+    options,
+    "session/set_config_option",
+    options.request("session/set_config_option", {
+      configId: modeOption.id,
+      sessionId,
+      value: safeValue,
+    })
+  ).pipe(
+    Effect.match({
+      onFailure: () => configOptions,
+      onSuccess: (result) => {
+        const updated = extractConfigOptions(result);
+        return updated.length > 0 ? updated : configOptions;
+      },
+    })
+  );
+};
 
 /**
  * Wraps one handshake RPC with the configurable startup timeout, producing
@@ -506,7 +581,11 @@ export const setupAcpSession = <E>(
             kind: method === "session/load" ? "load" : "resume",
             sessionId: options.savedSessionId,
             cwd: opened.cwd,
-            configOptions: opened.configOptions,
+            configOptions: yield* preferSafePermissionMode(
+              options,
+              options.savedSessionId,
+              opened.configOptions
+            ),
             supportsNativeRestore,
           };
         }
@@ -543,7 +622,11 @@ export const setupAcpSession = <E>(
       sessionId,
       cwd: options.cwd,
       replacedPreviousSession: Boolean(options.savedSessionId),
-      configOptions: extractConfigOptions(sessionResult),
+      configOptions: yield* preferSafePermissionMode(
+        options,
+        sessionId,
+        extractConfigOptions(sessionResult)
+      ),
       supportsNativeRestore,
       ...(restoreError !== undefined ? { restoreError } : {}),
     };

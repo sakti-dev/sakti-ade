@@ -1,5 +1,6 @@
 import path from "node:path";
 
+import { evaluateCodedbGuard, isShellExecuteTool } from "../codedb/codedb-guard.ts";
 import type { WorkspaceKind } from "../protocol.ts";
 import { isSpecifyEditablePath, missionSpecDirRelative } from "./spec-files.ts";
 
@@ -176,11 +177,11 @@ export const resolvePreToolUseRole = (
   return "unrestricted";
 };
 
-const commandTextFromPermission = (
+/** The shell command a permission frame carries, without the title fallback. */
+const commandFromRawInput = (
   toolCall: Record<string, unknown>,
   knownRawInput: unknown,
-  title: string | undefined,
-): string => {
+): string | undefined => {
   const tcRaw = asRecord(toolCall.rawInput);
   if (typeof tcRaw.command === "string") {
     return tcRaw.command;
@@ -189,11 +190,14 @@ const commandTextFromPermission = (
   if (typeof known.command === "string") {
     return known.command;
   }
-  return title ?? "";
+  return undefined;
 };
 
-const isShellExecuteTool = (kind: string, toolName: string): boolean =>
-  kind === "execute" || toolName === "bash" || toolName === "terminal";
+const commandTextFromPermission = (
+  toolCall: Record<string, unknown>,
+  knownRawInput: unknown,
+  title: string | undefined,
+): string => commandFromRawInput(toolCall, knownRawInput) ?? title ?? "";
 
 /**
  * Evaluates a `session/request_permission` call for the workspace's active
@@ -209,11 +213,15 @@ export const evaluatePhasePermission = (input: {
   readonly knownRawInput?: unknown;
   /** Mission slug (`<projectId>:<slug>` → `<slug>`), so Specify can write its own specs. */
   readonly missionSlug?: string | undefined;
+  /** Workspace root the harness runs in; enables the `codedb` guard. */
+  readonly cwd?: string | undefined;
+  /** Whether `codedb mcp` is attached to this workspace right now. */
+  readonly codedbActive?: boolean | undefined;
+  /** Resolved `codedb` binary used for `outline` index probes. */
+  readonly codedbCommand?: string | undefined;
+  /** Index probe override, so tests never spawn a real `codedb`. */
+  readonly isIndexedFile?: ((cwd: string, targetPath: string) => boolean) | undefined;
 }): PhasePermissionDecision => {
-  if (input.policyMode === "unrestricted") {
-    return { allowAutoApprove: true };
-  }
-
   const p = asRecord(input.params);
   const toolCall = asRecord(p.toolCall);
   const kind = (
@@ -222,6 +230,27 @@ export const evaluatePhasePermission = (input: {
   const toolName = (
     typeof toolCall.toolName === "string" ? toolCall.toolName : (input.toolName ?? "")
   ).toLowerCase();
+  // The `codedb` guard runs before the unrestricted early return on purpose:
+  // redirecting shell searches and built-in search tools to the `codedb` MCP
+  // applies to Plan, Specify, Verify, and unrestricted Build / Work Slice
+  // turns alike, and is orthogonal to what a phase may write.
+  const rawCommand = commandFromRawInput(toolCall, input.knownRawInput);
+  const codedbGuard = evaluateCodedbGuard({
+    codedbActive: input.codedbActive === true,
+    ...(rawCommand === undefined ? {} : { command: rawCommand }),
+    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+    ...(input.codedbCommand === undefined ? {} : { codedbCommand: input.codedbCommand }),
+    ...(input.isIndexedFile === undefined ? {} : { isIndexedFile: input.isIndexedFile }),
+    kind,
+    toolName,
+  });
+  if (!codedbGuard.allowAutoApprove) {
+    return codedbGuard;
+  }
+  if (input.policyMode === "unrestricted") {
+    return { allowAutoApprove: true };
+  }
+
   const isFileMutation =
     FILE_MUTATION_TOOL_KINDS.has(kind) || FILE_MUTATION_TOOL_NAMES.has(toolName);
   const targetPaths = extractTargetPathsFromTool({

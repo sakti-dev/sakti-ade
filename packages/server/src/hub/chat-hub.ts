@@ -1058,6 +1058,16 @@ export class ChatHub extends Context.Service<
           permissionModeByWorkspace.get(workspaceId) ?? "ask";
 
         /**
+         * Whether `codedb mcp` reaches this workspace's harness sessions. The
+         * `codedb` permission guard only redirects shell and built-in search
+         * while the MCP tools replacing them are actually attached.
+         */
+        const codedbActiveFor = (workspaceId: string, workspaceCwd: string): boolean =>
+          (options.mcpServersFor?.(workspaceId, workspaceCwd) ?? []).some(
+            (server) => server.name === "codedb",
+          );
+
+        /**
          * Resolves the workspace's harness (and permission mode) from SQLite
          * the first time it is needed, so a workspace switched or parked in
          * `full_access` before an app restart keeps its dialect
@@ -1663,6 +1673,10 @@ export class ChatHub extends Context.Service<
               dialect: launched.dialect,
               mcpServers:
                 options.mcpServersFor?.(workspaceId, workspaceCwd) ?? [],
+              // A bypass harness mode answers no `session/request_permission`,
+              // which would make the phase and `codedb` guards unenforceable:
+              // only an explicit `full_access` choice keeps bypass on.
+              downgradeBypassMode: permissionMode !== "full_access",
               ...(options.startupTimeoutMs === undefined
                 ? {}
                 : { startupTimeoutMs: options.startupTimeoutMs }),
@@ -1808,6 +1822,8 @@ export class ChatHub extends Context.Service<
                     location === null
                       ? { allowAutoApprove: true }
                       : evaluatePhasePermission({
+                          codedbActive: codedbActiveFor(workspaceId, location.cwd),
+                          cwd: location.cwd,
                           knownRawInput: knownTool?.rawInput,
                           missionSlug:
                             workspaceRow === null ? undefined : missionSlugFromId(workspaceRow.id),

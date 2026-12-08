@@ -534,6 +534,7 @@ You are one worker in a parallel Mission build. Implement exactly this task in y
 - Mission: \`${input.missionId}\` on branch \`${input.missionBranch}\`
 - Your worktree: \`${input.worktreePath}\` (attempt ${input.attemptNumber})
 - Other workers run in parallel in their own worktrees. Never touch files outside your owned paths and never run \`git merge\`, \`git rebase\`, or \`git checkout\` of another branch.
+- Explore code with the \`codedb\` MCP tools first when the server attaches them (\`context\`, \`explain\`/\`around\`, \`callpath\`, \`list_dir\`, \`status\`) instead of shell \`rg\`/\`grep\`/\`cat\` on indexed source files; the server rejects those and redirects you here.
 ${specFilesSection}${contractSection}
 ## Task
 ${input.taskDescription.trim()}

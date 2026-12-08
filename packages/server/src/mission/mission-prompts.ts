@@ -47,6 +47,15 @@ export interface MissionPromptContext {
 const MCP_TOOL_NAMING_NOTE =
   "Note: Your harness exposes tools from the `sakti` MCP server under `<tool>`, `sakti_<tool>`, or `mcp__sakti__<tool>` depending on client naming.";
 
+/**
+ * Standing code-exploration directive for every role. `codedb` is attached per
+ * workspace and the permission guard rejects shell/built-in searches on
+ * indexed source files, so each agent is told the replacement verbs up front
+ * instead of discovering the rejection mid-task.
+ */
+const CODEDB_EXPLORATION_NOTE =
+  "Code exploration: when a `codedb` MCP server is attached, use it FIRST — `context` to orient on a task, `explain`/`around` for one symbol's definition and every call site, `callpath` to trace how execution reaches a callee, `list_dir` for a fast tree, `outline` for one file's structure, and `status` for index health. Shell `rg`/`grep`/`cat`/`head`/`tail`/`sed -n` on indexed source files and built-in search tools are rejected and redirected here; `read_file` still opens one known file.";
+
 const XML_ENTITIES: Readonly<Record<string, string | undefined>> = {
   '"': "&quot;",
   "&": "&amp;",
@@ -112,6 +121,7 @@ export const buildPlanDirective = (context: PlanDirectiveContext): string =>
         ]),
     "How to Call Sakti MCP Tools (`sakti` server):",
     MCP_TOOL_NAMING_NOTE,
+    CODEDB_EXPLORATION_NOTE,
     "- `list_missions({})`: List all Missions (`id`, `name`, `status`, `phase`, `workflow`, `branch`, `pendingApproval`) before proposing work so you avoid duplicates.",
     '- `get_mission({ "missionId": "<projectId>:<slug>" })`: Read full status, phase, workflow, branch, and spec details for one Mission.',
     '- `create_mission({ "name": "<short mission title>", "goal": "<concise Markdown What & Why>", "workflow": "full" | "hotfix", "harnessId"?: "<optional harness id>" })`: Propose a new Mission.',
@@ -168,6 +178,7 @@ const specifyDirectiveLines = (
     "",
     "How to Call Sakti MCP Tools (`sakti` server):",
     MCP_TOOL_NAMING_NOTE,
+    CODEDB_EXPLORATION_NOTE,
     "- Your ONLY lifecycle tool here is `transition_mission` (`create_mission`, `list_missions`, and `get_mission` are Plan-only and unavailable).",
     '- When your plan is concrete and ready for user review, finish by calling:\n  `transition_mission({ "to": "build", "specSummary": "<concise structured Markdown overview of the spec>", "tasks"?: [<work slices>], "edges"?: [<dependencies>], "branchName"?: "<optional safer sakti/* rename>", "workflow"?: "full" | "hotfix" })`',
     `- \`specSummary\` stays required as the concise overview for the **Approve to Build** gate even when you wrote several files; \`hotfix\` may rely on \`specSummary\` only or on \`${specDir}/Plan.md\`.`,
@@ -186,6 +197,7 @@ const buildDirectiveLines = (baseBranch: string): readonly string[] => [
   "",
   "How to Call Sakti MCP Tools (`sakti` server):",
   MCP_TOOL_NAMING_NOTE,
+  CODEDB_EXPLORATION_NOTE,
   "- Your ONLY lifecycle tool here is `transition_mission`.",
   '- When implementation, checks, and branch commits are complete, finish by calling:\n  `transition_mission({ "to": "review" })`',
   '- Calling `transition_mission({ "to": "review" })` triggers a fresh, zero-history **Adversarial Review** turn on your diff against the base branch.',
@@ -225,6 +237,7 @@ const onboardingDirectiveLines = (baseBranch: string): readonly string[] => [
   "",
   "How to Call Sakti MCP Tools (`sakti` server):",
   MCP_TOOL_NAMING_NOTE,
+  CODEDB_EXPLORATION_NOTE,
   "- Your ONLY lifecycle tool is `transition_mission` (`create_mission`, `list_missions`, and `get_mission` are Plan-only and unavailable here).",
   '- When git setup, `AGENTS.md`, `.agents/scripts.json`, and script verification are complete, finish by calling:\n  `transition_mission({ "to": "done", "summary": "<concise Markdown summary of the stack, git state, scripts, and chosen skills>" })`',
   "- `summary` becomes this Mission's plan document and is shown to the user: describe what you actually set up, not what you intend to do.",
@@ -377,6 +390,7 @@ export const buildContractFreezePrompt = (input: {
     "",
     "How to Call Sakti MCP Tools (`sakti` server):",
     MCP_TOOL_NAMING_NOTE,
+    CODEDB_EXPLORATION_NOTE,
     '- Finish by calling exactly one of:\n  `launch_workers({ "contractSummary": "<Markdown contract freeze>", "contractFiles"?: ["<repo-relative path>"], "tasks"?: [<work slices>], "edges"?: [<dependencies>] })`\n  or, if something genuinely blocks you, reply with the blocker and ask the user (never jump to `transition_mission` or implement the slices yourself).',
     "- `launch_workers` commits any uncommitted contract files on this branch, starts the parallel Work Slices from that frozen commit, and appends the `wire-integrate` slice. After it succeeds, stay in this session: you are the one who answers worker questions and merges their work.",
     ...specFilesLines(input.context),
