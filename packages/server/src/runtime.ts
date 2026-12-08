@@ -11,6 +11,7 @@ import { Context, Effect, Exit, Layer, Scope } from "effect";
 import { HttpServer } from "effect/http";
 import { ServeError } from "effect/http/HttpServerError";
 
+import { keepCodedbCurrent } from "./codedb/codedb-bundle.ts";
 import { createHarnessInstaller } from "./harness/harness-installer.ts";
 import type { CreateHarnessRegistryOptions } from "./harness/harness-registry.ts";
 import type { AcpMcpServer } from "./harness/acp-session-setup.ts";
@@ -244,6 +245,13 @@ export const startRuntime = (
   options: RuntimeOptions
 ): Effect.Effect<RuntimeHandle, HistoryError | ServeError, Scope.Scope> =>
   Effect.gen(function* () {
+    // Managed `codedb`: seed `~/.sakti/tools/bin` from the app bundle, then
+    // keep it current in the background for the life of the runtime scope.
+    // Never blocks startup, and the hourly timers stop when the scope closes.
+    yield* Effect.acquireRelease(
+      Effect.sync(() => keepCodedbCurrent()),
+      (updater) => Effect.sync(() => updater.stop())
+    );
     const token = options.token ?? makeToken();
     const worktreesRoot =
       options.worktreesRoot ??

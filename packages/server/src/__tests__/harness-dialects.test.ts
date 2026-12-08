@@ -327,7 +327,8 @@ describe("harness registry", () => {
     expect(launched.spec.env).toStrictEqual({
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
       HOME: "/home/dev",
-      PATH: "/home/dev/.local/bin",
+      // The managed `codedb` directory is appended last, never first.
+      PATH: `/home/dev/.local/bin${path.delimiter}/home/dev/.sakti/tools/bin`,
     });
   });
 });

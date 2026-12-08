@@ -8,6 +8,9 @@ node_modules/
 dist/
 out/
 
+# codedb binaries staged at package time (apps/desktop/scripts/fetch-codedb.mjs)
+apps/desktop/resources/bin/
+
 # direnv
 .direnv/
 .logs/

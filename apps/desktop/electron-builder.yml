@@ -9,6 +9,13 @@ files:
 extraResources:
   - from: node_modules/@sakti-code/server/dist/harness/mock-acp-harness.mjs
     to: harness/mock-acp-harness.mjs
+  # Staged by scripts/fetch-codedb.mjs; resolves to Resources/bin/codedb, the
+  # read-only bundle the server seeds ~/.sakti/tools/bin from on first launch.
+  - from: resources/bin/${platform}-${arch}
+    to: bin
+    filter:
+      - codedb
+      - codedb.exe
 linux:
   target:
     - AppImage

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { composedCodedbPath } from "../codedb/codedb-bundle.ts";
 import type {
   HarnessActiveSource,
   HarnessAvailabilityDto,
@@ -508,6 +509,30 @@ const descriptorFor = (
   state.descriptors.get(normalizeHarnessId(state, harnessId)) ??
   (state.descriptors.get(state.defaultHarnessId) as HarnessDescriptor);
 
+/**
+ * Environment a harness subprocess is spawned with: the dialect's own scrub
+ * (Antigravity needs the host keyring) plus the managed `codedb` directory
+ * appended **last** on `PATH`, so a `codedb` the user installed themselves
+ * still wins.
+ */
+const harnessEnvironment = (
+  state: HarnessRegistryState,
+  current: HarnessDescriptor
+): HarnessEnvironment => {
+  const base =
+    current.scrubEnvironment === undefined
+      ? state.environment
+      : current.scrubEnvironment(state.environment);
+  const pathEntry = base["PATH"];
+  if (pathEntry === undefined) {
+    return base;
+  }
+  return {
+    ...base,
+    PATH: composedCodedbPath(pathEntry, { homeDir: state.homeDir }),
+  };
+};
+
 const specForHarness = (
   state: HarnessRegistryState,
   current: HarnessDescriptor,
@@ -532,26 +557,19 @@ const specForHarness = (
       ? ["--dangerously-skip-permissions"]
       : []),
   ];
+  const environment = harnessEnvironment(state, current);
   if (state.scriptMode) {
-    const scriptEnvironment: Record<string, string> = {
-      ...state.environment,
-      ...(current.id === "antigravity"
-        ? { SAKTI_MOCK_HARNESS: "antigravity" }
-        : {}),
-    };
     return resolveHarnessLaunchSpec(binaryPath, {
       args,
-      env: scriptEnvironment,
+      env: {
+        ...environment,
+        ...(current.id === "antigravity"
+          ? { SAKTI_MOCK_HARNESS: "antigravity" }
+          : {}),
+      },
     });
   }
-  const base = resolveHarnessLaunchSpec(binaryPath, { args });
-  if (current.scrubEnvironment === undefined) {
-    return base;
-  }
-  return {
-    ...base,
-    env: current.scrubEnvironment(state.environment),
-  };
+  return resolveHarnessLaunchSpec(binaryPath, { args, env: environment });
 };
 
 const activeSourceFor = (
