@@ -220,11 +220,6 @@ const parseTaskSpec = (value: unknown, path: string): ParseResult<TaskSpecInput>
   if (!ownedPaths.ok) {
     return ownedPaths;
   }
-  const todos = parseStringList(value.todos, `${path}.todos`, "ordered step strings");
-  if (!todos.ok) {
-    return todos;
-  }
-
   const todos = parseStringList(value.todos, `${path}.todos`, "Todo strings");
   if (!todos.ok) {
     return todos;

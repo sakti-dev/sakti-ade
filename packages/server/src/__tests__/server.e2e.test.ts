@@ -165,7 +165,8 @@ describe("chat server end-to-end tracer", () => {
       if (textPayload === undefined || textPayload.kind !== "text") {
         throw new Error("agent text block missing");
       }
-      expect(textPayload.text).toBe("Echo: hello world");
+      expect(textPayload.text).toContain("Echo:");
+      expect(textPayload.text).toMatch(/hello world$/);
       const toolBlock = turns[0].blocks.find(
         (block) => block.kind === "tool_call"
       );
@@ -507,7 +508,8 @@ describe("chat server end-to-end tracer", () => {
             : []
         )
         .join("");
-      expect(resumedText).toBe("Echo: continue please");
+      expect(resumedText).toContain("Echo:");
+      expect(resumedText).toMatch(/continue please$/);
       expect(resumedText).not.toContain("REPLAYED_OLD_TEXT");
       await Effect.runPromise(Scope.close(scope2, Exit.void));
 

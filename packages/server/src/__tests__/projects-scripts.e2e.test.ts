@@ -218,6 +218,7 @@ describe("projects HTTP CRUD", () => {
           reviewRound: 0,
           specSummary: null,
           status: "todo",
+          workflow: "full",
           worktreePath: root,
         },
       ]);
