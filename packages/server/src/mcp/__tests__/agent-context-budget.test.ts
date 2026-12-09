@@ -6,6 +6,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { toAdvertisedJsonSchema } from "../advertised-json-schema.ts";
 import type { McpWorkspaceKind } from "../mcp-invocation-context.ts";
 import { MAX_PROXY_SCHEMA_BYTES, PROXY_DIRECT_TOOLS } from "../mcp-tool-exposure.ts";
+import { ExploreToolkit } from "../toolkits/explore/tools.ts";
 import { MissionToolkit } from "../toolkits/mission/tools.ts";
 import { PlanToolkit } from "../toolkits/plan/tools.ts";
 import { ToolSearchToolkit } from "../toolkits/tool-search/tools.ts";
@@ -41,6 +42,7 @@ interface ContextBudget {
 const SNAPSHOT_URL = new URL("agent-context-budget.json", import.meta.url);
 
 const TOOLKITS = {
+  ExploreToolkit,
   MissionToolkit,
   PlanToolkit,
   ToolSearchToolkit,
@@ -183,12 +185,14 @@ describe("agent context budget", () => {
       new Set([
         "complete_task",
         "create_mission",
+        "explore",
         "get_mission",
         "launch_workers",
         "list_missions",
         "manage_task",
         "message_leader",
         "message_worker",
+        "orchestration_status",
         "tool_call",
         "tool_search",
         "transition_mission",

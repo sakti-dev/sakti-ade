@@ -16,6 +16,14 @@ An isolated git worktree (and its associated agent) created by **Plan** to execu
 
 A **Mission** that has been completed or dismissed and moved out of the active **Missions** list and Kanban board.
 
+## Adversarial Review
+
+The agent verification loop inside **In Progress** (`build` ↔ `adversarial review`): a fresh, zero-history session that judges the **Mission**'s diff against the spec, strictly read-only. A clean pass hands the **Mission** to **In Review**; findings loop back into **Build**.
+
+## In Review
+
+The manual human phase after **Adversarial Review** passes: the user checks the finished work and completes the merge, requests changes (back to **In Progress**), or returns the **Mission** to **Todo**.
+
 ## Workspace
 
 The active **Plan** or **Mission** currently selected in the left sidebar, which scopes the center **Tabs** and **Chat**.

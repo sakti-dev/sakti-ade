@@ -17,7 +17,7 @@ const ROLE_IDS: readonly ProfileRoleId[] = [
   "plan",
   "specify",
   "build",
-  "review",
+  "verify",
 ];
 
 /** Harness ids the seeds may reference (`vibe-acp` first). */
@@ -49,7 +49,7 @@ export const DEFAULT_PROFILE_SEEDS: readonly ProfileSeed[] = [
       plan: role(DEFAULT_HARNESS_ID),
       specify: null,
       build: role(DEFAULT_HARNESS_ID),
-      review: role(DEFAULT_HARNESS_ID),
+      verify: role(DEFAULT_HARNESS_ID),
     },
   },
   {
@@ -59,7 +59,7 @@ export const DEFAULT_PROFILE_SEEDS: readonly ProfileSeed[] = [
       plan: role(DEFAULT_HARNESS_ID),
       specify: null,
       build: role(DEFAULT_HARNESS_ID),
-      review: role(ANTIGRAVITY_HARNESS_ID),
+      verify: role(ANTIGRAVITY_HARNESS_ID),
     },
   },
   {
@@ -69,7 +69,7 @@ export const DEFAULT_PROFILE_SEEDS: readonly ProfileSeed[] = [
       plan: role(ANTIGRAVITY_HARNESS_ID),
       specify: null,
       build: role(ANTIGRAVITY_HARNESS_ID),
-      review: role(ANTIGRAVITY_HARNESS_ID),
+      verify: role(ANTIGRAVITY_HARNESS_ID),
     },
   },
 ];
@@ -100,8 +100,8 @@ export const roleForWorkspace = (input: {
       // An onboarding Mission runs unrestricted in the project root, so it
       // takes the Build role config.
       return "build";
-    case "review":
-      return "review";
+    case "verify":
+      return "verify";
     default:
       return "plan";
   }
@@ -146,8 +146,8 @@ export const normalizeProfileRoles = (raw: unknown): ProfileRoles => {
   const plan = parseRole(entry["plan"]) ?? role(DEFAULT_HARNESS_ID);
   const specify = parseRole(entry["specify"]);
   const build = parseRole(entry["build"]) ?? plan;
-  const review = parseRole(entry["review"]) ?? plan;
-  return { plan, specify, build, review };
+  const verify = parseRole(entry["verify"]) ?? plan;
+  return { plan, specify, build, verify };
 };
 
 /** True when `value` is one of the four role ids. */

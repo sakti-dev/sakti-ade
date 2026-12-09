@@ -50,6 +50,8 @@ export interface PopoverContentProps {
   role?: "tooltip" | "dialog" | "region";
   style?: Record<string, string | undefined>;
   "aria-label"?: string;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
 }
 
 /**
@@ -103,6 +105,8 @@ export const PopoverContent: ParentComponent<PopoverContentProps> = (props) => {
           panelEl = el;
         }}
         role={props.role}
+        onMouseEnter={() => props.onMouseEnter?.()}
+        onMouseLeave={() => props.onMouseLeave?.()}
         style={props.style}
       >
         {props.children}

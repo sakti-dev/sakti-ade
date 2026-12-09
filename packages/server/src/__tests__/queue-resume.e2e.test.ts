@@ -83,14 +83,22 @@ const startTestRuntime = async (dir: string, label: string): Promise<RuntimeAndS
   return { runtime, scope };
 };
 
-const seedWorkspace = async (runtime: RuntimeHandle, workspaceId: string): Promise<void> => {
+const seedWorkspace = async (
+  runtime: RuntimeHandle,
+  workspaceId: string,
+  options: {
+    readonly kind?: "plan" | "mission" | "worker";
+    readonly parentWorkspaceId?: string;
+  } = {}
+): Promise<void> => {
   await Effect.runPromise(
     runtime.historyStore.seedWorkspace({
+      parentWorkspaceId: options.parentWorkspaceId,
       projectId: "project-1",
       projectName: "Sakti Code",
       projectRootPath: "/tmp/sakti",
       workspaceId,
-      workspaceKind: "plan",
+      workspaceKind: options.kind ?? "plan",
       workspaceName: "Plan",
     }),
   );
@@ -516,6 +524,76 @@ describe("chat server queue / steer / cancel / resume", () => {
       expect(resumedA).toContain("original hung request");
 
       // The summary clears (empty snapshot) after a successful resume.
+      const summaries = events.filter(
+        (e): e is Extract<ServerEvent, { type: "interrupted.summary" }> =>
+          e.type === "interrupted.summary",
+      );
+      expect(summaries.at(-1)?.workspaces).toEqual([]);
+
+      ws.close();
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("workspace.resume settles stale worker turns so Resume All stops re-arming", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-resume-worker-"));
+    const { runtime, scope } = await startTestRuntime(dir, "resume-worker");
+    const missionId = "ws-resume-mission";
+    const workerId = "ws-resume-mission:w:alpha:1";
+    await seedWorkspace(runtime, missionId, { kind: "mission" });
+    await seedWorkspace(runtime, workerId, {
+      kind: "worker",
+      parentWorkspaceId: missionId,
+    });
+
+    try {
+      // Crash aftermath: the dead worker's last turn is `interrupted`; the
+      // owning Mission has no turn of its own.
+      const workerTurn = await Effect.runPromise(
+        runtime.historyStore.createTurn(workerId, "worker slice prompt"),
+      );
+      await Effect.runPromise(
+        runtime.historyStore.completeTurn(workerTurn.turnId, "interrupted")
+      );
+
+      const ws = await openWs(`${runtime.wsUrl}?token=test-token`);
+      const events = collectEvents(ws);
+
+      const connectSummary = await waitFor(
+        new Promise<Extract<ServerEvent, { type: "interrupted.summary" }>>((resolve) => {
+          const interval = setInterval(() => {
+            const found = events.find(
+              (e): e is Extract<ServerEvent, { type: "interrupted.summary" }> =>
+                e.type === "interrupted.summary",
+            );
+            if (found !== undefined) {
+              clearInterval(interval);
+              resolve(found);
+            }
+          }, 10);
+        }),
+        "interrupted.summary on connect",
+      );
+      expect(connectSummary.workspaces.map((w) => w.workspaceId)).toEqual([workerId]);
+
+      // Resume All: the worker session is dead, so its parent Mission run is
+      // revived instead and the stale worker turn must be settled — otherwise
+      // the post-resume summary re-broadcasts it and the toast re-arms on
+      // every click.
+      sendCommand(ws, { type: "workspace.resume" });
+      await waitForCondition(
+        () => {
+          const summaries = events.filter(
+            (e): e is Extract<ServerEvent, { type: "interrupted.summary" }> =>
+              e.type === "interrupted.summary",
+          );
+          return summaries.length >= 2;
+        },
+        "post-resume interrupted.summary",
+        15_000,
+      );
       const summaries = events.filter(
         (e): e is Extract<ServerEvent, { type: "interrupted.summary" }> =>
           e.type === "interrupted.summary",

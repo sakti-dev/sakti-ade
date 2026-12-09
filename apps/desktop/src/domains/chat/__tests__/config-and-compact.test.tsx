@@ -13,6 +13,7 @@ import {
   resetChat,
   sendMessage,
   setPermissionMode,
+  setWorkspaceConfig,
   switchWorkspace,
   workspaceConfig,
   workspaceUsage,
@@ -141,19 +142,14 @@ describe("live composer config selectors, usage, and compact dividers", () => {
     seedActiveChatScope();
   });
 
-  it("shows graceful placeholders until a session publishes configOptions", async () => {
+  it("shows the harness status until a session publishes configOptions", async () => {
     await openComposer();
 
-    const model = selectorButton("Select model");
-    expect(model.disabled).toBeTruthy();
-    expect(model.textContent).toContain("Model");
-
-    const thinking = selectorButton("Select thinking");
-    expect(thinking.disabled).toBeTruthy();
-    expect(thinking.textContent).toContain("Thinking");
+    const status = screen.getByTestId("active-agent-status");
+    expect(status.textContent).toContain("Mistral Vibe");
   });
 
-  it("renders live Model and Thinking selections and writes changes via workspace.setConfig", async () => {
+  it("renders live Model and Thinking selections in the status pill and writes changes via workspace.setConfig", async () => {
     const mock = createMockWsClient();
     connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
     await openComposer();
@@ -161,14 +157,11 @@ describe("live composer config selectors, usage, and compact dividers", () => {
     emitLiveConfig(mock);
     await flush();
 
-    expect(selectorButton("Select model").textContent).toContain(
-      "Mistral Large"
-    );
-    expect(selectorButton("Select thinking").textContent).toContain("Medium");
+    const status = screen.getByTestId("active-agent-status");
+    expect(status.textContent).toContain("Mistral Vibe Mistral Large");
+    expect(status.textContent).toContain("Medium");
 
-    fireEvent.click(selectorButton("Select model"));
-    await flush();
-    fireEvent.click(selectorButton("Mistral Small"));
+    setWorkspaceConfig("model", "mistral-small");
     await flush();
     expect(mock.sent).toContainEqual({
       type: "workspace.setConfig",
@@ -177,9 +170,7 @@ describe("live composer config selectors, usage, and compact dividers", () => {
       value: "mistral-small",
     });
 
-    fireEvent.click(selectorButton("Select thinking"));
-    await flush();
-    fireEvent.click(selectorButton("High"));
+    setWorkspaceConfig("thinking", "high");
     await flush();
     expect(mock.sent).toContainEqual({
       type: "workspace.setConfig",
@@ -189,21 +180,18 @@ describe("live composer config selectors, usage, and compact dividers", () => {
     });
   });
 
-  it("filters Thinking choices by the selected model's _meta.thinking_levels", async () => {
-    const mock = createMockWsClient();
-    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+  it("keeps permission trigger label in sync with the selected option", async () => {
     await openComposer();
+    const trigger = selectorButton("Permission mode");
+    expect(trigger.textContent).toContain("Ask for approval");
 
-    emitLiveConfig(mock);
+    fireEvent.click(trigger);
     await flush();
-
-    fireEvent.click(selectorButton("Select thinking"));
+    fireEvent.click(selectorButton("Accept edits"));
     await flush();
-
-    // "Mistral Large" only allows low/high, so Medium is filtered out.
-    expect(selectorButton("Low")).toBeTruthy();
-    expect(selectorButton("High")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Medium" })).toBeNull();
+    expect(selectorButton("Permission mode").textContent).toContain(
+      "Accept edits"
+    );
   });
 
   it("syncs PermissionSelector changes to the ACP mode option alongside client state", async () => {
@@ -228,7 +216,7 @@ describe("live composer config selectors, usage, and compact dividers", () => {
     });
   });
 
-  it("does not send workspace.setConfig for mode when the harness offers none", async () => {
+  it("still sends workspace.setConfig for mode when the harness offers no ACP mode option", async () => {
     const mock = createMockWsClient();
     connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
     await openComposer();
@@ -247,9 +235,12 @@ describe("live composer config selectors, usage, and compact dividers", () => {
     await flush();
 
     expect(permissionMode()).toBe("full_access");
-    expect(mock.sent).not.toContainEqual(
-      expect.objectContaining({ configId: "mode" })
-    );
+    expect(mock.sent).toContainEqual({
+      type: "workspace.setConfig",
+      workspaceId: "sakti-code:plan",
+      configId: "mode",
+      value: "full_access",
+    });
   });
 
   it("stores coalesced workspace.usage per workspace for the Context panel", async () => {

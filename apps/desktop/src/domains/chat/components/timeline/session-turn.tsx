@@ -1,19 +1,18 @@
+import type { HarnessStartupPhase } from "@sakti-code/server";
 import type { JSX } from "@solidjs/web";
 import { TbOutlineChevronRight } from "solid-icons/tb";
-import {
-  type Accessor,
-  createEffect,
-  createMemo,
-  createSignal,
-  For,
-  Show,
-} from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import type { Accessor } from "solid-js";
 
 import { formatDuration } from "~/domains/chat/lib/format-duration";
 import { stripSystemProgressUpdate } from "~/domains/chat/lib/strip-progress-update";
-import { activeSessionStore } from "~/domains/chat/stores/chat-store";
+import {
+  activeSessionStore,
+  workspaceHarnessPhase,
+} from "~/domains/chat/stores/chat-store";
 import type { MessagePart, Turn, UIMessage } from "~/domains/chat/types";
 import { createLogger } from "~/shared/lib/logger";
+import { WorkingIndicator } from "~/shared/ui/working-indicator";
 
 import { CHAT_COMPACT_STACK_GAP_CLASS, CHAT_STACK_GAP_CLASS } from "../layout";
 import { Part, resolvePartStreaming } from "../parts/message-part";
@@ -21,16 +20,64 @@ import { PartFooter } from "../parts/part-footer";
 import { flattenParts, getNonThinkingParts } from "./thinking-helpers";
 import { TimelineRenderer } from "./timeline-renderer";
 
+const HARNESS_DISPLAY_NAMES: Record<string, string> = {
+  antigravity: "Antigravity",
+  "vibe-acp": "Mistral Vibe",
+};
+
+const formatHarnessStartupLabel = (
+  harnessId: string,
+  phase: HarnessStartupPhase
+): string => {
+  const name = HARNESS_DISPLAY_NAMES[harnessId] ?? harnessId;
+  switch (phase) {
+    case "mcp": {
+      return `Starting ${name} MCP servers`;
+    }
+    case "resume": {
+      return `Resuming ${name} session`;
+    }
+    case "connecting": {
+      return `Connecting to ${name}`;
+    }
+    case "starting":
+    default: {
+      return `Starting ${name}`;
+    }
+  }
+};
+
+/**
+ * A partial view of a turn, produced when the timeline splits a turn around an
+ * anchored gate card: pre-gate content (slice A) renders above the card,
+ * post-gate content (slice B) renders below it as a continuation turn.
+ */
+export interface TurnSlice {
+  /** Intermediates this slice renders (already filtered by the timeline). */
+  readonly intermediates: readonly UIMessage[];
+  /** Whether the turn's summary (final assistant response) renders here. */
+  readonly showSummary: boolean;
+  /** Whether the turn's error banner renders here. */
+  readonly showError: boolean;
+  /** Whether the turn's user message renders here. */
+  readonly showUserMessage: boolean;
+}
+
 export interface SessionTurnProps {
   class?: string;
   /** Called when this turn's height changes (intermediates loaded/evicted). */
   onHeightChanged?: () => void;
   sessionId: string;
+  /**
+   * Render only a slice of the turn. Slices render their timeline directly —
+   * never collapsed — because the collapse affordance belongs to whole turns.
+   */
+  slice?: TurnSlice;
   turn: Accessor<Turn>;
 }
 
-function getUserText(turn: Turn): string {
-  return stripSystemProgressUpdate(turn.userMessage?.content ?? "");
+function getUserText(message: UIMessage | null): string {
+  return stripSystemProgressUpdate(message?.content ?? "");
 }
 
 function getPartCopyText(part: MessagePart): string | undefined {
@@ -74,7 +121,7 @@ function MessageContent(msg: UIMessage, showFooter = false): JSX.Element {
 export function SessionTurn(props: SessionTurnProps): JSX.Element {
   const { actions } = activeSessionStore;
   const log = createLogger({ module: "SessionTurn" });
-  const turn = props.turn;
+  const { turn } = props;
   const [liveMs, setLiveMs] = createSignal(0);
   const [expanded, setExpanded] = createSignal(false);
 
@@ -138,6 +185,9 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
   });
 
   const canCollapse = createMemo(() => {
+    if (props.slice !== undefined) {
+      return false;
+    }
     const t = turn();
     if (t.endedAt === null || t.error) {
       return false;
@@ -157,7 +207,7 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
         endedAt: t.endedAt,
         expanded: expanded(),
         hasDurationHeader: Boolean(
-          durationLabel() && (t.endedAt === null || canCollapse())
+          t.startedAt !== null && (t.endedAt === null || canCollapse())
         ),
         msgCount: t.intermediates.length + (t.summary ? 1 : 0),
         startedAt: t.startedAt,
@@ -167,7 +217,7 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
     },
     (cur, prev) => {
       if (cur.endedAt === null || prev?.endedAt === null) {
-        log.info("live_turn_header", cur);
+        log.debug("live_turn_header", cur);
       } else {
         log.debug("header state", {
           ...cur,
@@ -178,13 +228,34 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
     }
   );
 
-  const intermediateMessages = createMemo(() => turn().intermediates);
+  const intermediateMessages = createMemo(() =>
+    props.slice ? props.slice.intermediates : turn().intermediates
+  );
 
-  const summaryMessage = createMemo(() => turn().summary);
+  const summaryMessage = createMemo(() => {
+    if (props.slice !== undefined && !props.slice.showSummary) {
+      return null;
+    }
+    return turn().summary;
+  });
+
+  const userMessageView = createMemo(() => {
+    if (props.slice !== undefined && !props.slice.showUserMessage) {
+      return null;
+    }
+    return turn().userMessage;
+  });
+
+  const errorView = () => {
+    if (props.slice !== undefined && !props.slice.showError) {
+      return null;
+    }
+    return turn().error;
+  };
 
   const allMessages = createMemo(() => {
-    const t = turn();
-    return [...t.intermediates, ...(t.summary ? [t.summary] : [])];
+    const summary = summaryMessage();
+    return [...intermediateMessages(), ...(summary ? [summary] : [])];
   });
 
   // Flattened parts feed the TimelineRenderer. The individual part references
@@ -202,26 +273,35 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
       data-component="session-turn"
       data-slot="session-turn-root"
     >
-      <Show when={turn().userMessage}>
-        <div
-          class="flex flex-col items-end gap-1 px-3"
-          data-slot="session-turn-user"
-        >
-          <div class="bg-primary text-primary-foreground max-w-[80%] rounded-2xl rounded-br-none px-4 py-2 text-sm @2xl:max-w-[450px] @4xl:max-w-[800px]">
-            <div class="text-primary-foreground/70 mb-1 text-xs font-medium">
-              You
+      <Show when={userMessageView()}>
+        {(userMsg) => (
+          <div
+            class="flex flex-col items-end gap-1 px-3"
+            data-slot="session-turn-user"
+          >
+            <div class="bg-primary text-primary-foreground max-w-[80%] rounded-2xl rounded-br-none px-4 py-2 text-sm @2xl:max-w-[450px] @4xl:max-w-[800px]">
+              <div class="text-primary-foreground/70 mb-1 text-xs font-medium">
+                You
+              </div>
+              <div class="break-words whitespace-pre-wrap">
+                {getUserText(userMsg())}
+              </div>
             </div>
-            {getUserText(turn())}
+            <PartFooter
+              copyText={getUserText(userMsg()) || undefined}
+              timestamp={userMsg().timestamp ?? Date.now()}
+            />
           </div>
-          <PartFooter
-            copyText={getUserText(turn()) || undefined}
-            timestamp={turn().userMessage?.timestamp ?? Date.now()}
-          />
-        </div>
+        )}
       </Show>
 
       <Show
-        when={durationLabel() && (turn().endedAt === null || canCollapse())}
+        when={
+          durationLabel() &&
+          (props.slice !== undefined ||
+            turn().endedAt === null ||
+            canCollapse())
+        }
       >
         <button
           class="border-border/50 text-muted-foreground hover:bg-muted/30 flex w-full items-center gap-2 border-b px-3 py-1.5 text-left text-xs transition-colors disabled:cursor-default disabled:hover:bg-transparent"
@@ -238,7 +318,7 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
             </span>
           </Show>
           <Show when={turn().endedAt === null}>
-            <div class="h-3 w-3 animate-spin rounded-full border-2 border-current border-t-transparent" />
+            <WorkingIndicator />
           </Show>
           <span>
             {turn().endedAt === null
@@ -251,6 +331,34 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
         </button>
       </Show>
 
+      <Show
+        when={
+          turn().endedAt === null &&
+          !summaryMessage() &&
+          intermediateMessages().length === 0 &&
+          !turn().error
+        }
+      >
+        {(() => {
+          const startup = () => workspaceHarnessPhase()[props.sessionId];
+          const label = () => {
+            const entry = startup();
+            return entry === undefined
+              ? "Thinking"
+              : formatHarnessStartupLabel(entry.harnessId, entry.phase);
+          };
+          return (
+            <div
+              class="text-muted-foreground flex items-center gap-2 px-3 py-1.5 text-xs"
+              data-testid="harness-starting-row"
+            >
+              <span class="bg-primary/80 inline-block h-1.5 w-1.5 animate-pulse rounded-full" />
+              <span class="animate-pulse">{label()}</span>
+            </div>
+          );
+        })()}
+      </Show>
+
       {/*
         Non-collapsible turn (streaming, or finished with no intermediates):
         show the timeline. Text parts render prominent inside the timeline, so
@@ -260,23 +368,34 @@ export function SessionTurn(props: SessionTurnProps): JSX.Element {
       <Show
         when={
           !canCollapse() &&
-          (turn().summary || turn().intermediates.length > 0 || turn().error)
+          (summaryMessage() || intermediateMessages().length > 0 || errorView())
         }
       >
         <div
           class="px-3 [overflow-anchor:none]"
           data-slot="session-turn-stream"
         >
-          <Show when={turn().error && !turn().working}>
+          <Show when={errorView() && !turn().working}>
             <div class="bg-destructive/10 text-destructive mb-3 rounded-lg p-3 text-sm">
-              {turn().error}
+              {errorView()}
             </div>
           </Show>
           <TimelineRenderer
             isStreaming={turn().endedAt === null}
             parts={allParts()}
           />
-          <Show when={turn().endedAt !== null && summaryMessage()}>
+          <Show
+            when={(() => {
+              if (turn().endedAt === null) {
+                return null;
+              }
+              const summary = summaryMessage();
+              if (!summary || summary.parts.every((p) => p.type === "notice")) {
+                return null;
+              }
+              return summary;
+            })()}
+          >
             {(summary) => (
               <PartFooter
                 copyText={summary().content || undefined}

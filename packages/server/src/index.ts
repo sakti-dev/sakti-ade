@@ -76,13 +76,21 @@ export type { WorkspaceConfigPrefs, WorkspaceLocation } from "./history/history-
 export { ChatHub, ChatHubError } from "./hub/chat-hub.ts";
 export { ScriptRunner, ScriptRunnerError } from "./scripts/script-runner.ts";
 export type { ScriptRunnerEvent } from "./scripts/script-runner.ts";
+export { TerminalError, TerminalManager } from "./terminal/terminal-manager.ts";
+export type {
+  OpenTerminalInput,
+  PtyProcess,
+  PtySpawner,
+  PtySpawnOptions,
+  TerminalManagerEvent,
+} from "./terminal/terminal-manager.ts";
 export { parseScriptsConfig, readScriptsConfig } from "./scripts/scripts-config.ts";
 export { inspectOnboarding } from "./workspace/onboarding.ts";
 export {
-  MAX_REVIEW_ROUNDS,
-  parseReviewVerdict,
-  REVIEW_VERDICT_ISSUES,
-  REVIEW_VERDICT_PASS,
+  MAX_VERIFY_ROUNDS,
+  parseVerifyVerdict,
+  VERIFY_VERDICT_ISSUES,
+  VERIFY_VERDICT_PASS,
 } from "./mission/mission-prompts.ts";
 export { MissionError, missionError } from "./mission/mission-service.ts";
 export { mcpWorkspaceKindFor } from "./mission/mission-service.ts";

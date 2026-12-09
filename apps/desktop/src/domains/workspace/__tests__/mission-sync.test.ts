@@ -51,7 +51,7 @@ const planRow = {
   pendingApproval: null,
   phase: "done" as const,
   projectId,
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: null,
   status: "todo" as const,
   worktreePath: "/tmp/sakti",
@@ -73,7 +73,7 @@ const missionRow = {
   },
   phase: "specify" as const,
   projectId,
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: "Split compaction noise into one divider.",
   status: "todo" as const,
   worktreePath: "/tmp/sakti/worktrees/timeline-divider",
@@ -129,7 +129,7 @@ describe("mission server sync", () => {
     expect(mission?.phase).toBe("specify");
     expect(mission?.status).toBe("todo");
     expect(mission?.specSummary).toBe("Split compaction noise into one divider.");
-    expect(mission?.reviewRound).toBe(0);
+    expect(mission?.verifyRound).toBe(0);
     expect(mission?.approval).toStrictEqual(missionRow.pendingApproval);
     expect(mission?.goal).toBe("Ship the timeline divider");
   });
@@ -193,8 +193,8 @@ describe("mission server sync", () => {
         ...missionRow,
         overridesProfile: false,
         pendingApproval: null,
-        phase: "review",
-        reviewRound: 2,
+        phase: "verify",
+        verifyRound: 2,
         status: "in_review",
       },
     ]);
@@ -202,6 +202,6 @@ describe("mission server sync", () => {
 
     expect(activeWorkspace()).toStrictEqual({ type: "plan" });
     expect(missions()[0]?.status).toBe("in_review");
-    expect(missions()[0]?.reviewRound).toBe(2);
+    expect(missions()[0]?.verifyRound).toBe(2);
   });
 });

@@ -120,6 +120,15 @@ describe("migration 14", () => {
     const dbPath = path.join(dir, "history.db");
     try {
       const first = openDb(dbPath);
+      // Rewind to the pre-rebuild schema the way an upgrading install would
+      // look: the round column still under its old `review_round` name and
+      // migrations 14 and 18 pending.
+      first.sqlite
+        .prepare("ALTER TABLE workspaces RENAME COLUMN verify_round TO review_round")
+        .run();
+      first.sqlite
+        .prepare("DELETE FROM _migrations WHERE id IN (14, 18)")
+        .run();
       first.sqlite
         .prepare("INSERT INTO projects (id, name, root_path) VALUES ('p1', 'Sakti', '/repo')")
         .run();
@@ -137,8 +146,6 @@ describe("migration 14", () => {
           "INSERT INTO turns (id, workspace_id, seq, user_text) VALUES ('t1', 'ws-mission', 1, 'hi')",
         )
         .run();
-      // Replay the rebuild migration against a populated database.
-      first.sqlite.prepare("DELETE FROM _migrations WHERE id = 14").run();
       first.sqlite.close();
 
       const second = openDb(dbPath);
@@ -152,7 +159,7 @@ describe("migration 14", () => {
         expect(row.phase).toBe("build");
         expect(row.workflow).toBe("hotfix");
         expect(row.goal).toBe("ship it");
-        expect(row.review_round).toBe(2);
+        expect(row.verify_round).toBe(2);
         expect(row.overrides_profile).toBe(1);
         expect(row.next_seq).toBe(7);
         expect(row.parent_workspace_id).toBeNull();

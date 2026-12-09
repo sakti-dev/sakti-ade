@@ -344,6 +344,27 @@ const callTool = (input: {
   }
 
   switch (tool.name) {
+    case "explore": {
+      const task = optionalString(input.args.task);
+      if (task === undefined) {
+        return Effect.succeed(
+          toolError(input.id, "explore requires a non-empty task")
+        );
+      }
+      if (input.executor.explore === undefined) {
+        return Effect.succeed(
+          toolError(input.id, "explore subagent is not configured")
+        );
+      }
+      const cwd = optionalString(input.args.cwd);
+      return Effect.map(
+        input.executor.explore(input.workspaceId, {
+          task,
+          ...(cwd === undefined ? {} : { cwd }),
+        }),
+        (result) => toolResult(input.id, result)
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
+    }
     case "create_mission": {
       const name = optionalString(input.args.name);
       const goal = optionalString(input.args.goal);
@@ -375,6 +396,12 @@ const callTool = (input: {
         toolResult(input.id, { missions }),
       ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
     }
+    case "orchestration_status": {
+      return Effect.map(
+        input.executor.orchestrationStatus(input.workspaceId),
+        (report) => toolResult(input.id, report),
+      ).pipe(Effect.catch((error) => Effect.succeed(toolError(input.id, error.message))));
+    }
     case "get_mission": {
       const missionId = optionalString(input.args.missionId);
       if (missionId === undefined) {
@@ -390,9 +417,9 @@ const callTool = (input: {
     }
     case "transition_mission": {
       const { to } = input.args;
-      if (to !== "build" && to !== "review" && to !== "done") {
+      if (to !== "build" && to !== "verify" && to !== "done") {
         return Effect.succeed(
-          toolError(input.id, 'transition_mission requires to: "build" | "review" | "done"'),
+          toolError(input.id, 'transition_mission requires to: "build" | "verify" | "done"'),
         );
       }
       const rawWorkflow = input.args.workflow;

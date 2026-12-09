@@ -6,11 +6,13 @@ import { createMachine } from "~/shared/lib/state-machine";
 import { computePopoverPosition, PopoverContent } from "~/shared/ui/popover";
 import type { PopoverPosition } from "~/shared/ui/popover";
 
-import {
-  archivedMissions,
-  MISSION_STATUS_LABELS,
-} from "../stores/workspace-store";
+import { archivedMissions } from "../stores/workspace-store";
 import type { Mission } from "../stores/workspace-store";
+import {
+  createDelayedClose,
+  MISSION_POPOVER_ESTIMATED_HEIGHT,
+  MissionPopoverBody,
+} from "./mission-popover-body";
 
 export const ArchivedMissions = () => {
   const [open, setOpen] = createSignal(false);
@@ -42,19 +44,22 @@ export const ArchivedMissions = () => {
     },
   });
 
+  const closeHover = createDelayedClose(() => popover.send({ type: "CLOSE" }));
+
   const handleHover = (
     mission: Mission | null,
     event?: MouseEvent | FocusEvent
   ) => {
     if (mission && event) {
+      closeHover.cancel();
       const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
       popover.send({
         type: "OPEN",
         mission,
-        pos: computePopoverPosition(rect),
+        pos: computePopoverPosition(rect, MISSION_POPOVER_ESTIMATED_HEIGHT),
       });
     } else {
-      popover.send({ type: "CLOSE" });
+      closeHover.schedule();
     }
   };
 
@@ -106,7 +111,9 @@ export const ArchivedMissions = () => {
       </Show>
 
       <PopoverContent
-        class="pointer-events-none fixed left-[238px] flex w-[280px] flex-col gap-2"
+        class="fixed left-[238px] flex w-[320px] flex-col gap-2"
+        onMouseEnter={closeHover.cancel}
+        onMouseLeave={closeHover.schedule}
         open={popover.state() === "open" && Boolean(popover.value().mission)}
         role="tooltip"
         side="right"
@@ -114,24 +121,7 @@ export const ArchivedMissions = () => {
       >
         <Show when={popover.value().mission}>
           {(mission) => (
-            <>
-              <div class="text-foreground text-[13px] font-semibold">
-                {mission().name}
-              </div>
-              <div class="text-muted-foreground text-xs leading-relaxed">
-                {mission().goal}
-              </div>
-              <div class="border-border grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 border-t pt-2 text-[11.5px]">
-                <span class="text-muted-foreground">Worktree</span>
-                <span class="text-foreground font-mono">
-                  {mission().branch}
-                </span>
-                <span class="text-muted-foreground">Status</span>
-                <span class="text-foreground">
-                  {MISSION_STATUS_LABELS[mission().status]} (Archived)
-                </span>
-              </div>
-            </>
+            <MissionPopoverBody mission={mission()} statusSuffix=" (Archived)" />
           )}
         </Show>
       </PopoverContent>

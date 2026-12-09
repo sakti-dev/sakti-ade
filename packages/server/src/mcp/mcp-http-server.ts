@@ -21,6 +21,8 @@ import {
 import { handleMcpMessage, toMcpHttpResponse } from "./mcp-server.ts";
 import { McpToolExposure } from "./mcp-tool-exposure.ts";
 import type { AnnounceListChanged } from "./mcp-tool-exposure.ts";
+import { makeExploreHandlers } from "./toolkits/explore/handlers.ts";
+import { ExploreToolkit } from "./toolkits/explore/tools.ts";
 import { makeMissionHandlers } from "./toolkits/mission/handlers.ts";
 import { MissionToolkit } from "./toolkits/mission/tools.ts";
 import { makePlanHandlers } from "./toolkits/plan/handlers.ts";
@@ -508,6 +510,7 @@ const MISSION_DECLARATIONS = {
   launch_workers: writesMission(),
   manage_task: writesMission(),
   message_worker: writesMission(),
+  orchestration_status: reads(["mission"]),
   transition_mission: writesMission(),
 } as const;
 
@@ -522,16 +525,22 @@ const WORKER_DECLARATIONS = {
  * a proxied call resolves its target here so the tools are reachable behind
  * `McpToolAccess` even when `tools/list` never advertised them.
  */
+const EXPLORE_DECLARATIONS = {
+  explore: reads(["plan", "mission"]),
+} as const;
+
 const SaktiDomainToolkit = Toolkit.merge(
   PlanToolkit,
   MissionToolkit,
-  WorkerToolkit
+  WorkerToolkit,
+  ExploreToolkit
 );
 
 const DOMAIN_DECLARATIONS = {
   ...PLAN_DECLARATIONS,
   ...MISSION_DECLARATIONS,
   ...WORKER_DECLARATIONS,
+  ...EXPLORE_DECLARATIONS,
 } as const;
 
 /**
@@ -589,6 +598,7 @@ const registrationsLayer = (
   const executor = input.missionTools;
   const listed = visibleWhenListed(exposureState.exposure);
   const domainHandlers = {
+    ...makeExploreHandlers(executor, workspaceId),
     ...makeMissionHandlers(executor, workspaceId),
     ...makePlanHandlers(executor, workspaceId),
     ...makeWorkerHandlers(executor, workspaceId),
@@ -647,6 +657,18 @@ const registrationsLayer = (
           WorkerToolkit,
           WORKER_DECLARATIONS,
           makeWorkerHandlers(executor, workspaceId)
+        )
+      )
+    ),
+    McpServer.toolkit(ExploreToolkit).pipe(
+      Layer.provide(
+        visibleTo(["plan", "mission"]).combine(listed).combine(requestScope).layer
+      ),
+      Layer.provide(
+        toToolkitLayer(
+          ExploreToolkit,
+          EXPLORE_DECLARATIONS,
+          makeExploreHandlers(executor, workspaceId)
         )
       )
     ),

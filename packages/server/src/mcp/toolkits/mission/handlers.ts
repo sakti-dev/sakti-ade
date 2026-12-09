@@ -101,6 +101,11 @@ export const makeMissionHandlers = (
         ...(input.mode === undefined ? {} : { mode: input.mode }),
       });
     }),
+  orchestration_status: () =>
+    Effect.gen(function* orchestrationStatus() {
+      const workspaceId = yield* getWorkspaceId;
+      return yield* executor.orchestrationStatus(workspaceId);
+    }),
   transition_mission: (input) =>
     Effect.gen(function* transitionMission() {
       const workspaceId = yield* getWorkspaceId;

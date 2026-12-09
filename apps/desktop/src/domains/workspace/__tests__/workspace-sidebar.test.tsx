@@ -1,8 +1,12 @@
-import type { WorkspaceRowDto } from "@sakti-code/server";
-import { fireEvent, render, screen } from "@solidjs/testing-library";
+import type { ServerEvent, WorkspaceRowDto } from "@sakti-code/server";
+import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { flush } from "solid-js";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import {
+  connectChatRuntime,
+  resetChat,
+} from "~/domains/chat/stores/chat-store";
 import { setActiveProjectId } from "~/domains/project/stores/project-store";
 
 import { ArchivedMissions } from "../components/archived-missions";
@@ -26,7 +30,7 @@ const rows: WorkspaceRowDto[] = [
     overridesProfile: false,
     pendingApproval: null,
     phase: "done",
-    reviewRound: 0,
+    verifyRound: 0,
     specSummary: null,
     name: "Plan",
     projectId,
@@ -42,7 +46,7 @@ const rows: WorkspaceRowDto[] = [
     overridesProfile: false,
     pendingApproval: null,
     phase: "specify",
-    reviewRound: 0,
+    verifyRound: 0,
     specSummary: null,
     name: "Simplify session store",
     projectId,
@@ -58,7 +62,7 @@ const rows: WorkspaceRowDto[] = [
     overridesProfile: false,
     pendingApproval: null,
     phase: "specify",
-    reviewRound: 0,
+    verifyRound: 0,
     specSummary: null,
     name: "Solid v2 migration",
     projectId,
@@ -74,7 +78,7 @@ const rows: WorkspaceRowDto[] = [
     overridesProfile: false,
     pendingApproval: null,
     phase: "specify",
-    reviewRound: 0,
+    verifyRound: 0,
     specSummary: null,
     name: "Setup Tailwind v4",
     projectId,
@@ -85,10 +89,15 @@ const rows: WorkspaceRowDto[] = [
 
 describe(WorkspaceSidebar, () => {
   beforeEach(() => {
+    resetChat();
     resetWorkspaces();
     setProjectWorkspaces(projectId, rows);
     setActiveProjectId(projectId);
     flush();
+  });
+
+  afterEach(() => {
+    resetChat();
   });
 
   it("renders the pinned Plan workspace active by default", () => {
@@ -129,10 +138,15 @@ describe(WorkspaceSidebar, () => {
 
 describe(ArchivedMissions, () => {
   beforeEach(() => {
+    resetChat();
     resetWorkspaces();
     setProjectWorkspaces(projectId, rows);
     setActiveProjectId(projectId);
     flush();
+  });
+
+  afterEach(() => {
+    resetChat();
   });
 
   it("shows the archived count and expands to the archived mission", async () => {
@@ -165,7 +179,52 @@ describe(ArchivedMissions, () => {
     expect(tooltip.textContent).toContain("wt/solid-v2");
 
     await fireEvent.mouseLeave(missionButton);
-    expect(screen.queryByRole("tooltip")).toBeNull();
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+  });
+
+  it("keeps the popover open when the pointer moves from the row onto it", async () => {
+    render(() => <WorkspaceSidebar />);
+
+    const missionButton = screen.getByRole("button", {
+      name: /Solid v2 migration/,
+    });
+    await fireEvent.mouseEnter(missionButton);
+    const tooltip = screen.getByRole("tooltip");
+
+    await fireEvent.mouseLeave(missionButton);
+    await fireEvent.mouseEnter(tooltip);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 400);
+    });
+    flush();
+    expect(screen.queryByRole("tooltip")).not.toBeNull();
+
+    await fireEvent.mouseLeave(tooltip);
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+  });
+
+  it("renders a long mission goal as Markdown inside a height-capped scroll area", async () => {
+    setProjectWorkspaces(projectId, [
+      ...rows.filter((row) => row.id !== `${projectId}:mission-solid`),
+      {
+        ...rows[2]!,
+        goal: "## Why\n\nLong rationale.\n\n## Scope\n\n- first item\n- second item",
+      },
+    ]);
+    flush();
+    render(() => <WorkspaceSidebar />);
+
+    await fireEvent.mouseEnter(
+      screen.getByRole("button", { name: /Solid v2 migration/ })
+    );
+    await flush();
+    const tooltip = screen.getByRole("tooltip");
+    const scroller = tooltip.querySelector("[data-slot='mission-popover-scroll']");
+    expect(scroller).not.toBeNull();
+    expect(scroller?.className).toContain("overflow-y-auto");
+    expect(scroller?.className).toContain("max-h-");
+    expect(scroller?.querySelector("h2")?.textContent).toBe("Why");
+    expect(scroller?.querySelectorAll("li")).toHaveLength(2);
   });
 
   it("groups missions by status and hides empty categories", async () => {
@@ -180,5 +239,53 @@ describe(ArchivedMissions, () => {
     expect(
       screen.queryByRole("button", { name: /Simplify session store/ })
     ).toBeNull();
+  });
+
+  it("shows the animated dot grid on Plan and Mission items while streaming", () => {
+    let onEvent: ((event: ServerEvent) => void) | undefined;
+    const mockClient = {
+      onEvent: (listener: (event: ServerEvent) => void) => {
+        onEvent = listener;
+        return () => {
+          onEvent = undefined;
+        };
+      },
+      send: () => true,
+    } as unknown as Parameters<typeof connectChatRuntime>[0];
+
+    connectChatRuntime(mockClient, "http://127.0.0.1:4000", "tok");
+    render(() => <WorkspaceSidebar />);
+
+    expect(screen.queryAllByTestId("working-indicator")).toHaveLength(0);
+
+    onEvent?.({
+      seq: 1,
+      turnId: "turn-plan",
+      type: "turn.ack",
+      userBlockId: "u-plan",
+      workspaceId: `${projectId}:plan`,
+    });
+    flush();
+
+    const plan = screen.getByRole("button", { name: /Plan/ });
+    expect(
+      plan.querySelector("[data-testid='working-indicator']")
+    ).not.toBeNull();
+
+    onEvent?.({
+      seq: 2,
+      turnId: "turn-mission",
+      type: "turn.ack",
+      userBlockId: "u-mission",
+      workspaceId: `${projectId}:mission-session`,
+    });
+    flush();
+
+    const mission = screen.getByRole("button", {
+      name: /Simplify session store/,
+    });
+    expect(
+      mission.querySelector("[data-testid='working-indicator']")
+    ).not.toBeNull();
   });
 });

@@ -39,14 +39,14 @@ export const PROFILE_ROLE_IDS: readonly ProfileRoleId[] = [
   "plan",
   "specify",
   "build",
-  "review",
+  "verify",
 ];
 
 export const PROFILE_ROLE_LABELS: Record<ProfileRoleId, string> = {
   plan: "Plan",
   specify: "Specify",
   build: "Build",
-  review: "Adversarial Review",
+  verify: "Adversarial Review",
 };
 
 /** Shown whenever a role has no discovered catalog for its harness yet. */
@@ -62,7 +62,7 @@ const DEFAULT_ROLE: ProfileRoleConfig = {
 export const defaultProfileRoles = (): ProfileRoles => ({
   build: { ...DEFAULT_ROLE },
   plan: { ...DEFAULT_ROLE },
-  review: { ...DEFAULT_ROLE },
+  verify: { ...DEFAULT_ROLE },
   specify: { ...DEFAULT_ROLE },
 });
 

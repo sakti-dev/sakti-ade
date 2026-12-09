@@ -50,7 +50,7 @@ const TaskSpec = Schema.Struct({
   ),
   todos: Schema.optional(Schema.Array(Schema.String)).pipe(
     Schema.annotate({
-      description: "Ordered Todo steps for this slice (tracked via `update_todos`).",
+      description: "Ordered Todo steps (tracked via `update_todos`).",
     })
   ),
 });
@@ -64,44 +64,45 @@ const TaskEdge = Schema.Struct({
 
 const TransitionMission = Tool.make("transition_mission", {
   description:
-    'Advance this Mission. `to: "build"` records your spec summary (plus an optional `tasks`/`edges` DAG for `dag` and `max` modes) and pauses for the user\'s Approve to Build gate; `to: "review"` requests a fresh adversarial review of the branch diff; `to: "done"` completes an onboarding Mission once `.agents/scripts.json`, `AGENTS.md`, and git setup are in place.',
+    'Advance this Mission: `to: "build"` records `specSummary` (and optional `tasks`/`edges`) and pauses for Approve to Build; `to: "verify"` requests adversarial review; `to: "done"` records onboarding `summary` and pauses for confirmation.',
   failure: MissionError,
   parameters: Schema.Struct({
     branchName: Schema.optional(Schema.String).pipe(
       Schema.annotate({
-        description:
-          "Optional safe rename of the Mission branch (only honored while still specifying).",
+        description: "Optional Mission branch rename (specifying only).",
+      })
+    ),
+    commitMessage: Schema.optional(Schema.String).pipe(
+      Schema.annotate({
+        description: 'Commit message for onboarding `to: "done"`.',
       })
     ),
     edges: Schema.optional(Schema.Array(TaskEdge)).pipe(
       Schema.annotate({
         description:
-          "Task dependencies: `fromKey` must finish before `toKey` starts. The DAG must be acyclic.",
+          "Acyclic task dependencies (`fromKey` finishes before `toKey`).",
       })
     ),
     specSummary: Schema.optional(Schema.String).pipe(
       Schema.annotate({
-        description:
-          "Concrete Markdown implementation plan produced by specify (rendered as Plan.md in the UI).",
+        description: "Markdown implementation plan (rendered as Plan.md).",
       })
     ),
     summary: Schema.optional(Schema.String).pipe(
       Schema.annotate({
-        description:
-          'Concise Markdown summary of the workspace setup and skill preferences when completing an onboarding Mission (`to: "done"`).',
+        description: 'Markdown setup summary for onboarding `to: "done"`.',
       })
     ),
     tasks: Schema.optional(Schema.Array(TaskSpec)).pipe(
       Schema.annotate({
-        description:
-          "Task DAG for this Mission's build phase (required for `dag`/`max` modes, ignored by `seq`).",
+        description: "Task DAG for `dag`/`max` build phases.",
       })
     ),
-    to: Schema.Literals(["build", "review", "done"]),
+    to: Schema.Literals(["build", "verify", "done"]),
     workflow: Schema.optional(Schema.Literals(["full", "hotfix"])).pipe(
       Schema.annotate({
         description:
-          'Optional workflow escalation while still specifying (`"full"` | `"hotfix"`), e.g. promoting a `hotfix` Mission to `"full"` when a spec/behavior change is discovered.',
+          'Workflow escalation while specifying (`"full"` | `"hotfix"`).',
       })
     ),
   }),
@@ -190,11 +191,20 @@ const LaunchWorkers = Tool.make("launch_workers", {
   success: Schema.Unknown,
 });
 
+const OrchestrationStatus = Tool.make("orchestration_status", {
+  description:
+    "Read the live orchestration run of this Mission: every task's status, the newest worker attempt per task (running / parked / failed / circuit-broken), and the latest run messages. Call this before steering, retrying, splitting, or cancelling a task.",
+  failure: MissionError,
+  parameters: Tool.EmptyParams,
+  success: Schema.Unknown,
+});
+
 export const MissionToolkit = Toolkit.make(
   TransitionMission,
   LaunchWorkers,
   MessageWorker,
-  ManageTask
+  ManageTask,
+  OrchestrationStatus
 );
 
 export type MissionToolHandlers = Toolkit.HandlersFrom<

@@ -358,7 +358,7 @@ describe("Antigravity harness end-to-end", () => {
     }
   });
 
-  it("renders elicitation/create as an inline question card and answers it", async () => {
+  it("auto-declines elicitation/create without rendering a question card", async () => {
     const runtimeInput = await startTestRuntime("agy-elicitation");
     const { runtime } = runtimeInput;
     const workspaceId = "ws-agy-elicitation";
@@ -375,58 +375,15 @@ describe("Antigravity harness end-to-end", () => {
         text: "elicitation_form",
       });
       await waitForCondition(
-        () =>
-          permissionPayloadsOf(events).some(
-            (payload) => payload.question !== undefined
-          ),
-        "elicitation question card"
-      );
-      const card = permissionPayloadsOf(events).find(
-        (payload) => payload.question !== undefined
-      );
-      expect(card?.question).toMatchObject({
-        message: "Which database should I use?",
-      });
-      expect(card?.question?.fields).toStrictEqual([
-        {
-          label: "Engine",
-          name: "engine",
-          options: [
-            { label: "postgres", value: "postgres" },
-            { label: "sqlite", value: "sqlite" },
-          ],
-          type: "choice",
-        },
-        {
-          label: "note",
-          name: "note",
-          placeholder: "Free text note",
-          type: "text",
-        },
-      ]);
-      expect(card?.options.map((option) => option.optionId)).toStrictEqual([
-        "accept",
-        "decline",
-      ]);
-
-      const permissionId = updatesOf(events).find(
-        (e) =>
-          e.payload.kind === "permission" &&
-          (e.payload as { question?: unknown }).question !== undefined
-      )?.blockId;
-      sendCommand(ws, {
-        type: "permission.reply",
-        permissionId,
-        optionId: "accept",
-        content: { engine: "postgres", note: "because" },
-      });
-      await waitForCondition(
         () => turnEndsOf(events).length >= 1,
         "elicitation turn end"
       );
-      expect(textOf(events)).toContain(
-        'ELICITATION_ANSWER: {"action":"accept","content":{"engine":"postgres","note":"because"}}'
-      );
+      expect(
+        permissionPayloadsOf(events).some(
+          (payload) => payload.question !== undefined
+        )
+      ).toBe(false);
+      expect(textOf(events)).toContain('ELICITATION_ANSWER: {"action":"decline"}');
 
       ws.close();
     } finally {
@@ -434,7 +391,7 @@ describe("Antigravity harness end-to-end", () => {
     }
   });
 
-  it("never auto-approves interaction_ prompts, even in full access, and surfaces the security warning", async () => {
+  it("auto-rejects interaction_ prompts even in full access without rendering a question card", async () => {
     const runtimeInput = await startTestRuntime("agy-interaction");
     const { runtime } = runtimeInput;
     const workspaceId = "ws-agy-interaction";
@@ -455,39 +412,10 @@ describe("Antigravity harness end-to-end", () => {
       await sendAndWaitForTurn(ws, events, workspaceId, "needs_permission");
       expect(permissionPayloadsOf(events)).toHaveLength(0);
 
-      // ...but `interaction_` questions still wait for the user.
-      sendCommand(ws, {
-        type: "chat.send",
-        workspaceId,
-        text: "interaction_question",
-      });
-      await waitForCondition(
-        () => permissionPayloadsOf(events).length > 0,
-        "interaction card"
-      );
-      const card = permissionPayloadsOf(events)[0];
-      expect(card?.toolCallId).toBe("interaction_ask_1");
-      expect(card?.question?.message).toBe("Ask question: keep the migration?");
-      expect(card?.warning).toBe("This command writes outside the workspace.");
-
-      const interactionId = updatesOf(events).find(
-        (e) =>
-          e.payload.kind === "permission" &&
-          (e.payload as { toolCallId?: string }).toolCallId ===
-            "interaction_ask_1"
-      )?.blockId;
-      sendCommand(ws, {
-        type: "permission.reply",
-        permissionId: interactionId,
-        optionId: "allow_once",
-      });
-      await waitForCondition(
-        () => turnEndsOf(events).length >= 2,
-        "interaction turn end"
-      );
-      expect(textOf(events)).toContain(
-        'INTERACTION_ANSWER: {"outcome":{"outcome":"selected","optionId":"allow_once"}}'
-      );
+      // ...and `interaction_` question tools are auto-rejected instead of rendering a card.
+      await sendAndWaitForTurn(ws, events, workspaceId, "interaction_question");
+      expect(permissionPayloadsOf(events)).toHaveLength(0);
+      expect(textOf(events)).toContain("INTERACTION_ANSWER:");
 
       ws.close();
     } finally {

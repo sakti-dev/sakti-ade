@@ -447,7 +447,7 @@ describe("chat-store runtime & active-only RAM", () => {
       throw new Error("live turn missing");
     }
     expect(turn.summary?.content).toBe("Here is the directory list.");
-    expect(turn.intermediates.length).toBe(1);
+    expect(turn.intermediates).toHaveLength(1);
 
     const { container, getByText } = render(() =>
       SessionTurn({
@@ -768,5 +768,62 @@ describe("chat-store runtime & active-only RAM", () => {
       "tool_call",
     ]);
     vi.unstubAllGlobals();
+  });
+
+  it("finalizes the thinking part when its block settles mid-turn, while the turn keeps streaming", () => {
+    const mock = createMockWsClient();
+    connectChatRuntime(mock.client, "http://127.0.0.1:4000", "tok");
+
+    sendMessage("settle my thoughts");
+    mock.emit({
+      seq: 1,
+      timestamp: 1000,
+      turnId: "turn-think-settle",
+      type: "turn.ack",
+      userBlockId: "u-ts-1",
+      workspaceId: "sakti-code:plan",
+    });
+    mock.emit({
+      blockId: "b-ts-think",
+      payload: { kind: "thinking", text: "Pondering deeply." },
+      seq: 2,
+      settled: false,
+      turnId: "turn-think-settle",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    // The server settles the thinking block mid-turn; no other part follows it.
+    mock.emit({
+      blockId: "b-ts-think",
+      payload: { kind: "thinking", text: "" },
+      seq: 2,
+      settled: true,
+      turnId: "turn-think-settle",
+      type: "acp.update",
+      workspaceId: "sakti-code:plan",
+    });
+    flush();
+
+    const turn = activeSessionStore.store.turns[0];
+    if (!turn) {
+      throw new Error("turn missing");
+    }
+    // Only the thought ended — the turn itself is still streaming.
+    expect(turn.endedAt).toBeNull();
+
+    const parts = [
+      ...(turn.summary?.parts ?? []),
+      ...turn.intermediates.flatMap((m) => m.parts),
+    ];
+    const thinking = parts.find((p) => p.type === "thinking");
+    if (thinking?.type !== "thinking") {
+      throw new Error("thinking part missing");
+    }
+    // isActive() in ThinkingStep (which drives the streaming caret) requires
+    // endedAt === undefined; the settle must set it so the caret stops.
+    expect(thinking.endedAt).toBeDefined();
+    expect(thinking.isStreaming).toBe(false);
+    // The empty settle delta must not leave an empty part behind.
+    expect(parts.some((p) => p.type === "text" && p.text === "")).toBe(false);
   });
 });

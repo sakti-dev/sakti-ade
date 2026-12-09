@@ -104,6 +104,10 @@ const makeHarness = (overrides: Partial<MissionToolExecutor> = {}): Harness => {
       record("messageWorker", workspaceId, input);
       return Effect.succeed({ taskId: input.taskId });
     },
+    orchestrationStatus: (workspaceId) => {
+      record("orchestrationStatus", workspaceId, {});
+      return Effect.succeed("no active orchestration run");
+    },
     transitionMission: (workspaceId, input) => {
       record("transitionMission", workspaceId, input);
       return Effect.succeed(MISSION_ROW);
@@ -200,7 +204,7 @@ const enumOf = (property: AdvertisedProperty): readonly string[] | undefined =>
   property.anyOf?.find((branch) => branch.enum !== undefined)?.enum;
 
 describe("toolkit schemas", () => {
-  it("advertises the docs contract for all 9 tools", () => {
+  it("advertises the docs contract for all 10 tools", () => {
     const create = PlanToolkit.tools.create_mission;
     const list = PlanToolkit.tools.list_missions;
     const get = PlanToolkit.tools.get_mission;
@@ -208,6 +212,7 @@ describe("toolkit schemas", () => {
     const launchWorkers = MissionToolkit.tools.launch_workers;
     const messageWorker = MissionToolkit.tools.message_worker;
     const manageTask = MissionToolkit.tools.manage_task;
+    const orchestrationStatus = MissionToolkit.tools.orchestration_status;
     const messageLeader = WorkerToolkit.tools.message_leader;
     const completeTask = WorkerToolkit.tools.complete_task;
     const updateTodos = WorkerToolkit.tools.update_todos;
@@ -220,6 +225,7 @@ describe("toolkit schemas", () => {
       launchWorkers.name,
       messageWorker.name,
       manageTask.name,
+      orchestrationStatus.name,
       messageLeader.name,
       completeTask.name,
       updateTodos.name,
@@ -231,6 +237,7 @@ describe("toolkit schemas", () => {
       "launch_workers",
       "message_worker",
       "manage_task",
+      "orchestration_status",
       "message_leader",
       "complete_task",
       "update_todos",
@@ -255,7 +262,7 @@ describe("toolkit schemas", () => {
     ]);
     expect(enumOf(propertyOf(transition, "to"))).toStrictEqual([
       "build",
-      "review",
+      "verify",
       "done",
     ]);
     expect(enumOf(propertyOf(transition, "workflow"))).toStrictEqual([

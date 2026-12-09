@@ -2,7 +2,6 @@ import type { FileGitFlag, FileTreeFileDto } from "@sakti-code/server";
 import {
   createEffect,
   createMemo,
-  createSignal,
   For,
   onCleanup,
   Show,
@@ -26,6 +25,7 @@ import {
   filesMode,
   filesQuery,
   filesRefreshTick,
+  isFolderExpanded,
   refreshFileTree,
   requestFilesRefresh,
   runFileSearch,
@@ -35,6 +35,7 @@ import {
   setChangesOnly,
   setFilesMode,
   setFilesQuery,
+  toggleFolderExpanded,
 } from "../stores/inspector-store";
 
 const STATUS_TONE: Record<FileGitFlag, string> = {
@@ -45,61 +46,80 @@ const STATUS_TONE: Record<FileGitFlag, string> = {
   U: "text-success",
 };
 
-interface FileRow {
+interface FolderTreeNode {
+  readonly changedCount: number;
+  readonly children: TreeNode[];
   readonly depth: number;
-  readonly kind: "file" | "folder";
+  readonly kind: "folder";
+  readonly name: string;
+  readonly path: string;
+}
+
+interface FileTreeNode {
+  readonly depth: number;
+  readonly kind: "file";
   readonly name: string;
   readonly path: string;
   readonly status: FileGitFlag | null;
-  readonly changedCount: number;
 }
 
-const isUnderCollapsed = (
-  filePath: string,
-  collapsed: Record<string, boolean>
-): boolean =>
-  Object.keys(collapsed).some(
-    (folder) => collapsed[folder] === true && filePath.startsWith(`${folder}/`)
-  );
+type TreeNode = FileTreeNode | FolderTreeNode;
 
 const matchesQuery = (filePath: string, query: string): boolean =>
   query.length === 0 || filePath.toLowerCase().includes(query);
 
-/**
- * Flattens visible files into tree rows: implicit folders come first, then
- * their files, honouring collapse state and the active filters.
- */
-const buildRows = (
-  files: readonly FileTreeFileDto[],
-  collapsed: Record<string, boolean>,
-  changedCounts: ReadonlyMap<string, number>
-): readonly FileRow[] => {
-  const rows: FileRow[] = [];
-  const emitted = new Set<string>();
-  for (const file of files) {
-    if (isUnderCollapsed(file.path, collapsed)) {
-      continue;
+const compareNodes = (a: TreeNode, b: TreeNode): number => {
+  if (a.kind !== b.kind) {
+    return a.kind === "folder" ? -1 : 1;
+  }
+  return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+};
+
+const sortTree = (nodes: TreeNode[]): void => {
+  nodes.sort(compareNodes);
+  for (const node of nodes) {
+    if (node.kind === "folder") {
+      sortTree(node.children);
     }
+  }
+};
+
+/**
+ * Builds a VS Code-style hierarchical tree (folders first, sorted
+ * alphabetically) once per file-list / filter change.
+ */
+const buildTree = (
+  files: readonly FileTreeFileDto[],
+  changedCounts: ReadonlyMap<string, number>
+): readonly TreeNode[] => {
+  const root: TreeNode[] = [];
+  const foldersByPath = new Map<string, FolderTreeNode>();
+
+  for (const file of files) {
     const segments = file.path.split("/");
     const directories = segments.slice(0, -1);
+    let parentChildren = root;
     let prefix = "";
+
     for (const [index, directory] of directories.entries()) {
       prefix = prefix === "" ? directory : `${prefix}/${directory}`;
-      if (emitted.has(prefix)) {
-        continue;
+      let folder = foldersByPath.get(prefix);
+      if (!folder) {
+        folder = {
+          changedCount: changedCounts.get(prefix) ?? 0,
+          children: [],
+          depth: index,
+          kind: "folder",
+          name: directory,
+          path: prefix,
+        };
+        foldersByPath.set(prefix, folder);
+        parentChildren.push(folder);
       }
-      emitted.add(prefix);
-      rows.push({
-        changedCount: changedCounts.get(prefix) ?? 0,
-        depth: index,
-        kind: "folder",
-        name: directory,
-        path: prefix,
-        status: null,
-      });
+      parentChildren = folder.children;
     }
-    rows.push({
-      changedCount: 0,
+
+    parentChildren.push({
       depth: directories.length,
       kind: "file",
       name: segments.at(-1) ?? file.path,
@@ -107,7 +127,9 @@ const buildRows = (
       status: file.status,
     });
   }
-  return rows;
+
+  sortTree(root);
+  return root;
 };
 
 const FILE_MODE_OPTIONS = FILE_MODES.map((mode) => ({
@@ -124,9 +146,71 @@ const ModeSwitch = () => (
   />
 );
 
-const NamesList = () => {
-  const [collapsed, setCollapsed] = createSignal<Record<string, boolean>>({});
+const TreeNodeRow = (props: {
+  readonly node: TreeNode;
+  readonly forceExpand: () => boolean;
+}) => {
+  const workspaceId = () => activeContextKey();
 
+  if (props.node.kind === "file") {
+    const file = props.node;
+    return (
+      <TreeItem
+        depth={file.depth}
+        kind="file"
+        label={file.name}
+        meta={
+          <Show when={file.status}>
+            {(status) => (
+              <span
+                class={cn("text-[10px] font-semibold", STATUS_TONE[status()])}
+              >
+                {status()}
+              </span>
+            )}
+          </Show>
+        }
+        onSelect={() => openFileTab(file.path)}
+      />
+    );
+  }
+
+  const folder = props.node;
+  const expanded = () =>
+    props.forceExpand() || isFolderExpanded(workspaceId(), folder.path);
+
+  return (
+    <>
+      <TreeItem
+        depth={folder.depth}
+        expanded={expanded()}
+        kind="folder"
+        label={folder.name}
+        meta={
+          <Show when={folder.changedCount > 0}>
+            <span class="text-warning text-[10px] font-semibold">
+              {folder.changedCount}
+            </span>
+          </Show>
+        }
+        onSelect={() => {
+          if (!props.forceExpand()) {
+            toggleFolderExpanded(workspaceId(), folder.path);
+          }
+        }}
+      />
+      <Show when={expanded()}>
+        <For each={folder.children}>
+          {(child) => (
+            <TreeNodeRow forceExpand={props.forceExpand} node={child} />
+          )}
+        </For>
+      </Show>
+    </>
+  );
+};
+
+const NamesList = () => {
   const changedCounts = createMemo(() => {
     const counts = new Map<string, number>();
     for (const folder of fileTree()?.folders ?? []) {
@@ -144,64 +228,22 @@ const NamesList = () => {
     );
   });
 
-  const rows = createMemo(() =>
-    buildRows(filteredFiles(), collapsed(), changedCounts())
+  const treeNodes = createMemo(() =>
+    buildTree(filteredFiles(), changedCounts())
   );
 
-  const toggleFolder = (folderPath: string): void => {
-    setCollapsed((prev) => ({
-      ...prev,
-      [folderPath]: prev[folderPath] !== true,
-    }));
-  };
+  const forceExpand = createMemo(
+    () => filesQuery().trim().length > 0 || changesOnly()
+  );
 
   return (
     <>
       <Tree aria-label="Workspace files">
-        <For each={rows()}>
-          {(row) => {
-            const folder = row.kind === "folder";
-            return (
-              <TreeItem
-                depth={row.depth}
-                expanded={folder ? collapsed()[row.path] !== true : undefined}
-                kind={row.kind}
-                label={row.name}
-                meta={
-                  folder ? (
-                    <Show when={row.changedCount > 0}>
-                      <span class="text-warning text-[10px] font-semibold">
-                        {row.changedCount}
-                      </span>
-                    </Show>
-                  ) : (
-                    <Show when={row.status}>
-                      {(status) => (
-                        <span
-                          class={cn(
-                            "text-[10px] font-semibold",
-                            STATUS_TONE[status()]
-                          )}
-                        >
-                          {status()}
-                        </span>
-                      )}
-                    </Show>
-                  )
-                }
-                onSelect={() => {
-                  if (folder) {
-                    toggleFolder(row.path);
-                  } else {
-                    openFileTab(row.path);
-                  }
-                }}
-              />
-            );
-          }}
+        <For each={treeNodes()}>
+          {(node) => <TreeNodeRow forceExpand={forceExpand} node={node} />}
         </For>
       </Tree>
-      <Show when={rows().length === 0}>
+      <Show when={treeNodes().length === 0}>
         <p class="text-muted-foreground px-2 text-xs">
           {changesOnly() ? "No changed files." : "No files match."}
         </p>

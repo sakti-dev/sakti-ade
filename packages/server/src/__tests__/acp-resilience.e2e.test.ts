@@ -393,6 +393,58 @@ describe("ACP lifecycle resilience (Phases 1 & 2)", () => {
     }
   });
 
+  it("recovers a reattached session whose stale in-flight turn rejects the prompt", async () => {
+    // The mock arms a stale in-flight turn on session/load, mirroring vibe-acp
+    // resuming a session that was interrupted mid-turn: the first prompt is
+    // rejected with "A turn is already running" until a session/cancel lands.
+    process.env["SAKTI_MOCK_STUCK_TURN_ON_LOAD"] = "1";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-stuck-turn-"));
+    const { runtime, scope } = await startTestRuntime(dir, "stuck-turn");
+    const workspaceId = "ws-stuck-turn-1";
+    await seedWorkspace(runtime, workspaceId);
+
+    try {
+      const ws = await openWs(`${runtime.wsUrl}?token=test-token`);
+      const events = collectEvents(ws);
+
+      // Turn 1 opens a fresh session and records the subprocess pid.
+      sendCommand(ws, { type: "chat.send", workspaceId, text: "report_pid" });
+      await waitForCondition(
+        () => turnEndsOf(events).length >= 1,
+        "first turn.end"
+      );
+      const pid = extractPid(events);
+      expect(isProcessAlive(pid)).toBe(true);
+
+      // Kill the warm subprocess; the next turn reattaches via session/load,
+      // which arms the stale in-flight turn.
+      process.kill(pid, "SIGKILL");
+      await sleep(300);
+
+      // The reattached prompt must cancel the stale turn and retry instead of
+      // failing the turn with "A turn is already running".
+      sendCommand(ws, {
+        type: "chat.send",
+        workspaceId,
+        text: "count-prompts",
+      });
+      await waitForCondition(
+        () => turnEndsOf(events).length >= 2,
+        "second turn.end"
+      );
+      const secondEnd = turnEndsOf(events).at(-1);
+      expect(secondEnd?.status).toBe("completed");
+      expect(textOf(events)).toContain("count-1");
+      expect(serverErrorsOf(events)).toEqual([]);
+
+      ws.close();
+    } finally {
+      delete process.env["SAKTI_MOCK_STUCK_TURN_ON_LOAD"];
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("pins the idle reaper while an unclaimed permission waits for approval", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-pin-"));
     const { runtime, scope } = await startTestRuntime(dir, "pin", {

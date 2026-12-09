@@ -7,6 +7,9 @@ import {
 } from "~/domains/inspector/stores/inspector-store";
 import { connectScriptsRuntime, refreshScripts } from "~/domains/tabs/stores/scripts-store";
 import {
+  connectTerminalRuntime,
+} from "~/domains/terminal/stores/terminal-store";
+import {
   activeContextKey,
   setMissionOrchestrationSnapshot,
   setProjectWorkspaces,
@@ -63,6 +66,7 @@ export const addProjectFromFolder = async (
 export const initializeDesktopRuntime = (config: ServerApiConfig, wsClient: WsClient): void => {
   setServerApiConfig(config);
   connectScriptsRuntime(wsClient);
+  connectTerminalRuntime(wsClient);
   // Turn end and file-mutating tool calls invalidate the Files tree;
   // turn end and coalesced usage frames re-read the Context pane.
   connectFilesRefresh(wsClient);

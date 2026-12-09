@@ -517,7 +517,7 @@ const profileRoles = (input: {
   readonly plan: string;
   readonly specify: string | null;
   readonly build: string;
-  readonly review: string;
+  readonly verify: string;
   readonly buildModel?: string | null;
   readonly buildThinking?: string | null;
 }): ProfileRoles => ({
@@ -527,7 +527,7 @@ const profileRoles = (input: {
     thinkingLevel: input.buildThinking ?? null,
   },
   plan: { harnessId: input.plan, modelId: null, thinkingLevel: null },
-  review: { harnessId: input.review, modelId: null, thinkingLevel: null },
+  verify: { harnessId: input.verify, modelId: null, thinkingLevel: null },
   specify:
     input.specify === null
       ? null
@@ -563,20 +563,20 @@ describe("Profiles CRUD over HTTP", () => {
         thinkingLevel: null,
       });
       expect(balanced?.roles.specify).toBeNull();
-      expect(deep?.roles.review.harnessId).toBe("antigravity");
+      expect(deep?.roles.verify.harnessId).toBe("antigravity");
 
       const created = await createProfile(runtime.httpUrl, {
         name: "Ship It",
         roles: profileRoles({
           build: "vibe-acp",
           plan: "vibe-acp",
-          review: "antigravity",
+          verify: "antigravity",
           specify: null,
         }),
       });
       expect(created.id).toBe("ship-it");
       expect(created.isBuiltin).toBe(false);
-      expect(created.roles.review).toStrictEqual({
+      expect(created.roles.verify).toStrictEqual({
         harnessId: "antigravity",
         modelId: null,
         thinkingLevel: null,
@@ -594,7 +594,7 @@ describe("Profiles CRUD over HTTP", () => {
               buildModel: "mistral-small",
               buildThinking: "high",
               plan: "antigravity",
-              review: "antigravity",
+              verify: "antigravity",
               specify: "vibe-acp",
             }),
           }),
@@ -780,7 +780,7 @@ describe("Workspace precedence vs the active Profile", () => {
         roles: profileRoles({
           build: "vibe-acp",
           plan: "antigravity",
-          review: "vibe-acp",
+          verify: "vibe-acp",
           specify: "antigravity",
         }),
       });
@@ -889,7 +889,7 @@ describe("Approve to Build role handoff", () => {
           buildModel: "mistral-small",
           buildThinking: "high",
           plan: "vibe-acp",
-          review: "vibe-acp",
+          verify: "vibe-acp",
           specify: "vibe-acp",
         }),
       });
@@ -953,7 +953,7 @@ describe("Approve to Build role handoff", () => {
         roles: profileRoles({
           build: "antigravity",
           plan: "vibe-acp",
-          review: "vibe-acp",
+          verify: "vibe-acp",
           specify: "vibe-acp",
         }),
       });
@@ -1010,7 +1010,7 @@ describe("Adversarial Review role", () => {
         roles: profileRoles({
           build: "vibe-acp",
           plan: "vibe-acp",
-          review: "antigravity",
+          verify: "antigravity",
           specify: "vibe-acp",
         }),
       });
@@ -1021,20 +1021,20 @@ describe("Adversarial Review role", () => {
       await waitForLatestTurnSettled(runtime.httpUrl, missionId, "build turn");
 
       const toReview = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
-        to: "review",
+        to: "verify",
       });
       expect(toReview.isError, toReview.text).toBe(false);
 
       await waitForMission(
         runtime.httpUrl,
         missionId,
-        (mission) => mission.phase === "review",
-        "review phase",
+        (mission) => mission.phase === "verify",
+        "verify phase",
       );
       expect(
         (await Effect.runPromise(runtime.historyStore.getWorkspaceSession(missionId)))?.harnessId,
       ).toBe("antigravity");
-      const reviewTurn = await waitForLatestTurnSettled(runtime.httpUrl, missionId, "review turn");
+      const reviewTurn = await waitForLatestTurnSettled(runtime.httpUrl, missionId, "verify turn");
       expect(reviewTurn.userText).toContain("Adversarial Review agent");
       // Fresh, zero-history session (recycled subprocess resets the counter).
       expect(turnText(await readTurns(runtime.httpUrl, missionId))).toContain(
@@ -1114,7 +1114,7 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
             roles: profileRoles({
               build: "vibe-acp",
               plan: "antigravity",
-              review: "vibe-acp",
+              verify: "vibe-acp",
               specify: "antigravity",
             }),
           }),
@@ -1327,7 +1327,7 @@ describe("Active Profile sync, null hydration, and switch-back continuity", () =
             roles: profileRoles({
               build: "vibe-acp",
               plan: "antigravity",
-              review: "vibe-acp",
+              verify: "vibe-acp",
               specify: "antigravity",
             }),
           }),

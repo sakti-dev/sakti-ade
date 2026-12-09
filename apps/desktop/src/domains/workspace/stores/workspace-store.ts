@@ -45,7 +45,7 @@ export interface Mission {
   phase: MissionPhase;
   workflow?: MissionWorkflow;
   specSummary: string | null;
-  reviewRound: number;
+  verifyRound: number;
   /** Non-null while the Mission is paused at Approve to Build. */
   approval: MissionApprovalDto | null;
 }
@@ -73,7 +73,7 @@ const toMission = (row: WorkspaceRowDto): Mission => ({
   name: row.name,
   phase: row.phase,
   workflow: row.workflow ?? "full",
-  reviewRound: row.reviewRound,
+  verifyRound: row.verifyRound,
   specSummary: row.specSummary,
   ...(row.goal === null ? {} : { goal: row.goal }),
   ...(row.worktreePath === null ? {} : { worktreePath: row.worktreePath }),
@@ -262,7 +262,7 @@ const orchestrationForMission = (mission: Mission): MissionOrchestrationSnapshot
     goal: mission.goal ?? null,
     id: mission.id,
     phase: mission.phase,
-    reviewRound: mission.reviewRound,
+    verifyRound: mission.verifyRound,
     specSummary: mission.specSummary,
     status: mission.status,
   });
@@ -359,6 +359,8 @@ const performMissionAction = async (
   options?: {
     readonly activateCreatedMission?: boolean;
     readonly baseBranch?: string | undefined;
+    readonly commit?: boolean | undefined;
+    readonly commitMessage?: string | undefined;
     readonly mode?: BuildExecutionMode | undefined;
   },
 ): Promise<void> => {
@@ -367,6 +369,10 @@ const performMissionAction = async (
   try {
     const result = await runMissionAction(missionId, route, {
       ...(options?.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
+      ...(options?.commit === undefined ? {} : { commit: options.commit }),
+      ...(options?.commitMessage === undefined
+        ? {}
+        : { commitMessage: options.commitMessage }),
       mode: options?.mode,
     });
     if (result.mission !== null) {
@@ -410,8 +416,17 @@ const approveMissionBuild = (missionId: string, mode?: BuildExecutionMode): Prom
 const completeMissionMerge = (missionId: string): Promise<void> =>
   performMissionAction(missionId, "complete-merge");
 
-const markMissionDone = (missionId: string): Promise<void> =>
-  performMissionAction(missionId, "mark-done");
+const markMissionDone = (
+  missionId: string,
+  options?: {
+    readonly commit?: boolean | undefined;
+    readonly commitMessage?: string | undefined;
+  },
+): Promise<void> =>
+  performMissionAction(missionId, "mark-done", {
+    commit: options?.commit,
+    commitMessage: options?.commitMessage,
+  });
 
 /**
  * Creates (or re-focuses) the project's Onboarding Mission from the Plan

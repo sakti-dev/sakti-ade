@@ -4,6 +4,7 @@ import { Tool } from "effect/ai";
 import { toAdvertisedJsonSchema } from "./advertised-json-schema.ts";
 import type { AdvertisedJsonSchema } from "./advertised-json-schema.ts";
 import type { McpToolExposureMode, McpWorkspaceKind } from "./mcp-invocation-context.ts";
+import { ExploreToolkit } from "./toolkits/explore/tools.ts";
 import { MissionToolkit } from "./toolkits/mission/tools.ts";
 import { PlanToolkit } from "./toolkits/plan/tools.ts";
 import { TOOL_CALL, TOOL_SEARCH } from "./toolkits/tool-search/tools.ts";
@@ -27,8 +28,12 @@ export const MAX_RESULTS = 10;
  *
  * Antigravity truncates tool results around 10 KB, so the packed
  * `{ name, description, inputSchema }` list is kept comfortably below it.
+ * The Mission role's fixed listing (five lifecycle tools with their full
+ * task-spec schemas plus `orchestration_status`, `tool_search`, `tool_call`)
+ * already weighs ~8.3 KB, so the budget keeps a ~1.5 KB margin instead of
+ * hiding Leader tools from proxy sessions.
  */
-export const MAX_PROXY_SCHEMA_BYTES = 8000;
+export const MAX_PROXY_SCHEMA_BYTES = 8500;
 
 /** Bounded LRU of sessions with unlocked tools. */
 export const MAX_SESSIONS = 256;
@@ -47,8 +52,15 @@ const PROXY_DESCRIPTION_LIMITS = [160, 80] as const;
 
 /** Tools each role owns; every one of them is guarded by `McpToolAccess`. */
 export const CORE_TOOLS: Readonly<Record<McpWorkspaceKind, readonly string[]>> = {
-  mission: ["transition_mission", "launch_workers", "message_worker", "manage_task"],
-  plan: ["create_mission", "list_missions", "get_mission"],
+  mission: [
+    "transition_mission",
+    "launch_workers",
+    "message_worker",
+    "manage_task",
+    "orchestration_status",
+    "explore",
+  ],
+  plan: ["create_mission", "list_missions", "get_mission", "explore"],
   worker: ["message_leader", "complete_task", "update_todos"],
 };
 
@@ -180,6 +192,7 @@ const SAKTI_CATALOG: readonly ToolCatalogEntry[] = catalogOf(
   PlanToolkit,
   MissionToolkit,
   WorkerToolkit,
+  ExploreToolkit,
 );
 
 /** Lower-cased, de-duplicated query tokens. */

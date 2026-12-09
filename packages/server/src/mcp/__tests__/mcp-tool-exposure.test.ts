@@ -455,6 +455,10 @@ const makeExecutor = (): {
       record("messageWorker", { input, workspaceId });
       return Effect.succeed({ taskId: input.taskId });
     },
+    orchestrationStatus: (workspaceId) => {
+      record("orchestrationStatus", { workspaceId });
+      return Effect.succeed("no active orchestration run");
+    },
     transitionMission: (workspaceId, input) => {
       record("transitionMission", { input, workspaceId });
       return Effect.succeed(row);
@@ -480,6 +484,7 @@ const makeDomainLayer = (executor: MissionToolExecutor) =>
       list_missions: reads(["plan"]),
       manage_task: writesMission(),
       message_worker: writesMission(),
+      orchestration_status: reads(["mission"]),
       transition_mission: writesMission(),
     },
     {
@@ -574,7 +579,7 @@ describe("tool_search and tool_call", () => {
     const handler = searchHandler(exposure, "plan", "deferred");
 
     const result = (await Effect.runPromise(
-      handler({ query: "mission" }, handlerContext),
+      handler({ query: "" }, handlerContext),
     )) as ToolSearchResult;
 
     expect(result.mode).toBe("deferred");

@@ -82,6 +82,7 @@ const makeHarness = (): Harness => {
       calls.transitionMission.push(input);
       return Effect.succeed({} as WorkspaceRowDto);
     },
+    orchestrationStatus: () => Effect.succeed("no active orchestration run"),
     updateTodos: (_workspaceId, input) => {
       calls.updateTodos.push(input);
       return Effect.succeed(input.todos);
@@ -147,17 +148,20 @@ describe("role-scoped tool catalogs", () => {
       "create_mission",
       "list_missions",
       "get_mission",
+      "explore",
     ]);
   });
 
   it("gives a mission workspace its lifecycle plus leader tools", () => {
     expect(toolsForKind("mission")).toBe(MISSION_TOOLS);
-    expect(MISSION_TOOLS).toHaveLength(4);
+    expect(MISSION_TOOLS).toHaveLength(6);
     expect(toolsForKind("mission").map((tool) => tool.name)).toStrictEqual([
       "transition_mission",
       "launch_workers",
       "message_worker",
       "manage_task",
+      "orchestration_status",
+      "explore",
     ]);
   });
 

@@ -8,7 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { openDb } from "../../db/db.ts";
 import type { OpenedDb } from "../../db/db.ts";
-import type { ProjectWithWorkspacesDto, WorkspaceRowDto } from "../../protocol.ts";
+import type { ProjectWithWorkspacesDto, ServerEvent, WorkspaceRowDto } from "../../protocol.ts";
 import { startRuntime } from "../../runtime.ts";
 import type { RuntimeHandle } from "../../runtime.ts";
 import { createMissionWorktree } from "../../worktree/worktree-manager.ts";
@@ -118,7 +118,7 @@ const makeDagSandbox = (prefix: string): DagSandbox => {
     .prepare(
       `INSERT INTO workspaces
          (id, project_id, kind, name, branch, base_branch, worktree_path, status, phase,
-          workflow, goal, harness_id, overrides_profile, review_round, created_at, updated_at)
+          workflow, goal, harness_id, overrides_profile, verify_round, created_at, updated_at)
        VALUES (?, 'proj', 'mission', 'Dag Mission', ?, 'main', ?, 'in_progress', 'build',
                'full', 'Ship the DAG', 'vibe-acp', 0, 0, ?, ?)`,
     )
@@ -157,7 +157,7 @@ const makeDagSandbox = (prefix: string): DagSandbox => {
         Effect.sync(() => {
           calls.released.push(workerWorkspaceId);
         }),
-      requestReview: (missionWorkspaceId) =>
+      requestVerify: (missionWorkspaceId) =>
         Effect.sync(() => {
           calls.reviews.push(missionWorkspaceId);
         }),
@@ -326,7 +326,7 @@ describe("DAG spec validation", () => {
 });
 
 describe("DagScheduler parallel dag run", () => {
-  it("spawns parallel workers, merges branches, promotes the join, and requests review", async () => {
+  it("spawns parallel workers, merges branches, promotes the join, and requests the verify handoff", async () => {
     const sandbox = makeDagSandbox("sakti-dag-parallel-");
     try {
       const runRow = await run(
@@ -422,7 +422,7 @@ describe("DagScheduler parallel dag run", () => {
       expect(joinPrompt).toContain("beta shipped");
       expect(joinPrompt).toContain("alpha.ts");
 
-      // Complete gamma: the run is done and the Mission moves to review.
+      // Complete gamma: the run is done and the Mission moves to verify.
       await writeAndComplete(sandbox, {
         fileName: "gamma.ts",
         key: "c",
@@ -448,8 +448,8 @@ describe("DagScheduler parallel dag run", () => {
           branch: sandbox.context.missionBranch,
           goal: "Ship the DAG",
           id: sandbox.context.missionId,
-          phase: "review",
-          reviewRound: 0,
+          phase: "verify",
+          verifyRound: 0,
           specSummary: null,
           status: "in_review",
         },
@@ -599,21 +599,163 @@ describe("DagScheduler turn-stop circuit breaker", () => {
       sandbox.dispose();
     }
   });
+
+  it("startup recovery parks restart-broken tasks without waking the Leader", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-startup-recovery-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            {
+              description: "Create alpha.ts",
+              key: "a",
+              maxRetries: 1,
+              title: "Alpha",
+            },
+          ],
+        }),
+      );
+      expect(sandbox.calls.started).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader).toHaveLength(0);
+
+      // The server restarts while the attempt is live: the failure parks the
+      // task, but the Leader must not be woken into an automatic turn — the
+      // human sees the failed node and resumes via the UI. The wedge is
+      // recorded in the run history instead.
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup());
+
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(sandbox.calls.started).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader).toHaveLength(0);
+      const restartNotes = (sandbox.snapshot()?.messages ?? []).filter(
+        (message) =>
+          message.kind === "progress" && message.body.includes("server restarted"),
+      );
+      expect(restartNotes).toHaveLength(1);
+      expect(restartNotes[0]?.body).toContain("`a`");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("startup recovery wedges a restart-killed attempt with budget left instead of respawning", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-startup-wedge-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            {
+              description: "Create alpha.ts",
+              key: "a",
+              maxRetries: 3,
+              title: "Alpha",
+            },
+          ],
+        }),
+      );
+      expect(sandbox.calls.started).toHaveLength(1);
+
+      // The server restarts while the attempt is live. Even with retry
+      // budget left, nothing may respawn on its own: the human sees the
+      // failed node and resumes via Retry failed / Resume All.
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup());
+
+      const task = taskByKey(sandbox, "a");
+      expect(task.status).toBe("failed");
+      expect(task.failureCount).toBe(1);
+      expect(sandbox.calls.started).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader).toHaveLength(0);
+      const restartNotes = (sandbox.snapshot()?.messages ?? []).filter(
+        (message) =>
+          message.kind === "progress" && message.body.includes("server restarted"),
+      );
+      expect(restartNotes).toHaveLength(1);
+
+      // The human resumes: the wedged task retries with a fresh attempt.
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("revives a wedged run on resume: failed tasks retry and downstream work unblocks", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-resume-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          edges: [{ fromKey: "a", kind: "depends_on", toKey: "b" }],
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { description: "Create alpha.ts", key: "a", maxRetries: 3, title: "Alpha" },
+            { description: "Create beta.ts", key: "b", title: "Beta" },
+          ],
+        }),
+      );
+      expect(sandbox.calls.started).toHaveLength(1);
+
+      // Trip the breaker on alpha: the run wedges with a failed task and a
+      // pending downstream task that can never be scheduled.
+      for (const expectedAttempts of [2, 3, 3]) {
+        await run(
+          sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(
+            workerWorkspaceIdOf(sandbox, "a"),
+          ),
+        );
+        expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(expectedAttempts);
+      }
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(taskByKey(sandbox, "b").status).toBe("pending");
+
+      // `resumeRun` (workspace.resume) resets the failed task and respawns it.
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(taskByKey(sandbox, "a").failureCount).toBe(0);
+      expect(sandbox.calls.started).toHaveLength(4);
+      expect(taskByKey(sandbox, "b").status).toBe("pending");
+
+      // The fresh attempt completes, beta unblocks, and the run hands off.
+      await writeAndComplete(sandbox, {
+        fileName: "alpha.ts",
+        key: "a",
+        summary: "alpha shipped",
+      });
+      expect(taskByKey(sandbox, "b").status).toBe("running");
+      await writeAndComplete(sandbox, {
+        fileName: "beta.ts",
+        key: "b",
+        summary: "beta shipped",
+      });
+      expect(sandbox.calls.reviews).toEqual([sandbox.context.missionId]);
+
+      // A completed run no-ops on a second resume.
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+      expect(sandbox.calls.started).toHaveLength(5);
+    } finally {
+      sandbox.dispose();
+    }
+  });
 });
 
 /** Mission snapshot input for the Orchestrator projection in these tests. */
 const missionSnapshotInput = (
   sandbox: DagSandbox,
-  phase: "build" | "review",
+  phase: "build" | "verify",
 ): Parameters<typeof buildDbOrchestrationSnapshot>[1] => ({
   approval: null,
   branch: sandbox.context.missionBranch,
   goal: "Ship the DAG",
   id: sandbox.context.missionId,
   phase,
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: null,
-  status: phase === "review" ? "in_review" : "in_progress",
+  status: phase === "verify" ? "in_review" : "in_progress",
 });
 
 const failingCommand = (errorText: string) => ({
@@ -836,7 +978,7 @@ describe("DagScheduler max contract-first run", () => {
 
       const projection = buildDbOrchestrationSnapshot(
         sandbox.snapshot() as OrchestrationRunSnapshot,
-        missionSnapshotInput(sandbox, "review"),
+        missionSnapshotInput(sandbox, "verify"),
       );
       expect(projection.mode).toBe("max");
       expect(projection.phase).toBe("verify");
@@ -1054,7 +1196,7 @@ describe("DagScheduler work slice todos", () => {
           goal: "Ship the Todos",
           id: sandbox.context.missionId,
           phase: "build",
-          reviewRound: 0,
+          verifyRound: 0,
           specSummary: null,
           status: "in_progress",
         },
@@ -1193,6 +1335,114 @@ describe("ChatHub dag approval", () => {
     return body.mission;
   };
 
+  it("exposes the live run to the Leader via orchestration_status and denies workers", { timeout: 60_000 }, async () => {
+    const dir = makeTempDir("sakti-dag-status-tool-");
+    const scope = Effect.runSync(Scope.make());
+    const runtime: RuntimeHandle = await Effect.runPromise(
+      startRuntime({
+        dbPath: path.join(dir, "history.sqlite3"),
+        harnessScriptPath: HARNESS_SCRIPT_PATH,
+        token: "test-token",
+      }).pipe(Scope.provide(scope)),
+    );
+    try {
+      const root = makeProjectRepo(dir);
+      const registered = await fetch(`${runtime.httpUrl}/projects`, {
+        body: JSON.stringify({ rootPath: root }),
+        headers: { "content-type": "application/json", ...AUTH },
+        method: "POST",
+      });
+      const project = ((await registered.json()) as { project: ProjectWithWorkspacesDto })
+        .project;
+      const planId = `${project.id}:plan`;
+
+      await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Give the Leader eyes",
+        name: "Status Tool",
+      });
+      const approved = await postAction(runtime.httpUrl, planId, "approve-mission");
+      expect(approved.status).toBe(200);
+      const missionId = (approved.body as { mission: WorkspaceRowDto }).mission.id;
+
+      // Before any run: the report says so, it is not an error.
+      const before = await mcpCall(runtime.httpUrl, missionId, "orchestration_status", {});
+      expect(before.isError).toBe(false);
+      expect(before.text).toContain("no active orchestration run");
+
+      const gated = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        specSummary: "One Work Slice.",
+        tasks: [{ description: "Create alpha.ts", key: "a", maxRetries: 3, title: "Alpha" }],
+        to: "build",
+      });
+      expect(gated.isError).toBe(false);
+
+      const events: ServerEvent[] = [];
+      const ws = new WebSocket(`${runtime.wsUrl}?token=test-token`);
+      ws.addEventListener("message", (message) => {
+        events.push(JSON.parse(String(message.data)) as ServerEvent);
+      });
+      await new Promise<void>((resolve) => {
+        ws.addEventListener("open", () => resolve(), { once: true });
+      });
+      const waitForCondition = (
+        condition: () => boolean,
+        label: string,
+        timeoutMs = 30_000,
+      ): Promise<void> =>
+        new Promise<void>((resolve, reject) => {
+          const started = Date.now();
+          const interval = setInterval(() => {
+            if (condition()) {
+              clearInterval(interval);
+              resolve();
+              return;
+            }
+            if (Date.now() - started > timeoutMs) {
+              clearInterval(interval);
+              reject(new Error(`timed out waiting for ${label}`));
+            }
+          }, 25);
+        });
+
+      const buildApproved = await postAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "dag",
+      });
+      expect(buildApproved.status).toBe(200);
+
+      // During the live run: the report shows the run and the running worker.
+      const report = await mcpCall(runtime.httpUrl, missionId, "orchestration_status", {});
+      expect(report.isError).toBe(false);
+      expect(report.text).toContain("`a`");
+      expect(report.text).toContain("running");
+
+      // Worker sessions must not read the Leader's status report.
+      const workerNode = () => {
+        for (const event of [...events].reverse()) {
+          if (event.type !== "mission.orchestration.updated" || event.workspaceId !== missionId) {
+            continue;
+          }
+          const node = event.snapshot.nodes.find((candidate) => candidate.role === "worker");
+          if (node?.workerWorkspaceId !== undefined) {
+            return node.workerWorkspaceId;
+          }
+        }
+        return null;
+      };
+      await waitForCondition(() => workerNode() !== null, "worker spawns with a snapshot node");
+      const workerId = workerNode();
+      expect(workerId).not.toBeNull();
+      if (workerId !== null) {
+        const denied = await mcpCall(runtime.httpUrl, workerId, "orchestration_status", {});
+        expect(denied.isError).toBe(true);
+        expect(denied.text).toContain("not available to a worker workspace");
+      }
+
+      ws.close();
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
   it("rejects a cyclic DAG over /mcp, persists a diamond, and rejects an unknown build mode with 400", async () => {
     const dir = makeTempDir("sakti-dag-chat-hub-");
     const scope = Effect.runSync(Scope.make());
@@ -1276,6 +1526,390 @@ describe("ChatHub dag approval", () => {
       expect(await readMission(runtime.httpUrl, missionId)).toMatchObject({
         pendingApproval: { kind: "approve_build" },
       });
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  it(
+    "dag workers inherit the Mission spec files committed on approve",
+    { timeout: 60_000 },
+    async () => {
+    const dir = makeTempDir("sakti-dag-spec-inherit-");
+    const scope = Effect.runSync(Scope.make());
+    const runtime: RuntimeHandle = await Effect.runPromise(
+      startRuntime({
+        dbPath: path.join(dir, "history.sqlite3"),
+        harnessScriptPath: HARNESS_SCRIPT_PATH,
+        token: "test-token",
+      }).pipe(Scope.provide(scope)),
+    );
+    const events: ServerEvent[] = [];
+    const waitForCondition = (
+      condition: () => boolean,
+      label: string,
+      timeoutMs = 30_000,
+    ): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        const started = Date.now();
+        const interval = setInterval(() => {
+          if (condition()) {
+            clearInterval(interval);
+            resolve();
+            return;
+          }
+          if (Date.now() - started > timeoutMs) {
+            clearInterval(interval);
+            reject(new Error(`timed out waiting for ${label}`));
+          }
+        }, 25);
+      });
+    try {
+      const root = makeProjectRepo(dir);
+      const registered = await fetch(`${runtime.httpUrl}/projects`, {
+        body: JSON.stringify({ rootPath: root }),
+        headers: { "content-type": "application/json", ...AUTH },
+        method: "POST",
+      });
+      const project = ((await registered.json()) as { project: ProjectWithWorkspacesDto })
+        .project;
+      const planId = `${project.id}:plan`;
+
+      await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Carry the spec to workers",
+        name: "Spec Inherit",
+      });
+      const approved = await postAction(runtime.httpUrl, planId, "approve-mission");
+      expect(approved.status).toBe(200);
+      const mission = (approved.body as { mission: WorkspaceRowDto }).mission;
+      const missionId = mission.id;
+      expect(mission.worktreePath).not.toBeNull();
+      expect(mission.branch).not.toBeNull();
+      const missionWorktreePath = mission.worktreePath as string;
+      const missionBranch = mission.branch as string;
+      const missionSlug = missionId.slice(missionId.indexOf(":") + 1);
+      const specDirRelative = `.agents/missions/${missionSlug}`;
+
+      // Specify leaves the spec files untracked in the Mission worktree.
+      const specDir = path.join(missionWorktreePath, ".agents", "missions", missionSlug);
+      fs.mkdirSync(specDir, { recursive: true });
+      fs.writeFileSync(path.join(specDir, "spec.md"), "# Spec\n\nInherited by workers.\n");
+
+      const gated = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        specSummary: "One Work Slice.",
+        tasks: [{ description: "Create alpha.ts", key: "a", maxRetries: 3, title: "Alpha" }],
+        to: "build",
+      });
+      expect(gated.isError).toBe(false);
+      const buildApproved = await postAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "dag",
+      });
+      expect(buildApproved.status).toBe(200);
+
+      // Approving the DAG commits the spec dir to the Mission branch.
+      expect(
+        git(root, ["ls-tree", "-r", "--name-only", missionBranch]),
+      ).toContain(`${specDirRelative}/spec.md`);
+
+      const ws = new WebSocket(`${runtime.wsUrl}?token=test-token`);
+      ws.addEventListener("message", (message) => {
+        events.push(JSON.parse(String(message.data)) as ServerEvent);
+      });
+      await new Promise<void>((resolve) => {
+        ws.addEventListener("open", () => resolve(), { once: true });
+      });
+
+      const orchestrationEvents = (): Extract<
+        ServerEvent,
+        { type: "mission.orchestration.updated" }
+      >[] =>
+        events.filter(
+          (event): event is Extract<ServerEvent, { type: "mission.orchestration.updated" }> =>
+            event.type === "mission.orchestration.updated" && event.workspaceId === missionId,
+        );
+      await waitForCondition(
+        () =>
+          orchestrationEvents().some((event) =>
+            event.snapshot.nodes.some(
+              (node) => node.role === "worker" && node.status === "active",
+            ),
+          ),
+        "worker spawn",
+      );
+
+      // Every cut worker worktree starts with the spec on disk.
+      const workersRoot = path.join(root, ".sakti-worktrees", "workers");
+      const workerDirs = fs
+        .readdirSync(workersRoot)
+        .map((entry) => path.join(workersRoot, entry))
+        .filter((candidate) => fs.statSync(candidate).isDirectory());
+      expect(workerDirs.length).toBeGreaterThan(0);
+      for (const workerDir of workerDirs) {
+        expect(
+          fs.existsSync(path.join(workerDir, specDirRelative, "spec.md")),
+        ).toBe(true);
+      }
+
+      ws.close();
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  it(
+    "workspace.resume with the Mission id revives a wedged DAG run",
+    { timeout: 60_000 },
+    async () => {
+    const dir = makeTempDir("sakti-dag-wedge-resume-");
+    const scope = Effect.runSync(Scope.make());
+    const runtime: RuntimeHandle = await Effect.runPromise(
+      startRuntime({
+        dbPath: path.join(dir, "history.sqlite3"),
+        harnessScriptPath: HARNESS_SCRIPT_PATH,
+        token: "test-token",
+      }).pipe(Scope.provide(scope)),
+    );
+    const events: ServerEvent[] = [];
+    const waitForCondition = (
+      condition: () => boolean,
+      label: string,
+      timeoutMs = 30_000,
+    ): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        const started = Date.now();
+        const interval = setInterval(() => {
+          if (condition()) {
+            clearInterval(interval);
+            resolve();
+            return;
+          }
+          if (Date.now() - started > timeoutMs) {
+            clearInterval(interval);
+            reject(new Error(`timed out waiting for ${label}`));
+          }
+        }, 25);
+      });
+    try {
+      const root = makeProjectRepo(dir);
+      const registered = await fetch(`${runtime.httpUrl}/projects`, {
+        body: JSON.stringify({ rootPath: root }),
+        headers: { "content-type": "application/json", ...AUTH },
+        method: "POST",
+      });
+      const project = ((await registered.json()) as { project: ProjectWithWorkspacesDto })
+        .project;
+      const planId = `${project.id}:plan`;
+
+      await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Revive the wedged run",
+        name: "Wedge Revival",
+      });
+      const approved = await postAction(runtime.httpUrl, planId, "approve-mission");
+      expect(approved.status).toBe(200);
+      const missionId = (approved.body as { mission: WorkspaceRowDto }).mission.id;
+
+      const gated = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        specSummary: "One Work Slice.",
+        tasks: [{ description: "Create alpha.ts", key: "a", maxRetries: 3, title: "Alpha" }],
+        to: "build",
+      });
+      expect(gated.isError).toBe(false);
+      const buildApproved = await postAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "dag",
+      });
+      expect(buildApproved.status).toBe(200);
+
+      const ws = new WebSocket(`${runtime.wsUrl}?token=test-token`);
+      ws.addEventListener("message", (message) => {
+        events.push(JSON.parse(String(message.data)) as ServerEvent);
+      });
+      await new Promise<void>((resolve) => {
+        ws.addEventListener("open", () => resolve(), { once: true });
+      });
+      const orchestrationEvents = (): Extract<
+        ServerEvent,
+        { type: "mission.orchestration.updated" }
+      >[] =>
+        events.filter(
+          (event): event is Extract<ServerEvent, { type: "mission.orchestration.updated" }> =>
+            event.type === "mission.orchestration.updated" && event.workspaceId === missionId,
+        );
+      const workerIds = (): Set<string> =>
+        new Set(
+          events
+            .filter(
+              (event): event is Extract<ServerEvent, { workspaceId: string }> =>
+                "workspaceId" in event &&
+                event.workspaceId !== undefined &&
+                event.workspaceId.includes(":w:"),
+            )
+            .map((event) => event.workspaceId),
+        );
+
+      // Every worker turn ends without `complete_task`, so the circuit
+      // breaker trips after three strikes: the task is left `failed` and no
+      // further worker can ever be scheduled.
+      await waitForCondition(
+        () =>
+          orchestrationEvents().some((event) =>
+            event.snapshot.nodes.some(
+              (node) => node.role === "worker" && node.status === "failed",
+            ),
+          ),
+        "circuit breaker wedges the run",
+      );
+      const wedgedWorkers = workerIds().size;
+
+      // An explicit `workspace.resume` for the Mission revives the wedged run.
+      ws.send(JSON.stringify({ type: "workspace.resume", workspaceIds: [missionId] }));
+      await waitForCondition(
+        () => workerIds().size > wedgedWorkers,
+        "revived worker spawn",
+      );
+      await waitForCondition(
+        () =>
+          orchestrationEvents().some((event) =>
+            event.snapshot.nodes.some(
+              (node) => node.role === "worker" && node.status === "active",
+            ),
+          ),
+        "reset task running again in the snapshot",
+      );
+
+      ws.close();
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  it(
+    "queues a Leader wake that arrives mid-turn and delivers it after the turn ends",
+    { timeout: 60_000 },
+    async () => {
+    const dir = makeTempDir("sakti-dag-wake-queue-");
+    const scope = Effect.runSync(Scope.make());
+    const runtime: RuntimeHandle = await Effect.runPromise(
+      startRuntime({
+        dbPath: path.join(dir, "history.sqlite3"),
+        harnessScriptPath: HARNESS_SCRIPT_PATH,
+        token: "test-token",
+      }).pipe(Scope.provide(scope)),
+    );
+    const events: ServerEvent[] = [];
+    const waitForCondition = (
+      condition: () => boolean,
+      label: string,
+      timeoutMs = 30_000,
+    ): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        const started = Date.now();
+        const interval = setInterval(() => {
+          if (condition()) {
+            clearInterval(interval);
+            resolve();
+            return;
+          }
+          if (Date.now() - started > timeoutMs) {
+            clearInterval(interval);
+            reject(new Error(`timed out waiting for ${label}`));
+          }
+        }, 25);
+      });
+    try {
+      const root = makeProjectRepo(dir);
+      const registered = await fetch(`${runtime.httpUrl}/projects`, {
+        body: JSON.stringify({ rootPath: root }),
+        headers: { "content-type": "application/json", ...AUTH },
+        method: "POST",
+      });
+      const project = ((await registered.json()) as { project: ProjectWithWorkspacesDto })
+        .project;
+      const planId = `${project.id}:plan`;
+
+      await mcpCall(runtime.httpUrl, planId, "create_mission", {
+        goal: "Queue the Leader wake",
+        name: "Wake Queue",
+      });
+      const approved = await postAction(runtime.httpUrl, planId, "approve-mission");
+      expect(approved.status).toBe(200);
+      const missionId = (approved.body as { mission: WorkspaceRowDto }).mission.id;
+
+      const gated = await mcpCall(runtime.httpUrl, missionId, "transition_mission", {
+        specSummary: "One Work Slice.",
+        tasks: [{ description: "Create alpha.ts", key: "a", maxRetries: 1, title: "Alpha" }],
+        to: "build",
+      });
+      expect(gated.isError).toBe(false);
+
+      const ws = new WebSocket(`${runtime.wsUrl}?token=test-token`);
+      ws.addEventListener("message", (message) => {
+        events.push(JSON.parse(String(message.data)) as ServerEvent);
+      });
+      await new Promise<void>((resolve) => {
+        ws.addEventListener("open", () => resolve(), { once: true });
+      });
+
+      const buildApproved = await postAction(runtime.httpUrl, missionId, "approve-build", {
+        mode: "dag",
+      });
+      expect(buildApproved.status).toBe(200);
+
+      const missionTurnEnds = (): Extract<ServerEvent, { type: "turn.end" }>[] =>
+        events.filter(
+          (event): event is Extract<ServerEvent, { type: "turn.end" }> =>
+            event.type === "turn.end" && event.workspaceId === missionId,
+        );
+      const missionText = (): string =>
+        events
+          .filter(
+            (event): event is Extract<ServerEvent, { type: "acp.update" }> =>
+              event.type === "acp.update" &&
+              event.workspaceId === missionId &&
+              event.payload.kind === "text",
+          )
+          .map((event) =>
+            "text" in event.payload && typeof event.payload.text === "string"
+              ? event.payload.text
+              : "",
+          )
+          .join("");
+      const decisionBriefCount = (): number =>
+        missionText().split("Orchestration decision considered").length - 1;
+      const orchestrationEvents = (): Extract<
+        ServerEvent,
+        { type: "mission.orchestration.updated" }
+      >[] =>
+        events.filter(
+          (event): event is Extract<ServerEvent, { type: "mission.orchestration.updated" }> =>
+            event.type === "mission.orchestration.updated" && event.workspaceId === missionId,
+        );
+
+      // Strike 1 trips the breaker (maxRetries 1) and the wake brief starts a
+      // Leader turn that streams for a fixed 5s window.
+      await waitForCondition(
+        () =>
+          orchestrationEvents().some((event) =>
+            event.snapshot.nodes.some(
+              (node) => node.role === "worker" && node.status === "failed",
+            ),
+          ),
+        "circuit breaker wedges the run",
+      );
+      await waitForCondition(
+        () => decisionBriefCount() >= 1,
+        "first wake brief turn starts",
+      );
+
+      // The resumed run spawns a fresh worker attempt inside that window;
+      // its failure raises a second wake, which must queue behind the busy
+      // Leader instead of being dropped.
+      ws.send(JSON.stringify({ type: "workspace.resume", workspaceIds: [missionId] }));
+      await waitForCondition(
+        () => missionTurnEnds().length >= 2 && decisionBriefCount() >= 2,
+        "queued wake brief delivered after the busy turn ends",
+      );
+
+      ws.close();
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }

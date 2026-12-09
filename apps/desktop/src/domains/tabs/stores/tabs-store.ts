@@ -9,7 +9,7 @@ export interface AgentTabTarget {
   readonly id: string;
   readonly title: string;
   readonly workspaceId: string;
-  readonly missionStep?: "specify" | "build" | "review" | undefined;
+  readonly missionStep?: "specify" | "build" | "verify" | undefined;
 }
 
 export interface Tab {

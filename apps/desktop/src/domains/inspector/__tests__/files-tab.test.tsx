@@ -55,7 +55,7 @@ const planRow: WorkspaceRowDto = {
   pendingApproval: null,
   phase: "done",
   projectId: "sakti-code",
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: null,
   status: "todo",
   worktreePath: "/tmp/sakti",
@@ -147,19 +147,35 @@ describe(FilesPane, () => {
     expect(screen.getByLabelText("Find files")).toBeTruthy();
     expect(screen.getByRole("button", { name: "PRODUCT.md" })).toBeTruthy();
 
-    // Folders collapse and carry their changed-descendant count.
+    // Folders start collapsed (VS Code behavior) and carry their changed-descendant count.
     const srcFolder = screen
       .getAllByRole("treeitem")
       .find((item) => item.getAttribute("aria-label") === "src");
+    expect(srcFolder?.getAttribute("aria-expanded")).toBe("false");
     expect(srcFolder?.textContent).toContain("2");
+    expect(screen.queryByRole("button", { name: "app.ts" })).toBeNull();
 
-    // Git flags decorate files without polluting their accessible name.
+    // Expanding the folder reveals its children with git status flags.
+    await fireEvent.click(within(srcFolder as HTMLElement).getByRole("button"));
+    flush();
+    expect(srcFolder?.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByRole("button", { name: "app.ts" }).textContent).toBe(
       "app.tsM"
     );
     expect(screen.getByRole("button", { name: "fresh.ts" }).textContent).toBe(
       "fresh.tsU"
     );
+
+    // Collapsing the folder hides its children while keeping the folder row intact.
+    await fireEvent.click(within(srcFolder as HTMLElement).getByRole("button"));
+    flush();
+    expect(srcFolder?.getAttribute("aria-expanded")).toBe("false");
+    expect(
+      screen
+        .getAllByRole("treeitem")
+        .find((item) => item.getAttribute("aria-label") === "src")
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "app.ts" })).toBeNull();
   });
 
   it("filters the tree to changed files with the Changes pill", async () => {

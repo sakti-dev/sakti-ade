@@ -3,6 +3,8 @@
  * Text is accumulated from streaming deltas.
  * Tool calls track their execution lifecycle.
  */
+import type { NoticeGateDto } from "@sakti-code/server";
+
 export type MessagePart = { isStreaming?: boolean } & (
   | { type: "text"; text: string }
   | {
@@ -16,11 +18,12 @@ export type MessagePart = { isStreaming?: boolean } & (
     }
   | { type: "thinking"; text: string; startedAt?: number; endedAt?: number }
   | {
-      /** Durable timeline divider (e.g. `/compact` results). */
+      /** Durable timeline divider (e.g. `/compact` results, settled gate checkpoints). */
       type: "notice";
       tone: "info" | "warning" | "error";
       label: string;
       detail?: string;
+      gate?: NoticeGateDto;
     }
   | {
       type: "om_marker";

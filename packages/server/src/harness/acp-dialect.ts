@@ -256,7 +256,6 @@ export const vibeDialect: AcpDialect = {
  * stale compaction usage.
  */
 export const antigravityDialect: AcpDialect = {
-  clientCapabilities: { elicitation: { form: {} } },
   compactionUsageIsStale: true,
   deferFinalizeForBackgroundWork: true,
   enablePostSettleContinuation: true,

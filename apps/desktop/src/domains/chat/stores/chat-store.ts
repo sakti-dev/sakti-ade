@@ -1,7 +1,9 @@
 import type {
   ConfigOptionDto,
+  ExploreUpdateEvent,
   HarnessAvailabilityDto,
   HarnessInstallUpdatedEvent,
+  HarnessStartupPhase,
   QueuedMessageDto,
   ServerEvent,
   TurnSummaryDto,
@@ -39,13 +41,18 @@ export interface ChatMessage {
 
 const DRAFT_KEY_PREFIX = "sakti-code:draft:";
 const DEFAULT_PAGE_LIMIT = 50;
-const SQLITE_UTC_DATETIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+const SQLITE_UTC_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
 
-const parseServerTimestamp = (value: string | null | undefined): number | null => {
+const parseServerTimestamp = (
+  value: string | null | undefined
+): number | null => {
   if (!value) {
     return null;
   }
-  const normalized = SQLITE_UTC_DATETIME_RE.test(value) ? `${value.replace(" ", "T")}Z` : value;
+  const normalized = SQLITE_UTC_DATETIME_RE.test(value)
+    ? `${value.replace(" ", "T")}Z`
+    : value;
   const parsed = Date.parse(normalized);
   return Number.isFinite(parsed) ? parsed : null;
 };
@@ -68,31 +75,186 @@ const EXAMPLE_THREAD: ChatMessage[] = [
 // Active-only renderer RAM: only the currently active workspace's turns live here.
 const activeSessionStore = createSessionStore();
 
-const [threadsByScope, setThreadsByScope] = createSignal<Record<string, ChatMessage[]>>({});
+const [threadsByScope, setThreadsByScope] = createSignal<
+  Record<string, ChatMessage[]>
+>({});
 const [nextMessageNumber, setNextMessageNumber] = createSignal(1);
-const [workspaceStatus, setWorkspaceStatus] = createSignal<Record<string, WorkspaceStatus>>({});
+const [workspaceStatus, setWorkspaceStatus] = createSignal<
+  Record<string, WorkspaceStatus>
+>({});
+export interface ExploreStreamState {
+  readonly codedbActive: boolean;
+  readonly durationMs?: number;
+  readonly exploreId: string;
+  readonly harnessLabel: string;
+  readonly modelLabel?: string;
+  readonly parts: MessagePart[];
+  readonly status: "running" | "completed" | "error";
+  readonly summary?: string;
+  readonly targetCwd: string;
+  readonly task: string;
+  readonly toolCallId?: string;
+}
+
+const [workspaceHarnessPhase, setWorkspaceHarnessPhase] = createSignal<
+  Record<string, { harnessId: string; phase: HarnessStartupPhase } | undefined>
+>({});
+const [exploreStreams, setExploreStreams] = createSignal<
+  Record<string, ExploreStreamState>
+>({});
+
+const applyExplorePart = (
+  parts: readonly MessagePart[],
+  event: ExploreUpdateEvent
+): MessagePart[] => {
+  const { payload } = event;
+  if (payload === undefined) {
+    return [...parts];
+  }
+  if (payload.kind === "text") {
+    const last = parts.at(-1);
+    if (last?.type === "text") {
+      return [
+        ...parts.slice(0, -1),
+        { ...last, text: `${last.text}${payload.text}` },
+      ];
+    }
+    return [...parts, { text: payload.text, type: "text" }];
+  }
+  if (payload.kind === "thinking") {
+    const last = parts.at(-1);
+    if (last?.type === "thinking") {
+      return [
+        ...parts.slice(0, -1),
+        {
+          ...last,
+          text: `${last.text}${payload.text}`,
+          ...(event.settled === true ? { endedAt: Date.now() } : {}),
+        },
+      ];
+    }
+    return [
+      ...parts,
+      {
+        startedAt: Date.now(),
+        text: payload.text,
+        type: "thinking",
+        ...(event.settled === true ? { endedAt: Date.now() } : {}),
+      },
+    ];
+  }
+  if (payload.kind === "tool_call") {
+    const mappedStatus =
+      payload.status === "completed"
+        ? ("done" as const)
+        : payload.status === "error"
+          ? ("error" as const)
+          : ("running" as const);
+    const resultStr =
+      typeof payload.output === "string"
+        ? payload.output
+        : payload.output === undefined
+          ? undefined
+          : JSON.stringify(payload.output);
+    const nextPart: Extract<MessagePart, { type: "tool_call" }> = {
+      details: {
+        ...(payload.toolKind === undefined
+          ? {}
+          : { acpKind: payload.toolKind }),
+        ...(payload.locations === undefined
+          ? {}
+          : { locations: payload.locations }),
+        ...(payload.title === undefined ? {} : { title: payload.title }),
+      },
+      input: payload.rawInput ?? {},
+      ...(resultStr === undefined ? {} : { result: resultStr }),
+      status: mappedStatus,
+      toolCallId: payload.toolCallId,
+      toolName: payload.toolName ?? payload.title ?? "tool",
+      type: "tool_call",
+    };
+    const idx = parts.findIndex(
+      (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
+    );
+    if (idx !== -1) {
+      return parts.map((p, i) => (i === idx ? nextPart : p));
+    }
+    return [...parts, nextPart];
+  }
+  return [...parts];
+};
+
+const handleExploreUpdate = (event: ExploreUpdateEvent): void => {
+  const key = event.toolCallId ?? event.exploreId;
+  flush(() => {
+    setExploreStreams((prev) => {
+      const existing = prev[key];
+      const nextParts = applyExplorePart(existing?.parts ?? [], event);
+      return {
+        ...prev,
+        [key]: {
+          codedbActive: event.codedbActive,
+          ...(event.durationMs === undefined
+            ? existing?.durationMs === undefined
+              ? {}
+              : { durationMs: existing.durationMs }
+            : { durationMs: event.durationMs }),
+          exploreId: event.exploreId,
+          harnessLabel: event.harnessLabel,
+          ...(event.modelLabel === undefined
+            ? existing?.modelLabel === undefined
+              ? {}
+              : { modelLabel: existing.modelLabel }
+            : { modelLabel: event.modelLabel }),
+          parts: nextParts,
+          status: event.status,
+          ...(event.summary === undefined
+            ? existing?.summary === undefined
+              ? {}
+              : { summary: existing.summary }
+            : { summary: event.summary }),
+          targetCwd: event.targetCwd,
+          task: event.task,
+          ...(event.toolCallId === undefined
+            ? {}
+            : { toolCallId: event.toolCallId }),
+        },
+      };
+    });
+  });
+};
+
+const exploreStreamFor = (
+  toolCallId: string,
+  task?: string
+): ExploreStreamState | undefined => {
+  const map = exploreStreams();
+  if (map[toolCallId] !== undefined) {
+    return map[toolCallId];
+  }
+  if (task !== undefined && task.length > 0) {
+    return Object.values(map).find((entry) => entry.task === task);
+  }
+  return undefined;
+};
 const [permissionMode, setPermissionModeSignal] = createSignal<PermissionMode>(
   (typeof localStorage !== "undefined" &&
-    (localStorage.getItem("sakti-code:permission-mode") as PermissionMode | null)) ||
-    "ask",
+    (localStorage.getItem(
+      "sakti-code:permission-mode"
+    ) as PermissionMode | null)) ||
+    "ask"
 );
 
-const setPermissionMode = (mode: PermissionMode): void => {
-  flush(() => {
-    setPermissionModeSignal(mode);
-  });
-  if (typeof localStorage !== "undefined") {
-    localStorage.setItem("sakti-code:permission-mode", mode);
-  }
-  // Keep ACP `mode` in step with the client permission mode when the harness
-  // offers it; auto-approval handling above stays client-owned.
-  const workspaceId = scopeKey();
+const syncPermissionModeToServer = (
+  workspaceId: string,
+  mode: PermissionMode
+): void => {
   const config = workspaceConfigByWorkspace()[workspaceId];
-  if (config === undefined) {
-    return;
-  }
-  const value = acpModeValueFor(mode, config.configOptions);
-  if (value === undefined || config.selected.mode === value) {
+  const value =
+    config === undefined
+      ? mode
+      : (acpModeValueFor(mode, config.configOptions) ?? mode);
+  if (config !== undefined && config.selected.mode === value) {
     return;
   }
   chatLogger.info("permission_mode_sync", { mode, workspaceId });
@@ -102,6 +264,19 @@ const setPermissionMode = (mode: PermissionMode): void => {
     configId: "mode",
     value,
   });
+};
+
+const setPermissionMode = (mode: PermissionMode): void => {
+  flush(() => {
+    setPermissionModeSignal(mode);
+  });
+  if (typeof localStorage !== "undefined") {
+    localStorage.setItem("sakti-code:permission-mode", mode);
+  }
+  // Always push the client's permission mode to the server so `full_access`
+  // takes effect even before `workspace.config` arrives or when the harness
+  // has no ACP `mode` option.
+  syncPermissionModeToServer(scopeKey(), mode);
 };
 const [hasMoreTurns, setHasMoreTurns] = createSignal(false);
 const [oldestSeq, setOldestSeq] = createSignal<number | null>(null);
@@ -127,11 +302,12 @@ export interface WorkspaceUsageState {
   size: number | null;
 }
 
-const [workspaceConfigByWorkspace, setWorkspaceConfigByWorkspace] = createSignal<
-  Record<string, WorkspaceConfigState>
->({});
+const [workspaceConfigByWorkspace, setWorkspaceConfigByWorkspace] =
+  createSignal<Record<string, WorkspaceConfigState>>({});
 /** Registered harnesses from `GET /harnesses` (composer Harness selector). */
-const [harnesses, setHarnesses] = createSignal<readonly HarnessAvailabilityDto[]>([]);
+const [harnesses, setHarnesses] = createSignal<
+  readonly HarnessAvailabilityDto[]
+>([]);
 
 /** Subscriber to live managed-install progress (Providers settings cards). */
 type HarnessInstallListener = (event: HarnessInstallUpdatedEvent) => void;
@@ -144,10 +320,14 @@ const [harnessInstallListeners, setHarnessInstallListeners] = createSignal<
  * removes it again. The Providers store uses this to patch `installState`
  * live and refresh `/harnesses` once a terminal state lands.
  */
-const onHarnessInstallUpdated = (listener: HarnessInstallListener): (() => void) => {
+const onHarnessInstallUpdated = (
+  listener: HarnessInstallListener
+): (() => void) => {
   setHarnessInstallListeners((prev) => [...prev, listener]);
   return () => {
-    setHarnessInstallListeners((prev) => prev.filter((registered) => registered !== listener));
+    setHarnessInstallListeners((prev) =>
+      prev.filter((registered) => registered !== listener)
+    );
   };
 };
 /** Set when `agy` answers `-32000 Authentication required`. */
@@ -168,14 +348,15 @@ const ACP_MODE_CANDIDATES: Record<PermissionMode, readonly string[]> = {
 
 const acpModeValueFor = (
   mode: PermissionMode,
-  configOptions: readonly ConfigOptionDto[],
+  configOptions: readonly ConfigOptionDto[]
 ): string | undefined => {
   const modeOption = configOptions.find((option) => option.id === "mode");
   if (modeOption === undefined) {
     return undefined;
   }
   const candidates = ACP_MODE_CANDIDATES[mode];
-  return modeOption.options.find((choice) => candidates.includes(choice.value))?.value;
+  return modeOption.options.find((choice) => candidates.includes(choice.value))
+    ?.value;
 };
 
 /** True while the workspace is mid-turn (Stop button, queue-on-Enter). */
@@ -191,17 +372,23 @@ const scopeKey = createMemo(() => activeContextKey());
 
 const thread = createMemo(() => threadsByScope()[scopeKey()] ?? EXAMPLE_THREAD);
 
-const queuedPrompts = createMemo(() => queuedMessagesByWorkspace()[scopeKey()] ?? []);
+const queuedPrompts = createMemo(
+  () => queuedMessagesByWorkspace()[scopeKey()] ?? []
+);
 
 /** Live composer config for the active workspace (undefined until a session). */
-const workspaceConfig = createMemo(() => workspaceConfigByWorkspace()[scopeKey()]);
+const workspaceConfig = createMemo(
+  () => workspaceConfigByWorkspace()[scopeKey()]
+);
 
 /** Latest coalesced context usage for the active workspace. */
-const workspaceUsage = createMemo(() => workspaceUsageByWorkspace()[scopeKey()]);
+const workspaceUsage = createMemo(
+  () => workspaceUsageByWorkspace()[scopeKey()]
+);
 
 /** Harness the active workspace runs on (`vibe-acp` | `antigravity`). */
 const workspaceHarnessId = createMemo(
-  () => workspaceConfigByWorkspace()[scopeKey()]?.harnessId ?? "vibe-acp",
+  () => workspaceConfigByWorkspace()[scopeKey()]?.harnessId ?? "vibe-acp"
 );
 
 /**
@@ -209,12 +396,12 @@ const workspaceHarnessId = createMemo(
  * cancelling the live turn (**Interrupt & send**).
  */
 const promptSteers = createMemo(
-  () => workspaceConfigByWorkspace()[scopeKey()]?.promptSteers === true,
+  () => workspaceConfigByWorkspace()[scopeKey()]?.promptSteers === true
 );
 
 /** True while the workspace ignores the active Profile's role config. */
 const overridesProfile = createMemo(
-  () => workspaceConfigByWorkspace()[scopeKey()]?.overridesProfile === true,
+  () => workspaceConfigByWorkspace()[scopeKey()]?.overridesProfile === true
 );
 
 /** Reloads the harness catalog from the server (best-effort). */
@@ -258,7 +445,9 @@ const dismissSignIn = (): void => {
   });
 };
 
-const handleWorkspaceConfig = (event: Extract<ServerEvent, { type: "workspace.config" }>): void => {
+const handleWorkspaceConfig = (
+  event: Extract<ServerEvent, { type: "workspace.config" }>
+): void => {
   flush(() => {
     setWorkspaceConfigByWorkspace((prev) => ({
       ...prev,
@@ -276,7 +465,9 @@ const handleWorkspaceConfig = (event: Extract<ServerEvent, { type: "workspace.co
   });
 };
 
-const handleWorkspaceUsage = (event: Extract<ServerEvent, { type: "workspace.usage" }>): void => {
+const handleWorkspaceUsage = (
+  event: Extract<ServerEvent, { type: "workspace.usage" }>
+): void => {
   flush(() => {
     setWorkspaceUsageByWorkspace((prev) => ({
       ...prev,
@@ -318,11 +509,17 @@ const setDraft = (workspaceId: string, text: string): void => {
 
 const applyTurnAckToStore = (
   sessionStore: SessionStore,
-  event: Extract<ServerEvent, { type: "turn.ack" }>,
+  event: Extract<ServerEvent, { type: "turn.ack" }>
 ): void => {
   const { turns } = sessionStore.store;
-  const lastIdx = turns.length - 1;
-  if (lastIdx < 0 || turns[lastIdx]?.turnId !== null) {
+  let pendingIdx = -1;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i]?.turnId === null) {
+      pendingIdx = i;
+      break;
+    }
+  }
+  if (pendingIdx < 0) {
     // Server-initiated turn (auto-drain, steer, workspace.resume): no
     // optimistic turn was pre-created, so open one from the ack payload.
     const userText = event.userText ?? "";
@@ -335,7 +532,7 @@ const applyTurnAckToStore = (
         role: "user",
         timestamp: event.timestamp ?? Date.now(),
       },
-      event.timestamp,
+      event.timestamp
     );
     const createdIdx = sessionStore.store.turns.length - 1;
     sessionStore.setStore((s) => {
@@ -351,7 +548,7 @@ const applyTurnAckToStore = (
     return;
   }
   sessionStore.setStore((s) => {
-    const t = s.turns[lastIdx];
+    const t = s.turns[pendingIdx];
     if (!t) {
       return;
     }
@@ -370,7 +567,7 @@ const applyTurnAckToStore = (
 
 const handleTurnAck = (
   event: Extract<ServerEvent, { type: "turn.ack" }>,
-  isActiveScope: boolean,
+  isActiveScope: boolean
 ): void => {
   flush(() => {
     setWorkspaceStatus((prev) => ({
@@ -389,7 +586,9 @@ const handleTurnAck = (
 };
 
 const hasNonEmptyTextPart = (msg: UIMessage | null | undefined): boolean =>
-  Boolean(msg?.parts.some((p) => p.type === "text" && p.text.trim().length > 0));
+  Boolean(
+    msg?.parts.some((p) => p.type === "text" && p.text.trim().length > 0)
+  );
 
 /**
  * Notice-only messages (e.g. a `/compact` divider) stay in the summary slot:
@@ -397,11 +596,12 @@ const hasNonEmptyTextPart = (msg: UIMessage | null | undefined): boolean =>
  * toggle, and they carry no answer text to keep.
  */
 const isNoticeOnlyMessage = (msg: UIMessage | null | undefined): boolean =>
-  Boolean(msg?.parts.some((p) => p.type === "notice")) && !hasNonEmptyTextPart(msg);
+  Boolean(msg?.parts.some((p) => p.type === "notice")) &&
+  !hasNonEmptyTextPart(msg);
 
 const applyTurnEndToStore = (
   sessionStore: SessionStore,
-  event: Extract<ServerEvent, { type: "turn.end" }>,
+  event: Extract<ServerEvent, { type: "turn.end" }>
 ): void => {
   const currentMsgId = sessionStore.actions.getCurrentMessageId();
   if (currentMsgId) {
@@ -419,7 +619,11 @@ const applyTurnEndToStore = (
       // Keep only a final text summary outside the collapsible section;
       // trailing thoughts/tools with no final answer belong in intermediates.
       // Notice-only messages are exempt so their divider stays visible.
-      if (t.summary && !hasNonEmptyTextPart(t.summary) && !isNoticeOnlyMessage(t.summary)) {
+      if (
+        t.summary &&
+        !hasNonEmptyTextPart(t.summary) &&
+        !isNoticeOnlyMessage(t.summary)
+      ) {
         t.intermediates.push(t.summary);
         t.summary = null;
       }
@@ -440,10 +644,18 @@ const applyTurnEndToStore = (
 
 const handleTurnEnd = (
   event: Extract<ServerEvent, { type: "turn.end" }>,
-  isActiveScope: boolean,
+  isActiveScope: boolean
 ): void => {
   flush(() => {
     setWorkspaceStatus((prev) => ({ ...prev, [event.workspaceId]: "idle" }));
+    setWorkspaceHarnessPhase((prev) => {
+      if (prev[event.workspaceId] === undefined) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[event.workspaceId];
+      return next;
+    });
     // The server settles every pending permission for the workspace on turn
     // end (cancelled outcome), so drop any still-visible permission cards.
     for (const perm of permissionQueue()) {
@@ -464,9 +676,12 @@ const handleTurnEnd = (
   });
 };
 
-const SIGN_IN_HINT_PATTERN = /agy --login|not signed in|authentication required/iu;
+const SIGN_IN_HINT_PATTERN =
+  /agy --login|not signed in|authentication required/iu;
 
-const handleServerError = (event: Extract<ServerEvent, { type: "server.error" }>): void => {
+const handleServerError = (
+  event: Extract<ServerEvent, { type: "server.error" }>
+): void => {
   chatLogger.error("server_error", event.message, {
     workspaceId: event.workspaceId,
   });
@@ -510,7 +725,9 @@ const toToolPartFields = (payload: ToolCallPayload) => {
   const details = {
     acpKind: payload.toolKind,
     ...(payload.exitCode === undefined ? {} : { exitCode: payload.exitCode }),
-    ...(payload.locations === undefined ? {} : { locations: payload.locations }),
+    ...(payload.locations === undefined
+      ? {}
+      : { locations: payload.locations }),
     ...(payload.title ? { title: payload.title } : {}),
   };
   return {
@@ -523,7 +740,7 @@ const toToolPartFields = (payload: ToolCallPayload) => {
 
 const findTurnMessageById = (
   msgId: string,
-  sessionStore: SessionStore = activeSessionStore,
+  sessionStore: SessionStore = activeSessionStore
 ): UIMessage | undefined => {
   const turn = sessionStore.store.turns.at(-1);
   if (!turn) {
@@ -537,7 +754,7 @@ const findTurnMessageById = (
 
 const findToolCallOwnerMessage = (
   toolCallId: string,
-  sessionStore: SessionStore = activeSessionStore,
+  sessionStore: SessionStore = activeSessionStore
 ): UIMessage | undefined => {
   const turn = sessionStore.store.turns.at(-1);
   if (!turn) {
@@ -551,14 +768,20 @@ const findToolCallOwnerMessage = (
   return turn.intermediates.find(hasTool);
 };
 
-const currentSummaryHasText = (sessionStore: SessionStore = activeSessionStore): boolean =>
-  Boolean(sessionStore.store.turns.at(-1)?.summary?.parts.some((p) => p.type === "text"));
+const currentSummaryHasText = (
+  sessionStore: SessionStore = activeSessionStore
+): boolean =>
+  Boolean(
+    sessionStore.store.turns
+      .at(-1)
+      ?.summary?.parts.some((p) => p.type === "text")
+  );
 
 const ensureAssistantMessage = (
   blockId: string,
   isStreaming: boolean,
   splitOnNewBlock = false,
-  sessionStore: SessionStore = activeSessionStore,
+  sessionStore: SessionStore = activeSessionStore
 ): string => {
   if (findTurnMessageById(blockId, sessionStore)) {
     return blockId;
@@ -584,24 +807,34 @@ const ensureAssistantMessage = (
 const updateLiveToolCall = (
   msgId: string,
   payload: ToolCallPayload,
-  sessionStore: SessionStore = activeSessionStore,
+  sessionStore: SessionStore = activeSessionStore
 ): void => {
   const fields = toToolPartFields(payload);
   const turn = sessionStore.store.turns.at(-1);
   const existingMsg =
-    turn?.summary?.id === msgId ? turn.summary : turn?.intermediates.find((m) => m.id === msgId);
+    turn?.summary?.id === msgId
+      ? turn.summary
+      : turn?.intermediates.find((m) => m.id === msgId);
   const existingPart = existingMsg?.parts.find(
-    (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId,
+    (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
   );
 
   if (!existingPart) {
-    sessionStore.actions.addToolCall(msgId, payload.toolCallId, fields.toolName, fields.input);
+    sessionStore.actions.addToolCall(
+      msgId,
+      payload.toolCallId,
+      fields.toolName,
+      fields.input
+    );
   }
   sessionStore.setStore((s) => {
     const t = s.turns.at(-1);
-    const msg = t?.summary?.id === msgId ? t.summary : t?.intermediates.find((m) => m.id === msgId);
+    const msg =
+      t?.summary?.id === msgId
+        ? t.summary
+        : t?.intermediates.find((m) => m.id === msgId);
     const part = msg?.parts.find(
-      (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId,
+      (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
     );
     if (part && part.type === "tool_call") {
       part.toolName = fields.toolName;
@@ -617,14 +850,14 @@ const updateLiveToolCall = (
       payload.toolCallId,
       fields.output ?? "",
       payload.status === "error",
-      fields.details,
+      fields.details
     );
   }
 };
 
 const applyAcpContentUpdateToStore = (
   sessionStore: SessionStore,
-  event: Extract<ServerEvent, { type: "acp.update" }>,
+  event: Extract<ServerEvent, { type: "acp.update" }>
 ): boolean => {
   const { payload, blockId, settled } = event;
   if (payload.kind === "notice") {
@@ -633,17 +866,31 @@ const applyAcpContentUpdateToStore = (
       tone: payload.tone,
       label: payload.label,
       ...(payload.detail === undefined ? {} : { detail: payload.detail }),
+      ...(payload.gate === undefined ? {} : { gate: payload.gate }),
     };
     if (event.beforeTurnId === undefined) {
-      sessionStore.actions.addNotice(notice);
+      const existingTurn = sessionStore.store.turns.some(
+        (turn) => turn.turnId === event.turnId || turn.id === event.turnId
+      );
+      if (existingTurn) {
+        sessionStore.actions.addNotice(notice);
+      } else {
+        sessionStore.actions.addNoticeTurn(notice, event.turnId);
+      }
     } else {
-      sessionStore.actions.addNoticeBeforeTurn(event.beforeTurnId, notice, event.turnId);
+      sessionStore.actions.addNoticeBeforeTurn(
+        event.beforeTurnId,
+        notice,
+        event.turnId
+      );
     }
     return true;
   }
   if (payload.kind === "text") {
     ensureAssistantMessage(blockId, !settled, true, sessionStore);
-    sessionStore.actions.appendTextToken(blockId, payload.text);
+    if (payload.text.length > 0) {
+      sessionStore.actions.appendTextToken(blockId, payload.text);
+    }
     if (settled) {
       sessionStore.actions.finalizeMessage(blockId);
     }
@@ -654,23 +901,41 @@ const applyAcpContentUpdateToStore = (
       blockId,
       !settled,
       currentSummaryHasText(sessionStore),
-      sessionStore,
+      sessionStore
     );
-    sessionStore.actions.appendThinkingToken(msgId, payload.text);
+    if (payload.text.length > 0) {
+      sessionStore.actions.appendThinkingToken(msgId, payload.text);
+    }
+    if (settled) {
+      // A settled thinking block (broadcast when the server closes it) must
+      // end the thought mid-turn: until then ThinkingStep keeps its streaming
+      // caret blinking on text that is already complete.
+      sessionStore.actions.finalizeMessage(msgId);
+    }
     return true;
   }
   if (payload.kind === "tool_call") {
-    const existingOwner = findToolCallOwnerMessage(payload.toolCallId, sessionStore);
+    const existingOwner = findToolCallOwnerMessage(
+      payload.toolCallId,
+      sessionStore
+    );
     const msgId =
       existingOwner?.id ??
-      ensureAssistantMessage(blockId, true, currentSummaryHasText(sessionStore), sessionStore);
+      ensureAssistantMessage(
+        blockId,
+        true,
+        currentSummaryHasText(sessionStore),
+        sessionStore
+      );
     updateLiveToolCall(msgId, payload, sessionStore);
     return true;
   }
   return false;
 };
 
-const handleAcpUpdate = (event: Extract<ServerEvent, { type: "acp.update" }>): void => {
+const handleAcpUpdate = (
+  event: Extract<ServerEvent, { type: "acp.update" }>
+): void => {
   if (event.payload.kind === "tool_call") {
     chatLogger.info("acp_tool_call", {
       status: event.payload.status,
@@ -685,15 +950,16 @@ const handleAcpUpdate = (event: Extract<ServerEvent, { type: "acp.update" }>): v
   const { payload, blockId } = event;
   if (payload.kind === "permission") {
     const approveAlwaysOpt = payload.options.find(
-      (o) => o.optionId === "allow_always" || o.optionId.includes("always"),
+      (o) => o.optionId === "allow_always" || o.optionId.includes("always")
     )?.optionId;
     const approveOpt =
       payload.options.find((o) => o.optionId === "allow_once")?.optionId ??
       payload.options[0]?.optionId ??
       "allow";
     const denyOpt =
-      payload.options.find((o) => o.optionId.includes("reject") || o.optionId.includes("deny"))
-        ?.optionId ?? "deny";
+      payload.options.find(
+        (o) => o.optionId.includes("reject") || o.optionId.includes("deny")
+      )?.optionId ?? "deny";
 
     const mode = permissionMode();
     const activeTurn = activeSessionStore.store.turns.at(-1);
@@ -702,7 +968,9 @@ const handleAcpUpdate = (event: Extract<ServerEvent, { type: "acp.update" }>): v
       ...(activeTurn?.summary ? [activeTurn.summary] : []),
     ]
       .flatMap((m) => m.parts)
-      .find((p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId);
+      .find(
+        (p) => p.type === "tool_call" && p.toolCallId === payload.toolCallId
+      );
     const toolDetails =
       matchingTool &&
       matchingTool.type === "tool_call" &&
@@ -712,7 +980,11 @@ const handleAcpUpdate = (event: Extract<ServerEvent, { type: "acp.update" }>): v
         : undefined;
     const category =
       matchingTool && matchingTool.type === "tool_call"
-        ? classifyToolCategory(matchingTool.toolName, toolDetails?.acpKind, toolDetails?.kind)
+        ? classifyToolCategory(
+            matchingTool.toolName,
+            toolDetails?.acpKind,
+            toolDetails?.kind
+          )
         : "other";
     const isEditOrReadCategory =
       category === "read" ||
@@ -748,7 +1020,10 @@ const handleAcpUpdate = (event: Extract<ServerEvent, { type: "acp.update" }>): v
       return;
     }
 
-    if (mode === "full_access" || (mode === "accept_edits" && isEditOrReadCategory)) {
+    if (
+      mode === "full_access" ||
+      (mode === "accept_edits" && isEditOrReadCategory)
+    ) {
       const chosenOption = approveAlwaysOpt ?? approveOpt;
       chatLogger.info("acp_permission_auto_approved", {
         category,
@@ -792,7 +1067,9 @@ const handleAcpUpdate = (event: Extract<ServerEvent, { type: "acp.update" }>): v
   }
 };
 
-const handleQueueUpdated = (event: Extract<ServerEvent, { type: "queue.updated" }>): void => {
+const handleQueueUpdated = (
+  event: Extract<ServerEvent, { type: "queue.updated" }>
+): void => {
   flush(() => {
     setQueuedMessagesByWorkspace((prev) => ({
       ...prev,
@@ -802,12 +1079,14 @@ const handleQueueUpdated = (event: Extract<ServerEvent, { type: "queue.updated" 
 };
 
 const handleInterruptedSummary = (
-  event: Extract<ServerEvent, { type: "interrupted.summary" }>,
+  event: Extract<ServerEvent, { type: "interrupted.summary" }>
 ): void => {
   flush(() => {
     setWorkspaceStatus((prev) => {
       const next = { ...prev };
-      const interruptedIds = new Set(event.workspaces.map((w) => w.workspaceId));
+      const interruptedIds = new Set(
+        event.workspaces.map((w) => w.workspaceId)
+      );
       for (const id of Object.keys(next)) {
         if (next[id] === "interrupted" && !interruptedIds.has(id)) {
           next[id] = "idle";
@@ -823,7 +1102,7 @@ const handleInterruptedSummary = (
     event.workspaces.map((w) => ({
       turnId: w.turnId,
       workspaceId: w.workspaceId,
-    })),
+    }))
   );
 };
 
@@ -849,6 +1128,34 @@ const handleServerEvent = (event: ServerEvent): void => {
 
   if (event.type === "workspace.config") {
     handleWorkspaceConfig(event);
+    return;
+  }
+
+  if (event.type === "explore.update") {
+    handleExploreUpdate(event);
+    return;
+  }
+
+  if (event.type === "workspace.harnessPhase") {
+    flush(() => {
+      setWorkspaceHarnessPhase((prev) => {
+        if (event.phase === null) {
+          if (prev[event.workspaceId] === undefined) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[event.workspaceId];
+          return next;
+        }
+        return {
+          ...prev,
+          [event.workspaceId]: {
+            harnessId: event.harnessId,
+            phase: event.phase,
+          },
+        };
+      });
+    });
     return;
   }
 
@@ -879,11 +1186,25 @@ const handleServerEvent = (event: ServerEvent): void => {
   }
 
   if (event.type === "acp.update" && isActiveScope) {
+    if (event.payload.kind !== "notice") {
+      setWorkspaceHarnessPhase((prev) => {
+        if (prev[event.workspaceId] === undefined) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[event.workspaceId];
+        return next;
+      });
+    }
     handleAcpUpdate(event);
   }
 };
 
-const connectChatRuntime = (client: WsClient, baseUrl: string, token: string): void => {
+const connectChatRuntime = (
+  client: WsClient,
+  baseUrl: string,
+  token: string
+): void => {
   unsubscribeWs?.();
   activeWsClient = client;
   activeBaseUrl = baseUrl.replace(/\/$/, "");
@@ -902,15 +1223,20 @@ const TOOL_STATUS_MAP = {
 const toThinkingPart = (
   b: TurnSummaryDto["blocks"][number],
   blockCreatedAt: number | null,
-  blockUpdatedAt: number | null,
+  blockUpdatedAt: number | null
 ) => ({
-  endedAt: b.status === "settled" ? (blockUpdatedAt ?? blockCreatedAt ?? undefined) : undefined,
+  endedAt:
+    b.status === "settled"
+      ? (blockUpdatedAt ?? blockCreatedAt ?? undefined)
+      : undefined,
   startedAt: blockCreatedAt ?? undefined,
   text: b.payload.kind === "thinking" ? b.payload.text : "",
   type: "thinking" as const,
 });
 
-const summarizeAssistantBlocks = (assistantBlocks: TurnSummaryDto["blocks"]) => {
+const summarizeAssistantBlocks = (
+  assistantBlocks: TurnSummaryDto["blocks"]
+) => {
   const intermediateParts: Turn["intermediates"][number]["parts"] = [];
   const noticeParts: MessagePart[] = [];
   const textChunks: string[] = [];
@@ -930,7 +1256,10 @@ const summarizeAssistantBlocks = (assistantBlocks: TurnSummaryDto["blocks"]) => 
     const blockCreatedAt = parseServerTimestamp(b.createdAt);
     const blockUpdatedAt = parseServerTimestamp(b.updatedAt);
     if (blockCreatedAt !== null) {
-      lastBlockCreatedAt = Math.max(lastBlockCreatedAt ?? blockCreatedAt, blockCreatedAt);
+      lastBlockCreatedAt = Math.max(
+        lastBlockCreatedAt ?? blockCreatedAt,
+        blockCreatedAt
+      );
     }
     if (b.payload.kind === "thinking") {
       intermediateParts.push(toThinkingPart(b, blockCreatedAt, blockUpdatedAt));
@@ -953,6 +1282,7 @@ const summarizeAssistantBlocks = (assistantBlocks: TurnSummaryDto["blocks"]) => 
         tone: b.payload.tone,
         label: b.payload.label,
         ...(b.payload.detail === undefined ? {} : { detail: b.payload.detail }),
+        ...(b.payload.gate === undefined ? {} : { gate: b.payload.gate }),
       });
     } else if (b.kind === "text" && b.payload.kind === "text") {
       if (i <= lastNonTextIndex) {
@@ -961,7 +1291,8 @@ const summarizeAssistantBlocks = (assistantBlocks: TurnSummaryDto["blocks"]) => 
         }
       } else {
         textChunks.push(b.payload.text);
-        lastTextTimestamp = blockUpdatedAt ?? blockCreatedAt ?? lastTextTimestamp;
+        lastTextTimestamp =
+          blockUpdatedAt ?? blockCreatedAt ?? lastTextTimestamp;
       }
     }
   }
@@ -986,13 +1317,22 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
   const assistantBlocks = isEchoedUserPrompt ? dto.blocks.slice(1) : dto.blocks;
 
   const startedAt = parseServerTimestamp(dto.createdAt) ?? Date.now();
-  const { intermediateParts, lastBlockCreatedAt, lastTextTimestamp, noticeParts, textContent } =
-    summarizeAssistantBlocks(assistantBlocks);
+  const {
+    intermediateParts,
+    lastBlockCreatedAt,
+    lastTextTimestamp,
+    noticeParts,
+    textContent,
+  } = summarizeAssistantBlocks(assistantBlocks);
 
   const fallbackEndedAt =
-    lastBlockCreatedAt === null ? startedAt : Math.max(startedAt, lastBlockCreatedAt);
+    lastBlockCreatedAt === null
+      ? startedAt
+      : Math.max(startedAt, lastBlockCreatedAt);
   const endedAt =
-    dto.status === "streaming" ? null : (parseServerTimestamp(dto.completedAt) ?? fallbackEndedAt);
+    dto.status === "streaming"
+      ? null
+      : (parseServerTimestamp(dto.completedAt) ?? fallbackEndedAt);
   const summaryTimestamp = endedAt ?? lastTextTimestamp ?? startedAt;
 
   const intermediates: UIMessage[] =
@@ -1012,7 +1352,9 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
   // Notices ride the summary slot: after the answer when text exists, or as
   // the only content of a divider-only turn (matching the live view).
   const summaryParts: MessagePart[] = [
-    ...(textContent.length > 0 ? [{ type: "text" as const, text: textContent }] : []),
+    ...(textContent.length > 0
+      ? [{ type: "text" as const, text: textContent }]
+      : []),
     ...noticeParts,
   ];
 
@@ -1059,12 +1401,14 @@ const turnSummaryDtoToTurn = (dto: TurnSummaryDto): Turn => {
 
 const fetchTurnsPage = async (
   workspaceId: string,
-  beforeSeq?: number,
+  beforeSeq?: number
 ): Promise<{ turns: Turn[]; nextBeforeSeq: number | null }> => {
   if (!activeBaseUrl || typeof fetch === "undefined") {
     return { turns: [], nextBeforeSeq: null };
   }
-  const url = new URL(`${activeBaseUrl}/workspaces/${encodeURIComponent(workspaceId)}/turns`);
+  const url = new URL(
+    `${activeBaseUrl}/workspaces/${encodeURIComponent(workspaceId)}/turns`
+  );
   url.searchParams.set("limit", String(DEFAULT_PAGE_LIMIT));
   if (activeToken) {
     url.searchParams.set("token", activeToken);
@@ -1085,7 +1429,9 @@ const fetchTurnsPage = async (
       turns?: (TurnSummaryDto | Turn)[];
       nextBeforeSeq?: number | null;
     };
-    const mapped = (data.turns ?? []).map((t) => ("userText" in t ? turnSummaryDtoToTurn(t) : t));
+    const mapped = (data.turns ?? []).map((t) =>
+      "userText" in t ? turnSummaryDtoToTurn(t) : t
+    );
     chatLogger.info("fetch_turns", {
       count: mapped.length,
       status: res.status,
@@ -1110,6 +1456,9 @@ const switchWorkspace = async (workspaceId: string): Promise<void> => {
   });
 
   activeWsClient?.subscribe(workspaceId);
+  if (permissionMode() !== "ask") {
+    syncPermissionModeToServer(workspaceId, permissionMode());
+  }
 
   const page = await fetchTurnsPage(workspaceId);
   if (page.turns.length > 0) {
@@ -1193,6 +1542,8 @@ const resetChat = (): void => {
     setThreadsByScope({});
     setNextMessageNumber(1);
     setWorkspaceStatus({});
+    setWorkspaceHarnessPhase({});
+    setExploreStreams({});
     setOldestSeq(null);
     setHasMoreTurns(false);
     setQueuedMessagesByWorkspace({});
@@ -1229,7 +1580,18 @@ const resumeInterruptedWorkspaces = (): void => {
   activeWsClient?.send({ type: "workspace.resume" });
 };
 
-const lastUserMessageForWorkspace = (workspaceId: string): string | undefined => {
+/** Revives a Mission's wedged orchestration run (resets failed tasks). */
+const resumeMission = (workspaceId: string): void => {
+  chatLogger.info("resume_mission", { workspaceId });
+  activeWsClient?.send({
+    type: "workspace.resume",
+    workspaceIds: [workspaceId],
+  });
+};
+
+const lastUserMessageForWorkspace = (
+  workspaceId: string
+): string | undefined => {
   const key = `${workspaceId}`;
   const messages = threadsByScope()[key] ?? EXAMPLE_THREAD;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -1243,7 +1605,7 @@ const lastUserMessageForWorkspace = (workspaceId: string): string | undefined =>
 const replyPermission = (
   permission: QueuedPermission,
   optionId: string,
-  content?: Readonly<Record<string, string | readonly string[]>>,
+  content?: Readonly<Record<string, string | readonly string[]>>
 ): void => {
   removePermission(permission.id);
   chatLogger.info("permission_reply", {
@@ -1272,7 +1634,7 @@ const replyPermission = (
 const answerQuestion = (
   permission: QueuedPermission,
   optionId: string,
-  content: Readonly<Record<string, string | readonly string[]>>,
+  content: Readonly<Record<string, string | readonly string[]>>
 ): void => {
   replyPermission(permission, optionId, content);
 };
@@ -1345,6 +1707,7 @@ export {
   connectChatRuntime,
   createAgentSessionReader,
   dismissSignIn,
+  exploreStreamFor,
   getDraft,
   harnesses,
   hasMoreTurns,
@@ -1362,6 +1725,7 @@ export {
   resetChat,
   resetToProfile,
   resumeInterruptedWorkspaces,
+  resumeMission,
   sendMessage,
   setDraft,
   setPermissionMode,
@@ -1373,6 +1737,7 @@ export {
   thread,
   workspaceConfig,
   workspaceHarnessId,
+  workspaceHarnessPhase,
   workspaceStatus,
   workspaceUsage,
 };

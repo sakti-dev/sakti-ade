@@ -18,6 +18,7 @@ import {
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 
 import { openAgentTab } from "~/domains/tabs/stores/tabs-store";
+import { resumeMission } from "~/domains/chat/stores/chat-store";
 import { cn } from "~/shared/lib/cn";
 
 import { activeWorkspace, orchestrationForMission } from "../stores/workspace-store";
@@ -293,9 +294,9 @@ const DagNodeButton = (props: {
 };
 
 /**
- * Live Orchestrator DAG panel rendered inside Mission Chat during `build` and
- * `review`. Displays Specify · Leader on top, worker node(s) below, Verify ·
- * Judge at the bottom, and animated SVG bezier wires between them.
+ * Live Orchestrator DAG rendered as the last item of the Mission chat during
+ * `build` and `review`. Displays Specify · Leader on top, worker node(s) below,
+ * Verify · Judge at the bottom, and animated SVG bezier wires between them.
  */
 export const OrchestratorDag = () => {
   const [collapsed, setCollapsed] = createSignal(false);
@@ -310,7 +311,7 @@ export const OrchestratorDag = () => {
     if (current === null) {
       return false;
     }
-    return current.phase === "build" || current.phase === "review";
+    return current.phase === "build" || current.phase === "verify";
   });
 
   const snapshot = createMemo<MissionOrchestrationSnapshotDto | null>(() => {
@@ -322,6 +323,10 @@ export const OrchestratorDag = () => {
   const workerNodes = createMemo(() => snapshot()?.nodes.filter((n) => n.role === "worker") ?? []);
   const wireNodes = createMemo(() => snapshot()?.nodes.filter((n) => n.role === "wire") ?? []);
   const verifyNodes = createMemo(() => snapshot()?.nodes.filter((n) => n.role === "verify") ?? []);
+  /** A wedged run: the circuit breaker left at least one task `failed`. */
+  const hasFailedNodes = createMemo(
+    () => (snapshot()?.nodes ?? []).some((n) => n.status === "failed"),
+  );
 
   let graphRef: HTMLDivElement | undefined;
   const [measured, setMeasured] = createSignal<MeasuredGeometry | null>(null);
@@ -403,11 +408,11 @@ export const OrchestratorDag = () => {
       {(graph) => (
         <section
           aria-label="Orchestrator DAG"
-          class="border-border bg-card/60 border-b px-4 py-2"
+          class="w-full py-2"
           data-testid="orchestrator-dag"
         >
           <div class="mx-auto flex w-full max-w-[720px] flex-col gap-2">
-            <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
               <button
                 aria-expanded={collapsed() ? "false" : "true"}
                 class="text-muted-foreground hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium transition-colors"
@@ -422,9 +427,16 @@ export const OrchestratorDag = () => {
                   {graph().mode}
                 </span>
               </button>
-              <span class="text-muted-foreground text-[10.5px]">
-                Click any node to open its agent tab
-              </span>
+              <Show when={hasFailedNodes()}>
+                <button
+                  class="border-warning/40 bg-warning/15 text-warning hover:bg-warning/25 inline-flex cursor-pointer items-center rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors"
+                  data-testid="dag-retry-failed"
+                  onClick={() => resumeMission(graph().workspaceId)}
+                  type="button"
+                >
+                  Retry failed
+                </button>
+              </Show>
             </div>
 
             <Show when={!collapsed()}>

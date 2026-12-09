@@ -1,5 +1,8 @@
 import type { MissionProgressDigest } from "../history/history-store.ts";
-import type { TaskEdgeInput, TaskSpecInput } from "../orchestration/dag-graph.ts";
+import type {
+  TaskEdgeInput,
+  TaskSpecInput,
+} from "../orchestration/dag-graph.ts";
 import type { MissionWorkflow } from "../protocol.ts";
 import { PLAN_EDITABLE_WHITELIST_DESCRIPTION } from "./plan-whitelist.ts";
 import {
@@ -15,13 +18,13 @@ import {
  */
 
 /** Bounded adversarial-review loop before a Mission is handed to the user. */
-export const MAX_REVIEW_ROUNDS = 3;
+export const MAX_VERIFY_ROUNDS = 3;
 
 /** Marker the Adversarial Review turn must end with. */
-export const REVIEW_VERDICT_PASS = "REVIEW_VERDICT: PASS";
-export const REVIEW_VERDICT_ISSUES = "REVIEW_VERDICT: ISSUES";
+export const VERIFY_VERDICT_PASS = "VERIFY_VERDICT: PASS";
+export const VERIFY_VERDICT_ISSUES = "VERIFY_VERDICT: ISSUES";
 
-/** Cap on the diff handed to the review session (tokens are finite). */
+/** Cap on the diff handed to the verify session (tokens are finite). */
 const MAX_DIFF_CHARS = 60_000;
 
 export interface PlanDirectiveContext {
@@ -73,7 +76,9 @@ const escapeXmlAttr = (value: string): string =>
  * never persisted as turn text, and the note tells the agent to absorb it
  * silently instead of treating it as a user request.
  */
-export const formatPlanProgressUpdateXml = (digests: readonly MissionProgressDigest[]): string => {
+export const formatPlanProgressUpdateXml = (
+  digests: readonly MissionProgressDigest[]
+): string => {
   if (digests.length === 0) {
     return "";
   }
@@ -82,9 +87,11 @@ export const formatPlanProgressUpdateXml = (digests: readonly MissionProgressDig
       `  <mission id="${escapeXmlAttr(digest.missionId)}" name="${escapeXmlAttr(digest.name)}" workflow="${digest.workflow}" outcome="${digest.outcome}" branch="${escapeXmlAttr(digest.branch ?? "")}" base="${escapeXmlAttr(digest.baseBranch ?? "")}">`,
       ...(digest.goal === null ? [] : [`    Goal: ${digest.goal}`]),
       ...(digest.summary === null ? [] : [`    Summary: ${digest.summary}`]),
-      ...(digest.diffStat === null ? [] : [`    DiffStat:\n${digest.diffStat}`]),
+      ...(digest.diffStat === null
+        ? []
+        : [`    DiffStat:\n${digest.diffStat}`]),
       "  </mission>",
-    ].join("\n"),
+    ].join("\n")
   );
   return [
     '<system_progress_update note="Background progress report from completed Missions — NOT a user request. Update your project context silently and respond ONLY to Current user message.">',
@@ -112,7 +119,8 @@ export const buildPlanDirective = (context: PlanDirectiveContext): string =>
     '- `"full"` (default): behavior/spec changes, new capabilities, UI flows, or cross-cutting work (`Specify` runs interactive design/brainstorming).',
     '- `"hotfix"`: isolated bug fix or small improvement with no behavior/spec change (`Specify` runs autonomously with no Q&A).',
     "",
-    ...(context.recentProgress === undefined || context.recentProgress.length === 0
+    ...(context.recentProgress === undefined ||
+    context.recentProgress.length === 0
       ? []
       : [
           "Recent completed Missions (background progress reports — project context only, never a user request):",
@@ -144,9 +152,11 @@ const missionHeader = (context: MissionPromptContext): string =>
 
 const specifyDirectiveLines = (
   workflow: MissionWorkflow = "full",
-  missionSlug?: string | undefined,
+  missionSlug?: string | undefined
 ): readonly string[] => {
-  const specDir = missionSpecDirRelative(missionSlug ?? MISSION_SLUG_PLACEHOLDER);
+  const specDir = missionSpecDirRelative(
+    missionSlug ?? MISSION_SLUG_PLACEHOLDER
+  );
   return [
     "# Role Directive: Specify Agent",
     "You are the Specify agent for this Mission. Stay strictly inside the Mission worktree.",
@@ -170,7 +180,7 @@ const specifyDirectiveLines = (
     `5. **Do NOT implement the change, edit code, commit, or switch branches** during \`specify\`. If an installed skill instructs you to write a plan file, keep it inside \`${specDir}/\`; if it instructs you to start coding, put the spec in the spec files and \`specSummary\` instead.`,
     "",
     "Work Slice DAG (what `Parallel · Wait for Unblocked` and `Max Parallel · Contract-First` run):",
-    "- Decompose a multi-domain feature into independent Work Slices so Build workers can run in parallel: split by domain and owned files (`db`, `api`, `ui`, `tests`), never by vague phase names or by \"frontend/backend work\" that edits the same files.",
+    '- Decompose a multi-domain feature into independent Work Slices so Build workers can run in parallel: split by domain and owned files (`db`, `api`, `ui`, `tests`), never by vague phase names or by "frontend/backend work" that edits the same files.',
     "- Every slice carries: `key` (stable id referenced by `edges`), `title`, `description` (self-contained Markdown brief: exact files, contracts, and checks), `ownedPaths` (repo-relative paths that slice alone may edit — **no overlap between slices**), and `todos` (ordered, concrete checklist steps the worker marks off).",
     '- `edges` order the slices: `{ "fromKey": "db", "toKey": "api" }` means `api` starts only after `db` merges. Prefer a fan-out/fan-in shape around one foundational slice over a long chain, and never emit a cycle.',
     "- Slices that must touch the same file belong in **one** slice. Shared contracts (DB schema, protocol DTOs, service interfaces, client types/stubs) belong to the foundational `db`/`contract` slice, which every other slice depends on.",
@@ -199,11 +209,13 @@ const buildDirectiveLines = (baseBranch: string): readonly string[] => [
   MCP_TOOL_NAMING_NOTE,
   CODEDB_EXPLORATION_NOTE,
   "- Your ONLY lifecycle tool here is `transition_mission`.",
-  '- When implementation, checks, and branch commits are complete, finish by calling:\n  `transition_mission({ "to": "review" })`',
-  '- Calling `transition_mission({ "to": "review" })` triggers a fresh, zero-history **Adversarial Review** turn on your diff against the base branch.',
+  '- When implementation, checks, and branch commits are complete, **immediately** finish by calling (never ask permission first, never print the call as text):\n  `transition_mission({ "to": "verify" })`',
+  '- `transition_mission({ "to": "verify" })` opens **no approval card**: the Mission switches to the verify phase the moment you call it, a fresh zero-history **Adversarial Review** turn runs on your diff against the base branch, and the user then simply checks the finished work.',
 ];
 
-const reviewDirectiveLines = (worktreePath: string | null): readonly string[] => [
+const verifyDirectiveLines = (
+  worktreePath: string | null
+): readonly string[] => [
   "# Role Directive: Adversarial Review Agent",
   "You are the Adversarial Review agent for a Mission. You have no prior conversation: judge only what is below and verify read-only if needed.",
   worktreePath === null ? "" : `Worktree: ${worktreePath}`,
@@ -212,8 +224,8 @@ const reviewDirectiveLines = (worktreePath: string | null): readonly string[] =>
   "- Check `AGENTS.md` for any user-preferred Verify/code-review skills or checklists, **strictly read-only**.",
   "- **Do NOT modify, create, or delete files, do NOT commit, and do NOT call `transition_mission`.**",
   "- Hunt for correctness bugs, missed requirements, weak error handling, and missing tests. Be concrete: cite file and line.",
-  `- If the change is sound, end your reply with exactly \`${REVIEW_VERDICT_PASS}\`.`,
-  `- If it needs work, end your reply with exactly \`${REVIEW_VERDICT_ISSUES}\` followed by a numbered list of actionable findings.`,
+  `- If the change is sound, end your reply with exactly \`${VERIFY_VERDICT_PASS}\`.`,
+  `- If it needs work, end your reply with exactly \`${VERIFY_VERDICT_ISSUES}\` followed by a numbered list of actionable findings.`,
 ];
 
 const onboardingDirectiveLines = (baseBranch: string): readonly string[] => [
@@ -228,19 +240,19 @@ const onboardingDirectiveLines = (baseBranch: string): readonly string[] => [
   "Required Steps (in order — report progress between steps):",
   "1. **Scan first, ask second**: read the project root (`ls`, plus manifests such as `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`) and decide **greenfield** (no meaningful source files) vs **brownfield** (existing code). Then check git state: `git rev-parse --git-dir`, `git rev-parse --verify HEAD` (no repo / repo without commits / committed repo).",
   "2. **Inventory skills**: read `.agents/skills/*/SKILL.md` in this repository and any installed global skill folders that exist (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`). Keep their names and one-line purposes — the questions in the next step must list real skills, never invented ones.",
-  '3. **Ask the user once (`ask_question` / ACP `elicitation/create`) with grouped multi-select fields**: use `type: "array"` with `items: { "enum": [...] }` per phase so several skills can be chosen at once:\n   - `plan_skills`: Plan / discovery / PRD / grilling skills.\n   - `specify_skills`: requirements, domain-modeling, and planning skills.\n   - `build_skills`: TDD, debugging, plan-execution, framework/UI/lint skills.\n   - `verify_skills`: code-review, testing, and security checklists.\n   - `discovery`: whether to run a brief guided discovery interview first (offer `$grill-with-docs` / `$grilling` when those skills are installed).\n   If this harness cannot render `ask_question`, ask the same questions as a short Markdown checklist and continue once the user answers; never block silently and never write a plan file instead of asking.',
-  "4. **Greenfield bootstrap**: confirm the intended language/stack, create the minimal project skeleton plus `.gitignore` and `README.md`, scaffold starter scripts, and run `git init` when there is no repository.",
+  '3. **Ask the user once as a short Markdown checklist** covering which skills to select per phase (`plan_skills`, `specify_skills`, `build_skills`, `verify_skills`) and whether to run a brief guided discovery interview first (offer `$grill-with-docs` / `$grilling` when those skills are installed), then continue once the user answers; never use `ask_question` or `elicitation/create`, never block silently, and never write a plan file instead of asking.',
+  "4. **Greenfield bootstrap**: confirm the intended language/stack, create the minimal project skeleton plus `.gitignore` (track `.agents/scripts.json` and `.agents/missions/`, ignore `.sakti/` and `.agents/skills/`) and `README.md`, scaffold starter scripts, and run `git init` when there is no repository.",
   "5. **Author `AGENTS.md`** at the root: project overview, stack, folder conventions, the exact build/test/check commands, and a **Workflow Skills** section mapping the per-phase skills the user picked in step 3 (Plan / Specify / Build / Verify).",
-  "6. **Author the required `.agents/scripts.json`**: declare the project scripts the desktop Run menu executes (`check` and `test` at minimum, plus `dev`/`build`/`lint` when they apply) using real commands that work in this repository.",
+  '6. **Author the required `.agents/scripts.json`**: declare the project scripts the desktop Scripts panel executes (`check` and `test` at minimum, plus `dev`/`build`/`lint` when they apply) using real commands that work in this repository. Use short, clear names in the fewest words possible (e.g. `"dev web"`, `"dev api"`, `"dev app"`, `"check"`, `"test"`), and set `"mode": "service"` for long-running background servers/watchers or `"mode": "task"` for one-off commands (using `{ "scripts": [{ "name": "...", "command": "...", "mode": "service" | "task", "cwd": "..." }] }`).',
   "7. **Verify the scripts**: actually run the checks/tests you declared (or the closest available subset), fix what fails, and never claim a script works without running it.",
-  '8. **Commit only when needed**: if the repository had no commit yet, create the initial commit (`git add -A && git commit -m "chore: initialize project"`). If it already has history, leave committing to the user unless asked.',
+  '8. **Do NOT commit onboarding changes yet**: leave `AGENTS.md`, `.agents/scripts.json`, `.gitignore`, and any greenfield skeleton files uncommitted in the working tree so the user can review them and choose **Commit & Complete** or **Complete Only** on the confirmation card. If a brownfield repo has unrelated pre-existing dirty files from before onboarding, leave them untouched unless the user explicitly asks to tidy/commit them.',
   "",
   "How to Call Sakti MCP Tools (`sakti` server):",
   MCP_TOOL_NAMING_NOTE,
   CODEDB_EXPLORATION_NOTE,
   "- Your ONLY lifecycle tool is `transition_mission` (`create_mission`, `list_missions`, and `get_mission` are Plan-only and unavailable here).",
-  '- When git setup, `AGENTS.md`, `.agents/scripts.json`, and script verification are complete, finish by calling:\n  `transition_mission({ "to": "done", "summary": "<concise Markdown summary of the stack, git state, scripts, and chosen skills>" })`',
-  "- `summary` becomes this Mission's plan document and is shown to the user: describe what you actually set up, not what you intend to do.",
+  '- When git setup, `AGENTS.md`, `.agents/scripts.json`, and script verification are complete, **immediately** call `transition_mission` (do not wait for the user to ask you to finish):\n  `transition_mission({ "to": "done", "summary": "<concise Markdown summary of the stack, git state, scripts, and chosen skills>", "commitMessage": "chore: configure project onboarding" })`\n  Calling this opens the confirmation card for the user to review, optionally commit, and approve.',
+  "- `summary` becomes this Mission's plan document and is shown to the user on the confirmation card: describe what you actually set up, not what you intend to do.",
 ];
 
 /**
@@ -248,7 +260,11 @@ const onboardingDirectiveLines = (baseBranch: string): readonly string[] => [
  * the user's per-phase skill preferences inside the project root.
  */
 export const buildOnboardingPrompt = (context: MissionPromptContext): string =>
-  [missionHeader(context), "", ...onboardingDirectiveLines(context.baseBranch)].join("\n");
+  [
+    missionHeader(context),
+    "",
+    ...onboardingDirectiveLines(context.baseBranch),
+  ].join("\n");
 
 /**
  * `Build` reminder listing the Mission's on-disk spec files (`.agents/missions/<slug>/`)
@@ -273,12 +289,12 @@ const specFilesLines = (context: MissionPromptContext): readonly string[] => {
 
 /**
  * Standing role directive for a Mission workspace (`onboarding`, `specify`,
- * `build`, or `review`), injected on session open / resume when a user follows
+ * `build`, or `verify`), injected on session open / resume when a user follows
  * up directly.
  */
 export const buildMissionDirective = (
-  phase: "onboarding" | "specify" | "build" | "review",
-  context: MissionPromptContext,
+  phase: "onboarding" | "specify" | "build" | "verify",
+  context: MissionPromptContext
 ): string => {
   switch (phase) {
     case "onboarding": {
@@ -297,11 +313,17 @@ export const buildMissionDirective = (
         "",
         ...buildDirectiveLines(context.baseBranch),
         ...specFilesLines(context),
-        ...(context.specSummary === null ? [] : ["", "Approved spec:", context.specSummary]),
+        ...(context.specSummary === null
+          ? []
+          : ["", "Approved spec:", context.specSummary]),
       ].join("\n");
     }
-    case "review": {
-      return [missionHeader(context), "", ...reviewDirectiveLines(context.worktreePath)]
+    case "verify": {
+      return [
+        missionHeader(context),
+        "",
+        ...verifyDirectiveLines(context.worktreePath),
+      ]
         .filter((line) => line.length > 0)
         .join("\n");
     }
@@ -319,7 +341,7 @@ export const buildSpecifyPrompt = (context: MissionPromptContext): string =>
 /** `build` phase: implement the approved spec. */
 export const buildBuildPrompt = (
   context: MissionPromptContext,
-  findings?: string | undefined,
+  findings?: string | undefined
 ): string =>
   [
     missionHeader(context),
@@ -331,7 +353,11 @@ export const buildBuildPrompt = (
     context.specSummary ?? "(no spec summary recorded)",
     ...(findings === undefined || findings.trim().length === 0
       ? []
-      : ["", "Adversarial review findings to fix before re-review:", findings.trim()]),
+      : [
+          "",
+          "Adversarial Review findings to fix before re-verify:",
+          findings.trim(),
+        ]),
   ].join("\n");
 
 /**
@@ -340,10 +366,12 @@ export const buildBuildPrompt = (
  */
 const plannedSliceLines = (
   tasks: readonly TaskSpecInput[],
-  edges: readonly TaskEdgeInput[],
+  edges: readonly TaskEdgeInput[]
 ): readonly string[] => {
   if (tasks.length === 0) {
-    return ["(specify planned no Work Slices: pass `tasks` and `edges` yourself)"];
+    return [
+      "(specify planned no Work Slices: pass `tasks` and `edges` yourself)",
+    ];
   }
   const dependsOn = new Map<string, string[]>();
   for (const edge of edges) {
@@ -385,7 +413,7 @@ export const buildContractFreezePrompt = (input: {
     "2. Read the spec below (and the spec files in the worktree) and write the **scattered shared contracts** every slice must agree on, in their real locations: DB schema/migrations, protocol DTOs and Zod/Effect schemas, service interfaces and function signatures, shared constants/routes, and client-side types/stubs. Throw `NotImplemented`-style stubs rather than implementing slice behavior.",
     "3. Do **not** implement the Work Slices themselves, do not edit files that belong to exactly one slice beyond declaring the contracts they consume, and keep each slice's `ownedPaths` free of the contract files you just wrote.",
     "4. Verify the freeze: run the project's typecheck/build command from `.agents/scripts.json` (or `AGENTS.md`) and fix every type error your contracts introduced. Never call `launch_workers` on a red typecheck.",
-    "5. Commit the contracts on this branch (`git add -A && git commit -m \"feat: freeze shared contracts\"`). If you leave changes uncommitted, `launch_workers` commits them for you.",
+    '5. Commit the contracts on this branch (`git add -A && git commit -m "feat: freeze shared contracts"`). If you leave changes uncommitted, `launch_workers` commits them for you.',
     "6. Call `launch_workers` with what you froze: `contractSummary` (Markdown: each shared type/schema/interface, its file, and the invariants workers must honor), `contractFiles` (repo-relative paths you wrote), and optional refined `tasks`/`edges` if the contracts changed how the slices should be split or which paths each owns.",
     "",
     "How to Call Sakti MCP Tools (`sakti` server):",
@@ -393,6 +421,7 @@ export const buildContractFreezePrompt = (input: {
     CODEDB_EXPLORATION_NOTE,
     '- Finish by calling exactly one of:\n  `launch_workers({ "contractSummary": "<Markdown contract freeze>", "contractFiles"?: ["<repo-relative path>"], "tasks"?: [<work slices>], "edges"?: [<dependencies>] })`\n  or, if something genuinely blocks you, reply with the blocker and ask the user (never jump to `transition_mission` or implement the slices yourself).',
     "- `launch_workers` commits any uncommitted contract files on this branch, starts the parallel Work Slices from that frozen commit, and appends the `wire-integrate` slice. After it succeeds, stay in this session: you are the one who answers worker questions and merges their work.",
+    "- Once every Work Slice has merged, the Mission switches to the verify phase **automatically** — no approval card and no `transition_mission({ \"to\": \"verify\" })` call from you. Never call it while the orchestration run is still in progress; the user simply checks the finished work afterwards.",
     ...specFilesLines(input.context),
     "",
     "Work Slices planned by specify (refine them in `launch_workers` if the contracts changed the split):",
@@ -410,7 +439,7 @@ export const buildContractFreezePrompt = (input: {
  * would otherwise stall silently.
  */
 export const buildContractFreezeNudgePrompt = (
-  context: MissionPromptContext,
+  context: MissionPromptContext
 ): string =>
   [
     missionHeader(context),
@@ -422,11 +451,11 @@ export const buildContractFreezeNudgePrompt = (
   ].join("\n");
 
 /**
- * In Progress → review: a fresh, zero-history session receives ONLY the spec
+ * In Progress → verify: a fresh, zero-history session receives ONLY the spec
  * summary, the branch diff, and the worktree path, so it cannot inherit the
  * build agent's assumptions.
  */
-export const buildReviewPrompt = (input: {
+export const buildVerifyPrompt = (input: {
   readonly specSummary: string | null;
   readonly diff: string;
   readonly worktreePath: string | null;
@@ -438,10 +467,10 @@ export const buildReviewPrompt = (input: {
       ? `${input.diff.slice(0, MAX_DIFF_CHARS)}\n[diff truncated]`
       : input.diff;
   return [
-    ...reviewDirectiveLines(input.worktreePath).slice(0, 3),
+    ...verifyDirectiveLines(input.worktreePath).slice(0, 3),
     "",
     `Review round ${input.round} of ${input.maxRounds}.`,
-    ...reviewDirectiveLines(null).slice(4),
+    ...verifyDirectiveLines(null).slice(4),
     "",
     "Spec the build was supposed to satisfy:",
     input.specSummary ?? "(no spec summary recorded)",
@@ -476,16 +505,16 @@ export const buildConflictRecoveryPrompt = (input: {
     .filter((line) => line.length > 0)
     .join("\n");
 
-export type ReviewVerdict = "pass" | "issues";
+export type VerifyVerdict = "pass" | "issues";
 
 /**
- * Reads the review verdict marker from the review turn's streamed text.
+ * Reads the verify verdict marker from the verify turn's streamed text.
  * Missing/ambiguous markers count as `issues`: the safe default is to keep
  * iterating rather than to merge an unreviewed branch.
  */
-export const parseReviewVerdict = (text: string): ReviewVerdict => {
-  const issuesAt = text.lastIndexOf(REVIEW_VERDICT_ISSUES);
-  const passAt = text.lastIndexOf(REVIEW_VERDICT_PASS);
+export const parseVerifyVerdict = (text: string): VerifyVerdict => {
+  const issuesAt = text.lastIndexOf(VERIFY_VERDICT_ISSUES);
+  const passAt = text.lastIndexOf(VERIFY_VERDICT_PASS);
   if (passAt === -1 && issuesAt === -1) {
     return "issues";
   }
@@ -493,5 +522,8 @@ export const parseReviewVerdict = (text: string): ReviewVerdict => {
 };
 
 /** Review text with the verdict marker stripped, for the build findings turn. */
-export const extractReviewFindings = (text: string): string =>
-  text.replaceAll(REVIEW_VERDICT_ISSUES, "").replaceAll(REVIEW_VERDICT_PASS, "").trim();
+export const extractVerifyFindings = (text: string): string =>
+  text
+    .replaceAll(VERIFY_VERDICT_ISSUES, "")
+    .replaceAll(VERIFY_VERDICT_PASS, "")
+    .trim();

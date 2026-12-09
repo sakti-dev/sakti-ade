@@ -11,6 +11,7 @@ import {
 import type { InspectorPane } from "../stores/inspector-store";
 import { ContextView } from "./context-view";
 import { FilesPane } from "./files-pane";
+import { ScriptsAccordion } from "./scripts-accordion";
 
 export const Inspector = () => (
   <>
@@ -47,5 +48,6 @@ export const Inspector = () => (
         <FilesPane />
       </Show>
     </div>
+    <ScriptsAccordion />
   </>
 );

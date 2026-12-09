@@ -386,11 +386,28 @@ describe("chat server end-to-end tracer", () => {
 
       const textUpdates = events.filter(
         (e): e is Extract<ServerEvent, { type: "acp.update" }> =>
-          e.type === "acp.update" && e.payload.kind === "text"
+          e.type === "acp.update" &&
+          e.payload.kind === "text" &&
+          e.settled !== true
       );
       expect(textUpdates).toHaveLength(3);
       const uniqueBlockIds = new Set(textUpdates.map((e) => e.blockId));
       expect(uniqueBlockIds.size).toBe(3);
+
+      // Closing an open text block when the next block kind starts broadcasts a
+      // settled event for that block, so live clients end mid-turn UI (e.g. the
+      // streaming caret) without waiting for the next part or turn end.
+      const settledTexts = events.filter(
+        (e): e is Extract<ServerEvent, { type: "acp.update" }> =>
+          e.type === "acp.update" &&
+          e.payload.kind === "text" &&
+          e.settled === true &&
+          e.payload.text === ""
+      );
+      expect(settledTexts).toHaveLength(2);
+      expect(
+        settledTexts.every((e) => uniqueBlockIds.has(e.blockId))
+      ).toBe(true);
 
       const history = await fetch(
         `${runtime.httpUrl}/workspaces/${workspaceId}/turns?limit=50&token=test-token`

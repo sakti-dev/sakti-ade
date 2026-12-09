@@ -55,7 +55,7 @@ const planRow: WorkspaceRowDto = {
   pendingApproval: null,
   phase: "done",
   projectId: "sakti-code",
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: null,
   status: "todo",
   worktreePath: "/tmp/sakti",

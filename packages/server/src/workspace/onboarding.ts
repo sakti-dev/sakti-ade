@@ -42,6 +42,8 @@ const pathExists = (candidate: string): boolean => {
 export const inspectOnboarding = (dir: string): OnboardingStatusDto => ({
   hasAgentsMd: pathExists(path.join(dir, "AGENTS.md")),
   hasGitCommit: pathExists(dir) && hasGitCommit(dir),
-  hasAgentsScripts: pathExists(path.join(dir, ".agents", "scripts.json")),
+  hasAgentsScripts:
+    pathExists(path.join(dir, ".agents", "sakti.json")) ||
+    pathExists(path.join(dir, ".agents", "scripts.json")),
   scripts: readScriptsConfig(dir),
 });

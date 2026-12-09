@@ -57,11 +57,11 @@ export const workspaces = sqliteTable(
     harnessId: text("harness_id"),
     harnessSessionId: text("harness_session_id"),
     /**
-     * Mission lifecycle phase (`onboarding` → `specify` → `build` → `review`
+     * Mission lifecycle phase (`onboarding` → `specify` → `build` → `verify`
      * → `done`).
      */
     phase: text("phase", {
-      enum: ["onboarding", "specify", "build", "review", "done"],
+      enum: ["onboarding", "specify", "build", "verify", "done"],
     })
       .notNull()
       .default("specify"),
@@ -75,7 +75,7 @@ export const workspaces = sqliteTable(
     baseBranch: text("base_branch"),
     goal: text("goal"),
     specSummary: text("spec_summary"),
-    reviewRound: integer("review_round").notNull().default(0),
+    verifyRound: integer("verify_round").notNull().default(0),
     /** Serialized Approve to Build gate, replayed on reconnect. */
     pendingApprovalJson: text("pending_approval_json"),
     /**
@@ -222,7 +222,7 @@ export const queuedMessages = sqliteTable(
 
 /**
  * Named per-role agent Profiles. `rolesJson` holds
- * `{ plan, specify, build, review }`, each with
+ * `{ plan, specify, build, verify }`, each with
  * `{ harnessId, modelId, thinkingLevel }`; a null `specify` inherits `plan`.
  */
 export const profiles = sqliteTable("profiles", {

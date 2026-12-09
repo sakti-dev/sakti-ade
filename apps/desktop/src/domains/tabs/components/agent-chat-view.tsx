@@ -8,13 +8,13 @@ import type { Turn } from "~/domains/chat/types";
 import type { AgentTabTarget } from "../stores/tabs-store";
 import { activateTab, CHAT_TAB_ID } from "../stores/tabs-store";
 
-const STEP_LABELS: Record<"specify" | "build" | "review", string> = {
+const STEP_LABELS: Record<"specify" | "build" | "verify", string> = {
   build: "Build Phase",
-  review: "Review Phase",
+  verify: "Adversarial Review",
   specify: "Specify Phase",
 };
 
-const turnMatchesStep = (turn: Turn, step: "specify" | "build" | "review"): boolean => {
+const turnMatchesStep = (turn: Turn, step: "specify" | "build" | "verify"): boolean => {
   const prompt = turn.userMessage?.content ?? "";
   switch (step) {
     case "specify": {
@@ -25,7 +25,7 @@ const turnMatchesStep = (turn: Turn, step: "specify" | "build" | "review"): bool
         prompt.includes("You are the Build agent") || prompt.includes("repairing a failed merge")
       );
     }
-    case "review": {
+    case "verify": {
       return prompt.includes("You are the Adversarial Review agent");
     }
   }

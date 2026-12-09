@@ -534,25 +534,6 @@ export const connect = (options: {
       return `${sections.join("\n\n")}\n\nCurrent user message:\n${text}`;
     };
 
-    const prompt = (text: string): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
-      Effect.gen(function* () {
-        const session = yield* ensureSession();
-        const inactivityTimeoutMs =
-          options.promptInactivityTimeoutMs ?? dialect.promptInactivityTimeoutMs;
-        const result = yield* request(
-          "session/prompt",
-          {
-            sessionId: session.sessionId,
-            prompt: [{ type: "text", text: frameFirstTurn(text) }],
-          },
-          inactivityTimeoutMs,
-        );
-        return yield* Effect.try({
-          try: () => Schema.decodeUnknownSync(PromptResultSchema)(result) as AcpPromptResult,
-          catch: () => new AcpConnectionError({ message: "invalid prompt result" }),
-        });
-      });
-
     const cancel = (): Effect.Effect<void, AcpConnectionError> => {
       const session = startedSession;
       if (session === null) {
@@ -565,6 +546,47 @@ export const connect = (options: {
         params: { sessionId: session.sessionId },
       });
     };
+
+    /** One `session/prompt` round-trip with the already-framed prompt text. */
+    const promptOnce = (
+      framedText: string,
+    ): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
+      Effect.gen(function* promptOnce() {
+        const session = yield* ensureSession();
+        const inactivityTimeoutMs =
+          options.promptInactivityTimeoutMs ?? dialect.promptInactivityTimeoutMs;
+        const result = yield* request(
+          "session/prompt",
+          {
+            sessionId: session.sessionId,
+            prompt: [{ type: "text", text: framedText }],
+          },
+          inactivityTimeoutMs,
+        );
+        return yield* Effect.try({
+          try: () => Schema.decodeUnknownSync(PromptResultSchema)(result) as AcpPromptResult,
+          catch: () => new AcpConnectionError({ message: "invalid prompt result" }),
+        });
+      });
+
+    /**
+     * A reattached session can still hold the ghost of a turn that was
+     * interrupted mid-flight ("A turn is already running"): cancel the stale
+     * turn and retry the prompt once. Framing happens before the first attempt
+     * because `frameFirstTurn` consumes the pending directive exactly once.
+     */
+    const prompt = (text: string): Effect.Effect<AcpPromptResult, AcpConnectionError> =>
+      Effect.gen(function* prompt() {
+        const framed = frameFirstTurn(text);
+        const attempt = () => promptOnce(framed);
+        return yield* attempt().pipe(
+          Effect.catch((error: AcpConnectionError) =>
+            /turn is already running/iu.test(error.message)
+              ? Effect.flatMap(cancel(), attempt)
+              : Effect.fail(error),
+          ),
+        );
+      });
 
     const setConfigOption = (
       configId: string,

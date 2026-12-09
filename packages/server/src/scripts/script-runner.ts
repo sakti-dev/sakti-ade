@@ -1,7 +1,7 @@
+import fs from "node:fs";
 import path from "node:path";
 
-import { Context, Effect, Exit, Layer, Scope, Schema, Stream } from "effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { Context, Effect, Layer, Schema, Scope } from "effect";
 
 import type { HistoryError } from "../history/history-store.ts";
 import { HistoryStore } from "../history/history-store.ts";
@@ -11,10 +11,10 @@ import type {
   ScriptState,
   ScriptStateDto,
   ScriptStatusEvent,
-  ServerEvent,
   WorkspaceScriptsDto,
 } from "../protocol.ts";
-import { readScriptsConfig } from "./scripts-config.ts";
+import { TerminalManager } from "../terminal/terminal-manager.ts";
+import { readScriptsConfig, resolveScriptMode } from "./scripts-config.ts";
 
 export class ScriptRunnerError extends Schema.TaggedError<ScriptRunnerError>()(
   "ScriptRunnerError",
@@ -24,17 +24,10 @@ export class ScriptRunnerError extends Schema.TaggedError<ScriptRunnerError>()(
   }
 ) {}
 
-const MAX_BUFFERED_CHUNKS = 2000;
-const KILL_GRACE_MS = 1500;
-const KILL_AFTER_KILL_MS = 1000;
-
-const shellForPlatform = (): {
-  readonly command: string;
-  readonly args: readonly string[];
-} =>
-  process.platform === "win32"
-    ? { args: ["/c"], command: "cmd" }
-    : { args: ["-c"], command: "sh" };
+export const scriptTerminalId = (
+  workspaceId: string,
+  scriptName: string
+): string => `script:${workspaceId}:${scriptName}`;
 
 const runKey = (workspaceId: string, scriptName: string): string =>
   `${workspaceId}\u0000${scriptName}`;
@@ -42,11 +35,11 @@ const runKey = (workspaceId: string, scriptName: string): string =>
 interface ScriptRun {
   readonly workspaceId: string;
   readonly scriptName: string;
+  readonly terminalId: string;
+  startedAt: number;
   state: ScriptState;
   exitCode: number | undefined;
-  output: string[];
-  handle: ChildProcessSpawner.ChildProcessHandle | null;
-  scope: Scope.Closeable | null;
+  durationMs: number | undefined;
 }
 
 export type ScriptRunnerEvent = ScriptOutputEvent | ScriptStatusEvent;
@@ -84,12 +77,11 @@ export class ScriptRunner extends Context.Service<
     ScriptRunner,
     Effect.gen(function* () {
       const historyStore = yield* HistoryStore;
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      // Fibers outliving script HTTP requests (output readers, exit watchers)
-      // are forked here; the run scope only holds the child process itself.
+      const terminalManager = yield* TerminalManager;
       const layerScope = yield* Scope.Scope;
 
       const runs = new Map<string, ScriptRun>();
+      const runsByTerminalId = new Map<string, ScriptRun>();
       const listeners = new Set<(event: ScriptRunnerEvent) => void>();
 
       const emit = (event: ScriptRunnerEvent): void => {
@@ -100,6 +92,9 @@ export class ScriptRunner extends Context.Service<
 
       const emitStatus = (run: ScriptRun): void => {
         emit({
+          ...(run.durationMs !== undefined
+            ? { durationMs: run.durationMs }
+            : {}),
           script: run.scriptName,
           state: run.state,
           ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
@@ -115,6 +110,9 @@ export class ScriptRunner extends Context.Service<
         run === undefined
           ? { script: scriptName, state: "idle" }
           : {
+              ...(run.durationMs !== undefined
+                ? { durationMs: run.durationMs }
+                : {}),
               script: run.scriptName,
               state: run.state,
               ...(run.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
@@ -124,6 +122,49 @@ export class ScriptRunner extends Context.Service<
         workspaceId: string,
         scriptName: string
       ): ScriptRun | undefined => runs.get(runKey(workspaceId, scriptName));
+
+      // Sync PTY output and exit events (including Ctrl+C or terminal kill)
+      // directly back into script state and `script.status` / `script.output`.
+      const unsubscribeTerminals = terminalManager.onEvent((event) => {
+        const run = runsByTerminalId.get(event.terminalId);
+        if (!run) {
+          return;
+        }
+        if (event.type === "terminal.output") {
+          emit({
+            data: event.data,
+            script: run.scriptName,
+            stream: "stdout",
+            type: "script.output",
+            workspaceId: run.workspaceId,
+          });
+          return;
+        }
+        if (event.deleted) {
+          if (run.state === "running") {
+            run.state = "idle";
+            run.exitCode = undefined;
+            run.durationMs = undefined;
+            emitStatus(run);
+          }
+          return;
+        }
+        if (event.status === "exited" && run.state === "running") {
+          run.state = "exited";
+          run.exitCode = event.exitCode;
+          run.durationMs = Math.max(0, Date.now() - run.startedAt);
+          emitStatus(run);
+        }
+      });
+
+      yield* Scope.addFinalizer(
+        layerScope,
+        Effect.sync(() => {
+          unsubscribeTerminals();
+          runs.clear();
+          runsByTerminalId.clear();
+        })
+      );
 
       const resolveWorkspaceScript = (
         workspaceId: string,
@@ -138,209 +179,18 @@ export class ScriptRunner extends Context.Service<
           if (location === null) {
             return yield* new ScriptRunnerError({
               code: "unknown_workspace",
-              message: `unknown workspace: ${workspaceId}`,
+              message: `Unknown workspace: ${workspaceId}`,
             });
           }
-          const script = readScriptsConfig(location.cwd).find(
-            (candidate) => candidate.name === scriptName
-          );
+          const scripts = readScriptsConfig(location.cwd);
+          const script = scripts.find((s) => s.name === scriptName);
           if (script === undefined) {
             return yield* new ScriptRunnerError({
               code: "unknown_script",
-              message: `script not declared in .agents/scripts.json: ${scriptName}`,
+              message: `Script "${scriptName}" is not declared in .agents/scripts.json`,
             });
           }
           return { cwd: location.cwd, script };
-        });
-
-      const recordOutput = (
-        run: ScriptRun,
-        stream: "stdout" | "stderr",
-        chunk: string
-      ): void => {
-        run.output.push(chunk);
-        if (run.output.length > MAX_BUFFERED_CHUNKS) {
-          run.output.shift();
-        }
-        emit({
-          data: chunk,
-          script: run.scriptName,
-          stream,
-          type: "script.output",
-          workspaceId: run.workspaceId,
-        });
-      };
-
-      const closeRunScope = (run: ScriptRun): Effect.Effect<void> =>
-        Effect.gen(function* () {
-          const { scope } = run;
-          run.scope = null;
-          if (scope !== null) {
-            yield* Effect.ignore(Scope.close(scope, Exit.void));
-          }
-        });
-
-      const finishRun = (run: ScriptRun, exitCode: number | undefined) =>
-        Effect.gen(function* () {
-          if (run.state === "running") {
-            run.state = "exited";
-            run.exitCode = exitCode;
-            emitStatus(run);
-          }
-          yield* closeRunScope(run);
-        });
-
-      const consumeStream = (
-        run: ScriptRun,
-        stream: ChildProcessSpawner.ChildProcessHandle["stdout"],
-        streamKind: "stdout" | "stderr"
-      ): Effect.Effect<void> =>
-        stream
-          .pipe(
-            Stream.decodeText(),
-            Stream.runForEach((chunk) =>
-              Effect.sync(() => recordOutput(run, streamKind, chunk))
-            )
-          )
-          .pipe(Effect.ignore);
-
-      const killRun = (run: ScriptRun): Effect.Effect<void> =>
-        Effect.gen(function* () {
-          if (run.state === "running") {
-            run.state = "idle";
-            run.exitCode = undefined;
-            emitStatus(run);
-          }
-          const { handle } = run;
-          if (handle === null) {
-            yield* closeRunScope(run);
-            return;
-          }
-          yield* Effect.ignore(handle.kill({ killSignal: "SIGTERM" }));
-          const exited = yield* Effect.race(
-            Effect.as(handle.exitStatus, true),
-            Effect.as(Effect.sleep(KILL_GRACE_MS), false)
-          ).pipe(Effect.catch(() => Effect.succeed(true)));
-          if (!exited) {
-            yield* Effect.ignore(handle.kill({ killSignal: "SIGKILL" }));
-            yield* Effect.race(
-              handle.exitStatus,
-              Effect.sleep(KILL_AFTER_KILL_MS)
-            ).pipe(Effect.ignore);
-          }
-          yield* closeRunScope(run);
-        });
-
-      const start = (
-        workspaceId: string,
-        scriptName: string
-      ): Effect.Effect<ScriptStateDto, ScriptRunnerError | HistoryError> =>
-        Effect.gen(function* () {
-          const existing = getRun(workspaceId, scriptName);
-          if (existing !== undefined && existing.state === "running") {
-            // Idempotent: a second Start cannot double-spawn the script.
-            return stateDto(existing, scriptName);
-          }
-          const { cwd, script } = yield* resolveWorkspaceScript(
-            workspaceId,
-            scriptName
-          );
-          const run: ScriptRun = {
-            exitCode: undefined,
-            handle: null,
-            output: [],
-            scope: null,
-            scriptName,
-            state: "running",
-            workspaceId,
-          };
-          const scope = yield* Scope.make();
-          run.scope = scope;
-          const resolvedCwd =
-            script.cwd === undefined
-              ? path.resolve(cwd)
-              : path.resolve(cwd, script.cwd);
-          const rootResolved = path.resolve(cwd);
-          if (
-            resolvedCwd !== rootResolved &&
-            !resolvedCwd.startsWith(`${rootResolved}${path.sep}`)
-          ) {
-            return yield* new ScriptRunnerError({
-              code: "invalid_cwd",
-              message: `script cwd escapes workspace root: ${script.cwd}`,
-            });
-          }
-          const shell = shellForPlatform();
-          const command = ChildProcess.make(
-            shell.command,
-            [...shell.args, script.command],
-            {
-              cwd: resolvedCwd,
-            }
-          );
-          const proc = yield* spawner
-            .spawn(command)
-            .pipe(Scope.provide(scope))
-            .pipe(
-              Effect.catchTag("PlatformError", (error) =>
-                Effect.gen(function* () {
-                  yield* closeRunScope(run);
-                  runs.delete(runKey(workspaceId, scriptName));
-                  return yield* new ScriptRunnerError({
-                    code: "spawn_failed",
-                    message: error.message,
-                  });
-                })
-              )
-            );
-          run.handle = proc;
-          runs.set(runKey(workspaceId, scriptName), run);
-
-          yield* consumeStream(run, proc.stdout, "stdout").pipe(
-            Effect.forkIn(scope)
-          );
-          yield* consumeStream(run, proc.stderr, "stderr").pipe(
-            Effect.forkIn(scope)
-          );
-          yield* proc.exitStatus.pipe(
-            Effect.flatMap((status) =>
-              Effect.suspend(() => {
-                const exitCode =
-                  status._tag === "Exited" ? status.code : undefined;
-                // Transition skipped when teardown already marked it idle.
-                return finishRun(run, exitCode);
-              })
-            ),
-            Effect.ignore,
-            Effect.forkIn(layerScope)
-          );
-          emitStatus(run);
-          return stateDto(run, scriptName);
-        });
-
-      const stop = (
-        workspaceId: string,
-        scriptName: string
-      ): Effect.Effect<ScriptStateDto, ScriptRunnerError | HistoryError> =>
-        Effect.gen(function* () {
-          const run = getRun(workspaceId, scriptName);
-          if (run === undefined || run.state !== "running") {
-            return stateDto(run, scriptName);
-          }
-          yield* killRun(run);
-          return stateDto(run, scriptName);
-        });
-
-      const restart = (
-        workspaceId: string,
-        scriptName: string
-      ): Effect.Effect<ScriptStateDto, ScriptRunnerError | HistoryError> =>
-        Effect.gen(function* () {
-          const run = getRun(workspaceId, scriptName);
-          if (run !== undefined && run.state === "running") {
-            yield* killRun(run);
-          }
-          return yield* start(workspaceId, scriptName);
         });
 
       const listScripts = (
@@ -352,70 +202,152 @@ export class ScriptRunner extends Context.Service<
           if (location === null) {
             return yield* new ScriptRunnerError({
               code: "unknown_workspace",
-              message: `unknown workspace: ${workspaceId}`,
+              message: `Unknown workspace: ${workspaceId}`,
             });
           }
           const scripts = readScriptsConfig(location.cwd);
-          const knownStates = new Map<string, ScriptRun>();
-          for (const run of runs.values()) {
-            if (run.workspaceId === workspaceId) {
-              knownStates.set(run.scriptName, run);
-            }
-          }
+          const states: ScriptStateDto[] = scripts.map((s) =>
+            stateDto(getRun(workspaceId, s.name), s.name)
+          );
           return {
-            scripts,
-            states: scripts.map((script) =>
-              stateDto(knownStates.get(script.name), script.name)
+            hasAgentsScripts: fs.existsSync(
+              path.join(location.cwd, ".agents", "scripts.json")
             ),
+            scripts,
+            states,
             workspaceId,
           };
         });
 
-      const runningRuns = (workspaceId?: string): ScriptRun[] => {
-        const matches: ScriptRun[] = [];
-        for (const run of runs.values()) {
-          if (
-            run.state === "running" &&
-            (workspaceId === undefined || run.workspaceId === workspaceId)
-          ) {
-            matches.push(run);
+      const start = (
+        workspaceId: string,
+        scriptName: string
+      ): Effect.Effect<ScriptStateDto, ScriptRunnerError | HistoryError> =>
+        Effect.gen(function* () {
+          const existing = getRun(workspaceId, scriptName);
+          if (existing !== undefined && existing.state === "running") {
+            return stateDto(existing, scriptName);
           }
-        }
-        return matches;
-      };
+          const { cwd, script } = yield* resolveWorkspaceScript(
+            workspaceId,
+            scriptName
+          );
+          const terminalId = scriptTerminalId(workspaceId, scriptName);
+          const resolvedCwd =
+            script.cwd === undefined
+              ? cwd
+              : path.resolve(cwd, script.cwd);
+
+          const run: ScriptRun = {
+            durationMs: undefined,
+            exitCode: undefined,
+            scriptName,
+            startedAt: Date.now(),
+            state: "running",
+            terminalId,
+            workspaceId,
+          };
+          runs.set(runKey(workspaceId, scriptName), run);
+          runsByTerminalId.set(terminalId, run);
+          emitStatus(run);
+
+          yield* terminalManager
+            .openTerminal({
+              command: script.command,
+              cwd: resolvedCwd,
+              id: terminalId,
+              kind: "script",
+              name: scriptName,
+              scriptMode: resolveScriptMode(script),
+              workspaceId,
+            })
+            .pipe(
+              Effect.mapError(
+                (err) =>
+                  new ScriptRunnerError({
+                    code: err._tag === "TerminalError" ? err.code : "spawn_failed",
+                    message: err.message,
+                  })
+              ),
+              Effect.tapError(() =>
+                Effect.sync(() => {
+                  run.state = "exited";
+                  run.exitCode = 1;
+                  emitStatus(run);
+                })
+              )
+            );
+
+          return stateDto(run, scriptName);
+        });
+
+      const stop = (
+        workspaceId: string,
+        scriptName: string
+      ): Effect.Effect<ScriptStateDto, ScriptRunnerError | HistoryError> =>
+        Effect.gen(function* () {
+          yield* resolveWorkspaceScript(workspaceId, scriptName);
+          const existing = getRun(workspaceId, scriptName);
+          if (existing === undefined) {
+            return stateDto(undefined, scriptName);
+          }
+          if (existing.state === "running") {
+            existing.state = "idle";
+            existing.exitCode = undefined;
+            emitStatus(existing);
+          }
+          yield* Effect.ignore(terminalManager.killTerminal(existing.terminalId));
+          return stateDto(existing, scriptName);
+        });
+
+      const restart = (
+        workspaceId: string,
+        scriptName: string
+      ): Effect.Effect<ScriptStateDto, ScriptRunnerError | HistoryError> =>
+        Effect.gen(function* () {
+          yield* stop(workspaceId, scriptName);
+          return yield* start(workspaceId, scriptName);
+        });
 
       const killWorkspace = (workspaceId: string): Effect.Effect<void> =>
-        Effect.forEach(runningRuns(workspaceId), (run) => killRun(run), {
-          discard: true,
+        Effect.gen(function* () {
+          const toKill: ScriptRun[] = [];
+          for (const [key, run] of runs.entries()) {
+            if (run.workspaceId === workspaceId) {
+              runs.delete(key);
+              runsByTerminalId.delete(run.terminalId);
+              toKill.push(run);
+            }
+          }
+          for (const run of toKill) {
+            yield* Effect.ignore(terminalManager.killTerminal(run.terminalId));
+          }
         });
 
       const killAll = (): Effect.Effect<void> =>
-        Effect.forEach(runningRuns(), (run) => killRun(run), {
-          discard: true,
+        Effect.sync(() => {
+          runs.clear();
+          runsByTerminalId.clear();
         });
 
-      // App exit / layer teardown must not orphan script child processes.
-      yield* Effect.addFinalizer(() => killAll());
+      const onEvent = (
+        listener: (event: ScriptRunnerEvent) => void
+      ): (() => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      };
 
-      return {
+      return ScriptRunner.of({
         killAll,
         killWorkspace,
         listScripts,
-        onEvent: (listener: (event: ScriptRunnerEvent) => void) => {
-          listeners.add(listener);
-          return () => {
-            listeners.delete(listener);
-          };
-        },
+        onEvent,
         restart,
         start,
         stop,
-      };
+      });
     })
   );
 }
-
-export type ScriptServerEvent = Extract<
-  ServerEvent,
-  { type: "script.output" | "script.status" }
->;

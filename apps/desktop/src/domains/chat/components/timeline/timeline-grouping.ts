@@ -1,6 +1,9 @@
 import type { MessagePart } from "~/domains/chat/types";
 
-import { isExploreToolCategory } from "../tools/tool-line-model";
+import {
+  isExploreToolCategory,
+  isHiddenLifecycleTool,
+} from "../tools/tool-line-model";
 
 export type ToolCallPart = Extract<MessagePart, { type: "tool_call" }>;
 
@@ -18,14 +21,18 @@ export type TimelineItem =
  * items. Exact part references are preserved (no cloning).
  */
 export function groupTimelineParts(parts: MessagePart[]): TimelineItem[] {
+  const visibleParts = parts.filter(
+    (part) =>
+      part.type !== "tool_call" || !isHiddenLifecycleTool(part.toolName)
+  );
   const items: TimelineItem[] = [];
   let i = 0;
 
-  while (i < parts.length) {
-    if (isExplorePart(parts[i]!)) {
+  while (i < visibleParts.length) {
+    if (isExplorePart(visibleParts[i]!)) {
       const group: ToolCallPart[] = [];
-      while (i < parts.length && isExplorePart(parts[i]!)) {
-        group.push(parts[i] as ToolCallPart);
+      while (i < visibleParts.length && isExplorePart(visibleParts[i]!)) {
+        group.push(visibleParts[i] as ToolCallPart);
         i++;
       }
       if (group.length >= 2) {
@@ -34,7 +41,7 @@ export function groupTimelineParts(parts: MessagePart[]): TimelineItem[] {
         items.push({ kind: "single", part: group[0]! });
       }
     } else {
-      items.push({ kind: "single", part: parts[i]! });
+      items.push({ kind: "single", part: visibleParts[i]! });
       i++;
     }
   }

@@ -11,7 +11,7 @@ import { isSpecifyEditablePath, missionSpecDirRelative } from "./spec-files.ts";
  * - **Specify**: may only write Markdown spec/ticket files inside
  *   `.agents/missions/<slug>/`; the implementation handoff still goes through
  *   MCP `transition_mission({ to: "build", specSummary })`.
- * - **Verify** (`review` turn): strictly read-only verification — file mutations
+ * - **Verify** (`verify` turn): strictly read-only verification — file mutations
  *   and mutating shell commands are auto-rejected.
  * - **Onboarding**: unrestricted — it runs directly in the project root and must
  *   be able to initialize git, write `AGENTS.md` / `.agents/scripts.json`, and
@@ -150,7 +150,7 @@ export interface PreToolUseRoleRow {
 
 /**
  * Maps a workspace's state onto its pre-tool-use permission policy. The
- * active review step wins (read-only), then Plan (doc whitelist), then Specify
+ * active verify step wins (read-only), then Plan (doc whitelist), then Specify
  * (read-only planning). `onboarding` Missions run in the project root and must
  * edit code, initialize git, and write `.agents/**`, so they stay
  * `unrestricted` like `build` — as do `worker` workspaces, which implement one
@@ -158,9 +158,9 @@ export interface PreToolUseRoleRow {
  */
 export const resolvePreToolUseRole = (
   row: PreToolUseRoleRow | null,
-  activeMissionStep: "review" | undefined,
+  activeMissionStep: "verify" | undefined,
 ): PermissionPolicyMode => {
-  if (activeMissionStep === "review") {
+  if (activeMissionStep === "verify") {
     return "verify";
   }
   if (row?.kind === "plan") {

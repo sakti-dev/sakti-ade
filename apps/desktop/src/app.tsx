@@ -1,6 +1,6 @@
 import { createRouter, defineRoutes, hashHistory } from "@solidjs/router";
 import { FiSidebar } from "solid-icons/fi";
-import { createSignal, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import type { ParentProps } from "solid-js";
 
 import { TopRightQueues } from "./domains/chat/components/top-right-queues";
@@ -21,8 +21,11 @@ import { SettingsButton } from "./domains/settings/components/settings-button";
 import { SettingsPage } from "./domains/settings/components/settings-page";
 import { TabContent } from "./domains/tabs/components/tab-content";
 import { WorkspaceTabs } from "./domains/tabs/components/workspace-tabs";
+import { TerminalDrawer } from "./domains/terminal/components/terminal-drawer";
+import { toggleTerminalDrawer } from "./domains/terminal/stores/terminal-store";
 import { ArchivedMissions } from "./domains/workspace/components/archived-missions";
 import { WorkspaceSidebar } from "./domains/workspace/components/workspace-sidebar";
+import { activeContextKey } from "./domains/workspace/stores/workspace-store";
 import { SessionProvider } from "./shared/lib/session-context";
 import { Button } from "./shared/ui/button";
 
@@ -104,9 +107,6 @@ const Layout = (props: ParentProps) => {
             aria-label="Inspector"
             class="border-border bg-card flex w-[276px] shrink-0 flex-col border-l"
           >
-            <div class="border-border text-muted-foreground border-b px-3 py-2 text-xs font-medium">
-              Inspector
-            </div>
             <Inspector />
           </aside>
         </Show>
@@ -115,13 +115,31 @@ const Layout = (props: ParentProps) => {
   );
 };
 
-const Home = () => (
-  <div class="flex h-full flex-col">
-    <div class="min-h-0 flex-1">
-      <TabContent />
+const Home = () => {
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (
+      event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      !event.metaKey &&
+      (event.code === "Backquote" || event.key === "`")
+    ) {
+      event.preventDefault();
+      void toggleTerminalDrawer(activeContextKey());
+    }
+  };
+  window.addEventListener("keydown", onKeyDown);
+  onCleanup(() => window.removeEventListener("keydown", onKeyDown));
+
+  return (
+    <div class="flex h-full flex-col">
+      <div class="min-h-0 flex-1">
+        <TabContent />
+      </div>
+      <TerminalDrawer />
     </div>
-  </div>
-);
+  );
+};
 
 /** The workspace shell: header + sidebars wrapping the routed tab content. */
 const WorkspaceShell = () => (

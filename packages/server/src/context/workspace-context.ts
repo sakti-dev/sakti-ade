@@ -109,12 +109,17 @@ const discoverSources = (root: string): readonly SourceSpec[] => {
       });
     }
   }
-  if (isFile(path.join(root, ".agents", "scripts.json"))) {
+  const projectConfigPath = isFile(path.join(root, ".agents", "sakti.json"))
+    ? ".agents/sakti.json"
+    : isFile(path.join(root, ".agents", "scripts.json"))
+      ? ".agents/scripts.json"
+      : null;
+  if (projectConfigPath !== null) {
     sources.push({
       detail: ".agents",
       kind: "project_config",
-      label: "scripts.json",
-      path: ".agents/scripts.json",
+      label: path.basename(projectConfigPath),
+      path: projectConfigPath,
     });
   }
   for (const file of listFiles(root, ".agents/rules")) {

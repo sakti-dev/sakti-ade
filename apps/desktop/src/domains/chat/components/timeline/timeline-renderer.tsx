@@ -16,6 +16,7 @@ export interface TimelineRendererProps {
   class?: string;
   isStreaming: boolean;
   parts: MessagePart[];
+  size?: "default" | "compact";
 }
 
 /**
@@ -49,8 +50,10 @@ function useStableItems() {
 function renderTimelineItem(
   item: TimelineItem,
   isLast: () => boolean,
-  isStreaming: () => boolean
+  isStreaming: () => boolean,
+  size: () => "default" | "compact"
 ): JSX.Element {
+  const compact = () => size() === "compact";
   if (item.kind === "explore") {
     return (
       <ExploreStep
@@ -68,8 +71,16 @@ function renderTimelineItem(
   }
   if (part.type === "tool_call") {
     return (
-      <TimelineStep icon={<ToolPartIcon part={part} />} isLast={isLast()}>
-        <ToolLine class="pt-0" part={part} showIcon={false} />
+      <TimelineStep
+        icon={<ToolPartIcon part={part} />}
+        isLast={isLast()}
+        size={size()}
+      >
+        <ToolLine
+          class={compact() ? "py-0.5 text-xs" : "pt-0"}
+          part={part}
+          showIcon={false}
+        />
       </TimelineStep>
     );
   }
@@ -79,10 +90,10 @@ function renderTimelineItem(
     // (same as om) sits in the icon column for visual consistency
     // with the other steps; the trailing answer (isLast) gets no connector.
     return (
-      <TimelineStep icon={null} isLast={isLast()}>
-        <div class="pb-1">
+      <TimelineStep icon={null} isLast={isLast()} size={size()}>
+        <div class={compact() ? "pb-0.5" : "pb-1"}>
           <Markdown
-            class="prose-p:m-0"
+            class={compact() ? "prose-p:m-0 text-xs" : "prose-p:m-0"}
             isStreaming={resolvePartStreaming(part, isStreaming())}
             text={part.text}
           />
@@ -129,7 +140,8 @@ export const TimelineRenderer: Component<TimelineRendererProps> = (props) => {
           // stable, so the chosen step component is not remounted).
           const isLast = () => index() === lastIndex();
           const isStreaming = () => props.isStreaming;
-          return renderTimelineItem(item, isLast, isStreaming);
+          const size = () => props.size ?? "default";
+          return renderTimelineItem(item, isLast, isStreaming, size);
         }}
       </For>
     </div>

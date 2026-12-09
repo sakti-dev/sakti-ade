@@ -1,8 +1,9 @@
 import type { WorkspaceRowDto } from "@sakti-code/server";
 import { fireEvent, render, screen } from "@solidjs/testing-library";
 import { flush } from "solid-js";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { resumeMission } from "~/domains/chat/stores/chat-store";
 import { setActiveProjectId } from "~/domains/project/stores/project-store";
 import { activeTabId, agentTabTarget, resetTabs, tabs } from "~/domains/tabs/stores/tabs-store";
 
@@ -13,6 +14,10 @@ import {
   setMissionOrchestrationSnapshot,
   setProjectWorkspaces,
 } from "../stores/workspace-store";
+
+vi.mock("~/domains/chat/stores/chat-store", () => ({
+  resumeMission: vi.fn(),
+}));
 
 const projectId = "sakti-code";
 const missionId = `${projectId}:timeline-divider`;
@@ -28,7 +33,7 @@ const buildMission: WorkspaceRowDto = {
   pendingApproval: null,
   phase: "build",
   projectId,
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: "Spec",
   status: "in_progress",
   worktreePath: "/tmp/wt",
@@ -89,7 +94,7 @@ const seedTodoSlices = (): void => {
         branch: "sakti/timeline-divider",
         detail: null,
         id: "verify",
-        missionStep: "review",
+        missionStep: "verify",
         role: "verify",
         status: "waiting",
         subtitle: "Adversarial Review",
@@ -170,7 +175,7 @@ describe(OrchestratorDag, () => {
           branch: "sakti/timeline-divider",
           detail: null,
           id: "verify",
-          missionStep: "review",
+          missionStep: "verify",
           role: "verify",
           status: "waiting",
           subtitle: "Adversarial Review",
@@ -213,7 +218,7 @@ describe(OrchestratorDag, () => {
         pendingApproval: null,
         phase: "onboarding",
         projectId,
-        reviewRound: 0,
+        verifyRound: 0,
         specSummary: null,
         status: "in_progress",
         workflow: "onboarding",
@@ -322,5 +327,37 @@ describe(OrchestratorDag, () => {
     expect(screen.getByTestId("dag-node-worker-1")).toBeTruthy();
     expect(screen.getByTestId("dag-node-worker-2")).toBeTruthy();
     expect(container.querySelectorAll('[data-testid^="dag-node-todos"]')).toHaveLength(0);
+  });
+
+  it("offers Retry failed only for a wedged run and revives it on click", async () => {
+    // Healthy run: no failed node, so the retry affordance stays hidden.
+    seedTodoSlices();
+    render(() => <OrchestratorDag />);
+    expect(screen.queryByTestId("dag-retry-failed")).toBeNull();
+
+    // A circuit-broken task marks the run wedged: the button appears and
+    // clicking it asks the server to resume the Mission's run.
+    seedTodoSlices();
+    setMissionOrchestrationSnapshot({
+      edges: [],
+      mode: "dag",
+      nodes: [
+        {
+          branch: "sakti/timeline-divider",
+          detail: "Slice",
+          id: "worker-1",
+          missionStep: "build",
+          role: "worker",
+          status: "failed",
+          subtitle: "DB slice",
+          title: "Build · DB",
+        },
+      ],
+      phase: "workers",
+      workspaceId: missionId,
+    });
+    flush();
+    await fireEvent.click(screen.getByTestId("dag-retry-failed"));
+    expect(resumeMission).toHaveBeenCalledWith(missionId);
   });
 });

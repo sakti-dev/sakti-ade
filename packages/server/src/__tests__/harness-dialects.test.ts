@@ -41,7 +41,6 @@ describe("AcpDialect", () => {
       resumePreference: "load",
     });
     expect(antigravityDialect).toMatchObject({
-      clientCapabilities: { elicitation: { form: {} } },
       compactionUsageIsStale: true,
       id: "antigravity",
       instructionsDelivery: "meta-append",

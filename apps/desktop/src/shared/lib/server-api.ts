@@ -16,12 +16,14 @@ import type {
   RegisterHarnessInput,
   ScriptStateDto,
   SettingsProfilesDto,
+  TerminalSessionDto,
   WorkspaceBranchesDto,
   WorkspaceFileTreeDto,
   WorkspaceContextDto,
   WorkspaceRowDto,
   WorkspaceScriptsDto,
   WorkspaceSpecFilesDto,
+  WorkspaceTerminalsDto,
 } from "@sakti-code/server";
 
 import { createLogger } from "./logger";
@@ -339,7 +341,7 @@ export const deleteProjectRequest = async (projectId: string): Promise<boolean> 
 /** Shared GET for the plain (non-`files/*`) workspace-scoped read routes. */
 const fetchWorkspaceRoute = async <T>(
   workspaceId: string,
-  route: "context" | "onboarding" | "scripts",
+  route: "context" | "onboarding" | "scripts" | "terminals",
 ): Promise<T | null> => {
   const result = await request<T>(`/workspaces/${encodeURIComponent(workspaceId)}/${route}`);
   return result?.body ?? null;
@@ -350,6 +352,34 @@ export const fetchOnboardingStatus = (workspaceId: string): Promise<OnboardingSt
 
 export const fetchWorkspaceScripts = (workspaceId: string): Promise<WorkspaceScriptsDto | null> =>
   fetchWorkspaceRoute<WorkspaceScriptsDto>(workspaceId, "scripts");
+
+export const fetchWorkspaceTerminals = (
+  workspaceId: string,
+): Promise<WorkspaceTerminalsDto | null> =>
+  fetchWorkspaceRoute<WorkspaceTerminalsDto>(workspaceId, "terminals");
+
+export const openWorkspaceTerminal = async (
+  workspaceId: string,
+  options?: { readonly name?: string; readonly cols?: number; readonly rows?: number },
+): Promise<TerminalSessionDto | null> => {
+  const result = await request<{ terminal: TerminalSessionDto }>(
+    `/workspaces/${encodeURIComponent(workspaceId)}/terminals`,
+    {
+      body: JSON.stringify(options ?? {}),
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    },
+  );
+  return result?.body?.terminal ?? null;
+};
+
+export const deleteTerminal = async (terminalId: string): Promise<boolean> => {
+  const result = await request<{ deleted: boolean }>(
+    `/terminals/${encodeURIComponent(terminalId)}`,
+    { method: "DELETE" },
+  );
+  return result?.status === 200;
+};
 
 export type ScriptAction = "restart" | "start" | "stop";
 
@@ -416,12 +446,18 @@ export const runMissionAction = async (
   route: MissionActionRoute,
   options?: {
     readonly baseBranch?: string | undefined;
+    readonly commit?: boolean | undefined;
+    readonly commitMessage?: string | undefined;
     readonly mode?: BuildExecutionMode | undefined;
   },
 ): Promise<MissionActionResult> => {
   const payload = {
     ...(options?.mode === undefined ? {} : { mode: options.mode }),
     ...(options?.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
+    ...(options?.commit === undefined ? {} : { commit: options.commit }),
+    ...(options?.commitMessage === undefined
+      ? {}
+      : { commitMessage: options.commitMessage }),
   };
   const hasPayload = Object.keys(payload).length > 0;
   const result = await request<{

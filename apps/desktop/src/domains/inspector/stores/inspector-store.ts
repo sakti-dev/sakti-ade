@@ -4,7 +4,7 @@ import type {
   WorkspaceContextDto,
   WorkspaceFileTreeDto,
 } from "@sakti-code/server";
-import { createSignal, flush } from "solid-js";
+import { createSignal, createStore, flush, reconcile } from "solid-js";
 
 import { activeContextKey } from "~/domains/workspace/stores/workspace-store";
 import {
@@ -50,6 +50,27 @@ const [searchTruncated, setSearchTruncated] = createSignal(false);
 const [searching, setSearching] = createSignal(false);
 /** Bumped by turn end / file-mutating tools / focus to force a re-read. */
 const [filesRefreshTick, setFilesRefreshTick] = createSignal(0);
+/** Per-workspace expanded folder state (folders start collapsed by default). */
+const [expandedFolders, setExpandedFolders] = createStore<
+  Record<string, Record<string, boolean>>
+>({});
+
+const isFolderExpanded = (workspaceId: string, folderPath: string): boolean =>
+  expandedFolders[workspaceId]?.[folderPath] === true;
+
+const toggleFolderExpanded = (
+  workspaceId: string,
+  folderPath: string
+): void => {
+  setExpandedFolders((draft) => {
+    const map = draft[workspaceId];
+    if (!map) {
+      draft[workspaceId] = { [folderPath]: true };
+      return;
+    }
+    map[folderPath] = map[folderPath] !== true;
+  });
+};
 
 /** Live `GET /workspaces/:id/context` payload for the Context pane. */
 const [workspaceContext, setWorkspaceContext] =
@@ -279,6 +300,7 @@ const resetFilesState = (): void => {
     setSearchGroups([]);
     setSearchTruncated(false);
     setSearching(false);
+    setExpandedFolders(reconcile({}));
   });
   beginRead("tree");
   beginRead("search");
@@ -309,6 +331,7 @@ export {
   filesMode,
   filesQuery,
   filesRefreshTick,
+  isFolderExpanded,
   refreshFileTree,
   refreshWorkspaceContext,
   requestFilesRefresh,
@@ -322,5 +345,6 @@ export {
   setChangesOnly,
   setFilesMode,
   setFilesQuery,
+  toggleFolderExpanded,
   workspaceContext,
 };

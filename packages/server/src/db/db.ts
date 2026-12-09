@@ -155,7 +155,7 @@ const MIGRATIONS: readonly Migration[] = [
     id: 5,
     name: "mission-phase-worktree-and-approval-gate",
     statements: [
-      // Mission lifecycle columns. `phase` drives the specify/build/review/
+      // Mission lifecycle columns. `phase` drives the specify/build/verify/
       // done state machine independently of the coarse review status, and
       // `pending_approval_json` persists the inline Approve to Build gate so
       // it replays on subscribe/reconnect instead of living only in memory.
@@ -192,7 +192,7 @@ const MIGRATIONS: readonly Migration[] = [
     id: 7,
     name: "profiles-settings-and-profile-overrides",
     statements: [
-      // Named per-role Profiles (`plan` / `specify` / `build` / `review`).
+      // Named per-role Profiles (`plan` / `specify` / `build` / `verify`).
       // `roles_json` stores `{ harnessId, modelId, thinkingLevel }` per role;
       // a null `specify` inherits `plan`, and null model/thinking mean
       // "harness default" so nothing fakes a model label before discovery.
@@ -561,6 +561,19 @@ const MIGRATIONS: readonly Migration[] = [
     // Leader freezes contracts, so a restart mid-Contract-Freeze still knows
     // which Work Slices `launch_workers` must fan out.
     statements: ["ALTER TABLE workspaces ADD COLUMN pending_max_build_json TEXT"],
+  },
+  {
+    id: 18,
+    name: "rename-agent-review-phase-to-verify",
+    // GLOSSARY.md names the agent verification loop **Adversarial Review**
+    // (a loop inside In Progress) and reserves "review" for the human
+    // **In Review** state, so the phase value, its round counter, and the
+    // persisted Profile role key all drop the colliding name.
+    statements: [
+      "UPDATE workspaces SET phase = 'verify' WHERE phase = 'review'",
+      "ALTER TABLE workspaces RENAME COLUMN review_round TO verify_round",
+      "UPDATE profiles SET roles_json = replace(roles_json, '\"review\"', '\"verify\"')",
+    ],
   },
 ];
 

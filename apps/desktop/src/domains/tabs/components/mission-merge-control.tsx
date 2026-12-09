@@ -1,7 +1,8 @@
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@ui-sdk/solid/menu";
 import { FiArchive, FiCheck, FiChevronDown, FiGitMerge } from "solid-icons/fi";
-import { createMemo, Show } from "solid-js";
+import { createMemo, createSignal, Show } from "solid-js";
 
+import { MarkDoneConfirmDialog } from "~/domains/workspace/components/mark-done-confirm-dialog";
 import {
   activeWorkspace,
   archiveMissionOnServer,
@@ -23,6 +24,7 @@ export const MissionMergeControl = () => {
 
   const isInReview = createMemo(() => mission()?.status === "in_review");
   const isDone = createMemo(() => mission()?.status === "done");
+  const [confirmMarkDoneOpen, setConfirmMarkDoneOpen] = createSignal(false);
 
   return (
     <Show when={mission()}>
@@ -46,10 +48,13 @@ export const MissionMergeControl = () => {
             }
             when={isInReview()}
           >
-            <div class="mb-1 inline-flex items-stretch" data-testid="header-mission-merge">
+            <div
+              class="mb-1 inline-flex items-stretch"
+              data-testid="header-mission-merge"
+            >
               <button
                 class={cn(
-                  "border-primary bg-primary hover:not-disabled:bg-primary/90 inline-flex h-[24px] cursor-pointer items-center gap-1.5 rounded-l border px-2.5 text-xs font-medium text-white transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                  "border-primary bg-primary hover:not-disabled:bg-primary/90 inline-flex h-[24px] cursor-pointer items-center gap-1.5 rounded-l border px-2.5 text-xs font-medium text-white transition-colors disabled:cursor-not-allowed disabled:opacity-60"
                 )}
                 disabled={busy()}
                 onClick={() => void completeMissionMerge(current().id)}
@@ -84,7 +89,7 @@ export const MissionMergeControl = () => {
                   </MenuItem>
                   <MenuItem
                     class="data-highlighted:bg-accent flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors outline-none"
-                    onSelect={() => void markMissionDone(current().id)}
+                    onSelect={() => setConfirmMarkDoneOpen(true)}
                     value="mark-done"
                   >
                     <span class="text-muted-foreground inline-flex shrink-0">
@@ -104,6 +109,13 @@ export const MissionMergeControl = () => {
                   </MenuItem>
                 </MenuContent>
               </Menu>
+              <MarkDoneConfirmDialog
+                branch={current().branch}
+                busy={busy()}
+                onConfirm={() => void markMissionDone(current().id)}
+                onOpenChange={setConfirmMarkDoneOpen}
+                open={confirmMarkDoneOpen()}
+              />
             </div>
           </Show>
         );

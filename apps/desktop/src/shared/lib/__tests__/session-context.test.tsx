@@ -70,7 +70,7 @@ describe(SessionProvider, () => {
       id: missionId,
       name: "Test Mission",
       phase: "specify",
-      reviewRound: 0,
+      verifyRound: 0,
       specSummary: null,
       status: "todo",
     });
@@ -104,7 +104,7 @@ describe(SessionProvider, () => {
       id: missionId,
       name: "Hydrate Mission",
       phase: "specify",
-      reviewRound: 0,
+      verifyRound: 0,
       specSummary: null,
       status: "todo",
     });

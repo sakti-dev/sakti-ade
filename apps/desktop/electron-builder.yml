@@ -6,6 +6,9 @@ directories:
 files:
   - out/**
   - package.json
+asarUnpack:
+  - "**/node-pty/**"
+  - "**/better-sqlite3/**"
 extraResources:
   - from: node_modules/@sakti-code/server/dist/harness/mock-acp-harness.mjs
     to: harness/mock-acp-harness.mjs

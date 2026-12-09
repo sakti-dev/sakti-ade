@@ -136,4 +136,26 @@ describe("groupTimelineParts", () => {
       expect(result[0].part).toBe(e);
     }
   });
+
+  it("groups codedb search tools with read and hides Sakti gate tools", () => {
+    const result = groupTimelineParts([
+      read("r1", "a.ts"),
+      {
+        input: { name: "Foo" },
+        status: "done" as const,
+        toolCallId: "cdb1",
+        toolName: "mcp__codedb__codedb_explain",
+        type: "tool_call" as const,
+      },
+      {
+        input: { to: "build" },
+        status: "done" as const,
+        toolCallId: "sakti1",
+        toolName: "mcp__sakti__transition_mission",
+        type: "tool_call" as const,
+      },
+    ]);
+    expect(result).toHaveLength(1);
+    expect(result[0]?.kind).toBe("explore");
+  });
 });

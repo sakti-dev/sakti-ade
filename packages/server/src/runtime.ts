@@ -30,6 +30,7 @@ import {
 } from "./mcp/mcp-http-server.ts";
 import type { McpToolExposureMode } from "./mcp/mcp-invocation-context.ts";
 import { ScriptRunner } from "./scripts/script-runner.ts";
+import { TerminalManager } from "./terminal/terminal-manager.ts";
 import type { McpHandlerSlot } from "./server/chat-server.ts";
 import { handleHttpRequest, makeToken } from "./server/chat-server.ts";
 
@@ -367,6 +368,7 @@ export const startRuntime = (
         })
       ),
       Layer.provideMerge(ScriptRunner.layer),
+      Layer.provideMerge(TerminalManager.layer()),
       Layer.provideMerge(HistoryStore.layer(options.dbPath)),
       Layer.provideMerge(NodeChildProcessSpawner.layer),
       Layer.provideMerge(NodeFileSystem.layer),
@@ -377,6 +379,7 @@ export const startRuntime = (
     const historyStore = Context.get(context, HistoryStore);
     const chatHub = Context.get(context, ChatHub);
     const scriptRunner = Context.get(context, ScriptRunner);
+    const terminalManager = Context.get(context, TerminalManager);
     // Installed before the endpoint is advertised, so no harness can reach
     // `/mcp` while the Streamable HTTP transport is still missing.
     mcp.current = yield* createMcpHttpHandler({
@@ -387,6 +390,9 @@ export const startRuntime = (
     // Script lifecycle/output events ride the same WS broadcast as chat
     // events; the renderer filters by workspace and script name.
     scriptRunner.onEvent((event) => {
+      void Effect.runPromise(chatHub.broadcast(event)).catch(() => {});
+    });
+    terminalManager.onEvent((event) => {
       void Effect.runPromise(chatHub.broadcast(event)).catch(() => {});
     });
     const address = server.address;

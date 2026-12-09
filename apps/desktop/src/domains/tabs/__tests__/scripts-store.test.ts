@@ -176,4 +176,32 @@ describe("scripts store", () => {
 
     expect(scriptRuntimeState(WS, "server")?.state).toBe("idle");
   });
+
+  it("resets Passed status (exited 0) back to idle after 1 minute", () => {
+    vi.useFakeTimers();
+    try {
+      const mock = createMockWsClient();
+      connectScriptsRuntime(mock.client);
+
+      mock.emit({
+        exitCode: 0,
+        script: "check",
+        state: "exited",
+        type: "script.status",
+        workspaceId: WS,
+      });
+      flush();
+
+      expect(scriptRuntimeState(WS, "check")?.state).toBe("exited");
+      expect(scriptRuntimeState(WS, "check")?.exitCode).toBe(0);
+
+      vi.advanceTimersByTime(60_000);
+      flush();
+
+      expect(scriptRuntimeState(WS, "check")?.state).toBe("idle");
+      expect(scriptRuntimeState(WS, "check")?.exitCode).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

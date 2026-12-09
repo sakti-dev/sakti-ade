@@ -4,7 +4,11 @@ import { flush } from "solid-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setActiveProjectId } from "~/domains/project/stores/project-store";
-import { activeTabId, resetTabs, SPEC_TAB_ID } from "~/domains/tabs/stores/tabs-store";
+import {
+  activeTabId,
+  resetTabs,
+  SPEC_TAB_ID,
+} from "~/domains/tabs/stores/tabs-store";
 import type { MissionActionResult } from "~/shared/lib/server-api";
 
 import { MissionActions } from "../components/mission-actions";
@@ -22,13 +26,16 @@ const runMissionActionMock = vi.hoisted(() => vi.fn());
 const fetchWorkspaceBranchesMock = vi.hoisted(() => vi.fn());
 
 vi.mock(import("~/shared/lib/server-api"), () => ({
-  fetchWorkspaceBranches: (...args: unknown[]) => fetchWorkspaceBranchesMock(...args),
+  fetchWorkspaceBranches: (...args: unknown[]) =>
+    fetchWorkspaceBranchesMock(...args),
   runMissionAction: (...args: unknown[]) => runMissionActionMock(...args),
 }));
 
 const projectId = "sakti-code";
 
-const planRow = (overrides: Partial<WorkspaceRowDto> = {}): WorkspaceRowDto => ({
+const planRow = (
+  overrides: Partial<WorkspaceRowDto> = {}
+): WorkspaceRowDto => ({
   baseBranch: null,
   branch: null,
   goal: null,
@@ -39,14 +46,16 @@ const planRow = (overrides: Partial<WorkspaceRowDto> = {}): WorkspaceRowDto => (
   pendingApproval: null,
   phase: "done",
   projectId,
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: null,
   status: "todo",
   worktreePath: "/tmp/sakti",
   ...overrides,
 });
 
-const missionRow = (overrides: Partial<WorkspaceRowDto> = {}): WorkspaceRowDto => ({
+const missionRow = (
+  overrides: Partial<WorkspaceRowDto> = {}
+): WorkspaceRowDto => ({
   baseBranch: "main",
   branch: "sakti/timeline-divider",
   goal: "Ship the timeline divider",
@@ -57,7 +66,7 @@ const missionRow = (overrides: Partial<WorkspaceRowDto> = {}): WorkspaceRowDto =
   pendingApproval: null,
   phase: "specify",
   projectId,
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: null,
   status: "todo",
   worktreePath: "/tmp/sakti/worktrees/timeline-divider",
@@ -70,14 +79,15 @@ const gatedRow = missionRow({
     kind: "approve_build",
     requestedAt: "2026-01-01T00:00:00.000Z",
     shortSummary: "Split compaction noise into one divider.",
-    specSummary: "# Plan\n\nSplit compaction noise into one divider with tests.",
+    specSummary:
+      "# Plan\n\nSplit compaction noise into one divider with tests.",
   },
   specSummary: "# Plan\n\nSplit compaction noise into one divider with tests.",
 });
 
 const inReviewRow = missionRow({
-  phase: "review",
-  reviewRound: 2,
+  phase: "verify",
+  verifyRound: 2,
   specSummary: "Split compaction noise into one divider.",
   status: "in_review",
 });
@@ -141,18 +151,28 @@ describe(MissionActions, () => {
 
     expect(screen.getByTestId("approve-mission")).toBeTruthy();
     expect(screen.getByText("Timeline Divider")).toBeTruthy();
-    expect(screen.getByTestId("mission-workflow-badge").textContent).toBe("full");
+    expect(screen.getByTestId("mission-workflow-badge").textContent).toBe(
+      "full"
+    );
     expect(screen.getByText("sakti/timeline-divider")).toBeTruthy();
 
-    await fireEvent.click(screen.getByRole("button", { name: /Open Proposal\.md/ }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: /Open Proposal\.md/ })
+    );
     expect(activeTabId()).toBe(SPEC_TAB_ID);
 
-    await fireEvent.click(screen.getByRole("button", { name: /Create Mission/i }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: /Create Mission/i })
+    );
 
     await waitFor(() => {
-      expect(runMissionActionMock).toHaveBeenCalledWith(`${projectId}:plan`, "approve-mission", {
-        mode: undefined,
-      });
+      expect(runMissionActionMock).toHaveBeenCalledWith(
+        `${projectId}:plan`,
+        "approve-mission",
+        {
+          mode: undefined,
+        }
+      );
     });
     await waitFor(() => {
       expect(activeWorkspaceId()).toBe(`${projectId}:timeline-divider`);
@@ -174,9 +194,13 @@ describe(MissionActions, () => {
     await fireEvent.click(screen.getByRole("button", { name: /Dismiss/i }));
 
     await waitFor(() => {
-      expect(runMissionActionMock).toHaveBeenCalledWith(`${projectId}:plan`, "dismiss-mission", {
-        mode: undefined,
-      });
+      expect(runMissionActionMock).toHaveBeenCalledWith(
+        `${projectId}:plan`,
+        "dismiss-mission",
+        {
+          mode: undefined,
+        }
+      );
     });
     await waitFor(() => {
       expect(screen.queryByTestId("approve-mission")).toBeNull();
@@ -192,7 +216,8 @@ describe(MissionActions, () => {
       mission: missionRow({
         phase: "build",
         pendingApproval: null,
-        specSummary: "# Plan\n\nSplit compaction noise into one divider with tests.",
+        specSummary:
+          "# Plan\n\nSplit compaction noise into one divider with tests.",
         status: "in_progress",
       }),
     });
@@ -200,13 +225,17 @@ describe(MissionActions, () => {
     render(() => <MissionActions />);
 
     expect(screen.getByTestId("approve-to-build")).toBeTruthy();
-    expect(screen.getByText("Split compaction noise into one divider.")).toBeTruthy();
+    expect(
+      screen.getByText("Split compaction noise into one divider.")
+    ).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("button", { name: /Open Spec/ }));
     expect(activeTabId()).toBe(SPEC_TAB_ID);
 
     // Mode menu exposes all three build modes, and `seq` stays the default submit.
-    await fireEvent.click(screen.getByRole("button", { name: "Choose build execution mode" }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Choose build execution mode" })
+    );
     const dagItem = await screen.findByRole("menuitemradio", {
       name: /Parallel · Wait for Unblocked/,
     });
@@ -216,13 +245,15 @@ describe(MissionActions, () => {
     expect(dagItem.getAttribute("aria-disabled")).not.toBe("true");
     expect(maxItem.getAttribute("aria-disabled")).not.toBe("true");
 
-    await fireEvent.click(screen.getByRole("button", { name: /Approve & Build/ }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: /Approve & Build/ })
+    );
 
     await waitFor(() => {
       expect(runMissionActionMock).toHaveBeenCalledWith(
         `${projectId}:timeline-divider`,
         "approve-build",
-        { mode: "seq" },
+        { mode: "seq" }
       );
     });
     await waitFor(() => {
@@ -251,7 +282,7 @@ describe(MissionActions, () => {
       expect(screen.getByTestId("mission-feedback")).toBeTruthy();
     });
     expect(screen.getByTestId("mission-feedback").textContent).toContain(
-      "merge conflict in 1 file(s): README.md",
+      "merge conflict in 1 file(s): README.md"
     );
     expect(missions()[0]?.status).toBe("in_review");
   });
@@ -275,17 +306,162 @@ describe(MissionActions, () => {
     expect(screen.queryByText(/starts Specify/i)).toBeNull();
     expect(screen.getByText("From")).toBeTruthy();
 
-    await fireEvent.click(screen.getByRole("button", { name: "Source branch" }));
-    const customBranchItem = await screen.findByRole("menuitemradio", { name: "feat/custom" });
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Source branch" })
+    );
+    const customBranchItem = await screen.findByRole("menuitemradio", {
+      name: "feat/custom",
+    });
     await fireEvent.click(customBranchItem);
 
-    await fireEvent.click(screen.getByRole("button", { name: /Create Mission/i }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: /Create Mission/i })
+    );
 
     await waitFor(() => {
-      expect(runMissionActionMock).toHaveBeenCalledWith(`${projectId}:plan`, "approve-mission", {
-        baseBranch: "feat/custom",
-        mode: undefined,
-      });
+      expect(runMissionActionMock).toHaveBeenCalledWith(
+        `${projectId}:plan`,
+        "approve-mission",
+        {
+          baseBranch: "feat/custom",
+          mode: undefined,
+        }
+      );
+    });
+  });
+
+  it("shows the inline Ready for Review card for in_review Missions and triggers Complete & Merge / Mark Done", async () => {
+    seedMission(inReviewRow);
+    answer({
+      conflict: null,
+      error: null,
+      mission: missionRow({
+        phase: "done",
+        status: "done",
+        worktreePath: null,
+      }),
+    });
+
+    render(() => <MissionActions />);
+
+    expect(screen.getByTestId("review-ready")).toBeTruthy();
+    expect(screen.getByText("Ready for Review")).toBeTruthy();
+
+    await fireEvent.click(screen.getByTestId("review-complete-merge"));
+
+    await waitFor(() => {
+      expect(runMissionActionMock).toHaveBeenCalledWith(
+        `${projectId}:timeline-divider`,
+        "complete-merge",
+        { mode: undefined }
+      );
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("review-ready")).toBeNull();
+    });
+  });
+
+  it("requires confirmation before Mark Done on Ready for Review card", async () => {
+    seedMission(inReviewRow);
+    answer({
+      conflict: null,
+      error: null,
+      mission: missionRow({
+        phase: "done",
+        status: "done",
+      }),
+    });
+
+    render(() => <MissionActions />);
+
+    await fireEvent.click(screen.getByTestId("review-mark-done"));
+    expect(await screen.findByTestId("mark-done-confirm-dialog")).toBeTruthy();
+    expect(runMissionActionMock).not.toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByTestId("mark-done-confirm"));
+
+    await waitFor(() => {
+      expect(runMissionActionMock).toHaveBeenCalledWith(
+        `${projectId}:timeline-divider`,
+        "mark-done",
+        { mode: undefined }
+      );
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("review-ready")).toBeNull();
+    });
+  });
+
+  it("hides OnboardingMissionCard until the onboarding agent stages approve_onboarding, then completes on confirm", async () => {
+    const activeOnboarding = missionRow({
+      branch: "main",
+      id: `${projectId}:project-onboarding`,
+      name: "Project Onboarding",
+      pendingApproval: null,
+      phase: "onboarding",
+      specSummary: null,
+      status: "in_progress",
+      workflow: "onboarding",
+      worktreePath: null,
+    });
+    seedMission(activeOnboarding);
+    const { unmount } = render(() => <MissionActions />);
+    expect(screen.queryByTestId("onboarding-mission")).toBeNull();
+    unmount();
+
+    const gatedOnboarding = missionRow({
+      branch: "main",
+      id: `${projectId}:project-onboarding`,
+      name: "Project Onboarding",
+      pendingApproval: {
+        kind: "approve_onboarding",
+        requestedAt: "2026-04-17T00:00:00.000Z",
+        summary: "## Stack\n\nBun + SolidJS",
+      },
+      phase: "onboarding",
+      specSummary: "## Stack\n\nBun + SolidJS",
+      status: "in_progress",
+      workflow: "onboarding",
+      worktreePath: null,
+    });
+    seedMission(gatedOnboarding);
+    answer({
+      conflict: null,
+      error: null,
+      mission: {
+        ...gatedOnboarding,
+        pendingApproval: null,
+        phase: "done",
+        status: "done",
+      },
+    });
+
+    render(() => <MissionActions />);
+
+    expect(screen.getByTestId("onboarding-mission")).toBeTruthy();
+    expect(screen.getByText("Onboarding Ready")).toBeTruthy();
+    expect(screen.getByTestId("onboarding-confirm-done")).toBeTruthy();
+
+    await fireEvent.click(
+      screen.getByRole("button", { name: /Open Summary/iu })
+    );
+    expect(activeTabId()).toBe(SPEC_TAB_ID);
+
+    await fireEvent.click(screen.getByTestId("onboarding-confirm-done"));
+
+    await waitFor(() => {
+      expect(runMissionActionMock).toHaveBeenCalledWith(
+        `${projectId}:project-onboarding`,
+        "mark-done",
+        {
+          commit: true,
+          commitMessage: "chore: configure project onboarding",
+          mode: undefined,
+        }
+      );
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("onboarding-mission")).toBeNull();
     });
   });
 });

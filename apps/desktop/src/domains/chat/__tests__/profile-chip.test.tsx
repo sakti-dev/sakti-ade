@@ -37,7 +37,7 @@ const PROFILES = {
       roles: {
         build: { harnessId: "vibe-acp", modelId: null, thinkingLevel: null },
         plan: { harnessId: "vibe-acp", modelId: null, thinkingLevel: null },
-        review: { harnessId: "vibe-acp", modelId: null, thinkingLevel: null },
+        verify: { harnessId: "vibe-acp", modelId: null, thinkingLevel: null },
         specify: null,
       },
       updatedAt: "2026-01-01T00:00:00.000Z",
@@ -50,7 +50,7 @@ const PROFILES = {
       roles: {
         build: { harnessId: "vibe-acp", modelId: null, thinkingLevel: null },
         plan: { harnessId: "vibe-acp", modelId: null, thinkingLevel: null },
-        review: {
+        verify: {
           harnessId: "antigravity",
           modelId: null,
           thinkingLevel: null,
@@ -157,13 +157,15 @@ describe("composer Profile chip", () => {
     setServerApiConfig(null);
   });
 
-  it("shows the active Profile beside Harness · Model · Thinking", async () => {
+  it("shows the active Profile beside the read-only agent status", async () => {
     render(() => <ChatView />);
 
     const chip = screen.getByRole("button", { name: "Select profile" });
     expect(chip.textContent).toContain("Balanced");
-    expect(chip.getAttribute("data-profile-id")).toBe("balanced");
-    expect(screen.getByRole("button", { name: "Select harness" })).toBeTruthy();
+    expect(chip.dataset.profileId).toBe("balanced");
+    expect(screen.getByTestId("active-agent-status").textContent).toContain(
+      "Mistral Vibe"
+    );
   });
 
   it("switches the active Profile from the pill", async () => {
@@ -180,9 +182,7 @@ describe("composer Profile chip", () => {
     });
     await waitFor(() => {
       expect(
-        screen
-          .getByRole("button", { name: "Select profile" })
-          .getAttribute("data-profile-id")
+        screen.getByRole("button", { name: "Select profile" }).dataset.profileId
       ).toBe("deep");
     });
   });

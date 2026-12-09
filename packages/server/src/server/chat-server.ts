@@ -43,6 +43,10 @@ import type {
 } from "../protocol.ts";
 import { isClientCommand } from "../protocol.ts";
 import { ScriptRunner, ScriptRunnerError } from "../scripts/script-runner.ts";
+import {
+  TerminalError,
+  TerminalManager,
+} from "../terminal/terminal-manager.ts";
 import { inspectOnboarding } from "../workspace/onboarding.ts";
 import { listLocalBranches, resolveCurrentBranch } from "../worktree/git.ts";
 
@@ -283,6 +287,25 @@ const scriptErrorResponse = (
 ): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
   Effect.succeed(
     scriptRunnerErrorStatus(error) === 404
+      ? notFoundResponse(error.message)
+      : errorResponse(error.message, 500),
+  );
+
+const terminalErrorStatus = (error: TerminalError | HistoryError): number => {
+  if (error instanceof TerminalError) {
+    return error.code === "unknown_workspace" ||
+      error.code === "unknown_terminal"
+      ? 404
+      : 500;
+  }
+  return 500;
+};
+
+const terminalErrorResponse = (
+  error: TerminalError | HistoryError,
+): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
+  Effect.succeed(
+    terminalErrorStatus(error) === 404
       ? notFoundResponse(error.message)
       : errorResponse(error.message, 500),
   );
@@ -681,6 +704,7 @@ export const handleHttpRequest = (
   | HistoryStore
   | ChildProcessSpawner.ChildProcessSpawner
   | ScriptRunner
+  | TerminalManager
 > =>
   Effect.gen(function* handleHttpRequest() {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -814,15 +838,20 @@ export const handleHttpRequest = (
     if (projectDeleteMatch !== null && request.method === "DELETE") {
       const historyStore = yield* HistoryStore;
       const scriptRunner = yield* ScriptRunner;
+      const terminalManager = yield* TerminalManager;
       const projectId = decodeURIComponent(projectDeleteMatch[1] ?? "");
       const workspaceIds = yield* historyStore.deleteProject(projectId);
       if (workspaceIds.length === 0) {
         return notFoundResponse(`unknown project: ${projectId}`);
       }
-      // Teardown: no script child process survives its project.
+      // Teardown: no script child process or PTY survives its project.
       yield* Effect.forEach(
         workspaceIds,
-        (workspaceId) => scriptRunner.killWorkspace(workspaceId),
+        (workspaceId) =>
+          Effect.all([
+            scriptRunner.killWorkspace(workspaceId),
+            terminalManager.killWorkspace(workspaceId),
+          ]),
         {
           discard: true,
         },
@@ -900,6 +929,79 @@ export const handleHttpRequest = (
       });
     }
 
+    const terminalsListMatch = /^\/workspaces\/([^/]+)\/terminals$/u.exec(
+      url.pathname,
+    );
+    if (terminalsListMatch !== null && request.method === "GET") {
+      const terminalManager = yield* TerminalManager;
+      const workspaceId = decodeURIComponent(terminalsListMatch[1] ?? "");
+      return yield* Effect.matchEffect(
+        terminalManager.listTerminals(workspaceId),
+        {
+          onFailure: terminalErrorResponse,
+          onSuccess: (dto) =>
+            Effect.succeed(
+              HttpServerResponse.jsonUnsafe(dto).pipe(
+                HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+              ),
+            ),
+        },
+      );
+    }
+
+    if (terminalsListMatch !== null && request.method === "POST") {
+      const terminalManager = yield* TerminalManager;
+      const workspaceId = decodeURIComponent(terminalsListMatch[1] ?? "");
+      const body = (yield* request.json.pipe(
+        Effect.catch(() => Effect.succeed(undefined)),
+      )) as {
+        readonly name?: unknown;
+        readonly cols?: unknown;
+        readonly rows?: unknown;
+      } | undefined;
+      const name =
+        typeof body?.name === "string" && body.name.trim().length > 0
+          ? body.name.trim()
+          : undefined;
+      const cols = typeof body?.cols === "number" ? body.cols : undefined;
+      const rows = typeof body?.rows === "number" ? body.rows : undefined;
+      return yield* Effect.matchEffect(
+        terminalManager.openTerminal({
+          ...(cols !== undefined ? { cols } : {}),
+          ...(name !== undefined ? { name } : {}),
+          ...(rows !== undefined ? { rows } : {}),
+          workspaceId,
+        }),
+        {
+          onFailure: terminalErrorResponse,
+          onSuccess: (terminal) =>
+            Effect.succeed(
+              HttpServerResponse.jsonUnsafe({ terminal }, { status: 201 }).pipe(
+                HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+              ),
+            ),
+        },
+      );
+    }
+
+    const terminalDeleteMatch = /^\/terminals\/([^/]+)$/u.exec(url.pathname);
+    if (terminalDeleteMatch !== null && request.method === "DELETE") {
+      const terminalManager = yield* TerminalManager;
+      const terminalId = decodeURIComponent(terminalDeleteMatch[1] ?? "");
+      return yield* Effect.matchEffect(
+        terminalManager.killTerminal(terminalId),
+        {
+          onFailure: terminalErrorResponse,
+          onSuccess: () =>
+            Effect.succeed(
+              HttpServerResponse.jsonUnsafe({ deleted: true, terminalId }).pipe(
+                HttpServerResponse.setHeader("Access-Control-Allow-Origin", "*"),
+              ),
+            ),
+        },
+      );
+    }
+
     const missionActionMatch =
       /^\/workspaces\/([^/]+)\/(approve-mission|dismiss-mission|approve-build|complete-merge|mark-done|start-onboarding|archive)$/u.exec(
         url.pathname,
@@ -912,7 +1014,9 @@ export const handleHttpRequest = (
         return notFoundResponse(`unknown mission action: ${url.pathname}`);
       }
       const body =
-        route.action === "approve_build" || route.action === "approve_mission"
+        route.action === "approve_build" ||
+        route.action === "approve_mission" ||
+        route.action === "mark_done"
           ? yield* request.json.pipe(Effect.catch(() => Effect.succeed(null)))
           : null;
       const parsedMode: ApproveBuildModeInput =
@@ -931,10 +1035,23 @@ export const handleHttpRequest = (
       const mode = parsedMode.kind === "valid" ? parsedMode.mode : undefined;
       const baseBranch =
         route.action === "approve_mission" ? parseApproveMissionBaseBranch(body) : undefined;
+      const markDoneBody =
+        route.action === "mark_done" && typeof body === "object" && body !== null
+          ? (body as { readonly commit?: unknown; readonly commitMessage?: unknown })
+          : undefined;
+      const commit =
+        typeof markDoneBody?.commit === "boolean" ? markDoneBody.commit : undefined;
+      const commitMessage =
+        typeof markDoneBody?.commitMessage === "string" &&
+        markDoneBody.commitMessage.trim().length > 0
+          ? markDoneBody.commitMessage.trim()
+          : undefined;
       return yield* Effect.matchEffect(
         hub.missionAction(workspaceId, route.action, {
           ...(mode === undefined ? {} : { mode }),
           ...(baseBranch === undefined ? {} : { baseBranch }),
+          ...(commit === undefined ? {} : { commit }),
+          ...(commitMessage === undefined ? {} : { commitMessage }),
         }),
         {
           onFailure: (error: MissionError) =>

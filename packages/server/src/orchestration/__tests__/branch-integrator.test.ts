@@ -9,6 +9,7 @@ import { hasCleanWorktree, listUnmergedPaths, runGit } from "../../worktree/git.
 import {
   allocateWorkerWorktree,
   commitMissionContractChanges,
+  commitMissionSpecFiles,
   integrateWorkerAttempt,
   removeWorkerWorktree,
 } from "../branch-integrator.ts";
@@ -331,6 +332,124 @@ describe("commitMissionContractChanges", () => {
     expect(git(fixture.missionWorktree, ["rev-parse", "HEAD"]).trim()).toBe(
       branchSha(fixture.root, MISSION_BRANCH),
     );
+  });
+});
+
+describe("commitMissionSpecFiles", () => {
+  const SPEC_SLUG = "alpha";
+  const specDirRelative = `.agents/missions/${SPEC_SLUG}`;
+
+  const writeSpecFiles = (missionWorktree: string): void => {
+    const specDir = path.join(missionWorktree, ".agents", "missions", SPEC_SLUG);
+    fs.mkdirSync(path.join(specDir, "tickets"), { recursive: true });
+    fs.writeFileSync(path.join(specDir, "spec.md"), "# Spec\n\nBuild the thing.\n");
+    fs.writeFileSync(path.join(specDir, "tickets", "01-alpha.md"), "# Ticket\n");
+  };
+
+  it("commits untracked spec files so worker worktrees inherit them, leaving other WIP alone", () => {
+    const fixture = makeFixture();
+    writeSpecFiles(fixture.missionWorktree);
+    fs.writeFileSync(path.join(fixture.missionWorktree, "notes.md"), "wip\n");
+
+    const result = commitMissionSpecFiles({
+      missionBranch: MISSION_BRANCH,
+      missionSlug: SPEC_SLUG,
+      missionWorktreePath: fixture.missionWorktree,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw new Error(result.message);
+    }
+    expect(result.committed).toBe(true);
+    expect(result.commitSha).not.toBe(fixture.baseSha);
+    const listed = git(fixture.root, ["ls-tree", "-r", "--name-only", MISSION_BRANCH]);
+    expect(listed).toContain(`${specDirRelative}/spec.md`);
+    expect(listed).toContain(`${specDirRelative}/tickets/01-alpha.md`);
+    expect(listed).not.toContain("notes.md");
+    // Unrelated WIP stays dirty in the Mission worktree.
+    expect(git(fixture.missionWorktree, ["status", "--porcelain"])).toContain("notes.md");
+
+    // A worker worktree cut after the commit starts with the spec on disk.
+    const worker = allocateWorkerWorktree({
+      attemptNumber: 1,
+      missionBranch: MISSION_BRANCH,
+      projectRoot: fixture.root,
+      taskKey: "Alpha",
+    });
+    expect(worker.ok).toBe(true);
+    if (!worker.ok) {
+      throw new Error(worker.message);
+    }
+    expect(
+      fs.readFileSync(
+        path.join(worker.worktreePath, ".agents", "missions", SPEC_SLUG, "spec.md"),
+        "utf-8",
+      ),
+    ).toContain("Build the thing.");
+  });
+
+  it("is a no-op without spec files and once they are already committed", () => {
+    const fixture = makeFixture();
+
+    const missing = commitMissionSpecFiles({
+      missionBranch: MISSION_BRANCH,
+      missionSlug: SPEC_SLUG,
+      missionWorktreePath: fixture.missionWorktree,
+    });
+    expect(missing.ok).toBe(true);
+    if (!missing.ok) {
+      throw new Error(missing.message);
+    }
+    expect(missing.committed).toBe(false);
+    expect(missing.commitSha).toBe(fixture.baseSha);
+
+    writeSpecFiles(fixture.missionWorktree);
+    const first = commitMissionSpecFiles({
+      missionBranch: MISSION_BRANCH,
+      missionSlug: SPEC_SLUG,
+      missionWorktreePath: fixture.missionWorktree,
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) {
+      throw new Error(first.message);
+    }
+    expect(first.committed).toBe(true);
+
+    const second = commitMissionSpecFiles({
+      missionBranch: MISSION_BRANCH,
+      missionSlug: SPEC_SLUG,
+      missionWorktreePath: fixture.missionWorktree,
+    });
+    expect(second.ok).toBe(true);
+    if (!second.ok) {
+      throw new Error(second.message);
+    }
+    expect(second.committed).toBe(false);
+    expect(second.commitSha).toBe(first.commitSha);
+  });
+
+  it("force-adds a gitignored spec dir so workers still inherit the spec", () => {
+    const fixture = makeFixture();
+    fs.appendFileSync(
+      path.join(fixture.missionWorktree, ".gitignore"),
+      ".agents/\n",
+    );
+    writeSpecFiles(fixture.missionWorktree);
+
+    const result = commitMissionSpecFiles({
+      missionBranch: MISSION_BRANCH,
+      missionSlug: SPEC_SLUG,
+      missionWorktreePath: fixture.missionWorktree,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw new Error(result.message);
+    }
+    expect(result.committed).toBe(true);
+    const listed = git(fixture.root, ["ls-tree", "-r", "--name-only", MISSION_BRANCH]);
+    expect(listed).toContain(`${specDirRelative}/spec.md`);
   });
 });
 

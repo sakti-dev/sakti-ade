@@ -215,7 +215,7 @@ describe("projects HTTP CRUD", () => {
           pendingApproval: null,
           phase: "done",
           projectId: "my-app",
-          reviewRound: 0,
+          verifyRound: 0,
           specSummary: null,
           status: "todo",
           workflow: "full",

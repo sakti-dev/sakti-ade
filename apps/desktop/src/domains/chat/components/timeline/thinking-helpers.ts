@@ -12,6 +12,6 @@ export function getNonThinkingParts(parts: MessagePart[]): MessagePart[] {
  * The individual part references are preserved (no cloning), so a list keyed
  * by `<For>` over these parts keeps stable identity per part.
  */
-export function flattenParts(messages: UIMessage[]): MessagePart[] {
+export function flattenParts(messages: readonly UIMessage[]): MessagePart[] {
   return messages.flatMap((msg) => msg.parts);
 }

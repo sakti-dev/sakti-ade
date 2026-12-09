@@ -4,9 +4,16 @@
  * side only serves paginated history reads.
  */
 
-import type { TaskEdgeInput, TaskSpecInput } from "./orchestration/dag-graph.ts";
+import type {
+  TaskEdgeInput,
+  TaskSpecInput,
+} from "./orchestration/dag-graph.ts";
 
-export type WorkspaceStatus = "idle" | "streaming" | "interrupted" | "needs_approval";
+export type WorkspaceStatus =
+  | "idle"
+  | "streaming"
+  | "interrupted"
+  | "needs_approval";
 
 export interface ChatSendCommand {
   readonly type: "chat.send";
@@ -45,7 +52,10 @@ export interface ChatQueueDeleteCommand {
 
 export interface WorkspaceResumeCommand {
   readonly type: "workspace.resume";
-  /** Resumes these workspaces; defaults to every interrupted workspace. */
+  /**
+   * Resumes these workspaces; defaults to every interrupted workspace. An
+   * explicitly named Mission also revives a wedged orchestration run.
+   */
   readonly workspaceIds?: readonly string[];
 }
 
@@ -149,6 +159,21 @@ export interface MissionActionCommand {
   readonly action: MissionAction;
   readonly mode?: BuildExecutionMode;
   readonly baseBranch?: string;
+  readonly commit?: boolean;
+  readonly commitMessage?: string;
+}
+
+export interface TerminalInputCommand {
+  readonly type: "terminal.input";
+  readonly terminalId: string;
+  readonly data: string;
+}
+
+export interface TerminalResizeCommand {
+  readonly type: "terminal.resize";
+  readonly terminalId: string;
+  readonly cols: number;
+  readonly rows: number;
 }
 
 export type ClientCommand =
@@ -164,7 +189,9 @@ export type ClientCommand =
   | WorkspaceResetToProfileCommand
   | WorkspaceResumeCommand
   | MissionActionCommand
-  | PermissionReplyCommand;
+  | PermissionReplyCommand
+  | TerminalInputCommand
+  | TerminalResizeCommand;
 
 export interface TurnAckEvent {
   readonly type: "turn.ack";
@@ -238,15 +265,24 @@ export interface BlockPayloadTurnError {
   readonly message: string;
 }
 
+export interface NoticeGateDto {
+  readonly kind: "mission" | "build" | "onboarding" | "review";
+  readonly outcome: "approved" | "dismissed" | "merged" | "done";
+  readonly branch?: string;
+  readonly mode?: string;
+  readonly specTab?: "Proposal.md" | "Spec";
+}
+
 /**
- * Durable timeline notice/divider (e.g. `/compact` results). Rendered as a
- * subtle centered divider line in the chat timeline and persisted on reload.
+ * Durable timeline notice/divider (e.g. `/compact` results, settled gate
+ * checkpoints). Rendered inline in the chat timeline and persisted on reload.
  */
 export interface BlockPayloadNotice {
   readonly kind: "notice";
   readonly tone: "info" | "warning" | "error";
   readonly label: string;
   readonly detail?: string;
+  readonly gate?: NoticeGateDto;
 }
 
 export type BlockPayload =
@@ -286,10 +322,37 @@ export interface TurnEndEvent {
   readonly timestamp?: number;
 }
 
+export type HarnessStartupPhase = "starting" | "mcp" | "resume" | "connecting";
+
 export interface WorkspaceStatusEvent {
   readonly type: "workspace.status";
   readonly workspaceId: string;
   readonly status: WorkspaceStatus;
+}
+
+export interface WorkspaceHarnessPhaseEvent {
+  readonly type: "workspace.harnessPhase";
+  readonly workspaceId: string;
+  readonly harnessId: string;
+  readonly phase: HarnessStartupPhase | null;
+}
+
+export interface ExploreUpdateEvent {
+  readonly type: "explore.update";
+  readonly workspaceId: string;
+  readonly exploreId: string;
+  readonly toolCallId?: string;
+  readonly status: "running" | "completed" | "error";
+  readonly task: string;
+  readonly targetCwd: string;
+  readonly codedbActive: boolean;
+  readonly harnessLabel: string;
+  readonly modelLabel?: string;
+  readonly blockId?: string;
+  readonly settled?: boolean;
+  readonly payload?: BlockPayload;
+  readonly summary?: string;
+  readonly durationMs?: number;
 }
 
 export interface PermissionRequestEvent {
@@ -455,7 +518,9 @@ export interface HarnessAvailabilityDto {
   readonly managedVersion?: string | null | undefined;
   readonly managedBinaryPath?: string | null | undefined;
   readonly installError?: string | null | undefined;
-  readonly skippedCandidates?: readonly HarnessSkippedCandidateDto[] | undefined;
+  readonly skippedCandidates?:
+    | readonly HarnessSkippedCandidateDto[]
+    | undefined;
 }
 
 /** Coalesced ACP `usage_update`: `null` means unknown (never a 0 reset). */
@@ -499,9 +564,19 @@ export interface InterruptedSummaryEvent {
 }
 
 export type OrchestratorNodeRole = "leader" | "worker" | "wire" | "verify";
-export type OrchestratorNodeStatus = "waiting" | "active" | "done" | "failed" | "parked";
+export type OrchestratorNodeStatus =
+  | "waiting"
+  | "active"
+  | "done"
+  | "failed"
+  | "parked";
 export type OrchestratorNodeHealth = "healthy" | "asking" | "struggling";
-export type OrchestratorEdgeState = "waiting" | "active" | "active-amber" | "steering" | "done";
+export type OrchestratorEdgeState =
+  | "waiting"
+  | "active"
+  | "active-amber"
+  | "steering"
+  | "done";
 
 /** Progress of one ordered Work Slice **Todo** step. */
 export type TaskTodoStatus = "pending" | "in_progress" | "completed";
@@ -521,7 +596,7 @@ export interface OrchestratorNodeDto {
   readonly branch: string | null;
   readonly detail: string | null;
   readonly workerWorkspaceId?: string;
-  readonly missionStep?: "specify" | "build" | "review";
+  readonly missionStep?: "specify" | "build" | "verify";
   readonly health?: OrchestratorNodeHealth;
   readonly attemptNumber?: number;
   readonly lastAlert?: string;
@@ -555,6 +630,8 @@ export type ServerEvent =
   | AcpUpdateEvent
   | TurnEndEvent
   | WorkspaceStatusEvent
+  | WorkspaceHarnessPhaseEvent
+  | ExploreUpdateEvent
   | PermissionRequestEvent
   | ServerErrorEvent
   | ServerReadyEvent
@@ -566,12 +643,19 @@ export type ServerEvent =
   | MissionOrchestrationUpdatedEvent
   | ScriptOutputEvent
   | ScriptStatusEvent
+  | TerminalOutputEvent
+  | TerminalStatusEvent
   | HarnessInstallUpdatedEvent;
 
 export interface TurnSummaryDto {
   readonly id: string;
   readonly seq: number;
-  readonly status: "streaming" | "completed" | "interrupted" | "cancelled" | "error";
+  readonly status:
+    | "streaming"
+    | "completed"
+    | "interrupted"
+    | "cancelled"
+    | "error";
   readonly userText: string;
   readonly createdAt: string;
   readonly completedAt: string | null;
@@ -591,9 +675,14 @@ export interface BlockDto {
 /**
  * Mission lifecycle phase. `onboarding` is the standalone workspace-setup
  * Mission, `specify` covers Todo + the **Approve to Build** gate,
- * `build`/`review` are In Progress, and `done` covers Done/Archived.
+ * `build`/`verify` are In Progress, and `done` covers Done/Archived.
  */
-export type MissionPhase = "onboarding" | "specify" | "build" | "review" | "done";
+export type MissionPhase =
+  | "onboarding"
+  | "specify"
+  | "build"
+  | "verify"
+  | "done";
 
 /**
  * Scope/execution workflow for a Mission (`full` spec, `hotfix` fast path, or
@@ -633,7 +722,21 @@ export interface ApproveBuildGateDto {
   readonly edges?: readonly TaskEdgeInput[];
 }
 
-export type MissionApprovalDto = ApproveMissionGateDto | ApproveBuildGateDto;
+/**
+ * Persisted **Onboarding Complete** gate: the onboarding Mission paused after
+ * calling `transition_mission({ to: "done" })` until the user confirms.
+ */
+export interface ApproveOnboardingGateDto {
+  readonly kind: "approve_onboarding";
+  readonly summary: string;
+  readonly commitMessage?: string;
+  readonly requestedAt: string;
+}
+
+export type MissionApprovalDto =
+  | ApproveMissionGateDto
+  | ApproveBuildGateDto
+  | ApproveOnboardingGateDto;
 
 export interface WorkspaceBranchesDto {
   readonly branches: readonly string[];
@@ -704,7 +807,7 @@ export interface WorkspaceRowDto {
   readonly baseBranch: string | null;
   readonly goal: string | null;
   readonly specSummary: string | null;
-  readonly reviewRound: number;
+  readonly verifyRound: number;
   readonly pendingApproval: MissionApprovalDto | null;
   /** True when the workspace pinned custom Harness/Model/Thinking settings. */
   readonly overridesProfile: boolean;
@@ -744,10 +847,10 @@ export interface ProfileRoles {
   readonly plan: ProfileRoleConfig;
   readonly specify: ProfileRoleConfig | null;
   readonly build: ProfileRoleConfig;
-  readonly review: ProfileRoleConfig;
+  readonly verify: ProfileRoleConfig;
 }
 
-export type ProfileRoleId = "plan" | "specify" | "build" | "review";
+export type ProfileRoleId = "plan" | "specify" | "build" | "verify";
 
 /** Named, SQLite-persisted set of per-role harness/model/thinking choices. */
 export interface ProfileDto {
@@ -773,12 +876,16 @@ export interface HarnessSettingsDto {
   readonly updatedAt: string | null;
 }
 
+export type ScriptMode = "task" | "service";
+
 /** One named entry declared in a workspace's `.agents/scripts.json`. */
 export interface ScriptLaunchDto {
   readonly name: string;
   readonly command: string;
   /** Optional subdirectory of the workspace cwd to run in. */
   readonly cwd?: string;
+  /** `"service"` for long-running processes (`dev`); `"task"` for one-off checks. */
+  readonly mode?: ScriptMode;
 }
 
 export type ScriptState = "idle" | "running" | "exited";
@@ -787,6 +894,7 @@ export interface ScriptStateDto {
   readonly script: string;
   readonly state: ScriptState;
   readonly exitCode?: number;
+  readonly durationMs?: number;
 }
 
 export interface WorkspaceScriptsDto {
@@ -820,6 +928,48 @@ export interface ScriptStatusEvent {
   readonly script: string;
   readonly state: ScriptState;
   readonly exitCode?: number;
+  readonly durationMs?: number;
+}
+
+export type TerminalKind = "shell" | "script";
+
+export type TerminalStatus = "running" | "exited";
+
+export interface TerminalSessionDto {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly kind: TerminalKind;
+  readonly scriptMode?: ScriptMode;
+  readonly name: string;
+  readonly command?: string;
+  readonly cwd: string;
+  readonly cols: number;
+  readonly rows: number;
+  readonly status: TerminalStatus;
+  readonly exitCode?: number;
+  readonly scrollback: string;
+  readonly createdAt: number;
+}
+
+export interface WorkspaceTerminalsDto {
+  readonly workspaceId: string;
+  readonly terminals: readonly TerminalSessionDto[];
+}
+
+export interface TerminalOutputEvent {
+  readonly type: "terminal.output";
+  readonly workspaceId: string;
+  readonly terminalId: string;
+  readonly data: string;
+}
+
+export interface TerminalStatusEvent {
+  readonly type: "terminal.status";
+  readonly workspaceId: string;
+  readonly terminalId: string;
+  readonly status: TerminalStatus;
+  readonly exitCode?: number;
+  readonly deleted?: boolean;
 }
 
 /** Short git status badge shown next to a file in the **Files** inspector. */
@@ -1002,6 +1152,8 @@ export const isClientCommand = (value: unknown): value is ClientCommand => {
     type === "workspace.resetToProfile" ||
     type === "workspace.resume" ||
     type === "mission.action" ||
-    type === "permission.reply"
+    type === "permission.reply" ||
+    type === "terminal.input" ||
+    type === "terminal.resize"
   );
 };

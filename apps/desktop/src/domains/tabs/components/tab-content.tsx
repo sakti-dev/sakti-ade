@@ -10,12 +10,10 @@ import {
   fileTabFileName,
   fileTabRequest,
   isPlanSpecTab,
-  scriptTabScriptName,
   tabs,
 } from "../stores/tabs-store";
 import { AgentChatView } from "./agent-chat-view";
 import { FileViewer } from "./file-viewer";
-import { ScriptRunnerView } from "./script-runner-view";
 import { SpecViewer } from "./spec-viewer";
 
 interface FileTabInfo {
@@ -41,7 +39,6 @@ const GenericTabPlaceholder = () => (
 
 const NonFileTabContent = () => {
   const activeAgent = createMemo(() => agentTabTarget(activeTabId()));
-  const activeScript = createMemo(() => scriptTabScriptName(activeTabId()));
 
   return (
     <Show
@@ -49,20 +46,12 @@ const NonFileTabContent = () => {
       when={
         activeTabId() === CHAT_TAB_ID ||
         isPlanSpecTab(activeTabId()) ||
-        activeAgent() !== undefined ||
-        activeScript() !== null
+        activeAgent() !== undefined
       }
     >
       <Show
         fallback={
-          <Show
-            fallback={
-              <Show fallback={<ChatView />} when={activeScript()}>
-                {(scriptName) => <ScriptRunnerView scriptName={scriptName()} />}
-              </Show>
-            }
-            when={activeAgent()}
-          >
+          <Show fallback={<ChatView />} when={activeAgent()}>
             {(target) => <AgentChatView target={target()} />}
           </Show>
         }

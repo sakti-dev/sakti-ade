@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 
 /**
  * Thin, synchronous git seam used by the Mission worktree manager. Every
@@ -137,4 +139,57 @@ export const gitDiffStat = (dir: string, baseBranch: string, headBranch: string)
   }
   const omitted = lines.length - MAX_DIFF_STAT_LINES;
   return [...lines.slice(0, MAX_DIFF_STAT_LINES), `[${omitted} more lines truncated]`].join("\n");
+};
+
+const ONBOARDING_TRACKED_PATHS = [
+  "AGENTS.md",
+  ".gitignore",
+  ".agents/scripts.json",
+  ".agents/missions",
+] as const;
+
+/**
+ * Commits onboarding changes cleanly on user confirmation.
+ * Greenfield repos (no HEAD yet) stage everything (`git add -A`); brownfield
+ * repos stage only onboarding-owned paths so unrelated dirty WIP is untouched.
+ */
+export const commitOnboardingChanges = (
+  dir: string,
+  message: string,
+): { readonly ok: boolean; readonly error?: string } => {
+  const isRepo = runGit(dir, ["rev-parse", "--git-dir"]);
+  if (!isRepo.ok) {
+    return { ok: true };
+  }
+  const hasHead = runGit(dir, ["rev-parse", "--verify", "HEAD"]);
+  if (hasHead.ok) {
+    const existingPaths = ONBOARDING_TRACKED_PATHS.filter((rel) =>
+      fs.existsSync(path.join(dir, rel)),
+    );
+    if (existingPaths.length === 0) {
+      return { ok: true };
+    }
+    const staged = runGit(dir, ["add", "--", ...existingPaths]);
+    if (!staged.ok) {
+      return { error: staged.stderr || "git add failed", ok: false };
+    }
+  } else {
+    const staged = runGit(dir, ["add", "-A"]);
+    if (!staged.ok) {
+      return { error: staged.stderr || "git add -A failed", ok: false };
+    }
+  }
+
+  // Nothing staged to commit (e.g., already committed or no changes).
+  const diff = runGit(dir, ["diff", "--cached", "--quiet"]);
+  if (diff.ok) {
+    return { ok: true };
+  }
+
+  const trimmedMessage = message.trim() || "chore: configure project onboarding";
+  const committed = runGit(dir, ["commit", "-m", trimmedMessage]);
+  if (!committed.ok) {
+    return { error: committed.stderr || "git commit failed", ok: false };
+  }
+  return { ok: true };
 };

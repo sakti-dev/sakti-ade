@@ -23,6 +23,11 @@ export interface WatchdogThresholds {
   readonly sameFileEditStreak: number;
   /** Silence (ms) before the worker is considered stuck. */
   readonly inactivityMs: number;
+  /**
+   * A pending tool pauses the inactivity timer (a running command is
+   * activity, not silence) until it has been pending this long.
+   */
+  readonly longRunningToolMs: number;
   /** Edits outside the task's `ownedPaths` before the worker is steered. */
   readonly outOfScopeEdits: number;
   /** Minimum gap (ms) between two alerts of one attempt. */
@@ -33,6 +38,7 @@ export const DEFAULT_WATCHDOG_THRESHOLDS: WatchdogThresholds = {
   cooldownMs: 90_000,
   consecutiveCommandFailures: 3,
   inactivityMs: 90_000,
+  longRunningToolMs: 600_000,
   outOfScopeEdits: 2,
   sameFileEditStreak: 5,
 };
@@ -59,6 +65,8 @@ export interface WatchdogAttemptRegistration {
 }
 
 export interface WatchdogToolEvent {
+  /** Correlates a `pending` tool with its `completed`/`failed` settle. */
+  readonly toolCallId?: string;
   readonly toolKind?: string;
   readonly toolName?: string;
   readonly status: "pending" | "completed" | "failed";
@@ -80,6 +88,10 @@ interface AttemptRecord {
   readonly ownedPaths: readonly string[];
   lastActivityAt: number;
   isWaitingForPermission: boolean;
+  /** Tool calls currently pending; a running command is not silence. */
+  readonly pendingToolIds: Set<string>;
+  /** When the oldest pending tool call started; null while none pending. */
+  pendingSince: number | null;
   consecutiveCommandFailures: number;
   sameFileEditStreak: number;
   lastEditedPath: string | null;
@@ -183,6 +195,8 @@ const createAttemptRecord = (
   outOfScopeEdits: 0,
   outOfScopePaths: [],
   ownedPaths: normalizePaths(registration.ownedPaths ?? []),
+  pendingSince: null,
+  pendingToolIds: new Set<string>(),
   recentErrors: [],
   sameFileEditStreak: 0,
   taskId: registration.taskId,
@@ -216,6 +230,9 @@ const outOfScopeSummary = (record: AttemptRecord): string =>
 
 const inactivitySummary = (idleMs: number): string =>
   `Worker produced no activity for ${idleMs}ms.`;
+
+const longRunningSummary = (pendingMs: number): string =>
+  `A command has been running for ${pendingMs}ms with no output.`;
 
 const buildAlert = (
   record: AttemptRecord,
@@ -289,6 +306,15 @@ export class StruggleWatchdog {
     if (record === undefined || record.isWaitingForPermission) {
       return null;
     }
+    // A pending tool call is activity, not silence — a long build is not
+    // struggle — until it outruns `longRunningToolMs`.
+    if (record.pendingToolIds.size > 0 && record.pendingSince !== null) {
+      const pendingMs = this.now() - record.pendingSince;
+      if (pendingMs < this.thresholds.longRunningToolMs) {
+        return null;
+      }
+      return this.raiseAlert(record, "inactivity", longRunningSummary(pendingMs));
+    }
     const idleMs = this.now() - record.lastActivityAt;
     if (idleMs < this.thresholds.inactivityMs) {
       return null;
@@ -313,6 +339,7 @@ export class StruggleWatchdog {
     if (event.status === "failed" && event.errorText !== undefined) {
       pushBoundedEntry(record.recentErrors, event.errorText);
     }
+    this.trackPendingTool(record, event);
     if (event.status === "pending") {
       return null;
     }
@@ -346,6 +373,31 @@ export class StruggleWatchdog {
     record.latchedReasons.clear();
     record.lastAlertAt = undefined;
     record.lastActivityAt = this.now();
+  };
+
+  /**
+   * Tracks which tool calls are pending by id, so repeated `pending` updates
+   * of one call do not stack and every settle drains exactly its own entry.
+   * Events without a `toolCallId` cannot be correlated and are ignored.
+   */
+  private readonly trackPendingTool = (
+    record: AttemptRecord,
+    event: WatchdogToolEvent,
+  ): void => {
+    if (event.toolCallId === undefined) {
+      return;
+    }
+    if (event.status === "pending") {
+      if (record.pendingToolIds.size === 0) {
+        record.pendingSince = this.now();
+      }
+      record.pendingToolIds.add(event.toolCallId);
+      return;
+    }
+    record.pendingToolIds.delete(event.toolCallId);
+    if (record.pendingToolIds.size === 0) {
+      record.pendingSince = null;
+    }
   };
 
   private readonly markActivity = (record: AttemptRecord): void => {

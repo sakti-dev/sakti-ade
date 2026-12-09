@@ -31,7 +31,7 @@ const planRow: WorkspaceRowDto = {
   overridesProfile: false,
   pendingApproval: null,
   phase: "done",
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: null,
   name: "Plan",
   projectId: "sakti-code",

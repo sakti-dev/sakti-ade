@@ -1,9 +1,40 @@
-import { fireEvent, render } from "@solidjs/testing-library";
+import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("~/shared/lib/server-api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/shared/lib/server-api")>();
+  return {
+    ...actual,
+    fetchWorkspaceTerminals: async (workspaceId: string) => ({
+      terminals: [
+        {
+          cols: 80,
+          createdAt: 1,
+          cwd: "/tmp/sakti",
+          id: `script:${workspaceId}:typecheck`,
+          kind: "script",
+          name: "typecheck",
+          rows: 24,
+          scrollback: "",
+          status: "exited",
+          workspaceId,
+        },
+      ],
+      workspaceId,
+    }),
+  };
+});
 
 import { TopRightQueues } from "../components/top-right-queues";
 import {
+  activeTerminalIdFor,
+  isTerminalDrawerOpen,
+  resetTerminalStore,
+} from "~/domains/terminal/stores/terminal-store";
+
+import {
   enqueuePermission,
+  enqueueScriptToast,
   resetNotificationQueues,
   setInterrupted,
 } from "../stores/notification-queue-store";
@@ -96,5 +127,44 @@ describe("TopRightQueues", () => {
 
     expect(getByText("bash: ls /repo")).toBeTruthy();
     expect(getByText("Approve")).toBeTruthy();
+  });
+
+  it("renders script pass/fail toasts and opens the failed terminal on View Output", async () => {
+    const onOpenMission = vi.fn();
+
+    enqueueScriptToast({
+      durationMs: 2400,
+      exitCode: 0,
+      scriptName: "check",
+      workspaceId: "ws-1",
+    });
+    enqueueScriptToast({
+      durationMs: 1200,
+      exitCode: 1,
+      scriptName: "typecheck",
+      workspaceId: "ws-1",
+    });
+
+    const { getByTestId, getByText } = render(() => (
+      <TopRightQueues
+        onOpenMission={onOpenMission}
+        onPermissionReply={vi.fn()}
+        onResumeAll={vi.fn()}
+      />
+    ));
+
+    expect(getByTestId("script-toast-check").textContent).toContain("passed");
+    expect(getByTestId("script-toast-check").textContent).toContain("2.4s");
+    expect(getByTestId("script-toast-typecheck").textContent).toContain(
+      "failed (Exit 1)"
+    );
+
+    fireEvent.click(getByText("View Output"));
+    expect(onOpenMission).toHaveBeenCalledWith("ws-1");
+    await waitFor(() => {
+      expect(isTerminalDrawerOpen("ws-1")).toBe(true);
+    });
+    expect(activeTerminalIdFor("ws-1")).toBe("script:ws-1:typecheck");
+    resetTerminalStore();
   });
 });

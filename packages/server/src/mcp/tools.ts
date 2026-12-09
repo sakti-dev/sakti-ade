@@ -117,7 +117,7 @@ const getMissionTool: McpToolDefinition = {
 
 const transitionMissionTool: McpToolDefinition = {
   description:
-    'Advance this Mission. `to: "build"` records your spec summary (plus an optional `tasks`/`edges` DAG for `dag` and `max` modes) and pauses for the user\'s Approve to Build gate; `to: "review"` requests a fresh adversarial review of the branch diff; `to: "done"` completes an onboarding Mission once `.agents/scripts.json`, `AGENTS.md`, and git setup are in place.',
+    'Advance this Mission. `to: "build"` records your spec summary (plus an optional `tasks`/`edges` DAG for `dag` and `max` modes) and pauses for the user\'s Approve to Build gate; `to: "verify"` requests a fresh adversarial review of the branch diff; `to: "done"` completes an onboarding Mission once `.agents/scripts.json`, `AGENTS.md`, and git setup are in place.',
   inputSchema: {
     additionalProperties: false,
     properties: {
@@ -148,7 +148,7 @@ const transitionMissionTool: McpToolDefinition = {
         items: { additionalProperties: false, properties: taskSpecProperties, type: "object" },
         type: "array",
       },
-      to: { enum: ["build", "review", "done"], type: "string" },
+      to: { enum: ["build", "verify", "done"], type: "string" },
       workflow: {
         description:
           'Optional workflow escalation while still specifying (`"full"` | `"hotfix"`), e.g. promoting a `hotfix` Mission to `"full"` when a spec/behavior change is discovered.',
@@ -306,17 +306,54 @@ const updateTodosTool: McpToolDefinition = {
   name: "update_todos",
 };
 
+const exploreTool: McpToolDefinition = {
+  description:
+    "Launch a read-only explore subagent (using the active Profile's build model with automatic CodeDB indexing) to investigate a question in the workspace or an external directory (e.g. `/tmp/repo`) and return a concise summary.",
+  inputSchema: {
+    additionalProperties: false,
+    properties: {
+      cwd: {
+        description:
+          "Optional directory path to explore (defaults to the active workspace directory; use for cloned external repos like `/tmp/t3code`).",
+        type: "string",
+      },
+      task: {
+        description:
+          "Clear research question or investigation brief for the explore subagent, including what to return.",
+        type: "string",
+      },
+    },
+    required: ["task"],
+    type: "object",
+  },
+  name: "explore",
+};
+
 export const PLAN_TOOLS: readonly McpToolDefinition[] = [
   createMissionTool,
   listMissionsTool,
   getMissionTool,
+  exploreTool,
 ];
+
+const orchestrationStatusTool: McpToolDefinition = {
+  description:
+    "Read the live orchestration run of this Mission: every task's status, the newest worker attempt per task (running / parked / failed / circuit-broken), and the latest run messages. Call this before steering, retrying, splitting, or cancelling a task.",
+  inputSchema: {
+    additionalProperties: false,
+    properties: {},
+    type: "object",
+  },
+  name: "orchestration_status",
+};
 
 export const MISSION_TOOLS: readonly McpToolDefinition[] = [
   transitionMissionTool,
   launchWorkersTool,
   messageWorkerTool,
   manageTaskTool,
+  orchestrationStatusTool,
+  exploreTool,
 ];
 
 export const WORKER_TOOLS: readonly McpToolDefinition[] = [

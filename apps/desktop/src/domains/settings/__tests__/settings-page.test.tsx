@@ -66,7 +66,7 @@ const role = (
 const balancedRoles = (): ProfileRoles => ({
   build: role("vibe-acp"),
   plan: role("vibe-acp"),
-  review: role("vibe-acp"),
+  verify: role("vibe-acp"),
   specify: null,
 });
 
@@ -172,7 +172,7 @@ const seedProfiles = (): ProfileDto[] => {
       id: "deep",
       isBuiltin: true,
       name: "Deep",
-      roles: { ...balancedRoles(), review: role("antigravity") },
+      roles: { ...balancedRoles(), verify: role("antigravity") },
       updatedAt: now,
     },
     {
@@ -183,7 +183,7 @@ const seedProfiles = (): ProfileDto[] => {
       roles: {
         build: role("antigravity"),
         plan: role("antigravity"),
-        review: role("antigravity"),
+        verify: role("antigravity"),
         specify: null,
       },
       updatedAt: now,

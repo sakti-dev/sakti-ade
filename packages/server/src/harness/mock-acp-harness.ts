@@ -30,6 +30,10 @@ const SLOW_LOAD_REPLY_MS = Number(
   process.env["SAKTI_MOCK_SLOW_LOAD_REPLY_MS"] ?? "1500"
 );
 const HANG_PROMPT = process.env["SAKTI_MOCK_HANG_PROMPT"] === "1";
+// Simulates vibe-acp resuming a session whose turn was interrupted mid-flight:
+// the reattached session rejects `session/prompt` with "A turn is already
+// running" until a `session/cancel` clears the stale turn.
+const STUCK_TURN_ON_LOAD = process.env["SAKTI_MOCK_STUCK_TURN_ON_LOAD"] === "1";
 const CRASH_INIT_ONCE_FILE = process.env["SAKTI_MOCK_CRASH_INIT_ONCE_FILE"];
 const FAIL_FIRST_PROMPT_FILE = process.env["SAKTI_MOCK_FAIL_FIRST_PROMPT_FILE"];
 const UNIQUE_SESSIONS = process.env["SAKTI_MOCK_UNIQUE_SESSIONS"] === "1";
@@ -79,6 +83,8 @@ interface JsonRpcMessage {
 }
 
 let activeSessionId = SESSION_ID;
+// True while a reattached session still holds a stale in-flight turn.
+let stuckTurn = false;
 // Mirrors the `mcpServers` advertised on `session/new` so tests can assert the
 // built-in Sakti `/mcp` server (url + scoping headers) reached the harness.
 let sessionMcpServers: readonly unknown[] = [];
@@ -243,6 +249,16 @@ const respondPromptInner = async (
 ): Promise<void> => {
   if (HANG_PROMPT) {
     // Never answers the prompt: exercises the prompt inactivity watchdog.
+    return;
+  }
+  if (stuckTurn) {
+    // The reattached session still believes a turn is in flight, mirroring
+    // vibe-acp's persisted session state after a crash mid-turn.
+    send({
+      jsonrpc: "2.0",
+      id: requestId,
+      error: { code: -32_603, message: "A turn is already running" },
+    });
     return;
   }
   if (
@@ -435,7 +451,7 @@ const respondPromptInner = async (
     return;
   }
   if (promptText.includes("Adversarial Review agent")) {
-    // Mission review turns are scripted by markers carried in the spec
+    // Mission verify turns are scripted by markers carried in the spec
     // summary: `mock_review:pass`, `mock_review:issues`, or
     // `mock_review:issues-then-pass` (issues on round 1 only).
     const issuesFirst =
@@ -445,18 +461,27 @@ const respondPromptInner = async (
       !issuesFirst &&
       (promptText.includes("mock_review:pass") ||
         promptText.includes("mock_review:issues-then-pass"));
-    // `SESSION_PROMPT_COUNT` proves the review ran on a fresh subprocess
+    // `SESSION_PROMPT_COUNT` proves the verify ran on a fresh subprocess
     // (a recycled harness restarts its prompt counter at 1).
     const stamp = `\nSESSION_PROMPT_COUNT:${promptCount}`;
     if (pass) {
       emitAgentText(
-        `Reviewed the spec, diff, and worktree.${stamp}\nREVIEW_VERDICT: PASS`
+        `Reviewed the spec, diff, and worktree.${stamp}\nVERIFY_VERDICT: PASS`
       );
     } else {
       emitAgentText(
-        `Reviewed the spec, diff, and worktree.${stamp}\nREVIEW_VERDICT: ISSUES\n1. src/app.ts:42 drops the error path.\n2. Missing regression test for the new branch.`
+        `Reviewed the spec, diff, and worktree.${stamp}\nVERIFY_VERDICT: ISSUES\n1. src/app.ts:42 drops the error path.\n2. Missing regression test for the new branch.`
       );
     }
+    send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (promptText.includes("Orchestration needs a decision")) {
+    // Breaker escalation briefs: stream the acknowledgement, then hold the
+    // turn for a fixed window so a second wake arriving meanwhile exercises
+    // the Leader's wake queue instead of finding an idle Leader.
+    emitAgentText(`Orchestration decision considered: ${promptText.slice(0, 120)}`);
+    await waitForCancelOr(5000);
     send({ jsonrpc: "2.0", id: requestId, result: { stopReason: "end_turn" } });
     return;
   }
@@ -805,6 +830,9 @@ const handle = (message: JsonRpcMessage): void => {
       }
       activeSessionId = targetId;
       resumedSessionId = targetId;
+      if (STUCK_TURN_ON_LOAD) {
+        stuckTurn = true;
+      }
       // Simulate vibe-acp replaying prior session chunks during session/load.
       emitAgentText("REPLAYED_OLD_TEXT ");
       emitToolCall("replayed-tool", "Old tool call", "completed");
@@ -857,6 +885,7 @@ const handle = (message: JsonRpcMessage): void => {
       // then settles with stopReason "cancelled". Sent as a notification (no
       // id) per the ACP spec, so no response frame is required.
       cancelCount += 1;
+      stuckTurn = false;
       for (const waiter of cancelWaiters.splice(0)) {
         waiter("cancelled");
       }

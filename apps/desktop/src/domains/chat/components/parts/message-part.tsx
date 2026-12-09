@@ -3,8 +3,6 @@ import type { MessagePart } from "~/domains/chat/types";
 import { getPartComponent } from "./part-registry";
 import { registerDefaultPartComponents } from "./register-parts";
 
-registerDefaultPartComponents();
-
 export interface MessagePartProps {
   isStreaming?: boolean;
   part: { type: string; [key: string]: unknown };
@@ -24,6 +22,7 @@ export function resolvePartStreaming(part: MessagePart, msgIsStreaming: boolean)
 }
 
 export const Part: Component<MessagePartProps> = (props) => {
+  registerDefaultPartComponents();
   const partType = () => props.part.type;
   const partComponent = () => getPartComponent(partType());
 

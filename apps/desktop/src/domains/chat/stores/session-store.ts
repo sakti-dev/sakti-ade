@@ -1,3 +1,4 @@
+import type { NoticeGateDto } from "@sakti-code/server";
 import { createStore, flush, reconcile } from "solid-js";
 
 import type {
@@ -24,11 +25,12 @@ export interface PermissionPending {
   toolName: string;
 }
 
-/** One durable timeline notice/divider part (e.g. `/compact` results). */
+/** One durable timeline notice/divider part (e.g. `/compact` results, settled gates). */
 export interface NoticeInput {
   tone: "info" | "warning" | "error";
   label: string;
   detail?: string;
+  gate?: NoticeGateDto;
 }
 
 export interface OmMarkerInput {
@@ -64,6 +66,7 @@ export interface SessionStoreData {
 export interface SessionActions {
   addAssistantMessage: (msg: UIMessage) => void;
   addNotice: (notice: NoticeInput) => void;
+  addNoticeTurn: (notice: NoticeInput, turnId?: string) => void;
   addNoticeBeforeTurn: (
     beforeTurnId: string,
     notice: NoticeInput,
@@ -135,6 +138,7 @@ const toNoticePart = (notice: NoticeInput): MessagePart => ({
   tone: notice.tone,
   label: notice.label,
   ...(notice.detail !== undefined ? { detail: notice.detail } : {}),
+  ...(notice.gate !== undefined ? { gate: notice.gate } : {}),
 });
 
 const makeNoticeMessage = (id: string, part: MessagePart): UIMessage => ({
@@ -236,6 +240,16 @@ export function createSessionStore(): SessionStore {
     });
   }
 
+  /** Find the latest optimistic user turn awaiting `turn.ack`. */
+  function findPendingTurnIndex(turns: readonly Turn[]): number {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i]?.turnId === null) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   const actions: SessionActions = {
     startTurn(userMessage, startedAt) {
       const turn: Turn = {
@@ -316,6 +330,42 @@ export function createSessionStore(): SessionStore {
       flush();
     },
 
+    addNoticeTurn(notice, turnId) {
+      const part = toNoticePart(notice);
+      const noticeMsg = makeNoticeMessage(
+        `notice-${crypto.randomUUID()}`,
+        part
+      );
+      const now = Date.now();
+      const dividerTurn: Turn = {
+        endedAt: now,
+        error: null,
+        id: turnId ?? crypto.randomUUID(),
+        intermediateCount: 0,
+        intermediates: [],
+        intermediatesLoaded: false,
+        loadedMessageIds: [],
+        startedAt: now,
+        summary: noticeMsg,
+        turnId: turnId ?? null,
+        userMessage: null,
+        working: false,
+      };
+      setStore((s) => {
+        const pendingIdx = findPendingTurnIndex(s.turns);
+        if (pendingIdx >= 0) {
+          // The user's optimistic turn awaits its `turn.ack`: a pre-turn
+          // checkpoint (gate dismissal, ...) belongs above it, and must not
+          // become the last turn or the ack would no longer find the turn.
+          s.turns.splice(pendingIdx, 0, dividerTurn);
+          return;
+        }
+        s.turns.push(dividerTurn);
+      });
+      reindexAll();
+      flush();
+    },
+
     addNoticeBeforeTurn(beforeTurnId, notice, turnId) {
       const part = toNoticePart(notice);
       const noticeMsg = makeNoticeMessage(
@@ -339,7 +389,14 @@ export function createSessionStore(): SessionStore {
       };
       setStore((s) => {
         const idx = s.turns.findIndex((t) => t.turnId === beforeTurnId);
-        const insertAt = idx >= 0 ? idx : Math.max(0, s.turns.length - 1);
+        // The target turn is usually still the un-acked optimistic turn.
+        const pendingIdx = findPendingTurnIndex(s.turns);
+        let insertAt = Math.max(0, s.turns.length - 1);
+        if (idx >= 0) {
+          insertAt = idx;
+        } else if (pendingIdx >= 0) {
+          insertAt = pendingIdx;
+        }
         s.turns.splice(insertAt, 0, dividerTurn);
       });
       reindexAll();

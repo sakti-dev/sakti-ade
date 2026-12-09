@@ -8,13 +8,23 @@ import {
   FiDisc,
   FiPauseCircle,
 } from "solid-icons/fi";
-import { createSignal, For, Show } from "solid-js";
+import { createSignal, For, Match, Show, Switch } from "solid-js";
 
-import { lastUserMessageForWorkspace } from "~/domains/chat/stores/chat-store";
+import {
+  lastUserMessageForWorkspace,
+  workspaceStatus,
+} from "~/domains/chat/stores/chat-store";
 import { cn } from "~/shared/lib/cn";
 import { createMachine } from "~/shared/lib/state-machine";
 import { computePopoverPosition, PopoverContent } from "~/shared/ui/popover";
 import type { PopoverPosition } from "~/shared/ui/popover";
+import { WorkingIndicator } from "~/shared/ui/working-indicator";
+
+import {
+  createDelayedClose,
+  MISSION_POPOVER_ESTIMATED_HEIGHT,
+  MissionPopoverBody,
+} from "./mission-popover-body";
 
 import {
   activeWorkspaceId,
@@ -29,7 +39,20 @@ import type {
   Mission,
   MissionStatus,
 } from "../stores/workspace-store";
-import { WorkingIndicator } from "./working-indicator";
+
+const resolveLiveAgentStatus = (
+  workspaceId: string,
+  fallback?: AgentStatus
+): AgentStatus | undefined => {
+  const runStatus = workspaceStatus()[workspaceId];
+  if (runStatus === "streaming" || runStatus === "needs_approval") {
+    return "running";
+  }
+  if (runStatus === "interrupted") {
+    return "stopped";
+  }
+  return fallback;
+};
 
 const AGENT_ICON_CLASSES: Record<AgentStatus, string> = {
   idle: "text-success",
@@ -43,27 +66,28 @@ const AgentStatusIcon = (props: { status?: AgentStatus }) => {
   const iconClass = () =>
     cn("inline-flex shrink-0", AGENT_ICON_CLASSES[status()]);
 
-  if (status() === "running") {
-    return <WorkingIndicator />;
-  }
-  if (status() === "stopped") {
-    return (
-      <span aria-hidden="true" class={iconClass()}>
-        <FiPauseCircle size={12} />
-      </span>
-    );
-  }
-  if (status() === "error") {
-    return (
-      <span aria-hidden="true" class={iconClass()}>
-        <FiAlertCircle size={12} />
-      </span>
-    );
-  }
   return (
-    <span aria-hidden="true" class={iconClass()}>
-      <FiCheckCircle size={12} />
-    </span>
+    <Switch
+      fallback={
+        <span aria-hidden="true" class={iconClass()}>
+          <FiCheckCircle size={12} />
+        </span>
+      }
+    >
+      <Match when={status() === "running"}>
+        <WorkingIndicator />
+      </Match>
+      <Match when={status() === "stopped"}>
+        <span aria-hidden="true" class={iconClass()}>
+          <FiPauseCircle size={12} />
+        </span>
+      </Match>
+      <Match when={status() === "error"}>
+        <span aria-hidden="true" class={iconClass()}>
+          <FiAlertCircle size={12} />
+        </span>
+      </Match>
+    </Switch>
   );
 };
 
@@ -114,7 +138,10 @@ const MissionItem = (props: {
 
   const handleEnter = (event: MouseEvent | FocusEvent) => {
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    props.onHover(props.mission, computePopoverPosition(rect));
+    props.onHover(
+      props.mission,
+      computePopoverPosition(rect, MISSION_POPOVER_ESTIMATED_HEIGHT)
+    );
   };
 
   return (
@@ -133,7 +160,12 @@ const MissionItem = (props: {
       onMouseLeave={() => props.onHover(null)}
       type="button"
     >
-      <AgentStatusIcon status={props.mission.agentStatus} />
+      <AgentStatusIcon
+        status={resolveLiveAgentStatus(
+          props.mission.id,
+          props.mission.agentStatus
+        )}
+      />
       <span class="flex min-w-0 flex-1 flex-col gap-0.5">
         <span class="text-foreground truncate text-xs font-medium">
           {props.mission.name}
@@ -227,11 +259,14 @@ export const WorkspaceSidebar = () => {
     },
   });
 
+  const closeHover = createDelayedClose(() => popover.send({ type: "CLOSE" }));
+
   const handleHover = (mission: Mission | null, pos: PopoverPosition = {}) => {
     if (mission) {
+      closeHover.cancel();
       popover.send({ type: "OPEN", mission, pos });
     } else {
-      popover.send({ type: "CLOSE" });
+      closeHover.schedule();
     }
   };
 
@@ -255,6 +290,15 @@ export const WorkspaceSidebar = () => {
             <FiCompass aria-hidden="true" size={14} />
           </span>
           <span>Plan</span>
+          <Show
+            when={
+              resolveLiveAgentStatus(planWorkspaceId()) === "running"
+            }
+          >
+            <span class="ml-auto flex items-center">
+              <WorkingIndicator />
+            </span>
+          </Show>
         </div>
         <span class="text-muted-foreground text-[11px]">
           Main chat · Create missions
@@ -286,37 +330,16 @@ export const WorkspaceSidebar = () => {
       </Show>
 
       <PopoverContent
-        class="pointer-events-none fixed left-[238px] flex w-[280px] flex-col gap-2"
+        class="fixed left-[238px] flex w-[320px] flex-col gap-2"
+        onMouseEnter={closeHover.cancel}
+        onMouseLeave={closeHover.schedule}
         open={popover.state() === "open" && Boolean(popover.value().mission)}
         role="tooltip"
         side="right"
         style={popover.value().pos}
       >
         <Show when={popover.value().mission}>
-          {(mission) => (
-            <>
-              <div class="text-foreground text-[13px] font-semibold">
-                {mission().name}
-              </div>
-              <div class="text-muted-foreground text-xs leading-relaxed">
-                {mission().goal}
-              </div>
-              <div class="border-border grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 border-t pt-2 text-[11.5px]">
-                <span class="text-muted-foreground">Worktree</span>
-                <span class="text-foreground font-mono">
-                  {mission().branch}
-                </span>
-                <span class="text-muted-foreground">Status</span>
-                <span class="text-foreground">
-                  {MISSION_STATUS_LABELS[mission().status]}
-                </span>
-                <span class="text-muted-foreground">Changes</span>
-                <span class="text-foreground font-mono">—</span>
-                <span class="text-muted-foreground">Updated</span>
-                <span class="text-foreground">Just now</span>
-              </div>
-            </>
-          )}
+          {(mission) => <MissionPopoverBody mission={mission()} showChanges />}
         </Show>
       </PopoverContent>
     </nav>

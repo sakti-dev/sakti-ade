@@ -26,6 +26,33 @@ export type ToolIconName =
   | "brain"
   | "wrench";
 
+export interface DiffLineView {
+  kind: "add" | "del" | "ctx";
+  lineNumber?: number;
+  text: string;
+}
+
+export interface DiffStatsView {
+  additions: number;
+  deletions: number;
+}
+
+export interface ReadLineView {
+  lineNumber: number;
+  text: string;
+}
+
+export interface SearchGroupView {
+  file: string;
+  matches: { line?: string; text: string }[];
+}
+
+export interface McpToolInfo {
+  server: string;
+  tool: string;
+  args: { key: string; value: string }[];
+}
+
 export interface ToolLineView {
   category: ToolCategory;
   iconName: ToolIconName;
@@ -40,6 +67,11 @@ export interface ToolLineView {
   failed: boolean;
   status: "running" | "completed" | "error";
   hasDetail: boolean;
+  diffStats: DiffStatsView | null;
+  diffLines: DiffLineView[] | null;
+  readLines: ReadLineView[] | null;
+  searchGroups: SearchGroupView[] | null;
+  mcpInfo: McpToolInfo | null;
 }
 
 const MAX_PREVIEW_LENGTH = 84;
@@ -252,14 +284,82 @@ function stripTitlePrefix(title: string): { prefix: string; body: string } {
   return { body: title.trim(), prefix: "" };
 }
 
-function formatMcpLabel(rawName: string): string {
-  const parts = rawName.slice(5).split("__").filter(Boolean);
-  if (parts.length >= 2) {
-    const server = parts[0]!.replaceAll(/[_-]+/g, " ");
-    const tool = parts.slice(1).join(" ").replaceAll(/[_-]+/g, " ");
-    return `${server}: ${tool}`;
+const HIDDEN_LIFECYCLE_TOOLS = new Set([
+  "create_mission",
+  "mcp__sakti__create_mission",
+  "mcp__sakti__transition_mission",
+  "mcp_sakti.create_mission",
+  "mcp_sakti.transition_mission",
+  "transition_mission",
+]);
+
+const EXPLORE_SUBAGENT_TOOLS = new Set([
+  "explore",
+  "mcp__sakti__explore",
+  "mcp_sakti.explore",
+]);
+
+export function isExploreSubagentTool(toolName: string): boolean {
+  return EXPLORE_SUBAGENT_TOOLS.has(toolName.trim().toLowerCase());
+}
+
+/**
+ * Sakti gate tools (`create_mission`, `transition_mission`) are already
+ * represented by `MissionActions` while pending and `NoticePart` once settled.
+ */
+export function isHiddenLifecycleTool(toolName: string): boolean {
+  return HIDDEN_LIFECYCLE_TOOLS.has(toolName.trim().toLowerCase());
+}
+
+function normalizeCodedbToolName(word: string): string | null {
+  if (word.startsWith("mcp__codedb__")) {
+    return word.slice("mcp__codedb__".length);
   }
-  return rawName.slice(5).replaceAll(/[_-]+/g, " ");
+  if (word.startsWith("mcp_codedb.")) {
+    return word.slice("mcp_codedb.".length);
+  }
+  if (word.startsWith("codedb_")) {
+    return word;
+  }
+  return null;
+}
+
+function parseMcpServerAndTool(rawName: string): {
+  server: string;
+  tool: string;
+} {
+  const lower = rawName.trim();
+  if (lower.toLowerCase().startsWith("mcp__")) {
+    const parts = lower.slice(5).split("__").filter(Boolean);
+    if (parts.length >= 2) {
+      return {
+        server: parts[0]!.replaceAll(/[_-]+/g, " "),
+        tool: parts.slice(1).join(" ").replaceAll(/[_-]+/g, " "),
+      };
+    }
+    return {
+      server: "mcp",
+      tool: lower.slice(5).replaceAll(/[_-]+/g, " "),
+    };
+  }
+  if (lower.toLowerCase().startsWith("mcp_")) {
+    const rest = lower.slice(4);
+    const dot = rest.indexOf(".");
+    if (dot > 0) {
+      return {
+        server: rest.slice(0, dot).replaceAll(/[_-]+/g, " "),
+        tool: rest
+          .slice(dot + 1)
+          .replaceAll(/[_-]+/g, " "),
+      };
+    }
+  }
+  return { server: "mcp", tool: humanizeToolName(rawName) };
+}
+
+function formatMcpLabel(rawName: string): string {
+  const { server, tool } = parseMcpServerAndTool(rawName);
+  return `${server}: ${tool}`;
 }
 
 function humanizeToolName(rawName: string): string {
@@ -272,7 +372,18 @@ export function classifyToolCategory(
   detailsKind?: string
 ): ToolCategory {
   const word = toolName.trim().toLowerCase();
-  if (word.startsWith("mcp__")) return "mcpToolCall";
+  if (isExploreSubagentTool(word)) {
+    return "subAgentActivity";
+  }
+  const codedbTool = normalizeCodedbToolName(word);
+  if (codedbTool !== null) {
+    return codedbTool === "codedb_list_dir" || codedbTool === "codedb_ls"
+      ? "listFiles"
+      : "search";
+  }
+  if (word.startsWith("mcp__") || word.startsWith("mcp_")) {
+    return "mcpToolCall";
+  }
   if (COMMAND_NAMES.has(word)) return "command";
   if (
     LIST_NAMES.has(word) ||
@@ -402,6 +513,67 @@ function resolveCategoryVerbAndTarget(
   }
 
   if (category === "search") {
+    const codedbTool = normalizeCodedbToolName(toolName.trim().toLowerCase());
+    if (codedbTool !== null) {
+      if (codedbTool === "codedb_explain") {
+        const name = (obj && firstString(obj, ["name"])) ?? fallbackTarget;
+        return {
+          filePath: null,
+          fullCommand: null,
+          target: truncatePreview(name),
+          titleAttr: name,
+          verb: phaseVerb(status, {
+            completed: "Explained",
+            failed: "Tried to explain",
+            running: "Explaining",
+          }),
+        };
+      }
+      if (codedbTool === "codedb_callpath") {
+        const from = obj ? firstString(obj, ["from"]) : undefined;
+        const to = obj ? firstString(obj, ["to"]) : undefined;
+        const label =
+          from && to ? `${from} → ${to}` : fallbackTarget || "callpath";
+        return {
+          filePath: null,
+          fullCommand: null,
+          target: truncatePreview(label),
+          titleAttr: label,
+          verb: phaseVerb(status, {
+            completed: "Traced",
+            failed: "Tried to trace",
+            running: "Tracing",
+          }),
+        };
+      }
+      if (codedbTool === "codedb_context") {
+        const task = (obj && firstString(obj, ["task"])) ?? fallbackTarget;
+        return {
+          filePath: null,
+          fullCommand: null,
+          target: truncatePreview(task),
+          titleAttr: task,
+          verb: phaseVerb(status, {
+            completed: "Searched context",
+            failed: "Tried to search context",
+            running: "Searching context",
+          }),
+        };
+      }
+      if (codedbTool === "codedb_status") {
+        return {
+          filePath: null,
+          fullCommand: null,
+          target: "CodeDB index",
+          titleAttr: "CodeDB index",
+          verb: phaseVerb(status, {
+            completed: "Checked",
+            failed: "Failed checking",
+            running: "Checking",
+          }),
+        };
+      }
+    }
     const target = truncatePreview(fallbackTarget || (filePath ?? ""));
     return {
       filePath: null,
@@ -526,6 +698,173 @@ export function truncateOutputDetail(text: string): string {
   return `${text.slice(0, MAX_OUTPUT_DETAIL_LENGTH - 1)}…`;
 }
 
+function buildFileChangeDiff(
+  obj: Record<string, unknown> | null,
+  output: string | null
+): { diffLines: DiffLineView[] | null; diffStats: DiffStatsView | null } {
+  if (obj !== null) {
+    const oldText = firstString(obj, [
+      "old_string",
+      "oldString",
+      "TargetContent",
+      "oldContent",
+    ]);
+    const newText = firstString(obj, [
+      "new_string",
+      "newString",
+      "ReplacementContent",
+      "newContent",
+    ]);
+    if (oldText !== null && newText !== null) {
+      const lines: DiffLineView[] = [];
+      const oldLines = oldText.split("\n");
+      const newLines = newText.split("\n");
+      for (const line of oldLines) {
+        lines.push({ kind: "del", text: line });
+      }
+      for (const line of newLines) {
+        lines.push({ kind: "add", text: line });
+      }
+      return {
+        diffLines: lines.slice(0, 80),
+        diffStats: {
+          additions: newLines.length,
+          deletions: oldLines.length,
+        },
+      };
+    }
+    const writeContent = firstString(obj, [
+      "CodeContent",
+      "content",
+      "text",
+      "new_content",
+    ]);
+    if (writeContent !== null) {
+      const added = writeContent.split("\n");
+      return {
+        diffLines: added.slice(0, 80).map((text, idx) => ({
+          kind: "add" as const,
+          lineNumber: idx + 1,
+          text,
+        })),
+        diffStats: {
+          additions: added.length,
+          deletions: 0,
+        },
+      };
+    }
+  }
+  if (output !== null) {
+    const rawLines = output.split("\n");
+    const parsed: DiffLineView[] = [];
+    let additions = 0;
+    let deletions = 0;
+    for (const line of rawLines) {
+      if (line.startsWith("+++") || line.startsWith("---")) {
+        continue;
+      }
+      if (line.startsWith("+")) {
+        additions += 1;
+        parsed.push({ kind: "add", text: line.slice(1) });
+      } else if (line.startsWith("-")) {
+        deletions += 1;
+        parsed.push({ kind: "del", text: line.slice(1) });
+      } else if (line.startsWith(" ")) {
+        parsed.push({ kind: "ctx", text: line.slice(1) });
+      }
+    }
+    if (additions > 0 || deletions > 0) {
+      return {
+        diffLines: parsed.slice(0, 80),
+        diffStats: { additions, deletions },
+      };
+    }
+  }
+  return { diffLines: null, diffStats: null };
+}
+
+function buildReadLines(
+  obj: Record<string, unknown> | null,
+  output: string | null
+): ReadLineView[] | null {
+  if (output === null) {
+    return null;
+  }
+  const rawLines = output.split("\n");
+  if (rawLines.length === 0) {
+    return null;
+  }
+  const startLine =
+    obj !== null && typeof obj.StartLine === "number"
+      ? obj.StartLine
+      : obj !== null && typeof obj.offset === "number"
+        ? obj.offset
+        : 1;
+  const numberedLineRe = /^\s*(\d+)(?::|\t|\s*\|\s?)(.*)$/;
+  return rawLines.slice(0, 80).map((line, index) => {
+    const match = numberedLineRe.exec(line);
+    if (match) {
+      return {
+        lineNumber: Number.parseInt(match[1]!, 10),
+        text: match[2] ?? "",
+      };
+    }
+    return {
+      lineNumber: startLine + index,
+      text: line,
+    };
+  });
+}
+
+function buildSearchGroups(output: string | null): SearchGroupView[] | null {
+  if (output === null) {
+    return null;
+  }
+  const groups = new Map<string, { line?: string; text: string }[]>();
+  const lineRe = /^([^\s:][^:]*):(\d+):(.*)$/;
+  for (const rawLine of output.split("\n")) {
+    const match = lineRe.exec(rawLine.trim());
+    if (!match) {
+      continue;
+    }
+    const file = match[1]!;
+    const line = match[2]!;
+    const text = match[3]!.trim();
+    const list = groups.get(file) ?? [];
+    list.push({ line, text });
+    groups.set(file, list);
+  }
+  if (groups.size === 0) {
+    return null;
+  }
+  return Array.from(groups.entries())
+    .slice(0, 12)
+    .map(([file, matches]) => ({ file, matches: matches.slice(0, 6) }));
+}
+
+function buildMcpInfo(
+  rawName: string,
+  obj: Record<string, unknown> | null
+): McpToolInfo {
+  const { server, tool } = parseMcpServerAndTool(rawName);
+  const args: { key: string; value: string }[] = [];
+  if (obj !== null) {
+    for (const [key, val] of Object.entries(obj)) {
+      if (key === "title" || val === undefined || val === null) {
+        continue;
+      }
+      const formatted =
+        typeof val === "string"
+          ? val
+          : typeof val === "number" || typeof val === "boolean"
+            ? String(val)
+            : JSON.stringify(val);
+      args.push({ key, value: formatted });
+    }
+  }
+  return { args: args.slice(0, 8), server, tool };
+}
+
 export function buildToolLineView(part: ToolCallPart): ToolLineView {
   const status: "running" | "completed" | "error" =
     part.status === "running"
@@ -605,18 +944,41 @@ export function buildToolLineView(part: ToolCallPart): ToolLineView {
     typeof details.exitCode === "number" ? details.exitCode : undefined;
   const failed =
     status === "error" || (exitCode !== undefined && exitCode !== 0);
-  const hasDetail = Boolean(output || resolved.fullCommand || detailInput);
+
+  const fileDiff =
+    category === "fileChange"
+      ? buildFileChangeDiff(obj, output)
+      : { diffLines: null, diffStats: null };
+  const readLines =
+    category === "read" ? buildReadLines(obj, output) : null;
+  const searchGroups =
+    category === "search" ? buildSearchGroups(output) : null;
+  const mcpInfo =
+    category === "mcpToolCall" ? buildMcpInfo(effectiveName, obj) : null;
+
+  const hasDetail = Boolean(
+    output ||
+      resolved.fullCommand ||
+      detailInput ||
+      fileDiff.diffLines ||
+      (mcpInfo !== null && mcpInfo.args.length > 0)
+  );
 
   return {
     category,
     detailInput,
+    diffLines: fileDiff.diffLines,
+    diffStats: fileDiff.diffStats,
     exitCode,
     failed,
     filePath: resolved.filePath,
     fullCommand: resolved.fullCommand,
     hasDetail,
     iconName,
+    mcpInfo,
     output,
+    readLines,
+    searchGroups,
     status,
     target: resolved.target,
     titleAttr: resolved.titleAttr,

@@ -7,7 +7,6 @@ import "./workspace-tabs.css";
 import { activateTab, activeTabId, closeTab, openTab, tabs } from "../stores/tabs-store";
 import type { Tab } from "../stores/tabs-store";
 import { MissionMergeControl } from "./mission-merge-control";
-import { RunMenu } from "./run-menu";
 
 const TabItem = (props: { tab: Tab }) => {
   const isActive = () => activeTabId() === props.tab.id;
@@ -75,7 +74,6 @@ export const WorkspaceTabs = () => (
       +
     </button>
     <div class="ml-auto flex items-center gap-1.5">
-      <RunMenu />
       <MissionMergeControl />
     </div>
   </div>

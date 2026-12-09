@@ -1,5 +1,11 @@
 import type { WorkspaceRowDto } from "@sakti-code/server";
-import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -12,13 +18,9 @@ import {
 import { WorkspaceTabs } from "../components/workspace-tabs";
 import { closeTab, openTab, resetTabs } from "../stores/tabs-store";
 
-const controlScriptMock = vi.hoisted(() => vi.fn());
-const fetchScriptsMock = vi.hoisted(() => vi.fn());
 const runMissionActionMock = vi.hoisted(() => vi.fn());
 
 vi.mock(import("~/shared/lib/server-api"), () => ({
-  controlScript: (...args: unknown[]) => controlScriptMock(...args),
-  fetchWorkspaceScripts: (...args: unknown[]) => fetchScriptsMock(...args),
   runMissionAction: (...args: unknown[]) => runMissionActionMock(...args),
 }));
 
@@ -33,7 +35,7 @@ const planRow: WorkspaceRowDto = {
   overridesProfile: false,
   pendingApproval: null,
   phase: "done",
-  reviewRound: 0,
+  verifyRound: 0,
   specSummary: null,
   name: "Plan",
   projectId: "sakti-code",
@@ -41,14 +43,12 @@ const planRow: WorkspaceRowDto = {
   worktreePath: "/tmp/sakti",
 };
 
-const getTablist = () => screen.getByRole("tablist", { name: "Workspace tabs" });
+const getTablist = () =>
+  screen.getByRole("tablist", { name: "Workspace tabs" });
 
 describe(WorkspaceTabs, () => {
   beforeEach(() => {
-    controlScriptMock.mockReset();
-    fetchScriptsMock.mockReset();
     runMissionActionMock.mockReset();
-    fetchScriptsMock.mockResolvedValue(null);
     resetTabs();
     setProjectWorkspaces("sakti-code", [planRow]);
     setActiveProjectId("sakti-code");
@@ -64,13 +64,17 @@ describe(WorkspaceTabs, () => {
 
     expect(within(tabButtons[0]).getByText("Chat")).toBeTruthy();
     expect(tabButtons[0].getAttribute("aria-selected")).toBe("true");
-    expect(within(tablist).queryByRole("button", { name: "Close Chat" })).toBeNull();
+    expect(
+      within(tablist).queryByRole("button", { name: "Close Chat" })
+    ).toBeNull();
   });
 
   it("opens a tab via the new tab button and activates it", async () => {
     render(() => <WorkspaceTabs />);
 
-    await fireEvent.click(within(getTablist()).getByRole("button", { name: "New tab" }));
+    await fireEvent.click(
+      within(getTablist()).getByRole("button", { name: "New tab" })
+    );
 
     const tablist = getTablist();
     const tabButtons = within(tablist).getAllByRole("tab");
@@ -102,7 +106,9 @@ describe(WorkspaceTabs, () => {
     flush();
     render(() => <WorkspaceTabs />);
 
-    await fireEvent.click(within(getTablist()).getByRole("button", { name: "Close session.ts" }));
+    await fireEvent.click(
+      within(getTablist()).getByRole("button", { name: "Close session.ts" })
+    );
 
     const tabButtons = within(getTablist()).getAllByRole("tab");
     expect(tabButtons).toHaveLength(1);
@@ -121,53 +127,6 @@ describe(WorkspaceTabs, () => {
     expect(within(getTablist()).getAllByRole("tab")).toHaveLength(1);
   });
 
-  it("hides the Run menu when the workspace declares no scripts", async () => {
-    render(() => <WorkspaceTabs />);
-
-    await Promise.resolve();
-    flush();
-
-    expect(screen.queryByRole("button", { name: /Run scripts/ })).toBeNull();
-  });
-
-  it("lists .agents/scripts.json entries and opens a runner tab on launch", async () => {
-    fetchScriptsMock.mockResolvedValue({
-      scripts: [
-        { command: "pnpm dev", name: "server" },
-        { command: "pnpm check", name: "check" },
-      ],
-      states: [{ script: "server", state: "idle" }],
-      workspaceId: WS,
-    });
-    controlScriptMock.mockResolvedValue({ script: "server", state: "running" });
-
-    render(() => <WorkspaceTabs />);
-
-    // refreshScripts resolves after the initial effect flush.
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Run scripts/ })).toBeTruthy();
-    });
-
-    await fireEvent.click(screen.getByRole("button", { name: /Run scripts/ }));
-
-    const menu = screen.getByRole("menu", { name: "Run scripts menu" });
-    expect(within(menu).getByText("server")).toBeTruthy();
-    expect(within(menu).getByText("check")).toBeTruthy();
-
-    await fireEvent.click(within(menu).getByRole("menuitem", { name: /server/ }));
-
-    // Launching opens the dedicated runner tab and starts the process.
-    await waitFor(() => {
-      expect(within(getTablist()).getByRole("tab", { name: "server" })).toBeTruthy();
-    });
-    expect(
-      within(getTablist()).getByRole("tab", { name: "server" }).getAttribute("aria-selected"),
-    ).toBe("true");
-    await waitFor(() => {
-      expect(controlScriptMock).toHaveBeenCalledWith(WS, "server", "start");
-    });
-  });
-
   it("shows PR-style merge split button in header when Mission is in_review and supports Mark Done / Archive", async () => {
     const missionId = "sakti-code:timeline-divider";
     const inReviewMission: WorkspaceRowDto = {
@@ -179,9 +138,9 @@ describe(WorkspaceTabs, () => {
       name: "Timeline Divider",
       overridesProfile: false,
       pendingApproval: null,
-      phase: "review",
+      phase: "verify",
       projectId: "sakti-code",
-      reviewRound: 1,
+      verifyRound: 1,
       specSummary: "Spec",
       status: "in_review",
       worktreePath: "/tmp/wt",
@@ -200,16 +159,26 @@ describe(WorkspaceTabs, () => {
 
     expect(screen.getByTestId("header-mission-merge")).toBeTruthy();
 
-    await fireEvent.click(screen.getByRole("button", { name: "More merge actions" }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: "More merge actions" })
+    );
     const markDoneItem = await screen.findByRole("menuitem", {
       name: "Mark Done",
     });
     await fireEvent.click(markDoneItem);
 
+    expect(await screen.findByTestId("mark-done-confirm-dialog")).toBeTruthy();
+    expect(runMissionActionMock).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByTestId("mark-done-confirm"));
+
     await waitFor(() => {
-      expect(runMissionActionMock).toHaveBeenCalledWith(missionId, "mark-done", {
-        mode: undefined,
-      });
+      expect(runMissionActionMock).toHaveBeenCalledWith(
+        missionId,
+        "mark-done",
+        {
+          mode: undefined,
+        }
+      );
     });
     await waitFor(() => {
       expect(screen.getByTestId("header-mission-archive")).toBeTruthy();

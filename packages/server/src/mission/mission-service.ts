@@ -58,12 +58,14 @@ export interface CreateMissionInput {
 /** `transition_mission` tool input. */
 export interface TransitionMissionInput {
   /** `done` completes an `onboarding` Mission (setup finished). */
-  readonly to: "build" | "review" | "done";
+  readonly to: "build" | "verify" | "done";
   readonly specSummary?: string | undefined;
   readonly branchName?: string | undefined;
   readonly workflow?: MissionWorkflow | undefined;
   /** Concise Markdown summary of the completed onboarding run. */
   readonly summary?: string | undefined;
+  /** Optional git commit message proposed when onboarding completes. */
+  readonly commitMessage?: string | undefined;
   /** Task DAG planned by `dag`/`max` mode build turns. */
   readonly tasks?: readonly TaskSpecInput[] | undefined;
   readonly edges?: readonly TaskEdgeInput[] | undefined;
@@ -144,7 +146,24 @@ export interface CreateMissionResult {
  * The executor the `/mcp` transport drives; implemented by `ChatHub` so the
  * transport stays free of Effect service wiring and is unit-testable.
  */
+export interface ExploreInput {
+  readonly task: string;
+  readonly cwd?: string | undefined;
+}
+
+export interface ExploreResult {
+  readonly summary: string;
+  readonly targetCwd: string;
+  readonly codedbActive: boolean;
+  readonly durationMs: number;
+}
+
 export interface MissionToolExecutor {
+  /** Called from Plan or Mission: runs a read-only explore subagent. */
+  readonly explore?: (
+    workspaceId: string,
+    input: ExploreInput,
+  ) => Effect.Effect<ExploreResult, MissionError>;
   /** Called from the project's Plan session: stages an Approve Mission gate. */
   readonly createMission: (
     planWorkspaceId: string,
@@ -171,6 +190,13 @@ export interface MissionToolExecutor {
     workspaceId: string,
     input: ManageTaskInput,
   ) => Effect.Effect<unknown, MissionError>;
+  /**
+   * Mission (Leader) → scheduler: the read-only `orchestration_status` report
+   * of this Mission's live run (or "no active orchestration run").
+   */
+  readonly orchestrationStatus: (
+    workspaceId: string,
+  ) => Effect.Effect<string, MissionError>;
   /**
    * Leader → scheduler (**Max Parallel · Contract-First**): commit the frozen
    * contracts on the Mission branch and start the parallel Work Slice DAG.

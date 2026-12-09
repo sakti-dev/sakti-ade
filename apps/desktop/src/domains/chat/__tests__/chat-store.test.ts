@@ -60,7 +60,7 @@ describe("chat store", () => {
       id: "sakti-code:mission-test",
       name: "Test mission",
       phase: "specify" as const,
-      reviewRound: 0,
+      verifyRound: 0,
       specSummary: null,
       status: "todo" as const,
     };

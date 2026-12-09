@@ -165,6 +165,7 @@ const makeExecutor = (): {
       calls.transitionMission.push(input);
       return Effect.succeed({ id: workspaceId } as WorkspaceRowDto);
     },
+    orchestrationStatus: () => Effect.succeed("no active orchestration run"),
     updateTodos: (_workspaceId, input) => {
       calls.updateTodos.push(input);
       return Effect.succeed(input.todos);
@@ -455,7 +456,7 @@ describe("McpServer.layerHttp at /mcp", () => {
       const planSession = await openSession(harness.url, PLAN_WORKSPACE);
       expect(
         await listTools(harness.url, PLAN_WORKSPACE, planSession)
-      ).toStrictEqual(["create_mission", "list_missions", "get_mission"]);
+      ).toStrictEqual(["create_mission", "list_missions", "get_mission", "explore"]);
 
       const proposed = await callTool(harness.url, {
         args: { goal: "Ship the http server", name: "Http server" },
@@ -479,6 +480,8 @@ describe("McpServer.layerHttp at /mcp", () => {
         "launch_workers",
         "message_worker",
         "manage_task",
+        "orchestration_status",
+        "explore",
       ]);
 
       // The Contract Freeze hand-off round-trips through `McpServer` with the
@@ -670,7 +673,7 @@ describe("McpServer.layerHttp at /mcp", () => {
       expect(legacy.status).toBe(200);
       expect(
         (legacy.frames[0]?.result?.tools ?? []).map((tool) => tool.name)
-      ).toStrictEqual(["create_mission", "list_missions", "get_mission"]);
+      ).toStrictEqual(["create_mission", "list_missions", "get_mission", "explore"]);
 
       const discover = await post(
         harness.url,
@@ -719,6 +722,7 @@ describe("/mcp through the runtime", () => {
         "create_mission",
         "list_missions",
         "get_mission",
+        "explore",
       ]);
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
@@ -742,6 +746,7 @@ describe("exposure strategies over /mcp", () => {
         "create_mission",
         "list_missions",
         "get_mission",
+        "explore",
         "tool_search",
       ]);
 
@@ -767,6 +772,7 @@ describe("exposure strategies over /mcp", () => {
       expect(result.mode).toBe("deferred");
       expect(result.tools.map((tool) => tool.name)).toStrictEqual([
         "create_mission",
+        "explore",
         "get_mission",
         "list_missions",
       ]);
@@ -780,6 +786,7 @@ describe("exposure strategies over /mcp", () => {
         "create_mission",
         "list_missions",
         "get_mission",
+        "explore",
         "tool_search",
       ]);
       const proposed = await callTool(harness.url, {
@@ -817,6 +824,7 @@ describe("exposure strategies over /mcp", () => {
         "create_mission",
         "list_missions",
         "get_mission",
+        "explore",
         "tool_search",
         "tool_call",
       ]);
@@ -840,6 +848,7 @@ describe("exposure strategies over /mcp", () => {
       expect(result.mode).toBe("deferred-proxy");
       expect(result.tools.map((tool) => tool.name)).toStrictEqual([
         "create_mission",
+        "explore",
         "get_mission",
         "list_missions",
       ]);
@@ -896,6 +905,8 @@ describe("exposure strategies over /mcp", () => {
         "launch_workers",
         "message_worker",
         "manage_task",
+        "orchestration_status",
+        "explore",
       ]);
       // `tool_search` is registered but hidden, so naming it is refused.
       const hidden = await callTool(harness.url, {

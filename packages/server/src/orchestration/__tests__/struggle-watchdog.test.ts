@@ -85,6 +85,7 @@ describe("StruggleWatchdog defaults", () => {
       cooldownMs: 90_000,
       consecutiveCommandFailures: 3,
       inactivityMs: 90_000,
+      longRunningToolMs: 600_000,
       outOfScopeEdits: 2,
       sameFileEditStreak: 5,
     });
@@ -257,6 +258,66 @@ describe("StruggleWatchdog inactivity", () => {
 
     advance(1);
     expect(watchdog.checkInactivity(ATTEMPT_ID)?.reason).toBe("inactivity");
+  });
+
+  it("treats a pending command as activity, not silence", () => {
+    const { watchdog, advance } = makeWatchdog();
+    register(watchdog);
+
+    // A long build: the shell call goes pending and produces no output.
+    expect(
+      watchdog.recordToolEvent(ATTEMPT_ID, {
+        status: "pending",
+        toolCallId: "tool-cargo",
+        toolKind: "execute",
+        toolName: "bash",
+      }),
+    ).toBeNull();
+    advance(150_000);
+    expect(watchdog.checkInactivity(ATTEMPT_ID)).toBeNull();
+
+    // Repeated pending updates for the same tool call do not stack.
+    watchdog.recordToolEvent(ATTEMPT_ID, {
+      status: "pending",
+      toolCallId: "tool-cargo",
+      toolKind: "execute",
+      toolName: "bash",
+    });
+    advance(80_000);
+    expect(watchdog.checkInactivity(ATTEMPT_ID)).toBeNull();
+
+    // Once the command settles, the ordinary idle clock runs again.
+    expect(
+      watchdog.recordToolEvent(ATTEMPT_ID, {
+        status: "completed",
+        toolCallId: "tool-cargo",
+        toolKind: "execute",
+        toolName: "bash",
+      }),
+    ).toBeNull();
+    advance(89_999);
+    expect(watchdog.checkInactivity(ATTEMPT_ID)).toBeNull();
+    advance(1);
+    expect(watchdog.checkInactivity(ATTEMPT_ID)?.reason).toBe("inactivity");
+  });
+
+  it("alerts when a pending command outruns the long-running limit", () => {
+    const { watchdog, advance } = makeWatchdog();
+    register(watchdog);
+
+    watchdog.recordToolEvent(ATTEMPT_ID, {
+      status: "pending",
+      toolCallId: "tool-hang",
+      toolKind: "execute",
+      toolName: "bash",
+    });
+    advance(DEFAULT_WATCHDOG_THRESHOLDS.longRunningToolMs - 1);
+    expect(watchdog.checkInactivity(ATTEMPT_ID)).toBeNull();
+
+    advance(1);
+    const alert = watchdog.checkInactivity(ATTEMPT_ID);
+    expect(alert?.reason).toBe("inactivity");
+    expect(alert?.summary).toContain("running");
   });
 });
 

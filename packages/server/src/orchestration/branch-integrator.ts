@@ -174,6 +174,102 @@ export const commitMissionContractChanges = (
   return { commitSha: committedHead.stdout.trim(), committed: true, ok: true };
 };
 
+/** Commit message used when the Mission's spec dir is still untracked. */
+const MISSION_SPEC_COMMIT_MESSAGE = "chore: commit mission spec files";
+
+export interface CommitMissionSpecFilesInput {
+  readonly missionWorktreePath: string;
+  readonly missionBranch: string;
+  readonly missionSlug: string;
+}
+
+export type CommitMissionSpecFilesResult =
+  | {
+      readonly ok: true;
+      /** `HEAD` of the Mission branch after the commit, dirty or not. */
+      readonly commitSha: string;
+      /** False when there were no spec files to commit. */
+      readonly committed: boolean;
+    }
+  | { readonly ok: false; readonly message: string };
+
+/**
+ * Commits the Mission's spec dir (`.agents/missions/<slug>/`) to the Mission
+ * branch so worker worktrees cut afterwards inherit the spec. Specify leaves
+ * those files untracked in the Mission worktree, so without this commit every
+ * worker starts spec-less and goes hunting for the spec in other worktrees.
+ *
+ * Only the Mission's own spec dir is staged (`git add -A -f -- <dir>`): the
+ * force flag overrides repos that gitignore `.agents/`, and unrelated dirty
+ * files are left alone. A Mission without spec files is a clean no-op.
+ */
+export const commitMissionSpecFiles = (
+  input: CommitMissionSpecFilesInput,
+): CommitMissionSpecFilesResult => {
+  if (!isGitRepositoryWithHead(input.missionWorktreePath)) {
+    return {
+      message: `${input.missionWorktreePath} is not a git repository with commits`,
+      ok: false,
+    };
+  }
+  const onMissionBranch = checkoutMissionBranch(input.missionWorktreePath, input.missionBranch);
+  if (!onMissionBranch.ok) {
+    return {
+      message: onMissionBranch.message ?? `cannot check out ${input.missionBranch}`,
+      ok: false,
+    };
+  }
+  const unmerged = listUnmergedPaths(input.missionWorktreePath);
+  if (unmerged.length > 0) {
+    return {
+      message: `unresolved merge conflicts on ${input.missionBranch}: ${unmerged.join(", ")}`,
+      ok: false,
+    };
+  }
+  const head = runGit(input.missionWorktreePath, ["rev-parse", "HEAD"]);
+  if (!head.ok) {
+    return { message: head.stderr, ok: false };
+  }
+  const currentSha = head.stdout.trim();
+
+  const specDirRelative = `.agents/missions/${input.missionSlug}`;
+  if (!pathExists(path.join(input.missionWorktreePath, ...specDirRelative.split("/")))) {
+    return { commitSha: currentSha, committed: false, ok: true };
+  }
+
+  const staged = runGit(input.missionWorktreePath, ["add", "-A", "-f", "--", specDirRelative]);
+  if (!staged.ok) {
+    return { message: staged.stderr, ok: false };
+  }
+  const stagedFiles = runGit(input.missionWorktreePath, [
+    "diff",
+    "--cached",
+    "--name-only",
+    "--",
+    specDirRelative,
+  ]);
+  if (!stagedFiles.ok) {
+    return { message: stagedFiles.stderr, ok: false };
+  }
+  if (stagedFiles.stdout.trim().length === 0) {
+    return { commitSha: currentSha, committed: false, ok: true };
+  }
+
+  const committed = runGit(input.missionWorktreePath, [
+    "commit",
+    "-m",
+    MISSION_SPEC_COMMIT_MESSAGE,
+  ]);
+  if (!committed.ok) {
+    return { message: committed.stderr, ok: false };
+  }
+  const committedHead = runGit(input.missionWorktreePath, ["rev-parse", "HEAD"]);
+  if (!committedHead.ok) {
+    return { message: committedHead.stderr, ok: false };
+  }
+  return { commitSha: committedHead.stdout.trim(), committed: true, ok: true };
+};
+
 export interface AllocateWorkerWorktreeInput {
   readonly projectRoot: string;
   readonly missionBranch: string;

@@ -13,17 +13,17 @@ export interface SequentialOrchestrationInput {
   readonly specSummary: string | null;
   readonly phase: MissionPhase;
   readonly status: "todo" | "in_progress" | "in_review" | "done" | "archived";
-  readonly reviewRound: number;
+  readonly verifyRound: number;
   readonly approval: MissionApprovalDto | null;
 }
 
 const PHASE_TO_GRAPH_PHASE: Record<MissionPhase, MissionOrchestrationSnapshotDto["phase"]> = {
   build: "workers",
   done: "done",
-  // Onboarding never runs the specify -> build -> review -> merge pipeline;
+  // Onboarding never runs the specify -> build -> verify -> merge pipeline;
   // the desktop hides the DAG for `workflow === "onboarding"`.
   onboarding: "specify",
-  review: "verify",
+  verify: "verify",
   specify: "specify",
 };
 
@@ -31,7 +31,7 @@ const WORKER_STATUS_BY_PHASE: Record<MissionPhase, OrchestratorNodeStatus> = {
   build: "active",
   done: "done",
   onboarding: "waiting",
-  review: "done",
+  verify: "done",
   specify: "waiting",
 };
 
@@ -39,7 +39,7 @@ const VERIFY_STATUS_BY_PHASE: Record<MissionPhase, OrchestratorNodeStatus> = {
   build: "waiting",
   done: "done",
   onboarding: "waiting",
-  review: "active",
+  verify: "active",
   specify: "waiting",
 };
 
@@ -103,9 +103,9 @@ export const buildSequentialOrchestrationSnapshot = (
       },
       {
         branch: input.branch,
-        detail: input.reviewRound > 0 ? `Review round ${input.reviewRound}` : null,
+        detail: input.verifyRound > 0 ? `Adversarial Review round ${input.verifyRound}` : null,
         id: "verify",
-        missionStep: "review",
+        missionStep: "verify",
         role: "verify",
         status: verifyStatus,
         subtitle: input.status === "in_review" ? "Ready for Merge" : "Adversarial Review",

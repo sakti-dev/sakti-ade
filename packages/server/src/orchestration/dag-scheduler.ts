@@ -34,6 +34,7 @@ import type {
 import { runGit } from "../worktree/git.ts";
 import {
   allocateWorkerWorktree,
+  commitMissionSpecFiles,
   integrateWorkerAttempt,
   removeWorkerWorktree,
 } from "./branch-integrator.ts";
@@ -110,7 +111,7 @@ const SLOT_HOLDING_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][
 ];
 
 /** Run statuses the scheduler may still drive work for. */
-const SCHEDULABLE_RUN_STATUSES: readonly OrchestrationRunStatus[] = [
+export const SCHEDULABLE_RUN_STATUSES: readonly OrchestrationRunStatus[] = [
   "running",
   "paused",
   "integrating",
@@ -163,7 +164,7 @@ export interface DagSchedulerCallbacks {
   /** Drops the worker's harness session once its attempt is finished. */
   readonly releaseWorkerWorkspace: (workerWorkspaceId: string) => Effect.Effect<void>;
   /** Marks the Mission ready for Adversarial Review once the DAG is done. */
-  readonly requestReview: (missionWorkspaceId: string) => Effect.Effect<void>;
+  readonly requestVerify: (missionWorkspaceId: string) => Effect.Effect<void>;
   /** Starts (or restarts) one worker ACP turn in its worktree. */
   readonly startWorkerTurn: (
     workerWorkspaceId: string,
@@ -231,9 +232,9 @@ const PHASE_TO_GRAPH_PHASE: Record<
 > = {
   build: "workers",
   done: "done",
-  // Onboarding never runs the specify → build → review pipeline.
+  // Onboarding never runs the specify → build → verify pipeline.
   onboarding: "specify",
-  review: "verify",
+  verify: "verify",
   specify: "specify",
 };
 
@@ -360,7 +361,7 @@ export const buildDbOrchestrationSnapshot = (
       health,
       id: task.id,
       ...(alert === undefined ? {} : { lastAlert: alert }),
-      missionStep: task.role === VERIFY_ROLE ? "review" : "build",
+      missionStep: task.role === VERIFY_ROLE ? "verify" : "build",
       role: TASK_NODE_ROLE[task.role],
       status: TASK_NODE_STATUS[task.status],
       subtitle: attemptSubtitle({
@@ -594,7 +595,9 @@ export const buildLeaderEscalationPrompt = (input: {
 - Attempts: ${input.attempts}
 - Last error: ${input.detail}
 
-The circuit breaker parked this task, so the DAG cannot finish on its own. Choose one:
+No worker is running for this task — the circuit breaker parked it, so the DAG cannot finish on its own. You are the orchestration Leader: decide, do not implement. Never code the task yourself in the Mission worktree — re-arm a worker instead. Before deciding, call \`orchestration_status\` to see the live task and attempt states.
+
+Choose one:
 - \`manage_task({ taskId: "${input.taskId}", action: "retry" })\` to re-run it once the approach or spec changed.
 - \`manage_task({ taskId: "${input.taskId}", action: "split", subtasks: [...] })\` to replace it with smaller tasks.
 - \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` when the work is no longer needed.`;
@@ -611,6 +614,8 @@ export const buildLeaderQuestionPrompt = (input: {
 - Task: \`${input.taskTitle}\` (\`${input.taskId}\`)
 
 ${input.message.trim()}
+
+The worker is parked waiting for your reply — it is not running and holds no concurrency slot. You are the orchestration Leader: decide, do not implement; never code the task yourself in the Mission worktree. Before replying, call \`orchestration_status\` to see the live task and attempt states.
 
 Reply with \`message_worker({ taskId: "${input.taskId}", mode: "reply", message: "..." })\` to resume the worker, or \`mode: "steer"\` to redirect it.`;
 
@@ -630,21 +635,89 @@ export const buildInterventionBriefPrompt = (input: {
   readonly taskId: string;
   readonly taskKey: string;
   readonly taskTitle: string;
+  /** Attempt status at wake time; `running` means the worker is still live. */
+  readonly workerStatus: string;
   readonly workerWorkspaceId: string;
-}): string => `# Intervention brief for task \`${input.taskKey}\`
+}): string => {
+  const workerLive = input.workerStatus === "running";
+  const statusLine = workerLive
+    ? `- Worker status: \`running\` — worker \`${input.workerWorkspaceId}\` is STILL live in its own worktree right now.`
+    : "- No worker is running for this task (attempt already settled).";
+  const ownershipLine = workerLive
+    ? "Do NOT implement the task yourself and do NOT edit its files in the Mission worktree — the running worker owns the code, and uncommitted Mission-worktree edits conflict with its merge."
+    : "Do NOT implement the task yourself in the Mission worktree — re-arm a worker instead.";
+  const steerLine = workerLive
+    ? `- \`message_worker({ taskId: "${input.taskId}", message: "...", mode: "steer" })\` to push a correction into the running turn; the watchdog then gets a fresh budget.`
+    : "";
+  const actionLines = [
+    steerLine,
+    `- \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` to drop the attempt, or \`action: "retry"\` to start it over.`,
+  ]
+    .filter((line) => line.length > 0)
+    .join("\n");
+  return `# Intervention brief for task \`${input.taskKey}\`
 
 The struggle watchdog flagged worker \`${input.workerWorkspaceId}\` on task \`${input.taskTitle}\` (\`${input.taskId}\`).
 
 - Reason: \`${input.reason}\`
+${statusLine}
 - ${input.summary}
 - Recent errors:
 ${renderEntryList(input.recentErrors, "none recorded")}
 - Out-of-scope edits:
 ${renderEntryList(input.outOfScopePaths, "none recorded")}
 
-Redirect the live attempt instead of restarting it:
-- \`message_worker({ taskId: "${input.taskId}", message: "...", mode: "steer" })\` to push a correction into the running turn; the watchdog then gets a fresh budget.
-- \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` to drop the attempt, or \`action: "retry"\` to start it over.`;
+Before doing anything, call \`orchestration_status\` to see the live worker and task states. ${ownershipLine}
+
+Redirect the attempt instead of restarting it:
+${actionLines}`;
+};
+
+/**
+ * The `orchestration_status` report: the Leader's read-only eyes on its own
+ * run — every task's live status, the newest attempt per task (liveness and
+ * worker id), and the latest run messages. Null means no run exists.
+ */
+export const buildOrchestrationStatusReport = (
+  snapshot: OrchestrationRunSnapshot | null,
+): string => {
+  if (snapshot === null) {
+    return "no active orchestration run";
+  }
+  const latestAttempt = new Map<string, OrchestrationAttemptRow>();
+  for (const attempt of snapshot.attempts) {
+    const known = latestAttempt.get(attempt.taskId);
+    if (known === undefined || attempt.attemptNumber > known.attemptNumber) {
+      latestAttempt.set(attempt.taskId, attempt);
+    }
+  }
+  const taskLines: string[] = [];
+  for (const task of snapshot.tasks) {
+    taskLines.push(
+      `- \`${task.key}\` (${task.title}): status=${task.status}, failures=${task.failureCount}/${task.maxRetries}`,
+    );
+    const attempt = latestAttempt.get(task.id);
+    if (attempt !== undefined) {
+      const workerLine =
+        attempt.status === "running"
+          ? `  worker \`${attempt.workerWorkspaceId}\` attempt ${attempt.attemptNumber}: RUNNING right now`
+          : `  worker \`${attempt.workerWorkspaceId}\` attempt ${attempt.attemptNumber}: ${attempt.status}`;
+      taskLines.push(workerLine);
+      if (attempt.lastError !== null && attempt.lastError.length > 0) {
+        taskLines.push(`  last error: ${attempt.lastError}`);
+      }
+    }
+  }
+  const messageLines = snapshot.messages
+    .slice(-5)
+    .map((message) => `- [${message.sender}/${message.kind}] ${message.body.slice(0, 200)}`);
+  return [
+    `Run: mode=${snapshot.run.mode}, status=${snapshot.run.status}`,
+    "Tasks:",
+    ...taskLines,
+    ...(messageLines.length === 0 ? [] : ["Recent run messages:", ...messageLines]),
+  ].join("\n");
+};
 
 const matchesJsonType = (value: unknown, expected: string): boolean => {
   switch (expected) {
@@ -935,6 +1008,12 @@ export interface DagScheduler {
     readonly reason?: string | undefined;
     readonly subtasks?: readonly TaskSpecInput[] | undefined;
   }) => Effect.Effect<DagSchedulerResult, MissionError>;
+  /**
+   * Human-triggered recovery (`workspace.resume`): a run left wedged by
+   * failed/circuit-broken tasks never reschedules on its own, so every
+   * `failed` task is reset to `ready` and the scheduler runs again.
+   */
+  readonly resumeRun: (missionWorkspaceId: string) => Effect.Effect<void>;
   readonly recoverActiveRunsOnStartup: () => Effect.Effect<void>;
   /** Feeds one normalized ACP tool event of a live worker into the watchdog. */
   readonly handleWatchdogToolEvent: (
@@ -1025,6 +1104,13 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       }
       const task = requireTask(attempt.taskId);
       const run = requireRun(task.runId);
+      console.log("[dag-scheduler] watchdog.alert", {
+        attemptId: attempt.id,
+        reason: alert.reason,
+        summary: alert.summary,
+        taskId: task.id,
+        workerWorkspaceId: alert.workerWorkspaceId,
+      });
       store.recordMessage({
         attemptId: attempt.id,
         body: alert.snapshotAlert,
@@ -1051,6 +1137,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           taskId: task.id,
           taskKey: task.key,
           taskTitle: task.title,
+          workerStatus: attempt.status,
           workerWorkspaceId: alert.workerWorkspaceId,
         }),
       );
@@ -1139,6 +1226,25 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       const context = yield* callbacks.missionContext(input.missionId);
       if (context === null) {
         return yield* missionError("unknown_mission", `unknown mission: ${input.missionId}`);
+      }
+      // Workers inherit the Mission spec through the branch: specify leaves
+      // the spec files untracked in the Mission worktree, so commit them
+      // before the first worker worktree is cut. A branch that cannot take
+      // the commit fails the run start, which reopens the Approve to Build
+      // gate instead of spawning spec-less workers.
+      const specCommit = commitMissionSpecFiles({
+        missionBranch: context.missionBranch,
+        missionSlug: missionSlugFromId(input.missionId),
+        missionWorktreePath: context.missionWorktreePath,
+      });
+      if (!specCommit.ok) {
+        return yield* missionError("contract_commit_failed", specCommit.message);
+      }
+      if (specCommit.committed) {
+        console.log("[dag-scheduler] spec.commit", {
+          commitSha: specCommit.commitSha,
+          missionWorkspaceId: input.missionId,
+        });
       }
       const augmentation: MaxGraphAugmentation =
         input.mode === "max"
@@ -1280,7 +1386,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       if (allNonVerifyTasksCompleted(run.id)) {
         setRunStatus(run.id, "completed");
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
-        yield* callbacks.requestReview(run.missionWorkspaceId);
+        yield* callbacks.requestVerify(run.missionWorkspaceId);
         return {
           detail: "every task merged; Mission handed to Adversarial Review",
           taskId: task.id,
@@ -1512,6 +1618,11 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         // A steer grants the attempt a fresh struggle budget, then the steer is
         // pushed straight into the live turn instead of queueing behind it.
         watchdog.resetOnSteer(attempt.id);
+        console.log("[dag-scheduler] worker.steer", {
+          attemptId: attempt.id,
+          taskId: task.id,
+          workerWorkspaceId: attempt.workerWorkspaceId,
+        });
         store.recordMessage({
           attemptId: attempt.id,
           body: input.message,
@@ -1654,14 +1765,30 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
             .set({ liveness: "unverifiable" })
             .where(eq(orchestrationAttempts.id, attempt.id))
             .run();
-          if (outcome.circuitBroken) {
-            yield* escalateToLeader({
-              detail: outcome.attempt.lastError ?? "worker lost on restart",
-              failedStage: "execution",
-              run,
-              task: outcome.task,
-            });
+          // A restart is not a verdict on the work, but nothing may respawn
+          // on its own: park the task for the human (Retry failed / Resume
+          // All) instead of auto-retrying, and record the wedge in the run
+          // history so the Leader reads it on its next turn.
+          if (!outcome.circuitBroken) {
+            db.update(orchestrationTasks)
+              .set({ status: "failed", updatedAt: nowIso() })
+              .where(eq(orchestrationTasks.id, outcome.task.id))
+              .run();
           }
+          store.recordMessage({
+            attemptId: attempt.id,
+            body: `task \`${outcome.task.key}\` parked: server restarted while this worker was running — resume the run to retry with a fresh worker`,
+            generation: run.consumerGeneration,
+            kind: "progress",
+            runId: run.id,
+            sender: "leader",
+            taskId: outcome.task.id,
+          });
+          console.log("[dag-scheduler] startup.task_wedged", {
+            circuitBroken: outcome.circuitBroken,
+            missionWorkspaceId: run.missionWorkspaceId,
+            taskKey: outcome.task.key,
+          });
         }
         // Re-register surviving worker workspaces so `endTurn` still detects
         // a worker turn that settles without completing its task.
@@ -1675,7 +1802,8 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           workerWorkspaces.add(attempt.workerWorkspaceId);
         }
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
-        yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+        // No auto-scheduling here: a restart parks the run for the human.
+        // Resume All / Retry failed schedules again via `resumeRun`.
       }
     });
   };
@@ -2025,6 +2153,64 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       .where(eq(orchestrationTasks.id, task.id))
       .run();
   };
+
+  /**
+   * `workspace.resume` recovery for a wedged run: after a crash or the circuit
+   * breaker, `failed` tasks stay failed forever and downstream tasks stay
+   * `pending`, so an explicit human resume resets them and re-schedules. Live
+   * attempts, parked, and completed tasks are left untouched.
+   */
+  const resumeRun = (missionWorkspaceId: string): Effect.Effect<void> =>
+    Effect.gen(function* resumeRun() {
+      const run = db
+        .select()
+        .from(orchestrationRuns)
+        .where(eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId))
+        .orderBy(desc(orchestrationRuns.createdAt))
+        .get();
+      if (run === undefined || !SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
+        return;
+      }
+      // Runs started before spec files were committed on approve may still
+      // carry them untracked in the Mission worktree: land them on the branch
+      // best-effort so the re-cut worker worktrees inherit the spec.
+      const context = yield* callbacks.missionContext(missionWorkspaceId);
+      if (context !== null) {
+        const specCommit = commitMissionSpecFiles({
+          missionBranch: context.missionBranch,
+          missionSlug: missionSlugFromId(missionWorkspaceId),
+          missionWorktreePath: context.missionWorktreePath,
+        });
+        if (specCommit.ok && specCommit.committed) {
+          console.log("[dag-scheduler] spec.commit", {
+            commitSha: specCommit.commitSha,
+            missionWorkspaceId,
+          });
+        } else if (!specCommit.ok) {
+          console.log("[dag-scheduler] spec.commit.failed", {
+            message: specCommit.message,
+            missionWorkspaceId,
+          });
+        }
+      }
+      const failed = db
+        .select()
+        .from(orchestrationTasks)
+        .where(
+          and(eq(orchestrationTasks.runId, run.id), eq(orchestrationTasks.status, "failed")),
+        )
+        .all();
+      for (const task of failed) {
+        retryTask(task);
+      }
+      console.log("[dag-scheduler] run.resume", {
+        missionWorkspaceId,
+        resetTasks: failed.map((task) => task.key),
+        runId: run.id,
+      });
+      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      yield* callbacks.broadcastOrchestration(missionWorkspaceId);
+    });
 
   /** Replaces one task with validated subtasks, re-pointing its edges. */
   const splitTask = (input: {
@@ -2456,6 +2642,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   return {
     handleCompleteTask,
     handleManageTask,
+  resumeRun,
     handleMessageLeader,
     handleMessageWorker,
     handleWatchdogOutput,

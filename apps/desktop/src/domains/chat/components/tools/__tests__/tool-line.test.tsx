@@ -2,6 +2,12 @@ import { fireEvent, render } from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { describe, expect, it } from "vitest";
 
+import {
+  connectChatRuntime,
+  resetChat,
+} from "~/domains/chat/stores/chat-store";
+import type { WsClient } from "~/shared/lib/ws-client";
+
 import type { ToolCallPart } from "../shared";
 import { ToolLine } from "../tool-line";
 
@@ -98,5 +104,157 @@ describe("ToolLine (Orca tool call port)", () => {
       .textContent;
     expect(legacyText).not.toContain("Used other");
     expect(legacyText).toContain("Tool call");
+  });
+
+  it("renders diff stats + unified diff body for edit tools and line numbers for read tools", async () => {
+    const editPart: ToolCallPart = {
+      input: {
+        filePath: "src/app.ts",
+        new_string: "const a = 2;\nconst b = 3;",
+        old_string: "const a = 1;",
+      },
+      status: "done",
+      toolCallId: "e-diff",
+      toolName: "edit",
+      type: "tool_call",
+    };
+    const editRender = render(() => <ToolLine part={editPart} />);
+    const stats = editRender.getByTestId("tool-diff-stats");
+    expect(stats.textContent).toContain("+2");
+    expect(stats.textContent).toContain("-1");
+    await fireEvent.click(editRender.getByRole("button"));
+    await flush();
+    expect(editRender.getByTestId("tool-diff-body").textContent).toContain(
+      "Open diff"
+    );
+
+    const readPart: ToolCallPart = {
+      input: { StartLine: 10, filePath: "src/app.ts" },
+      result: "const x = 1;\nconst y = 2;",
+      status: "done",
+      toolCallId: "r-lines",
+      toolName: "read",
+      type: "tool_call",
+    };
+    const readRender = render(() => <ToolLine part={readPart} />);
+    await fireEvent.click(readRender.getByRole("button"));
+    await flush();
+    const readBody = readRender.getByTestId("tool-read-body");
+    expect(readBody.textContent).toContain("10");
+    expect(readBody.textContent).toContain("const x = 1;");
+  });
+
+  it("classifies codedb as search and renders external MCP server pills", async () => {
+    const codedbPart: ToolCallPart = {
+      input: { name: "PermissionSelector" },
+      result: "apps/desktop/src/chat-view.tsx:10:const PermissionSelector",
+      status: "done",
+      toolCallId: "cdb-1",
+      toolName: "mcp__codedb__codedb_explain",
+      type: "tool_call",
+    };
+    const codedbRender = render(() => <ToolLine part={codedbPart} />);
+    expect(codedbRender.container.textContent).toContain("Explained");
+    expect(codedbRender.container.textContent).toContain("PermissionSelector");
+    expect(codedbRender.queryByTestId("tool-mcp-server")).toBeNull();
+
+    const extMcpPart: ToolCallPart = {
+      input: { query: "is:open" },
+      result: "#142 Fix newline",
+      status: "done",
+      toolCallId: "mcp-gh",
+      toolName: "mcp__github__search_issues",
+      type: "tool_call",
+    };
+    const mcpRender = render(() => <ToolLine part={extMcpPart} />);
+    expect(mcpRender.getByTestId("tool-mcp-server").textContent).toBe("github");
+    await fireEvent.click(mcpRender.getByRole("button"));
+    await flush();
+    expect(mcpRender.getByTestId("tool-mcp-body").textContent).toContain(
+      "External MCP · github"
+    );
+  });
+
+  it("streams live explore subagent parts in compact mode and auto-collapses when done", async () => {
+    resetChat();
+    let emitEvent: ((event: unknown) => void) | undefined;
+    const mockWs: WsClient = {
+      connect: () => {},
+      disconnect: () => {},
+      getLastSeq: () => 0,
+      getState: () => "connected",
+      onEvent: (cb) => {
+        emitEvent = cb as (event: unknown) => void;
+        return () => {};
+      },
+      onStateChange: () => () => {},
+      send: () => true,
+      setLastSeq: () => {},
+      subscribe: () => true,
+    };
+    connectChatRuntime(mockWs, "http://127.0.0.1:4000", "tok");
+
+    const runningPart: ToolCallPart = {
+      input: { cwd: "/tmp/t3code", task: "Inspect V2ItemInspector" },
+      status: "running",
+      toolCallId: "exp-1",
+      toolName: "mcp__sakti__explore",
+      type: "tool_call",
+    };
+    const { getByTestId, queryByTestId } = render(() => (
+      <ToolLine part={runningPart} />
+    ));
+
+    expect(getByTestId("explore-subagent-card").textContent).toContain(
+      "Exploring"
+    );
+    expect(getByTestId("explore-cwd-pill").textContent).toBe("/tmp/t3code");
+    expect(getByTestId("explore-subagent-body")).toBeTruthy();
+
+    emitEvent?.({
+      blockId: "exp-1:tc",
+      codedbActive: true,
+      exploreId: "e-1",
+      harnessLabel: "Mistral Vibe",
+      modelLabel: "DeepSeek 4.1",
+      payload: {
+        kind: "tool_call",
+        rawInput: { name: "V2ItemInspector" },
+        status: "completed",
+        toolCallId: "sub-tc-1",
+        toolName: "mcp__codedb__codedb_explain",
+      },
+      settled: true,
+      status: "running",
+      targetCwd: "/tmp/t3code",
+      task: "Inspect V2ItemInspector",
+      toolCallId: "exp-1",
+      type: "explore.update",
+      workspaceId: "sakti-code:plan",
+    });
+    await flush();
+
+    expect(getByTestId("explore-codedb-pill").textContent).toBe("codedb");
+    expect(getByTestId("explore-subagent-body").textContent).toContain(
+      "Explained"
+    );
+
+    const donePart: ToolCallPart = {
+      input: { cwd: "/tmp/t3code", task: "Inspect V2ItemInspector" },
+      result: JSON.stringify({
+        codedbActive: true,
+        durationMs: 1200,
+        summary: "Found V2ItemInspector in apps/web/src/components/chat.",
+        targetCwd: "/tmp/t3code",
+      }),
+      status: "done",
+      toolCallId: "exp-2",
+      toolName: "mcp__sakti__explore",
+      type: "tool_call",
+    };
+    const doneRender = render(() => <ToolLine part={donePart} />);
+    expect(doneRender.container.textContent).toContain("Explored");
+    expect(doneRender.queryByTestId("explore-subagent-body")).toBeNull();
+    expect(queryByTestId("explore-subagent-body")).toBeTruthy();
   });
 });
