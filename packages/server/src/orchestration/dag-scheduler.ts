@@ -161,6 +161,16 @@ const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][]
 const RETRYABLE_TASK_STATUSES = new Set<OrchestrationTaskStatus>(["failed"]);
 
 /**
+ * Task statuses that end a run's work: nothing can ever launch for them again.
+ * `integrating` is deliberately absent — a task mid-merge is still working.
+ */
+const TERMINAL_TASK_STATUSES = new Set<OrchestrationTaskStatus>([
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+/**
  * The Leader brief a reap produces when the resecheduled task could not start:
  * the task is `ready` with no worker, which is the silent stall the reap exists
  * to prevent, so the Leader has to be told what died and what remains.
@@ -2198,6 +2208,7 @@ export const createDagScheduler = (
           run,
           task: outcome.task,
         });
+        settleRunAfterTerminalPass(run.id);
         return;
       }
 
@@ -2209,6 +2220,7 @@ export const createDagScheduler = (
       yield* scheduleReadyTasks(run.id).pipe(
         logSchedulerError("schedule", run.id)
       );
+      settleRunAfterTerminalPass(run.id);
     });
 
   /**
@@ -2565,6 +2577,7 @@ export const createDagScheduler = (
             task,
           });
         }
+        settleRunAfterTerminalPass(run.id);
       }
     });
 
@@ -2607,6 +2620,12 @@ export const createDagScheduler = (
                 : ` — this one cannot start until these complete: ${waiting.join(", ")}`
             }`
           );
+        }
+        // The run-status repair may have marked this run failed; a retry
+        // re-arms work, so the run is driven again and the fresh claim is not
+        // refused as unschedulable.
+        if (run.status === "failed") {
+          setRunStatus(run.id, "running");
         }
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
         yield* scheduleReadyTasks(run.id).pipe(
@@ -2664,6 +2683,10 @@ export const createDagScheduler = (
       const inserted = splitTask({ context, run, subtasks: graph.tasks, task });
       for (const workerWorkspaceId of inserted.workerWorkspaceIds) {
         yield* callbacks.cancelWorkerTurn(workerWorkspaceId);
+      }
+      if (run.status === "failed") {
+        // Split re-arms work on a failed run: drive it again.
+        setRunStatus(run.id, "running");
       }
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
       yield* scheduleReadyTasks(run.id).pipe(
@@ -2775,7 +2798,15 @@ export const createDagScheduler = (
       const runs = db
         .select()
         .from(orchestrationRuns)
-        .where(inArray(orchestrationRuns.status, [...SCHEDULABLE_RUN_STATUSES]))
+        .where(
+          inArray(orchestrationRuns.status, [
+            ...SCHEDULABLE_RUN_STATUSES,
+            // A run the status repair closed as `failed` still owes its
+            // undelivered Leader briefs: the redrive below is the only thing
+            // that replays them after a crash.
+            "failed",
+          ])
+        )
         .all();
 
       for (const run of runs) {
@@ -2938,6 +2969,7 @@ export const createDagScheduler = (
         }
         // No auto-scheduling here: a restart parks the run for the human.
         // Resume All / Retry failed schedules again via `resumeRun`.
+        settleRunAfterTerminalPass(run.id);
       }
     });
 
@@ -3081,6 +3113,7 @@ export const createDagScheduler = (
           task: outcome.task,
         });
       }
+      settleRunAfterTerminalPass(input.run.id);
     });
 
   /** Forks a claimed attempt's preparation off the scheduling pass. */
@@ -3328,6 +3361,7 @@ export const createDagScheduler = (
           run: input.run,
           task: outcome.task,
         });
+        settleRunAfterTerminalPass(input.run.id);
         return {
           detail: `merge failed; circuit broken after ${outcome.task.failureCount} attempt(s)`,
           taskId: input.task.id,
@@ -3528,10 +3562,19 @@ export const createDagScheduler = (
           .where(eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId))
           .orderBy(desc(orchestrationRuns.createdAt))
           .get();
-        if (
-          run === undefined ||
-          !SCHEDULABLE_RUN_STATUSES.includes(run.status)
-        ) {
+        if (run === undefined) {
+          return;
+        }
+        if (run.status === "failed") {
+          // A fully-failed run is terminal but revivable: Resume All flips it
+          // back to `running` before the retries reset, so the run reads as
+          // driven again instead of dead.
+          setRunStatus(run.id, "running");
+          console.log("[dag-scheduler] run.resume.revived", {
+            missionWorkspaceId,
+            runId: run.id,
+          });
+        } else if (!SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
           return;
         }
         // Runs started before spec files were committed on approve may still
@@ -3883,11 +3926,63 @@ export const createDagScheduler = (
       })
       .where(eq(orchestrationRuns.id, runId))
       .run();
-    // A terminal run has nobody left to wake: closing its briefs keeps the
-    // ledger from claiming escalations are owed forever.
-    if (!SCHEDULABLE_RUN_STATUSES.includes(status)) {
+    // A completed run has nobody left to wake: closing its briefs keeps the
+    // ledger from claiming escalations are owed forever. A `failed` run keeps
+    // its briefs — its escalation may still be queued behind a busy Leader
+    // turn, and an undelivered brief must survive the next boot.
+    if (status === "completed") {
       store.closePendingWakes(runId);
     }
+  };
+
+  /**
+   * Closes a run whose settlement pass left it nothing to drive: every task
+   * terminal with at least one `failed` makes the run itself `failed` — a
+   * `running` row would claim work is still scheduled when only Resume All can
+   * move it. All-`completed` runs stay with the existing completion path, and
+   * all-`cancelled` runs keep their status so the cancellation stays visible.
+   */
+  const settleRunAfterTerminalPass = (runId: string): void => {
+    const tasks = db
+      .select()
+      .from(orchestrationTasks)
+      .where(eq(orchestrationTasks.runId, runId))
+      .all();
+    if (tasks.length === 0) {
+      return;
+    }
+    if (tasks.some((task) => !TERMINAL_TASK_STATUSES.has(task.status))) {
+      return;
+    }
+    const failedTasks = tasks.filter((task) => task.status === "failed");
+    const [firstFailed] = failedTasks;
+    if (firstFailed === undefined) {
+      return;
+    }
+    const run = db
+      .select()
+      .from(orchestrationRuns)
+      .where(eq(orchestrationRuns.id, runId))
+      .get();
+    if (run === undefined || !SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
+      return;
+    }
+    setRunStatus(run.id, "failed");
+    store.recordMessage({
+      attemptId: null,
+      body: `run failed: every task settled, ${failedTasks.length} failed (${failedTasks
+        .map((task) => `\`${task.key}\``)
+        .join(", ")}) — Resume All revives the run`,
+      generation: run.consumerGeneration,
+      kind: "progress",
+      runId: run.id,
+      sender: "watchdog",
+      taskId: firstFailed.id,
+    });
+    console.log("[dag-scheduler] run.failed_terminal", {
+      failedTasks: failedTasks.map((task) => task.key),
+      runId: run.id,
+    });
   };
 
   const setTaskStatus = (

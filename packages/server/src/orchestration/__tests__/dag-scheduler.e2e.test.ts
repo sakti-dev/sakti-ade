@@ -4318,3 +4318,145 @@ describe("DagScheduler parked revival and scheduling hygiene", () => {
     }
   });
 });
+
+describe("DagScheduler run status repair", () => {
+  it("ends a run failed when its only task exhausts its retries", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-run-failed-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            {
+              description: "Create alpha.ts",
+              key: "a",
+              maxRetries: 1,
+              title: "Alpha",
+            },
+          ],
+        })
+      );
+
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(
+          workerWorkspaceIdOf(sandbox, "a")
+        )
+      );
+
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(sandbox.snapshot()?.run.status).toBe("failed");
+      // The verdict is durable run history, not only a console line.
+      const verdicts = (sandbox.snapshot()?.messages ?? []).filter((message) =>
+        message.body.startsWith("run failed")
+      );
+      expect(verdicts).toHaveLength(1);
+      expect(verdicts[0]?.body).toContain("`a`");
+      expect(verdicts[0]?.body).toContain("Resume All");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("keeps a run schedulable while a failed task has a running sibling", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-run-mixed-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          maxConcurrent: 2,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            {
+              description: "Create alpha.ts",
+              key: "a",
+              maxRetries: 1,
+              title: "Alpha",
+            },
+            { description: "Create beta.ts", key: "b", title: "Beta" },
+          ],
+        })
+      );
+      expect(sandbox.calls.started).toHaveLength(2);
+
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(
+          workerWorkspaceIdOf(sandbox, "a")
+        )
+      );
+
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(taskByKey(sandbox, "b").status).toBe("running");
+      expect(sandbox.snapshot()?.run.status).toBe("running");
+      expect(
+        (sandbox.snapshot()?.messages ?? []).filter((message) =>
+          message.body.startsWith("run failed")
+        )
+      ).toHaveLength(0);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("revives a failed run on resume and relaunches the failed task", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-run-revive-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            {
+              description: "Create alpha.ts",
+              key: "a",
+              maxRetries: 1,
+              title: "Alpha",
+            },
+          ],
+        })
+      );
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(
+          workerWorkspaceIdOf(sandbox, "a")
+        )
+      );
+      expect(sandbox.snapshot()?.run.status).toBe("failed");
+
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+
+      // The run is driven again and the reset task launched with a fresh worker.
+      expect(sandbox.snapshot()?.run.status).toBe("running");
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(sandbox.calls.started).toHaveLength(2);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("ends a run failed when startup recovery parks its only task", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-run-recovery-failed-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            {
+              description: "Create alpha.ts",
+              key: "a",
+              maxRetries: 1,
+              title: "Alpha",
+            },
+          ],
+        })
+      );
+
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup());
+
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(sandbox.snapshot()?.run.status).toBe("failed");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});

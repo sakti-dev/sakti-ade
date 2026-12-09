@@ -546,6 +546,27 @@ export class OrchestrationStore {
     return row ?? null;
   }
 
+  /**
+   * The Mission's newest `failed` run, if any. The run-status repair closes a
+   * run as `failed` while its escalation brief may still be queued, and the
+   * Leader's decision ("Retry failed") is what revives the run, so a `failed`
+   * run's briefs stay deliverable.
+   */
+  getRevivableRun(missionWorkspaceId: string): OrchestrationRunRow | null {
+    const row = this.db
+      .select()
+      .from(orchestrationRuns)
+      .where(
+        and(
+          eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId),
+          eq(orchestrationRuns.status, "failed")
+        )
+      )
+      .orderBy(desc(orchestrationRuns.createdAt))
+      .get();
+    return row ?? null;
+  }
+
   /** Full DB-backed projection of one run, or null when it does not exist. */
   getRunSnapshot(runId: string): OrchestrationRunSnapshot | null {
     const run = this.db

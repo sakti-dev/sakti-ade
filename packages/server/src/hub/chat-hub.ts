@@ -4522,8 +4522,9 @@ export class ChatHub extends Context.Service<
         /**
          * Delivers the next Leader wake brief that arrived while the Leader
          * already had an active turn, plus any durable brief still `pending`.
-         * Only a schedulable run still needs its briefs: a finished run makes
-         * every queued brief stale.
+         * A `failed` run still owes its briefs: its escalation asks for the
+         * decision that revives the run. Only a `completed` or `cancelled`
+         * run makes every queued brief stale.
          *
          * The drain runs on every turn end — including `error`, `cancelled` and
          * `interrupted` turns — because a crashed harness is exactly the state
@@ -4534,7 +4535,9 @@ export class ChatHub extends Context.Service<
           workspaceId: string
         ): Effect.Effect<void> =>
           Effect.gen(function* deliverQueuedLeaderWake() {
-            const run = orchestrationStore.getActiveRun(workspaceId);
+            const run =
+              orchestrationStore.getActiveRun(workspaceId) ??
+              orchestrationStore.getRevivableRun(workspaceId);
             if (run === null) {
               leaderWakeQueue.clear(workspaceId);
               return;
