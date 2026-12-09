@@ -3814,11 +3814,18 @@ export const createDagScheduler = (
         if (parked) {
           const question = store
             .getRunSnapshot(run.id)
-            ?.messages.findLast(
-              (message) =>
-                message.attemptId === attempt.id &&
-                message.kind === "question" &&
-                message.sender === "worker"
+            ?.messages.reduce<OrchestrationMessageRow | undefined>(
+              (latest, message) => {
+                if (
+                  message.attemptId !== attempt.id ||
+                  message.kind !== "question" ||
+                  message.sender !== "worker"
+                ) {
+                  return latest;
+                }
+                return message;
+              },
+              undefined
             );
           if (
             question !== undefined &&
