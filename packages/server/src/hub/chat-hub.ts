@@ -117,6 +117,12 @@ import type {
   LeaderWakeRef,
 } from "../orchestration/dag-scheduler.ts";
 import { LeaderWakeQueue } from "../orchestration/leader-wake-queue.ts";
+import type { LeaderWake } from "../orchestration/leader-wake-queue.ts";
+import {
+  createWakeDeliveryHandshake,
+  MAX_WAKES_PER_DRAIN,
+  selectWakesForDrain,
+} from "./leader-wake-delivery.ts";
 import { WorkerPromptQueue } from "./worker-prompt-queue.ts";
 import { OrchestrationStore } from "../orchestration/orchestration-store.ts";
 import type {
@@ -1369,6 +1375,9 @@ export class ChatHub extends Context.Service<
         // Leader wake briefs that arrived while the Leader already had an
         // active turn: delivered when the turn ends instead of being dropped.
         const leaderWakeQueue = new LeaderWakeQueue();
+        // Wake rows that a forked turn is carrying: confirmed when the turn
+        // exists, dropped (row stays `pending`) when it never started.
+        const wakeDelivery = createWakeDeliveryHandshake();
         // Worker prompts that arrive while their workspace already has an
         // active turn: delivered when that turn ends instead of dropped (a
         // dropped prompt wedged the attempt in `starting` forever).
@@ -3369,6 +3378,10 @@ export class ChatHub extends Context.Service<
                   })
                 );
               }
+              // An errored, cancelled or interrupted turn is exactly what a
+              // crashed harness leaves behind, so it must still drain the wake
+              // queue: leaving the briefs there is how escalations were lost.
+              yield* deliverQueuedLeaderWake(workspaceId);
               return;
             }
             if (pendingVerifies.delete(workspaceId)) {
@@ -3985,8 +3998,16 @@ export class ChatHub extends Context.Service<
               }
               // Internal wakes (leader wake packets, worker prompts) land here
               // when their workspace is mid-turn: without this line the drop
-              // is invisible in server.log.
+              // is invisible in server.log. A wake row stays `pending` on this
+              // path, so the next drain redelivers it.
+              const droppedWakeId = wakeDelivery.drop(workspaceId);
               console.log("[chat-hub] turn.dropped_active", { workspaceId });
+              if (droppedWakeId !== undefined) {
+                console.log("[chat-hub] leader.wake.dropped", {
+                  wakeId: droppedWakeId,
+                  workspaceId,
+                });
+              }
               yield* broadcast({
                 type: "server.error",
                 workspaceId,
@@ -4010,6 +4031,16 @@ export class ChatHub extends Context.Service<
               // A real turn exists for this worker now: its claimed attempt is
               // dispatched (a queued prompt only marks when it is delivered).
               dagScheduler.markWorkerDispatched(workspaceId);
+            }
+            // A wake brief is delivered when its turn exists — never when its
+            // fiber was merely forked. Until this runs the row stays `pending`.
+            const deliveredWakeId = wakeDelivery.confirm(workspaceId);
+            if (deliveredWakeId !== undefined) {
+              orchestrationStore.markWakeDelivered(deliveredWakeId);
+              console.log("[chat-hub] leader.wake.delivered_row", {
+                wakeId: deliveredWakeId,
+                workspaceId,
+              });
             }
             activeTurns.set(workspaceId, {
               turnId: created.turnId,
@@ -4424,56 +4455,73 @@ export class ChatHub extends Context.Service<
             return updated;
           });
 
+        /**
+         * Forks one Mission turn. A wake brief is registered with the delivery
+         * handshake *before* the fork, so the row is marked delivered only once
+         * `startTurn` really created a turn.
+         */
         const startMissionTurn = (
           workspaceId: string,
-          prompt: string
-        ): Effect.Effect<void> =>
-          Effect.forkIn(hubScope)(
+          prompt: string,
+          wake?: LeaderWakeRef | undefined
+        ): Effect.Effect<void> => {
+          if (wake !== undefined) {
+            wakeDelivery.register(workspaceId, wake.wakeId);
+          }
+          return Effect.forkIn(hubScope)(
             withSpawner(
               startTurn(workspaceId, prompt, { suppressInlineDirective: true })
             )
           ).pipe(Effect.asVoid);
+        };
 
         /**
          * Delivers the next Leader wake brief that arrived while the Leader
-         * already had an active turn. Only a live orchestration run still
-         * needs the brief: a finished run makes every queued brief stale.
+         * already had an active turn, plus any durable brief still `pending`.
+         * Only a schedulable run still needs its briefs: a finished run makes
+         * every queued brief stale.
+         *
+         * The drain runs on every turn end — including `error`, `cancelled` and
+         * `interrupted` turns — because a crashed harness is exactly the state
+         * that leaves briefs behind. It delivers at most `MAX_WAKES_PER_DRAIN`
+         * per pass and reports the remainder instead of dropping it.
          */
-        /**
-         * Marks the durable brief row the wake prompt came from as delivered.
-         * Until this runs the row stays `pending`, so a restart redrives it.
-         */
-        const markWakeDelivered = (
-          wake: LeaderWakeRef | undefined
-        ): Effect.Effect<void> =>
-          Effect.sync(() => {
-            if (wake !== undefined) {
-              orchestrationStore.markWakeDelivered(wake.wakeId);
-            }
-          });
-
         const deliverQueuedLeaderWake = (
           workspaceId: string
         ): Effect.Effect<void> =>
           Effect.gen(function* deliverQueuedLeaderWake() {
-            const queuedWake = leaderWakeQueue.dequeue(workspaceId);
-            if (queuedWake === null) {
-              return;
-            }
-            if (orchestrationStore.getActiveRun(workspaceId) === null) {
+            const run = orchestrationStore.getActiveRun(workspaceId);
+            if (run === null) {
               leaderWakeQueue.clear(workspaceId);
               return;
             }
-            console.log("[chat-hub] leader.wake.delivered", {
-              missionWorkspaceId: workspaceId,
-              promptPreview: queuedWake.prompt.slice(0, 160),
-            });
-            yield* startMissionTurn(workspaceId, queuedWake.prompt);
-            yield* markWakeDelivered(
-              queuedWake.wakeId === null
-                ? undefined
-                : { wakeId: queuedWake.wakeId }
-            );
+            const queued: LeaderWake[] = [];
+            for (
+              let next = leaderWakeQueue.dequeue(workspaceId);
+              next !== null;
+              next = leaderWakeQueue.dequeue(workspaceId)
+            ) {
+              queued.push(next);
+            }
+            const pending: LeaderWake[] = orchestrationStore
+              .listPendingWakes(run.id, MAX_WAKES_PER_DRAIN)
+              .map((row) => ({ prompt: row.body, wakeId: row.id }));
+            const selection = selectWakesForDrain({ pending, queued });
+            for (const wake of selection.deliver) {
+              console.log("[chat-hub] leader.wake.delivered", {
+                missionWorkspaceId: workspaceId,
+                promptPreview: wake.prompt.slice(0, 160),
+              });
+              const wakeRef =
+                wake.wakeId === null ? undefined : { wakeId: wake.wakeId };
+              yield* startMissionTurn(workspaceId, wake.prompt, wakeRef);
+            }
+            if (selection.remaining > 0) {
+              console.log("[chat-hub] leader.wake_redrive.truncated", {
+                missionWorkspaceId: workspaceId,
+                remaining: selection.remaining,
+              });
+            }
           });
 
         /**
@@ -4678,9 +4726,9 @@ export class ChatHub extends Context.Service<
               });
               return Effect.void;
             }
-            return startMissionTurn(leaderWorkspaceId, prompt).pipe(
-              Effect.tap(() => markWakeDelivered(wake))
-            );
+            // The fork confirms delivery from inside `startTurn`, so a write
+            // that never produced a turn leaves the row `pending`.
+            return startMissionTurn(leaderWorkspaceId, prompt, wake);
           },
         };
 
