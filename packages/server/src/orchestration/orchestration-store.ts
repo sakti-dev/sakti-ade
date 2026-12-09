@@ -1198,6 +1198,22 @@ export class OrchestrationStore {
   }
 
   /**
+   * Drops the receipts of one scope (one workspace). Receipts exist to absorb a
+   * harness replay of a single tool call, and a replay never crosses turns, so
+   * the ledger is pruned at every turn end instead of growing forever. Scoped
+   * deletion is the cheaper prune here: the receipt table has no turn column,
+   * and a scope only ever accumulates the handful of guarded calls its turns
+   * made.
+   */
+  pruneReceiptsForScope(scopeId: string): number {
+    const result = this.db
+      .delete(orchestrationMutationReceipts)
+      .where(eq(orchestrationMutationReceipts.scopeId, scopeId))
+      .run();
+    return Number(result.changes);
+  }
+
+  /**
    * Runs `fn` at most once per `(scopeId, requestId)`: a replay returns the
    * stored JSON result instead of re-running the mutation. `fn` must return a
    * JSON-serializable value and must be synchronous, because it executes inside

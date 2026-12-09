@@ -318,3 +318,70 @@ describe("guardedToolName", () => {
     expect(guardedToolName("bash")).toBeUndefined();
   });
 });
+
+describe("turn-scoped tool call registry", () => {
+  it("forgets a workspace's pending ids so a later turn cannot claim them", () => {
+    const registry = createToolCallIdRegistry();
+    registry.note({
+      argsJson: '{"taskId":"a"}',
+      toolCallId: "call-1",
+      toolName: "manage_task",
+      workspaceId: "mission",
+    });
+
+    registry.clear("mission");
+
+    // A stale id would hand the next identical call a receipt whose mutation
+    // already ran, replaying a cached success nobody performed.
+    expect(
+      registry.claim({
+        argsJson: '{"taskId":"a"}',
+        toolName: "manage_task",
+        workspaceId: "mission",
+      })
+    ).toBeUndefined();
+  });
+
+  it("keeps other workspaces' pending ids", () => {
+    const registry = createToolCallIdRegistry();
+    registry.note({
+      argsJson: '{"taskId":"a"}',
+      toolCallId: "call-1",
+      toolName: "manage_task",
+      workspaceId: "mission-a",
+    });
+
+    registry.clear("mission-b");
+
+    expect(
+      registry.claim({
+        argsJson: '{"taskId":"a"}',
+        toolName: "manage_task",
+        workspaceId: "mission-a",
+      })
+    ).toBe("call-1");
+  });
+});
+
+describe("OrchestrationStore.pruneReceiptsForScope", () => {
+  it("drops one workspace's receipts and leaves the others", () => {
+    withDb(({ store }) => {
+      store.recordReceipt({
+        commandType: "manage_task",
+        requestId: "call-1",
+        resultJson: '{"ok":true}',
+        scopeId: "mission-a",
+      });
+      store.recordReceipt({
+        commandType: "manage_task",
+        requestId: "call-2",
+        resultJson: '{"ok":true}',
+        scopeId: "mission-b",
+      });
+
+      expect(store.pruneReceiptsForScope("mission-a")).toBe(1);
+      expect(store.peekReceipt({ requestId: "call-1", scopeId: "mission-a" })).toBeNull();
+      expect(store.peekReceipt({ requestId: "call-2", scopeId: "mission-b" })).not.toBeNull();
+    });
+  });
+});

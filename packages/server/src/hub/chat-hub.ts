@@ -641,6 +641,13 @@ export const guardedToolName = (rawName: string): string | undefined => {
 
 /** ACP tool call ids waiting for the orchestration executor they belong to. */
 export interface ToolCallIdRegistry {
+  /**
+   * Forgets every pending id of one workspace. A replay never crosses a turn,
+   * so the registry is cleared at turn start and turn end: a stale entry must
+   * never hand a later call an id whose receipt is already recorded, because
+   * that would replay a cached success for a mutation nobody ran.
+   */
+  readonly clear: (workspaceId: string) => void;
   /** The pending ACP call id for this tool and argument set, consumed once. */
   readonly claim: (input: {
     readonly argsJson: string;
@@ -671,6 +678,13 @@ export const createToolCallIdRegistry = (): ToolCallIdRegistry => {
   const keyOf = (workspaceId: string, toolName: string): string =>
     `${workspaceId}\u0000${toolName}`;
   return {
+    clear: (workspaceId) => {
+      for (const key of [...pending.keys()]) {
+        if (key.startsWith(`${workspaceId}\u0000`)) {
+          pending.delete(key);
+        }
+      }
+    },
     claim: ({ argsJson, toolName, workspaceId }) => {
       const key = keyOf(workspaceId, toolName);
       const entries = pending.get(key);
@@ -725,6 +739,13 @@ export interface ToolReceiptLedger {
  * A call with no `toolCallId` is not guarded at all rather than deduplicated
  * under one empty id, and a failed execution records nothing so a genuine retry
  * can surface the error again.
+ *
+ * The accepted crash window: a mutation can land and the process die before the
+ * receipt is written, so a retried call runs again and gets a truthful
+ * `LifecycleConflictError` instead of the first result. That is deliberate —
+ * the compare-and-set guards are the correctness boundary, and moving receipts
+ * into the mutation transaction would only buy a friendlier message. Stop
+ * hunting for it here.
  */
 export const withToolReceipt = <A, E, R>(input: {
   readonly commandType: string;
@@ -3304,6 +3325,10 @@ export class ChatHub extends Context.Service<
             const transcript = active?.transcript ?? "";
             const missionStep = active?.missionStep;
             activeTurns.delete(workspaceId);
+            // Turn-scoped bookkeeping: the next turn must not inherit this one.s
+            // announcements, and its receipts cannot outlive the calls they guard.
+            leaderToolCalls.clear(workspaceId);
+            orchestrationStore.pruneReceiptsForScope(workspaceId);
             console.log("[chat-hub] turn.end", { workspaceId, turnId, status });
             yield* broadcast({
               type: "workspace.harnessPhase",
@@ -4030,6 +4055,9 @@ export class ChatHub extends Context.Service<
               });
               return;
             }
+            // A replay never crosses a turn: drop the previous turn.s pending
+            // call ids so a stale entry cannot hand this turn a receipted id.
+            leaderToolCalls.clear(workspaceId);
             const created = yield* Effect.orDie(
               historyStore.createTurn(workspaceId, text)
             );
@@ -6335,12 +6363,23 @@ export class ChatHub extends Context.Service<
           workspaceId: string,
           toolName: string,
           args: unknown
-        ): string | undefined =>
-          leaderToolCalls.claim({
+        ): string | undefined => {
+          const toolCallId = leaderToolCalls.claim({
             argsJson: stableToolJson(args),
             toolName,
             workspaceId,
           });
+          if (toolCallId === undefined) {
+            // The call was announced but no id matched it, so this mutation runs
+            // unguarded. That is the safe direction, but it must be visible:
+            // silent degradation is how a replay guard stops protecting anyone.
+            console.log("[chat-hub] tool.receipt.uncorrelated", {
+              toolName,
+              workspaceId,
+            });
+          }
+          return toolCallId;
+        };
 
         const missionTools: MissionToolExecutor = {
           explore: runExploreSubagent,
