@@ -14,26 +14,10 @@ import {
 
 /**
  * Managed git worktrees for Missions: one branch `sakti/<slug>` and one
- * directory `<worktreesRoot>/<projectId>/<slug>` per Mission, with the
- * project's dependency caches symlinked in so each worktree is usable
- * without reinstalling.
+ * directory `<worktreesRoot>/<projectId>/<slug>` per Mission. Dependencies are
+ * never copied or symlinked: each worktree runs the project's own setup
+ * command (`worktree-setup.ts`) when created.
  */
-
-/**
- * Top-level, gitignored dependency caches worth symlinking instead of
- * copying. Ordered so the common ecosystems hit first.
- */
-export const DEPENDENCY_DIR_LINKS = [
-  "node_modules",
-  ".venv",
-  "venv",
-  "target",
-  ".turbo",
-  ".next",
-  ".parcel-cache",
-  ".gradle",
-  "vendor/bundle",
-] as const;
 
 export type WorktreeFailureReason = "not_git_repo" | "no_head" | "branch_taken" | "git_failed";
 
@@ -56,7 +40,6 @@ export type CreateMissionWorktreeResult =
       readonly slug: string;
       readonly worktreePath: string;
       readonly baseBranch: string;
-      readonly linkedDependencyDirs: readonly string[];
     }
   | {
       readonly ok: false;
@@ -118,38 +101,6 @@ const pathExists = (candidate: string): boolean => {
   } catch {
     return false;
   }
-};
-
-const isGitIgnored = (rootPath: string, relativePath: string): boolean =>
-  runGit(rootPath, ["check-ignore", "-q", relativePath]).ok;
-
-/**
- * Symlinks the project's present, gitignored dependency caches into the new
- * worktree so `node_modules`/`.venv`/`target` are shared without a reinstall.
- */
-export const linkDependencyDirs = (
-  rootPath: string,
-  worktreePath: string,
-): readonly string[] => {
-  const linked: string[] = [];
-  for (const relativePath of DEPENDENCY_DIR_LINKS) {
-    const source = path.join(rootPath, relativePath);
-    const target = path.join(worktreePath, relativePath);
-    if (!pathExists(source) || pathExists(target)) {
-      continue;
-    }
-    if (!isGitIgnored(rootPath, relativePath)) {
-      continue;
-    }
-    try {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.symlinkSync(source, target, "dir");
-      linked.push(relativePath);
-    } catch {
-      // A failed convenience symlink must never block Mission creation.
-    }
-  }
-  return linked;
 };
 
 const allocateSlug = (input: {
@@ -288,7 +239,6 @@ export const createMissionWorktree = (
   return {
     baseBranch: preview.baseBranch,
     branch: preview.branch,
-    linkedDependencyDirs: linkDependencyDirs(input.projectRootPath, preview.worktreePath),
     ok: true,
     slug: preview.slug,
     worktreePath: preview.worktreePath,

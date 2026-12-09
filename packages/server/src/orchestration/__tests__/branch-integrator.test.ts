@@ -30,8 +30,9 @@ interface Fixture {
 }
 
 /**
- * Temp project repo with one commit, a `sakti/mission` branch, a Mission
- * worktree on it, and a gitignored `node_modules` to symlink into workers.
+ * Temp project repo with one commit, a `sakti/mission` branch, and a Mission
+ * worktree on it. The gitignored `node_modules` stays in the project root as
+ * a realistic repo state, but it must no longer be linked into workers.
  */
 const makeFixture = (): Fixture => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sakti-integrator-")));
@@ -85,8 +86,8 @@ describe("allocateWorkerWorktree", () => {
     // The worker branch starts at the Mission branch tip, not a stale ref.
     expect(branchSha(fixture.root, first.branch)).toBe(fixture.baseSha);
     expect(branchSha(fixture.root, MISSION_BRANCH)).toBe(fixture.baseSha);
-    // Dependency caches are symlinked in instead of reinstalled.
-    expect(fs.lstatSync(path.join(first.worktreePath, "node_modules")).isSymbolicLink()).toBe(true);
+    // Dependency caches are never symlinked into worker worktrees.
+    expect(fs.existsSync(path.join(first.worktreePath, "node_modules"))).toBe(false);
 
     const second = allocateWorkerWorktree({
       attemptNumber: 1,

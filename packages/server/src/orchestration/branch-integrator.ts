@@ -10,7 +10,6 @@ import {
   resolveCurrentBranch,
   runGit,
 } from "../worktree/git.ts";
-import { linkDependencyDirs } from "../worktree/worktree-manager.ts";
 
 /**
  * Git seam for Phase 2 inner orchestration: every worker attempt gets its own
@@ -322,7 +321,6 @@ export const allocateWorkerWorktree = (
     return { message: added.stderr, ok: false };
   }
 
-  linkDependencyDirs(input.projectRoot, worktreePath);
   return { branch, ok: true, worktreePath };
 };
 

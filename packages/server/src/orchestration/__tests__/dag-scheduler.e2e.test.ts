@@ -39,8 +39,7 @@ const makeTempDir = (prefix: string): string =>
   fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 
 /**
- * A temp project repo: one commit, `node_modules` gitignored and present, so
- * worker worktree creation has a HEAD and a dependency cache to symlink.
+ * A temp project repo with one commit, so worker worktree creation has a HEAD.
  */
 const makeProjectRepo = (dir: string): string => {
   const root = path.join(dir, "repo");
