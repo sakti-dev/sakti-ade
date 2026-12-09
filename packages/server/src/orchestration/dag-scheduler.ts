@@ -3812,21 +3812,17 @@ export const createDagScheduler = (
           taskId: task.id,
         });
         if (parked) {
-          const question = store
-            .getRunSnapshot(run.id)
-            ?.messages.reduce<OrchestrationMessageRow | undefined>(
-              (latest, message) => {
-                if (
-                  message.attemptId !== attempt.id ||
-                  message.kind !== "question" ||
-                  message.sender !== "worker"
-                ) {
-                  return latest;
-                }
-                return message;
-              },
-              undefined
-            );
+          const messages = store.getRunSnapshot(run.id)?.messages ?? [];
+          let question: OrchestrationMessageRow | undefined;
+          for (const message of messages) {
+            if (
+              message.attemptId === attempt.id &&
+              message.kind === "question" &&
+              message.sender === "worker"
+            ) {
+              question = message;
+            }
+          }
           if (
             question !== undefined &&
             !pendingWakeAttemptIds.has(attempt.id)
