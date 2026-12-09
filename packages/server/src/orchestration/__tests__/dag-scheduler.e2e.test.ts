@@ -314,6 +314,8 @@ const makeDagSandbox = (
     handleWorkerTurnEndedWithoutCompletion: (workerWorkspaceId, errorText) =>
       settleAfter(scheduler.handleWorkerTurnEndedWithoutCompletion(workerWorkspaceId, errorText)),
     handleReapedAttempts: (reaped) => settleAfter(scheduler.handleReapedAttempts(reaped)),
+    handleUserCancelledWorkerTurn: (workerWorkspaceId) =>
+      settleAfter(scheduler.handleUserCancelledWorkerTurn(workerWorkspaceId)),
     recoverActiveRunsOnStartup: (epoch) => settleAfter(scheduler.recoverActiveRunsOnStartup(epoch)),
     resumeRun: (missionWorkspaceId) => settleAfter(scheduler.resumeRun(missionWorkspaceId)),
     startDagRun: (input) => settleAfter(scheduler.startDagRun(input)),
@@ -3342,6 +3344,65 @@ describe("DagScheduler launch preparation heartbeats", () => {
         .run(new Date().toISOString(), new Date().toISOString(), attempt.id);
 
       expect(reapStaleAttempts(sandbox.store).reaped).toEqual([]);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("DagScheduler user-cancelled worker turns", () => {
+  it("settles the attempt cancelled, spares the failures and reschedules", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-user-cancel-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", maxRetries: 2, title: "Alpha" }],
+        })
+      );
+      const attempt = newestAttempt(sandbox, "a");
+      expect(sandbox.calls.started).toHaveLength(1);
+
+      await run(sandbox.scheduler.handleUserCancelledWorkerTurn(attempt.workerWorkspaceId));
+
+      // A human pressing Cancel is a decision, not a worker defect.
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)[0]?.status).toBe("cancelled");
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)[0]?.lastError).toBe(
+        "cancelled by user"
+      );
+      expect(taskByKey(sandbox, "a").failureCount).toBe(0);
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      // The freed slot is reused by a fresh worker without the Leader asking.
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(2);
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(sandbox.calls.released).toContain(attempt.workerWorkspaceId);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("is a no-op once the attempt already settled", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-user-cancel-settled-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      await writeAndComplete(sandbox, {
+        fileName: "alpha.ts",
+        key: "a",
+        summary: "Alpha done",
+      });
+      const attempt = newestAttempt(sandbox, "a");
+
+      await run(sandbox.scheduler.handleUserCancelledWorkerTurn(attempt.workerWorkspaceId));
+
+      expect(taskByKey(sandbox, "a").status).toBe("completed");
+      expect(sandbox.calls.started).toHaveLength(1);
     } finally {
       sandbox.dispose();
     }

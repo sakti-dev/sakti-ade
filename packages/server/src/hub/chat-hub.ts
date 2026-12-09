@@ -1379,6 +1379,9 @@ export class ChatHub extends Context.Service<
         // (Interrupt & send): the unwind is not a missing report, so the
         // turn-stop heuristic must not count it as a failed attempt.
         const steerCancels = new Set<string>();
+        // Worker workspaces a human cancelled through `chat.cancel`: not a
+        // missing report, so the attempt settles `cancelled`, not failed.
+        const userCancels = new Set<string>();
         // Leader wake briefs that arrived while the Leader already had an
         // active turn: delivered when the turn ends instead of being dropped.
         const leaderWakeQueue = new LeaderWakeQueue();
@@ -3349,17 +3352,22 @@ export class ChatHub extends Context.Service<
             // scheduler retries it or trips the circuit breaker. A completed,
             // parked, or cancelled attempt, a cancel that an immediate steer
             // caused, or a delivered queued prompt makes this a no-op.
+            const userCancelled = userCancels.delete(workspaceId);
             if (
               queuedWorkerPrompt === null &&
               dagScheduler?.isWorkerWorkspace(workspaceId) === true &&
               !steerCancels.delete(workspaceId)
             ) {
-              yield* dagScheduler.handleWorkerTurnEndedWithoutCompletion(
-                workspaceId,
-                status === "completed"
-                  ? undefined
-                  : `worker turn ended with status "${status}"`
-              );
+              if (userCancelled) {
+                yield* dagScheduler.handleUserCancelledWorkerTurn(workspaceId);
+              } else {
+                yield* dagScheduler.handleWorkerTurnEndedWithoutCompletion(
+                  workspaceId,
+                  status === "completed"
+                    ? undefined
+                    : `worker turn ended with status "${status}"`
+                );
+              }
             }
             if (queuedWorkerPrompt !== null) {
               console.log("[chat-hub] worker.prompt.delivered", { workspaceId });
@@ -6748,7 +6756,14 @@ export class ChatHub extends Context.Service<
               });
             }
             case "chat.cancel": {
-              return requestCancel(command.workspaceId).pipe(Effect.asVoid);
+              return Effect.gen(function* handleCommand() {
+                // A human cancel of a worker turn is a decision, not a worker
+                // defect: remember it so the turn stop is not scored as one.
+                if (dagScheduler?.isWorkerWorkspace(command.workspaceId) === true) {
+                  userCancels.add(command.workspaceId);
+                }
+                yield* requestCancel(command.workspaceId);
+              });
             }
             case "workspace.setConfig": {
               return Effect.gen(function* handleCommand() {

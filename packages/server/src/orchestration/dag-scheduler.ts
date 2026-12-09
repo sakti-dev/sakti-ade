@@ -1201,6 +1201,12 @@ export interface DagScheduler {
   /** Inactivity sweep the `ChatHub` timer runs on a clean interval. */
   readonly sweepInactivity: () => Effect.Effect<void>;
   /**
+   * A human cancelled this worker turn (`chat.cancel`), which is not a worker
+   * defect: the attempt settles `cancelled`, the task is not charged a failure,
+   * and the slot is re-scheduled so a fresh worker can take the slice.
+   */
+  readonly handleUserCancelledWorkerTurn: (workerWorkspaceId: string) => Effect.Effect<void>;
+  /**
    * Consequences of the reaper: stop each reaped attempt's harness, release its
    * workspace, record the reap, re-project the run, reschedule, and wake the
    * Leader when the freed task is wedged with no worker.
@@ -2106,6 +2112,40 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       )
       .all()
       .map((row) => row.key);
+
+  /**
+   * A user cancelled this worker turn. The turn-stop heuristic would read that
+   * as a worker that never reported, charge a failure, and eventually trip the
+   * breaker over a decision the human made — so this settles the attempt
+   * `cancelled` instead, without a failure credit, and reschedules the slice.
+   */
+  const handleUserCancelledWorkerTurn = (workerWorkspaceId: string): Effect.Effect<void> =>
+    Effect.gen(function* handleUserCancelledWorkerTurn() {
+      const attempt = activeAttemptForWorker(workerWorkspaceId);
+      if (attempt === null) {
+        return;
+      }
+      const task = requireTask(attempt.taskId);
+      const run = requireRun(task.runId);
+      const outcome = store.settleAttemptCancelled({
+        attemptId: attempt.id,
+        lastError: "cancelled by user",
+      });
+      dispatchAttempts.delete(workerWorkspaceId);
+      clearWatchdogAttempt(workerWorkspaceId);
+      console.log("[dag-scheduler] worker.user_cancelled", {
+        attemptId: attempt.id,
+        alreadySettled: outcome.alreadySettled === true,
+        taskId: task.id,
+      });
+      yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+      const context = yield* callbacks.missionContext(run.missionWorkspaceId);
+      if (context !== null) {
+        dropWorkerWorktree(context, attempt);
+      }
+      yield* callbacks.releaseWorkerWorkspace(workerWorkspaceId);
+      yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
+    });
 
   /**
    * Consequences of a reap: the reap itself settles the attempt, and this turns
@@ -3609,6 +3649,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   return {
     handleCompleteTask,
     handleManageTask,
+    handleUserCancelledWorkerTurn,
   resumeRun,
     handleMessageLeader,
     handleMessageWorker,
