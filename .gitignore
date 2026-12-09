@@ -14,3 +14,6 @@ apps/desktop/resources/bin/
 # direnv
 .direnv/
 .logs/
+
+# agent working notes and key dumps (never commit; contains credential-shaped material)
+.scratch/
