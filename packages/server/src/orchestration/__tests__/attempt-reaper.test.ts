@@ -81,6 +81,19 @@ describe("reapStaleAttempts", () => {
     );
   });
 
+  it("never reaps an interrupted attempt even when its heartbeat is stale", () => {
+    const interrupted = attempt({
+      heartbeatAt: isoAgo(RUNNING_ATTEMPT_DEADLINE_MS * 2),
+      id: "interrupted",
+      startedAt: isoAgo(RUNNING_ATTEMPT_DEADLINE_MS * 3),
+      status: "interrupted",
+    });
+    const { store, failures } = fakeStore([interrupted]);
+
+    expect(reapStaleAttempts(store, () => NOW).reaped).toEqual([]);
+    expect(failures).toEqual([]);
+  });
+
   it("leaves a fresh starting attempt alone", () => {
     const fresh = attempt({
       id: "a2",

@@ -103,7 +103,9 @@ describe("sweepOrphanedWorktrees", () => {
       workersRoot: workerWorktreesRoot(root),
     });
 
-    expect(new Set(first.removed)).toStrictEqual(new Set([settledPath, orphanPath]));
+    expect(new Set(first.removed)).toStrictEqual(
+      new Set([settledPath, orphanPath])
+    );
     expect(first.kept).toEqual([livePath]);
     expect(store.released).toEqual(["a-settled"]);
     expect(fs.existsSync(settledPath)).toBe(false);
@@ -155,7 +157,9 @@ describe("sweepOrphanedWorktrees", () => {
     });
 
     expect(outcome.removed).toEqual([]);
-    expect(new Set(outcome.kept)).toStrictEqual(new Set([freshOrphan, parkedPath]));
+    expect(new Set(outcome.kept)).toStrictEqual(
+      new Set([freshOrphan, parkedPath])
+    );
     expect(store.released).toEqual([]);
     expect(fs.existsSync(parkedPath)).toBe(true);
     expect(fs.existsSync(freshOrphan)).toBe(true);
@@ -223,8 +227,16 @@ describe("sweepOrphanedWorktrees with a shared worktree path", () => {
     withSharedPath(
       "sakti-worktree-sweep-shared-live-",
       (sharedPath) => [
-        attemptRow({ id: "a-failed", status: "failed", worktreePath: sharedPath }),
-        attemptRow({ id: "a-running", status: "running", worktreePath: sharedPath }),
+        attemptRow({
+          id: "a-failed",
+          status: "failed",
+          worktreePath: sharedPath,
+        }),
+        attemptRow({
+          id: "a-running",
+          status: "running",
+          worktreePath: sharedPath,
+        }),
       ],
       ({ root, sharedPath }, store) => {
         const outcome = sweep({ root, store });
@@ -241,11 +253,45 @@ describe("sweepOrphanedWorktrees with a shared worktree path", () => {
     withSharedPath(
       "sakti-worktree-sweep-shared-parked-",
       (sharedPath) => [
-        attemptRow({ id: "a-parked", status: "parked", worktreePath: sharedPath }),
-        attemptRow({ id: "a-failed", status: "failed", worktreePath: sharedPath }),
+        attemptRow({
+          id: "a-parked",
+          status: "parked",
+          worktreePath: sharedPath,
+        }),
+        attemptRow({
+          id: "a-failed",
+          status: "failed",
+          worktreePath: sharedPath,
+        }),
       ],
       ({ root, sharedPath }, store) => {
         expect(sweep({ root, store }).removed).toEqual([]);
+        expect(store.released).toEqual([]);
+        expect(fs.existsSync(sharedPath)).toBe(true);
+      }
+    );
+  });
+
+  it("keeps the directory while one attempt is interrupted", () => {
+    withSharedPath(
+      "sakti-worktree-sweep-shared-interrupted-",
+      (sharedPath) => [
+        attemptRow({
+          id: "a-failed",
+          status: "failed",
+          worktreePath: sharedPath,
+        }),
+        attemptRow({
+          id: "a-interrupted",
+          status: "interrupted",
+          worktreePath: sharedPath,
+        }),
+      ],
+      ({ root, sharedPath }, store) => {
+        const outcome = sweep({ root, store });
+
+        expect(outcome.removed).toEqual([]);
+        expect(outcome.kept).toContain(sharedPath);
         expect(store.released).toEqual([]);
         expect(fs.existsSync(sharedPath)).toBe(true);
       }
@@ -256,7 +302,11 @@ describe("sweepOrphanedWorktrees with a shared worktree path", () => {
     withSharedPath(
       "sakti-worktree-sweep-shared-settled-",
       (sharedPath) => [
-        attemptRow({ id: "a-failed", status: "failed", worktreePath: sharedPath }),
+        attemptRow({
+          id: "a-failed",
+          status: "failed",
+          worktreePath: sharedPath,
+        }),
         attemptRow({
           id: "a-completed",
           status: "completed",
@@ -281,8 +331,16 @@ describe("sweepOrphanedWorktrees with a shared worktree path", () => {
     withSharedPath(
       "sakti-worktree-sweep-shared-order-",
       (sharedPath) => [
-        attemptRow({ id: "a-running", status: "running", worktreePath: sharedPath }),
-        attemptRow({ id: "a-failed", status: "failed", worktreePath: sharedPath }),
+        attemptRow({
+          id: "a-running",
+          status: "running",
+          worktreePath: sharedPath,
+        }),
+        attemptRow({
+          id: "a-failed",
+          status: "failed",
+          worktreePath: sharedPath,
+        }),
       ],
       ({ root, sharedPath }, store) => {
         // The reverse of the fixture above: a last-row-wins map would now see
