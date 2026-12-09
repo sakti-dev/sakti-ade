@@ -1693,7 +1693,7 @@ describe("Onboarding Mission", () => {
       expect(onboardingText).toContain("Markdown checklist");
       expect(onboardingText).toContain("never use `ask_question`");
       expect(onboardingText).toContain("AGENTS.md");
-      expect(onboardingText).toContain(".agents/scripts.json");
+      expect(onboardingText).toContain(".agents/sakti.json");
       expect(onboardingText).toContain('transition_mission({ "to": "done"');
 
       // Idempotent while the onboarding Mission is active: no duplicate row.
@@ -1718,7 +1718,7 @@ describe("Onboarding Mission", () => {
         "transition_mission",
         {
           summary:
-            "## Project setup\n\n- `git init` + initial commit on `main`\n- wrote `AGENTS.md`\n- declared `.agents/scripts.json` (`check`, `test`)\n- Build skills: `test-driven-development`",
+            "## Project setup\n\n- `git init` + initial commit on `main`\n- wrote `AGENTS.md`\n- declared `.agents/sakti.json` (`check`, `test`)\n- Build skills: `test-driven-development`",
           to: "done",
         }
       );
@@ -1727,7 +1727,7 @@ describe("Onboarding Mission", () => {
       expect(gatedOnboarding.phase).toBe("onboarding");
       expect(gatedOnboarding.status).toBe("in_progress");
       expect(gatedOnboarding.pendingApproval?.kind).toBe("approve_onboarding");
-      expect(gatedOnboarding.specSummary).toContain(".agents/scripts.json");
+      expect(gatedOnboarding.specSummary).toContain(".agents/sakti.json");
 
       const confirmed = await postMissionAction(
         runtime.httpUrl,
@@ -1740,7 +1740,7 @@ describe("Onboarding Mission", () => {
       expect(doneRow.status).toBe("done");
       expect(doneRow.pendingApproval).toBeNull();
       expect(doneRow.worktreePath).toBeNull();
-      expect(doneRow.specSummary).toContain(".agents/scripts.json");
+      expect(doneRow.specSummary).toContain(".agents/sakti.json");
 
       // Archiving an onboarding Mission must never `git worktree remove` the
       // project root checkout.
@@ -1955,7 +1955,7 @@ describe("Plan progress digests", () => {
         "transition_mission",
         {
           summary:
-            "Wrote `AGENTS.md` and `.agents/scripts.json` for the project.",
+            "Wrote `AGENTS.md` and `.agents/sakti.json` for the project.",
           to: "done",
         }
       );

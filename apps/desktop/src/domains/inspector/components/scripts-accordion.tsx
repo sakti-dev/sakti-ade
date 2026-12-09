@@ -16,7 +16,7 @@ import { cn } from "~/shared/lib/cn";
 /**
  * Collapsible **Scripts** accordion pinned at the bottom of the right
  * Inspector (visible in both Files and Context panes). Expanded by default so
- * users can see and control `.agents/scripts.json` background processes.
+ * users can see and control `.agents/sakti.json` background processes.
  */
 export const ScriptsAccordion = () => {
   const [expanded, setExpanded] = createSignal(true);

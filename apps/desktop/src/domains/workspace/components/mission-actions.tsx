@@ -157,7 +157,7 @@ const OnboardingMissionCard = (props: { readonly mission: Mission }) => {
             <p class="text-muted-foreground line-clamp-2 min-w-0 flex-1 text-xs leading-relaxed">
               {gate().summary ||
                 props.mission.goal ||
-                "Set up git, AGENTS.md, .agents/scripts.json, and workflow skill preferences."}
+                "Set up git, AGENTS.md, .agents/sakti.json, and workflow skill preferences."}
             </p>
             <Show when={gate().summary || props.mission.specSummary}>
               <button

@@ -187,7 +187,7 @@ export class ScriptRunner extends Context.Service<
           if (script === undefined) {
             return yield* new ScriptRunnerError({
               code: "unknown_script",
-              message: `Script "${scriptName}" is not declared in .agents/scripts.json`,
+              message: `Script "${scriptName}" is not declared in .agents/sakti.json`,
             });
           }
           return { cwd: location.cwd, script };
@@ -210,9 +210,9 @@ export class ScriptRunner extends Context.Service<
             stateDto(getRun(workspaceId, s.name), s.name)
           );
           return {
-            hasAgentsScripts: fs.existsSync(
-              path.join(location.cwd, ".agents", "scripts.json")
-            ),
+            hasAgentsScripts:
+              fs.existsSync(path.join(location.cwd, ".agents", "sakti.json")) ||
+              fs.existsSync(path.join(location.cwd, ".agents", "scripts.json")),
             scripts,
             states,
             workspaceId,

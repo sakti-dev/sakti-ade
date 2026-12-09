@@ -4860,7 +4860,7 @@ export class ChatHub extends Context.Service<
                   requestedAt: new Date().toISOString(),
                   summary:
                     specSummary ??
-                    "Workspace setup complete (git, AGENTS.md, .agents/scripts.json).",
+                    "Workspace setup complete (git, AGENTS.md, .agents/sakti.json).",
                 },
                 specSummary,
                 workspaceId,
@@ -5501,7 +5501,7 @@ export class ChatHub extends Context.Service<
 
         /**
          * Plan → Onboarding Mission: one setup Mission on the project root that
-         * initializes git, writes `AGENTS.md` + `.agents/scripts.json`, and
+         * initializes git, writes `AGENTS.md` + `.agents/sakti.json`, and
          * records the user's per-phase skill preferences. Idempotent: an active
          * (`status !== "done"`, non-archived) onboarding Mission is returned
          * instead of spawning a duplicate.
@@ -5554,7 +5554,7 @@ export class ChatHub extends Context.Service<
               historyStore.createMissionRow({
                 baseBranch: currentBranch,
                 branch: currentBranch,
-                goal: "Set up git, AGENTS.md, .agents/scripts.json, and workflow skill preferences.",
+                goal: "Set up git, AGENTS.md, .agents/sakti.json, and workflow skill preferences.",
                 harnessId,
                 modelId: roleConfig?.modelId ?? null,
                 name: "Project Onboarding",

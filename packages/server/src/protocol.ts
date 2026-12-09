@@ -878,7 +878,7 @@ export interface HarnessSettingsDto {
 
 export type ScriptMode = "task" | "service";
 
-/** One named entry declared in a workspace's `.agents/scripts.json`. */
+/** One named entry declared in a workspace's `.agents/sakti.json`. */
 export interface ScriptLaunchDto {
   readonly name: string;
   readonly command: string;

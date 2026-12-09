@@ -58,7 +58,7 @@ const planRow: WorkspaceRowDto = {
 const onboardingRow = (overrides: Partial<WorkspaceRowDto> = {}): WorkspaceRowDto => ({
   baseBranch: "main",
   branch: "main",
-  goal: "Set up git, AGENTS.md, .agents/scripts.json, and workflow skill preferences.",
+  goal: "Set up git, AGENTS.md, .agents/sakti.json, and workflow skill preferences.",
   id: ONBOARDING_MISSION,
   kind: "mission",
   name: "Project Onboarding",
@@ -103,7 +103,7 @@ describe(OnboardingCard, () => {
     expect(card.textContent).toContain("Workspace setup");
     expect(card.textContent).toContain("git commit");
     expect(card.textContent).toContain("AGENTS.md");
-    expect(card.textContent).toContain(".agents/scripts.json");
+    expect(card.textContent).toContain(".agents/sakti.json");
     expect(screen.getByRole("button", { name: "Dismiss" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Run onboarding" })).toBeTruthy();
   });

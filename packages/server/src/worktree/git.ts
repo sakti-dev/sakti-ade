@@ -144,6 +144,7 @@ export const gitDiffStat = (dir: string, baseBranch: string, headBranch: string)
 const ONBOARDING_TRACKED_PATHS = [
   "AGENTS.md",
   ".gitignore",
+  ".agents/sakti.json",
   ".agents/scripts.json",
   ".agents/missions",
 ] as const;

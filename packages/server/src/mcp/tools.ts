@@ -117,7 +117,7 @@ const getMissionTool: McpToolDefinition = {
 
 const transitionMissionTool: McpToolDefinition = {
   description:
-    'Advance this Mission. `to: "build"` records your spec summary (plus an optional `tasks`/`edges` DAG for `dag` and `max` modes) and pauses for the user\'s Approve to Build gate; `to: "verify"` requests a fresh adversarial review of the branch diff; `to: "done"` completes an onboarding Mission once `.agents/scripts.json`, `AGENTS.md`, and git setup are in place.',
+    'Advance this Mission. `to: "build"` records your spec summary (plus an optional `tasks`/`edges` DAG for `dag` and `max` modes) and pauses for the user\'s Approve to Build gate; `to: "verify"` requests a fresh adversarial review of the branch diff; `to: "done"` completes an onboarding Mission once `.agents/sakti.json`, `AGENTS.md`, and git setup are in place.',
   inputSchema: {
     additionalProperties: false,
     properties: {

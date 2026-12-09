@@ -210,7 +210,7 @@ describe(OrchestratorDag, () => {
       {
         baseBranch: "main",
         branch: "main",
-        goal: "Set up git, AGENTS.md, and .agents/scripts.json.",
+        goal: "Set up git, AGENTS.md, and .agents/sakti.json.",
         id: onboardingId,
         kind: "mission",
         name: "Project Onboarding",

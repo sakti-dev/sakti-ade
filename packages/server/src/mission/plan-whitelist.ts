@@ -14,8 +14,8 @@ import { isSpecifyEditablePath, missionSpecDirRelative } from "./spec-files.ts";
  * - **Verify** (`verify` turn): strictly read-only verification — file mutations
  *   and mutating shell commands are auto-rejected.
  * - **Onboarding**: unrestricted — it runs directly in the project root and must
- *   be able to initialize git, write `AGENTS.md` / `.agents/scripts.json`, and
- *   run checks.
+ *   be able to initialize git, write `AGENTS.md` / `.agents/sakti.json` (or the
+ *   legacy `.agents/scripts.json`), and run checks.
  * - **Build** & **Conflict Recovery**: unrestricted inside the Mission worktree.
  */
 
@@ -168,7 +168,8 @@ export const resolvePreToolUseRole = (
   }
   if (row?.kind === "mission") {
     // `onboarding` runs directly in the project root: git init, `AGENTS.md`,
-    // `.agents/scripts.json` and script verification all need writes.
+    // `.agents/sakti.json` (or legacy `.agents/scripts.json`) and script
+    // verification all need writes.
     if (row.phase === "onboarding") {
       return "unrestricted";
     }

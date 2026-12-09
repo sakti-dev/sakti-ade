@@ -28,7 +28,7 @@ export const resetOnboarding = (): void => {
 
 /**
  * v1 onboarding is incomplete when the project folder lacks a git commit,
- * AGENTS.md, or `.agents/scripts.json`.
+ * AGENTS.md, or `.agents/sakti.json`.
  */
 export const needsOnboarding = (status: OnboardingStatusDto): boolean =>
   !status.hasGitCommit || !status.hasAgentsMd || !status.hasAgentsScripts;

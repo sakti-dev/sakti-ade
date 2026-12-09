@@ -76,7 +76,7 @@ describe("isSpecifyEditablePath", () => {
     expect(isSpecifyEditablePath(".agents/missions/my-mission/notes.txt", worktree, slug)).toBe(
       false,
     );
-    expect(isSpecifyEditablePath(".agents/scripts.json", worktree, slug)).toBe(false);
+    expect(isSpecifyEditablePath(".agents/sakti.json", worktree, slug)).toBe(false);
     expect(isSpecifyEditablePath(".agents/missions/my-mission-2/spec.md", worktree, slug)).toBe(
       false,
     );

@@ -35,7 +35,8 @@ const pathExists = (candidate: string): boolean => {
 
 /**
  * Inspects a workspace directory for the v1 onboarding artifacts: a git
- * commit, `AGENTS.md`, `.agents/scripts.json`, and declared scripts. Fails
+ * commit, `AGENTS.md`, `.agents/sakti.json` (falling back to the legacy
+ * `.agents/scripts.json`), and declared scripts. Fails
  * soft on every probe so uninitialized or unreadable folders still yield a
  * usable status instead of an error.
  */

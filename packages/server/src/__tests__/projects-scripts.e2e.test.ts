@@ -126,11 +126,12 @@ const LONG_SCRIPT =
 
 const writeScriptsConfig = (
   dir: string,
-  content: Record<string, unknown>
+  content: Record<string, unknown>,
+  fileName: "sakti.json" | "scripts.json" = "sakti.json"
 ): void => {
   fs.mkdirSync(path.join(dir, ".agents"), { recursive: true });
   fs.writeFileSync(
-    path.join(dir, ".agents", "scripts.json"),
+    path.join(dir, ".agents", fileName),
     JSON.stringify(content)
   );
 };
@@ -270,7 +271,7 @@ describe("projects HTTP CRUD", () => {
 });
 
 describe("workspace onboarding inspection", () => {
-  it("reports missing git commit, AGENTS.md, and .agents/scripts.json for uninitialized folders", async () => {
+  it("reports missing git commit, AGENTS.md, and .agents/sakti.json for uninitialized folders", async () => {
     const dir = makeTempDir("sakti-onboarding-");
     const { scope, runtime } = await startTestRuntime(dir);
     try {
@@ -311,7 +312,7 @@ describe("workspace onboarding inspection", () => {
     }
   });
 
-  it("reports an onboarded folder with scripts from .agents/scripts.json", async () => {
+  it("reports an onboarded folder with scripts from .agents/sakti.json", async () => {
     const dir = makeTempDir("sakti-onboarded-");
     const { scope, runtime } = await startTestRuntime(dir);
     try {
@@ -356,15 +357,17 @@ describe("workspace onboarding inspection", () => {
 });
 
 describe("script runner", () => {
-  it("lists declared scripts and runs a script to completion with streamed output", async () => {
+  it("lists declared scripts and runs a script to completion with streamed output (legacy .agents/scripts.json)", async () => {
     const dir = makeTempDir("sakti-scripts-run-");
     const { scope, runtime } = await startTestRuntime(dir);
     try {
       const root = path.join(dir, "runner-app");
       fs.mkdirSync(root);
-      writeScriptsConfig(root, {
-        scripts: { hello: "echo script-hello-output" },
-      });
+      writeScriptsConfig(
+        root,
+        { scripts: { hello: "echo script-hello-output" } },
+        "scripts.json"
+      );
       const { project } = await registerProject(
         runtime.httpUrl,
         root,

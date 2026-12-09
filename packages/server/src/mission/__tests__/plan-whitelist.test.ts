@@ -19,7 +19,7 @@ describe("isPlanEditablePath", () => {
     expect(isPlanEditablePath("GLOSSARY.md", root)).toBe(true);
     expect(isPlanEditablePath("README.md", root)).toBe(true);
     expect(isPlanEditablePath(".agents/references/HANDOFF.md", root)).toBe(true);
-    expect(isPlanEditablePath(".agents/scripts.json", root)).toBe(true);
+    expect(isPlanEditablePath(".agents/sakti.json", root)).toBe(true);
     expect(isPlanEditablePath(".agents/rules/style.md", root)).toBe(true);
     expect(isPlanEditablePath(`${root}/.agents/skills/ui-sdk/SKILL.md`, root)).toBe(true);
     expect(isPlanEditablePath("docs/adr/0003-profile-sync-and-harness-handoff.md", root)).toBe(
@@ -122,7 +122,7 @@ describe("evaluatePhasePermission", () => {
     const slug = "my-mission";
     const blocked = [
       `${root}/packages/server/src/index.ts`,
-      `${root}/.agents/scripts.json`,
+      `${root}/.agents/sakti.json`,
       `${root}/.agents/missions/other-mission/spec.md`,
       `${root}/.agents/missions/${slug}/notes.txt`,
     ];

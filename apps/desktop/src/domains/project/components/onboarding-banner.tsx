@@ -31,7 +31,7 @@ const missingArtifacts = (status: OnboardingStatusDto): readonly MissingArtifact
   ...(status.hasAgentsMd ? [] : [{ label: "AGENTS.md", summary: "AGENTS.md" }]),
   ...(status.hasAgentsScripts
     ? []
-    : [{ label: ".agents/scripts.json", summary: ".agents/scripts.json" }]),
+    : [{ label: ".agents/sakti.json", summary: ".agents/sakti.json" }]),
 ];
 
 const [dismissedByWorkspace, setDismissedByWorkspace] = createSignal<Record<string, boolean>>({});
@@ -58,7 +58,7 @@ const hasActiveOnboardingMission = (): boolean =>
 
 /**
  * Docked onboarding card above the Plan composer for folders missing a git
- * commit, `AGENTS.md`, or `.agents/scripts.json`. Running it creates (or
+ * commit, `AGENTS.md`, or `.agents/sakti.json`. Running it creates (or
  * re-focuses) the project's Onboarding Mission and switches into it.
  */
 export const OnboardingCard = () => {
@@ -117,7 +117,7 @@ export const OnboardingCard = () => {
             </div>
             <p class="text-muted-foreground line-clamp-2 min-w-0 flex-1 text-xs leading-relaxed">
               Launch an Onboarding Mission on this project root to scan the repository and installed
-              skills, pick workflow skills per phase, and set up AGENTS.md and .agents/scripts.json.
+              skills, pick workflow skills per phase, and set up AGENTS.md and .agents/sakti.json.
             </p>
             <div class="border-border/70 flex flex-wrap items-center justify-between gap-2 border-t pt-2">
               <span class="text-muted-foreground text-[11px]">

@@ -4,7 +4,7 @@ import { stripSystemProgressUpdate } from "../lib/strip-progress-update";
 
 const DIGEST = `<system_progress_update note="Background progress report from completed Missions — NOT a user request.">
   <mission id="sakti-code:project-onboarding" name="Project Onboarding" workflow="onboarding" outcome="done">
-    Summary: Set up AGENTS.md and .agents/scripts.json.
+    Summary: Set up AGENTS.md and .agents/sakti.json.
   </mission>
 </system_progress_update>`;
 
