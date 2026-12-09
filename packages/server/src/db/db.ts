@@ -575,6 +575,50 @@ const MIGRATIONS: readonly Migration[] = [
       "UPDATE profiles SET roles_json = replace(roles_json, '\"review\"', '\"verify\"')",
     ],
   },
+  {
+    id: 19,
+    name: "orchestration-attempt-guards",
+    // One live attempt per task, enforced by the storage layer instead of by
+    // scheduler discipline. The settling statements come first: real user DBs
+    // carry duplicate live attempts (and duplicate attempt numbers) from the
+    // pre-guard era, and the unique indexes below would otherwise fail to
+    // build and leave the server unable to start.
+    statements: [
+      `UPDATE orchestration_attempts
+         SET status = 'failed',
+             ended_at = CURRENT_TIMESTAMP,
+             last_error = 'settled by migration: duplicate live attempt',
+             failed_stage = 'execution'
+       WHERE status IN ('starting', 'running')
+         AND rowid NOT IN (
+           SELECT MAX(rowid) FROM orchestration_attempts
+            WHERE status IN ('starting', 'running') GROUP BY task_id
+         )`,
+      // Duplicate `(task_id, attempt_number)` pairs get an offset derived from
+      // their rowid, so the renumbered row cannot collide with a live number.
+      `CREATE TEMP TABLE _dup_attempt_numbers AS
+         SELECT rowid AS rid FROM orchestration_attempts
+          WHERE rowid NOT IN (
+            SELECT MIN(rowid) FROM orchestration_attempts GROUP BY task_id, attempt_number
+          )`,
+      `UPDATE orchestration_attempts
+         SET attempt_number = attempt_number + 1000 + rowid
+       WHERE rowid IN (SELECT rid FROM _dup_attempt_numbers)`,
+      "DROP TABLE _dup_attempt_numbers",
+      `CREATE UNIQUE INDEX IF NOT EXISTS orchestration_attempts_task_number_idx
+         ON orchestration_attempts(task_id, attempt_number)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS orchestration_attempts_one_live_idx
+         ON orchestration_attempts(task_id) WHERE status IN ('starting', 'running')`,
+      "ALTER TABLE orchestration_attempts ADD COLUMN runtime_epoch TEXT",
+      "ALTER TABLE orchestration_attempts ADD COLUMN heartbeat_at TEXT",
+      "ALTER TABLE orchestration_attempts ADD COLUMN updated_at TEXT",
+      `CREATE TABLE IF NOT EXISTS orchestration_runtime (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        runtime_epoch TEXT NOT NULL,
+        started_at TEXT NOT NULL
+      )`,
+    ],
+  },
 ];
 
 export interface OpenedDb {

@@ -478,9 +478,26 @@ export const orchestrationAttempts = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
     endedAt: text("ended_at"),
+    /** Boot epoch that spawned this attempt; attempts from earlier epochs are settled at startup. */
+    runtimeEpoch: text("runtime_epoch"),
+    /** Last evidence the worker produced output; the reaper settles attempts whose heartbeat goes stale. */
+    heartbeatAt: text("heartbeat_at"),
+    updatedAt: text("updated_at"),
   },
-  (table) => [index("orchestration_attempts_task_idx").on(table.taskId)],
+  // The one-live-attempt-per-task rule is a partial unique index (migration 19);
+  // Drizzle cannot declare it, so it stays raw SQL only.
+  (table) => [
+    index("orchestration_attempts_task_idx").on(table.taskId),
+    uniqueIndex("orchestration_attempts_task_number_idx").on(table.taskId, table.attemptNumber),
+  ],
 );
+
+/** Singleton row naming the current server boot's epoch; bumped on every startup. */
+export const orchestrationRuntime = sqliteTable("orchestration_runtime", {
+  singleton: integer("singleton").primaryKey(),
+  runtimeEpoch: text("runtime_epoch").notNull(),
+  startedAt: text("started_at").notNull(),
+});
 
 /** The result a completed task hands back: summary, output payload, and diff. */
 export const orchestrationArtifacts = sqliteTable(
