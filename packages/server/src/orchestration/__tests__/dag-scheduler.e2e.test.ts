@@ -1346,6 +1346,48 @@ describe("DagScheduler durable leader wakes", () => {
 });
 
 describe("DagScheduler retry and resume guards", () => {
+  it("names the unmet dependencies when a retried task cannot start yet", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-retry-deps-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          edges: [{ fromKey: "a", kind: "depends_on", toKey: "b" }],
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { description: "Create alpha.ts", key: "a", maxRetries: 1, title: "Alpha" },
+            { description: "Create beta.ts", key: "b", title: "Beta" },
+          ],
+        }),
+      );
+      // Alpha trips its breaker, so beta can never start.
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(
+          workerWorkspaceIdOf(sandbox, "a"),
+        ),
+      );
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(taskByKey(sandbox, "b").status).toBe("pending");
+
+      const retried = await run(
+        sandbox.scheduler.handleManageTask({
+          action: "retry",
+          missionId: sandbox.context.missionId,
+          reason: "beta looked dead",
+          taskId: "b",
+        }),
+      );
+
+      // The answer must not read as "beta is fixed": its blocker is named, so
+      // the Leader retries alpha instead of retrying beta again.
+      expect(retried.detail).toContain("cannot start until these complete: a");
+      expect(retried.taskStatus).toBe("ready");
+      expect(sandbox.calls.started).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
   it("manage_task retry refuses a task with a live worker and names the attempt", async () => {
     const sandbox = makeDagSandbox("sakti-dag-retry-live-");
     try {

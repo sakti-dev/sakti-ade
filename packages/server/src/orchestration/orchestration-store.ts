@@ -549,11 +549,28 @@ export class OrchestrationStore {
   }
 
   /** Tasks the scheduler may spawn right now, oldest first. */
+  /**
+   * Tasks that can launch right now: `ready` **and** with every upstream task
+   * already `completed`. Promotion normally only flips downstream tasks once
+   * their edges are done, but an explicit retry can mark a blocked task `ready`,
+   * and launching it early would run work against a slice that does not exist.
+   */
   listReadyTasks(runId: string): readonly OrchestrationTaskRow[] {
     return this.db
       .select()
       .from(orchestrationTasks)
-      .where(and(eq(orchestrationTasks.runId, runId), eq(orchestrationTasks.status, "ready")))
+      .where(
+        and(
+          eq(orchestrationTasks.runId, runId),
+          eq(orchestrationTasks.status, "ready"),
+          sql`NOT EXISTS (
+            SELECT 1 FROM orchestration_task_edges AS edge
+              JOIN orchestration_tasks AS upstream ON upstream.id = edge.from_task_id
+             WHERE edge.to_task_id = ${orchestrationTasks.id}
+               AND upstream.status <> 'completed'
+          )`,
+        ),
+      )
       .orderBy(asc(orchestrationTasks.createdAt), asc(orchestrationTasks.key))
       .all();
   }

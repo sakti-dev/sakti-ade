@@ -1941,6 +1941,24 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     });
   };
 
+  /** Keys of this task's upstream tasks that have not completed yet. */
+  const unmetDependencyKeys = (taskId: string): string[] =>
+    db
+      .select({ key: orchestrationTasks.key })
+      .from(orchestrationTaskEdges)
+      .innerJoin(
+        orchestrationTasks,
+        eq(orchestrationTaskEdges.fromTaskId, orchestrationTasks.id),
+      )
+      .where(
+        and(
+          eq(orchestrationTaskEdges.toTaskId, taskId),
+          ne(orchestrationTasks.status, "completed"),
+        ),
+      )
+      .all()
+      .map((row) => row.key);
+
   /** `manage_task`: cancel (cascading), retry, or split one orchestration task. */
   const handleManageTask = (input: {
     readonly missionId: string;
@@ -1978,8 +1996,15 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         }
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
         yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
+        // A retried task whose upstream work is unfinished will sit in `ready`
+        // until those complete; naming them is what stops the Leader from
+        // retrying the same task again on the next turn (review M7).
+        const waiting = unmetDependencyKeys(task.id);
         return {
-          detail: "task reset to ready",
+          detail:
+            waiting.length === 0
+              ? "task reset to ready"
+              : `task reset to ready, but it cannot start until these complete: ${waiting.join(", ")}`,
           taskId: task.id,
           taskStatus: "ready",
         };
