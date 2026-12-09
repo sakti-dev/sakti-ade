@@ -34,6 +34,7 @@ import type {
 import { make as makeKeyedLock } from "../shared/keyed-lock.ts";
 import { runGit } from "../worktree/git.ts";
 import type { WorktreeSetupResult } from "../worktree/worktree-setup.ts";
+import { detectSetupCommand } from "../worktree/worktree-setup.ts";
 import {
   commitMissionSpecFiles,
   createWorkerWorktree,
@@ -2135,11 +2136,15 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       // install`) before its turn starts, so no worker burns its first
       // attempt on missing dependencies. Best-effort: a failed setup never
       // blocks the spawn, it only surfaces as a progress message.
-      const setup = yield* callbacks.setupWorktree(claimed.worktreePath);
-      if (setup.ran && !setup.ok) {
+      //
+      // Detection runs here, not inside the callback, so the "running" line
+      // can name the command while the install is still going: a worktree
+      // with nothing to install stays silent.
+      const detectedSetup = detectSetupCommand(claimed.worktreePath);
+      if (detectedSetup !== null) {
         store.recordMessage({
           attemptId: attempt.id,
-          body: `worktree setup failed (${setup.command}): ${setup.tail.join(" | ")}`,
+          body: `worktree setup: ${detectedSetup.command} (running)`,
           generation: run.consumerGeneration,
           kind: "progress",
           runId: run.id,
@@ -2147,11 +2152,20 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           taskId: task.id,
         });
       }
-      registerWatchdogAttempt({
-        attemptId: attempt.id,
-        task,
-        workerWorkspaceId: claimed.workerWorkspaceId,
-      });
+      const setup = yield* callbacks.setupWorktree(claimed.worktreePath);
+      if (setup.ran) {
+        store.recordMessage({
+          attemptId: attempt.id,
+          body: setup.ok
+            ? `worktree setup finished (${setup.command})`
+            : `worktree setup failed (${setup.command}): ${setup.tail.join(" | ")}`,
+          generation: run.consumerGeneration,
+          kind: "progress",
+          runId: run.id,
+          sender: "leader",
+          taskId: task.id,
+        });
+      }
       yield* callbacks.startWorkerTurn(
         claimed.workerWorkspaceId,
         buildWorkerPrompt({
@@ -2172,6 +2186,14 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         }),
         run.missionWorkspaceId,
       );
+      // Registered only once the turn is live: the watchdog's inactivity clock
+      // measures a dispatching worker, and a multi-minute install is not a
+      // struggling worker (review M1).
+      registerWatchdogAttempt({
+        attemptId: attempt.id,
+        task,
+        workerWorkspaceId: claimed.workerWorkspaceId,
+      });
       if (!store.markAttemptDispatched(attempt.id)) {
         // The attempt settled while its worktree was prepared (a cancel or an
         // interrupt): the dispatch is a logged no-op, never a resurrection.

@@ -33,6 +33,8 @@ import type {
   OrchestrationTaskRow,
 } from "../orchestration-store.ts";
 import { contractFilesOf, OrchestrationStore } from "../orchestration-store.ts";
+import { StruggleWatchdog } from "../struggle-watchdog.ts";
+import type { WatchdogAttemptRegistration } from "../struggle-watchdog.ts";
 
 const HARNESS_SCRIPT_PATH = path.resolve(import.meta.dirname, "../../harness/mock-acp-harness.ts");
 const AUTH = { authorization: "Bearer test-token" };
@@ -110,11 +112,28 @@ const SUCCESS_SETUP: WorktreeSetupResult = {
   tail: [],
 };
 
+/**
+ * A real watchdog that pushes every registration onto a shared event log, so a
+ * test can assert when tracking starts relative to other launch events.
+ */
+const makeRecordingWatchdog = (events: string[]): StruggleWatchdog => {
+  const watchdog = new StruggleWatchdog();
+  const register = watchdog.registerAttempt;
+  Object.defineProperty(watchdog, "registerAttempt", {
+    value: (registration: WatchdogAttemptRegistration): void => {
+      events.push(`watchdog:register:${registration.workerWorkspaceId}`);
+      register(registration);
+    },
+  });
+  return watchdog;
+};
+
 /** Callback replacements a test may need (slow setup, a dying turn start). */
 interface DagSandboxOverrides {
   readonly missionContext?: DagSchedulerCallbacks["missionContext"] | undefined;
   readonly setupWorktree?: DagSchedulerCallbacks["setupWorktree"] | undefined;
   readonly startWorkerTurn?: DagSchedulerCallbacks["startWorkerTurn"] | undefined;
+  readonly watchdog?: StruggleWatchdog | undefined;
 }
 
 /**
@@ -232,6 +251,7 @@ const makeDagSandbox = (
     db: opened.db,
     prepareScope,
     store,
+    watchdog: overrides.watchdog,
   });
 
   const startingAttempts = (): number => {
@@ -340,6 +360,26 @@ const writeAndComplete = (
 
 const missionFileExists = (sandbox: DagSandbox, fileName: string): boolean =>
   fs.existsSync(path.join(sandbox.context.missionWorktreePath, fileName));
+
+/**
+ * Commits a `bun.lock` onto the Mission branch so a launch detects a
+ * `bun install` setup for its worker worktree (the sandbox repo has no
+ * lockfile, so worktree setup is otherwise never detected).
+ */
+const commitDetectedSetup = (sandbox: DagSandbox): void => {
+  const { missionWorktreePath } = sandbox.context;
+  fs.writeFileSync(path.join(missionWorktreePath, "bun.lock"), "lockfileVersion = 1\n");
+  git(missionWorktreePath, ["add", "bun.lock"]);
+  git(missionWorktreePath, ["commit", "-q", "-m", "add bun.lock"]);
+};
+
+/** Every `progress` message body of the sandbox run, oldest first. */
+const progressBodies = (sandbox: DagSandbox): readonly string[] =>
+  (
+    sandbox.opened.sqlite
+      .prepare(`SELECT body FROM orchestration_messages WHERE kind = 'progress' ORDER BY rowid`)
+      .all() as { body: string }[]
+  ).map((message) => message.body);
 
 const DIAMOND: readonly TaskSpecInput[] = [
   {
@@ -597,13 +637,18 @@ describe("DagScheduler parallel dag run", () => {
       expect(new Set(sandbox.calls.setups.map((call) => call.worktreePath))).toEqual(
         worktreePaths,
       );
-      // A successful setup stays silent: no run message is recorded.
+      // A successful setup surfaces as its own progress line, never as a
+      // failure. This repo detects no setup command, so the "running" line is
+      // absent; only the outcome is recorded once per worker.
       const messages = sandbox.opened.sqlite
         .prepare(`SELECT body FROM orchestration_messages WHERE kind = 'progress'`)
         .all() as { body: string }[];
       expect(
-        messages.some((message) => message.body.startsWith("worktree setup")),
-      ).toBe(false);
+        messages.filter((message) => message.body.startsWith("worktree setup failed")),
+      ).toHaveLength(0);
+      expect(
+        messages.filter((message) => message.body.startsWith("worktree setup finished")),
+      ).toHaveLength(2);
     } finally {
       sandbox.dispose();
     }
@@ -733,6 +778,107 @@ describe("DagScheduler claim-then-fork launches", () => {
       expect(logs.some((line) => line.includes("launch"))).toBe(true);
     } finally {
       spy.mockRestore();
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("DagScheduler launch progress and watchdog timing", () => {
+  const SOLO: readonly TaskSpecInput[] = [
+    { description: "Create alpha.ts", key: "a", ownedPaths: ["alpha.ts"], title: "Alpha" },
+  ];
+
+  it("records the setup phase before a slow setup and its outcome after it", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-setup-progress-", SUCCESS_SETUP, {
+      setupWorktree: () => Effect.sleep("80 millis").pipe(Effect.as(SUCCESS_SETUP)),
+    });
+    try {
+      commitDetectedSetup(sandbox);
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: SOLO,
+        }),
+      );
+      const bodies = progressBodies(sandbox);
+      const claimed = bodies.findIndex((body) => body.startsWith("claimed attempt"));
+      const running = bodies.indexOf("worktree setup: bun install (running)");
+      const finished = bodies.findIndex((body) => body.startsWith("worktree setup finished"));
+      expect(claimed).toBeGreaterThanOrEqual(0);
+      expect(running).toBeGreaterThan(claimed);
+      expect(finished).toBeGreaterThan(running);
+      // The worker still starts after a successful setup.
+      expect(sandbox.calls.started).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("registers the struggle watchdog only after the setup resolved", async () => {
+    const events: string[] = [];
+    const sandbox = makeDagSandbox("sakti-dag-watchdog-post-dispatch-", SUCCESS_SETUP, {
+      setupWorktree: (worktreePath) =>
+        Effect.gen(function* slowSetup() {
+          events.push(`setup:start:${worktreePath}`);
+          yield* Effect.sleep("80 millis");
+          events.push(`setup:end:${worktreePath}`);
+          return SUCCESS_SETUP;
+        }),
+      startWorkerTurn: (workerWorkspaceId) =>
+        Effect.sync(() => {
+          events.push(`start:${workerWorkspaceId}`);
+        }),
+      watchdog: makeRecordingWatchdog(events),
+    });
+    try {
+      commitDetectedSetup(sandbox);
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: SOLO,
+        }),
+      );
+      const attempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      expect(attempt?.status).toBe("running");
+      const setupEnd = events.indexOf(`setup:end:${attempt?.worktreePath ?? ""}`);
+      const started = events.indexOf(`start:${attempt?.workerWorkspaceId ?? ""}`);
+      const registered = events.indexOf(
+        `watchdog:register:${attempt?.workerWorkspaceId ?? ""}`,
+      );
+      expect(setupEnd).toBeGreaterThanOrEqual(0);
+      expect(started).toBeGreaterThan(setupEnd);
+      // The inactivity clock starts at dispatch, not during a real install.
+      expect(registered).toBeGreaterThan(started);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("never registers a watchdog attempt when the first turn fails to start", async () => {
+    const events: string[] = [];
+    const sandbox = makeDagSandbox("sakti-dag-watchdog-no-dispatch-", SUCCESS_SETUP, {
+      startWorkerTurn: () =>
+        Effect.sync(() => {
+          throw new Error("harness exploded");
+        }),
+      watchdog: makeRecordingWatchdog(events),
+    });
+    try {
+      commitDetectedSetup(sandbox);
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: SOLO,
+        }),
+      );
+      const attempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      expect(attempt?.status).toBe("failed");
+      // Settling an attempt the watchdog never tracked is a no-op.
+      expect(events).toEqual([]);
+    } finally {
       sandbox.dispose();
     }
   });
