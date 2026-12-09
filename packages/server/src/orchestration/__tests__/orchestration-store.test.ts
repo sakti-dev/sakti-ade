@@ -565,7 +565,9 @@ describe("OrchestrationStore messages", () => {
         taskId,
       });
 
-      expect(question.deliveryState).toBe("pending");
+      // Ordinary messages are born delivered: they reached their reader when
+      // the row was written. Only a wake brief starts pending.
+      expect(question.deliveryState).toBe("delivered");
       expect(store.getRunSnapshot(run.id)?.messages.map((row) => row.kind)).toEqual([
         "question",
         "steer",
@@ -575,6 +577,75 @@ describe("OrchestrationStore messages", () => {
       expect(
         store.getRunSnapshot(run.id)?.messages.find((row) => row.id === steer.id)?.deliveryState,
       ).toBe("delivered");
+    });
+  });
+});
+
+describe("OrchestrationStore message delivery truth", () => {
+  const seedRunRow = (sqlite: DatabaseSync): { runId: string; taskId: string } => {
+    seedMission(sqlite);
+    sqlite
+      .prepare(
+        "INSERT INTO orchestration_runs (id, mission_workspace_id, mode, status) VALUES ('r1', 'ws-mission', 'dag', 'running')"
+      )
+      .run();
+    sqlite
+      .prepare(
+        `INSERT INTO orchestration_tasks (id, run_id, key, title, description, role, status)
+         VALUES ('t1', 'r1', 'a', 'A', 'a', 'worker', 'running')`
+      )
+      .run();
+    return { runId: "r1", taskId: "t1" };
+  };
+
+  it("writes ordinary messages as already delivered", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskId } = seedRunRow(opened.sqlite);
+
+      const message = store.recordMessage({
+        body: "claimed attempt 1",
+        kind: "progress",
+        runId,
+        sender: "leader",
+        taskId,
+      });
+
+      expect(message.deliveryState).toBe("delivered");
+    });
+  });
+
+  it("keeps a wake brief pending and attributes it to the system", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskId } = seedRunRow(opened.sqlite);
+
+      const wake = store.recordPendingWake({
+        body: "# Escalation",
+        generation: 1,
+        runId,
+        taskId,
+      });
+
+      expect(wake.deliveryState).toBe("pending");
+      // The brief is a system escalation; calling it `leader` made the Leader's
+      // own view read its escalations back as its progress notes.
+      expect(wake.sender).toBe("watchdog");
+      expect(wake.metadataJson).toBe('{"wake":true}');
+    });
+  });
+
+  it("closes a finished run's pending wakes", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskId } = seedRunRow(opened.sqlite);
+      const wake = store.recordPendingWake({
+        body: "# Escalation",
+        generation: 1,
+        runId,
+        taskId,
+      });
+
+      expect(store.closePendingWakes(runId)).toBe(1);
+      expect(store.markWakeDelivered(wake.id)).toBe(false);
+      expect(store.listPendingWakes(runId)).toEqual([]);
     });
   });
 });

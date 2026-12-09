@@ -3481,6 +3481,11 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       })
       .where(eq(orchestrationRuns.id, runId))
       .run();
+    // A terminal run has nobody left to wake: closing its briefs keeps the
+    // ledger from claiming escalations are owed forever.
+    if (!SCHEDULABLE_RUN_STATUSES.includes(status)) {
+      store.closePendingWakes(runId);
+    }
   };
 
   const setTaskStatus = (taskId: string, status: OrchestrationTaskStatus): void => {

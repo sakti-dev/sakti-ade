@@ -359,6 +359,8 @@ export interface RecordMessageInput {
   readonly body: string;
   readonly metadataJson?: string | null;
   readonly generation?: number;
+  /** Defaults to `delivered`; only a wake brief starts `pending`. */
+  readonly deliveryState?: OrchestrationDeliveryState;
 }
 
 /**
@@ -1073,13 +1075,21 @@ export class OrchestrationStore {
     });
   }
 
-  /** Appends one durable worker/leader/watchdog message. */
+  /**
+   * Appends one durable worker/leader/watchdog message.
+   *
+   * `delivery_state` defaults to `delivered`: every caller writes the row when
+   * the message already reached its reader (a run note, a worker.s report), and
+   * only a wake brief is `pending` until a Leader turn consumes it. The column
+   * used to say `pending` for everything, which made "how many undelivered
+   * briefs do I have" unanswerable.
+   */
   recordMessage(input: RecordMessageInput): OrchestrationMessageRow {
     const message: OrchestrationMessageRow = {
       attemptId: input.attemptId ?? null,
       body: input.body,
       createdAt: nowIso(),
-      deliveryState: "pending",
+      deliveryState: input.deliveryState ?? "delivered",
       generation: input.generation ?? 1,
       id: randomUUID(),
       kind: input.kind,
@@ -1114,13 +1124,36 @@ export class OrchestrationStore {
     return this.recordMessage({
       attemptId: input.attemptId ?? null,
       body: input.body,
+      deliveryState: "pending",
       generation: input.generation,
       kind: "progress",
       metadataJson: WAKE_METADATA_JSON,
       runId: input.runId,
-      sender: "leader",
+      // A brief is a system escalation, not Leader speech: attributing it to
+      // the Leader made its own escalations read as its progress notes.
+      sender: "watchdog",
       taskId: input.taskId,
     });
+  }
+
+  /**
+   * Closes every still-undelivered brief of a finished run. A terminal run has
+   * nobody left to wake, so leaving the rows `pending` only makes the ledger
+   * claim escalations are owed forever.
+   */
+  closePendingWakes(runId: string): number {
+    const result = this.db
+      .update(orchestrationMessages)
+      .set({ deliveryState: "delivered" })
+      .where(
+        and(
+          eq(orchestrationMessages.runId, runId),
+          eq(orchestrationMessages.deliveryState, "pending"),
+          like(orchestrationMessages.metadataJson, WAKE_METADATA_LIKE),
+        ),
+      )
+      .run();
+    return Number(result.changes);
   }
 
   /** Flips one wake brief to `delivered`; false when it already was. */
