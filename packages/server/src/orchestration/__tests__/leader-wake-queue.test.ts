@@ -7,12 +7,18 @@ describe("LeaderWakeQueue", () => {
     const queue = new LeaderWakeQueue();
     expect(queue.size("mission-1")).toBe(0);
 
-    queue.enqueue("mission-1", "brief: worker a struggling");
+    queue.enqueue("mission-1", "brief: worker a struggling", "wake-1");
     queue.enqueue("mission-1", "brief: worker b out of scope");
 
     expect(queue.size("mission-1")).toBe(2);
-    expect(queue.dequeue("mission-1")).toBe("brief: worker a struggling");
-    expect(queue.dequeue("mission-1")).toBe("brief: worker b out of scope");
+    expect(queue.dequeue("mission-1")).toStrictEqual({
+      prompt: "brief: worker a struggling",
+      wakeId: "wake-1",
+    });
+    expect(queue.dequeue("mission-1")).toStrictEqual({
+      prompt: "brief: worker b out of scope",
+      wakeId: null,
+    });
     expect(queue.dequeue("mission-1")).toBeNull();
     expect(queue.size("mission-1")).toBe(0);
   });
@@ -24,7 +30,7 @@ describe("LeaderWakeQueue", () => {
 
     queue.clear("mission-1");
     expect(queue.dequeue("mission-1")).toBeNull();
-    expect(queue.dequeue("mission-2")).toBe("two");
+    expect(queue.dequeue("mission-2")?.prompt).toBe("two");
   });
 
   it("drops the oldest wake past capacity so a busy Leader is not flooded", () => {
@@ -36,8 +42,8 @@ describe("LeaderWakeQueue", () => {
     // Overflow: the oldest brief is the stalest context, so it goes first.
     expect(queue.enqueue("mission-1", "wake 4")).toBe(false);
     expect(queue.size("mission-1")).toBe(3);
-    expect(queue.dequeue("mission-1")).toBe("wake 2");
-    expect(queue.dequeue("mission-1")).toBe("wake 3");
-    expect(queue.dequeue("mission-1")).toBe("wake 4");
+    expect(queue.dequeue("mission-1")?.prompt).toBe("wake 2");
+    expect(queue.dequeue("mission-1")?.prompt).toBe("wake 3");
+    expect(queue.dequeue("mission-1")?.prompt).toBe("wake 4");
   });
 });

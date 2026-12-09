@@ -114,6 +114,7 @@ import type {
   DagMissionContext,
   DagScheduler,
   DagSchedulerCallbacks,
+  LeaderWakeRef,
 } from "../orchestration/dag-scheduler.ts";
 import { LeaderWakeQueue } from "../orchestration/leader-wake-queue.ts";
 import { WorkerPromptQueue } from "./worker-prompt-queue.ts";
@@ -4438,6 +4439,19 @@ export class ChatHub extends Context.Service<
          * already had an active turn. Only a live orchestration run still
          * needs the brief: a finished run makes every queued brief stale.
          */
+        /**
+         * Marks the durable brief row the wake prompt came from as delivered.
+         * Until this runs the row stays `pending`, so a restart redrives it.
+         */
+        const markWakeDelivered = (
+          wake: LeaderWakeRef | undefined
+        ): Effect.Effect<void> =>
+          Effect.sync(() => {
+            if (wake !== undefined) {
+              orchestrationStore.markWakeDelivered(wake.wakeId);
+            }
+          });
+
         const deliverQueuedLeaderWake = (
           workspaceId: string
         ): Effect.Effect<void> =>
@@ -4452,9 +4466,14 @@ export class ChatHub extends Context.Service<
             }
             console.log("[chat-hub] leader.wake.delivered", {
               missionWorkspaceId: workspaceId,
-              promptPreview: queuedWake.slice(0, 160),
+              promptPreview: queuedWake.prompt.slice(0, 160),
             });
-            yield* startMissionTurn(workspaceId, queuedWake);
+            yield* startMissionTurn(workspaceId, queuedWake.prompt);
+            yield* markWakeDelivered(
+              queuedWake.wakeId === null
+                ? undefined
+                : { wakeId: queuedWake.wakeId }
+            );
           });
 
         /**
@@ -4640,7 +4659,7 @@ export class ChatHub extends Context.Service<
               steerCancels.delete(workerWorkspaceId);
               yield* withSpawner(startTurn(workerWorkspaceId, message));
             }),
-          wakeLeader: (leaderWorkspaceId, prompt) => {
+          wakeLeader: (leaderWorkspaceId, prompt, wake) => {
             console.log("[chat-hub] leader.wake", {
               missionWorkspaceId: leaderWorkspaceId,
               promptPreview: prompt.slice(0, 160),
@@ -4648,14 +4667,20 @@ export class ChatHub extends Context.Service<
             if (activeTurns.has(leaderWorkspaceId)) {
               // The brief stays relevant after the current turn: queue it for
               // delivery on turn end instead of silently dropping it.
-              leaderWakeQueue.enqueue(leaderWorkspaceId, prompt);
+              leaderWakeQueue.enqueue(
+                leaderWorkspaceId,
+                prompt,
+                wake?.wakeId ?? null
+              );
               console.log("[chat-hub] leader.wake.queued", {
                 missionWorkspaceId: leaderWorkspaceId,
                 queued: leaderWakeQueue.size(leaderWorkspaceId),
               });
               return Effect.void;
             }
-            return startMissionTurn(leaderWorkspaceId, prompt);
+            return startMissionTurn(leaderWorkspaceId, prompt).pipe(
+              Effect.tap(() => markWakeDelivered(wake))
+            );
           },
         };
 

@@ -103,9 +103,7 @@ describe("sweepOrphanedWorktrees", () => {
       workersRoot: workerWorktreesRoot(root),
     });
 
-    expect([...first.removed].toSorted()).toEqual(
-      [settledPath, orphanPath].toSorted()
-    );
+    expect(new Set(first.removed)).toStrictEqual(new Set([settledPath, orphanPath]));
     expect(first.kept).toEqual([livePath]);
     expect(store.released).toEqual(["a-settled"]);
     expect(fs.existsSync(settledPath)).toBe(false);
@@ -157,9 +155,7 @@ describe("sweepOrphanedWorktrees", () => {
     });
 
     expect(outcome.removed).toEqual([]);
-    expect([...outcome.kept].toSorted()).toEqual(
-      [freshOrphan, parkedPath].toSorted()
-    );
+    expect(new Set(outcome.kept)).toStrictEqual(new Set([freshOrphan, parkedPath]));
     expect(store.released).toEqual([]);
     expect(fs.existsSync(parkedPath)).toBe(true);
     expect(fs.existsSync(freshOrphan)).toBe(true);

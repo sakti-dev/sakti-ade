@@ -10,8 +10,12 @@ import type { AttemptWorktreeRow } from "./orchestration-store.ts";
  * live (`starting`/`running`) or waiting on a Leader reply (`parked`), and its
  * directory must survive the sweep.
  */
-const SETTLED_ATTEMPT_STATUSES: readonly AttemptWorktreeRow["status"][] =
-  new Set(["completed", "failed", "circuit_broken", "cancelled"]);
+const SETTLED_ATTEMPT_STATUSES = new Set<AttemptWorktreeRow["status"]>([
+  "completed",
+  "failed",
+  "circuit_broken",
+  "cancelled",
+]);
 
 /**
  * An unrouted directory younger than this is left alone: a launch creates its

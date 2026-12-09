@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, like, sql } from "drizzle-orm";
 
 import type { Db } from "../db/db.ts";
 import {
@@ -328,6 +328,22 @@ export interface RecordMessageInput {
   readonly body: string;
   readonly metadataJson?: string | null;
   readonly generation?: number;
+}
+
+/**
+ * Marker on a Leader brief row: `listPendingWakes` uses it to distinguish a
+ * wake (undelivered until the Leader's turn starts) from the progress notes the
+ * scheduler writes for the same run.
+ */
+const WAKE_METADATA_JSON = `{"wake":true}`;
+const WAKE_METADATA_LIKE = `%${WAKE_METADATA_JSON}%`;
+
+export interface RecordPendingWakeInput {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly attemptId?: string | null;
+  readonly body: string;
+  readonly generation: number;
 }
 
 export interface IdempotentReceiptInput {
@@ -932,6 +948,59 @@ export class OrchestrationStore {
       .where(inArray(orchestrationMessages.id, [...messageIds]))
       .run();
     return Number(result.changes);
+  }
+
+  /**
+   * Records a Leader brief durably *before* it is handed to the Leader. The row
+   * stays `pending` until the hub confirms a turn received it, so a restart can
+   * redrive every brief the Leader never saw (review M6) instead of losing it.
+   */
+  recordPendingWake(input: RecordPendingWakeInput): OrchestrationMessageRow {
+    return this.recordMessage({
+      attemptId: input.attemptId ?? null,
+      body: input.body,
+      generation: input.generation,
+      kind: "progress",
+      metadataJson: WAKE_METADATA_JSON,
+      runId: input.runId,
+      sender: "leader",
+      taskId: input.taskId,
+    });
+  }
+
+  /** Flips one wake brief to `delivered`; false when it already was. */
+  markWakeDelivered(messageId: string): boolean {
+    const result = this.db
+      .update(orchestrationMessages)
+      .set({ deliveryState: "delivered" })
+      .where(
+        and(
+          eq(orchestrationMessages.id, messageId),
+          eq(orchestrationMessages.deliveryState, "pending"),
+        ),
+      )
+      .run();
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Undelivered wake briefs of one run, oldest first and bounded by `limit`, so
+   * a wake storm replays as a few briefs instead of one giant turn.
+   */
+  listPendingWakes(runId: string, limit = 8): OrchestrationMessageRow[] {
+    return this.db
+      .select()
+      .from(orchestrationMessages)
+      .where(
+        and(
+          eq(orchestrationMessages.runId, runId),
+          eq(orchestrationMessages.deliveryState, "pending"),
+          like(orchestrationMessages.metadataJson, WAKE_METADATA_LIKE),
+        ),
+      )
+      .orderBy(orchestrationMessages.createdAt)
+      .limit(limit)
+      .all();
   }
 
   /**

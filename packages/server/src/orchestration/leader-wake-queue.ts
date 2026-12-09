@@ -12,13 +12,19 @@
 
 const DEFAULT_CAPACITY = 3;
 
+export interface LeaderWake {
+  readonly prompt: string;
+  /** Durable brief row this prompt came from, when it has one. */
+  readonly wakeId: string | null;
+}
+
 export interface LeaderWakeQueueOptions {
   /** Maximum queued briefs per Mission; the oldest is dropped on overflow. */
   readonly capacity?: number;
 }
 
 export class LeaderWakeQueue {
-  private readonly queues = new Map<string, string[]>();
+  private readonly queues = new Map<string, LeaderWake[]>();
   private readonly capacity: number;
 
   constructor(options: LeaderWakeQueueOptions = {}) {
@@ -29,16 +35,21 @@ export class LeaderWakeQueue {
    * Queues one brief. Returns true when it fit or was queued; false when the
    * queue was full and this brief replaced the oldest entry.
    */
-  readonly enqueue = (missionWorkspaceId: string, prompt: string): boolean => {
+  readonly enqueue = (
+    missionWorkspaceId: string,
+    prompt: string,
+    wakeId: string | null = null,
+  ): boolean => {
     const queue = this.queues.get(missionWorkspaceId) ?? [];
     const overflow = queue.length >= this.capacity;
-    const next = overflow ? [...queue.slice(1), prompt] : [...queue, prompt];
+    const wake: LeaderWake = { prompt, wakeId };
+    const next = overflow ? [...queue.slice(1), wake] : [...queue, wake];
     this.queues.set(missionWorkspaceId, next);
     return !overflow;
   };
 
   /** Next brief in arrival order, or null when the Mission has none queued. */
-  readonly dequeue = (missionWorkspaceId: string): string | null => {
+  readonly dequeue = (missionWorkspaceId: string): LeaderWake | null => {
     const queue = this.queues.get(missionWorkspaceId);
     if (queue === undefined || queue.length === 0) {
       return null;

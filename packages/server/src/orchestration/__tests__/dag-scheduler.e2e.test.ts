@@ -244,9 +244,14 @@ const makeDagSandbox = (
         Effect.sync(() => {
           calls.steered.push({ message, workerWorkspaceId });
         }),
-      wakeLeader: (missionWorkspaceId, prompt) =>
+      wakeLeader: (missionWorkspaceId, prompt, wake) =>
         Effect.sync(() => {
           calls.wakeLeader.push({ missionWorkspaceId, prompt });
+          // Mirror the hub: a wake that reached a turn marks its durable row
+          // delivered, so a later boot redrive skips it.
+          if (wake !== undefined) {
+            store.markWakeDelivered(wake.wakeId);
+          }
         }),
     },
     db: opened.db,
@@ -1232,6 +1237,108 @@ describe("DagScheduler epoch-fenced startup recovery", () => {
         "settled: live attempt carried the current epoch at boot",
       );
       expect(settledAttempt?.liveness).toBe("unverifiable");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("DagScheduler durable leader wakes", () => {
+  /** Wake rows of a sandbox run, oldest first, as the store would redrive them. */
+  const wakeRows = (
+    sandbox: DagSandbox,
+    runId: string,
+  ): readonly { body: string; deliveryState: string; id: string }[] =>
+    sandbox.opened.sqlite
+      .prepare(
+        `SELECT body, delivery_state AS deliveryState, id FROM orchestration_messages
+          WHERE run_id = ? AND metadata_json LIKE '%"wake":true%' ORDER BY created_at, rowid`,
+      )
+      .all(runId) as { body: string; deliveryState: string; id: string }[];
+
+  const setWakeState = (sandbox: DagSandbox, wakeId: string, state: string): void => {
+    sandbox.opened.sqlite
+      .prepare("UPDATE orchestration_messages SET delivery_state = ? WHERE id = ?")
+      .run(state, wakeId);
+  };
+
+  it("records one durable brief per escalation and marks it delivered on delivery", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-durable-wakes-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { description: "Create alpha.ts", key: "a", maxRetries: 1, title: "Alpha" },
+            { description: "Create beta.ts", key: "b", maxRetries: 1, title: "Beta" },
+          ],
+        }),
+      );
+
+      // Both workers die without reporting, each tripping its breaker.
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(workerWorkspaceIdOf(sandbox, "a")),
+      );
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(workerWorkspaceIdOf(sandbox, "b")),
+      );
+
+      expect(sandbox.calls.wakeLeader).toHaveLength(2);
+      const rows = wakeRows(sandbox, sandbox.snapshot()?.run.id ?? "");
+      expect(rows).toHaveLength(2);
+      // The sandbox hub marks delivery the way ChatHub does.
+      expect(rows.map((row) => row.deliveryState)).toEqual(["delivered", "delivered"]);
+      expect(rows[0]?.body).toContain("Orchestration needs a decision");
+      expect(rows[1]?.body).toContain("Orchestration needs a decision");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("redrives only undelivered briefs at boot, bounded and idempotent", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-wake-redrive-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { description: "Create alpha.ts", key: "a", maxRetries: 1, title: "Alpha" },
+            { description: "Create beta.ts", key: "b", maxRetries: 1, title: "Beta" },
+          ],
+        }),
+      );
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(workerWorkspaceIdOf(sandbox, "a")),
+      );
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(workerWorkspaceIdOf(sandbox, "b")),
+      );
+      const runId = sandbox.snapshot()?.run.id ?? "";
+      const rows = wakeRows(sandbox, runId);
+      expect(rows).toHaveLength(2);
+      const wakesBefore = sandbox.calls.wakeLeader.length;
+
+      // The previous process died before the Leader saw the second brief, while
+      // the first had already been delivered.
+      const undelivered = rows[1];
+      if (undelivered === undefined) {
+        throw new Error("expected two wake rows");
+      }
+      setWakeState(sandbox, undelivered.id, "pending");
+
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup());
+
+      expect(sandbox.calls.wakeLeader).toHaveLength(wakesBefore + 1);
+      expect(sandbox.calls.wakeLeader.at(-1)?.prompt).toBe(undelivered.body);
+      expect(
+        wakeRows(sandbox, runId).find((row) => row.id === undelivered.id)?.deliveryState,
+      ).toBe("delivered");
+
+      // Nothing is pending any more, so a second boot replays nothing.
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup());
+      expect(sandbox.calls.wakeLeader).toHaveLength(wakesBefore + 1);
     } finally {
       sandbox.dispose();
     }

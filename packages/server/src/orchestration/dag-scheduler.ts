@@ -170,6 +170,14 @@ export interface DagMissionContext {
   readonly specFiles?: readonly string[] | undefined;
 }
 
+/**
+ * The durable brief row a wake prompt came from, so the consumer that actually
+ * delivers the turn can mark the row delivered.
+ */
+export interface LeaderWakeRef {
+  readonly wakeId: string;
+}
+
 /** The `ChatHub` capabilities the scheduler drives (no env requirements). */
 export interface DagSchedulerCallbacks {
   /** Re-projects and broadcasts `mission.orchestration.updated`. */
@@ -196,8 +204,16 @@ export interface DagSchedulerCallbacks {
   ) => Effect.Effect<"queued" | "sent">;
   /** Delivers a Leader `steer` into the running worker turn. */
   readonly steerWorkerTurn: (workerWorkspaceId: string, message: string) => Effect.Effect<void>;
-  /** Wakes the Mission (Leader) session with a question or failure packet. */
-  readonly wakeLeader: (missionWorkspaceId: string, prompt: string) => Effect.Effect<void>;
+  /**
+   * Wakes the Mission (Leader) session with a question or failure packet. The
+   * `wake` ref names the durable brief row the prompt came from, so the hub can
+   * mark it delivered once a turn really received it.
+   */
+  readonly wakeLeader: (
+    missionWorkspaceId: string,
+    prompt: string,
+    wake?: LeaderWakeRef
+  ) => Effect.Effect<void>;
 }
 
 /** What one committed launch claim settled before any slow work begins. */
@@ -1258,6 +1274,43 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   };
 
   /**
+   * Writes a Leader brief durably, then wakes the Leader.
+   *
+   * The row is the source of truth: it stays `pending` until the hub confirms a
+   * turn received the brief, so a restart redrives whatever the Leader never
+   * saw (review M6). A wake that fails to start is logged and left pending for
+   * that redrive instead of vanishing with the process.
+   */
+  const wakeLeaderDurably = (input: {
+    readonly attemptId?: string | null;
+    readonly prompt: string;
+    readonly run: OrchestrationRunRow;
+    readonly task: OrchestrationTaskRow;
+  }): Effect.Effect<void> => {
+    const wake = store.recordPendingWake({
+      attemptId: input.attemptId ?? null,
+      body: input.prompt,
+      generation: input.run.consumerGeneration,
+      runId: input.run.id,
+      taskId: input.task.id,
+    });
+    return callbacks
+      .wakeLeader(input.run.missionWorkspaceId, input.prompt, { wakeId: wake.id })
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => {
+            console.log("[dag-scheduler] leader.wake.failed", {
+              cause: String(cause),
+              missionWorkspaceId: input.run.missionWorkspaceId,
+              taskKey: input.task.key,
+              wakeId: wake.id,
+            });
+          })
+        )
+      );
+  };
+
+  /**
    * Turns one `WatchdogAlert` into the three durable effects the Leader needs:
    * an `orchestration_messages` row, a `mission.orchestration.updated`
    * broadcast with the `struggling` health, and an Intervention Brief that
@@ -1298,9 +1351,9 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         taskId: task.id,
       });
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
-      yield* callbacks.wakeLeader(
-        run.missionWorkspaceId,
-        buildInterventionBriefPrompt({
+      yield* wakeLeaderDurably({
+        attemptId: attempt.id,
+        prompt: buildInterventionBriefPrompt({
           outOfScopePaths: alert.outOfScopePaths,
           reason: alert.reason,
           recentErrors: alert.recentErrors,
@@ -1311,7 +1364,9 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           workerStatus: attempt.status,
           workerWorkspaceId: alert.workerWorkspaceId,
         }),
-      );
+        run,
+        task,
+      });
     });
 
   /** Feeds one ACP tool frame of a worker into its attempt's health record. */
@@ -1747,16 +1802,18 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         sender: "worker",
         taskId: task.id,
       });
-      yield* callbacks.wakeLeader(
-        run.missionWorkspaceId,
-        buildLeaderQuestionPrompt({
+      yield* wakeLeaderDurably({
+        attemptId: attempt.id,
+        prompt: buildLeaderQuestionPrompt({
           kind: input.kind,
           message: input.message,
           taskId: task.id,
           taskKey: task.key,
           taskTitle: task.title,
         }),
-      );
+        run,
+        task,
+      });
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
       yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
       return {
@@ -2098,6 +2155,25 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           workerWorkspaces.add(attempt.workerWorkspaceId);
         }
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        // Briefs the previous process never delivered: replay them, bounded, so
+        // a crash cannot silently swallow the Leader's escalation (review M6).
+        // A wake that fails again stays pending for the next boot.
+        for (const wake of store.listPendingWakes(run.id)) {
+          console.log("[dag-scheduler] startup.wake_redriven", {
+            missionWorkspaceId: run.missionWorkspaceId,
+            wakeId: wake.id,
+          });
+          yield* callbacks.wakeLeader(run.missionWorkspaceId, wake.body, { wakeId: wake.id }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.sync(() => {
+                console.log("[dag-scheduler] startup.wake_redrive_failed", {
+                  cause: String(cause),
+                  wakeId: wake.id,
+                });
+              })
+            )
+          );
+        }
         // No auto-scheduling here: a restart parks the run for the human.
         // Resume All / Retry failed schedules again via `resumeRun`.
       }
@@ -2535,9 +2611,9 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     readonly task: OrchestrationTaskRow;
   }): Effect.Effect<void> => {
     return Effect.gen(function* escalateToLeader() {
-      yield* callbacks.wakeLeader(
-        input.run.missionWorkspaceId,
-        buildLeaderEscalationPrompt({
+      yield* wakeLeaderDurably({
+        attemptId: null,
+        prompt: buildLeaderEscalationPrompt({
           attempts: input.task.failureCount,
           detail: input.detail,
           failedStage: input.failedStage,
@@ -2545,7 +2621,9 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           taskKey: input.task.key,
           taskTitle: input.task.title,
         }),
-      );
+        run: input.run,
+        task: input.task,
+      });
       yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
     });
   };
