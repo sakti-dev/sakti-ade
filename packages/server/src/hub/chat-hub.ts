@@ -97,6 +97,7 @@ import {
   resolvePreToolUseRole,
 } from "../mission/plan-whitelist.ts";
 import { missionSlugFromId } from "../mission/spec-files.ts";
+import { reapStaleAttempts } from "../orchestration/attempt-reaper.ts";
 import { commitMissionContractChanges } from "../orchestration/branch-integrator.ts";
 import {
   buildDbOrchestrationSnapshot,
@@ -6939,11 +6940,40 @@ export class ChatHub extends Context.Service<
         // Silence is the only watchdog trigger without an ACP event, so one
         // clean interval sweeps every live worker attempt; forking on the hub
         // scope stops the timer with the server.
+        //
+        // The same tick reaps attempts whose worker went silent past its
+        // deadline, so a crashed worker never holds a task's only attempt slot.
+        // Each half is caught on its own: one defect must not stop the timer.
         yield* Effect.forkIn(hubScope)(
           Effect.forever(
             Effect.gen(function* watchdogSweep() {
               yield* Effect.sleep(Duration.millis(WATCHDOG_SWEEP_INTERVAL_MS));
-              yield* scheduler.sweepInactivity();
+              yield* Effect.catchCause(
+                Effect.sync(() => reapStaleAttempts(orchestrationStore)).pipe(
+                  Effect.tap((outcome) =>
+                    outcome.reaped.length === 0
+                      ? Effect.void
+                      : Effect.sync(() => {
+                          console.log("[chat-hub] attempts.reaped", {
+                            attempts: outcome.reaped,
+                          });
+                        })
+                  )
+                ),
+                (cause) =>
+                  Effect.sync(() => {
+                    console.log("[chat-hub] attempt-reaper.failed", {
+                      cause: String(cause),
+                    });
+                  })
+              );
+              yield* Effect.catchCause(scheduler.sweepInactivity(), (cause) =>
+                Effect.sync(() => {
+                  console.log("[chat-hub] watchdog-sweep.failed", {
+                    cause: String(cause),
+                  });
+                })
+              );
             })
           )
         );

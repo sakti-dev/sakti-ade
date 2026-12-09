@@ -108,6 +108,13 @@ const STEER_EDGE_RECENT_MS = 60_000;
 /** A `watchdog_alert` older than this no longer marks a worker `struggling`. */
 const WATCHDOG_ALERT_RECENT_MS = 120_000;
 
+/**
+ * Minimum gap between heartbeat writes for one attempt. Streaming output fires
+ * per chunk, and the reaper's deadlines are minutes long, so this only has to
+ * be far smaller than them.
+ */
+const ATTEMPT_HEARTBEAT_INTERVAL_MS = 10_000;
+
 /** Bounded `outputJson` preview embedded in downstream worker prompts. */
 const OUTPUT_PREVIEW_LIMIT = 400;
 
@@ -1197,6 +1204,8 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   const watchdog = options.watchdog ?? new StruggleWatchdog();
   /** workerWorkspaceId -> the attempt the watchdog currently tracks. */
   const watchdogAttempts = new Map<string, string>();
+  /** Last heartbeat write per attempt, so streaming output stays cheap. */
+  const lastHeartbeatWrite = new Map<string, number>();
 
   /** Starts watchdog tracking for one freshly spawned worker attempt. */
   const registerWatchdogAttempt = (input: {
@@ -1221,6 +1230,31 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     }
     watchdog.clearAttempt(attemptId);
     watchdogAttempts.delete(workerWorkspaceId);
+    lastHeartbeatWrite.delete(attemptId);
+  };
+
+  /**
+   * Records that a worker attempt is alive. The reaper settles an attempt whose
+   * row has gone silent past its deadline, so this must run on any real sign of
+   * life. Writes are throttled: output arrives in chunks, and one row write per
+   * chunk would be far more SQLite traffic than the deadline granularity needs.
+   */
+  const recordHeartbeat = (attemptId: string): void => {
+    const currentMs = Date.now();
+    const last = lastHeartbeatWrite.get(attemptId);
+    if (last !== undefined && currentMs - last < ATTEMPT_HEARTBEAT_INTERVAL_MS) {
+      return;
+    }
+    lastHeartbeatWrite.set(attemptId, currentMs);
+    try {
+      store.touchAttemptHeartbeat(attemptId);
+    } catch (error) {
+      // A heartbeat is advisory; never let a store hiccup break the turn.
+      console.log("[dag-scheduler] heartbeat.failed", {
+        attemptId,
+        error: String(error),
+      });
+    }
   };
 
   /**
@@ -1289,6 +1323,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     if (attemptId === undefined) {
       return Effect.void;
     }
+    recordHeartbeat(attemptId);
     const alert = watchdog.recordToolEvent(attemptId, event);
     return alert === null ? Effect.void : emitWatchdogAlert(alert);
   };
@@ -1297,6 +1332,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   const handleWatchdogOutput = (workerWorkspaceId: string): Effect.Effect<void> => {
     const attemptId = watchdogAttempts.get(workerWorkspaceId);
     if (attemptId !== undefined) {
+      recordHeartbeat(attemptId);
       watchdog.recordOutputActivity(attemptId);
     }
     return Effect.void;
@@ -1309,6 +1345,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   ): Effect.Effect<void> => {
     const attemptId = watchdogAttempts.get(workerWorkspaceId);
     if (attemptId !== undefined) {
+      recordHeartbeat(attemptId);
       watchdog.setWaitingForPermission(attemptId, waiting);
     }
     return Effect.void;

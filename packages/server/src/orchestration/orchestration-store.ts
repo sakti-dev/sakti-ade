@@ -736,6 +736,30 @@ export class OrchestrationStore {
   }
 
   /**
+   * Marks a live attempt as recently active. Guarded to `starting|running` so
+   * output that arrives after a settlement never revives a dead attempt.
+   */
+  touchAttemptHeartbeat(attemptId: string): void {
+    const timestamp = nowIso();
+    this.sqlite
+      .prepare(
+        `UPDATE orchestration_attempts
+            SET heartbeat_at = ?, updated_at = ?
+          WHERE id = ? AND status IN ('starting', 'running')`,
+      )
+      .run(timestamp, timestamp, attemptId);
+  }
+
+  /** Every attempt that still holds a worker slot (`starting`/`running`). */
+  listLiveAttempts(): OrchestrationAttemptRow[] {
+    return this.db
+      .select()
+      .from(orchestrationAttempts)
+      .where(inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES]))
+      .all();
+  }
+
+  /**
    * Stores the task's artifact, completes it (and its attempt), then promotes
    * every downstream task whose incoming edges are all `completed`.
    *
