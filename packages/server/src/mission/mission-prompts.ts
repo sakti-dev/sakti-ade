@@ -393,6 +393,23 @@ const plannedSliceLines = (
 };
 
 /**
+ * The Leader's instruction contract: how the orchestration tools behave when a
+ * worker is still launching, failing, or already dead. Injected next to the
+ * tool descriptions so the Leader reads it before its first `manage_task` call
+ * instead of learning the rules from refusals.
+ */
+const ORCHESTRATION_DISCIPLINE_SECTION = [
+  "",
+  "## Orchestration discipline",
+  "",
+  "- Never retry a `starting` or `running` task: its worker is live. `manage_task retry` on a live task is refused and tells you the live attempt id; retry only `failed` or `parked` tasks.",
+  "- A launch is not instant: after a task is scheduled it shows `starting` for as long as its worktree setup runs (a dependency install can take minutes). `orchestration_status` shows the phase and elapsed time — read it before concluding a worker is dead.",
+  "- When a worker fails, the failure arrives as a message with the attempt's `lastError`; before retrying, decide whether the same failure will recur, and fix the cause in the task description or the contract files if so.",
+  '- Re-checking a worker is a new `orchestration_status` call; never call `manage_task` to "refresh" anything.',
+  "- If a retry is refused, either cancel the task explicitly (`manage_task cancel`) or move on; do not call retry repeatedly.",
+].join("\n");
+
+/**
  * `Max Parallel · Contract-First` build entry: the **Leader** freezes the
  * scattered shared contracts on the Mission branch *before* any Work Slice
  * worktree is cut, then calls `launch_workers` to fan the slices out.
@@ -422,6 +439,7 @@ export const buildContractFreezePrompt = (input: {
     '- Finish by calling exactly one of:\n  `launch_workers({ "contractSummary": "<Markdown contract freeze>", "contractFiles"?: ["<repo-relative path>"], "tasks"?: [<work slices>], "edges"?: [<dependencies>] })`\n  or, if something genuinely blocks you, reply with the blocker and ask the user (never jump to `transition_mission` or implement the slices yourself).',
     "- `launch_workers` commits any uncommitted contract files on this branch, starts the parallel Work Slices from that frozen commit, and appends the `wire-integrate` slice. After it succeeds, stay in this session: you are the one who answers worker questions and merges their work.",
     "- Once every Work Slice has merged, the Mission switches to the verify phase **automatically** — no approval card and no `transition_mission({ \"to\": \"verify\" })` call from you. Never call it while the orchestration run is still in progress; the user simply checks the finished work afterwards.",
+    ORCHESTRATION_DISCIPLINE_SECTION,
     ...specFilesLines(input.context),
     "",
     "Work Slices planned by specify (refine them in `launch_workers` if the contracts changed the split):",
