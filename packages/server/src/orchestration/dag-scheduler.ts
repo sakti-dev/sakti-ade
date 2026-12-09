@@ -163,6 +163,24 @@ const CANCELLABLE_ATTEMPT_STATUSES = new Set<OrchestrationAttemptRow["status"]>(
  */
 const RETRYABLE_TASK_STATUSES = new Set<OrchestrationTaskStatus>(["failed"]);
 
+const latestWorkerQuestion = (
+  store: OrchestrationStore,
+  runId: string,
+  attemptId: string
+): OrchestrationMessageRow | undefined => {
+  let question: OrchestrationMessageRow | undefined;
+  for (const message of store.getRunSnapshot(runId)?.messages ?? []) {
+    if (
+      message.attemptId === attemptId &&
+      message.kind === "question" &&
+      message.sender === "worker"
+    ) {
+      question = message;
+    }
+  }
+  return question;
+};
+
 /**
  * Task statuses that end a run's work: nothing can ever launch for them again.
  * `integrating` is deliberately absent — a task mid-merge is still working.
@@ -3812,17 +3830,7 @@ export const createDagScheduler = (
           taskId: task.id,
         });
         if (parked) {
-          const messages = store.getRunSnapshot(run.id)?.messages ?? [];
-          let question: OrchestrationMessageRow | undefined;
-          for (const message of messages) {
-            if (
-              message.attemptId === attempt.id &&
-              message.kind === "question" &&
-              message.sender === "worker"
-            ) {
-              question = message;
-            }
-          }
+          const question = latestWorkerQuestion(store, run.id, attempt.id);
           if (
             question !== undefined &&
             !pendingWakeAttemptIds.has(attempt.id)
