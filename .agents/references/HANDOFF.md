@@ -2,7 +2,7 @@
 
 ## Latest Update — Orchestration Restart Parking (2026-12-10)
 
-- **Branch / HEAD**: `main` through `8c712a9`, building on the earlier orchestration reliability work at `40c95a8`.
+- **Branch / HEAD**: `main` through `c372922`, building on the earlier orchestration reliability work at `40c95a8`.
 - **Restart behavior**: startup recovery hard-parks stale `starting`, `running`, and `parked` attempts as `interrupted`; it does not schedule work, retry tasks, or wake the Leader. The run remains non-schedulable until the human presses **Resume All**.
 - **Resume behavior**: Resume All revives the same attempt, worker workspace, worktree, branch, and saved harness context. Capacity-skipped attempts revive when a slot frees. Missing worktrees fall back to a fresh attempt; failed session delivery falls back to a fresh attempt on the same worktree and branch. Parked attempts stay `parked` and their outstanding question is re-briefed to the Leader.
 - **Leader / UI contract**: `manage_task retry` and `split` refuse interrupted runs with the canonical Resume All message; every Leader prompt teaches the gate. The desktop DAG shows an **Interrupted** badge and **Resume All** action.
