@@ -7,6 +7,8 @@ import { Effect, Exit, Scope } from "effect";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { openDb } from "../../db/db.ts";
+import type { CompletionGate } from "../../hub/startup-gate.ts";
+import { createCompletionGate } from "../../hub/startup-gate.ts";
 import type { OpenedDb } from "../../db/db.ts";
 import type { ProjectWithWorkspacesDto, ServerEvent, WorkspaceRowDto } from "../../protocol.ts";
 import { startRuntime } from "../../runtime.ts";
@@ -140,6 +142,7 @@ const makeRecordingWatchdog = (events: string[]): StruggleWatchdog => {
 /** Callback replacements a test may need (slow setup, a dying turn start). */
 interface DagSandboxOverrides {
   readonly missionContext?: DagSchedulerCallbacks["missionContext"] | undefined;
+  readonly recoveryGate?: CompletionGate | undefined;
   readonly setupWorktree?: DagSchedulerCallbacks["setupWorktree"] | undefined;
   readonly startWorkerTurn?: DagSchedulerCallbacks["startWorkerTurn"] | undefined;
   readonly watchdog?: StruggleWatchdog | undefined;
@@ -265,6 +268,7 @@ const makeDagSandbox = (
     },
     db: opened.db,
     prepareScope,
+    recoveryGate: overrides.recoveryGate,
     store,
     watchdog: overrides.watchdog,
   });
@@ -306,7 +310,7 @@ const makeDagSandbox = (
     handleWorkerTurnEndedWithoutCompletion: (workerWorkspaceId, errorText) =>
       settleAfter(scheduler.handleWorkerTurnEndedWithoutCompletion(workerWorkspaceId, errorText)),
     handleReapedAttempts: (reaped) => settleAfter(scheduler.handleReapedAttempts(reaped)),
-    recoverActiveRunsOnStartup: () => settleAfter(scheduler.recoverActiveRunsOnStartup()),
+    recoverActiveRunsOnStartup: (epoch) => settleAfter(scheduler.recoverActiveRunsOnStartup(epoch)),
     resumeRun: (missionWorkspaceId) => settleAfter(scheduler.resumeRun(missionWorkspaceId)),
     startDagRun: (input) => settleAfter(scheduler.startDagRun(input)),
   };
@@ -1344,7 +1348,9 @@ describe("DagScheduler epoch-fenced startup recovery", () => {
 
       const parkedAttempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
       expect(parkedAttempt?.status).not.toBe("parked");
-      expect(parkedAttempt?.lastError).toContain("server restarted while this worker was parked");
+      expect(parkedAttempt?.lastError).toContain("awaited a reply");
+      // Worth noting: the attempt cancels without a failure credit.
+      expect(parkedAttempt?.status).toBe("cancelled");
       expect(taskByKey(sandbox, "a").status).toBe("ready");
       expect(taskByKey(sandbox, "a").failureCount).toBe(0);
       expect(progressBodies(sandbox).some((body) => body.includes("re-armed"))).toBe(true);
@@ -1360,7 +1366,7 @@ describe("DagScheduler epoch-fenced startup recovery", () => {
     }
   });
 
-  it("settles a live attempt that somehow carries the boot epoch it just stamped", async () => {
+  it("keeps an attempt that carries the boot epoch it just stamped", async () => {
     const sandbox = makeDagSandbox("sakti-dag-startup-same-epoch-");
     try {
       await run(
@@ -1371,8 +1377,6 @@ describe("DagScheduler epoch-fenced startup recovery", () => {
         }),
       );
       const attempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
-      // A live attempt wearing the epoch this boot is about to stamp cannot be
-      // explained by a previous process, so it is settled with its own reason.
       sandbox.opened.sqlite
         .prepare("UPDATE orchestration_attempts SET runtime_epoch = ? WHERE id = ?")
         .run("epoch-under-test", attempt?.id ?? "");
@@ -1381,11 +1385,11 @@ describe("DagScheduler epoch-fenced startup recovery", () => {
       await sandbox.waitIdle();
 
       expect(sandbox.store.currentRuntimeEpoch()).toBe("epoch-under-test");
-      const settledAttempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
-      expect(settledAttempt?.lastError).toBe(
-        "settled: live attempt carried the current epoch at boot",
-      );
-      expect(settledAttempt?.liveness).toBe("unverifiable");
+      // This process started it, so its harness cannot be an orphan of a
+      // previous boot: recovery reports the ambiguity and leaves it running.
+      const keptAttempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      expect(keptAttempt?.status).toBe("running");
+      expect(keptAttempt?.liveness).toBe("unverifiable");
     } finally {
       sandbox.dispose();
     }
@@ -3095,6 +3099,185 @@ describe("DagScheduler conflict repair dispatch", () => {
       // settlement trips the breaker instead of returning to `ready`).
       expect(["failed", "circuit_broken"]).toContain(repair?.status);
       expect(repair?.lastError).toContain("harness refused the repair");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+/** Rewrites one attempt.s boot epoch, the way a previous process left it. */
+const setAttemptEpoch = (sandbox: DagSandbox, attemptId: string, epoch: string): void => {
+  sandbox.opened.sqlite
+    .prepare("UPDATE orchestration_attempts SET runtime_epoch = ? WHERE id = ?")
+    .run(epoch, attemptId);
+};
+
+/** The newest attempt of one task in the sandbox run. */
+const newestAttempt = (sandbox: DagSandbox, key: string): OrchestrationAttemptRow => {
+  const attempt = attemptsFor(sandbox, taskByKey(sandbox, key).id).at(-1);
+  if (attempt === undefined) {
+    throw new Error(`task ${key} has no attempt`);
+  }
+  return attempt;
+};
+
+describe("DagScheduler recovery honesty", () => {
+  it("holds a launch until recovery opens the gate", async () => {
+    const gate = createCompletionGate();
+    const sandbox = makeDagSandbox("sakti-dag-recovery-gate-", SUCCESS_SETUP, {
+      recoveryGate: gate,
+    });
+    try {
+      const started = run(
+        sandbox.preparing.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      // A launch that landed inside recovery could be settled by it; the run
+      // must not exist until the gate opens.
+      await run(Effect.sleep("60 millis"));
+      expect(sandbox.snapshot()).toBeNull();
+      gate.open();
+      await started;
+      await sandbox.waitIdle();
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("leaves an attempt this process started alone", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-recovery-same-epoch-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      const attempt = newestAttempt(sandbox, "a");
+      setAttemptEpoch(sandbox, attempt.id, "epoch-current");
+
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-current"));
+
+      // Its harness cannot have been orphaned by a restart: this process is the
+      // one that started it, so recovery reports the ambiguity instead of
+      // killing live work.
+      expect(newestAttempt(sandbox, "a").status).toBe("running");
+      expect(newestAttempt(sandbox, "a").liveness).toBe("unverifiable");
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("settles a restart-parked attempt as cancelled without a breaker scar", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-recovery-parked-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", maxRetries: 1, title: "Alpha" }],
+        })
+      );
+      await run(
+        sandbox.scheduler.handleMessageLeader({
+          kind: "question",
+          message: "which API shape?",
+          workerWorkspaceId: workerWorkspaceIdOf(sandbox, "a"),
+        })
+      );
+      expect(taskByKey(sandbox, "a").status).toBe("parked");
+
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-after-restart"));
+
+      // Awaiting a reply is not a failure: no credit, no breaker, and the task
+      // is re-armed for a fresh worker.
+      expect(newestAttempt(sandbox, "a").status).toBe("cancelled");
+      expect(newestAttempt(sandbox, "a").lastError).toContain("awaited a reply");
+      expect(taskByKey(sandbox, "a").status).toBe("ready");
+      expect(taskByKey(sandbox, "a").failureCount).toBe(0);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("completes an interrupted integration whose branch already merged", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-recovery-merged-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      // Land the merge the way `integrateWorkerAttempt` does — commit the worker
+      // tree, then merge its branch — and leave the rows untouched: the crash
+      // window is "git has the work, the attempt never learned of it".
+      const attempt = newestAttempt(sandbox, "a");
+      fs.writeFileSync(path.join(attempt.worktreePath, "alpha.ts"), "export const a = 1;\n");
+      git(attempt.worktreePath, ["add", "alpha.ts"]);
+      git(attempt.worktreePath, ["commit", "-q", "-m", "alpha"]);
+      git(sandbox.context.missionWorktreePath, [
+        "merge",
+        "--no-ff",
+        "-m",
+        "merge alpha",
+        attempt.branch,
+      ]);
+      sandbox.opened.sqlite
+        .prepare(
+          `UPDATE orchestration_attempts
+              SET integration_started_at = ?, runtime_epoch = 'epoch-old'
+            WHERE id = ?`
+        )
+        .run(new Date().toISOString(), attempt.id);
+
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-new"));
+
+      // Git is the source of truth: re-running the slice would duplicate work
+      // that is already on the Mission branch.
+      expect(newestAttempt(sandbox, "a").status).toBe("completed");
+      expect(taskByKey(sandbox, "a").status).toBe("completed");
+      expect(
+        progressBodies(sandbox).some((body) => body.includes("integration recovered"))
+      ).toBe(true);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("fails an interrupted integration whose branch never merged", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-recovery-unmerged-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", maxRetries: 2, title: "Alpha" }],
+        })
+      );
+      const attempt = newestAttempt(sandbox, "a");
+      sandbox.opened.sqlite
+        .prepare(
+          `UPDATE orchestration_attempts
+              SET integration_started_at = ?, runtime_epoch = 'epoch-old'
+            WHERE id = ?`
+        )
+        .run(new Date().toISOString(), attempt.id);
+
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-new"));
+
+      const settled = newestAttempt(sandbox, "a");
+      expect(settled.status).toBe("failed");
+      expect(settled.failedStage).toBe("integration");
+      expect(settled.lastError).toBe("interrupted mid-integration");
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
     } finally {
       sandbox.dispose();
     }

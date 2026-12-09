@@ -655,6 +655,17 @@ export const MIGRATIONS: readonly Migration[] = [
          ON orchestration_attempts(task_id) WHERE status IN ('starting', 'running', 'parked')`,
     ],
   },
+  {
+    id: 22,
+    name: "orchestration-integration-marker",
+    // The merge itself cannot be inside the settlement transaction, so an
+    // attempt that dies between `git merge` and `complete_task` leaves the
+    // Mission branch merged while its row still reads `running`. This marker
+    // lets boot recovery resolve that window against git (is the worker branch
+    // already an ancestor of the Mission branch?) instead of failing the
+    // attempt and re-running work that already landed.
+    statements: ["ALTER TABLE orchestration_attempts ADD COLUMN integration_started_at TEXT"],
+  },
 ];
 
 export interface OpenedDb {

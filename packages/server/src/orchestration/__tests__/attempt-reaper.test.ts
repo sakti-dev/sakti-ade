@@ -24,6 +24,7 @@ const attempt = (
   endedAt: null,
   failedStage: null,
   heartbeatAt: null,
+  integrationStartedAt: null,
   liveness: "live",
   lastError: null,
   runtimeEpoch: "epoch-1",

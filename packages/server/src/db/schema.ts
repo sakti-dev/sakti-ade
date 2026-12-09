@@ -485,6 +485,8 @@ export const orchestrationAttempts = sqliteTable(
     updatedAt: text("updated_at"),
     /** 1 once the worktree sweeper removed this attempt's directory (migration 20). */
     worktreeReleased: integer("worktree_released").notNull().default(0),
+    /** Set while this attempt's branch is being merged; boot resolves it against git (migration 22). */
+    integrationStartedAt: text("integration_started_at"),
   },
   // The one-live-attempt-per-task rule is a partial unique index (migration 19);
   // Drizzle cannot declare it, so it stays raw SQL only.

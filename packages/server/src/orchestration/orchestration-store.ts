@@ -666,6 +666,7 @@ export class OrchestrationStore {
         failedStage: null,
         heartbeatAt: null,
         id: randomUUID(),
+        integrationStartedAt: null,
         lastError: null,
         liveness: "live",
         runtimeEpoch: this.currentRuntimeEpoch(),
@@ -751,6 +752,7 @@ export class OrchestrationStore {
         failedStage: null,
         heartbeatAt: null,
         id: randomUUID(),
+        integrationStartedAt: null,
         lastError: null,
         liveness: "live",
         runtimeEpoch: input.runtimeEpoch ?? this.currentRuntimeEpoch(),
@@ -882,6 +884,91 @@ export class OrchestrationStore {
         ),
       )
       .run();
+  }
+
+  /**
+   * Records that this attempt's branch is being merged into the Mission
+   * branch. The merge itself cannot join the settlement transaction, so the
+   * marker is what lets boot recovery ask git whether the merge already landed.
+   */
+  markAttemptIntegrationStarted(attemptId: string): void {
+    this.db
+      .update(orchestrationAttempts)
+      .set({ integrationStartedAt: nowIso() })
+      .where(eq(orchestrationAttempts.id, attemptId))
+      .run();
+  }
+
+  /** Clears the in-flight merge marker once the settlement landed. */
+  clearAttemptIntegrationStarted(attemptId: string): void {
+    this.db
+      .update(orchestrationAttempts)
+      .set({ integrationStartedAt: null })
+      .where(eq(orchestrationAttempts.id, attemptId))
+      .run();
+  }
+
+  /**
+   * Closes a live attempt as `cancelled` — a restart or a human cancel, never a
+   * worker defect — and re-arms its task for a fresh worker when it was the
+   * task's last live attempt. No failure credit and no circuit-breaker scar:
+   * the worker did nothing wrong.
+   */
+  settleAttemptCancelled(input: {
+    readonly attemptId: string;
+    readonly lastError: string;
+  }): AttemptFailureOutcome {
+    const write = beginLifecycleWriteTransaction(this.sqlite, "settle_attempt_cancelled");
+    try {
+      const attempt = this.requireAttempt(input.attemptId);
+      if (!SETTLEABLE_ATTEMPT_STATUSES.includes(attempt.status)) {
+        const settled = {
+          alreadySettled: true,
+          attempt,
+          circuitBroken: false,
+          task: this.requireTask(attempt.taskId),
+        };
+        commitLifecycleWriteTransaction(this.sqlite, write);
+        return settled;
+      }
+      const endedAt = nowIso();
+      transitionAttempt(this.sqlite, {
+        from: [...SETTLEABLE_ATTEMPT_STATUSES],
+        id: attempt.id,
+        projection: {
+          ended_at: endedAt,
+          failed_stage: "execution",
+          last_error: input.lastError,
+          liveness: "exited",
+          updated_at: endedAt,
+        },
+        to: "cancelled",
+      });
+      const settledAttempt = this.requireAttempt(attempt.id);
+      const task = this.requireTask(attempt.taskId);
+      if (this.countLiveAttemptsForTask(task.id) > 0) {
+        commitLifecycleWriteTransaction(this.sqlite, write);
+        return { attempt: settledAttempt, circuitBroken: false, task };
+      }
+      if (REOPENABLE_TASK_STATUSES.includes(task.status)) {
+        transitionTask(this.sqlite, {
+          from: [...REOPENABLE_TASK_STATUSES],
+          id: task.id,
+          projection: { updated_at: endedAt },
+          to: "ready",
+        });
+      }
+      const outcome = {
+        attempt: settledAttempt,
+        circuitBroken: false,
+        task: this.requireTask(task.id),
+      };
+      commitLifecycleWriteTransaction(this.sqlite, write);
+      return outcome;
+    } catch (error) {
+      rollbackLifecycleWriteTransaction(this.sqlite, write);
+      throw error;
+    }
   }
 
   /**

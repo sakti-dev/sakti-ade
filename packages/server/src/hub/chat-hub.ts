@@ -4732,12 +4732,17 @@ export class ChatHub extends Context.Service<
           },
         };
 
+        // Startup recovery settles the attempts a crash left behind. A resume
+        // or a launch that ran concurrently would act on a run before that
+        // repair, so both wait on this gate.
+        const recoveryGate = createCompletionGate();
         const scheduler = createDagScheduler({
           callbacks: dagSchedulerCallbacks,
           db: historyStore.orchestrationDb.db,
           // Launch preparation (worktree, codedb seed, setup install) forks on
           // the hub scope so one worker's install never blocks the scheduler.
           prepareScope: hubScope,
+          recoveryGate,
           store: orchestrationStore,
         });
         dagScheduler = scheduler;
@@ -6563,11 +6568,6 @@ export class ChatHub extends Context.Service<
               promptPrefix === undefined ? {} : { promptPrefix }
             );
           });
-
-        // Startup recovery settles the attempts a crash left behind. A resume
-        // that ran concurrently would read the run before that repair and reset
-        // tasks recovery is about to touch, so the handler waits on this gate.
-        const recoveryGate = createCompletionGate();
 
         const handleCommand = (
           command: ClientCommand

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
-import { Cause, Effect, Scope, Semaphore } from "effect";
+import { Cause, Duration, Effect, Scope, Semaphore } from "effect";
 
 import { seedCodedbIndex } from "../codedb/codedb-index.ts";
 import type { Db } from "../db/db.ts";
@@ -32,6 +32,7 @@ import type {
   TaskTodoItemDto,
 } from "../protocol.ts";
 import { make as makeKeyedLock } from "../shared/keyed-lock.ts";
+import type { CompletionGate } from "../hub/startup-gate.ts";
 import { runGit } from "../worktree/git.ts";
 import type { WorktreeSetupResult } from "../worktree/worktree-setup.ts";
 import { detectSetupCommand } from "../worktree/worktree-setup.ts";
@@ -292,6 +293,11 @@ export interface DagSchedulerOptions {
    * preparation runs inline and the scheduling pass blocks on it.
    */
   readonly prepareScope?: Scope.Scope | undefined;
+  /**
+   * Opens once boot recovery finishes. Launches wait on it, so a resume or a
+   * schedule that arrives mid-recovery cannot race the settlements it writes.
+   */
+  readonly recoveryGate?: CompletionGate | undefined;
 }
 
 /** What one scheduler command did, surfaced verbatim by the `/mcp` tools. */
@@ -1295,6 +1301,35 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   const resumeLock = Effect.runSync(makeKeyedLock<string>());
   /** Scope claimed attempts' slow preparation forks onto. */
   const prepareScope = options.prepareScope;
+  /** How long a launch waits for boot recovery before proceeding anyway. */
+  const RECOVERY_GATE_TIMEOUT_MS = 60_000;
+
+  /**
+   * Waits for boot recovery before claiming a launch or starting a run.
+   *
+   * Recovery settles the attempts a crash left behind; a launch that lands
+   * inside it can be settled by it (the epoch fence only records the fact). The
+   * wait is bounded because a recovery that hangs must not wedge the scheduler:
+   * every settlement it performs is a compare-and-set, so proceeding late is
+   * safe, and the timeout is logged instead of hidden.
+   */
+  const awaitRecoveryGate = (): Effect.Effect<void> => {
+    const gate = options.recoveryGate;
+    if (gate === undefined) {
+      return Effect.void;
+    }
+    return Effect.promise(() => gate.wait()).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(RECOVERY_GATE_TIMEOUT_MS),
+        orElse: () =>
+          Effect.sync(() => {
+            console.log("[dag-scheduler] recovery.gate_timeout", {
+              timeoutMs: RECOVERY_GATE_TIMEOUT_MS,
+            });
+          }),
+      }),
+    );
+  };
 
   /**
    * Runs an effect for its side effects only, logging the failure instead of
@@ -1559,6 +1594,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     input: StartDagRunInput,
   ): Effect.Effect<OrchestrationRunRow, MissionError> => {
     return Effect.gen(function* startDagRun() {
+      yield* awaitRecoveryGate();
       const context = yield* callbacks.missionContext(input.missionId);
       if (context === null) {
         return yield* missionError("unknown_mission", `unknown mission: ${input.missionId}`);
@@ -1728,6 +1764,10 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
 
       const baseCommitSha =
         run.baseCommitSha ?? revParse(context.projectRoot, context.missionBranch) ?? "";
+      // The merge leaves SQLite before it settles, so it is bracketed by a
+      // durable marker: boot recovery resolves a crash inside this window
+      // against git instead of failing (and re-running) a merge that landed.
+      store.markAttemptIntegrationStarted(attempt.id);
       const integrated = yield* mergeLock(run.missionWorkspaceId).withPermit(
         Effect.sync(() =>
           integrateWorkerAttempt({
@@ -1739,6 +1779,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           }),
         ),
       );
+      store.clearAttemptIntegrationStarted(attempt.id);
 
       if (!integrated.ok) {
         return yield* handleIntegrationFailure({
@@ -2250,6 +2291,80 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   };
 
   /**
+   * Resolves an attempt that died inside its merge against git.
+   *
+   * `integrateWorkerAttempt` merges into the Mission branch and only then writes
+   * the settlement, so a crash between the two leaves a merged branch with a
+   * `running` attempt. Git is the source of truth: an ancestor worker branch
+   * means the merge landed, so the attempt and the task complete instead of
+   * failing and re-running work that is already in.
+   *
+   * Returns false when the merge did not land, leaving the caller to fail it.
+   */
+  const reconcileInterruptedIntegration = (input: {
+    readonly attempt: OrchestrationAttemptRow;
+    readonly run: OrchestrationRunRow;
+    readonly runtimeEpoch: string;
+  }): Effect.Effect<boolean> =>
+    Effect.gen(function* reconcileMergedAttempt() {
+      const context = yield* callbacks.missionContext(input.run.missionWorkspaceId);
+      if (context === null) {
+        return false;
+      }
+      // "Ancestor" alone is not evidence: a branch cut from the Mission branch
+      // and never committed to is trivially an ancestor, and completing its
+      // task would record a slice that produced nothing. The merge landed only
+      // when the worker branch advanced past the run's base *and* that tip is
+      // reachable from the Mission branch.
+      const workerHead = revParse(context.projectRoot, input.attempt.branch);
+      if (workerHead === null) {
+        return false;
+      }
+      if (input.run.baseCommitSha !== null && workerHead === input.run.baseCommitSha) {
+        return false;
+      }
+      const ancestor = runGit(context.projectRoot, [
+        "merge-base",
+        "--is-ancestor",
+        input.attempt.branch,
+        context.missionBranch,
+      ]);
+      if (!ancestor.ok) {
+        return false;
+      }
+      const summary = "integration recovered: branch already merged at boot";
+      const completed = completeTaskOrConflict({
+        attemptId: input.attempt.id,
+        summary,
+        taskId: input.attempt.taskId,
+      });
+      if (completed === null) {
+        return true;
+      }
+      store.recordMessage({
+        attemptId: input.attempt.id,
+        body: `attempt #${input.attempt.attemptNumber} ${summary}; the Mission branch already carries ${input.attempt.branch}`,
+        generation: input.run.consumerGeneration,
+        kind: "progress",
+        metadataJson: JSON.stringify({ integrationRecovered: true }),
+        runId: input.run.id,
+        sender: "watchdog",
+        taskId: completed.task.id,
+      });
+      console.log("[dag-scheduler] startup.integration_recovered", {
+        attemptId: input.attempt.id,
+        missionWorkspaceId: input.run.missionWorkspaceId,
+        runtimeEpoch: input.runtimeEpoch,
+        taskKey: completed.task.key,
+      });
+      db.update(orchestrationAttempts)
+        .set({ liveness: "unverifiable" })
+        .where(eq(orchestrationAttempts.id, input.attempt.id))
+        .run();
+      return true;
+    });
+
+  /**
    * Boot reconciliation: a restart killed every live harness process, so each
    * surviving attempt is re-recorded as an `unverifiable` execution failure, its
    * snapshot is re-emitted, and any newly `ready` task is scheduled again.
@@ -2299,11 +2414,27 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           .all();
         for (const attempt of liveAttempts) {
           workerWorkspaces.add(attempt.workerWorkspaceId);
-          if (attempt.status === "parked") {
-            const parked = store.recordAttemptFailure({
+          if (attempt.runtimeEpoch === runtimeEpoch) {
+            // Started by *this* process: its liveness is unverifiable but ours.
+            // Killing it would abort work that is still running, so the fence
+            // reports the ambiguity instead of settling it.
+            db.update(orchestrationAttempts)
+              .set({ liveness: "unverifiable" })
+              .where(eq(orchestrationAttempts.id, attempt.id))
+              .run();
+            console.log("[dag-scheduler] startup.live_attempt.kept", {
               attemptId: attempt.id,
-              failedStage: "execution",
-              lastError: "server restarted while this worker was parked",
+              missionWorkspaceId: run.missionWorkspaceId,
+            });
+            continue;
+          }
+          if (attempt.status === "parked") {
+            // A restart is neither the worker's fault nor a circuit event: a
+            // parked worker merely awaited a reply, so it settles `cancelled`
+            // without a failure credit or a breaker scar.
+            const parked = store.settleAttemptCancelled({
+              attemptId: attempt.id,
+              lastError: "parked: server restarted while this worker awaited a reply",
             });
             // Same write `retryTask` performs, without its live-attempt guard:
             // the attempt settled on the line above, so nothing can refuse it.
@@ -2326,13 +2457,27 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
             });
             continue;
           }
+          // A merge is the one step that leaves SQLite before it settles, so an
+          // attempt killed inside it is resolved against git: when the worker
+          // branch is already an ancestor of the Mission branch the merge
+          // landed, and re-running the slice would duplicate work.
+          if (attempt.integrationStartedAt !== null) {
+            const reconciled = yield* reconcileInterruptedIntegration({
+              attempt,
+              run,
+              runtimeEpoch,
+            });
+            if (reconciled) {
+              continue;
+            }
+          }
           const outcome = store.recordAttemptFailure({
             attemptId: attempt.id,
-            failedStage: "execution",
+            failedStage: attempt.integrationStartedAt === null ? "execution" : "integration",
             lastError:
-              attempt.runtimeEpoch === runtimeEpoch
-                ? "settled: live attempt carried the current epoch at boot"
-                : "server restarted while this worker was running",
+              attempt.integrationStartedAt === null
+                ? "server restarted while this worker was running"
+                : "interrupted mid-integration",
           });
           db.update(orchestrationAttempts)
             .set({ liveness: "unverifiable" })
@@ -2411,6 +2556,9 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     task: OrchestrationTaskRow,
   ): Effect.Effect<ClaimedLaunch | null> =>
     Effect.gen(function* claimAttempt() {
+      // Recovery settles the attempts its own crash left behind; a claim that
+      // lands inside it must wait rather than race those settlements.
+      yield* awaitRecoveryGate();
       const context = yield* callbacks.missionContext(run.missionWorkspaceId);
       if (context === null) {
         console.log("[dag-scheduler] launch.refused", {
