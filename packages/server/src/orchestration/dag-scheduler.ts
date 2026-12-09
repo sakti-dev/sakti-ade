@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Scope, Semaphore } from "effect";
@@ -1132,9 +1133,7 @@ export const buildOrchestrationStatusReport = (
     );
   return [
     `Run: mode=${snapshot.run.mode}, status=${snapshot.run.status}, parked: ${parked} · free: ${free}/max: ${snapshot.run.maxConcurrent} (capacity counts starting+running)`,
-    ...(snapshot.run.status === "interrupted"
-      ? [INTERRUPTED_RUN_REFUSAL]
-      : []),
+    ...(snapshot.run.status === "interrupted" ? [INTERRUPTED_RUN_REFUSAL] : []),
     "Tasks:",
     ...taskLines,
     ...(messageLines.length === 0
@@ -2022,6 +2021,11 @@ export const createDagScheduler = (
           return [];
         }
         const started: string[] = [];
+        const revived = yield* resumeInterruptedAttempts(run);
+        if (revived === null) {
+          return started;
+        }
+        started.push(...revived);
         /**
          * Tasks this pass already had refused. A capacity refusal must not end
          * the pass — a sibling may still fit, or a slot may free mid-pass — but
@@ -2661,10 +2665,7 @@ export const createDagScheduler = (
       }
       const run = requireRun(task.runId);
       if (run.status === "interrupted" && input.action !== "cancel") {
-        return yield* missionError(
-          "invalid_input",
-          INTERRUPTED_RUN_REFUSAL
-        );
+        return yield* missionError("invalid_input", INTERRUPTED_RUN_REFUSAL);
       }
 
       if (input.action === "retry") {
@@ -3620,6 +3621,123 @@ export const createDagScheduler = (
   };
 
   /**
+   * A saved session can be unavailable even when its worktree survived. Keep
+   * that worktree and branch, but create a clean workspace/attempt so the
+   * worker starts without the broken session's history.
+   */
+  const startFreshAttemptInPreservedWorktree = (input: {
+    readonly attempt: OrchestrationAttemptRow;
+    readonly context: DagMissionContext | null;
+    readonly reason: string;
+    readonly run: OrchestrationRunRow;
+    readonly task: OrchestrationTaskRow;
+  }): Effect.Effect<string> =>
+    Effect.gen(function* startFreshAttempt() {
+      if (input.context === null) {
+        settleFailedAttempt({
+          attemptId: input.attempt.id,
+          failedStage: "session_start",
+          lastError: input.reason,
+          run: input.run,
+          task: input.task,
+          workerWorkspaceId: input.attempt.workerWorkspaceId,
+        });
+        return input.task.id;
+      }
+      store.settleAttemptCancelled({
+        attemptId: input.attempt.id,
+        lastError: input.reason,
+      });
+      dispatchAttempts.delete(input.attempt.workerWorkspaceId);
+      setWorkerWorkspaceStatus(input.attempt.workerWorkspaceId, "archived");
+      const attemptNumber = store.nextAttemptNumber(input.task.id);
+      const workerWorkspaceId = workerWorkspaceIdFor(
+        input.run.missionWorkspaceId,
+        input.task.key,
+        attemptNumber
+      );
+      createWorkerWorkspace({
+        branch: input.attempt.branch,
+        context: input.context,
+        harnessId: input.task.harnessId,
+        status: "in_progress",
+        task: input.task,
+        workerWorkspaceId,
+        worktreePath: input.attempt.worktreePath,
+      });
+      workerWorkspaces.add(workerWorkspaceId);
+      const fresh = store.recordAttemptStart({
+        attemptNumber,
+        branch: input.attempt.branch,
+        taskId: input.task.id,
+        workerWorkspaceId,
+        worktreePath: input.attempt.worktreePath,
+      });
+      dispatchAttempts.set(workerWorkspaceId, fresh.id);
+      store.recordMessage({
+        attemptId: fresh.id,
+        body: `fresh attempt ${attemptNumber} in the preserved worktree after resume fallback: ${input.reason}`,
+        generation: input.run.consumerGeneration,
+        kind: "progress",
+        runId: input.run.id,
+        sender: "leader",
+        taskId: input.task.id,
+      });
+      const delivery = yield* callbacks
+        .startWorkerTurn(
+          workerWorkspaceId,
+          buildWorkerPrompt({
+            attemptNumber,
+            missionBranch: input.context.missionBranch,
+            missionId: input.run.missionWorkspaceId,
+            outputSchemaJson: input.task.outputSchemaJson,
+            ownedPaths: parseStringArray(input.task.ownedPathsJson),
+            taskDescription: input.task.description,
+            taskKey: input.task.key,
+            taskTitle: input.task.title,
+            upstream: upstreamPointers(input.task),
+            worktreePath: input.attempt.worktreePath,
+            contractFiles: contractFilesOf(input.run),
+            contractSummary: input.run.contractSummary,
+            specFiles: specFilePaths(
+              input.context,
+              input.run.missionWorkspaceId
+            ),
+            todos: todosOfTask(input.task),
+          }),
+          input.run.missionWorkspaceId
+        )
+        .pipe(
+          Effect.map((value) => ({ ok: true as const, value })),
+          Effect.catchCause((cause) =>
+            Effect.succeed({ cause, ok: false as const })
+          )
+        );
+      if (!delivery.ok) {
+        dispatchAttempts.delete(workerWorkspaceId);
+        settleFailedAttempt({
+          attemptId: fresh.id,
+          failedStage: "session_start",
+          lastError: `fresh attempt after resume fallback failed to start: ${String(delivery.cause)}`,
+          run: input.run,
+          task: input.task,
+          workerWorkspaceId,
+        });
+        return input.task.id;
+      }
+      registerWatchdogAttempt({
+        attemptId: fresh.id,
+        task: input.task,
+        workerWorkspaceId,
+      });
+      if (delivery.value === "sent") {
+        markWorkerDispatched(workerWorkspaceId);
+      }
+      yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
+      return input.task.id;
+    });
+
+  /**
    * `workspace.resume` recovery for a wedged run: after a crash or the circuit
    * breaker, `failed` tasks stay failed forever and downstream tasks stay
    * `pending`, so an explicit human resume resets them and re-schedules. Live
@@ -3629,11 +3747,11 @@ export const createDagScheduler = (
    */
   const resumeInterruptedAttempts = (
     run: OrchestrationRunRow
-  ): Effect.Effect<boolean> =>
+  ): Effect.Effect<readonly string[] | null> =>
     Effect.gen(function* resumeInterrupted() {
       const interrupted = store.listInterruptedAttempts(run.id);
       if (interrupted.length === 0) {
-        return true;
+        return [];
       }
       const guarded = interrupted.find(
         (attempt) => attempt.revivalCount >= MAX_REVIVAL_CHAIN
@@ -3646,10 +3764,11 @@ export const createDagScheduler = (
           revivalCount: guarded.revivalCount,
           runId: run.id,
         });
-        return false;
+        return null;
       }
       const runtimeEpoch = store.getRuntimeEpoch();
       const context = yield* callbacks.missionContext(run.missionWorkspaceId);
+      const revivedTaskIds: string[] = [];
       setRunStatus(run.id, "running");
       for (const attempt of interrupted) {
         if (store.countRunningAttempts(run.id) >= run.maxConcurrent) {
@@ -3661,6 +3780,28 @@ export const createDagScheduler = (
           continue;
         }
         const task = requireTask(attempt.taskId);
+        const worktreeIntact =
+          fs.existsSync(attempt.worktreePath) &&
+          runGit(attempt.worktreePath, ["rev-parse", "--is-inside-work-tree"])
+            .ok;
+        if (!worktreeIntact) {
+          store.settleAttemptCancelled({
+            attemptId: attempt.id,
+            lastError:
+              "preserved worktree is missing; scheduling a fresh attempt with a new worktree",
+          });
+          setWorkerWorkspaceStatus(attempt.workerWorkspaceId, "archived");
+          store.recordMessage({
+            attemptId: attempt.id,
+            body: "resume fallback: preserved worktree is missing; scheduling a fresh attempt",
+            generation: run.consumerGeneration,
+            kind: "progress",
+            runId: run.id,
+            sender: "leader",
+            taskId: task.id,
+          });
+          continue;
+        }
         const parked = task.status === "parked";
         const revived = store.reviveAttemptInPlace({
           attemptId: attempt.id,
@@ -3722,15 +3863,14 @@ export const createDagScheduler = (
             )
           );
         if (!delivery.ok) {
-          dispatchAttempts.delete(attempt.workerWorkspaceId);
-          yield* settleFailedAttempt({
-            attemptId: attempt.id,
-            failedStage: "session_start",
-            lastError: `resume turn failed to start: ${String(delivery.cause)}`,
+          yield* startFreshAttemptInPreservedWorktree({
+            attempt,
+            context,
+            reason: `saved session could not be resumed: ${String(delivery.cause)}`,
             run,
             task,
-            workerWorkspaceId: attempt.workerWorkspaceId,
           });
+          revivedTaskIds.push(task.id);
           continue;
         }
         registerWatchdogAttempt({
@@ -3747,8 +3887,9 @@ export const createDagScheduler = (
           });
         }
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        revivedTaskIds.push(task.id);
       }
-      return true;
+      return revivedTaskIds;
     });
 
   const resumeRun = (missionWorkspaceId: string): Effect.Effect<void> =>
@@ -3775,7 +3916,7 @@ export const createDagScheduler = (
           });
         } else if (run.status === "interrupted") {
           const resumed = yield* resumeInterruptedAttempts(run);
-          if (!resumed) {
+          if (resumed === null) {
             return;
           }
         } else if (!SCHEDULABLE_RUN_STATUSES.includes(run.status)) {

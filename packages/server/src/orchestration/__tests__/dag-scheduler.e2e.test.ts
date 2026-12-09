@@ -3921,6 +3921,93 @@ describe("DagScheduler recovery honesty", () => {
         sandbox.store.countRunningAttempts(sandbox.snapshot()?.run.id ?? "")
       ).toBe(1);
       expect(sandbox.snapshot()?.run.status).toBe("running");
+
+      const runningTask = (sandbox.snapshot()?.tasks ?? []).find(
+        (task) => task.status === "running"
+      );
+      expect(runningTask).toBeDefined();
+      await writeAndComplete(sandbox, {
+        fileName: `${runningTask?.key ?? "worker"}.ts`,
+        key: runningTask?.key ?? "",
+        summary: "first revived slice complete",
+      });
+      expect(
+        sandbox.store.listInterruptedAttempts(sandbox.snapshot()?.run.id ?? "")
+      ).toHaveLength(0);
+      expect(sandbox.calls.started).toHaveLength(4);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("falls back to a fresh attempt when the preserved worktree is missing", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-resume-missing-worktree-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      const before = newestAttempt(sandbox, "a");
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-missing"));
+      fs.rmSync(before.worktreePath, { force: true, recursive: true });
+      git(sandbox.context.projectRoot, ["worktree", "prune"]);
+
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+
+      const attempts = attemptsFor(sandbox, before.taskId);
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]?.status).toBe("cancelled");
+      expect(attempts[1]?.worktreePath).not.toBe(before.worktreePath);
+      expect(attempts[1]?.status).toBe("running");
+      expect(sandbox.calls.started).toHaveLength(2);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("falls back to a fresh session and attempt in the preserved worktree", async () => {
+    const workerWorkspaceIds: string[] = [];
+    let starts = 0;
+    const sandbox = makeDagSandbox(
+      "sakti-dag-resume-session-fallback-",
+      SUCCESS_SETUP,
+      {
+        startWorkerTurn: (workerWorkspaceId) =>
+          Effect.sync(() => {
+            workerWorkspaceIds.push(workerWorkspaceId);
+            starts += 1;
+            if (starts === 2) {
+              throw new Error("saved session expired");
+            }
+            return "sent" as const;
+          }),
+      }
+    );
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      const before = newestAttempt(sandbox, "a");
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-session"));
+
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+
+      const attempts = attemptsFor(sandbox, before.taskId);
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]?.status).toBe("cancelled");
+      expect(attempts[1]?.status).toBe("running");
+      expect(attempts[1]?.worktreePath).toBe(before.worktreePath);
+      expect(attempts[1]?.branch).toBe(before.branch);
+      expect(attempts[1]?.workerWorkspaceId).not.toBe(before.workerWorkspaceId);
+      expect(workerWorkspaceIds).toHaveLength(3);
+      expect(sandbox.calls.setups).toHaveLength(1);
     } finally {
       sandbox.dispose();
     }
