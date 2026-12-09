@@ -2595,6 +2595,12 @@ export const createDagScheduler = (
         );
       }
       const run = requireRun(task.runId);
+      if (run.status === "interrupted" && input.action !== "cancel") {
+        return yield* missionError(
+          "invalid_input",
+          `task "${task.key}" is interrupted: the app restarted before this attempt settled — press Resume All to continue it in place before retrying or splitting it`
+        );
+      }
 
       if (input.action === "retry") {
         const retried = retryTask(task);

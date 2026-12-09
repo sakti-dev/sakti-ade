@@ -1765,6 +1765,57 @@ describe("DagScheduler retry and resume guards", () => {
     }
   });
 
+  it("manage_task retry and split require human Resume All on an interrupted run", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-interrupted-manage-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      const task = taskByKey(sandbox, "a");
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-manage"));
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
+
+      const retryError = await run(
+        sandbox.scheduler
+          .handleManageTask({
+            action: "retry",
+            missionId: sandbox.context.missionId,
+            taskId: task.id,
+          })
+          .pipe(Effect.flip)
+      );
+      const splitError = await run(
+        sandbox.scheduler
+          .handleManageTask({
+            action: "split",
+            missionId: sandbox.context.missionId,
+            subtasks: [
+              { description: "Create alpha-one.ts", key: "a1", title: "A1" },
+            ],
+            taskId: task.id,
+          })
+          .pipe(Effect.flip)
+      );
+
+      for (const error of [retryError, splitError]) {
+        expect(error.code).toBe("invalid_input");
+        expect(error.message).toContain('task "a" is interrupted');
+        expect(error.message).toContain("Resume All");
+      }
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(attemptsFor(sandbox, task.id)).toHaveLength(1);
+      expect(newestAttempt(sandbox, "a").status).toBe("interrupted");
+      expect(sandbox.calls.started).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader).toHaveLength(0);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
   it("manage_task retry refuses a task with a live worker and names the attempt", async () => {
     const sandbox = makeDagSandbox("sakti-dag-retry-live-");
     try {
