@@ -102,6 +102,7 @@ import {
   commitMissionContractChanges,
   workerWorktreesRoot,
 } from "../orchestration/branch-integrator.ts";
+import { missionWorktreeLock } from "../orchestration/mission-worktree-lock.ts";
 import {
   buildDbOrchestrationSnapshot,
   buildOrchestrationStatusReport,
@@ -6449,15 +6450,21 @@ export class ChatHub extends Context.Service<
               const project = yield* requireProject(mission);
               // The freeze lands on the Mission branch before any worker
               // worktree is cut, so every worker starts from `HEAD` with the
-              // shared contracts already on disk.
-              const frozen = commitMissionContractChanges({
-                missionBranch:
-                  mission.branch ??
-                  mission.baseBranch ??
-                  project.defaultBranch ??
-                  "main",
-                missionWorktreePath: mission.worktreePath ?? project.rootPath,
-              });
+              // shared contracts already on disk. It writes the same checkout
+              // as the scheduler's merges and spec commits, so it holds the
+              // Mission's worktree lock across the git commit.
+              const frozen = yield* missionWorktreeLock(mission.id).withPermit(
+                Effect.sync(() =>
+                  commitMissionContractChanges({
+                    missionBranch:
+                      mission.branch ??
+                      mission.baseBranch ??
+                      project.defaultBranch ??
+                      "main",
+                    missionWorktreePath: mission.worktreePath ?? project.rootPath,
+                  })
+                )
+              );
               if (!frozen.ok) {
                 return yield* missionError(
                   "contract_commit_failed",

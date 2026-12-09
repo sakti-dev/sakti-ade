@@ -18,6 +18,7 @@ import type { TaskTodoItemDto } from "../protocol.ts";
 import {
   beginLifecycleWriteTransaction,
   commitLifecycleWriteTransaction,
+  LifecycleConflictError,
   rollbackLifecycleWriteTransaction,
   transitionAttempt,
   transitionTask,
@@ -42,7 +43,8 @@ export type OrchestrationRunRow = typeof orchestrationRuns.$inferSelect;
 export type OrchestrationTaskRow = typeof orchestrationTasks.$inferSelect;
 export type OrchestrationEdgeRow = typeof orchestrationTaskEdges.$inferSelect;
 export type OrchestrationAttemptRow = typeof orchestrationAttempts.$inferSelect;
-export type OrchestrationArtifactRow = typeof orchestrationArtifacts.$inferSelect;
+export type OrchestrationArtifactRow =
+  typeof orchestrationArtifacts.$inferSelect;
 export type OrchestrationMessageRow = typeof orchestrationMessages.$inferSelect;
 
 /** Row-derives unions so schema and store can never drift apart. */
@@ -55,8 +57,11 @@ export type OrchestrationAttemptStatus = OrchestrationAttemptRow["status"];
 export type OrchestrationLiveness = OrchestrationAttemptRow["liveness"];
 export type OrchestrationMessageSender = OrchestrationMessageRow["sender"];
 export type OrchestrationMessageKind = OrchestrationMessageRow["kind"];
-export type OrchestrationDeliveryState = OrchestrationMessageRow["deliveryState"];
-export type OrchestrationFailedStage = NonNullable<OrchestrationAttemptRow["failedStage"]>;
+export type OrchestrationDeliveryState =
+  OrchestrationMessageRow["deliveryState"];
+export type OrchestrationFailedStage = NonNullable<
+  OrchestrationAttemptRow["failedStage"]
+>;
 
 /** Run statuses that still accept scheduler work. */
 export const SCHEDULABLE_RUN_STATUSES: readonly OrchestrationRunStatus[] = [
@@ -66,14 +71,18 @@ export const SCHEDULABLE_RUN_STATUSES: readonly OrchestrationRunStatus[] = [
 ];
 
 /** The Mission's current run, which is by definition still schedulable. */
-const ACTIVE_RUN_STATUSES: readonly OrchestrationRunStatus[] = SCHEDULABLE_RUN_STATUSES;
+const ACTIVE_RUN_STATUSES: readonly OrchestrationRunStatus[] =
+  SCHEDULABLE_RUN_STATUSES;
 
 /**
  * Attempt statuses that still hold a concurrency slot. A parked worker waits on
  * a Leader reply, so it does not consume a launch slot — capacity is about
  * harnesses that are working, not harnesses that still exist.
  */
-const RUNNING_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = ["starting", "running"];
+const RUNNING_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
+  "starting",
+  "running",
+];
 
 /**
  * Attempt statuses with a harness still attached. A parked worker is live: its
@@ -100,7 +109,10 @@ const SETTLEABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
  * Task statuses a failed attempt may reopen. `completed`, `integrating` and
  * `cancelled` are never reopened by a late failure.
  */
-const REOPENABLE_TASK_STATUSES: readonly OrchestrationTaskStatus[] = ["running", "parked"];
+const REOPENABLE_TASK_STATUSES: readonly OrchestrationTaskStatus[] = [
+  "running",
+  "parked",
+];
 
 /**
  * Attempt statuses `complete_task` may close. `starting` is included because a
@@ -155,7 +167,9 @@ const transactionImmediate = <T>(sqlite: DatabaseSync, fn: () => T): T => {
  * The Contract Freeze file list a run carries, decoded from
  * `contractFilesJson`; `[]` when the run froze no contracts.
  */
-export const contractFilesOf = (run: OrchestrationRunRow): readonly string[] => {
+export const contractFilesOf = (
+  run: OrchestrationRunRow
+): readonly string[] => {
   if (run.contractFilesJson === null) {
     return [];
   }
@@ -174,7 +188,9 @@ export const contractFilesOf = (run: OrchestrationRunRow): readonly string[] => 
  * The ordered **Todos** a task carries, decoded from `todosJson`; `[]` when the
  * slice was authored without a checklist or the stored JSON is unreadable.
  */
-export const todosOfTask = (task: OrchestrationTaskRow): readonly TaskTodoItemDto[] => {
+export const todosOfTask = (
+  task: OrchestrationTaskRow
+): readonly TaskTodoItemDto[] => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(task.todosJson);
@@ -200,7 +216,9 @@ export const todosOfTask = (task: OrchestrationTaskRow): readonly TaskTodoItemDt
 
 /** Encodes a task's **Todos** for `orchestration_tasks.todos_json`. */
 export const encodeTodos = (todos: readonly TaskTodoItemDto[]): string =>
-  JSON.stringify(todos.map((todo) => ({ content: todo.content, status: todo.status })));
+  JSON.stringify(
+    todos.map((todo) => ({ content: todo.content, status: todo.status }))
+  );
 
 /** Seeds a fresh checklist from the authored **Todo** strings, all `pending`. */
 export const seedTodosJson = (todos: readonly string[] | undefined): string =>
@@ -208,7 +226,7 @@ export const seedTodosJson = (todos: readonly string[] | undefined): string =>
     (todos ?? [])
       .map((todo) => todo.trim())
       .filter((todo) => todo.length > 0)
-      .map((content) => ({ content, status: "pending" as const })),
+      .map((content) => ({ content, status: "pending" as const }))
   );
 
 /** One node of the graph a caller wants persisted. */
@@ -272,7 +290,10 @@ export interface LaunchClaim {
 export type ClaimRefused =
   | { readonly refused: "run_not_schedulable" }
   | { readonly refused: "task_not_ready" }
-  | { readonly refused: "task_has_live_attempt"; readonly liveAttemptId: string }
+  | {
+      readonly refused: "task_has_live_attempt";
+      readonly liveAttemptId: string;
+    }
   | {
       readonly refused: "capacity";
       readonly running: number;
@@ -421,7 +442,7 @@ export class OrchestrationStore {
     for (const edge of edges) {
       if (!(keys.has(edge.fromKey) && keys.has(edge.toKey))) {
         throw new Error(
-          `edge ${edge.fromKey} -> ${edge.toKey} references a task outside this run's graph`,
+          `edge ${edge.fromKey} -> ${edge.toKey} references a task outside this run's graph`
         );
       }
     }
@@ -441,7 +462,9 @@ export class OrchestrationStore {
         completedAt: null,
         consumerGeneration: 1,
         contractFilesJson:
-          input.contractFiles === undefined ? null : JSON.stringify(input.contractFiles),
+          input.contractFiles === undefined
+            ? null
+            : JSON.stringify(input.contractFiles),
         contractSummary: input.contractSummary ?? null,
         createdAt,
         id: randomUUID(),
@@ -488,7 +511,9 @@ export class OrchestrationStore {
         const fromTaskId = taskIds.get(edge.fromKey);
         const toTaskId = taskIds.get(edge.toKey);
         if (fromTaskId === undefined || toTaskId === undefined) {
-          throw new Error(`edge ${edge.fromKey} -> ${edge.toKey} lost its task id`);
+          throw new Error(
+            `edge ${edge.fromKey} -> ${edge.toKey} lost its task id`
+          );
         }
         this.db
           .insert(orchestrationTaskEdges)
@@ -513,8 +538,8 @@ export class OrchestrationStore {
       .where(
         and(
           eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId),
-          inArray(orchestrationRuns.status, [...ACTIVE_RUN_STATUSES]),
-        ),
+          inArray(orchestrationRuns.status, [...ACTIVE_RUN_STATUSES])
+        )
       )
       .orderBy(desc(orchestrationRuns.createdAt))
       .get();
@@ -601,8 +626,8 @@ export class OrchestrationStore {
               JOIN orchestration_tasks AS upstream ON upstream.id = edge.from_task_id
              WHERE edge.to_task_id = ${orchestrationTasks.id}
                AND upstream.status <> 'completed'
-          )`,
-        ),
+          )`
+        )
       )
       .orderBy(asc(orchestrationTasks.createdAt), asc(orchestrationTasks.key))
       .all();
@@ -613,15 +638,35 @@ export class OrchestrationStore {
     const row = this.db
       .select({ count: sql<number>`count(*)` })
       .from(orchestrationAttempts)
-      .innerJoin(orchestrationTasks, eq(orchestrationTasks.id, orchestrationAttempts.taskId))
+      .innerJoin(
+        orchestrationTasks,
+        eq(orchestrationTasks.id, orchestrationAttempts.taskId)
+      )
       .where(
         and(
           eq(orchestrationTasks.runId, runId),
-          inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES]),
-        ),
+          inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES])
+        )
       )
       .get();
     return Number(row?.count ?? 0);
+  }
+
+  /**
+   * The attempt number a fresh claim for this task takes. `max + 1`, not
+   * `count + 1`: a task whose numbers were renumbered by an older migration
+   * holds gaps, and `count + 1` would collide with a stored number.
+   */
+  nextAttemptNumber(taskId: string): number {
+    const highest =
+      this.db
+        .select({
+          max: sql<number | null>`max(${orchestrationAttempts.attemptNumber})`,
+        })
+        .from(orchestrationAttempts)
+        .where(eq(orchestrationAttempts.taskId, taskId))
+        .get()?.max ?? 0;
+    return Number(highest) + 1;
   }
 
   /**
@@ -632,7 +677,9 @@ export class OrchestrationStore {
    * The task flips `ready -> running` through the guarded transition, so a
    * claim that loses a race refuses instead of overwriting a live worker.
    */
-  claimTaskForLaunch(input: ClaimTaskForLaunchInput): ClaimRefused | LaunchClaim {
+  claimTaskForLaunch(
+    input: ClaimTaskForLaunchInput
+  ): ClaimRefused | LaunchClaim {
     return transactionImmediate(this.sqlite, (): ClaimRefused | LaunchClaim => {
       const run = this.db
         .select()
@@ -644,7 +691,11 @@ export class OrchestrationStore {
       }
       const running = this.countRunningAttempts(run.id);
       if (running >= run.maxConcurrent) {
-        return { maxConcurrent: run.maxConcurrent, refused: "capacity", running };
+        return {
+          maxConcurrent: run.maxConcurrent,
+          refused: "capacity",
+          running,
+        };
       }
       const live = this.liveAttemptForTask(input.taskId);
       if (live !== null) {
@@ -654,15 +705,9 @@ export class OrchestrationStore {
       if (task.status !== "ready") {
         return { refused: "task_not_ready" };
       }
-      const highestAttempt =
-        this.db
-          .select({ max: sql<number | null>`max(${orchestrationAttempts.attemptNumber})` })
-          .from(orchestrationAttempts)
-          .where(eq(orchestrationAttempts.taskId, task.id))
-          .get()?.max ?? 0;
       const startedAt = nowIso();
       const attempt: OrchestrationAttemptRow = {
-        attemptNumber: Number(highestAttempt) + 1,
+        attemptNumber: this.nextAttemptNumber(task.id),
         branch: input.branch,
         endedAt: null,
         failedStage: null,
@@ -728,8 +773,8 @@ export class OrchestrationStore {
         .where(
           and(
             eq(orchestrationAttempts.taskId, taskId),
-            inArray(orchestrationAttempts.status, [...LIVE_ATTEMPT_STATUSES]),
-          ),
+            inArray(orchestrationAttempts.status, [...LIVE_ATTEMPT_STATUSES])
+          )
         )
         .get() ?? null
     );
@@ -789,8 +834,13 @@ export class OrchestrationStore {
    * reopen a `completed`, `integrating` or `cancelled` task, and a surplus
    * duplicate's death can never disturb a task that still has a live worker.
    */
-  recordAttemptFailure(input: RecordAttemptFailureInput): AttemptFailureOutcome {
-    const write = beginLifecycleWriteTransaction(this.sqlite, "settle_attempt_failure");
+  recordAttemptFailure(
+    input: RecordAttemptFailureInput
+  ): AttemptFailureOutcome {
+    const write = beginLifecycleWriteTransaction(
+      this.sqlite,
+      "settle_attempt_failure"
+    );
     try {
       const outcome = this.settleAttemptFailure(input);
       commitLifecycleWriteTransaction(this.sqlite, write);
@@ -802,7 +852,11 @@ export class OrchestrationStore {
   }
 
   /**
-   * `starting` becomes `running` once the worker's ACP turn is dispatched.
+   * A live attempt becomes `running` once the worker's ACP turn is dispatched.
+   * That is a `starting` launch, and also a `parked` worker whose queued reply
+   * just drained: in both cases a real turn exists now, and the row — plus its
+   * task, when it was parked — must say so.
+   *
    * Guarded so a dispatch that lost its claim — or a settled attempt — is never
    * resurrected. A refusal is discriminated because the two cases mean opposite
    * things to the caller: `settled` is a launch that lost its attempt to a
@@ -810,26 +864,55 @@ export class OrchestrationStore {
    * an attempt that is already dispatched (benign).
    */
   markAttemptDispatched(attemptId: string): DispatchOutcome {
-    const result = this.sqlite
-      .prepare(
-        `UPDATE orchestration_attempts
-            SET status = 'running', heartbeat_at = NULL, updated_at = ?
-          WHERE id = ? AND status = 'starting'`,
-      )
-      .run(nowIso(), attemptId);
-    if (Number(result.changes) === 1) {
-      return { applied: true };
-    }
-    const row = this.db
-      .select({ status: orchestrationAttempts.status })
+    const stored = this.db
+      .select({
+        status: orchestrationAttempts.status,
+        taskId: orchestrationAttempts.taskId,
+      })
       .from(orchestrationAttempts)
       .where(eq(orchestrationAttempts.id, attemptId))
       .get();
-    // A row still live simply was not `starting` any more; anything terminal —
-    // and a vanished row — lost the attempt.
-    return row !== undefined && SETTLEABLE_ATTEMPT_STATUSES.includes(row.status)
-      ? { reason: "not_starting" }
-      : { reason: "settled" };
+    if (stored === undefined) {
+      return { reason: "settled" };
+    }
+    if (!LIVE_ATTEMPT_STATUSES.includes(stored.status)) {
+      // A row still live simply was not dispatchable any more; anything
+      // terminal lost the attempt.
+      return SETTLEABLE_ATTEMPT_STATUSES.includes(stored.status)
+        ? { reason: "not_starting" }
+        : { reason: "settled" };
+    }
+    const stampedAt = nowIso();
+    const write = beginLifecycleWriteTransaction(
+      this.sqlite,
+      "mark_attempt_dispatched"
+    );
+    try {
+      transitionAttempt(this.sqlite, {
+        from: stored.status,
+        id: attemptId,
+        projection: { heartbeat_at: null, updated_at: stampedAt },
+        to: "running",
+      });
+      if (stored.status === "parked") {
+        // The reply that unparks a worker is what makes its task run again.
+        transitionTask(this.sqlite, {
+          from: "parked",
+          id: stored.taskId,
+          projection: { updated_at: stampedAt },
+          to: "running",
+        });
+      }
+      commitLifecycleWriteTransaction(this.sqlite, write);
+      return { applied: true };
+    } catch (error) {
+      rollbackLifecycleWriteTransaction(this.sqlite, write);
+      if (error instanceof LifecycleConflictError) {
+        // A settlement won the race between the read and the write.
+        return { reason: "not_starting" };
+      }
+      throw error;
+    }
   }
 
   /**
@@ -842,7 +925,7 @@ export class OrchestrationStore {
       .prepare(
         `UPDATE orchestration_attempts
             SET heartbeat_at = ?, updated_at = ?
-          WHERE id = ? AND status IN ('starting', 'running')`,
+          WHERE id = ? AND status IN ('starting', 'running')`
       )
       .run(timestamp, timestamp, attemptId);
   }
@@ -852,7 +935,9 @@ export class OrchestrationStore {
     return this.db
       .select()
       .from(orchestrationAttempts)
-      .where(inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES]))
+      .where(
+        inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES])
+      )
       .all();
   }
 
@@ -882,8 +967,8 @@ export class OrchestrationStore {
       .where(
         and(
           eq(orchestrationAttempts.id, attemptId),
-          eq(orchestrationAttempts.worktreeReleased, 0),
-        ),
+          eq(orchestrationAttempts.worktreeReleased, 0)
+        )
       )
       .run();
   }
@@ -920,7 +1005,10 @@ export class OrchestrationStore {
     readonly attemptId: string;
     readonly lastError: string;
   }): AttemptFailureOutcome {
-    const write = beginLifecycleWriteTransaction(this.sqlite, "settle_attempt_cancelled");
+    const write = beginLifecycleWriteTransaction(
+      this.sqlite,
+      "settle_attempt_cancelled"
+    );
     try {
       const attempt = this.requireAttempt(input.attemptId);
       if (!SETTLEABLE_ATTEMPT_STATUSES.includes(attempt.status)) {
@@ -1043,8 +1131,8 @@ export class OrchestrationStore {
       .where(
         and(
           eq(orchestrationTaskEdges.runId, task.runId),
-          eq(orchestrationTaskEdges.fromTaskId, task.id),
-        ),
+          eq(orchestrationTaskEdges.fromTaskId, task.id)
+        )
       )
       .all();
     for (const edge of downstream) {
@@ -1059,7 +1147,10 @@ export class OrchestrationStore {
    * Replaces one task's **Todos** with the worker's latest checklist. Returns
    * the persisted list so the caller can broadcast exactly what SQLite holds.
    */
-  updateTaskTodos(taskId: string, todos: readonly TaskTodoItemDto[]): readonly TaskTodoItemDto[] {
+  updateTaskTodos(
+    taskId: string,
+    todos: readonly TaskTodoItemDto[]
+  ): readonly TaskTodoItemDto[] {
     return transaction(this.sqlite, (): readonly TaskTodoItemDto[] => {
       const task = this.requireTask(taskId);
       const next: readonly TaskTodoItemDto[] = todos.map((todo) => ({
@@ -1149,8 +1240,8 @@ export class OrchestrationStore {
         and(
           eq(orchestrationMessages.runId, runId),
           eq(orchestrationMessages.deliveryState, "pending"),
-          like(orchestrationMessages.metadataJson, WAKE_METADATA_LIKE),
-        ),
+          like(orchestrationMessages.metadataJson, WAKE_METADATA_LIKE)
+        )
       )
       .run();
     return Number(result.changes);
@@ -1164,8 +1255,8 @@ export class OrchestrationStore {
       .where(
         and(
           eq(orchestrationMessages.id, messageId),
-          eq(orchestrationMessages.deliveryState, "pending"),
-        ),
+          eq(orchestrationMessages.deliveryState, "pending")
+        )
       )
       .run();
     return Number(result.changes) === 1;
@@ -1183,8 +1274,8 @@ export class OrchestrationStore {
         and(
           eq(orchestrationMessages.runId, runId),
           eq(orchestrationMessages.deliveryState, "pending"),
-          like(orchestrationMessages.metadataJson, WAKE_METADATA_LIKE),
-        ),
+          like(orchestrationMessages.metadataJson, WAKE_METADATA_LIKE)
+        )
       )
       .orderBy(orchestrationMessages.createdAt)
       .limit(limit)
@@ -1204,8 +1295,8 @@ export class OrchestrationStore {
       .where(
         and(
           eq(orchestrationMutationReceipts.scopeId, input.scopeId),
-          eq(orchestrationMutationReceipts.requestId, input.requestId),
-        ),
+          eq(orchestrationMutationReceipts.requestId, input.requestId)
+        )
       )
       .get();
     return row === undefined ? null : { resultJson: row.resultJson };
@@ -1260,8 +1351,8 @@ export class OrchestrationStore {
         .where(
           and(
             eq(orchestrationMutationReceipts.scopeId, input.scopeId),
-            eq(orchestrationMutationReceipts.requestId, input.requestId),
-          ),
+            eq(orchestrationMutationReceipts.requestId, input.requestId)
+          )
         )
         .get();
       if (existing !== undefined) {
@@ -1296,7 +1387,10 @@ export class OrchestrationStore {
       .select()
       .from(orchestrationTaskEdges)
       .where(
-        and(eq(orchestrationTaskEdges.runId, runId), eq(orchestrationTaskEdges.toTaskId, taskId)),
+        and(
+          eq(orchestrationTaskEdges.runId, runId),
+          eq(orchestrationTaskEdges.toTaskId, taskId)
+        )
       )
       .all();
     const allUpstreamCompleted = incoming.every((edge) => {
@@ -1319,7 +1413,9 @@ export class OrchestrationStore {
   }
 
   /** Body of `recordAttemptFailure`; runs inside the caller's transaction. */
-  private settleAttemptFailure(input: RecordAttemptFailureInput): AttemptFailureOutcome {
+  private settleAttemptFailure(
+    input: RecordAttemptFailureInput
+  ): AttemptFailureOutcome {
     const attempt = this.requireAttempt(input.attemptId);
     if (!SETTLEABLE_ATTEMPT_STATUSES.includes(attempt.status)) {
       return {
@@ -1379,8 +1475,8 @@ export class OrchestrationStore {
       .where(
         and(
           eq(orchestrationAttempts.taskId, taskId),
-          inArray(orchestrationAttempts.status, [...LIVE_ATTEMPT_STATUSES]),
-        ),
+          inArray(orchestrationAttempts.status, [...LIVE_ATTEMPT_STATUSES])
+        )
       )
       .get();
     return Number(row?.count ?? 0);

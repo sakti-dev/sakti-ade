@@ -314,7 +314,13 @@ const seedSurplusLiveAttempt = (
          (id, task_id, attempt_number, worker_workspace_id, branch, worktree_path, status, liveness, started_at, updated_at)
        VALUES (?, ?, 2, ?, 'mission/surplus', '/tmp/worktrees/surplus', 'starting', 'live', ?, ?)`
     )
-    .run(id, input.taskId, input.workerWorkspaceId, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+    .run(
+      id,
+      input.taskId,
+      input.workerWorkspaceId,
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:00.000Z"
+    );
   return id;
 };
 
@@ -462,10 +468,11 @@ describe("OrchestrationStore.markAttemptDispatched", () => {
       const running = attemptRow(opened.sqlite, claimed.attempt.id);
       expect(running?.status).toBe("running");
       expect(running?.heartbeat_at).toBeNull();
-      // A second dispatch of the same attempt is not a resurrection, and it is
+      // A second dispatch of the same attempt is an idempotent self-edge (the
+      // hub marks every worker turn, including steers), and it stays
       // distinguishable from an attempt that was settled underneath the caller.
       expect(store.markAttemptDispatched(claimed.attempt.id)).toEqual({
-        reason: "not_starting",
+        applied: true,
       });
 
       store.recordAttemptFailure({
@@ -479,6 +486,25 @@ describe("OrchestrationStore.markAttemptDispatched", () => {
       expect(attemptRow(opened.sqlite, claimed.attempt.id)?.status).toBe(
         "failed"
       );
+    });
+  });
+
+  it("resumes a parked attempt and its task when the queued reply's turn lands", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const claimed = expectClaimed(claim(store, runId, taskId, "api"));
+      parkAttempt(opened.sqlite, claimed.attempt.id, taskId);
+
+      expect(store.markAttemptDispatched(claimed.attempt.id)).toEqual({
+        applied: true,
+      });
+      expect(attemptRow(opened.sqlite, claimed.attempt.id)?.status).toBe(
+        "running"
+      );
+      expect(statusOf(store, runId, taskId)).toBe("running");
     });
   });
 });
