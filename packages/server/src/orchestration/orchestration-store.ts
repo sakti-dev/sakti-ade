@@ -79,37 +79,34 @@ const ACTIVE_RUN_STATUSES: readonly OrchestrationRunStatus[] =
  * a Leader reply, so it does not consume a launch slot — capacity is about
  * harnesses that are working, not harnesses that still exist.
  */
-const RUNNING_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
+export const RUNNING_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
   "starting",
   "running",
 ];
 
 /**
- * Attempt statuses with a harness still attached. A parked worker is live: its
- * session is idle and waiting, so nothing may claim its task a second time and
- * the one-live-attempt index must cover it.
+ * Attempt statuses with a harness still attached. Interrupted workers retain
+ * their worktree and session, so they still own the task's one live slot.
  */
-const LIVE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
+export const LIVE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
   "starting",
   "running",
   "parked",
+  "interrupted",
 ];
 
 /**
  * Attempt statuses a settlement may still close. Anything else is final, so a
  * repeated settlement reports the stored row instead of writing a second time.
  */
-const SETTLEABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
-  "starting",
-  "running",
-  "parked",
-];
+export const SETTLEABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] =
+  ["starting", "running", "parked", "interrupted"];
 
 /**
  * Task statuses a failed attempt may reopen. `completed`, `integrating` and
  * `cancelled` are never reopened by a late failure.
  */
-const REOPENABLE_TASK_STATUSES: readonly OrchestrationTaskStatus[] = [
+export const REOPENABLE_TASK_STATUSES: readonly OrchestrationTaskStatus[] = [
   "running",
   "parked",
 ];
@@ -119,11 +116,8 @@ const REOPENABLE_TASK_STATUSES: readonly OrchestrationTaskStatus[] = [
  * fast worker can report before the dispatch stamp lands; everything settled is
  * refused with `LifecycleConflictError`.
  */
-const COMPLETABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
-  "starting",
-  "running",
-  "parked",
-];
+export const COMPLETABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] =
+  ["starting", "running", "parked"];
 
 /** Newest messages returned by `getRunSnapshot` per run. */
 const SNAPSHOT_MESSAGE_LIMIT = 50;
@@ -736,8 +730,10 @@ export class OrchestrationStore {
         id: randomUUID(),
         integrationStartedAt: null,
         lastError: null,
+        lastRevivedAt: null,
         liveness: "live",
         runtimeEpoch: this.currentRuntimeEpoch(),
+        revivalCount: 0,
         startedAt,
         status: "starting",
         taskId: task.id,
@@ -781,6 +777,130 @@ export class OrchestrationStore {
     return row?.runtimeEpoch ?? null;
   }
 
+  /** The current boot's epoch, or an error before the first stamp. */
+  getRuntimeEpoch(): string {
+    const epoch = this.currentRuntimeEpoch();
+    if (epoch === null) {
+      throw new Error("runtime epoch has not been stamped");
+    }
+    return epoch;
+  }
+
+  /** Parks a non-terminal run after startup recovery found stale attempts. */
+  markRunInterrupted(runId: string): void {
+    transactionImmediate(this.sqlite, (): void => {
+      const result = this.sqlite
+        .prepare(
+          `UPDATE orchestration_runs SET status = 'interrupted'
+            WHERE id = ? AND status IN ('running', 'paused', 'integrating')`
+        )
+        .run(runId);
+      if (Number(result.changes) !== 1) {
+        throw new LifecycleConflictError(
+          `run ${runId} cannot be marked interrupted.`
+        );
+      }
+    });
+  }
+
+  /** Preserves a stale attempt and its worktree for an explicit human resume. */
+  markAttemptInterrupted(attemptId: string, lastError: string): void {
+    const write = beginLifecycleWriteTransaction(
+      this.sqlite,
+      "mark_attempt_interrupted"
+    );
+    try {
+      const timestamp = nowIso();
+      transitionAttempt(this.sqlite, {
+        from: ["starting", "running", "parked"],
+        id: attemptId,
+        projection: {
+          ended_at: null,
+          heartbeat_at: null,
+          last_error: lastError,
+          liveness: "unverifiable",
+          updated_at: timestamp,
+        },
+        to: "interrupted",
+      });
+      commitLifecycleWriteTransaction(this.sqlite, write);
+    } catch (error) {
+      rollbackLifecycleWriteTransaction(this.sqlite, write);
+      throw error;
+    }
+  }
+
+  /** Interrupted attempts of one run, oldest first. */
+  listInterruptedAttempts(runId: string): OrchestrationAttemptRow[] {
+    return this.db
+      .select({ attempt: orchestrationAttempts })
+      .from(orchestrationAttempts)
+      .innerJoin(
+        orchestrationTasks,
+        eq(orchestrationTasks.id, orchestrationAttempts.taskId)
+      )
+      .where(
+        and(
+          eq(orchestrationTasks.runId, runId),
+          eq(orchestrationAttempts.status, "interrupted")
+        )
+      )
+      .orderBy(
+        asc(orchestrationAttempts.startedAt),
+        asc(orchestrationAttempts.attemptNumber)
+      )
+      .all()
+      .map((row) => row.attempt);
+  }
+
+  /** Compare-and-set revival of the same attempt, workspace, and worktree. */
+  reviveAttemptInPlace(input: {
+    readonly attemptId: string;
+    readonly runtimeEpoch: string;
+    readonly to: "running" | "parked";
+  }): {
+    readonly attempt: OrchestrationAttemptRow;
+    readonly task: OrchestrationTaskRow;
+  } {
+    const write = beginLifecycleWriteTransaction(this.sqlite, "revive_attempt");
+    try {
+      const attempt = this.requireAttempt(input.attemptId);
+      const task = this.requireTask(attempt.taskId);
+      const timestamp = nowIso();
+      transitionAttempt(this.sqlite, {
+        from: "interrupted",
+        id: attempt.id,
+        projection: {
+          ended_at: null,
+          failed_stage: null,
+          heartbeat_at: timestamp,
+          last_error: null,
+          last_revived_at: timestamp,
+          liveness: "live",
+          revival_count: attempt.revivalCount + 1,
+          runtime_epoch: input.runtimeEpoch,
+          updated_at: timestamp,
+        },
+        to: input.to,
+      });
+      transitionTask(this.sqlite, {
+        from: ["running", "parked"],
+        id: task.id,
+        projection: { updated_at: timestamp },
+        to: input.to,
+      });
+      const outcome = {
+        attempt: this.requireAttempt(attempt.id),
+        task: this.requireTask(task.id),
+      };
+      commitLifecycleWriteTransaction(this.sqlite, write);
+      return outcome;
+    } catch (error) {
+      rollbackLifecycleWriteTransaction(this.sqlite, write);
+      throw error;
+    }
+  }
+
   /**
    * The task's live attempt (`starting`/`running`/`parked`), if a worker still
    * holds it. A parked worker is live: retrying its task would attach a second
@@ -822,8 +942,10 @@ export class OrchestrationStore {
         id: randomUUID(),
         integrationStartedAt: null,
         lastError: null,
+        lastRevivedAt: null,
         liveness: "live",
         runtimeEpoch: input.runtimeEpoch ?? this.currentRuntimeEpoch(),
+        revivalCount: 0,
         startedAt: nowIso(),
         status: "starting",
         taskId: task.id,

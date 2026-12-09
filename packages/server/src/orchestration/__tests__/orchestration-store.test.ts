@@ -6,12 +6,18 @@ import type { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vite-plus/test";
 
 import { openDb, type OpenedDb } from "../../db/db.ts";
+import type { TaskTodoItemDto } from "../../protocol.ts";
+import { LifecycleConflictError } from "../lifecycle-transition.ts";
 import {
+  COMPLETABLE_ATTEMPT_STATUSES,
   contractFilesOf,
+  LIVE_ATTEMPT_STATUSES,
   OrchestrationStore,
+  RUNNING_ATTEMPT_STATUSES,
+  SCHEDULABLE_RUN_STATUSES,
+  SETTLEABLE_ATTEMPT_STATUSES,
   todosOfTask,
 } from "../orchestration-store.ts";
-import type { TaskTodoItemDto } from "../../protocol.ts";
 
 /** The seven Phase 2 tables migration 14 must create. */
 const ORCHESTRATION_TABLES = [
@@ -42,13 +48,15 @@ const withDb = (fn: (db: TestDb) => void): void => {
 };
 
 const tableNames = (sqlite: DatabaseSync): readonly string[] =>
-  (sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as unknown[]).map(
-    (row) => (row as { name: string }).name,
-  );
+  (
+    sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as unknown[]
+  ).map((row) => (row as { name: string }).name);
 
 const columnNames = (sqlite: DatabaseSync, table: string): readonly string[] =>
   (sqlite.prepare(`PRAGMA table_info(${table})`).all() as unknown[]).map(
-    (row) => (row as { name: string }).name,
+    (row) => (row as { name: string }).name
   );
 
 /** Seeds the project + Mission a run hangs off (FK targets). */
@@ -57,7 +65,9 @@ const seedMission = (sqlite: DatabaseSync): string => {
     .prepare("INSERT INTO projects (id, name, root_path) VALUES (?, ?, ?)")
     .run("p1", "Sakti", "/repo");
   sqlite
-    .prepare("INSERT INTO workspaces (id, project_id, kind, name) VALUES (?, ?, 'mission', ?)")
+    .prepare(
+      "INSERT INTO workspaces (id, project_id, kind, name) VALUES (?, ?, 'mission', ?)"
+    )
     .run("ws-mission", "p1", "Mission");
   return "ws-mission";
 };
@@ -66,27 +76,42 @@ const seedWorkerWorkspace = (sqlite: DatabaseSync, taskKey: string): string => {
   const id = `ws-worker-${taskKey}`;
   sqlite
     .prepare(
-      "INSERT INTO workspaces (id, project_id, kind, name, parent_workspace_id) VALUES (?, 'p1', 'worker', ?, 'ws-mission')",
+      "INSERT INTO workspaces (id, project_id, kind, name, parent_workspace_id) VALUES (?, 'p1', 'worker', ?, 'ws-mission')"
     )
     .run(id, `Worker ${taskKey}`);
   return id;
 };
 
 const taskStatuses = (store: OrchestrationStore, runId: string) =>
-  new Map(store.getRunSnapshot(runId)?.tasks.map((task) => [task.key, task.status]));
+  new Map(
+    store.getRunSnapshot(runId)?.tasks.map((task) => [task.key, task.status])
+  );
 
 describe("migration 14", () => {
   it("creates the orchestration tables and the workspace columns", () => {
     withDb(({ opened }) => {
-      expect(tableNames(opened.sqlite)).toEqual(expect.arrayContaining([...ORCHESTRATION_TABLES]));
+      expect(tableNames(opened.sqlite)).toEqual(
+        expect.arrayContaining([...ORCHESTRATION_TABLES])
+      );
       expect(columnNames(opened.sqlite, "workspaces")).toEqual(
-        expect.arrayContaining(["kind", "parent_workspace_id", "orchestration_task_id"]),
+        expect.arrayContaining([
+          "kind",
+          "parent_workspace_id",
+          "orchestration_task_id",
+        ])
       );
       expect(columnNames(opened.sqlite, "orchestration_task_edges")).toEqual(
-        expect.arrayContaining(["run_id", "from_task_id", "to_task_id", "kind"]),
+        expect.arrayContaining(["run_id", "from_task_id", "to_task_id", "kind"])
       );
-      expect(columnNames(opened.sqlite, "orchestration_mutation_receipts")).toEqual(
-        expect.arrayContaining(["scope_id", "request_id", "command_type", "result_json"]),
+      expect(
+        columnNames(opened.sqlite, "orchestration_mutation_receipts")
+      ).toEqual(
+        expect.arrayContaining([
+          "scope_id",
+          "request_id",
+          "command_type",
+          "result_json",
+        ])
       );
     });
   });
@@ -95,28 +120,39 @@ describe("migration 14", () => {
     withDb(({ opened }) => {
       const { sqlite } = opened;
       expect(
-        (sqlite.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys,
+        (
+          sqlite.prepare("PRAGMA foreign_keys").get() as {
+            foreign_keys: number;
+          }
+        ).foreign_keys
       ).toBe(1);
       seedMission(sqlite);
       const workerId = seedWorkerWorkspace(sqlite, "a");
       expect(
         (
           sqlite
-            .prepare("SELECT kind, parent_workspace_id FROM workspaces WHERE id = ?")
+            .prepare(
+              "SELECT kind, parent_workspace_id FROM workspaces WHERE id = ?"
+            )
             .get(workerId) as { kind: string; parent_workspace_id: string }
-        ).kind,
+        ).kind
       ).toBe("worker");
       // Deleting the parent Mission must cascade onto its worker workspaces.
       sqlite.prepare("DELETE FROM workspaces WHERE id = 'ws-mission'").run();
       expect(
-        (sqlite.prepare("SELECT COUNT(*) AS total FROM workspaces").get() as { total: number })
-          .total,
+        (
+          sqlite.prepare("SELECT COUNT(*) AS total FROM workspaces").get() as {
+            total: number;
+          }
+        ).total
       ).toBe(0);
     });
   });
 
   it("rebuilds workspaces without dropping dependent history rows", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-orchestration-rebuild-"));
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "sakti-orchestration-rebuild-")
+    );
     const dbPath = path.join(dir, "history.db");
     try {
       const first = openDb(dbPath);
@@ -124,13 +160,17 @@ describe("migration 14", () => {
       // look: the round column still under its old `review_round` name and
       // migrations 14 and 18 pending.
       first.sqlite
-        .prepare("ALTER TABLE workspaces RENAME COLUMN verify_round TO review_round")
+        .prepare(
+          "ALTER TABLE workspaces RENAME COLUMN verify_round TO review_round"
+        )
         .run();
       first.sqlite
         .prepare("DELETE FROM _migrations WHERE id IN (14, 18)")
         .run();
       first.sqlite
-        .prepare("INSERT INTO projects (id, name, root_path) VALUES ('p1', 'Sakti', '/repo')")
+        .prepare(
+          "INSERT INTO projects (id, name, root_path) VALUES ('p1', 'Sakti', '/repo')"
+        )
         .run();
       first.sqlite
         .prepare(
@@ -138,12 +178,12 @@ describe("migration 14", () => {
              (id, project_id, kind, name, branch, worktree_path, phase, workflow, goal,
               review_round, overrides_profile, next_seq)
            VALUES ('ws-mission', 'p1', 'mission', 'Mission', 'mission/x', '/repo/x', 'build',
-              'hotfix', 'ship it', 2, 1, 7)`,
+              'hotfix', 'ship it', 2, 1, 7)`
         )
         .run();
       first.sqlite
         .prepare(
-          "INSERT INTO turns (id, workspace_id, seq, user_text) VALUES ('t1', 'ws-mission', 1, 'hi')",
+          "INSERT INTO turns (id, workspace_id, seq, user_text) VALUES ('t1', 'ws-mission', 1, 'hi')"
         )
         .run();
       first.sqlite.close();
@@ -167,13 +207,18 @@ describe("migration 14", () => {
         expect(
           (
             second.sqlite
-              .prepare("SELECT COUNT(*) AS total FROM turns WHERE workspace_id = 'ws-mission'")
+              .prepare(
+                "SELECT COUNT(*) AS total FROM turns WHERE workspace_id = 'ws-mission'"
+              )
               .get() as { total: number }
-          ).total,
+          ).total
         ).toBe(1);
         expect(
-          (second.sqlite.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number })
-            .foreign_keys,
+          (
+            second.sqlite.prepare("PRAGMA foreign_keys").get() as {
+              foreign_keys: number;
+            }
+          ).foreign_keys
         ).toBe(1);
       } finally {
         second.sqlite.close();
@@ -188,10 +233,12 @@ describe("migration 15", () => {
   it("adds the nullable contract freeze columns to orchestration_runs", () => {
     withDb(({ opened }) => {
       expect(columnNames(opened.sqlite, "orchestration_runs")).toEqual(
-        expect.arrayContaining(["contract_summary", "contract_files_json"]),
+        expect.arrayContaining(["contract_summary", "contract_files_json"])
       );
       const nullable = (
-        opened.sqlite.prepare("PRAGMA table_info(orchestration_runs)").all() as {
+        opened.sqlite
+          .prepare("PRAGMA table_info(orchestration_runs)")
+          .all() as {
           name: string;
           notnull: number;
         }[]
@@ -209,7 +256,11 @@ describe("migration 16", () => {
     withDb(({ opened }) => {
       const columns = opened.sqlite
         .prepare("PRAGMA table_info(orchestration_tasks)")
-        .all() as { dflt_value: string | null; name: string; notnull: number }[];
+        .all() as {
+        dflt_value: string | null;
+        name: string;
+        notnull: number;
+      }[];
       const todos = columns.find((column) => column.name === "todos_json");
       expect(todos).toBeDefined();
       expect(todos?.notnull).toBe(1);
@@ -233,7 +284,12 @@ describe("OrchestrationStore task todos", () => {
             title: "API",
             todos: ["  read the schema  ", "", "write the handler"],
           },
-          { description: "Build the UI", key: "ui", role: "worker", title: "UI" },
+          {
+            description: "Build the UI",
+            key: "ui",
+            role: "worker",
+            title: "UI",
+          },
         ],
       });
 
@@ -285,7 +341,9 @@ describe("OrchestrationStore task todos", () => {
         .prepare("UPDATE orchestration_tasks SET todos_json = ? WHERE id = ?")
         .run("{not json", taskId);
       const corrupted = store.getRunSnapshot(run.id)?.tasks[0];
-      expect(corrupted === undefined ? null : todosOfTask(corrupted)).toStrictEqual([]);
+      expect(
+        corrupted === undefined ? null : todosOfTask(corrupted)
+      ).toStrictEqual([]);
     });
   });
 });
@@ -316,7 +374,12 @@ describe("OrchestrationStore.createRunWithGraph", () => {
             role: "worker",
             title: "API",
           },
-          { description: "Build the UI", key: "ui", role: "worker", title: "UI" },
+          {
+            description: "Build the UI",
+            key: "ui",
+            role: "worker",
+            title: "UI",
+          },
         ],
       });
 
@@ -345,8 +408,10 @@ describe("OrchestrationStore.createRunWithGraph", () => {
           edges: [{ fromKey: "missing", toKey: "api" }],
           missionWorkspaceId,
           mode: "dag",
-          tasks: [{ description: "Build", key: "api", role: "worker", title: "API" }],
-        }),
+          tasks: [
+            { description: "Build", key: "api", role: "worker", title: "API" },
+          ],
+        })
       ).toThrow(/outside this run's graph/u);
     });
   });
@@ -359,12 +424,14 @@ describe("OrchestrationStore.createRunWithGraph", () => {
         contractSummary: "Froze the task DTOs and the orchestration schema.",
         missionWorkspaceId,
         mode: "max",
-        tasks: [{ description: "Build", key: "api", role: "worker", title: "API" }],
+        tasks: [
+          { description: "Build", key: "api", role: "worker", title: "API" },
+        ],
       });
 
       const snapshot = store.getRunSnapshot(run.id);
       expect(snapshot?.run.contractSummary).toBe(
-        "Froze the task DTOs and the orchestration schema.",
+        "Froze the task DTOs and the orchestration schema."
       );
       expect(contractFilesOf(snapshot?.run ?? run)).toStrictEqual([
         "src/db/schema.ts",
@@ -373,16 +440,20 @@ describe("OrchestrationStore.createRunWithGraph", () => {
       expect(
         (
           opened.sqlite
-            .prepare("SELECT contract_files_json FROM orchestration_runs WHERE id = ?")
+            .prepare(
+              "SELECT contract_files_json FROM orchestration_runs WHERE id = ?"
+            )
             .get(run.id) as { contract_files_json: string }
-        ).contract_files_json,
+        ).contract_files_json
       ).toBe('["src/db/schema.ts","src/protocol.ts"]');
 
       // A run created without a Contract Freeze stores nulls, not empty strings.
       const plain = store.createRunWithGraph({
         missionWorkspaceId,
         mode: "dag",
-        tasks: [{ description: "Build", key: "api", role: "worker", title: "API" }],
+        tasks: [
+          { description: "Build", key: "api", role: "worker", title: "API" },
+        ],
       });
       const plainRun = store.getRunSnapshot(plain.run.id)?.run;
       expect(plainRun?.contractSummary).toBeNull();
@@ -405,7 +476,12 @@ describe("OrchestrationStore.completeTaskAndPromote", () => {
         mode: "dag",
         tasks: [
           { description: "Left", key: "left", role: "worker", title: "Left" },
-          { description: "Right", key: "right", role: "worker", title: "Right" },
+          {
+            description: "Right",
+            key: "right",
+            role: "worker",
+            title: "Right",
+          },
           { description: "Join", key: "join", role: "wire", title: "Join" },
         ],
       });
@@ -440,7 +516,9 @@ describe("OrchestrationStore.completeTaskAndPromote", () => {
       const snapshot = store.getRunSnapshot(run.id);
       expect(snapshot?.artifacts).toHaveLength(2);
       expect(snapshot?.artifacts[0]?.changedFilesJson).toBe('["src/left.ts"]');
-      expect(snapshot?.tasks.find((task) => task.key === "join")?.status).toBe("ready");
+      expect(snapshot?.tasks.find((task) => task.key === "join")?.status).toBe(
+        "ready"
+      );
       expect(store.countRunningAttempts(run.id)).toBe(0);
     });
   });
@@ -510,11 +588,18 @@ describe("OrchestrationStore.withIdempotentReceipt", () => {
         calls += 1;
         return { accepted: true, sequence: calls };
       };
-      const receipt = { commandType: "manage_task", requestId: "req-1", scopeId: "run-1" };
+      const receipt = {
+        commandType: "manage_task",
+        requestId: "req-1",
+        scopeId: "run-1",
+      };
 
       const first = store.withIdempotentReceipt(receipt, mutate);
       const replay = store.withIdempotentReceipt(receipt, mutate);
-      const otherRequest = store.withIdempotentReceipt({ ...receipt, requestId: "req-2" }, mutate);
+      const otherRequest = store.withIdempotentReceipt(
+        { ...receipt, requestId: "req-2" },
+        mutate
+      );
 
       expect(first).toEqual({ accepted: true, sequence: 1 });
       expect(replay).toEqual(first);
@@ -525,13 +610,19 @@ describe("OrchestrationStore.withIdempotentReceipt", () => {
 
   it("does not store a receipt when the mutation throws", () => {
     withDb(({ store }) => {
-      const receipt = { commandType: "manage_task", requestId: "req-throw", scopeId: "run-1" };
+      const receipt = {
+        commandType: "manage_task",
+        requestId: "req-throw",
+        scopeId: "run-1",
+      };
       expect(() =>
         store.withIdempotentReceipt(receipt, () => {
           throw new Error("boom");
-        }),
+        })
       ).toThrow("boom");
-      expect(store.withIdempotentReceipt(receipt, () => "retried")).toBe("retried");
+      expect(store.withIdempotentReceipt(receipt, () => "retried")).toBe(
+        "retried"
+      );
     });
   });
 });
@@ -543,7 +634,9 @@ describe("OrchestrationStore messages", () => {
       const { run, taskIds } = store.createRunWithGraph({
         missionWorkspaceId,
         mode: "dag",
-        tasks: [{ description: "Work", key: "work", role: "worker", title: "Work" }],
+        tasks: [
+          { description: "Work", key: "work", role: "worker", title: "Work" },
+        ],
       });
       const taskId = taskIds.get("work");
       if (taskId === undefined) {
@@ -568,21 +661,24 @@ describe("OrchestrationStore messages", () => {
       // Ordinary messages are born delivered: they reached their reader when
       // the row was written. Only a wake brief starts pending.
       expect(question.deliveryState).toBe("delivered");
-      expect(store.getRunSnapshot(run.id)?.messages.map((row) => row.kind)).toEqual([
-        "question",
-        "steer",
-      ]);
+      expect(
+        store.getRunSnapshot(run.id)?.messages.map((row) => row.kind)
+      ).toEqual(["question", "steer"]);
       expect(store.markMessagesDelivered([steer.id])).toBe(1);
       expect(store.markMessagesDelivered([])).toBe(0);
       expect(
-        store.getRunSnapshot(run.id)?.messages.find((row) => row.id === steer.id)?.deliveryState,
+        store
+          .getRunSnapshot(run.id)
+          ?.messages.find((row) => row.id === steer.id)?.deliveryState
       ).toBe("delivered");
     });
   });
 });
 
 describe("OrchestrationStore message delivery truth", () => {
-  const seedRunRow = (sqlite: DatabaseSync): { runId: string; taskId: string } => {
+  const seedRunRow = (
+    sqlite: DatabaseSync
+  ): { runId: string; taskId: string } => {
     seedMission(sqlite);
     sqlite
       .prepare(
@@ -646,6 +742,166 @@ describe("OrchestrationStore message delivery truth", () => {
       expect(store.closePendingWakes(runId)).toBe(1);
       expect(store.markWakeDelivered(wake.id)).toBe(false);
       expect(store.listPendingWakes(runId)).toEqual([]);
+    });
+  });
+});
+
+const seedAttempt = (
+  store: OrchestrationStore,
+  sqlite: DatabaseSync,
+  status = "running"
+) => {
+  const missionWorkspaceId = seedMission(sqlite);
+  const { run, taskIds } = store.createRunWithGraph({
+    missionWorkspaceId,
+    mode: "dag",
+    tasks: [
+      { description: "Work", key: "work", role: "worker", title: "Work" },
+    ],
+  });
+  const taskId = taskIds.get("work") ?? "";
+  const attempt = store.recordAttemptStart({
+    branch: "mission/work",
+    runtimeEpoch: "old-epoch",
+    taskId,
+    workerWorkspaceId: seedWorkerWorkspace(sqlite, "work"),
+    worktreePath: "/repo/.worktrees/work",
+  });
+  sqlite
+    .prepare(
+      "UPDATE orchestration_attempts SET status = ?, heartbeat_at = '2000-01-01T00:00:00.000Z' WHERE id = ?"
+    )
+    .run(status, attempt.id);
+  sqlite
+    .prepare("UPDATE orchestration_tasks SET status = ? WHERE id = ?")
+    .run(status === "parked" ? "parked" : "running", taskId);
+  return { attempt, run, taskId };
+};
+
+describe("OrchestrationStore interrupted lifecycle", () => {
+  it("classifies interrupted as live and settleable, but not schedulable, running, or completable", () => {
+    expect(SCHEDULABLE_RUN_STATUSES).not.toContain("interrupted");
+    expect(LIVE_ATTEMPT_STATUSES).toContain("interrupted");
+    expect(SETTLEABLE_ATTEMPT_STATUSES).toContain("interrupted");
+    expect(RUNNING_ATTEMPT_STATUSES).not.toContain("interrupted");
+    expect(COMPLETABLE_ATTEMPT_STATUSES).not.toContain("interrupted");
+  });
+
+  it("marks a running attempt interrupted without re-arming its task", () => {
+    withDb(({ opened, store }) => {
+      const { attempt, run, taskId } = seedAttempt(store, opened.sqlite);
+      store.markAttemptInterrupted(attempt.id, "server restarted mid-work");
+      expect(
+        store
+          .getRunSnapshot(run.id)
+          ?.attempts.find((row) => row.id === attempt.id)
+      ).toMatchObject({
+        liveness: "unverifiable",
+        lastError: "server restarted mid-work",
+        status: "interrupted",
+      });
+      expect(store.liveAttemptForTask(taskId)?.status).toBe("interrupted");
+      expect(store.listLiveAttempts()).toEqual([]);
+      expect(store.listInterruptedAttempts(run.id)).toEqual([
+        expect.objectContaining({ id: attempt.id, status: "interrupted" }),
+      ]);
+      expect(store.getRunSnapshot(run.id)?.tasks[0]?.status).toBe("running");
+    });
+  });
+
+  it("parks only non-terminal runs and refuses terminal or already interrupted runs", () => {
+    withDb(({ opened, store }) => {
+      const { run } = seedAttempt(store, opened.sqlite);
+      store.markRunInterrupted(run.id);
+      expect(store.getRunSnapshot(run.id)?.run.status).toBe("interrupted");
+      expect(() => store.markRunInterrupted(run.id)).toThrow(
+        LifecycleConflictError
+      );
+      for (const status of ["completed", "failed", "cancelled"]) {
+        const next = store.createRunWithGraph({
+          missionWorkspaceId: "ws-mission",
+          mode: "dag",
+          tasks: [
+            { description: "Next", key: "next", role: "worker", title: "Next" },
+          ],
+        });
+        opened.sqlite
+          .prepare("UPDATE orchestration_runs SET status = ? WHERE id = ?")
+          .run(status, next.run.id);
+        expect(() => store.markRunInterrupted(next.run.id)).toThrow(
+          LifecycleConflictError
+        );
+      }
+    });
+  });
+
+  it("revives the same attempt in place and refuses a second revival", () => {
+    withDb(({ opened, store }) => {
+      const { attempt, run, taskId } = seedAttempt(store, opened.sqlite);
+      store.stampRuntimeEpoch("new-epoch");
+      store.markAttemptInterrupted(attempt.id, "server restarted mid-work");
+      const revived = store.reviveAttemptInPlace({
+        attemptId: attempt.id,
+        runtimeEpoch: "new-epoch",
+        to: "running",
+      });
+      expect(revived.attempt).toMatchObject({
+        heartbeatAt: expect.any(String),
+        id: attempt.id,
+        liveness: "live",
+        revivalCount: 1,
+        runtimeEpoch: "new-epoch",
+        status: "running",
+        workerWorkspaceId: attempt.workerWorkspaceId,
+        worktreePath: attempt.worktreePath,
+      });
+      expect(revived.task.status).toBe("running");
+      expect(store.countRunningAttempts(run.id)).toBe(1);
+      expect(() =>
+        store.reviveAttemptInPlace({
+          attemptId: attempt.id,
+          runtimeEpoch: "new-epoch",
+          to: "running",
+        })
+      ).toThrow(LifecycleConflictError);
+      expect(store.getRunSnapshot(run.id)?.tasks[0]?.id).toBe(taskId);
+    });
+  });
+
+  it("revives a parked worker as parked without sending it a continuation turn", () => {
+    withDb(({ opened, store }) => {
+      const { attempt, run } = seedAttempt(store, opened.sqlite, "parked");
+      store.markAttemptInterrupted(attempt.id, "parked: server restarted");
+      const revived = store.reviveAttemptInPlace({
+        attemptId: attempt.id,
+        runtimeEpoch: "new-epoch",
+        to: "parked",
+      });
+      expect(revived.attempt.status).toBe("parked");
+      expect(revived.task.status).toBe("parked");
+      expect(store.countRunningAttempts(run.id)).toBe(0);
+    });
+  });
+
+  it("cancels interrupted attempts but rejects stale completions", () => {
+    withDb(({ opened, store }) => {
+      const { attempt, taskId } = seedAttempt(store, opened.sqlite);
+      store.markAttemptInterrupted(attempt.id, "server restarted mid-work");
+      expect(() =>
+        store.completeTaskAndPromote({
+          attemptId: attempt.id,
+          changedFiles: [],
+          commitSha: "sha",
+          summary: "stale",
+          taskId,
+        })
+      ).toThrow(LifecycleConflictError);
+      const cancelled = store.settleAttemptCancelled({
+        attemptId: attempt.id,
+        lastError: "fallback",
+      });
+      expect(cancelled.attempt.status).toBe("cancelled");
+      expect(cancelled.task.status).toBe("ready");
     });
   });
 });

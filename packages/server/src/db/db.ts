@@ -4,12 +4,16 @@ import { DatabaseSync } from "node:sqlite";
 
 import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 
-import { DEFAULT_PROFILE_ID, DEFAULT_PROFILE_SEEDS } from "../profiles/profile-roles.ts";
+import {
+  DEFAULT_PROFILE_ID,
+  DEFAULT_PROFILE_SEEDS,
+} from "../profiles/profile-roles.ts";
 
 export type Db = NodeSQLiteDatabase;
 
 /** SQL string literal with single quotes doubled for seed statements. */
-const sqlLiteral = (value: string): string => `'${value.replaceAll("'", "''")}'`;
+const sqlLiteral = (value: string): string =>
+  `'${value.replaceAll("'", "''")}'`;
 
 export interface Migration {
   readonly id: number;
@@ -221,7 +225,7 @@ export const MIGRATIONS: readonly Migration[] = [
         (seed) =>
           `INSERT INTO profiles (id, name, is_builtin, roles_json)
            VALUES (${sqlLiteral(seed.id)}, ${sqlLiteral(seed.name)}, 1, ${sqlLiteral(JSON.stringify(seed.roles))})
-           ON CONFLICT(id) DO NOTHING`,
+           ON CONFLICT(id) DO NOTHING`
       ),
       `INSERT INTO app_settings (key, value)
        VALUES ('active_profile_id', ${sqlLiteral(JSON.stringify(DEFAULT_PROFILE_ID))})
@@ -314,7 +318,9 @@ export const MIGRATIONS: readonly Migration[] = [
   {
     id: 12,
     name: "mission-workflow-tier",
-    statements: ["ALTER TABLE workspaces ADD COLUMN workflow TEXT NOT NULL DEFAULT 'full'"],
+    statements: [
+      "ALTER TABLE workspaces ADD COLUMN workflow TEXT NOT NULL DEFAULT 'full'",
+    ],
   },
   {
     id: 13,
@@ -553,7 +559,9 @@ export const MIGRATIONS: readonly Migration[] = [
     name: "orchestration-task-todos",
     // The ordered `{ content, status }[]` checklist of every Work Slice, so a
     // worker's `update_todos` progress survives a restart and a task retry.
-    statements: ["ALTER TABLE orchestration_tasks ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'"],
+    statements: [
+      "ALTER TABLE orchestration_tasks ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'",
+    ],
   },
   {
     id: 17,
@@ -561,7 +569,9 @@ export const MIGRATIONS: readonly Migration[] = [
     // The DAG planned at Approve to Build in `max` mode waits here while the
     // Leader freezes contracts, so a restart mid-Contract-Freeze still knows
     // which Work Slices `launch_workers` must fan out.
-    statements: ["ALTER TABLE workspaces ADD COLUMN pending_max_build_json TEXT"],
+    statements: [
+      "ALTER TABLE workspaces ADD COLUMN pending_max_build_json TEXT",
+    ],
   },
   {
     id: 18,
@@ -664,7 +674,84 @@ export const MIGRATIONS: readonly Migration[] = [
     // lets boot recovery resolve that window against git (is the worker branch
     // already an ancestor of the Mission branch?) instead of failing the
     // attempt and re-running work that already landed.
-    statements: ["ALTER TABLE orchestration_attempts ADD COLUMN integration_started_at TEXT"],
+    statements: [
+      "ALTER TABLE orchestration_attempts ADD COLUMN integration_started_at TEXT",
+    ],
+  },
+  {
+    id: 23,
+    name: "orchestration-interrupted-revival",
+    disableForeignKeys: true,
+    // SQLite cannot remove a CHECK constraint in place. Rebuild both status
+    // tables so existing installs accept `interrupted`, while preserving all
+    // rows, foreign keys, and attempt/worktree bookkeeping.
+    statements: [
+      `CREATE TABLE orchestration_runs_next (
+        id TEXT PRIMARY KEY,
+        mission_workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL CHECK (mode IN ('seq', 'dag', 'max')),
+        base_commit_sha TEXT,
+        max_concurrent INTEGER NOT NULL DEFAULT 4,
+        max_depth INTEGER NOT NULL DEFAULT 2,
+        status TEXT NOT NULL DEFAULT 'running'
+          CHECK (status IN ('running', 'paused', 'integrating', 'completed', 'failed', 'cancelled', 'interrupted')),
+        consumer_generation INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        completed_at TEXT,
+        contract_summary TEXT,
+        contract_files_json TEXT
+      )`,
+      `INSERT INTO orchestration_runs_next
+        (id, mission_workspace_id, mode, base_commit_sha, max_concurrent, max_depth,
+         status, consumer_generation, created_at, completed_at, contract_summary, contract_files_json)
+       SELECT id, mission_workspace_id, mode, base_commit_sha, max_concurrent, max_depth,
+         status, consumer_generation, created_at, completed_at, contract_summary, contract_files_json
+         FROM orchestration_runs`,
+      "DROP TABLE orchestration_runs",
+      "ALTER TABLE orchestration_runs_next RENAME TO orchestration_runs",
+      `CREATE INDEX orchestration_runs_mission_status_idx
+        ON orchestration_runs(mission_workspace_id, status)`,
+      `CREATE TABLE orchestration_attempts_next (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES orchestration_tasks(id) ON DELETE CASCADE,
+        attempt_number INTEGER NOT NULL,
+        worker_workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        branch TEXT NOT NULL,
+        worktree_path TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'starting'
+          CHECK (status IN ('starting', 'running', 'parked', 'completed', 'failed', 'circuit_broken', 'cancelled', 'interrupted')),
+        failed_stage TEXT
+          CHECK (failed_stage IS NULL OR failed_stage IN ('worktree_create', 'session_start', 'execution', 'integration')),
+        liveness TEXT NOT NULL DEFAULT 'live'
+          CHECK (liveness IN ('live', 'exited', 'unverifiable')),
+        last_error TEXT,
+        started_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP),
+        ended_at TEXT,
+        runtime_epoch TEXT,
+        heartbeat_at TEXT,
+        updated_at TEXT,
+        worktree_released INTEGER NOT NULL DEFAULT 0,
+        integration_started_at TEXT,
+        revival_count INTEGER NOT NULL DEFAULT 0,
+        last_revived_at TEXT
+      )`,
+      `INSERT INTO orchestration_attempts_next
+        (id, task_id, attempt_number, worker_workspace_id, branch, worktree_path, status,
+         failed_stage, liveness, last_error, started_at, ended_at, runtime_epoch, heartbeat_at,
+         updated_at, worktree_released, integration_started_at)
+       SELECT id, task_id, attempt_number, worker_workspace_id, branch, worktree_path, status,
+         failed_stage, liveness, last_error, started_at, ended_at, runtime_epoch, heartbeat_at,
+         updated_at, worktree_released, integration_started_at
+         FROM orchestration_attempts`,
+      "DROP TABLE orchestration_attempts",
+      "ALTER TABLE orchestration_attempts_next RENAME TO orchestration_attempts",
+      "CREATE INDEX orchestration_attempts_task_idx ON orchestration_attempts(task_id)",
+      `CREATE UNIQUE INDEX orchestration_attempts_task_number_idx
+        ON orchestration_attempts(task_id, attempt_number)`,
+      `CREATE UNIQUE INDEX orchestration_attempts_one_live_idx
+        ON orchestration_attempts(task_id)
+        WHERE status IN ('starting', 'running', 'parked', 'interrupted')`,
+    ],
   },
 ];
 
@@ -691,10 +778,14 @@ export const openDb = (dbPath: string): OpenedDb => {
   )`);
 
   const applied = new Set(
-    (sqlite.prepare("SELECT id FROM _migrations").all() as { id: number }[]).map((row) => row.id),
+    (
+      sqlite.prepare("SELECT id FROM _migrations").all() as { id: number }[]
+    ).map((row) => row.id)
   );
 
-  const markApplied = sqlite.prepare("INSERT INTO _migrations (id, name) VALUES (?, ?)");
+  const markApplied = sqlite.prepare(
+    "INSERT INTO _migrations (id, name) VALUES (?, ?)"
+  );
 
   for (const migration of MIGRATIONS) {
     if (applied.has(migration.id)) {
@@ -718,7 +809,7 @@ export const openDb = (dbPath: string): OpenedDb => {
       }
       if (rebuildsTables && hasForeignKeyViolation(sqlite)) {
         throw new Error(
-          `migration ${migration.id} (${migration.name}) left foreign key violations`,
+          `migration ${migration.id} (${migration.name}) left foreign key violations`
         );
       }
     } finally {

@@ -65,9 +65,24 @@ export const LEGAL_ATTEMPT_TRANSITIONS: Record<string, readonly string[]> = {
   circuit_broken: ["circuit_broken"],
   completed: ["completed"],
   failed: ["failed"],
+  interrupted: [
+    "interrupted",
+    "running",
+    "parked",
+    "failed",
+    "circuit_broken",
+    "cancelled",
+  ],
   // An attempt that exhausts `maxRetries` trips the breaker from wherever it
   // was still live, including a park or a preparation that never dispatched.
-  parked: ["parked", "running", "failed", "circuit_broken", "cancelled"],
+  parked: [
+    "parked",
+    "running",
+    "failed",
+    "circuit_broken",
+    "cancelled",
+    "interrupted",
+  ],
   running: [
     "running",
     "parked",
@@ -75,6 +90,7 @@ export const LEGAL_ATTEMPT_TRANSITIONS: Record<string, readonly string[]> = {
     "failed",
     "circuit_broken",
     "cancelled",
+    "interrupted",
   ],
   starting: [
     "starting",
@@ -83,6 +99,7 @@ export const LEGAL_ATTEMPT_TRANSITIONS: Record<string, readonly string[]> = {
     "failed",
     "circuit_broken",
     "cancelled",
+    "interrupted",
   ],
 };
 

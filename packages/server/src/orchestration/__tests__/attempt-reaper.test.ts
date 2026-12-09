@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
+
+import { WORKTREE_SETUP_TIMEOUT_MS } from "../../worktree/worktree-setup.ts";
 import {
   CODEDB_SEED_ALLOWANCE_MS,
   RUNNING_ATTEMPT_DEADLINE_MS,
@@ -6,7 +8,6 @@ import {
   type ReapableStore,
   reapStaleAttempts,
 } from "../attempt-reaper.ts";
-import { WORKTREE_SETUP_TIMEOUT_MS } from "../../worktree/worktree-setup.ts";
 import type { OrchestrationAttemptRow } from "../orchestration-store.ts";
 
 const NOW = Date.parse("2026-01-01T12:00:00.000Z");
@@ -17,7 +18,7 @@ const attempt = (
   overrides: Partial<OrchestrationAttemptRow> & {
     readonly id: string;
     readonly status: OrchestrationAttemptRow["status"];
-  },
+  }
 ): OrchestrationAttemptRow => ({
   attemptNumber: 1,
   branch: `sakti/${overrides.id}`,
@@ -27,6 +28,8 @@ const attempt = (
   integrationStartedAt: null,
   liveness: "live",
   lastError: null,
+  lastRevivedAt: null,
+  revivalCount: 0,
   runtimeEpoch: "epoch-1",
   startedAt: isoAgo(0),
   taskId: `task-${overrides.id}`,
@@ -44,7 +47,7 @@ interface FailureCall {
 }
 
 const fakeStore = (
-  live: readonly OrchestrationAttemptRow[],
+  live: readonly OrchestrationAttemptRow[]
 ): { store: ReapableStore; failures: FailureCall[] } => {
   const failures: FailureCall[] = [];
   return {
@@ -73,11 +76,17 @@ describe("reapStaleAttempts", () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]?.attemptId).toBe("a1");
     expect(failures[0]?.failedStage).toBe("execution");
-    expect(failures[0]?.lastError).toMatch(/^reaped: no worker activity for \d+s$/u);
+    expect(failures[0]?.lastError).toMatch(
+      /^reaped: no worker activity for \d+s$/u
+    );
   });
 
   it("leaves a fresh starting attempt alone", () => {
-    const fresh = attempt({ id: "a2", startedAt: isoAgo(1_000), status: "starting" });
+    const fresh = attempt({
+      id: "a2",
+      startedAt: isoAgo(1_000),
+      status: "starting",
+    });
     const { store, failures } = fakeStore([fresh]);
 
     expect(reapStaleAttempts(store, () => NOW).reaped).toEqual([]);
@@ -117,14 +126,18 @@ describe("reapStaleAttempts", () => {
       status: "running",
       updatedAt: isoAgo(RUNNING_ATTEMPT_DEADLINE_MS * 2),
     });
-    const { store, failures } = fakeStore([staleUpdate, freshUpdate, freshHeartbeat]);
+    const { store, failures } = fakeStore([
+      staleUpdate,
+      freshUpdate,
+      freshHeartbeat,
+    ]);
 
     const outcome = reapStaleAttempts(store, () => NOW);
 
     expect(outcome.reaped.map((reaped) => reaped.attemptId)).toEqual(["a4"]);
     expect(failures.map((call) => call.attemptId)).toEqual(["a4"]);
     expect(failures[0]?.lastError).toContain(
-      `${Math.round((RUNNING_ATTEMPT_DEADLINE_MS + 1_000) / 1000)}s`,
+      `${Math.round((RUNNING_ATTEMPT_DEADLINE_MS + 1_000) / 1000)}s`
     );
   });
 
@@ -154,7 +167,10 @@ describe("reapStaleAttempts", () => {
 
     const outcome = reapStaleAttempts(store, () => NOW);
 
-    expect(outcome.reaped.map((reaped) => reaped.attemptId)).toEqual(["a7", "a8"]);
+    expect(outcome.reaped.map((reaped) => reaped.attemptId)).toEqual([
+      "a7",
+      "a8",
+    ]);
     expect(failures).toHaveLength(2);
   });
 });
@@ -164,14 +180,16 @@ describe("reapStaleAttempts during the launch window", () => {
     // A cold codedb seed is a legitimate multi-minute step inside `starting`,
     // so the deadline must be the sum of the steps, not one of them.
     expect(STARTING_ATTEMPT_DEADLINE_MS).toBe(
-      WORKTREE_SETUP_TIMEOUT_MS + CODEDB_SEED_ALLOWANCE_MS + 120_000,
+      WORKTREE_SETUP_TIMEOUT_MS + CODEDB_SEED_ALLOWANCE_MS + 120_000
     );
   });
 
   it("leaves an attempt alone while it is still inside the codedb allowance", () => {
     const seeding = attempt({
       id: "seeding",
-      startedAt: isoAgo(WORKTREE_SETUP_TIMEOUT_MS + CODEDB_SEED_ALLOWANCE_MS + 60_000),
+      startedAt: isoAgo(
+        WORKTREE_SETUP_TIMEOUT_MS + CODEDB_SEED_ALLOWANCE_MS + 60_000
+      ),
       status: "starting",
     });
     const { store, failures } = fakeStore([seeding]);
@@ -220,10 +238,15 @@ describe("reapStaleAttempts outcome", () => {
     });
     const store: ReapableStore = {
       listLiveAttempts: () => [stale],
-      recordAttemptFailure: () => ({ alreadySettled: true, circuitBroken: false }),
+      recordAttemptFailure: () => ({
+        alreadySettled: true,
+        circuitBroken: false,
+      }),
     };
 
-    expect(reapStaleAttempts(store, () => NOW).reaped[0]?.alreadySettled).toBe(true);
+    expect(reapStaleAttempts(store, () => NOW).reaped[0]?.alreadySettled).toBe(
+      true
+    );
   });
 
   it("keeps reaping after one attempt's settlement throws", () => {
@@ -249,8 +272,10 @@ describe("reapStaleAttempts outcome", () => {
 
     // One bad settlement must not stop the pass: the next tick retries it, and
     // the other stale worker has to be reaped now.
-    expect(reapStaleAttempts(store, () => NOW).reaped.map((reaped) => reaped.attemptId)).toEqual([
-      "healthy",
-    ]);
+    expect(
+      reapStaleAttempts(store, () => NOW).reaped.map(
+        (reaped) => reaped.attemptId
+      )
+    ).toEqual(["healthy"]);
   });
 });

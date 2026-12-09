@@ -30,7 +30,7 @@ export const projects = sqliteTable(
     // ALTER TABLE, which cannot attach a CURRENT_TIMESTAMP default.
     updatedAt: text("updated_at"),
   },
-  (table) => [uniqueIndex("projects_root_path_idx").on(table.rootPath)],
+  (table) => [uniqueIndex("projects_root_path_idx").on(table.rootPath)]
 );
 
 export const workspaces = sqliteTable(
@@ -114,7 +114,7 @@ export const workspaces = sqliteTable(
     /** Graph task a `worker` workspace is executing (null otherwise). */
     orchestrationTaskId: text("orchestration_task_id"),
   },
-  (table) => [index("workspaces_project_idx").on(table.projectId)],
+  (table) => [index("workspaces_project_idx").on(table.projectId)]
 );
 
 export const turns = sqliteTable(
@@ -140,7 +140,9 @@ export const turns = sqliteTable(
       .default(sql`(CURRENT_TIMESTAMP)`),
     completedAt: text("completed_at"),
   },
-  (table) => [uniqueIndex("turns_workspace_seq_idx").on(table.workspaceId, table.seq)],
+  (table) => [
+    uniqueIndex("turns_workspace_seq_idx").on(table.workspaceId, table.seq),
+  ]
 );
 
 export const blocks = sqliteTable(
@@ -172,7 +174,7 @@ export const blocks = sqliteTable(
   (table) => [
     index("blocks_turn_seq_idx").on(table.turnId, table.seq),
     index("blocks_workspace_idx").on(table.workspaceId),
-  ],
+  ]
 );
 
 export const pendingPermissions = sqliteTable(
@@ -195,7 +197,7 @@ export const pendingPermissions = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [index("pending_permissions_status_idx").on(table.status)],
+  (table) => [index("pending_permissions_status_idx").on(table.status)]
 );
 
 /**
@@ -216,8 +218,11 @@ export const queuedMessages = sqliteTable(
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
   (table) => [
-    uniqueIndex("queued_messages_workspace_position_idx").on(table.workspaceId, table.position),
-  ],
+    uniqueIndex("queued_messages_workspace_position_idx").on(
+      table.workspaceId,
+      table.position
+    ),
+  ]
 );
 
 /**
@@ -259,7 +264,12 @@ export const workspaceHarnessSessions = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [uniqueIndex("workspace_harness_sessions_pk").on(table.workspaceId, table.harnessId)],
+  (table) => [
+    uniqueIndex("workspace_harness_sessions_pk").on(
+      table.workspaceId,
+      table.harnessId
+    ),
+  ]
 );
 
 /** App-wide JSON settings (`active_profile_id`). */
@@ -324,8 +334,12 @@ export const planProgressUpdates = sqliteTable(
     deliveredTurnId: text("delivered_turn_id"),
   },
   (table) => [
-    index("idx_plan_progress_pending").on(table.projectId, table.deliveredTurnId, table.createdAt),
-  ],
+    index("idx_plan_progress_pending").on(
+      table.projectId,
+      table.deliveredTurnId,
+      table.createdAt
+    ),
+  ]
 );
 
 /**
@@ -352,7 +366,15 @@ export const orchestrationRuns = sqliteTable(
     maxConcurrent: integer("max_concurrent").notNull().default(4),
     maxDepth: integer("max_depth").notNull().default(2),
     status: text("status", {
-      enum: ["running", "paused", "integrating", "completed", "failed", "cancelled"],
+      enum: [
+        "running",
+        "paused",
+        "integrating",
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted",
+      ],
     })
       .notNull()
       .default("running"),
@@ -367,8 +389,11 @@ export const orchestrationRuns = sqliteTable(
     completedAt: text("completed_at"),
   },
   (table) => [
-    index("orchestration_runs_mission_status_idx").on(table.missionWorkspaceId, table.status),
-  ],
+    index("orchestration_runs_mission_status_idx").on(
+      table.missionWorkspaceId,
+      table.status
+    ),
+  ]
 );
 
 /** One node of a run's task DAG; `key` is the stable spec key (`(runId, key)` unique). */
@@ -382,7 +407,9 @@ export const orchestrationTasks = sqliteTable(
     key: text("key").notNull(),
     title: text("title").notNull(),
     description: text("description").notNull(),
-    role: text("role", { enum: ["contract", "worker", "wire", "verify"] }).notNull(),
+    role: text("role", {
+      enum: ["contract", "worker", "wire", "verify"],
+    }).notNull(),
     status: text("status", {
       enum: [
         "pending",
@@ -412,7 +439,9 @@ export const orchestrationTasks = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [uniqueIndex("orchestration_tasks_run_key_idx").on(table.runId, table.key)],
+  (table) => [
+    uniqueIndex("orchestration_tasks_run_key_idx").on(table.runId, table.key),
+  ]
 );
 
 /**
@@ -438,9 +467,15 @@ export const orchestrationTaskEdges = sqliteTable(
   },
   (table) => [
     primaryKey({ columns: [table.fromTaskId, table.toTaskId] }),
-    index("orchestration_task_edges_run_to_idx").on(table.runId, table.toTaskId),
-    index("orchestration_task_edges_run_from_idx").on(table.runId, table.fromTaskId),
-  ],
+    index("orchestration_task_edges_run_to_idx").on(
+      table.runId,
+      table.toTaskId
+    ),
+    index("orchestration_task_edges_run_from_idx").on(
+      table.runId,
+      table.fromTaskId
+    ),
+  ]
 );
 
 /**
@@ -462,7 +497,16 @@ export const orchestrationAttempts = sqliteTable(
     branch: text("branch").notNull(),
     worktreePath: text("worktree_path").notNull(),
     status: text("status", {
-      enum: ["starting", "running", "parked", "completed", "failed", "circuit_broken", "cancelled"],
+      enum: [
+        "starting",
+        "running",
+        "parked",
+        "completed",
+        "failed",
+        "circuit_broken",
+        "cancelled",
+        "interrupted",
+      ],
     })
       .notNull()
       .default("starting"),
@@ -487,13 +531,20 @@ export const orchestrationAttempts = sqliteTable(
     worktreeReleased: integer("worktree_released").notNull().default(0),
     /** Set while this attempt's branch is being merged; boot resolves it against git (migration 22). */
     integrationStartedAt: text("integration_started_at"),
+    /** Number of in-place revivals after restarts (migration 23). */
+    revivalCount: integer("revival_count").notNull().default(0),
+    /** When this attempt was most recently revived in place (migration 23). */
+    lastRevivedAt: text("last_revived_at"),
   },
   // The one-live-attempt-per-task rule is a partial unique index (migration 19);
   // Drizzle cannot declare it, so it stays raw SQL only.
   (table) => [
     index("orchestration_attempts_task_idx").on(table.taskId),
-    uniqueIndex("orchestration_attempts_task_number_idx").on(table.taskId, table.attemptNumber),
-  ],
+    uniqueIndex("orchestration_attempts_task_number_idx").on(
+      table.taskId,
+      table.attemptNumber
+    ),
+  ]
 );
 
 /** Singleton row naming the current server boot's epoch; bumped on every startup. */
@@ -523,7 +574,7 @@ export const orchestrationArtifacts = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [index("orchestration_artifacts_task_idx").on(table.taskId)],
+  (table) => [index("orchestration_artifacts_task_idx").on(table.taskId)]
 );
 
 /**
@@ -541,13 +592,24 @@ export const orchestrationMessages = sqliteTable(
       .notNull()
       .references(() => orchestrationTasks.id, { onDelete: "cascade" }),
     attemptId: text("attempt_id"),
-    sender: text("sender", { enum: ["worker", "leader", "watchdog"] }).notNull(),
+    sender: text("sender", {
+      enum: ["worker", "leader", "watchdog"],
+    }).notNull(),
     kind: text("kind", {
-      enum: ["question", "stuck", "progress", "reply", "steer", "watchdog_alert"],
+      enum: [
+        "question",
+        "stuck",
+        "progress",
+        "reply",
+        "steer",
+        "watchdog_alert",
+      ],
     }).notNull(),
     body: text("body").notNull(),
     metadataJson: text("metadata_json"),
-    deliveryState: text("delivery_state", { enum: ["pending", "delivered", "acknowledged"] })
+    deliveryState: text("delivery_state", {
+      enum: ["pending", "delivered", "acknowledged"],
+    })
       .notNull()
       .default("pending"),
     generation: integer("generation").notNull().default(1),
@@ -555,7 +617,9 @@ export const orchestrationMessages = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [index("orchestration_messages_run_idx").on(table.runId, table.createdAt)],
+  (table) => [
+    index("orchestration_messages_run_idx").on(table.runId, table.createdAt),
+  ]
 );
 
 /**
@@ -574,5 +638,5 @@ export const orchestrationMutationReceipts = sqliteTable(
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
-  (table) => [primaryKey({ columns: [table.scopeId, table.requestId] })],
+  (table) => [primaryKey({ columns: [table.scopeId, table.requestId] })]
 );
