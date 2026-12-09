@@ -32,6 +32,25 @@ describe("leader wake prompts", () => {
     expect(prompt).toContain("message_worker");
   });
 
+  it("intervention brief for a live worker does not offer retry and says it is refused", () => {
+    const prompt = buildInterventionBriefPrompt({
+      ...interventionBase,
+      workerStatus: "running",
+    });
+
+    expect(prompt).toContain("refused while the worker is live");
+    expect(prompt).not.toContain('action: "retry"');
+  });
+
+  it("intervention brief for a dead worker still offers retry", () => {
+    const prompt = buildInterventionBriefPrompt({
+      ...interventionBase,
+      workerStatus: "circuit_broken",
+    });
+
+    expect(prompt).toContain('action: "retry"');
+  });
+
   it("intervention brief for a dead worker drops the steer option", () => {
     const prompt = buildInterventionBriefPrompt({
       ...interventionBase,
@@ -55,9 +74,12 @@ describe("leader wake prompts", () => {
     });
 
     expect(prompt).toContain("decide, do not implement");
-    expect(prompt).toContain("Never code the task yourself in the Mission worktree");
+    expect(prompt).toContain(
+      "Never code the task yourself in the Mission worktree"
+    );
     expect(prompt).toContain("No worker is running");
     expect(prompt).toContain("orchestration_status");
+    expect(prompt).toContain("do not call retry repeatedly");
   });
 
   it("question brief states the worker is parked, not running", () => {

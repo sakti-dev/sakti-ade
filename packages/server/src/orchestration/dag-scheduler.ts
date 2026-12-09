@@ -603,7 +603,9 @@ No worker is running for this task — the circuit breaker parked it, so the DAG
 Choose one:
 - \`manage_task({ taskId: "${input.taskId}", action: "retry" })\` to re-run it once the approach or spec changed.
 - \`manage_task({ taskId: "${input.taskId}", action: "split", subtasks: [...] })\` to replace it with smaller tasks.
-- \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` when the work is no longer needed.`;
+- \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` when the work is no longer needed.
+
+Decide once and let it run: re-checking is a new \`orchestration_status\` call — never call \`manage_task\` to refresh anything, and do not call retry repeatedly.`;
 
 /** The packet that wakes the Leader when a worker asks or reports being stuck. */
 export const buildLeaderQuestionPrompt = (input: {
@@ -652,10 +654,15 @@ export const buildInterventionBriefPrompt = (input: {
   const steerLine = workerLive
     ? `- \`message_worker({ taskId: "${input.taskId}", message: "...", mode: "steer" })\` to push a correction into the running turn; the watchdog then gets a fresh budget.`
     : "";
-  const actionLines = [
-    steerLine,
-    `- \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` to drop the attempt, or \`action: "retry"\` to start it over.`,
-  ]
+  const actionLines = workerLive
+    ? [
+        steerLine,
+        `- \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` to drop the attempt — retry is refused while the worker is live.`,
+      ]
+    : [
+        steerLine,
+        `- \`manage_task({ taskId: "${input.taskId}", action: "cancel", reason: "..." })\` to drop the attempt, or \`action: "retry"\` to start it over.`,
+      ]
     .filter((line) => line.length > 0)
     .join("\n");
   return `# Intervention brief for task \`${input.taskKey}\`
