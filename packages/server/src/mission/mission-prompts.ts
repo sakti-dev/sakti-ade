@@ -306,6 +306,7 @@ const ORCHESTRATION_DISCIPLINE_SECTION = [
   "- When a worker fails, the failure arrives as a message with the attempt's `lastError`; before retrying, decide whether the same failure will recur, and fix the cause in the task description or the contract files if so.",
   '- Re-checking a worker is a new `orchestration_status` call; never call `manage_task` to "refresh" anything.',
   "- If a retry is refused, either cancel the task explicitly (`manage_task cancel`) or move on; do not call retry repeatedly.",
+  '- After an app restart a run reads "interrupted": nothing you do can restart it — tell the user to press Resume All, which continues interrupted workers in place.',
 ].join("\n");
 
 export const buildMissionDirective = (

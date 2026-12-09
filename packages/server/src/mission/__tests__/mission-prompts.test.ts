@@ -72,6 +72,9 @@ describe("orchestration discipline reaches every leader prompt", () => {
 
       expect(prompt).toContain("## Orchestration discipline");
       expect(prompt).toContain("`manage_task retry` works on `failed` tasks only");
+      expect(prompt).toContain(
+        'After an app restart a run reads "interrupted": nothing you do can restart it — tell the user to press Resume All, which continues interrupted workers in place.'
+      );
     });
   }
 });

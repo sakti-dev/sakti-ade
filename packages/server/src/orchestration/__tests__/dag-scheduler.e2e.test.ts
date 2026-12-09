@@ -1803,8 +1803,9 @@ describe("DagScheduler retry and resume guards", () => {
 
       for (const error of [retryError, splitError]) {
         expect(error.code).toBe("invalid_input");
-        expect(error.message).toContain('task "a" is interrupted');
-        expect(error.message).toContain("Resume All");
+        expect(error.message).toBe(
+          "run interrupted by an app restart — the human must press Resume All; it will continue this task in place"
+        );
       }
       expect(taskByKey(sandbox, "a").status).toBe("running");
       expect(attemptsFor(sandbox, task.id)).toHaveLength(1);

@@ -254,6 +254,32 @@ describe("orchestration status report", () => {
     expect(report).toContain("ready but not launching: the run is failed");
   });
 
+  it("tells the Leader that only the human can resume an interrupted run", () => {
+    const report = buildOrchestrationStatusReport(
+      makeSnapshot({
+        attempts: [
+          {
+            attemptNumber: 1,
+            id: "a1",
+            lastError: "server restarted while this worker was running",
+            startedAt: new Date().toISOString(),
+            status: "interrupted",
+            taskId: "t1",
+            workerWorkspaceId: "w1",
+          },
+        ],
+        runStatus: "interrupted",
+        withUiDependency: false,
+      }),
+    );
+
+    expect(report).toContain("status=interrupted");
+    expect(report).toContain("attempt row: interrupted");
+    expect(report).toContain(
+      "run interrupted by an app restart — the human must press Resume All; it will continue this task in place"
+    );
+  });
+
   it("keeps wake briefs out of the recent run messages", () => {
     const report = buildOrchestrationStatusReport(
       makeSnapshot({

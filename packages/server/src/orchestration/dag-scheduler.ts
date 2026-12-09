@@ -146,6 +146,8 @@ const SLOT_HOLDING_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][
 export { SCHEDULABLE_RUN_STATUSES } from "./orchestration-store.ts";
 
 const MAX_REVIVAL_CHAIN = 3;
+const INTERRUPTED_RUN_REFUSAL =
+  "run interrupted by an app restart — the human must press Resume All; it will continue this task in place";
 
 /** Attempt statuses a `manage_task` cancel may still stop. */
 const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][] =
@@ -1130,6 +1132,9 @@ export const buildOrchestrationStatusReport = (
     );
   return [
     `Run: mode=${snapshot.run.mode}, status=${snapshot.run.status}, parked: ${parked} · free: ${free}/max: ${snapshot.run.maxConcurrent} (capacity counts starting+running)`,
+    ...(snapshot.run.status === "interrupted"
+      ? [INTERRUPTED_RUN_REFUSAL]
+      : []),
     "Tasks:",
     ...taskLines,
     ...(messageLines.length === 0
@@ -2658,7 +2663,7 @@ export const createDagScheduler = (
       if (run.status === "interrupted" && input.action !== "cancel") {
         return yield* missionError(
           "invalid_input",
-          `task "${task.key}" is interrupted: the app restarted before this attempt settled — press Resume All to continue it in place before retrying or splitting it`
+          INTERRUPTED_RUN_REFUSAL
         );
       }
 
