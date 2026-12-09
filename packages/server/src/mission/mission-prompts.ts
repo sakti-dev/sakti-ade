@@ -292,6 +292,22 @@ const specFilesLines = (context: MissionPromptContext): readonly string[] => {
  * `build`, or `verify`), injected on session open / resume when a user follows
  * up directly.
  */
+/**
+ * One source of truth for the Leader discipline text: every builder that can
+ * launch or steer workers includes it, so a dag-mode Leader reads the same
+ * rules a Contract Freeze Leader does instead of learning them from refusals.
+ */
+const ORCHESTRATION_DISCIPLINE_SECTION = [
+  "",
+  "## Orchestration discipline",
+  "",
+  "- Never retry a `starting`, `running`, or `parked` task: its worker is live (parked = waiting on your reply). `manage_task retry` works on `failed` tasks only; answer a parked worker with `message_worker`, or cancel it with `manage_task cancel` first if you really want a restart.",
+  "- A launch is not instant: after a task is scheduled it shows `starting` for as long as its worktree setup runs (a dependency install can take minutes). `orchestration_status` shows the phase and elapsed time — read it before concluding a worker is dead.",
+  "- When a worker fails, the failure arrives as a message with the attempt's `lastError`; before retrying, decide whether the same failure will recur, and fix the cause in the task description or the contract files if so.",
+  '- Re-checking a worker is a new `orchestration_status` call; never call `manage_task` to "refresh" anything.',
+  "- If a retry is refused, either cancel the task explicitly (`manage_task cancel`) or move on; do not call retry repeatedly.",
+].join("\n");
+
 export const buildMissionDirective = (
   phase: "onboarding" | "specify" | "build" | "verify",
   context: MissionPromptContext
@@ -313,6 +329,7 @@ export const buildMissionDirective = (
         "",
         ...buildDirectiveLines(context.baseBranch),
         ...specFilesLines(context),
+        ORCHESTRATION_DISCIPLINE_SECTION,
         ...(context.specSummary === null
           ? []
           : ["", "Approved spec:", context.specSummary]),
@@ -348,6 +365,7 @@ export const buildBuildPrompt = (
     "",
     ...buildDirectiveLines(context.baseBranch),
     ...specFilesLines(context),
+    ORCHESTRATION_DISCIPLINE_SECTION,
     "",
     "Approved spec:",
     context.specSummary ?? "(no spec summary recorded)",
@@ -391,23 +409,6 @@ const plannedSliceLines = (
     ];
   });
 };
-
-/**
- * The Leader's instruction contract: how the orchestration tools behave when a
- * worker is still launching, failing, or already dead. Injected next to the
- * tool descriptions so the Leader reads it before its first `manage_task` call
- * instead of learning the rules from refusals.
- */
-const ORCHESTRATION_DISCIPLINE_SECTION = [
-  "",
-  "## Orchestration discipline",
-  "",
-  "- Never retry a `starting`, `running`, or `parked` task: its worker is live (parked = waiting on your reply). `manage_task retry` works on `failed` tasks only; answer a parked worker with `message_worker`, or cancel it with `manage_task cancel` first if you really want a restart.",
-  "- A launch is not instant: after a task is scheduled it shows `starting` for as long as its worktree setup runs (a dependency install can take minutes). `orchestration_status` shows the phase and elapsed time — read it before concluding a worker is dead.",
-  "- When a worker fails, the failure arrives as a message with the attempt's `lastError`; before retrying, decide whether the same failure will recur, and fix the cause in the task description or the contract files if so.",
-  '- Re-checking a worker is a new `orchestration_status` call; never call `manage_task` to "refresh" anything.',
-  "- If a retry is refused, either cancel the task explicitly (`manage_task cancel`) or move on; do not call retry repeatedly.",
-].join("\n");
 
 /**
  * `Max Parallel · Contract-First` build entry: the **Leader** freezes the

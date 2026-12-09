@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildContractFreezePrompt } from "../mission-prompts.ts";
+import {
+  buildBuildPrompt,
+  buildContractFreezePrompt,
+  buildMissionDirective,
+} from "../mission-prompts.ts";
 
 const contractFreezeInput = {
   context: {
@@ -39,4 +43,35 @@ describe("leader prompt instruction contract", () => {
     expect(toolIndex).toBeGreaterThan(-1);
     expect(disciplineIndex).toBeGreaterThan(toolIndex);
   });
+});
+
+describe("orchestration discipline reaches every leader prompt", () => {
+  const missionContext = {
+    baseBranch: "main",
+    branchName: "sakti/auth-slice",
+    goal: "Ship the auth slice",
+    missionSlug: "auth-slice",
+    name: "Auth Slice",
+    specSummary: "Add an auth factory and its tests.",
+    worktreePath: null,
+  } as const;
+
+  // A dag-mode Leader receives `buildMissionDirective("build")` or
+  // `buildBuildPrompt`; a max-mode Leader receives the Contract Freeze prompt.
+  // Every one of them can call `manage_task`, so every one must read the rules.
+  const leaders = [
+    { build: () => buildMissionDirective("build", missionContext), name: "dag directive" },
+    { build: () => buildBuildPrompt(missionContext), name: "dag build prompt" },
+    { build: () => buildBuildPrompt(missionContext, "fix the types"), name: "dag review loop" },
+    { build: () => buildContractFreezePrompt(contractFreezeInput), name: "max contract freeze" },
+  ] as const;
+
+  for (const leader of leaders) {
+    it(`includes the discipline section in the ${leader.name}`, () => {
+      const prompt = leader.build();
+
+      expect(prompt).toContain("## Orchestration discipline");
+      expect(prompt).toContain("`manage_task retry` works on `failed` tasks only");
+    });
+  }
 });
