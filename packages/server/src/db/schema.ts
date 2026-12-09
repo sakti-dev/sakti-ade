@@ -483,6 +483,8 @@ export const orchestrationAttempts = sqliteTable(
     /** Last evidence the worker produced output; the reaper settles attempts whose heartbeat goes stale. */
     heartbeatAt: text("heartbeat_at"),
     updatedAt: text("updated_at"),
+    /** 1 once the worktree sweeper removed this attempt's directory (migration 20). */
+    worktreeReleased: integer("worktree_released").notNull().default(0),
   },
   // The one-live-attempt-per-task rule is a partial unique index (migration 19);
   // Drizzle cannot declare it, so it stays raw SQL only.

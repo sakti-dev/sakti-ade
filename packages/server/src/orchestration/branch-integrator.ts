@@ -26,6 +26,10 @@ const WORKER_BRANCH_PREFIX = "sakti/w";
 const WORKER_SHORT_ID_LENGTH = 8;
 const MAX_SLUG_LENGTH = 40;
 const SLUG_FALLBACK = "task";
+
+/** The directory holding every worker worktree of one project. */
+export const workerWorktreesRoot = (projectRoot: string): string =>
+  path.join(projectRoot, WORKER_WORKTREES_RELATIVE_DIR);
 const UNCOMMITTED_WORKER_COMMIT_MESSAGE = "chore(worker): commit task changes";
 
 /** Filesystem/git-safe worker suffix, e.g. `auth-store` from `auth store`. */
@@ -301,7 +305,7 @@ export const planWorkerWorktree = (input: {
   const suffix = `${workerSlug(input.taskKey)}-${input.attemptNumber}-${shortId}`;
   return {
     branch: `${WORKER_BRANCH_PREFIX}/${suffix}`,
-    worktreePath: path.join(input.projectRoot, WORKER_WORKTREES_RELATIVE_DIR, suffix),
+    worktreePath: path.join(workerWorktreesRoot(input.projectRoot), suffix),
   };
 };
 

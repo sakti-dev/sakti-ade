@@ -1610,11 +1610,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           `attempt ${attempt.id} already settled (status: ${status})`,
         );
       }
-      removeWorkerWorktree({
-        projectRoot: context.projectRoot,
-        workerBranch: attempt.branch,
-        workerWorktreePath: attempt.worktreePath,
-      });
+      dropWorkerWorktree(context, attempt);
       setWorkerWorkspaceStatus(attempt.workerWorkspaceId, "done");
       yield* callbacks.releaseWorkerWorkspace(attempt.workerWorkspaceId);
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
@@ -1691,11 +1687,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
 
       const context = yield* callbacks.missionContext(run.missionWorkspaceId);
       if (context !== null) {
-        removeWorkerWorktree({
-          projectRoot: context.projectRoot,
-          workerBranch: attempt.branch,
-          workerWorktreePath: attempt.worktreePath,
-        });
+        dropWorkerWorktree(context, attempt);
       }
       yield* callbacks.releaseWorkerWorkspace(workerWorkspaceId);
       yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
@@ -2406,12 +2398,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     };
     // The branch survives the worktree so the wire pass can inspect the
     // conflicted slice; only the checkout is dropped.
-    removeWorkerWorktree({
-      keepBranch: true,
-      projectRoot: input.context.projectRoot,
-      workerBranch: input.attempt.branch,
-      workerWorktreePath: input.attempt.worktreePath,
-    });
+    dropWorkerWorktree(input.context, input.attempt, { keepBranch: true });
     const summary = `merge conflicted in ${input.conflictPaths.length} file(s); \`${input.wireTask.key}\` resolves it`;
     store.completeTaskAndPromote({
       attemptId: input.attempt.id,
@@ -2892,15 +2879,31 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       .run();
   };
 
+  /**
+   * Removes one attempt's worktree and records the release, so the sweeper never
+   * repeats the removal. A failed removal is logged, not thrown: the sweep
+   * retries it, and the caller's job (settling the attempt) already finished.
+   */
   const dropWorkerWorktree = (
     context: DagMissionContext,
     attempt: OrchestrationAttemptRow,
+    options: { readonly keepBranch?: boolean } = {},
   ): void => {
-    removeWorkerWorktree({
+    const removal = removeWorkerWorktree({
+      keepBranch: options.keepBranch,
       projectRoot: context.projectRoot,
       workerBranch: attempt.branch,
       workerWorktreePath: attempt.worktreePath,
     });
+    if (!removal.ok) {
+      console.log("[dag-scheduler] worktree.remove_failed", {
+        attemptId: attempt.id,
+        message: removal.message ?? null,
+        worktreePath: attempt.worktreePath,
+      });
+      return;
+    }
+    store.markAttemptWorktreeReleased(attempt.id);
   };
 
   const taskKeyExists = (runId: string, key: string): boolean =>

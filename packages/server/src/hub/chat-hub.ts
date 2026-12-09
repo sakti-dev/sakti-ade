@@ -98,7 +98,10 @@ import {
 } from "../mission/plan-whitelist.ts";
 import { missionSlugFromId } from "../mission/spec-files.ts";
 import { reapStaleAttempts } from "../orchestration/attempt-reaper.ts";
-import { commitMissionContractChanges } from "../orchestration/branch-integrator.ts";
+import {
+  commitMissionContractChanges,
+  workerWorktreesRoot,
+} from "../orchestration/branch-integrator.ts";
 import {
   buildDbOrchestrationSnapshot,
   buildOrchestrationStatusReport,
@@ -121,6 +124,7 @@ import type {
   RecordReceiptInput,
 } from "../orchestration/orchestration-store.ts";
 import type { WatchdogToolEvent } from "../orchestration/struggle-watchdog.ts";
+import { sweepOrphanedWorktrees } from "../orchestration/worktree-sweeper.ts";
 import {
   resolveProfileRole,
   roleForWorkspace,
@@ -357,6 +361,9 @@ const asAcpToolStatus = (
 
 /** How often `ChatHub` sweeps the watchdog for silent worker attempts. */
 const WATCHDOG_SWEEP_INTERVAL_MS = 15_000;
+
+/** How often `ChatHub` reaps orphaned worker worktrees after the boot sweep. */
+const WORKTREE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
  * Normalizes a settled ACP tool call into the watchdog's status vocabulary: a
@@ -6997,6 +7004,43 @@ export class ChatHub extends Context.Service<
                   });
                 })
               );
+            })
+          )
+        );
+        // Worker worktrees are deleted as attempts settle, but a crash can
+        // leave a directory behind with nothing pointing at it. One sweep at
+        // boot reaps those, and an hourly one keeps a long-lived server tidy.
+        const sweepWorktrees = (): Effect.Effect<void> =>
+          Effect.gen(function* sweepWorktrees() {
+            const projects = yield* Effect.orDie(historyStore.listProjects());
+            for (const project of projects) {
+              const outcome = sweepOrphanedWorktrees({
+                projectRoot: project.rootPath,
+                store: orchestrationStore,
+                workersRoot: workerWorktreesRoot(project.rootPath),
+              });
+              if (outcome.removed.length > 0) {
+                console.log("[chat-hub] worktrees.swept", {
+                  projectRoot: project.rootPath,
+                  removed: outcome.removed,
+                });
+              }
+            }
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.sync(() => {
+                console.log("[chat-hub] worktree-sweep.failed", {
+                  cause: String(cause),
+                });
+              })
+            )
+          );
+        yield* Effect.forkIn(hubScope)(sweepWorktrees());
+        yield* Effect.forkIn(hubScope)(
+          Effect.forever(
+            Effect.gen(function* worktreeSweep() {
+              yield* Effect.sleep(Duration.millis(WORKTREE_SWEEP_INTERVAL_MS));
+              yield* sweepWorktrees();
             })
           )
         );

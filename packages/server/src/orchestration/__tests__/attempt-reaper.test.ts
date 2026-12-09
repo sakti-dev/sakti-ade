@@ -30,6 +30,7 @@ const attempt = (
   updatedAt: null,
   workerWorkspaceId: `ws-${overrides.id}`,
   worktreePath: `/tmp/${overrides.id}`,
+  worktreeReleased: 0,
   ...overrides,
 });
 

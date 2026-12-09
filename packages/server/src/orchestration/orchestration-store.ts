@@ -294,6 +294,14 @@ export interface AttemptFailureOutcome {
   readonly circuitBroken: boolean;
 }
 
+/** One attempt's worktree bookkeeping, as the sweeper reads it. */
+export interface AttemptWorktreeRow {
+  readonly id: string;
+  readonly status: OrchestrationAttemptStatus;
+  readonly worktreePath: string;
+  readonly worktreeReleased: number;
+}
+
 export interface CompleteTaskInput {
   readonly taskId: string;
   readonly attemptId: string;
@@ -603,6 +611,7 @@ export class OrchestrationStore {
         updatedAt: startedAt,
         workerWorkspaceId: input.workerWorkspaceId,
         worktreePath: input.worktreePath,
+        worktreeReleased: 0,
       };
       this.db.insert(orchestrationAttempts).values(attempt).run();
       transitionTask(this.sqlite, {
@@ -683,6 +692,7 @@ export class OrchestrationStore {
         updatedAt: null,
         workerWorkspaceId: input.workerWorkspaceId,
         worktreePath: input.worktreePath,
+        worktreeReleased: 0,
       };
       this.db.insert(orchestrationAttempts).values(attempt).run();
       this.db
@@ -757,6 +767,37 @@ export class OrchestrationStore {
       .from(orchestrationAttempts)
       .where(inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES]))
       .all();
+  }
+
+  /** Every attempt's worktree bookkeeping, for the orphan sweeper. */
+  listAttemptWorktrees(): AttemptWorktreeRow[] {
+    return this.db
+      .select({
+        id: orchestrationAttempts.id,
+        status: orchestrationAttempts.status,
+        worktreePath: orchestrationAttempts.worktreePath,
+        worktreeReleased: orchestrationAttempts.worktreeReleased,
+      })
+      .from(orchestrationAttempts)
+      .all();
+  }
+
+  /**
+   * Records that the sweeper removed an attempt's worktree, so a later sweep
+   * never re-runs the removal. Guarded to unreleased rows: a second sweep of
+   * the same attempt is a no-op.
+   */
+  markAttemptWorktreeReleased(attemptId: string): void {
+    this.db
+      .update(orchestrationAttempts)
+      .set({ worktreeReleased: 1 })
+      .where(
+        and(
+          eq(orchestrationAttempts.id, attemptId),
+          eq(orchestrationAttempts.worktreeReleased, 0),
+        ),
+      )
+      .run();
   }
 
   /**

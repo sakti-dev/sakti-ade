@@ -619,6 +619,16 @@ const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    id: 20,
+    name: "orchestration-attempt-worktree-released",
+    // Ledger for the worktree sweeper: a settled attempt's directory is removed
+    // once, and the flag makes the removal idempotent across sweeps and boots.
+    // Existing attempts default to `0`, so the first sweep re-checks them.
+    statements: [
+      "ALTER TABLE orchestration_attempts ADD COLUMN worktree_released INTEGER NOT NULL DEFAULT 0",
+    ],
+  },
 ];
 
 export interface OpenedDb {
