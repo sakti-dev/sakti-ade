@@ -143,3 +143,41 @@ export const readScriptsConfig = (dir: string): readonly ScriptLaunchDto[] => {
   const raw = readProjectConfigRaw(dir);
   return raw === null ? [] : parseScriptsConfig(raw);
 };
+
+export interface WorktreeSetupCommand {
+  readonly command: string;
+  readonly cwd?: string;
+}
+
+export const parseWorktreeSetup = (raw: unknown): WorktreeSetupCommand | null => {
+  if (typeof raw !== "object" || raw === null) {
+    return null;
+  }
+  const { worktreeSetup } = raw as { worktreeSetup?: unknown };
+  if (typeof worktreeSetup === "string") {
+    const command = asTrimmedNonEmptyString(worktreeSetup);
+    return command === null ? null : { command };
+  }
+  if (typeof worktreeSetup === "object" && worktreeSetup !== null) {
+    const entry = worktreeSetup as { command?: unknown; cwd?: unknown };
+    const command = asTrimmedNonEmptyString(entry.command);
+    if (command === null) {
+      return null;
+    }
+    const cwd = asTrimmedNonEmptyString(entry.cwd);
+    return cwd === null ? { command } : { command, cwd };
+  }
+  return null;
+};
+
+/**
+ * The `"worktreeSetup"` entry of `.agents/sakti.json` (legacy:
+ * `.agents/scripts.json`), run when Sakti creates a worktree:
+ * `"worktreeSetup": "bun install"` or
+ * `"worktreeSetup": { "command": "bun install", "cwd": "apps/web" }`.
+ * Null when no file is found or it declares no setup.
+ */
+export const readWorktreeSetup = (dir: string): WorktreeSetupCommand | null => {
+  const raw = readProjectConfigRaw(dir);
+  return raw === null ? null : parseWorktreeSetup(raw);
+};
