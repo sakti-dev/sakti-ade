@@ -4639,6 +4639,30 @@ export class ChatHub extends Context.Service<
             yield* Effect.promise(() =>
               seedCodedbIndex(project.rootPath, created.worktreePath)
             );
+            // The Mission worktree runs the project's own setup command
+            // (e.g. `bun install`) in the background: best-effort and
+            // non-blocking — the specify turn starts immediately and never
+            // waits on installs.
+            yield* Effect.forkIn(hubScope)(
+              Effect.promise(() => runWorktreeSetup(created.worktreePath)).pipe(
+                Effect.tap((result) =>
+                  Effect.sync(() => {
+                    if (result.ok) {
+                      console.log("[chat-hub] worktree_setup", {
+                        command: result.command ?? null,
+                        worktreePath: created.worktreePath,
+                      });
+                    } else {
+                      console.warn("[chat-hub] worktree_setup_failed", {
+                        command: result.command ?? null,
+                        tail: result.tail.join(" | "),
+                        worktreePath: created.worktreePath,
+                      });
+                    }
+                  })
+                )
+              )
+            );
             yield* startMissionTurn(
               workspaceId,
               buildSpecifyPrompt(missionPromptContext(row, created.baseBranch))

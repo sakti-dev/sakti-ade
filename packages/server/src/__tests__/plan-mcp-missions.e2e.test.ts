@@ -32,7 +32,8 @@ const makeTempDir = (prefix: string): string =>
 
 /**
  * A temp project repo: one commit, `node_modules` gitignored and present, so
- * worktree creation has a HEAD and a dependency cache to symlink.
+ * worktree creation has a HEAD and a dependency cache that must not be
+ * linked.
  */
 const makeProjectRepo = (dir: string): string => {
   const root = path.join(dir, "repo");
@@ -544,7 +545,7 @@ describe("/mcp role scoping", () => {
 });
 
 describe("Mission worktrees", () => {
-  it("allocates a git worktree on sakti/<slug>, symlinks dependency dirs, and rejects non-git projects", async () => {
+  it("allocates a git worktree on sakti/<slug>, does not inherit dependency dirs, and rejects non-git projects", async () => {
     const dir = makeTempDir("sakti-mission-worktree-");
     const runtime = await startTestRuntime(dir);
     try {
@@ -624,12 +625,11 @@ describe("Mission worktrees", () => {
         ]).trim()
       ).toBe("sakti/worktree-plumbing");
 
-      // Present, gitignored dependency caches are symlinked, not copied.
-      const linked = path.join(mission.worktreePath ?? "", "node_modules");
-      expect(fs.lstatSync(linked).isSymbolicLink()).toBe(true);
-      expect(fs.realpathSync(linked)).toBe(
-        fs.realpathSync(path.join(root, "node_modules"))
-      );
+      // Dependency caches are never symlinked or copied into the Mission
+      // worktree: it runs the project's own setup command instead.
+      expect(
+        fs.existsSync(path.join(mission.worktreePath ?? "", "node_modules"))
+      ).toBe(false);
 
       // Slug collisions auto-suffix instead of failing.
       const second = await mcpCall(runtime.httpUrl, planId, "create_mission", {
