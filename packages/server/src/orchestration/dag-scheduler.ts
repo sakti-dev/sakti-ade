@@ -47,7 +47,12 @@ import type {
   TaskSpecInput,
 } from "./dag-graph.ts";
 import { detectOverlappingOwnedPaths, validateDagGraph } from "./dag-graph.ts";
-import { contractFilesOf, seedTodosJson, todosOfTask } from "./orchestration-store.ts";
+import {
+  contractFilesOf,
+  SCHEDULABLE_RUN_STATUSES,
+  seedTodosJson,
+  todosOfTask,
+} from "./orchestration-store.ts";
 import type {
   CreatedRunGraph,
   OrchestrationArtifactRow,
@@ -111,12 +116,8 @@ const SLOT_HOLDING_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][
   "running",
 ];
 
-/** Run statuses the scheduler may still drive work for. */
-export const SCHEDULABLE_RUN_STATUSES: readonly OrchestrationRunStatus[] = [
-  "running",
-  "paused",
-  "integrating",
-];
+/** Run statuses the scheduler may still drive work for; the store owns the list. */
+export { SCHEDULABLE_RUN_STATUSES } from "./orchestration-store.ts";
 
 /** Attempt statuses a `manage_task` cancel may still stop. */
 const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][] = [

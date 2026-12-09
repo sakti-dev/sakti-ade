@@ -10,10 +10,12 @@ import {
   orchestrationMessages,
   orchestrationMutationReceipts,
   orchestrationRuns,
+  orchestrationRuntime,
   orchestrationTaskEdges,
   orchestrationTasks,
 } from "../db/schema.ts";
 import type { TaskTodoItemDto } from "../protocol.ts";
+import { transitionTask } from "./lifecycle-transition.ts";
 
 /**
  * SQLite-backed Phase 2 orchestration state: runs, task DAGs, worker attempts,
@@ -51,7 +53,14 @@ export type OrchestrationDeliveryState = OrchestrationMessageRow["deliveryState"
 export type OrchestrationFailedStage = NonNullable<OrchestrationAttemptRow["failedStage"]>;
 
 /** Run statuses that still accept scheduler work. */
-const ACTIVE_RUN_STATUSES: readonly OrchestrationRunStatus[] = ["running", "paused", "integrating"];
+export const SCHEDULABLE_RUN_STATUSES: readonly OrchestrationRunStatus[] = [
+  "running",
+  "paused",
+  "integrating",
+];
+
+/** The Mission's current run, which is by definition still schedulable. */
+const ACTIVE_RUN_STATUSES: readonly OrchestrationRunStatus[] = SCHEDULABLE_RUN_STATUSES;
 
 /** Attempt statuses that still occupy a concurrency slot. */
 const RUNNING_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = ["starting", "running"];
@@ -67,6 +76,23 @@ const isTodoStatus = (value: unknown): value is TaskTodoItemDto["status"] =>
 
 const transaction = <T>(sqlite: DatabaseSync, fn: () => T): T => {
   sqlite.exec("BEGIN");
+  try {
+    const result = fn();
+    sqlite.exec("COMMIT");
+    return result;
+  } catch (error) {
+    sqlite.exec("ROLLBACK");
+    throw error;
+  }
+};
+
+/**
+ * Like `transaction`, but takes the write lock up front, so a claim's reads
+ * (capacity, live attempt, task status) cannot be invalidated by a sibling
+ * writer landing between them and the insert.
+ */
+const transactionImmediate = <T>(sqlite: DatabaseSync, fn: () => T): T => {
+  sqlite.exec("BEGIN IMMEDIATE");
   try {
     const result = fn();
     sqlite.exec("COMMIT");
@@ -186,6 +212,31 @@ export interface OrchestrationRunSnapshot {
   readonly attempts: readonly OrchestrationAttemptRow[];
   readonly artifacts: readonly OrchestrationArtifactRow[];
   readonly messages: readonly OrchestrationMessageRow[];
+}
+
+/** Everything a scheduler needs once a launch claim commits. */
+export interface LaunchClaim {
+  readonly attempt: OrchestrationAttemptRow;
+  readonly task: OrchestrationTaskRow;
+}
+
+/** Why a launch claim was denied; every case is truthful enough to report. */
+export type ClaimRefused =
+  | { readonly refused: "run_not_schedulable" }
+  | { readonly refused: "task_not_ready" }
+  | { readonly refused: "task_has_live_attempt"; readonly liveAttemptId: string }
+  | {
+      readonly refused: "capacity";
+      readonly running: number;
+      readonly maxConcurrent: number;
+    };
+
+export interface ClaimTaskForLaunchInput {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly workerWorkspaceId: string;
+  readonly branch: string;
+  readonly worktreePath: string;
 }
 
 export interface RecordAttemptStartInput {
@@ -448,6 +499,111 @@ export class OrchestrationStore {
       )
       .get();
     return Number(row?.count ?? 0);
+  }
+
+  /**
+   * Claims one launch in a single `BEGIN IMMEDIATE` transaction: the run must
+   * still be schedulable, a concurrency slot must be free, the task must have
+   * no live attempt and still be `ready`, and the attempt number is computed
+   * here — not by the caller — so two schedulers can never mint the same one.
+   * The task flips `ready -> running` through the guarded transition, so a
+   * claim that loses a race refuses instead of overwriting a live worker.
+   */
+  claimTaskForLaunch(input: ClaimTaskForLaunchInput): ClaimRefused | LaunchClaim {
+    return transactionImmediate(this.sqlite, (): ClaimRefused | LaunchClaim => {
+      const run = this.db
+        .select()
+        .from(orchestrationRuns)
+        .where(eq(orchestrationRuns.id, input.runId))
+        .get();
+      if (run === undefined || !SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
+        return { refused: "run_not_schedulable" };
+      }
+      const running = this.countRunningAttempts(run.id);
+      if (running >= run.maxConcurrent) {
+        return { maxConcurrent: run.maxConcurrent, refused: "capacity", running };
+      }
+      const live = this.liveAttemptForTask(input.taskId);
+      if (live !== null) {
+        return { liveAttemptId: live.id, refused: "task_has_live_attempt" };
+      }
+      const task = this.requireTask(input.taskId);
+      if (task.status !== "ready") {
+        return { refused: "task_not_ready" };
+      }
+      const highestAttempt =
+        this.db
+          .select({ max: sql<number | null>`max(${orchestrationAttempts.attemptNumber})` })
+          .from(orchestrationAttempts)
+          .where(eq(orchestrationAttempts.taskId, task.id))
+          .get()?.max ?? 0;
+      const startedAt = nowIso();
+      const attempt: OrchestrationAttemptRow = {
+        attemptNumber: Number(highestAttempt) + 1,
+        branch: input.branch,
+        endedAt: null,
+        failedStage: null,
+        heartbeatAt: null,
+        id: randomUUID(),
+        lastError: null,
+        liveness: "live",
+        runtimeEpoch: this.currentRuntimeEpoch(),
+        startedAt,
+        status: "starting",
+        taskId: task.id,
+        updatedAt: startedAt,
+        workerWorkspaceId: input.workerWorkspaceId,
+        worktreePath: input.worktreePath,
+      };
+      this.db.insert(orchestrationAttempts).values(attempt).run();
+      transitionTask(this.sqlite, {
+        from: "ready",
+        id: task.id,
+        projection: { updated_at: startedAt },
+        to: "running",
+      });
+      return { attempt, task: this.requireTask(task.id) };
+    });
+  }
+
+  /** Records the current boot's epoch; attempts from older epochs are stale. */
+  stampRuntimeEpoch(epoch: string): void {
+    transactionImmediate(this.sqlite, (): void => {
+      this.db
+        .insert(orchestrationRuntime)
+        .values({ runtimeEpoch: epoch, singleton: 1, startedAt: nowIso() })
+        .onConflictDoUpdate({
+          set: { runtimeEpoch: epoch },
+          target: orchestrationRuntime.singleton,
+        })
+        .run();
+    });
+  }
+
+  /** The epoch stamped at boot, or null before the first stamp. */
+  currentRuntimeEpoch(): string | null {
+    const row = this.db
+      .select()
+      .from(orchestrationRuntime)
+      .where(eq(orchestrationRuntime.singleton, 1))
+      .get();
+    return row?.runtimeEpoch ?? null;
+  }
+
+  /** The task's `starting`/`running` attempt, if a worker already holds it. */
+  liveAttemptForTask(taskId: string): OrchestrationAttemptRow | null {
+    return (
+      this.db
+        .select()
+        .from(orchestrationAttempts)
+        .where(
+          and(
+            eq(orchestrationAttempts.taskId, taskId),
+            inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES]),
+          ),
+        )
+        .get() ?? null
+    );
   }
 
   /** Records a worker spawn and marks its task `running`. */
