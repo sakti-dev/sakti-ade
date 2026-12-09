@@ -725,13 +725,36 @@ export const buildOrchestrationStatusReport = (
   if (snapshot === null) {
     return "no active orchestration run";
   }
+  const now = Date.now();
   const latestAttempt = new Map<string, OrchestrationAttemptRow>();
+  const liveByTask = new Map<string, OrchestrationAttemptRow[]>();
   for (const attempt of snapshot.attempts) {
     const known = latestAttempt.get(attempt.taskId);
     if (known === undefined || attempt.attemptNumber > known.attemptNumber) {
       latestAttempt.set(attempt.taskId, attempt);
     }
+    if (["starting", "running", "parked"].includes(attempt.status)) {
+      const live = liveByTask.get(attempt.taskId) ?? [];
+      live.push(attempt);
+      liveByTask.set(attempt.taskId, live);
+    }
   }
+  // Latest progress line per attempt: a launch is visible ("bun install
+  // (running)") instead of reading as a silent `starting`.
+  const progressByAttempt = new Map<string, string>();
+  for (const message of snapshot.messages) {
+    if (message.kind === "progress" && message.attemptId !== null) {
+      progressByAttempt.set(message.attemptId, message.body.slice(0, 120));
+    }
+  }
+  const taskById = new Map(snapshot.tasks.map((task) => [task.id, task] as const));
+  const unmetDependencies = (taskId: string): string[] =>
+    snapshot.edges
+      .filter((edge) => edge.toTaskId === taskId)
+      .flatMap((edge) => {
+        const from = taskById.get(edge.fromTaskId);
+        return from !== undefined && from.status !== "completed" ? [from.key] : [];
+      });
   const taskLines: string[] = [];
   for (const task of snapshot.tasks) {
     taskLines.push(
@@ -748,12 +771,32 @@ export const buildOrchestrationStatusReport = (
         taskLines.push(`  last error: ${attempt.lastError}`);
       }
     }
+    for (const live of liveByTask.get(task.id) ?? []) {
+      const ageSeconds = Math.max(
+        0,
+        Math.round((now - Date.parse(live.startedAt)) / 1000),
+      );
+      const progress = progressByAttempt.get(live.id);
+      taskLines.push(
+        `  live attempt #${live.attemptNumber}: ${live.status} (${ageSeconds}s${progress === undefined ? "" : `, ${progress}`})`,
+      );
+    }
+    if (["ready", "pending"].includes(task.status)) {
+      const waiting = unmetDependencies(task.id);
+      if (waiting.length > 0) {
+        taskLines.push(
+          `  waiting on: ${waiting.join(", ")} — it cannot start until those complete`,
+        );
+      }
+    }
   }
+  const liveCount = [...liveByTask.values()].reduce((total, live) => total + live.length, 0);
+  const free = Math.max(0, snapshot.run.maxConcurrent - liveCount);
   const messageLines = snapshot.messages
     .slice(-5)
     .map((message) => `- [${message.sender}/${message.kind}] ${message.body.slice(0, 200)}`);
   return [
-    `Run: mode=${snapshot.run.mode}, status=${snapshot.run.status}`,
+    `Run: mode=${snapshot.run.mode}, status=${snapshot.run.status}, free: ${free}/max: ${snapshot.run.maxConcurrent}`,
     "Tasks:",
     ...taskLines,
     ...(messageLines.length === 0 ? [] : ["Recent run messages:", ...messageLines]),

@@ -4,6 +4,7 @@ import {
   buildInterventionBriefPrompt,
   buildLeaderEscalationPrompt,
   buildLeaderQuestionPrompt,
+  buildOrchestrationStatusReport,
 } from "../dag-scheduler.ts";
 
 const interventionBase = {
@@ -95,5 +96,77 @@ describe("leader wake prompts", () => {
     expect(prompt).toContain("not running");
     expect(prompt).toContain("orchestration_status");
     expect(prompt).toContain("message_worker");
+  });
+});
+
+describe("orchestration status report", () => {
+  const makeSnapshot = (overrides: {
+    startedAt?: string;
+    withUiDependency?: boolean;
+  } = {}) => {
+    const startedAt = overrides.startedAt ?? new Date(Date.now() - 40_000).toISOString();
+    const tasks = [
+      {
+        failureCount: 0,
+        id: "t1",
+        key: "auth",
+        maxRetries: 2,
+        status: "running",
+        title: "Auth slice",
+      },
+      {
+        failureCount: 0,
+        id: "t2",
+        key: "ui",
+        maxRetries: 2,
+        status: "ready",
+        title: "UI slice",
+      },
+    ];
+    return {
+      edges: overrides.withUiDependency === false ? [] : [{ fromTaskId: "t1", toTaskId: "t2" }],
+      attempts: [
+        {
+          attemptNumber: 1,
+          id: "a1",
+          lastError: null,
+          startedAt,
+          status: "starting",
+          taskId: "t1",
+          workerWorkspaceId: "w1",
+        },
+      ],
+      messages: [
+        {
+          attemptId: "a1",
+          body: "worktree setup: bun install (running)",
+          kind: "progress",
+          sender: "leader",
+        },
+      ],
+      run: { maxConcurrent: 3, mode: "dag", status: "running" },
+      tasks,
+    } as unknown as Parameters<typeof buildOrchestrationStatusReport>[0];
+  };
+
+  it("reports the live attempt's phase, age and the capacity line", () => {
+    const report = buildOrchestrationStatusReport(makeSnapshot());
+
+    expect(report).toContain("bun install");
+    expect(report).toContain("worktree setup");
+    expect(report).toMatch(/\d+s/);
+    expect(report).toContain("free: 2/max: 3");
+  });
+
+  it("names the unmet dependencies of a ready task", () => {
+    const report = buildOrchestrationStatusReport(makeSnapshot());
+
+    expect(report).toContain("waiting on: auth");
+  });
+
+  it("omits the waiting line when every dependency completed", () => {
+    const report = buildOrchestrationStatusReport(makeSnapshot({ withUiDependency: false }));
+
+    expect(report).not.toContain("waiting on:");
   });
 });
