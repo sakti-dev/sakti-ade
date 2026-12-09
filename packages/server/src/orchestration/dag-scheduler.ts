@@ -1085,6 +1085,8 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   const launchInFlight = new Set<string>();
   /** One scheduling pass per run, so two callers never claim the same task. */
   const schedulerLock = Effect.runSync(makeKeyedLock<string>());
+  /** One resume per Mission, so two resumes never reset each other's tasks. */
+  const resumeLock = Effect.runSync(makeKeyedLock<string>());
   /** Scope claimed attempts' slow preparation forks onto. */
   const prepareScope = options.prepareScope;
 
@@ -1796,7 +1798,22 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       const run = requireRun(task.runId);
 
       if (input.action === "retry") {
-        retryTask(task);
+        // A live worker owns this task's slot: resetting it would let a second
+        // attempt race the first one's settlement, so the answer names the live
+        // attempt instead of claiming a reset that never happened.
+        const live = store.liveAttemptForTask(task.id);
+        if (live !== null) {
+          return yield* missionError(
+            "invalid_input",
+            `task "${task.key}" has a live worker (attempt #${live.attemptNumber}, ${live.status}); retry only failed or parked tasks — cancel it first if you really want a restart`,
+          );
+        }
+        if (!retryTask(task)) {
+          return yield* missionError(
+            "invalid_input",
+            `task "${task.key}" gained a live worker during the retry; it was not reset to ready — retry again once the worker settles`,
+          );
+        }
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
         yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
         return {
@@ -2407,71 +2424,97 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     return { taskIds: targets.map((target) => target.id), workerWorkspaceIds };
   };
 
-  /** Clears failure/parked state so `scheduleReadyTasks` picks the task up. */
-  const retryTask = (task: OrchestrationTaskRow): void => {
+  /**
+   * Clears failure/parked state so `scheduleReadyTasks` picks the task up;
+   * `false` means a worker is still alive for this task, so the reset would
+   * race a live attempt's settlement and is refused without writing.
+   */
+  const retryTask = (task: OrchestrationTaskRow): boolean => {
+    if (store.liveAttemptForTask(task.id) !== null) {
+      return false;
+    }
     db.update(orchestrationTasks)
       .set({ failureCount: 0, status: "ready", updatedAt: nowIso() })
       .where(eq(orchestrationTasks.id, task.id))
       .run();
+    return true;
   };
 
   /**
    * `workspace.resume` recovery for a wedged run: after a crash or the circuit
    * breaker, `failed` tasks stay failed forever and downstream tasks stay
    * `pending`, so an explicit human resume resets them and re-schedules. Live
-   * attempts, parked, and completed tasks are left untouched.
+   * attempts, parked, and completed tasks are left untouched, and one resume per
+   * Mission runs at a time — two overlapping resumes would reset each other's
+   * fresh tasks.
    */
   const resumeRun = (missionWorkspaceId: string): Effect.Effect<void> =>
-    Effect.gen(function* resumeRun() {
-      const run = db
-        .select()
-        .from(orchestrationRuns)
-        .where(eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId))
-        .orderBy(desc(orchestrationRuns.createdAt))
-        .get();
-      if (run === undefined || !SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
-        return;
-      }
-      // Runs started before spec files were committed on approve may still
-      // carry them untracked in the Mission worktree: land them on the branch
-      // best-effort so the re-cut worker worktrees inherit the spec.
-      const context = yield* callbacks.missionContext(missionWorkspaceId);
-      if (context !== null) {
-        const specCommit = commitMissionSpecFiles({
-          missionBranch: context.missionBranch,
-          missionSlug: missionSlugFromId(missionWorkspaceId),
-          missionWorktreePath: context.missionWorktreePath,
-        });
-        if (specCommit.ok && specCommit.committed) {
-          console.log("[dag-scheduler] spec.commit", {
-            commitSha: specCommit.commitSha,
-            missionWorkspaceId,
-          });
-        } else if (!specCommit.ok) {
-          console.log("[dag-scheduler] spec.commit.failed", {
-            message: specCommit.message,
-            missionWorkspaceId,
-          });
+    resumeLock.withLock(
+      missionWorkspaceId,
+      Effect.gen(function* resumeRun() {
+        const run = db
+          .select()
+          .from(orchestrationRuns)
+          .where(eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId))
+          .orderBy(desc(orchestrationRuns.createdAt))
+          .get();
+        if (run === undefined || !SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
+          return;
         }
-      }
-      const failed = db
-        .select()
-        .from(orchestrationTasks)
-        .where(
-          and(eq(orchestrationTasks.runId, run.id), eq(orchestrationTasks.status, "failed")),
-        )
-        .all();
-      for (const task of failed) {
-        retryTask(task);
-      }
-      console.log("[dag-scheduler] run.resume", {
-        missionWorkspaceId,
-        resetTasks: failed.map((task) => task.key),
-        runId: run.id,
-      });
-      yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
-      yield* callbacks.broadcastOrchestration(missionWorkspaceId);
-    });
+        // Runs started before spec files were committed on approve may still
+        // carry them untracked in the Mission worktree: land them on the branch
+        // best-effort so the re-cut worker worktrees inherit the spec.
+        const context = yield* callbacks.missionContext(missionWorkspaceId);
+        if (context !== null) {
+          const specCommit = commitMissionSpecFiles({
+            missionBranch: context.missionBranch,
+            missionSlug: missionSlugFromId(missionWorkspaceId),
+            missionWorktreePath: context.missionWorktreePath,
+          });
+          if (specCommit.ok && specCommit.committed) {
+            console.log("[dag-scheduler] spec.commit", {
+              commitSha: specCommit.commitSha,
+              missionWorkspaceId,
+            });
+          } else if (!specCommit.ok) {
+            console.log("[dag-scheduler] spec.commit.failed", {
+              message: specCommit.message,
+              missionWorkspaceId,
+            });
+          }
+        }
+        const failed = db
+          .select()
+          .from(orchestrationTasks)
+          .where(
+            and(eq(orchestrationTasks.runId, run.id), eq(orchestrationTasks.status, "failed")),
+          )
+          .all();
+        const resetKeys: string[] = [];
+        for (const task of failed) {
+          // A failed row can still carry a live worker (a settlement that has
+          // not landed yet): resetting it would spawn a second attempt.
+          const live = store.liveAttemptForTask(task.id);
+          if (live !== null) {
+            console.log("[dag-scheduler] run.resume.skipped", {
+              liveAttemptId: live.id,
+              taskId: task.id,
+            });
+            continue;
+          }
+          if (retryTask(task)) {
+            resetKeys.push(task.key);
+          }
+        }
+        console.log("[dag-scheduler] run.resume", {
+          missionWorkspaceId,
+          resetTasks: resetKeys,
+          runId: run.id,
+        });
+        yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
+        yield* callbacks.broadcastOrchestration(missionWorkspaceId);
+      }),
+    );
 
   /** Replaces one task with validated subtasks, re-pointing its edges. */
   const splitTask = (input: {

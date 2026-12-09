@@ -1014,6 +1014,186 @@ describe("DagScheduler turn-stop circuit breaker", () => {
   });
 });
 
+describe("DagScheduler retry and resume guards", () => {
+  it("manage_task retry refuses a task with a live worker and names the attempt", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-retry-live-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        }),
+      );
+      const task = taskByKey(sandbox, "a");
+      expect(task.status).toBe("running");
+      expect(attemptsFor(sandbox, task.id)).toHaveLength(1);
+
+      // The Leader asks for a retry while the worker is alive: the answer must
+      // name the live attempt instead of claiming a reset the scheduler never
+      // performed.
+      const error = await run(
+        sandbox.scheduler
+          .handleManageTask({
+            action: "retry",
+            missionId: sandbox.context.missionId,
+            taskId: task.id,
+          })
+          .pipe(Effect.flip),
+      );
+
+      expect(error.code).toBe("invalid_input");
+      expect(error.message).toContain('task "a" has a live worker');
+      expect(error.message).toContain("attempt #1");
+      expect(error.message).toContain("running");
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(attemptsFor(sandbox, task.id)).toHaveLength(1);
+      expect(sandbox.calls.started).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("manage_task retry still resets and respawns a genuinely failed task", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-retry-failed-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", maxRetries: 1, title: "Alpha" }],
+        }),
+      );
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(
+          workerWorkspaceIdOf(sandbox, "a"),
+        ),
+      );
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
+
+      // Dead attempt: the guard must not block a legitimate retry.
+      const result = await run(
+        sandbox.scheduler.handleManageTask({
+          action: "retry",
+          missionId: sandbox.context.missionId,
+          taskId: taskByKey(sandbox, "a").id,
+        }),
+      );
+
+      expect(result).toMatchObject({ detail: "task reset to ready", taskStatus: "ready" });
+      expect(taskByKey(sandbox, "a").failureCount).toBe(0);
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(2);
+      expect(sandbox.calls.started).toHaveLength(2);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("resume resets only dead tasks and never races a live worker", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-resume-live-");
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...args) => {
+      if (String(args[0]).startsWith("[dag-scheduler]")) {
+        logs.push(String(args[0]));
+      }
+    });
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { description: "Create alpha.ts", key: "a", maxRetries: 1, title: "Alpha" },
+            { description: "Create beta.ts", key: "b", title: "Beta" },
+            { description: "Create gamma.ts", key: "c", title: "Gamma" },
+          ],
+        }),
+      );
+      expect(sandbox.calls.started).toHaveLength(3);
+
+      // `a`'s worker dies: its attempt settles and the task goes `failed`.
+      await run(
+        sandbox.scheduler.handleWorkerTurnEndedWithoutCompletion(
+          workerWorkspaceIdOf(sandbox, "a"),
+        ),
+      );
+      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(taskByKey(sandbox, "b").status).toBe("running");
+
+      // `c` keeps a live worker while its row reads `failed` — the state a
+      // resume racing a settlement would see. Resume must leave it alone.
+      sandbox.opened.sqlite
+        .prepare("UPDATE orchestration_tasks SET status = 'failed' WHERE id = ?")
+        .run(taskByKey(sandbox, "c").id);
+      const liveAttemptBefore = attemptsFor(sandbox, taskByKey(sandbox, "c").id);
+
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+
+      // The dead task is reset and respawned.
+      expect(taskByKey(sandbox, "a").failureCount).toBe(0);
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(2);
+      // The live workers are untouched: no extra attempt, no status rewrite.
+      expect(taskByKey(sandbox, "b").status).toBe("running");
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "b").id)).toHaveLength(1);
+      expect(liveAttemptBefore).toHaveLength(1);
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "c").id)).toHaveLength(1);
+      expect(taskByKey(sandbox, "c").status).toBe("failed");
+      expect(logs).toContain("[dag-scheduler] run.resume.skipped");
+      expect(sandbox.calls.started).toHaveLength(4);
+    } finally {
+      spy.mockRestore();
+      sandbox.dispose();
+    }
+  });
+
+  it("serializes concurrent resumes for the same mission", async () => {
+    const order: string[] = [];
+    let missionContext: DagMissionContext | null = null;
+    const sandbox = makeDagSandbox("sakti-dag-resume-lock-", SUCCESS_SETUP, {
+      // A resume holds its Mission key across this call: overlapping resumes
+      // would interleave enter/exit markers, a serialized pair never does.
+      missionContext: (missionWorkspaceId) =>
+        Effect.gen(function* slowMissionContext() {
+          order.push(`enter:${missionWorkspaceId}`);
+          yield* Effect.sleep("20 millis");
+          order.push(`exit:${missionWorkspaceId}`);
+          return missionContext !== null && missionWorkspaceId === missionContext.missionId
+            ? missionContext
+            : null;
+        }),
+    });
+    missionContext = sandbox.context;
+    const { missionId } = sandbox.context;
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        }),
+      );
+      order.length = 0;
+
+      await Promise.all([
+        run(sandbox.scheduler.resumeRun(missionId)),
+        run(sandbox.scheduler.resumeRun(missionId)),
+      ]);
+
+      expect(order).toEqual([
+        `enter:${missionId}`,
+        `exit:${missionId}`,
+        `enter:${missionId}`,
+        `exit:${missionId}`,
+      ]);
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
 /** Mission snapshot input for the Orchestrator projection in these tests. */
 const missionSnapshotInput = (
   sandbox: DagSandbox,
