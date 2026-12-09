@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
-import { Effect, Semaphore } from "effect";
+import { Cause, Effect, Scope, Semaphore } from "effect";
 
 import { seedCodedbIndex } from "../codedb/codedb-index.ts";
 import type { Db } from "../db/db.ts";
@@ -31,12 +31,14 @@ import type {
   OrchestratorNodeStatus,
   TaskTodoItemDto,
 } from "../protocol.ts";
+import { make as makeKeyedLock } from "../shared/keyed-lock.ts";
 import { runGit } from "../worktree/git.ts";
 import type { WorktreeSetupResult } from "../worktree/worktree-setup.ts";
 import {
-  allocateWorkerWorktree,
   commitMissionSpecFiles,
+  createWorkerWorktree,
   integrateWorkerAttempt,
+  planWorkerWorktree,
   removeWorkerWorktree,
 } from "./branch-integrator.ts";
 import type {
@@ -181,12 +183,30 @@ export interface DagSchedulerCallbacks {
   readonly wakeLeader: (missionWorkspaceId: string, prompt: string) => Effect.Effect<void>;
 }
 
+/** What one committed launch claim settled before any slow work begins. */
+interface ClaimedLaunch {
+  readonly attempt: OrchestrationAttemptRow;
+  readonly branch: string;
+  readonly context: DagMissionContext;
+  readonly run: OrchestrationRunRow;
+  readonly task: OrchestrationTaskRow;
+  readonly workerWorkspaceId: string;
+  readonly worktreePath: string;
+}
+
 export interface DagSchedulerOptions {
   readonly store: OrchestrationStore;
   readonly db: Db;
   readonly callbacks: DagSchedulerCallbacks;
   /** Injectable health tracker so tests can pin the clock and thresholds. */
   readonly watchdog?: StruggleWatchdog | undefined;
+  /**
+   * Scope a claimed attempt's slow preparation (git worktree, codedb seed,
+   * setup install, first turn) forks onto, so one worker's install never
+   * blocks the scheduler. The hub passes its own scope; without one the
+   * preparation runs inline and the scheduling pass blocks on it.
+   */
+  readonly prepareScope?: Scope.Scope | undefined;
 }
 
 /** What one scheduler command did, surfaced verbatim by the `/mcp` tools. */
@@ -1056,6 +1076,29 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   const workerWorkspaces = new Set<string>();
   /** True when `workspaceId` is a worker workspace this scheduler drives. */
   const isWorkerWorkspace = (workspaceId: string): boolean => workerWorkspaces.has(workspaceId);
+  /** Tasks whose claimed attempt has a preparation fiber in flight. */
+  const launchInFlight = new Set<string>();
+  /** One scheduling pass per run, so two callers never claim the same task. */
+  const schedulerLock = Effect.runSync(makeKeyedLock<string>());
+  /** Scope claimed attempts' slow preparation forks onto. */
+  const prepareScope = options.prepareScope;
+
+  /**
+   * Runs an effect for its side effects only, logging the failure instead of
+   * dropping it: `Effect.ignore` hid exactly the errors this overhaul needs
+   * visible.
+   */
+  const logSchedulerError =
+    (label: string, runId: string) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<void, never, R> =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => {
+            console.log(`[dag-scheduler] ${label}.failed`, { cause: String(cause), runId });
+          }),
+        ),
+        Effect.asVoid,
+      );
 
   /** Newest run of a Mission (any status), for the Orchestrator projection. */
   const snapshotForMission = (missionWorkspaceId: string): OrchestrationRunSnapshot | null => {
@@ -1287,36 +1330,48 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       });
       recordRunOverlapWarning(created, augmentation);
       yield* callbacks.broadcastOrchestration(input.missionId);
-      yield* scheduleReadyTasks(created.run.id).pipe(Effect.ignore);
+      yield* scheduleReadyTasks(created.run.id).pipe(logSchedulerError("schedule", created.run.id));
       return created.run;
     });
   };
 
   /**
-   * Starts every `ready` task that fits under `run.maxConcurrent`. A task that
-   * cannot get a worktree is recorded as a `worktree_create` failure so the
-   * circuit breaker decides what happens next instead of retrying forever.
+   * Claims every `ready` task that fits under `run.maxConcurrent`, then forks
+   * each claim's slow preparation so one worker's install never blocks the
+   * pass. One pass per run runs at a time, and the ready list is re-read on
+   * every iteration: a launch is never started from a stale snapshot. A task
+   * whose claim is refused (capacity, live attempt, no longer ready) ends the
+   * pass — the claim is the only authority on whether it may launch.
    */
-  const scheduleReadyTasks = (runId: string): Effect.Effect<readonly string[], MissionError> => {
-    return Effect.gen(function* scheduleReadyTasks() {
-      const run = requireRun(runId);
-      if (!SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
-        return [];
-      }
-      const free = run.maxConcurrent - store.countRunningAttempts(runId);
-      if (free <= 0) {
-        return [];
-      }
-      const started: string[] = [];
-      for (const task of store.listReadyTasks(runId).slice(0, free)) {
-        const launched = yield* launchWorker(run, task);
-        if (launched) {
+  const scheduleReadyTasks = (runId: string): Effect.Effect<readonly string[], MissionError> =>
+    schedulerLock.withLock(
+      runId,
+      Effect.gen(function* schedulePass() {
+        const run = requireRun(runId);
+        if (!SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
+          return [];
+        }
+        const started: string[] = [];
+        // `countRunningAttempts` already counts the attempts this pass claimed
+        // (`starting` holds a slot), so it is the whole capacity accounting.
+        while (store.countRunningAttempts(runId) < run.maxConcurrent) {
+          const task = store
+            .listReadyTasks(runId)
+            .find((candidate) => !launchInFlight.has(candidate.id));
+          if (task === undefined) {
+            break;
+          }
+          const claimed = yield* claimLaunch(run, task);
+          if (claimed === null) {
+            break;
+          }
+          launchInFlight.add(task.id);
+          yield* forkPrepare(claimed);
           started.push(task.id);
         }
-      }
-      return started;
-    });
-  };
+        return started;
+      }),
+    );
 
   /**
    * `complete_task`: validates the worker's output, merges its branch under the
@@ -1405,7 +1460,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         };
       }
 
-      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
       const promoted = completed.promotedTaskIds.length;
       return {
         detail:
@@ -1465,7 +1520,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         });
       }
       yield* callbacks.releaseWorkerWorkspace(workerWorkspaceId);
-      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
     });
   };
 
@@ -1533,7 +1588,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         }),
       );
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
-      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
       return {
         detail: `parked and woke the leader (${input.kind})`,
         taskId: task.id,
@@ -1680,7 +1735,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       if (input.action === "retry") {
         retryTask(task);
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
-        yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+        yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
         return {
           detail: "task reset to ready",
           taskId: task.id,
@@ -1723,7 +1778,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         yield* callbacks.cancelWorkerTurn(workerWorkspaceId);
       }
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
-      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
       return {
         detail: `replaced with ${inserted.taskIds.length} subtask(s)`,
         taskId: task.id,
@@ -1819,102 +1874,180 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     });
   };
 
-  /** Allocates the worker worktree + workspace row and starts the ACP turn. */
-  const launchWorker = (
+  /**
+   * Fast half of a launch: resolve the Mission's git facts, name the attempt's
+   * workspace/branch/worktree, then let `store.claimTaskForLaunch` fence the
+   * run status, capacity, the live-attempt guard and the `ready -> running`
+   * transition in one transaction. A refusal returns null — never a launch.
+   */
+  const claimLaunch = (
     run: OrchestrationRunRow,
     task: OrchestrationTaskRow,
-  ): Effect.Effect<boolean, MissionError> => {
-    return Effect.gen(function* launchWorker() {
+  ): Effect.Effect<ClaimedLaunch | null> =>
+    Effect.gen(function* claimAttempt() {
       const context = yield* callbacks.missionContext(run.missionWorkspaceId);
       if (context === null) {
-        return false;
+        console.log("[dag-scheduler] launch.refused", {
+          reason: "unknown_mission",
+          taskId: task.id,
+        });
+        return null;
       }
-      const attemptNumber = nextAttemptNumber(task.id);
-      const allocated = allocateWorkerWorktree({
-        attemptNumber,
-        missionBranch: context.missionBranch,
-        projectRoot: context.projectRoot,
-        taskKey: task.key,
-      });
+      // The claim mints the authoritative attempt number; naming needs one up
+      // front, so a (rare) drift is logged and otherwise harmless.
+      const plannedAttempt = nextAttemptNumber(task.id);
       const workerWorkspaceId = workerWorkspaceIdFor(
         run.missionWorkspaceId,
         task.key,
-        attemptNumber,
+        plannedAttempt,
       );
-
-      if (!allocated.ok) {
-        createWorkerWorkspace({
-          branch: "",
-          context,
-          harnessId: task.harnessId,
-          status: "done",
-          task,
-          workerWorkspaceId,
-          worktreePath: "",
-        });
-        const failedAttempt = store.recordAttemptStart({
-          attemptNumber,
-          branch: "",
-          taskId: task.id,
-          workerWorkspaceId,
-          worktreePath: "",
-        });
-        const outcome = store.recordAttemptFailure({
-          attemptId: failedAttempt.id,
-          failedStage: "worktree_create",
-          lastError: allocated.message,
-        });
-        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
-        if (outcome.circuitBroken) {
-          yield* escalateToLeader({
-            detail: allocated.message,
-            failedStage: "worktree_create",
-            run,
-            task: outcome.task,
-          });
-        }
-        return false;
-      }
-
+      const plan = planWorkerWorktree({
+        attemptNumber: plannedAttempt,
+        projectRoot: context.projectRoot,
+        taskKey: task.key,
+      });
+      // The attempt row carries a foreign key onto its worker workspace, so the
+      // row exists before the claim commits; a refused claim archives it again.
       workerWorkspaces.add(workerWorkspaceId);
       createWorkerWorkspace({
-        branch: allocated.branch,
+        branch: plan.branch,
         context,
         harnessId: task.harnessId,
         status: "in_progress",
         task,
         workerWorkspaceId,
-        worktreePath: allocated.worktreePath,
+        worktreePath: plan.worktreePath,
       });
-      const attempt = store.recordAttemptStart({
-        attemptNumber,
-        branch: allocated.branch,
+      const claim = store.claimTaskForLaunch({
+        branch: plan.branch,
+        runId: run.id,
         taskId: task.id,
         workerWorkspaceId,
-        worktreePath: allocated.worktreePath,
+        worktreePath: plan.worktreePath,
       });
-      registerWatchdogAttempt({ attemptId: attempt.id, task, workerWorkspaceId });
+      if ("refused" in claim) {
+        console.log("[dag-scheduler] launch.refused", {
+          reason: claim.refused,
+          taskId: task.id,
+          taskKey: task.key,
+        });
+        workerWorkspaces.delete(workerWorkspaceId);
+        setWorkerWorkspaceStatus(workerWorkspaceId, "archived");
+        return null;
+      }
+      if (claim.attempt.attemptNumber !== plannedAttempt) {
+        console.log("[dag-scheduler] launch.naming.drift", {
+          claimed: claim.attempt.attemptNumber,
+          planned: plannedAttempt,
+          taskId: task.id,
+        });
+      }
       store.recordMessage({
-        attemptId: attempt.id,
-        body: `spawned attempt ${attemptNumber} on ${allocated.branch}`,
+        attemptId: claim.attempt.id,
+        body: `claimed attempt ${claim.attempt.attemptNumber} on ${plan.branch}`,
         generation: run.consumerGeneration,
         kind: "progress",
         runId: run.id,
         sender: "leader",
         taskId: task.id,
       });
+      return {
+        attempt: claim.attempt,
+        branch: plan.branch,
+        context,
+        run,
+        task,
+        workerWorkspaceId,
+        worktreePath: plan.worktreePath,
+      };
+    });
+
+  /**
+   * Settles a claimed attempt whose preparation died: its worktree could not be
+   * created, or its first turn could not start. Safe to run twice — the store's
+   * settlement is idempotent for an already settled attempt.
+   */
+  const settleFailedAttempt = (input: {
+    readonly attemptId: string;
+    readonly failedStage: OrchestrationFailedStage;
+    readonly lastError: string;
+    readonly run: OrchestrationRunRow;
+    readonly task: OrchestrationTaskRow;
+    readonly workerWorkspaceId: string;
+  }): Effect.Effect<void> =>
+    Effect.gen(function* settleFailed() {
+      clearWatchdogAttempt(input.workerWorkspaceId);
+      const outcome = store.recordAttemptFailure({
+        attemptId: input.attemptId,
+        failedStage: input.failedStage,
+        lastError: input.lastError,
+      });
+      console.log("[dag-scheduler] launch.settle.failed", {
+        attemptId: input.attemptId,
+        failedStage: input.failedStage,
+        lastError: input.lastError,
+        taskId: input.task.id,
+      });
+      yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
+      if (outcome.circuitBroken) {
+        yield* escalateToLeader({
+          detail: input.lastError,
+          failedStage: input.failedStage,
+          run: input.run,
+          task: outcome.task,
+        });
+      }
+    });
+
+  /** Forks a claimed attempt's preparation off the scheduling pass. */
+  const forkPrepare = (claimed: ClaimedLaunch): Effect.Effect<void> => {
+    if (prepareScope === undefined) {
+      console.log("[dag-scheduler] launch.prepare.inline", {
+        reason: "no prepareScope: this launch blocks the scheduling pass",
+        taskId: claimed.task.id,
+      });
+      return prepareAndStart(claimed);
+    }
+    return prepareAndStart(claimed).pipe(Effect.forkIn(prepareScope), Effect.asVoid);
+  };
+
+  /**
+   * Slow half of a launch: create the claimed worktree, seed its `codedb`
+   * index, run the project's setup, then dispatch the first turn. A failure
+   * anywhere settles the claimed attempt instead of disappearing.
+   */
+  const prepareAndStart = (claimed: ClaimedLaunch): Effect.Effect<void> =>
+    Effect.gen(function* prepare() {
+      const { attempt, context, run, task } = claimed;
+      const created = createWorkerWorktree({
+        branch: claimed.branch,
+        missionBranch: context.missionBranch,
+        projectRoot: context.projectRoot,
+        worktreePath: claimed.worktreePath,
+      });
+      if (!created.ok) {
+        yield* settleFailedAttempt({
+          attemptId: attempt.id,
+          failedStage: "worktree_create",
+          lastError: created.message,
+          run,
+          task,
+          workerWorkspaceId: claimed.workerWorkspaceId,
+        });
+        return;
+      }
       // Seed this slice's `codedb` index from the Mission's before its first
       // turn: parallel Workers then inherit the whole repo index (and the
       // frozen contracts) instead of each cold-scanning the tree. Single-flight
       // per Mission, best-effort, never fails the spawn.
       yield* Effect.promise(() =>
-        seedCodedbIndex(context.missionWorktreePath, allocated.worktreePath),
+        seedCodedbIndex(context.missionWorktreePath, claimed.worktreePath),
       );
       // The fresh Worker worktree runs the project's own setup (e.g. `bun
       // install`) before its turn starts, so no worker burns its first
       // attempt on missing dependencies. Best-effort: a failed setup never
       // blocks the spawn, it only surfaces as a progress message.
-      const setup = yield* callbacks.setupWorktree(allocated.worktreePath);
+      const setup = yield* callbacks.setupWorktree(claimed.worktreePath);
       if (setup.ran && !setup.ok) {
         store.recordMessage({
           attemptId: attempt.id,
@@ -1926,10 +2059,15 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           taskId: task.id,
         });
       }
+      registerWatchdogAttempt({
+        attemptId: attempt.id,
+        task,
+        workerWorkspaceId: claimed.workerWorkspaceId,
+      });
       yield* callbacks.startWorkerTurn(
-        workerWorkspaceId,
+        claimed.workerWorkspaceId,
         buildWorkerPrompt({
-          attemptNumber,
+          attemptNumber: attempt.attemptNumber,
           missionBranch: context.missionBranch,
           missionId: run.missionWorkspaceId,
           outputSchemaJson: task.outputSchemaJson,
@@ -1938,7 +2076,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           taskKey: task.key,
           taskTitle: task.title,
           upstream: upstreamPointers(task),
-          worktreePath: allocated.worktreePath,
+          worktreePath: claimed.worktreePath,
           contractFiles: contractFilesOf(run),
           contractSummary: run.contractSummary,
           specFiles: specFilePaths(context, run.missionWorkspaceId),
@@ -1948,9 +2086,27 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       );
       markAttemptRunning(attempt.id);
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
-      return true;
-    });
-  };
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.sync(() => {
+              // A shutting-down scope interrupts preparation: the restart /
+              // reaper path owns that attempt, not a failure settlement.
+              console.log("[dag-scheduler] launch.prepare.interrupted", {
+                taskId: claimed.task.id,
+              });
+            })
+          : settleFailedAttempt({
+              attemptId: claimed.attempt.id,
+              failedStage: "session_start",
+              lastError: String(cause),
+              run: claimed.run,
+              task: claimed.task,
+              workerWorkspaceId: claimed.workerWorkspaceId,
+            }),
+      ),
+      Effect.onExit(() => Effect.sync(() => launchInFlight.delete(claimed.task.id))),
+    );
 
   /**
    * `max` mode hands a conflicted slice to the final `wire` task instead of
@@ -2031,7 +2187,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         clearWatchdogAttempt(input.attempt.workerWorkspaceId);
         yield* callbacks.releaseWorkerWorkspace(input.attempt.workerWorkspaceId);
         yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
-        yield* scheduleReadyTasks(input.run.id).pipe(Effect.ignore);
+        yield* scheduleReadyTasks(input.run.id).pipe(logSchedulerError("schedule", input.run.id));
         return handedOff;
       }
 
@@ -2102,7 +2258,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
 
       dropWorkerWorktree(input.context, input.attempt);
       yield* callbacks.releaseWorkerWorkspace(input.attempt.workerWorkspaceId);
-      yield* scheduleReadyTasks(input.run.id).pipe(Effect.ignore);
+      yield* scheduleReadyTasks(input.run.id).pipe(logSchedulerError("schedule", input.run.id));
       return {
         detail: `merge failed: ${input.detail}`,
         taskId: input.task.id,
@@ -2235,7 +2391,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         resetTasks: failed.map((task) => task.key),
         runId: run.id,
       });
-      yield* scheduleReadyTasks(run.id).pipe(Effect.ignore);
+      yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
       yield* callbacks.broadcastOrchestration(missionWorkspaceId);
     });
 

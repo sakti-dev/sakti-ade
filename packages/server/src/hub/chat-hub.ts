@@ -4318,7 +4318,14 @@ export class ChatHub extends Context.Service<
           releaseWorkerWorkspace,
           requestVerify: (missionWorkspaceId) =>
             transitionMission(missionWorkspaceId, { to: "verify" }).pipe(
-              Effect.ignore
+              Effect.catchCause((cause) =>
+                Effect.sync(() => {
+                  console.log("[chat-hub] requestVerify.failed", {
+                    cause: String(cause),
+                    missionWorkspaceId,
+                  });
+                })
+              )
             ),
           setupWorktree: (worktreePath) =>
             Effect.promise(() => runWorktreeSetup(worktreePath)),
@@ -4400,6 +4407,9 @@ export class ChatHub extends Context.Service<
         const scheduler = createDagScheduler({
           callbacks: dagSchedulerCallbacks,
           db: historyStore.orchestrationDb.db,
+          // Launch preparation (worktree, codedb seed, setup install) forks on
+          // the hub scope so one worker's install never blocks the scheduler.
+          prepareScope: hubScope,
           store: orchestrationStore,
         });
         dagScheduler = scheduler;

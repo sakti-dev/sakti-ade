@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { Effect, Exit, Scope } from "effect";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { openDb } from "../../db/db.ts";
 import type { OpenedDb } from "../../db/db.ts";
@@ -22,7 +22,11 @@ import {
   validateDagSpec,
   validateTaskOutput,
 } from "../dag-scheduler.ts";
-import type { DagMissionContext, DagScheduler } from "../dag-scheduler.ts";
+import type {
+  DagMissionContext,
+  DagScheduler,
+  DagSchedulerCallbacks,
+} from "../dag-scheduler.ts";
 import type {
   OrchestrationAttemptRow,
   OrchestrationRunSnapshot,
@@ -65,7 +69,18 @@ const makeProjectRepo = (dir: string): string => {
 interface DagSandbox {
   readonly opened: OpenedDb;
   readonly store: OrchestrationStore;
+  /**
+   * The scheduler with every launch-triggering command wrapped in `waitIdle`:
+   * launches claim synchronously, then prepare on a forked fiber, so a caller
+   * that wants the workers actually running awaits this facade.
+   */
   readonly scheduler: DagScheduler;
+  /** The raw scheduler: returns while launch preparation is still forked. */
+  readonly preparing: DagScheduler;
+  /** Resolves once no attempt is still `starting` (every prepare settled). */
+  readonly waitIdle: () => Promise<void>;
+  /** Attempts currently claimed but not yet dispatched to a turn. */
+  readonly startingAttempts: () => number;
   readonly context: DagMissionContext;
   readonly calls: {
     readonly broadcasts: string[];
@@ -95,6 +110,13 @@ const SUCCESS_SETUP: WorktreeSetupResult = {
   tail: [],
 };
 
+/** Callback replacements a test may need (slow setup, a dying turn start). */
+interface DagSandboxOverrides {
+  readonly missionContext?: DagSchedulerCallbacks["missionContext"] | undefined;
+  readonly setupWorktree?: DagSchedulerCallbacks["setupWorktree"] | undefined;
+  readonly startWorkerTurn?: DagSchedulerCallbacks["startWorkerTurn"] | undefined;
+}
+
 /**
  * A real temp git repo + mission worktree, the shared SQLite file, and a
  * `DagScheduler` whose harness callbacks are recorded instead of spawning ACP
@@ -103,6 +125,7 @@ const SUCCESS_SETUP: WorktreeSetupResult = {
 const makeDagSandbox = (
   prefix: string,
   setupResult: WorktreeSetupResult = SUCCESS_SETUP,
+  overrides: DagSandboxOverrides = {},
 ): DagSandbox => {
   const dir = makeTempDir(prefix);
   const root = makeProjectRepo(dir);
@@ -157,6 +180,15 @@ const makeDagSandbox = (
     order: [],
     wakeLeader: [],
   };
+  const prepareScope = Effect.runSync(Scope.make());
+  const recordSetup = (
+    worktreePath: string,
+    result: WorktreeSetupResult,
+  ): WorktreeSetupResult => {
+    calls.setups.push({ ok: result.ok, worktreePath });
+    calls.order.push(`setup:${worktreePath}`);
+    return result;
+  };
   const scheduler = createDagScheduler({
     callbacks: {
       broadcastOrchestration: (missionWorkspaceId) =>
@@ -167,8 +199,9 @@ const makeDagSandbox = (
         Effect.sync(() => {
           calls.cancelled.push(workerWorkspaceId);
         }),
-      missionContext: (missionWorkspaceId) =>
-        Effect.succeed(missionWorkspaceId === missionId ? context : null),
+      missionContext:
+        overrides.missionContext ??
+        ((missionWorkspaceId) => Effect.succeed(missionWorkspaceId === missionId ? context : null)),
       releaseWorkerWorkspace: (workerWorkspaceId) =>
         Effect.sync(() => {
           calls.released.push(workerWorkspaceId);
@@ -177,17 +210,16 @@ const makeDagSandbox = (
         Effect.sync(() => {
           calls.reviews.push(missionWorkspaceId);
         }),
-      setupWorktree: (worktreePath) =>
-        Effect.sync(() => {
-          calls.setups.push({ ok: setupResult.ok, worktreePath });
-          calls.order.push(`setup:${worktreePath}`);
-          return setupResult;
-        }),
-      startWorkerTurn: (workerWorkspaceId, prompt, missionWorkspaceId) =>
-        Effect.sync(() => {
-          calls.started.push({ missionWorkspaceId, prompt, workerWorkspaceId });
-          calls.order.push(`start:${workerWorkspaceId}`);
-        }),
+      setupWorktree:
+        overrides.setupWorktree ??
+        ((worktreePath) => Effect.sync(() => recordSetup(worktreePath, setupResult))),
+      startWorkerTurn:
+        overrides.startWorkerTurn ??
+        ((workerWorkspaceId, prompt, missionWorkspaceId) =>
+          Effect.sync(() => {
+            calls.started.push({ missionWorkspaceId, prompt, workerWorkspaceId });
+            calls.order.push(`start:${workerWorkspaceId}`);
+          })),
       steerWorkerTurn: (workerWorkspaceId, message) =>
         Effect.sync(() => {
           calls.steered.push({ message, workerWorkspaceId });
@@ -198,19 +230,65 @@ const makeDagSandbox = (
         }),
     },
     db: opened.db,
+    prepareScope,
     store,
   });
+
+  const startingAttempts = (): number => {
+    const row = opened.sqlite
+      .prepare(`SELECT count(*) AS count FROM orchestration_attempts WHERE status = 'starting'`)
+      .get() as { count: number } | undefined;
+    return Number(row?.count ?? 0);
+  };
+  const waitIdle = (timeoutMs = 20_000): Promise<void> =>
+    Effect.runPromise(
+      Effect.gen(function* awaitIdle() {
+        const deadline = Date.now() + timeoutMs;
+        while (startingAttempts() > 0) {
+          if (Date.now() > deadline) {
+            throw new Error("launch preparation never settled");
+          }
+          yield* Effect.sleep("5 millis");
+        }
+      }),
+    );
+  /**
+   * Awaits the launch preparation a command forked, so assertions about
+   * `calls.started` / attempt statuses see the workers already dispatched.
+   */
+  const settleAfter = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+    Effect.gen(function* settle() {
+      const value = yield* effect;
+      yield* Effect.promise(() => waitIdle());
+      return value;
+    });
+  const settled: DagScheduler = {
+    ...scheduler,
+    handleCompleteTask: (input) => settleAfter(scheduler.handleCompleteTask(input)),
+    handleManageTask: (input) => settleAfter(scheduler.handleManageTask(input)),
+    handleMessageLeader: (input) => settleAfter(scheduler.handleMessageLeader(input)),
+    handleMessageWorker: (input) => settleAfter(scheduler.handleMessageWorker(input)),
+    handleWorkerTurnEndedWithoutCompletion: (workerWorkspaceId, errorText) =>
+      settleAfter(scheduler.handleWorkerTurnEndedWithoutCompletion(workerWorkspaceId, errorText)),
+    recoverActiveRunsOnStartup: () => settleAfter(scheduler.recoverActiveRunsOnStartup()),
+    resumeRun: (missionWorkspaceId) => settleAfter(scheduler.resumeRun(missionWorkspaceId)),
+    startDagRun: (input) => settleAfter(scheduler.startDagRun(input)),
+  };
 
   return {
     calls,
     context,
     dispose: () => {
+      Effect.runSync(Scope.close(prepareScope, Exit.void));
       opened.sqlite.close();
     },
     opened,
-    scheduler,
+    preparing: scheduler,
+    scheduler: settled,
     snapshot: () => scheduler.snapshotForMission(missionId),
+    startingAttempts,
     store,
+    waitIdle,
   };
 };
 
@@ -559,6 +637,102 @@ describe("DagScheduler parallel dag run", () => {
       expect(setupFailures).toHaveLength(2);
       expect(setupFailures[0]?.body).toContain("error: peer dep missing");
     } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("DagScheduler claim-then-fork launches", () => {
+  const INDEPENDENT: readonly TaskSpecInput[] = [
+    { description: "Create alpha.ts", key: "a", ownedPaths: ["alpha.ts"], title: "Alpha" },
+    { description: "Create beta.ts", key: "b", ownedPaths: ["beta.ts"], title: "Beta" },
+    { description: "Create gamma.ts", key: "c", ownedPaths: ["gamma.ts"], title: "Gamma" },
+  ];
+
+  it("launches every ready task without waiting on a sibling's slow setup", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-parallel-setup-", SUCCESS_SETUP, {
+      setupWorktree: () => Effect.sleep("600 millis").pipe(Effect.as(SUCCESS_SETUP)),
+    });
+    try {
+      await run(
+        sandbox.preparing.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: INDEPENDENT,
+        }),
+      );
+      // Every claim committed before any install finished: three attempts are
+      // `starting` while the first worktree's setup is still sleeping.
+      expect(sandbox.startingAttempts()).toBe(3);
+      const claimed = sandbox.snapshot()?.attempts ?? [];
+      expect(claimed).toHaveLength(3);
+      expect(claimed.every((attempt) => attempt.status === "starting")).toBe(true);
+
+      await sandbox.waitIdle();
+      expect(sandbox.calls.started).toHaveLength(3);
+      expect(
+        (sandbox.snapshot()?.attempts ?? []).every((attempt) => attempt.status === "running"),
+      ).toBe(true);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("does not duplicate an attempt when two scheduler passes race one task", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-no-dupes-");
+    try {
+      const created = sandbox.store.createRunWithGraph({
+        maxConcurrent: 4,
+        missionWorkspaceId: sandbox.context.missionId,
+        mode: "dag",
+        tasks: [{ description: "Create solo.ts", key: "solo", role: "worker", title: "Solo" }],
+      });
+      const results = await Promise.all([
+        run(sandbox.preparing.scheduleReadyTasks(created.run.id)),
+        run(sandbox.preparing.scheduleReadyTasks(created.run.id)),
+      ]);
+      await sandbox.waitIdle();
+
+      const taskId = created.taskIds.get("solo") ?? "";
+      expect(results.flat()).toHaveLength(1);
+      expect(attemptsFor(sandbox, taskId)).toHaveLength(1);
+      expect(sandbox.calls.started).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("logs and settles a launch failure instead of swallowing it", async () => {
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      const line = String(args[0]);
+      if (line.includes("[dag-scheduler]")) {
+        logs.push(line);
+      }
+    });
+    const sandbox = makeDagSandbox("sakti-dag-launch-fail-", SUCCESS_SETUP, {
+      startWorkerTurn: () =>
+        Effect.sync(() => {
+          throw new Error("harness exploded");
+        }),
+    });
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", maxRetries: 3, title: "Alpha" }],
+        }),
+      );
+      const failure = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      expect(failure?.status).toBe("failed");
+      expect(failure?.failedStage).toBe("session_start");
+      expect(failure?.lastError).toContain("harness exploded");
+      expect(taskByKey(sandbox, "a").status).toBe("ready");
+      expect(sandbox.calls.started).toHaveLength(0);
+      expect(logs.some((line) => line.includes("launch"))).toBe(true);
+    } finally {
+      spy.mockRestore();
       sandbox.dispose();
     }
   });

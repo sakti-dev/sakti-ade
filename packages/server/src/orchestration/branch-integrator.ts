@@ -280,17 +280,78 @@ export type AllocateWorkerWorktreeResult =
   | { readonly ok: true; readonly branch: string; readonly worktreePath: string }
   | { readonly ok: false; readonly message: string };
 
+/** The branch + checkout path one worker attempt will occupy. */
+export interface WorkerWorktreePlan {
+  readonly branch: string;
+  readonly worktreePath: string;
+}
+
 /**
- * Creates `sakti/w/<slug>-<attempt>-<shortId>` from `missionBranch` plus a
- * worktree for it under `<projectRoot>/.sakti-worktrees/workers/`, with the
- * project's dependency caches symlinked in.
+ * Names one worker attempt's branch and worktree without touching git or the
+ * filesystem: `sakti/w/<slug>-<attempt>-<shortId>` under
+ * `<projectRoot>/.sakti-worktrees/workers/`. The launch claim records this
+ * plan, so the worktree can be created after the claim commits.
+ */
+export const planWorkerWorktree = (input: {
+  readonly projectRoot: string;
+  readonly taskKey: string;
+  readonly attemptNumber: number;
+}): WorkerWorktreePlan => {
+  const shortId = randomUUID().replaceAll("-", "").slice(0, WORKER_SHORT_ID_LENGTH);
+  const suffix = `${workerSlug(input.taskKey)}-${input.attemptNumber}-${shortId}`;
+  return {
+    branch: `${WORKER_BRANCH_PREFIX}/${suffix}`,
+    worktreePath: path.join(input.projectRoot, WORKER_WORKTREES_RELATIVE_DIR, suffix),
+  };
+};
+
+export type CreateWorkerWorktreeResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly message: string };
+
+/**
+ * Creates the checkout for one already-claimed worker attempt: `git worktree
+ * add -b <branch> <path> <missionBranch>`. Safe to call with a plan the claim
+ * has already recorded — a failure is reported, never thrown.
+ */
+export const createWorkerWorktree = (input: {
+  readonly projectRoot: string;
+  readonly missionBranch: string;
+  readonly branch: string;
+  readonly worktreePath: string;
+}): CreateWorkerWorktreeResult => {
+  if (!isGitRepositoryWithHead(input.projectRoot)) {
+    return { message: `${input.projectRoot} is not a git repository with commits`, ok: false };
+  }
+
+  try {
+    fs.mkdirSync(path.dirname(input.worktreePath), { recursive: true });
+  } catch (error) {
+    return {
+      message: `cannot create ${path.dirname(input.worktreePath)}: ${String(error)}`,
+      ok: false,
+    };
+  }
+
+  const added = runGit(input.projectRoot, [
+    "worktree",
+    "add",
+    "-b",
+    input.branch,
+    input.worktreePath,
+    input.missionBranch,
+  ]);
+  return added.ok ? { ok: true } : { message: added.stderr, ok: false };
+};
+
+/**
+ * Plans and creates `sakti/w/<slug>-<attempt>-<shortId>` from `missionBranch`
+ * plus a worktree for it under `<projectRoot>/.sakti-worktrees/workers/`, with
+ * the project's dependency caches symlinked in.
  */
 export const allocateWorkerWorktree = (
   input: AllocateWorkerWorktreeInput,
 ): AllocateWorkerWorktreeResult => {
-  if (!isGitRepositoryWithHead(input.projectRoot)) {
-    return { message: `${input.projectRoot} is not a git repository with commits`, ok: false };
-  }
   if (!Number.isInteger(input.attemptNumber) || input.attemptNumber < 1) {
     return {
       message: `attemptNumber must be a positive integer (received ${input.attemptNumber})`,
@@ -298,30 +359,18 @@ export const allocateWorkerWorktree = (
     };
   }
 
-  const shortId = randomUUID().replaceAll("-", "").slice(0, WORKER_SHORT_ID_LENGTH);
-  const suffix = `${workerSlug(input.taskKey)}-${input.attemptNumber}-${shortId}`;
-  const branch = `${WORKER_BRANCH_PREFIX}/${suffix}`;
-  const worktreePath = path.join(input.projectRoot, WORKER_WORKTREES_RELATIVE_DIR, suffix);
-
-  try {
-    fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
-  } catch (error) {
-    return { message: `cannot create ${path.dirname(worktreePath)}: ${String(error)}`, ok: false };
+  const plan = planWorkerWorktree(input);
+  const created = createWorkerWorktree({
+    branch: plan.branch,
+    missionBranch: input.missionBranch,
+    projectRoot: input.projectRoot,
+    worktreePath: plan.worktreePath,
+  });
+  if (!created.ok) {
+    return created;
   }
 
-  const added = runGit(input.projectRoot, [
-    "worktree",
-    "add",
-    "-b",
-    branch,
-    worktreePath,
-    input.missionBranch,
-  ]);
-  if (!added.ok) {
-    return { message: added.stderr, ok: false };
-  }
-
-  return { branch, ok: true, worktreePath };
+  return { branch: plan.branch, ok: true, worktreePath: plan.worktreePath };
 };
 
 export interface IntegrateWorkerAttemptInput {
