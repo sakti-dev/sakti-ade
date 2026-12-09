@@ -294,6 +294,11 @@ export interface RecordAttemptStartInput {
   readonly worktreePath: string;
   /** Defaults to one past the task's existing attempts. */
   readonly attemptNumber?: number;
+  /**
+   * Boot epoch that owns this attempt. Defaults to the stamped runtime epoch, so
+   * a repair attempt is not mistaken for a stale-epoch leftover by recovery.
+   */
+  readonly runtimeEpoch?: string | null;
 }
 
 export interface RecordAttemptFailureInput {
@@ -748,7 +753,7 @@ export class OrchestrationStore {
         id: randomUUID(),
         lastError: null,
         liveness: "live",
-        runtimeEpoch: null,
+        runtimeEpoch: input.runtimeEpoch ?? this.currentRuntimeEpoch(),
         startedAt: nowIso(),
         status: "starting",
         taskId: task.id,

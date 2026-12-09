@@ -2976,3 +2976,127 @@ describe("ChatHub dag approval", () => {
     }
   });
 });
+
+/**
+ * Drives one task to a merge conflict: `a` and `b` both rewrite the same line
+ * of `shared.ts`, so whichever merges second conflicts and enters repair.
+ */
+const conflictSandbox = (
+  prefix: string,
+  startWorkerTurn?: DagSchedulerCallbacks["startWorkerTurn"]
+): DagSandbox =>
+  makeDagSandbox(prefix, SUCCESS_SETUP, startWorkerTurn === undefined ? {} : { startWorkerTurn });
+
+const writeSharedFile = (sandbox: DagSandbox, key: string, line: string): void => {
+  const worktreePath = attemptsFor(sandbox, taskByKey(sandbox, key).id).at(-1)?.worktreePath ?? "";
+  fs.writeFileSync(path.join(worktreePath, "shared.ts"), `${line}\n`);
+};
+
+const startConflict = async (sandbox: DagSandbox): Promise<void> => {
+    await run(
+      sandbox.scheduler.startDagRun({
+        missionId: sandbox.context.missionId,
+        mode: "dag",
+        tasks: [
+          { description: "Write shared.ts", key: "a", ownedPaths: ["shared.ts"], title: "Alpha" },
+          { description: "Rewrite shared.ts", key: "b", ownedPaths: ["shared.ts"], title: "Beta" },
+        ],
+      })
+    );
+    expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(1);
+    expect(attemptsFor(sandbox, taskByKey(sandbox, "b").id)).toHaveLength(1);
+    writeSharedFile(sandbox, "a", "export const shared = 'alpha';");
+    await run(
+      sandbox.scheduler.handleCompleteTask({
+        summary: "alpha wrote shared.ts",
+        workerWorkspaceId: workerWorkspaceIdOf(sandbox, "a"),
+      })
+    );
+    writeSharedFile(sandbox, "b", "export const shared = 'beta';");
+};
+
+describe("DagScheduler conflict repair dispatch", () => {
+
+  it("marks a repair attempt running once its turn is dispatched", async () => {
+    const sandbox = conflictSandbox("sakti-dag-conflict-sent-");
+    try {
+      await startConflict(sandbox);
+      sandbox.store.stampRuntimeEpoch("epoch-conflict");
+      const result = await run(
+        sandbox.scheduler.handleCompleteTask({
+          summary: "beta rewrote shared.ts",
+          workerWorkspaceId: workerWorkspaceIdOf(sandbox, "b"),
+        })
+      );
+
+      expect(result.detail).toContain("repairing inside the worker worktree");
+      const attempts = attemptsFor(sandbox, taskByKey(sandbox, "b").id);
+      expect(attempts).toHaveLength(2);
+      // The repair is a launch: a delivered turn marks it dispatched, so it no
+      // longer reads as a worker that has not started for twelve minutes.
+      expect(attempts.at(-1)?.status).toBe("running");
+      // And it belongs to this boot, so recovery leaves it alone.
+      expect(attempts.at(-1)?.runtimeEpoch).toBe("epoch-conflict");
+      expect(sandbox.calls.started).toHaveLength(3);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("leaves the repair starting while its prompt is queued", async () => {
+    const sandbox = conflictSandbox("sakti-dag-conflict-queued-", (_workerWorkspaceId, prompt) =>
+      Effect.sync(() => {
+        if (prompt.includes("Conflict repair")) {
+          return "queued" as const;
+        }
+        return "sent" as const;
+      })
+    );
+    try {
+      await startConflict(sandbox);
+      // The raw scheduler: a queued repair keeps the attempt `starting`, so the
+      // settled facade would wait for a launch that is intentionally pending.
+      await run(
+        sandbox.preparing.handleCompleteTask({
+          summary: "beta rewrote shared.ts",
+          workerWorkspaceId: workerWorkspaceIdOf(sandbox, "b"),
+        })
+      );
+
+      // A queued prompt has not reached a turn, so the attempt must keep
+      // reading as `starting` until the queue delivers it.
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "b").id).at(-1)?.status).toBe("starting");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("settles the repair attempt when its turn cannot start", async () => {
+    let failRepair = false;
+    const sandbox = conflictSandbox("sakti-dag-conflict-throw-", () =>
+      failRepair
+        ? Effect.die(new Error("harness refused the repair"))
+        : Effect.succeed("sent" as const)
+    );
+    try {
+      await startConflict(sandbox);
+      failRepair = true;
+      const result = await run(
+        sandbox.scheduler.handleCompleteTask({
+          summary: "beta rewrote shared.ts",
+          workerWorkspaceId: workerWorkspaceIdOf(sandbox, "b"),
+        })
+      );
+
+      expect(result.detail).toContain("repair turn could not start");
+      const repair = attemptsFor(sandbox, taskByKey(sandbox, "b").id).at(-1);
+      // Left `starting` it would be reaped minutes later; the failure has to
+      // land now, with the reason (this task is at its retry ceiling, so the
+      // settlement trips the breaker instead of returning to `ready`).
+      expect(["failed", "circuit_broken"]).toContain(repair?.status);
+      expect(repair?.lastError).toContain("harness refused the repair");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});

@@ -2793,17 +2793,49 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           task: input.task,
           workerWorkspaceId: input.attempt.workerWorkspaceId,
         });
-        yield* callbacks.startWorkerTurn(
-          input.attempt.workerWorkspaceId,
-          buildConflictRepairPrompt({
-            conflictPaths: input.conflictPaths,
-            missionBranch: input.context.missionBranch,
-            taskKey: input.task.key,
-            taskTitle: input.task.title,
-            worktreePath: input.attempt.worktreePath,
-          }),
-          input.run.missionWorkspaceId,
-        );
+        // A repair is a launch and follows the same claim → dispatch discipline:
+        // without this entry no delivery path can ever promote the attempt, and
+        // a silent repair would be reaped while it is still merging.
+        dispatchAttempts.set(input.attempt.workerWorkspaceId, repair.id);
+        const delivery = yield* callbacks
+          .startWorkerTurn(
+            input.attempt.workerWorkspaceId,
+            buildConflictRepairPrompt({
+              conflictPaths: input.conflictPaths,
+              missionBranch: input.context.missionBranch,
+              taskKey: input.task.key,
+              taskTitle: input.task.title,
+              worktreePath: input.attempt.worktreePath,
+            }),
+            input.run.missionWorkspaceId,
+          )
+          .pipe(
+            Effect.map((value) => ({ ok: true as const, value })),
+            Effect.catchCause((cause) => Effect.succeed({ cause, ok: false as const }))
+          );
+        if (!delivery.ok) {
+          // The repair turn never started, so the attempt would stay `starting`
+          // until the reaper killed it: settle it now instead.
+          dispatchAttempts.delete(input.attempt.workerWorkspaceId);
+          yield* settleFailedAttempt({
+            attemptId: repair.id,
+            failedStage: "session_start",
+            lastError: `conflict repair turn failed to start: ${String(delivery.cause)}`,
+            run: input.run,
+            task: input.task,
+            workerWorkspaceId: input.attempt.workerWorkspaceId,
+          });
+          return {
+            detail: `merge conflicted and the repair turn could not start: ${String(delivery.cause)}`,
+            taskId: input.task.id,
+            taskStatus: requireTask(input.task.id).status,
+          };
+        }
+        if (delivery.value === "sent") {
+          // "queued" stays `starting`: the queue's own dispatch marks it when
+          // the prompt is actually delivered to a turn.
+          markWorkerDispatched(input.attempt.workerWorkspaceId);
+        }
         yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
         return {
           detail: `merge conflicted; repairing inside the worker worktree (attempt ${repair.attemptNumber})`,
