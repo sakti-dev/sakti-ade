@@ -68,6 +68,7 @@ import {
   seedTodosJson,
   todosOfTask,
 } from "./orchestration-store.ts";
+import { parseIsoMs } from "./timestamps.ts";
 import type {
   AttemptFailureOutcome,
   CompleteTaskInput,
@@ -424,13 +425,6 @@ const attemptSubtitle = (input: {
  * renumbered: the ids are random UUIDs, so ordering by `id` would be arbitrary.
  */
 const NEWEST_ATTEMPT_FIRST = desc(sql`rowid`);
-
-const parseIsoMs = (value: string): number => {
-  const parsed = Date.parse(
-    value.includes("T") ? value : `${value.replace(" ", "T")}Z`
-  );
-  return Number.isNaN(parsed) ? 0 : parsed;
-};
 
 const parseStringArray = (json: string): readonly string[] => {
   try {

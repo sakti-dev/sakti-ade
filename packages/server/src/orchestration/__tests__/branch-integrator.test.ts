@@ -7,10 +7,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { hasCleanWorktree, listUnmergedPaths, runGit } from "../../worktree/git.ts";
 import {
-  allocateWorkerWorktree,
   commitMissionContractChanges,
   commitMissionSpecFiles,
+  createWorkerWorktree,
   integrateWorkerAttempt,
+  planWorkerWorktree,
   removeWorkerWorktree,
 } from "../branch-integrator.ts";
 
@@ -61,87 +62,32 @@ const makeFixture = (): Fixture => {
 const branchSha = (repoRoot: string, branch: string): string =>
   git(repoRoot, ["rev-parse", "--verify", `refs/heads/${branch}`]).trim();
 
-describe("allocateWorkerWorktree", () => {
-  it("branches a unique worktree per attempt from the mission branch", () => {
-    const fixture = makeFixture();
-    const first = allocateWorkerWorktree({
-      attemptNumber: 1,
-      missionBranch: MISSION_BRANCH,
-      projectRoot: fixture.root,
-      taskKey: "Auth Store",
-    });
-
-    expect(first.ok).toBe(true);
-    if (!first.ok) {
-      return;
-    }
-    expect(first.branch).toMatch(/^sakti\/w\/auth-store-1-[0-9a-f]{8}$/u);
-    expect(first.branch).not.toBe(MISSION_BRANCH);
-    const workersRoot = path.join(fixture.root, ".sakti-worktrees", "workers");
-    expect(first.worktreePath.startsWith(workersRoot)).toBe(true);
-    expect(fs.existsSync(path.join(first.worktreePath, "README.md"))).toBe(true);
-    expect(git(first.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]).trim()).toBe(
-      first.branch,
-    );
-    // The worker branch starts at the Mission branch tip, not a stale ref.
-    expect(branchSha(fixture.root, first.branch)).toBe(fixture.baseSha);
-    expect(branchSha(fixture.root, MISSION_BRANCH)).toBe(fixture.baseSha);
-    // Dependency caches are never symlinked into worker worktrees.
-    expect(fs.existsSync(path.join(first.worktreePath, "node_modules"))).toBe(false);
-
-    const second = allocateWorkerWorktree({
-      attemptNumber: 1,
-      missionBranch: MISSION_BRANCH,
-      projectRoot: fixture.root,
-      taskKey: "Auth Store",
-    });
-    expect(second.ok).toBe(true);
-    if (!second.ok) {
-      return;
-    }
-    expect(second.branch).not.toBe(first.branch);
-    expect(second.worktreePath).not.toBe(first.worktreePath);
+/** Cuts one worker worktree for the tests that exercise integration/cleanup. */
+const makeWorkerWorktree = (
+  fixture: Fixture,
+  input: { readonly attemptNumber: number; readonly taskKey: string },
+): { readonly branch: string; readonly worktreePath: string } => {
+  const plan = planWorkerWorktree({
+    attemptNumber: input.attemptNumber,
+    projectRoot: fixture.root,
+    taskKey: input.taskKey,
   });
-
-  it("reports a clean failure for an unknown mission branch or a bad attempt", () => {
-    const fixture = makeFixture();
-
-    const unknownBranch = allocateWorkerWorktree({
-      attemptNumber: 1,
-      missionBranch: "sakti/missing",
-      projectRoot: fixture.root,
-      taskKey: "store",
-    });
-    if (unknownBranch.ok) {
-      throw new Error("expected an unknown mission branch to fail allocation");
-    }
-    expect(unknownBranch.message.length).toBeGreaterThan(0);
-
-    const badAttempt = allocateWorkerWorktree({
-      attemptNumber: 0,
-      missionBranch: MISSION_BRANCH,
-      projectRoot: fixture.root,
-      taskKey: "store",
-    });
-    if (badAttempt.ok) {
-      throw new Error("expected attemptNumber 0 to fail allocation");
-    }
-    expect(badAttempt.message).toContain("attemptNumber");
+  const created = createWorkerWorktree({
+    branch: plan.branch,
+    missionBranch: MISSION_BRANCH,
+    projectRoot: fixture.root,
+    worktreePath: plan.worktreePath,
   });
-});
+  if (!created.ok) {
+    throw new Error(created.message);
+  }
+  return { branch: plan.branch, worktreePath: plan.worktreePath };
+};
 
 describe("integrateWorkerAttempt", () => {
   it("auto-commits dirty worker files and merge-commits them into the mission branch", () => {
     const fixture = makeFixture();
-    const worker = allocateWorkerWorktree({
-      attemptNumber: 1,
-      missionBranch: MISSION_BRANCH,
-      projectRoot: fixture.root,
-      taskKey: "auth-store",
-    });
-    if (!worker.ok) {
-      throw new Error(worker.message);
-    }
+    const worker = makeWorkerWorktree(fixture, { attemptNumber: 1, taskKey: "auth-store" });
 
     // The worker never committed: the integrator must commit for it.
     fs.writeFileSync(path.join(worker.worktreePath, "auth-store.ts"), "export const store = 1;\n");
@@ -189,15 +135,7 @@ describe("integrateWorkerAttempt", () => {
 
   it("detects a conflict, reports its paths, and aborts the merge cleanly", () => {
     const fixture = makeFixture();
-    const worker = allocateWorkerWorktree({
-      attemptNumber: 2,
-      missionBranch: MISSION_BRANCH,
-      projectRoot: fixture.root,
-      taskKey: "readme",
-    });
-    if (!worker.ok) {
-      throw new Error(worker.message);
-    }
+    const worker = makeWorkerWorktree(fixture, { attemptNumber: 2, taskKey: "readme" });
 
     // Mission branch moves forward while the worker edits the same file.
     fs.writeFileSync(path.join(fixture.missionWorktree, "README.md"), "mission\n");
@@ -372,16 +310,7 @@ describe("commitMissionSpecFiles", () => {
     expect(git(fixture.missionWorktree, ["status", "--porcelain"])).toContain("notes.md");
 
     // A worker worktree cut after the commit starts with the spec on disk.
-    const worker = allocateWorkerWorktree({
-      attemptNumber: 1,
-      missionBranch: MISSION_BRANCH,
-      projectRoot: fixture.root,
-      taskKey: "Alpha",
-    });
-    expect(worker.ok).toBe(true);
-    if (!worker.ok) {
-      throw new Error(worker.message);
-    }
+    const worker = makeWorkerWorktree(fixture, { attemptNumber: 1, taskKey: "Alpha" });
     expect(
       fs.readFileSync(
         path.join(worker.worktreePath, ".agents", "missions", SPEC_SLUG, "spec.md"),
@@ -457,15 +386,7 @@ describe("commitMissionSpecFiles", () => {
 describe("removeWorkerWorktree", () => {
   it("removes the worktree and its branch, and stays idempotent", () => {
     const fixture = makeFixture();
-    const worker = allocateWorkerWorktree({
-      attemptNumber: 1,
-      missionBranch: MISSION_BRANCH,
-      projectRoot: fixture.root,
-      taskKey: "cleanup",
-    });
-    if (!worker.ok) {
-      throw new Error(worker.message);
-    }
+    const worker = makeWorkerWorktree(fixture, { attemptNumber: 1, taskKey: "cleanup" });
 
     const removed = removeWorkerWorktree({
       projectRoot: fixture.root,

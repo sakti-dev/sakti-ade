@@ -1,5 +1,6 @@
 import { WORKTREE_SETUP_TIMEOUT_MS } from "../worktree/worktree-setup.ts";
 import type { OrchestrationAttemptRow } from "./orchestration-store.ts";
+import { parseIsoMs } from "./timestamps.ts";
 
 /**
  * Allowance for seeding a worker's `codedb` index from the Mission's, which
@@ -54,7 +55,7 @@ export interface ReapOutcome {
 
 /** Last evidence that a worker was alive, ranked from most to least recent. */
 const lastActivityMs = (attempt: OrchestrationAttemptRow): number =>
-  Date.parse(attempt.heartbeatAt ?? attempt.updatedAt ?? attempt.startedAt);
+  parseIsoMs(attempt.heartbeatAt ?? attempt.updatedAt ?? attempt.startedAt);
 
 /** Narrows the store's settlement outcome without depending on its exact type. */
 const settlementFlags = (

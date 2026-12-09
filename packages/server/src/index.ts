@@ -142,15 +142,12 @@ export type {
   TransitionMissionInput,
 } from "./mission/mission-service.ts";
 export {
-  allocateWorkerWorktree,
   commitMissionContractChanges,
   integrateWorkerAttempt,
   removeWorkerWorktree,
   workerSlug,
 } from "./orchestration/branch-integrator.ts";
 export type {
-  AllocateWorkerWorktreeInput,
-  AllocateWorkerWorktreeResult,
   CommitMissionContractChangesInput,
   CommitMissionContractChangesResult,
   IntegrateWorkerAttemptInput,

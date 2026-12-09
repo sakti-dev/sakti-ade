@@ -273,17 +273,6 @@ export const commitMissionSpecFiles = (
   return { commitSha: committedHead.stdout.trim(), committed: true, ok: true };
 };
 
-export interface AllocateWorkerWorktreeInput {
-  readonly projectRoot: string;
-  readonly missionBranch: string;
-  readonly taskKey: string;
-  readonly attemptNumber: number;
-}
-
-export type AllocateWorkerWorktreeResult =
-  | { readonly ok: true; readonly branch: string; readonly worktreePath: string }
-  | { readonly ok: false; readonly message: string };
-
 /** The branch + checkout path one worker attempt will occupy. */
 export interface WorkerWorktreePlan {
   readonly branch: string;
@@ -346,35 +335,6 @@ export const createWorkerWorktree = (input: {
     input.missionBranch,
   ]);
   return added.ok ? { ok: true } : { message: added.stderr, ok: false };
-};
-
-/**
- * Plans and creates `sakti/w/<slug>-<attempt>-<shortId>` from `missionBranch`
- * plus a worktree for it under `<projectRoot>/.sakti-worktrees/workers/`, with
- * the project's dependency caches symlinked in.
- */
-export const allocateWorkerWorktree = (
-  input: AllocateWorkerWorktreeInput,
-): AllocateWorkerWorktreeResult => {
-  if (!Number.isInteger(input.attemptNumber) || input.attemptNumber < 1) {
-    return {
-      message: `attemptNumber must be a positive integer (received ${input.attemptNumber})`,
-      ok: false,
-    };
-  }
-
-  const plan = planWorkerWorktree(input);
-  const created = createWorkerWorktree({
-    branch: plan.branch,
-    missionBranch: input.missionBranch,
-    projectRoot: input.projectRoot,
-    worktreePath: plan.worktreePath,
-  });
-  if (!created.ok) {
-    return created;
-  }
-
-  return { branch: plan.branch, ok: true, worktreePath: plan.worktreePath };
 };
 
 export interface IntegrateWorkerAttemptInput {
