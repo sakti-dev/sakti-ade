@@ -7004,17 +7004,19 @@ export class ChatHub extends Context.Service<
             Effect.gen(function* watchdogSweep() {
               yield* Effect.sleep(Duration.millis(WATCHDOG_SWEEP_INTERVAL_MS));
               yield* Effect.catchCause(
-                Effect.sync(() => reapStaleAttempts(orchestrationStore)).pipe(
-                  Effect.tap((outcome) =>
-                    outcome.reaped.length === 0
-                      ? Effect.void
-                      : Effect.sync(() => {
-                          console.log("[chat-hub] attempts.reaped", {
-                            attempts: outcome.reaped,
-                          });
-                        })
-                  )
-                ),
+                Effect.gen(function* reapStale() {
+                  const outcome = reapStaleAttempts(orchestrationStore);
+                  if (outcome.reaped.length === 0) {
+                    return;
+                  }
+                  console.log("[chat-hub] attempts.reaped", {
+                    attempts: outcome.reaped.map((reaped) => reaped.attemptId),
+                  });
+                  // The reap only settles the rows; the scheduler stops the
+                  // harness, releases the workspace, records the death,
+                  // reschedules, and wakes the Leader when the task is wedged.
+                  yield* scheduler.handleReapedAttempts(outcome.reaped);
+                }),
                 (cause) =>
                   Effect.sync(() => {
                     console.log("[chat-hub] attempt-reaper.failed", {

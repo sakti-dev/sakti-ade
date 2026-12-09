@@ -33,6 +33,8 @@ import type {
   OrchestrationTaskRow,
 } from "../orchestration-store.ts";
 import { contractFilesOf, OrchestrationStore } from "../orchestration-store.ts";
+import type { ReapOutcome } from "../attempt-reaper.ts";
+import { RUNNING_ATTEMPT_DEADLINE_MS, reapStaleAttempts } from "../attempt-reaper.ts";
 import { StruggleWatchdog } from "../struggle-watchdog.ts";
 import type { WatchdogAttemptRegistration } from "../struggle-watchdog.ts";
 
@@ -123,6 +125,13 @@ const makeRecordingWatchdog = (events: string[]): StruggleWatchdog => {
     value: (registration: WatchdogAttemptRegistration): void => {
       events.push(`watchdog:register:${registration.workerWorkspaceId}`);
       register(registration);
+    },
+  });
+  const clear = watchdog.clearAttempt;
+  Object.defineProperty(watchdog, "clearAttempt", {
+    value: (attemptId: string): void => {
+      events.push(`watchdog:clear:${attemptId}`);
+      clear(attemptId);
     },
   });
   return watchdog;
@@ -296,6 +305,7 @@ const makeDagSandbox = (
     handleMessageWorker: (input) => settleAfter(scheduler.handleMessageWorker(input)),
     handleWorkerTurnEndedWithoutCompletion: (workerWorkspaceId, errorText) =>
       settleAfter(scheduler.handleWorkerTurnEndedWithoutCompletion(workerWorkspaceId, errorText)),
+    handleReapedAttempts: (reaped) => settleAfter(scheduler.handleReapedAttempts(reaped)),
     recoverActiveRunsOnStartup: () => settleAfter(scheduler.recoverActiveRunsOnStartup()),
     resumeRun: (missionWorkspaceId) => settleAfter(scheduler.resumeRun(missionWorkspaceId)),
     startDagRun: (input) => settleAfter(scheduler.startDagRun(input)),
@@ -363,6 +373,27 @@ const writeAndComplete = (
       workerWorkspaceId,
     });
   }).pipe(Effect.runPromise);
+
+/** Ages a live attempt until the reaper treats it as silent. */
+const ageAttemptForReap = (sandbox: DagSandbox, attemptId: string): void => {
+  const silentSince = new Date(
+    Date.now() - (RUNNING_ATTEMPT_DEADLINE_MS + 5000)
+  ).toISOString();
+  sandbox.opened.sqlite
+    .prepare(
+      `UPDATE orchestration_attempts
+          SET status = 'running', started_at = ?, updated_at = ?, heartbeat_at = NULL
+        WHERE id = ?`
+    )
+    .run(silentSince, silentSince, attemptId);
+};
+
+/** Runs one reap pass against the sandbox store and returns what it settled. */
+const reapSilentAttempts = (sandbox: DagSandbox): ReapOutcome["reaped"] => {
+  const outcome = reapStaleAttempts(sandbox.store);
+  expect(outcome.reaped.length).toBeGreaterThan(0);
+  return outcome.reaped;
+};
 
 const missionFileExists = (sandbox: DagSandbox, fileName: string): boolean =>
   fs.existsSync(path.join(sandbox.context.missionWorktreePath, fileName));
@@ -955,6 +986,124 @@ describe("DagScheduler worker parking", () => {
       );
       expect(replyMessages).toHaveLength(1);
       expect(replyMessages[0]?.body).toBe("Use a factory.");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("DagScheduler reap consequences", () => {
+  it("stops the harness, releases the workspace, records the death and reschedules", async () => {
+    const events: string[] = [];
+    const sandbox = makeDagSandbox("sakti-dag-reap-", SUCCESS_SETUP, {
+      watchdog: makeRecordingWatchdog(events),
+    });
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      expect(sandbox.calls.started).toHaveLength(1);
+      const attempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(0);
+      if (attempt === undefined) {
+        throw new Error("the launch never recorded an attempt");
+      }
+      ageAttemptForReap(sandbox, attempt.id);
+      const broadcastsBefore = sandbox.calls.broadcasts.length;
+
+      await run(sandbox.scheduler.handleReapedAttempts(reapSilentAttempts(sandbox)));
+
+      // The settled row alone changes nothing an operator can see; each of
+      // these is a consequence the reap owes the run.
+      expect(sandbox.calls.cancelled).toContain(attempt.workerWorkspaceId);
+      expect(sandbox.calls.released).toContain(attempt.workerWorkspaceId);
+      expect(events).toContain(`watchdog:clear:${attempt.id}`);
+      expect(
+        progressBodies(sandbox).some((body) =>
+          /attempt #1 reaped: no worker activity for \d+s/u.test(body)
+        )
+      ).toBe(true);
+      expect(sandbox.calls.broadcasts.length).toBeGreaterThan(broadcastsBefore);
+      // The task was `ready` again and the slot was free, so a fresh worker
+      // starts without anyone touching the run.
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(2);
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("wakes the Leader when the freed task cannot relaunch", async () => {
+    let contextBroken = false;
+    let liveContext: DagMissionContext | null = null;
+    const sandbox = makeDagSandbox("sakti-dag-reap-wedged-", SUCCESS_SETUP, {
+      missionContext: (missionWorkspaceId) =>
+        Effect.sync(() =>
+          contextBroken || missionWorkspaceId !== liveContext?.missionId
+            ? null
+            : liveContext
+        ),
+    });
+    liveContext = sandbox.context;
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      const attempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(0);
+      if (attempt === undefined) {
+        throw new Error("the launch never recorded an attempt");
+      }
+      ageAttemptForReap(sandbox, attempt.id);
+      const reaped = reapSilentAttempts(sandbox);
+      expect(sandbox.calls.wakeLeader).toHaveLength(0);
+
+      // Recovery cannot relaunch: the task stays `ready` with no worker, which
+      // is exactly the silent stall the Leader has to hear about.
+      contextBroken = true;
+      await run(sandbox.scheduler.handleReapedAttempts(reaped));
+
+      expect(taskByKey(sandbox, "a").status).toBe("ready");
+      expect(sandbox.calls.started).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain("lost its worker");
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain("`a`");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("does not wake the Leader for a run that is no longer schedulable", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-reap-settled-run-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      const attempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(0);
+      if (attempt === undefined) {
+        throw new Error("the launch never recorded an attempt");
+      }
+      ageAttemptForReap(sandbox, attempt.id);
+      const reaped = reapSilentAttempts(sandbox);
+      sandbox.opened.sqlite
+        .prepare("UPDATE orchestration_runs SET status = 'completed'")
+        .run();
+
+      await run(sandbox.scheduler.handleReapedAttempts(reaped));
+
+      expect(sandbox.calls.wakeLeader).toHaveLength(0);
+      expect(sandbox.calls.started).toHaveLength(1);
     } finally {
       sandbox.dispose();
     }

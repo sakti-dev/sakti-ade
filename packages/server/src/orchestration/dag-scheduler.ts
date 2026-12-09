@@ -42,6 +42,7 @@ import {
   planWorkerWorktree,
   removeWorkerWorktree,
 } from "./branch-integrator.ts";
+import type { ReapedAttempt } from "./attempt-reaper.ts";
 import type {
   NormalizedTaskSpec,
   OwnedPathOverlap,
@@ -148,6 +149,26 @@ const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][]
  * and a live/parked task still has a harness attached.
  */
 const RETRYABLE_TASK_STATUSES = new Set<OrchestrationTaskStatus>(["failed"]);
+
+/**
+ * The Leader brief a reap produces when the resecheduled task could not start:
+ * the task is `ready` with no worker, which is the silent stall the reap exists
+ * to prevent, so the Leader has to be told what died and what remains.
+ */
+const buildReapedAttemptPrompt = (input: {
+  readonly attemptNumber: number;
+  readonly idleSeconds: number;
+  readonly taskKey: string;
+  readonly taskTitle: string;
+}): string =>
+  [
+    `# Escalation: task \`${input.taskKey}\` (${input.taskTitle}) lost its worker`,
+    "",
+    `Attempt #${input.attemptNumber} went ${input.idleSeconds}s without any worker activity and was reaped: the harness was stopped and its workspace released.`,
+    "The task is `ready` again but no worker could start for it, so the run will not progress on its own.",
+    "",
+    "Next: read `orchestration_status` to see why it is not launching, then `manage_task retry` the failed upstream task, or `manage_task cancel` this one and split it if its slice is too large.",
+  ].join("\n");
 
 /**
  * The `manage_task retry` refusal for a task whose worker is still attached.
@@ -1173,6 +1194,12 @@ export interface DagScheduler {
   ) => Effect.Effect<void>;
   /** Inactivity sweep the `ChatHub` timer runs on a clean interval. */
   readonly sweepInactivity: () => Effect.Effect<void>;
+  /**
+   * Consequences of the reaper: stop each reaped attempt's harness, release its
+   * workspace, record the reap, re-project the run, reschedule, and wake the
+   * Leader when the freed task is wedged with no worker.
+   */
+  readonly handleReapedAttempts: (reaped: readonly ReapedAttempt[]) => Effect.Effect<void>;
 }
 
 /**
@@ -2038,6 +2065,92 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       )
       .all()
       .map((row) => row.key);
+
+  /**
+   * Consequences of a reap: the reap itself settles the attempt, and this turns
+   * the settlement into what the operator needs — the harness stopped, the
+   * workspace released, a durable note in the run history, a re-projected DAG,
+   * a fresh scheduling pass, and a Leader wake when the task is now wedged.
+   *
+   * The worktree is left to the orphaned-worktree sweeper: the attempt is
+   * settled, so the sweeper removes it on its next pass.
+   */
+  const handleReapedAttempts = (reaped: readonly ReapedAttempt[]): Effect.Effect<void> =>
+    Effect.gen(function* reapConsequences() {
+      const touchedRuns = new Map<string, OrchestrationRunRow>();
+      for (const entry of reaped) {
+        dispatchAttempts.delete(entry.workerWorkspaceId);
+        clearWatchdogAttempt(entry.workerWorkspaceId);
+        // The harness may already be gone; a failed stop is not a reason to
+        // skip the release or the record.
+        yield* callbacks
+          .cancelWorkerTurn(entry.workerWorkspaceId)
+          .pipe(logSchedulerError("reap.cancel_turn", entry.attemptId));
+        yield* callbacks
+          .releaseWorkerWorkspace(entry.workerWorkspaceId)
+          .pipe(logSchedulerError("reap.release_workspace", entry.attemptId));
+        const task = db
+          .select()
+          .from(orchestrationTasks)
+          .where(eq(orchestrationTasks.id, entry.taskId))
+          .get();
+        if (task === undefined) {
+          continue;
+        }
+        const run = db
+          .select()
+          .from(orchestrationRuns)
+          .where(eq(orchestrationRuns.id, task.runId))
+          .get();
+        if (run === undefined) {
+          continue;
+        }
+        touchedRuns.set(run.id, run);
+        store.recordMessage({
+          attemptId: entry.attemptId,
+          body: `attempt #${entry.attemptNumber} reaped: no worker activity for ${Math.round(entry.idleMs / 1000)}s`,
+          generation: run.consumerGeneration,
+          kind: "progress",
+          metadataJson: JSON.stringify({ reaped: true }),
+          runId: run.id,
+          sender: "watchdog",
+          taskId: task.id,
+        });
+      }
+      for (const run of touchedRuns.values()) {
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        if (!SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
+          continue;
+        }
+        yield* scheduleReadyTasks(run.id).pipe(logSchedulerError("schedule", run.id));
+        // Only after the pass: a task the reap freed may already have a fresh
+        // worker, and waking the Leader about it would be a false alarm.
+        for (const entry of reaped) {
+          const task = db
+            .select()
+            .from(orchestrationTasks)
+            .where(eq(orchestrationTasks.id, entry.taskId))
+            .get();
+          if (task === undefined || task.runId !== run.id || task.status !== "ready") {
+            continue;
+          }
+          if (store.liveAttemptForTask(task.id) !== null) {
+            continue;
+          }
+          yield* wakeLeaderDurably({
+            attemptId: entry.attemptId,
+            prompt: buildReapedAttemptPrompt({
+              attemptNumber: entry.attemptNumber,
+              idleSeconds: Math.round(entry.idleMs / 1000),
+              taskKey: task.key,
+              taskTitle: task.title,
+            }),
+            run,
+            task,
+          });
+        }
+      }
+    });
 
   /** `manage_task`: cancel (cascading), retry, or split one orchestration task. */
   const handleManageTask = (input: {
@@ -3322,6 +3435,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     scheduleReadyTasks,
     snapshotForMission,
     startDagRun,
+    handleReapedAttempts,
     sweepInactivity,
     updateWorkerTodos,
   };
