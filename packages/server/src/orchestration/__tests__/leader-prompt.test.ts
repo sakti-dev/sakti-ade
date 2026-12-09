@@ -100,18 +100,24 @@ describe("leader wake prompts", () => {
 });
 
 describe("orchestration status report", () => {
+  type Snapshot = Parameters<typeof buildOrchestrationStatusReport>[0];
+
   const makeSnapshot = (overrides: {
-    startedAt?: string;
     withUiDependency?: boolean;
+    status?: string;
+    maxConcurrent?: number;
+    runStatus?: string;
+    attempts?: unknown[];
+    messages?: unknown[];
   } = {}) => {
-    const startedAt = overrides.startedAt ?? new Date(Date.now() - 40_000).toISOString();
+    const startedAt = new Date(Date.now() - 40_000).toISOString();
     const tasks = [
       {
         failureCount: 0,
         id: "t1",
         key: "auth",
         maxRetries: 2,
-        status: "running",
+        status: overrides.status ?? "running",
         title: "Auth slice",
       },
       {
@@ -125,7 +131,7 @@ describe("orchestration status report", () => {
     ];
     return {
       edges: overrides.withUiDependency === false ? [] : [{ fromTaskId: "t1", toTaskId: "t2" }],
-      attempts: [
+      attempts: overrides.attempts ?? [
         {
           attemptNumber: 1,
           id: "a1",
@@ -136,7 +142,7 @@ describe("orchestration status report", () => {
           workerWorkspaceId: "w1",
         },
       ],
-      messages: [
+      messages: overrides.messages ?? [
         {
           attemptId: "a1",
           body: "worktree setup: bun install (running)",
@@ -144,18 +150,79 @@ describe("orchestration status report", () => {
           sender: "leader",
         },
       ],
-      run: { maxConcurrent: 3, mode: "dag", status: "running" },
+      run: {
+        maxConcurrent: overrides.maxConcurrent ?? 3,
+        mode: "dag",
+        status: overrides.runStatus ?? "running",
+      },
       tasks,
-    } as unknown as Parameters<typeof buildOrchestrationStatusReport>[0];
+    } as unknown as Snapshot;
   };
 
-  it("reports the live attempt's phase, age and the capacity line", () => {
+  it("reports the live attempt's phase, idle budget and the capacity line", () => {
     const report = buildOrchestrationStatusReport(makeSnapshot());
 
+    expect(report).toContain("phase=preparing");
     expect(report).toContain("bun install");
-    expect(report).toContain("worktree setup");
-    expect(report).toMatch(/\d+s/);
-    expect(report).toContain("free: 2/max: 3");
+    expect(report).toContain("idle: 40s");
+    expect(report).toContain("reaps in");
+    expect(report).toContain("free: 2/max: 3 (capacity counts starting+running)");
+    expect(report).not.toContain("RUNNING right now");
+  });
+
+  it("counts a parked attempt outside capacity", () => {
+    const report = buildOrchestrationStatusReport(
+      makeSnapshot({
+        attempts: [
+          {
+            attemptNumber: 1,
+            id: "a1",
+            lastError: null,
+            startedAt: new Date(Date.now() - 40_000).toISOString(),
+            status: "starting",
+            taskId: "t1",
+            workerWorkspaceId: "w1",
+          },
+          {
+            attemptNumber: 2,
+            id: "a2",
+            lastError: null,
+            startedAt: new Date(Date.now() - 40_000).toISOString(),
+            status: "parked",
+            taskId: "t1",
+            workerWorkspaceId: "w1",
+          },
+        ],
+        status: "parked",
+      }),
+    );
+
+    expect(report).toContain("parked: 1 · free: 2/max: 3");
+  });
+
+  it("derives a running attempt's idle time and reap budget from its heartbeat", () => {
+    const report = buildOrchestrationStatusReport(
+      makeSnapshot({
+        attempts: [
+          {
+            attemptNumber: 1,
+            heartbeatAt: new Date(Date.now() - 30_000).toISOString(),
+            id: "a1",
+            lastError: null,
+            startedAt: new Date(Date.now() - 600_000).toISOString(),
+            status: "running",
+            taskId: "t1",
+            updatedAt: new Date(Date.now() - 30_000).toISOString(),
+            workerWorkspaceId: "w1",
+          },
+        ],
+      }),
+    );
+
+    expect(report).toContain("phase=streaming");
+    expect(report).toMatch(/idle: 3\d{0,1}s/);
+    expect(report).toMatch(/reaps in 17\d{2}s/);
+    expect(report).toContain("last activity 30s ago");
   });
 
   it("names the unmet dependencies of a ready task", () => {
@@ -164,9 +231,52 @@ describe("orchestration status report", () => {
     expect(report).toContain("waiting on: auth");
   });
 
-  it("omits the waiting line when every dependency completed", () => {
+  it("says a ready task with free capacity is launchable, not waiting", () => {
     const report = buildOrchestrationStatusReport(makeSnapshot({ withUiDependency: false }));
 
     expect(report).not.toContain("waiting on:");
+    expect(report).toContain("ready and launchable");
+  });
+
+  it("says a ready task is blocked when every slot is taken", () => {
+    const report = buildOrchestrationStatusReport(
+      makeSnapshot({ maxConcurrent: 1, withUiDependency: false }),
+    );
+
+    expect(report).toContain("ready but not launching: every slot is taken (1/1)");
+  });
+
+  it("says a ready task is not scheduled because the run is not schedulable", () => {
+    const report = buildOrchestrationStatusReport(
+      makeSnapshot({ runStatus: "failed", withUiDependency: false }),
+    );
+
+    expect(report).toContain("ready but not launching: the run is failed");
+  });
+
+  it("keeps wake briefs out of the recent run messages", () => {
+    const report = buildOrchestrationStatusReport(
+      makeSnapshot({
+        messages: [
+          {
+            attemptId: null,
+            body: "wake: task `auth` needs you",
+            kind: "progress",
+            metadataJson: '{"wake":true}',
+            sender: "watchdog",
+          },
+          {
+            attemptId: "a1",
+            body: "worktree setup: bun install (running)",
+            kind: "progress",
+            metadataJson: null,
+            sender: "worker",
+          },
+        ],
+      }),
+    );
+
+    expect(report).not.toContain("wake: task");
+    expect(report).toContain("bun install");
   });
 });

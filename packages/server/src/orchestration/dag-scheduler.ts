@@ -44,6 +44,10 @@ import {
   removeWorkerWorktree,
 } from "./branch-integrator.ts";
 import type { ReapedAttempt } from "./attempt-reaper.ts";
+import {
+  RUNNING_ATTEMPT_DEADLINE_MS,
+  STARTING_ATTEMPT_DEADLINE_MS,
+} from "./attempt-reaper.ts";
 import type {
   NormalizedTaskSpec,
   OwnedPathOverlap,
@@ -67,6 +71,7 @@ import type {
   OrchestrationArtifactRow,
   OrchestrationAttemptRow,
   OrchestrationFailedStage,
+  OrchestrationMessageRow,
   OrchestrationRunRow,
   OrchestrationRunSnapshot,
   OrchestrationRunStatus,
@@ -795,10 +800,96 @@ Redirect the attempt instead of restarting it:
 ${actionLines}`;
 };
 
+/** The newest silence long enough to mean an attempt is still streaming. */
+const ATTEMPT_STREAMING_WINDOW_MS = 120_000;
+
+/** Seconds since the last evidence of life, or null when the row carries none. */
+const idleSeconds = (attempt: OrchestrationAttemptRow, now: number): number | null => {
+  const stamp = attempt.heartbeatAt ?? attempt.updatedAt ?? attempt.startedAt;
+  const parsed = parseIsoMs(stamp);
+  if (parsed === 0) {
+    return null;
+  }
+  return Math.max(0, Math.round((now - parsed) / 1000));
+};
+
+/**
+ * What the attempt is doing, derived from status plus recent activity: a
+ * `starting` worker is still preparing (worktree, codedb seed, install), a
+ * `running` one has its turn dispatched, and recent output makes it streaming
+ * rather than merely dispatched.
+ */
+const attemptPhase = (attempt: OrchestrationAttemptRow, idle: number | null): string => {
+  if (attempt.status === "starting") {
+    return "preparing";
+  }
+  if (attempt.status === "parked") {
+    return "parked";
+  }
+  return idle !== null && idle * 1000 < ATTEMPT_STREAMING_WINDOW_MS ? "streaming" : "dispatched";
+};
+
+/** How much silence is left before the reaper settles this attempt. */
+const reapBudget = (status: OrchestrationAttemptRow["status"], idle: number): string => {
+  const deadlineMs =
+    status === "starting" ? STARTING_ATTEMPT_DEADLINE_MS : RUNNING_ATTEMPT_DEADLINE_MS;
+  const remaining = Math.round(deadlineMs / 1000) - idle;
+  return remaining <= 0 ? "reaps now" : `reaps in ${remaining}s`;
+};
+
+/** A wake brief carries its own delivery ledger; it is not Leader progress. */
+const isWakeBrief = (message: OrchestrationMessageRow): boolean =>
+  typeof message.metadataJson === "string" && message.metadataJson.includes('"wake":true');
+
+/** Idle age of a task's newest attempt, for the launchable-but-waiting line. */
+const latestIdleSeconds = (
+  snapshot: OrchestrationRunSnapshot,
+  taskId: string,
+  now: number,
+): number | null => {
+  let newest: OrchestrationAttemptRow | null = null;
+  for (const attempt of snapshot.attempts) {
+    if (attempt.taskId !== taskId) {
+      continue;
+    }
+    if (newest === null || attempt.attemptNumber > newest.attemptNumber) {
+      newest = attempt;
+    }
+  }
+  return newest === null ? null : idleSeconds(newest, now);
+};
+
+/** Why a `ready`/`pending` task has no worker, in the terms the Leader acts on. */
+const readyReason = (
+  task: OrchestrationTaskRow,
+  snapshot: OrchestrationRunSnapshot,
+  waiting: readonly string[],
+  now: number,
+): string => {
+  if (waiting.length > 0) {
+    return `waiting on: ${waiting.join(", ")} — it cannot start until those complete`;
+  }
+  if (!SCHEDULABLE_RUN_STATUSES.includes(snapshot.run.status)) {
+    return `ready but not launching: the run is ${snapshot.run.status}, so nothing schedules it`;
+  }
+  const running = snapshot.attempts.filter(
+    (attempt) => attempt.status === "starting" || attempt.status === "running",
+  ).length;
+  if (running >= snapshot.run.maxConcurrent) {
+    return `ready but not launching: every slot is taken (${running}/${snapshot.run.maxConcurrent})`;
+  }
+  const idle = latestIdleSeconds(snapshot, task.id, now);
+  return idle === null
+    ? "ready and launchable: the next scheduling pass claims it"
+    : `ready and launchable: the next scheduling pass claims it (last activity ${idle}s ago)`;
+};
+
 /**
  * The `orchestration_status` report: the Leader's read-only eyes on its own
- * run — every task's live status, the newest attempt per task (liveness and
- * worker id), and the latest run messages. Null means no run exists.
+ * run. Every line states a fact and its source, because a Leader that reads
+ * "RUNNING right now" off a stale row concludes a dead worker is alive (and
+ * the reverse) — the exact judgement the worker incident turned on.
+ * Null means no run exists.
  */
 export const buildOrchestrationStatusReport = (
   snapshot: OrchestrationRunSnapshot | null,
@@ -843,41 +934,40 @@ export const buildOrchestrationStatusReport = (
     );
     const attempt = latestAttempt.get(task.id);
     if (attempt !== undefined) {
-      const workerLine =
-        attempt.status === "running"
-          ? `  worker \`${attempt.workerWorkspaceId}\` attempt ${attempt.attemptNumber}: RUNNING right now`
-          : `  worker \`${attempt.workerWorkspaceId}\` attempt ${attempt.attemptNumber}: ${attempt.status}`;
-      taskLines.push(workerLine);
+      // The row is evidence, not proof of liveness: say which it is.
+      const idle = idleSeconds(attempt, now);
+      const activity = idle === null ? "" : `, last activity ${idle}s ago`;
+      taskLines.push(
+        `  attempt row: ${attempt.status}${activity} (worker \`${attempt.workerWorkspaceId}\`, attempt #${attempt.attemptNumber})`,
+      );
       if (attempt.lastError !== null && attempt.lastError.length > 0) {
         taskLines.push(`  last error: ${attempt.lastError}`);
       }
     }
     for (const live of liveByTask.get(task.id) ?? []) {
-      const ageSeconds = Math.max(
-        0,
-        Math.round((now - Date.parse(live.startedAt)) / 1000),
-      );
+      const idle = idleSeconds(live, now);
       const progress = progressByAttempt.get(live.id);
+      const liveness =
+        idle === null ? "" : `, idle: ${idle}s, ${reapBudget(live.status, idle)}`;
       taskLines.push(
-        `  live attempt #${live.attemptNumber}: ${live.status} (${ageSeconds}s${progress === undefined ? "" : `, ${progress}`})`,
+        `  live attempt #${live.attemptNumber}: phase=${attemptPhase(live, idle)}${liveness}${progress === undefined ? "" : `, ${progress}`}`,
       );
     }
     if (["ready", "pending"].includes(task.status)) {
-      const waiting = unmetDependencies(task.id);
-      if (waiting.length > 0) {
-        taskLines.push(
-          `  waiting on: ${waiting.join(", ")} — it cannot start until those complete`,
-        );
-      }
+      taskLines.push(`  ${readyReason(task, snapshot, unmetDependencies(task.id), now)}`);
     }
   }
-  const liveCount = [...liveByTask.values()].reduce((total, live) => total + live.length, 0);
-  const free = Math.max(0, snapshot.run.maxConcurrent - liveCount);
+  const running = snapshot.attempts.filter(
+    (attempt) => attempt.status === "starting" || attempt.status === "running",
+  ).length;
+  const parked = snapshot.attempts.filter((attempt) => attempt.status === "parked").length;
+  const free = Math.max(0, snapshot.run.maxConcurrent - running);
   const messageLines = snapshot.messages
+    .filter((message) => !isWakeBrief(message))
     .slice(-5)
     .map((message) => `- [${message.sender}/${message.kind}] ${message.body.slice(0, 200)}`);
   return [
-    `Run: mode=${snapshot.run.mode}, status=${snapshot.run.status}, free: ${free}/max: ${snapshot.run.maxConcurrent}`,
+    `Run: mode=${snapshot.run.mode}, status=${snapshot.run.status}, parked: ${parked} · free: ${free}/max: ${snapshot.run.maxConcurrent} (capacity counts starting+running)`,
     "Tasks:",
     ...taskLines,
     ...(messageLines.length === 0 ? [] : ["Recent run messages:", ...messageLines]),
