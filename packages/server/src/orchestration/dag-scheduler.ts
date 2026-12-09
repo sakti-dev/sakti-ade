@@ -2703,6 +2703,11 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   const prepareAndStart = (claimed: ClaimedLaunch): Effect.Effect<void> =>
     Effect.gen(function* prepare() {
       const { attempt, context, run, task } = claimed;
+      // The `starting` window contains three slow steps (git worktree, codedb
+      // seed, dependency install), so the preparation fiber heartbeats before
+      // each one: the reaper then measures silence, not a legitimately busy
+      // install, and its deadline can be derived from the steps.
+      store.touchAttemptHeartbeat(attempt.id);
       const created = createWorkerWorktree({
         branch: claimed.branch,
         missionBranch: context.missionBranch,
@@ -2724,6 +2729,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       // turn: parallel Workers then inherit the whole repo index (and the
       // frozen contracts) instead of each cold-scanning the tree. Single-flight
       // per Mission, best-effort, never fails the spawn.
+      store.touchAttemptHeartbeat(attempt.id);
       yield* Effect.promise(() =>
         seedCodedbIndex(context.missionWorktreePath, claimed.worktreePath),
       );
@@ -2735,6 +2741,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       // Detection runs here, not inside the callback, so the "running" line
       // can name the command while the install is still going: a worktree
       // with nothing to install stays silent.
+      store.touchAttemptHeartbeat(attempt.id);
       const detectedSetup = detectSetupCommand(claimed.worktreePath);
       if (detectedSetup !== null) {
         store.recordMessage({

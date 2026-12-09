@@ -36,7 +36,11 @@ import type {
 } from "../orchestration-store.ts";
 import { contractFilesOf, OrchestrationStore } from "../orchestration-store.ts";
 import type { ReapOutcome } from "../attempt-reaper.ts";
-import { RUNNING_ATTEMPT_DEADLINE_MS, reapStaleAttempts } from "../attempt-reaper.ts";
+import {
+  RUNNING_ATTEMPT_DEADLINE_MS,
+  reapStaleAttempts,
+  STARTING_ATTEMPT_DEADLINE_MS,
+} from "../attempt-reaper.ts";
 import { StruggleWatchdog } from "../struggle-watchdog.ts";
 import type { WatchdogAttemptRegistration } from "../struggle-watchdog.ts";
 
@@ -3278,6 +3282,66 @@ describe("DagScheduler recovery honesty", () => {
       expect(settled.failedStage).toBe("integration");
       expect(settled.lastError).toBe("interrupted mid-integration");
       expect(taskByKey(sandbox, "a").status).toBe("failed");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
+describe("DagScheduler launch preparation heartbeats", () => {
+  it("heartbeats the starting attempt while its slow steps run", async () => {
+    // A slow install: the preparation fiber must advertise life during it, or
+    // the reaper reads a legitimately busy setup as a dead worker.
+    const sandbox = makeDagSandbox("sakti-dag-prepare-heartbeat-", SUCCESS_SETUP, {
+      setupWorktree: (worktreePath) =>
+        Effect.promise(async () => {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 200);
+          });
+          expect(worktreePath.length).toBeGreaterThan(0);
+          return SUCCESS_SETUP;
+        }),
+    });
+    try {
+      await run(
+        sandbox.preparing.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      await run(Effect.sleep("80 millis"));
+      const attempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      expect(attempt?.status).toBe("starting");
+      expect(attempt?.heartbeatAt).not.toBeNull();
+      await sandbox.waitIdle();
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("never reaps a preparing attempt whose steps are still inside the budget", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-prepare-budget-");
+    try {
+      await run(
+        sandbox.preparing.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      await sandbox.waitIdle();
+      const attempt = newestAttempt(sandbox, "a");
+      // Aged start, but the preparation wrote a heartbeat: the deadline is
+      // measured from the last activity, not from when the row was inserted.
+      sandbox.opened.sqlite
+        .prepare("UPDATE orchestration_attempts SET started_at = ? WHERE id = ?")
+        .run(new Date(Date.now() - STARTING_ATTEMPT_DEADLINE_MS - 60_000).toISOString(), attempt.id);
+      sandbox.opened.sqlite
+        .prepare("UPDATE orchestration_attempts SET status = 'starting', heartbeat_at = ?, updated_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), new Date().toISOString(), attempt.id);
+
+      expect(reapStaleAttempts(sandbox.store).reaped).toEqual([]);
     } finally {
       sandbox.dispose();
     }
