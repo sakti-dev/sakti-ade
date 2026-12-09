@@ -402,7 +402,7 @@ const ORCHESTRATION_DISCIPLINE_SECTION = [
   "",
   "## Orchestration discipline",
   "",
-  "- Never retry a `starting` or `running` task: its worker is live. `manage_task retry` on a live task is refused and tells you the live attempt id; retry only `failed` or `parked` tasks.",
+  "- Never retry a `starting`, `running`, or `parked` task: its worker is live (parked = waiting on your reply). `manage_task retry` works on `failed` tasks only; answer a parked worker with `message_worker`, or cancel it with `manage_task cancel` first if you really want a restart.",
   "- A launch is not instant: after a task is scheduled it shows `starting` for as long as its worktree setup runs (a dependency install can take minutes). `orchestration_status` shows the phase and elapsed time — read it before concluding a worker is dead.",
   "- When a worker fails, the failure arrives as a message with the attempt's `lastError`; before retrying, decide whether the same failure will recur, and fix the cause in the task description or the contract files if so.",
   '- Re-checking a worker is a new `orchestration_status` call; never call `manage_task` to "refresh" anything.',

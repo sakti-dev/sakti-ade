@@ -68,8 +68,23 @@ export const SCHEDULABLE_RUN_STATUSES: readonly OrchestrationRunStatus[] = [
 /** The Mission's current run, which is by definition still schedulable. */
 const ACTIVE_RUN_STATUSES: readonly OrchestrationRunStatus[] = SCHEDULABLE_RUN_STATUSES;
 
-/** Attempt statuses that still occupy a concurrency slot. */
+/**
+ * Attempt statuses that still hold a concurrency slot. A parked worker waits on
+ * a Leader reply, so it does not consume a launch slot — capacity is about
+ * harnesses that are working, not harnesses that still exist.
+ */
 const RUNNING_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = ["starting", "running"];
+
+/**
+ * Attempt statuses with a harness still attached. A parked worker is live: its
+ * session is idle and waiting, so nothing may claim its task a second time and
+ * the one-live-attempt index must cover it.
+ */
+const LIVE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
+  "starting",
+  "running",
+  "parked",
+];
 
 /**
  * Attempt statuses a settlement may still close. Anything else is final, so a
@@ -292,7 +307,18 @@ export interface AttemptFailureOutcome {
   readonly task: OrchestrationTaskRow;
   /** True when this failure exhausted `maxRetries` and parked the task. */
   readonly circuitBroken: boolean;
+  /**
+   * True when the attempt was already terminal, so this call wrote nothing.
+   * Callers skip their escalation on it: a settlement that lost a race must not
+   * wake the Leader a second time for the same death.
+   */
+  readonly alreadySettled?: boolean | undefined;
 }
+
+/** What a dispatch stamp did; see `OrchestrationStore.markAttemptDispatched`. */
+export type DispatchOutcome =
+  | { readonly applied: true }
+  | { readonly reason: "settled" | "not_starting" };
 
 /** One attempt's worktree bookkeeping, as the sweeper reads it. */
 export interface AttemptWorktreeRow {
@@ -681,7 +707,11 @@ export class OrchestrationStore {
     return row?.runtimeEpoch ?? null;
   }
 
-  /** The task's `starting`/`running` attempt, if a worker already holds it. */
+  /**
+   * The task's live attempt (`starting`/`running`/`parked`), if a worker still
+   * holds it. A parked worker is live: retrying its task would attach a second
+   * harness to the same slice.
+   */
   liveAttemptForTask(taskId: string): OrchestrationAttemptRow | null {
     return (
       this.db
@@ -690,7 +720,7 @@ export class OrchestrationStore {
         .where(
           and(
             eq(orchestrationAttempts.taskId, taskId),
-            inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES]),
+            inArray(orchestrationAttempts.status, [...LIVE_ATTEMPT_STATUSES]),
           ),
         )
         .get() ?? null
@@ -765,9 +795,12 @@ export class OrchestrationStore {
   /**
    * `starting` becomes `running` once the worker's ACP turn is dispatched.
    * Guarded so a dispatch that lost its claim — or a settled attempt — is never
-   * resurrected; `false` means the attempt was no longer `starting`.
+   * resurrected. A refusal is discriminated because the two cases mean opposite
+   * things to the caller: `settled` is a launch that lost its attempt to a
+   * settlement race (worth a durable note), `not_starting` is a second turn for
+   * an attempt that is already dispatched (benign).
    */
-  markAttemptDispatched(attemptId: string): boolean {
+  markAttemptDispatched(attemptId: string): DispatchOutcome {
     const result = this.sqlite
       .prepare(
         `UPDATE orchestration_attempts
@@ -775,7 +808,19 @@ export class OrchestrationStore {
           WHERE id = ? AND status = 'starting'`,
       )
       .run(nowIso(), attemptId);
-    return Number(result.changes) === 1;
+    if (Number(result.changes) === 1) {
+      return { applied: true };
+    }
+    const row = this.db
+      .select({ status: orchestrationAttempts.status })
+      .from(orchestrationAttempts)
+      .where(eq(orchestrationAttempts.id, attemptId))
+      .get();
+    // A row still live simply was not `starting` any more; anything terminal —
+    // and a vanished row — lost the attempt.
+    return row !== undefined && SETTLEABLE_ATTEMPT_STATUSES.includes(row.status)
+      ? { reason: "not_starting" }
+      : { reason: "settled" };
   }
 
   /**
@@ -1136,6 +1181,7 @@ export class OrchestrationStore {
     const attempt = this.requireAttempt(input.attemptId);
     if (!SETTLEABLE_ATTEMPT_STATUSES.includes(attempt.status)) {
       return {
+        alreadySettled: true,
         attempt,
         circuitBroken: attempt.status === "circuit_broken",
         task: this.requireTask(attempt.taskId),
@@ -1183,7 +1229,7 @@ export class OrchestrationStore {
     };
   }
 
-  /** Live workers (`starting`/`running`) a task currently holds. */
+  /** Live workers (`starting`/`running`/`parked`) a task currently holds. */
   private countLiveAttemptsForTask(taskId: string): number {
     const row = this.db
       .select({ count: sql<number>`count(*)` })
@@ -1191,7 +1237,7 @@ export class OrchestrationStore {
       .where(
         and(
           eq(orchestrationAttempts.taskId, taskId),
-          inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES]),
+          inArray(orchestrationAttempts.status, [...LIVE_ATTEMPT_STATUSES]),
         ),
       )
       .get();

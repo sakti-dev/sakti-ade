@@ -22,9 +22,10 @@ describe("leader prompt instruction contract", () => {
 
     expect(prompt).toContain("## Orchestration discipline");
     expect(prompt).toContain(
-      "Never retry a `starting` or `running` task: its worker is live."
+      "Never retry a `starting`, `running`, or `parked` task: its worker is live"
     );
-    expect(prompt).toContain("`manage_task retry` on a live task is refused");
+    expect(prompt).toContain("`manage_task retry` works on `failed` tasks only");
+    expect(prompt).toContain("answer a parked worker with `message_worker`");
     expect(prompt).toContain(
       "Re-checking a worker is a new `orchestration_status` call"
     );

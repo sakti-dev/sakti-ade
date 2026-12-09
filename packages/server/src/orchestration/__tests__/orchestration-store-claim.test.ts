@@ -363,6 +363,7 @@ describe("OrchestrationStore.recordAttemptFailure", () => {
       });
 
       expect(one.circuitBroken).toBe(false);
+      expect(one.alreadySettled).not.toBe(true);
       expect(one.attempt.status).toBe("failed");
       expect(one.task.status).toBe("ready");
       expect(one.task.failureCount).toBe(1);
@@ -438,13 +439,16 @@ describe("OrchestrationStore.recordAttemptFailure", () => {
       expect(again.attempt.failedStage).toBe("execution");
       expect(again.task.failureCount).toBe(1);
       expect(again.task.status).toBe("ready");
+      // Callers skip their escalation on this flag: a settlement that lost the
+      // race must not wake the Leader a second time for the same attempt.
+      expect(again.alreadySettled).toBe(true);
       expect(statusOf(store, runId, taskId)).toBe("ready");
     });
   });
 });
 
 describe("OrchestrationStore.markAttemptDispatched", () => {
-  it("moves a starting attempt to running and refuses a settled one", () => {
+  it("moves a starting attempt to running and names why a refusal happened", () => {
     withDb(({ opened, store }) => {
       const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
         keys: ["api"],
@@ -452,22 +456,99 @@ describe("OrchestrationStore.markAttemptDispatched", () => {
       const taskId = taskIdFor("api");
       const claimed = expectClaimed(claim(store, runId, taskId, "api"));
 
-      expect(store.markAttemptDispatched(claimed.attempt.id)).toBe(true);
+      expect(store.markAttemptDispatched(claimed.attempt.id)).toEqual({
+        applied: true,
+      });
       const running = attemptRow(opened.sqlite, claimed.attempt.id);
       expect(running?.status).toBe("running");
       expect(running?.heartbeat_at).toBeNull();
-      // A second dispatch of the same attempt is not a resurrection.
-      expect(store.markAttemptDispatched(claimed.attempt.id)).toBe(false);
+      // A second dispatch of the same attempt is not a resurrection, and it is
+      // distinguishable from an attempt that was settled underneath the caller.
+      expect(store.markAttemptDispatched(claimed.attempt.id)).toEqual({
+        reason: "not_starting",
+      });
 
       store.recordAttemptFailure({
         attemptId: claimed.attempt.id,
         failedStage: "execution",
         lastError: "boom",
       });
-      expect(store.markAttemptDispatched(claimed.attempt.id)).toBe(false);
+      expect(store.markAttemptDispatched(claimed.attempt.id)).toEqual({
+        reason: "settled",
+      });
       expect(attemptRow(opened.sqlite, claimed.attempt.id)?.status).toBe(
         "failed"
       );
+    });
+  });
+});
+
+/** Parks a claimed attempt and its task the way `message_leader` does. */
+const parkAttempt = (
+  sqlite: DatabaseSync,
+  attemptId: string,
+  taskId: string
+): void => {
+  sqlite
+    .prepare("UPDATE orchestration_attempts SET status = 'parked' WHERE id = ?")
+    .run(attemptId);
+  sqlite
+    .prepare("UPDATE orchestration_tasks SET status = 'parked' WHERE id = ?")
+    .run(taskId);
+};
+
+describe("OrchestrationStore parked attempts", () => {
+  it("counts a parked attempt as live, so a second claim is refused", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const claimed = expectClaimed(claim(store, runId, taskId, "api"));
+      parkAttempt(opened.sqlite, claimed.attempt.id, taskId);
+
+      // A parked worker is waiting on a reply, not gone: its harness is still
+      // attached, so nothing may claim the task a second time.
+      expect(store.liveAttemptForTask(taskId)?.id).toBe(claimed.attempt.id);
+      expect(expectRefused(claim(store, runId, taskId, "api"))).toMatchObject({
+        liveAttemptId: claimed.attempt.id,
+        refused: "task_has_live_attempt",
+      });
+    });
+  });
+
+  it("keeps a parked attempt out of the capacity count", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const claimed = expectClaimed(claim(store, runId, taskId, "api"));
+      parkAttempt(opened.sqlite, claimed.attempt.id, taskId);
+
+      // A parked worker waits on the Leader; it does not hold a launch slot.
+      expect(store.countRunningAttempts(runId)).toBe(0);
+    });
+  });
+
+  it("rejects a second live attempt while one is parked", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const claimed = expectClaimed(claim(store, runId, taskId, "api"));
+      parkAttempt(opened.sqlite, claimed.attempt.id, taskId);
+
+      expect(() =>
+        opened.sqlite
+          .prepare(
+            `INSERT INTO orchestration_attempts
+               (id, task_id, attempt_number, worker_workspace_id, branch, worktree_path, status)
+             VALUES (?, ?, ?, ?, 'b2', '/tmp/other', 'starting')`
+          )
+          .run("dup", taskId, 2, workerWorkspaceIdFor("api"))
+      ).toThrow(/UNIQUE/u);
     });
   });
 });

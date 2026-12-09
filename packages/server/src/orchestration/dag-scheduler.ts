@@ -141,6 +141,37 @@ const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][]
   "parked",
 ];
 
+/**
+ * Task statuses `manage_task retry` may reset. `failed` only: a `completed`
+ * slice's branch is already merged (a retry would merge superseded work twice),
+ * a `cancelled` one would come back with its cancelled subtree still cancelled,
+ * and a live/parked task still has a harness attached.
+ */
+const RETRYABLE_TASK_STATUSES = new Set<OrchestrationTaskStatus>(["failed"]);
+
+/**
+ * The `manage_task retry` refusal for a task whose worker is still attached.
+ * A parked worker is the interesting case: it is alive and waiting for an
+ * answer, so a retry would start a second harness on the same slice. The
+ * message has to name the action that actually helps.
+ */
+const retryRefusalMessage = (task: OrchestrationTaskRow, live: OrchestrationAttemptRow): string => {
+  const attempt = `attempt #${live.attemptNumber}, ${live.status}`;
+  if (live.status === "parked") {
+    return `task "${task.key}" has a live worker (${attempt}); it is parked and waiting on your reply — answer it with \`message_worker\`, or \`manage_task cancel\` first if you really want a restart`;
+  }
+  return `task "${task.key}" has a live worker (${attempt}); retry only resets \`failed\` tasks — cancel it first if you really want a restart`;
+};
+
+/** What a `manage_task retry` reset did, with the reason when it refused. */
+type RetryOutcome =
+  | { readonly ok: true }
+  | {
+      readonly reason: "live_worker";
+      readonly live: OrchestrationAttemptRow;
+    }
+  | { readonly reason: "not_retryable" };
+
 const nowIso = (): string => new Date().toISOString();
 
 /** Scheduler input for one Mission build DAG. */
@@ -1171,14 +1202,63 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       return false;
     }
     dispatchAttempts.delete(workerWorkspaceId);
-    const changed = store.markAttemptDispatched(attemptId);
-    if (!changed) {
-      console.log("[dag-scheduler] launch.dispatch.stale", {
+    const outcome = store.markAttemptDispatched(attemptId);
+    if ("applied" in outcome) {
+      return true;
+    }
+    if (outcome.reason === "settled") {
+      // The attempt was closed between the claim and its first turn (a reaper,
+      // a recovery pass, a cancel). The prompt still went out, so the loss has
+      // to reach the run history instead of only the server log.
+      console.log("[dag-scheduler] launch.dispatch.settled", {
         attemptId,
         workerWorkspaceId,
       });
+      recordLaunchLostItsAttempt(attemptId);
+      return false;
     }
-    return changed;
+    console.log("[dag-scheduler] launch.dispatch.stale", {
+      attemptId,
+      workerWorkspaceId,
+    });
+    return false;
+  };
+
+  /** Durable note for a launch whose attempt was settled before its first turn. */
+  const recordLaunchLostItsAttempt = (attemptId: string): void => {
+    const attempt = db
+      .select()
+      .from(orchestrationAttempts)
+      .where(eq(orchestrationAttempts.id, attemptId))
+      .get();
+    if (attempt === undefined) {
+      return;
+    }
+    const task = db
+      .select()
+      .from(orchestrationTasks)
+      .where(eq(orchestrationTasks.id, attempt.taskId))
+      .get();
+    if (task === undefined) {
+      return;
+    }
+    const run = db
+      .select()
+      .from(orchestrationRuns)
+      .where(eq(orchestrationRuns.id, task.runId))
+      .get();
+    if (run === undefined) {
+      return;
+    }
+    store.recordMessage({
+      attemptId: attempt.id,
+      body: `launch lost its attempt to a settlement race (attempt #${attempt.attemptNumber} is ${attempt.status}); its worker turn started anyway and its report will be refused`,
+      generation: run.consumerGeneration,
+      kind: "progress",
+      runId: run.id,
+      sender: "leader",
+      taskId: task.id,
+    });
   };
   /** Tasks whose claimed attempt has a preparation fiber in flight. */
   const launchInFlight = new Set<string>();
@@ -1978,20 +2058,22 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       const run = requireRun(task.runId);
 
       if (input.action === "retry") {
-        // A live worker owns this task's slot: resetting it would let a second
-        // attempt race the first one's settlement, so the answer names the live
-        // attempt instead of claiming a reset that never happened.
-        const live = store.liveAttemptForTask(task.id);
-        if (live !== null) {
+        const retried = retryTask(task);
+        if ("reason" in retried) {
+          if (retried.reason === "live_worker") {
+            return yield* missionError("invalid_input", retryRefusalMessage(task, retried.live));
+          }
+          // A blocked task is refused by status too, and the refusal still has
+          // to name what it waits on: otherwise the Leader retries the same
+          // blocked task instead of the failed upstream one.
+          const waiting = unmetDependencyKeys(task.id);
           return yield* missionError(
             "invalid_input",
-            `task "${task.key}" has a live worker (attempt #${live.attemptNumber}, ${live.status}); retry only failed or parked tasks — cancel it first if you really want a restart`,
-          );
-        }
-        if (!retryTask(task)) {
-          return yield* missionError(
-            "invalid_input",
-            `task "${task.key}" gained a live worker during the retry; it was not reset to ready — retry again once the worker settles`,
+            `task "${task.key}" is "${task.status}", so there is nothing to reset; retry only works on \`failed\` tasks${
+              waiting.length === 0
+                ? ""
+                : ` — this one cannot start until these complete: ${waiting.join(", ")}`
+            }`
           );
         }
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
@@ -2693,19 +2775,24 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   };
 
   /**
-   * Clears failure/parked state so `scheduleReadyTasks` picks the task up;
-   * `false` means a worker is still alive for this task, so the reset would
-   * race a live attempt's settlement and is refused without writing.
+   * Clears failure state so `scheduleReadyTasks` picks the task up. Discriminated
+   * because the refusal reason is operator-facing: a task that still holds a
+   * live worker is retryable once it settles, while a `completed` or `cancelled`
+   * task is never retryable at all.
    */
-  const retryTask = (task: OrchestrationTaskRow): boolean => {
-    if (store.liveAttemptForTask(task.id) !== null) {
-      return false;
+  const retryTask = (task: OrchestrationTaskRow): RetryOutcome => {
+    const live = store.liveAttemptForTask(task.id);
+    if (live !== null) {
+      return { reason: "live_worker", live };
+    }
+    if (!RETRYABLE_TASK_STATUSES.has(task.status)) {
+      return { reason: "not_retryable" };
     }
     db.update(orchestrationTasks)
       .set({ failureCount: 0, status: "ready", updatedAt: nowIso() })
       .where(eq(orchestrationTasks.id, task.id))
       .run();
-    return true;
+    return { ok: true };
   };
 
   /**
@@ -2770,7 +2857,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
             });
             continue;
           }
-          if (retryTask(task)) {
+          if ("ok" in retryTask(task)) {
             resetKeys.push(task.key);
           }
         }

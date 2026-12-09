@@ -1369,19 +1369,23 @@ describe("DagScheduler retry and resume guards", () => {
       expect(taskByKey(sandbox, "a").status).toBe("failed");
       expect(taskByKey(sandbox, "b").status).toBe("pending");
 
-      const retried = await run(
-        sandbox.scheduler.handleManageTask({
-          action: "retry",
-          missionId: sandbox.context.missionId,
-          reason: "beta looked dead",
-          taskId: "b",
-        }),
+      const error = await run(
+        sandbox.scheduler
+          .handleManageTask({
+            action: "retry",
+            missionId: sandbox.context.missionId,
+            reason: "beta looked dead",
+            taskId: "b",
+          })
+          .pipe(Effect.flip),
       );
 
       // The answer must not read as "beta is fixed": its blocker is named, so
       // the Leader retries alpha instead of retrying beta again.
-      expect(retried.detail).toContain("cannot start until these complete: a");
-      expect(retried.taskStatus).toBe("ready");
+      expect(error.code).toBe("invalid_input");
+      expect(error.message).toContain('task "b" is "pending"');
+      expect(error.message).toContain("cannot start until these complete: a");
+      expect(taskByKey(sandbox, "b").status).toBe("pending");
       expect(sandbox.calls.started).toHaveLength(1);
     } finally {
       sandbox.dispose();
@@ -1458,6 +1462,90 @@ describe("DagScheduler retry and resume guards", () => {
       expect(taskByKey(sandbox, "a").status).toBe("running");
       expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(2);
       expect(sandbox.calls.started).toHaveLength(2);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("manage_task retry refuses a parked task and names the reply alternative", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-retry-parked-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        }),
+      );
+      const task = taskByKey(sandbox, "a");
+      // The worker asks its Leader a question: alive, idle, waiting on a reply.
+      await run(
+        sandbox.scheduler.handleMessageLeader({
+          kind: "question",
+          message: "which API shape?",
+          workerWorkspaceId: workerWorkspaceIdOf(sandbox, "a"),
+        }),
+      );
+      expect(taskByKey(sandbox, "a").status).toBe("parked");
+
+      const error = await run(
+        sandbox.scheduler
+          .handleManageTask({
+            action: "retry",
+            missionId: sandbox.context.missionId,
+            taskId: task.id,
+          })
+          .pipe(Effect.flip),
+      );
+
+      // A parked worker is alive: retrying it would spawn a second harness. The
+      // refusal has to name the attempt and the action that actually helps.
+      expect(error.code).toBe("invalid_input");
+      expect(error.message).toContain('task "a" has a live worker');
+      expect(error.message).toContain("attempt #1");
+      expect(error.message).toContain("parked");
+      expect(error.message).toContain("message_worker");
+      expect(taskByKey(sandbox, "a").status).toBe("parked");
+      expect(attemptsFor(sandbox, task.id)).toHaveLength(1);
+      expect(sandbox.calls.started).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("manage_task retry refuses a completed task and names its status", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-retry-completed-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        }),
+      );
+      await writeAndComplete(sandbox, {
+        fileName: "alpha.ts",
+        key: "a",
+        summary: "Alpha done",
+      });
+      expect(taskByKey(sandbox, "a").status).toBe("completed");
+
+      const error = await run(
+        sandbox.scheduler
+          .handleManageTask({
+            action: "retry",
+            missionId: sandbox.context.missionId,
+            taskId: taskByKey(sandbox, "a").id,
+          })
+          .pipe(Effect.flip),
+      );
+
+      // Re-opening a merged slice would re-launch work whose branch is already
+      // on the Mission branch: the refusal must say which status blocked it.
+      expect(error.code).toBe("invalid_input");
+      expect(error.message).toContain('task "a" is "completed"');
+      expect(taskByKey(sandbox, "a").status).toBe("completed");
+      expect(attemptsFor(sandbox, taskByKey(sandbox, "a").id)).toHaveLength(1);
     } finally {
       sandbox.dispose();
     }

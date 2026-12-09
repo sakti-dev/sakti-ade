@@ -11,7 +11,7 @@ export type Db = NodeSQLiteDatabase;
 /** SQL string literal with single quotes doubled for seed statements. */
 const sqlLiteral = (value: string): string => `'${value.replaceAll("'", "''")}'`;
 
-interface Migration {
+export interface Migration {
   readonly id: number;
   readonly name: string;
   readonly statements: readonly string[];
@@ -24,7 +24,8 @@ interface Migration {
   readonly disableForeignKeys?: boolean;
 }
 
-const MIGRATIONS: readonly Migration[] = [
+/** Every migration in apply order; exported so tests can replay one by id. */
+export const MIGRATIONS: readonly Migration[] = [
   {
     id: 1,
     name: "initial-history-schema",
@@ -627,6 +628,31 @@ const MIGRATIONS: readonly Migration[] = [
     // Existing attempts default to `0`, so the first sweep re-checks them.
     statements: [
       "ALTER TABLE orchestration_attempts ADD COLUMN worktree_released INTEGER NOT NULL DEFAULT 0",
+    ],
+  },
+  {
+    id: 21,
+    name: "orchestration-parked-in-live-index",
+    // A parked worker is live: its harness is attached and waiting on a Leader
+    // reply. The migration-19 index ignored `parked`, so a retry could claim a
+    // parked task's slot and leave two harnesses on one slice. The settling
+    // statement runs first for the same reason as migration 19: a real DB can
+    // already carry that bug's duplicate rows, and the index would otherwise
+    // fail to build and leave the server unable to start.
+    statements: [
+      `UPDATE orchestration_attempts
+         SET status = 'failed',
+             ended_at = CURRENT_TIMESTAMP,
+             last_error = 'settled by migration: duplicate live attempt (parked included)',
+             failed_stage = 'execution'
+       WHERE status IN ('starting', 'running', 'parked')
+         AND rowid NOT IN (
+           SELECT MAX(rowid) FROM orchestration_attempts
+            WHERE status IN ('starting', 'running', 'parked') GROUP BY task_id
+         )`,
+      "DROP INDEX IF EXISTS orchestration_attempts_one_live_idx",
+      `CREATE UNIQUE INDEX IF NOT EXISTS orchestration_attempts_one_live_idx
+         ON orchestration_attempts(task_id) WHERE status IN ('starting', 'running', 'parked')`,
     ],
   },
 ];
