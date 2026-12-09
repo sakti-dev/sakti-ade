@@ -50,7 +50,7 @@ import type {
   TaskSpecInput,
 } from "./dag-graph.ts";
 import { detectOverlappingOwnedPaths, validateDagGraph } from "./dag-graph.ts";
-import { LifecycleConflictError } from "./lifecycle-transition.ts";
+import { LifecycleConflictError, newRuntimeEpoch } from "./lifecycle-transition.ts";
 import {
   contractFilesOf,
   SCHEDULABLE_RUN_STATUSES,
@@ -1111,7 +1111,7 @@ export interface DagScheduler {
    * `failed` task is reset to `ready` and the scheduler runs again.
    */
   readonly resumeRun: (missionWorkspaceId: string) => Effect.Effect<void>;
-  readonly recoverActiveRunsOnStartup: () => Effect.Effect<void>;
+  readonly recoverActiveRunsOnStartup: (epoch?: string) => Effect.Effect<void>;
   /** Feeds one normalized ACP tool event of a live worker into the watchdog. */
   readonly handleWatchdogToolEvent: (
     workerWorkspaceId: string,
@@ -1985,8 +1985,18 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
    * surviving attempt is re-recorded as an `unverifiable` execution failure, its
    * snapshot is re-emitted, and any newly `ready` task is scheduled again.
    */
-  const recoverActiveRunsOnStartup = (): Effect.Effect<void> => {
+  const recoverActiveRunsOnStartup = (
+    runtimeEpoch: string = newRuntimeEpoch(),
+  ): Effect.Effect<void> => {
     return Effect.gen(function* recoverActiveRunsOnStartup() {
+      /**
+       * Fences this boot: any attempt stamped with another epoch was started by
+       * a process that no longer exists, so its harness cannot be alive.
+       * Stamping first means the fence holds even if a launch races this pass,
+       * and it is what makes "started by a previous process" checkable instead
+       * of assumed.
+       */
+      store.stampRuntimeEpoch(runtimeEpoch);
       const runs = db
         .select()
         .from(orchestrationRuns)
@@ -2003,22 +2013,57 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         if (taskIds.length === 0) {
           continue;
         }
+        // `parked` joins the live slots: a parked worker's harness cannot
+        // survive a restart either, so its task must be re-armed for a retry.
         const liveAttempts = db
           .select()
           .from(orchestrationAttempts)
           .where(
             and(
               inArray(orchestrationAttempts.taskId, taskIds),
-              inArray(orchestrationAttempts.status, [...SLOT_HOLDING_ATTEMPT_STATUSES]),
+              inArray(orchestrationAttempts.status, [
+                ...SLOT_HOLDING_ATTEMPT_STATUSES,
+                "parked",
+              ]),
             ),
           )
           .all();
         for (const attempt of liveAttempts) {
           workerWorkspaces.add(attempt.workerWorkspaceId);
+          if (attempt.status === "parked") {
+            const parked = store.recordAttemptFailure({
+              attemptId: attempt.id,
+              failedStage: "execution",
+              lastError: "server restarted while this worker was parked",
+            });
+            // Same write `retryTask` performs, without its live-attempt guard:
+            // the attempt settled on the line above, so nothing can refuse it.
+            db.update(orchestrationTasks)
+              .set({ failureCount: 0, status: "ready", updatedAt: nowIso() })
+              .where(eq(orchestrationTasks.id, parked.task.id))
+              .run();
+            store.recordMessage({
+              attemptId: attempt.id,
+              body: `task \`${parked.task.key}\` re-armed: server restarted while this worker was parked — resume the run to launch a fresh worker`,
+              generation: run.consumerGeneration,
+              kind: "progress",
+              runId: run.id,
+              sender: "leader",
+              taskId: parked.task.id,
+            });
+            console.log("[dag-scheduler] startup.parked_revived", {
+              missionWorkspaceId: run.missionWorkspaceId,
+              taskKey: parked.task.key,
+            });
+            continue;
+          }
           const outcome = store.recordAttemptFailure({
             attemptId: attempt.id,
             failedStage: "execution",
-            lastError: "server restarted while this worker was running",
+            lastError:
+              attempt.runtimeEpoch === runtimeEpoch
+                ? "settled: live attempt carried the current epoch at boot"
+                : "server restarted while this worker was running",
           });
           db.update(orchestrationAttempts)
             .set({ liveness: "unverifiable" })

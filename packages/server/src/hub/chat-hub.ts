@@ -179,6 +179,7 @@ import {
   createSettingsSurface,
   resolveInitialWorkspaceHarness,
 } from "./settings-surface.ts";
+import { createCompletionGate } from "./startup-gate.ts";
 
 export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
   "ChatHubError",
@@ -6483,14 +6484,18 @@ export class ChatHub extends Context.Service<
             );
           });
 
+        // Startup recovery settles the attempts a crash left behind. A resume
+        // that ran concurrently would read the run before that repair and reset
+        // tasks recovery is about to touch, so the handler waits on this gate.
+        const recoveryGate = createCompletionGate();
+
         const handleCommand = (
           command: ClientCommand
         ): Effect.Effect<
           void,
           never,
           ChildProcessSpawner.ChildProcessSpawner
-        > => {
-          switch (command.type) {
+        > => {          switch (command.type) {
             case "chat.send": {
               return startUserTurn(command.workspaceId, command.text);
             }
@@ -6637,6 +6642,9 @@ export class ChatHub extends Context.Service<
                   { concurrency: "unbounded", discard: true }
                 );
                 for (const missionId of missions) {
+                  // Startup recovery settles the attempts a crash left behind;
+                  // resuming before it finishes would race those repairs.
+                  yield* Effect.promise(() => recoveryGate.wait());
                   yield* scheduler.resumeRun(missionId);
                 }
                 yield* emitInterruptedSummary();
@@ -6936,7 +6944,22 @@ export class ChatHub extends Context.Service<
         yield* Effect.forkIn(hubScope)(emitInterruptedSummary());
         // Phase 2 restart recovery: reconcile worker attempts a crash left
         // `running`, re-emit their DAG snapshots, and resume ready scheduling.
-        yield* Effect.forkIn(hubScope)(scheduler.recoverActiveRunsOnStartup());
+        // `recoveryGate` opens once this finishes, so a resume that arrives
+        // mid-recovery waits instead of racing the repairs.
+        yield* Effect.forkIn(hubScope)(
+          Effect.gen(function* runStartupRecovery() {
+            yield* Effect.catchCause(
+              scheduler.recoverActiveRunsOnStartup(),
+              (cause) =>
+                Effect.sync(() => {
+                  console.log("[chat-hub] startup-recovery.failed", {
+                    cause: String(cause),
+                  });
+                })
+            );
+            recoveryGate.open();
+          })
+        );
         // Silence is the only watchdog trigger without an ACP event, so one
         // clean interval sweeps every live worker attempt; forking on the hub
         // scope stops the timer with the server.

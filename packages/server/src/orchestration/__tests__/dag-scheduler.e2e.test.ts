@@ -1162,6 +1162,82 @@ describe("DagScheduler turn-stop circuit breaker", () => {
   });
 });
 
+describe("DagScheduler epoch-fenced startup recovery", () => {
+  it("revives a parked attempt on restart and re-arms its task for a retry", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-startup-parked-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        }),
+      );
+      expect(sandbox.calls.started).toHaveLength(1);
+
+      // The worker parks on a question; its harness cannot survive the restart
+      // that follows, so the attempt must settle and the task must come back.
+      await run(
+        sandbox.scheduler.handleMessageLeader({
+          kind: "question",
+          message: "Should alpha export a factory or a constant?",
+          workerWorkspaceId: workerWorkspaceIdOf(sandbox, "a"),
+        }),
+      );
+      expect(taskByKey(sandbox, "a").status).toBe("parked");
+
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup());
+
+      const parkedAttempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      expect(parkedAttempt?.status).not.toBe("parked");
+      expect(parkedAttempt?.lastError).toContain("server restarted while this worker was parked");
+      expect(taskByKey(sandbox, "a").status).toBe("ready");
+      expect(taskByKey(sandbox, "a").failureCount).toBe(0);
+      expect(progressBodies(sandbox).some((body) => body.includes("re-armed"))).toBe(true);
+
+      // Recovery never respawns on its own; the human resume launches the
+      // fresh worker for the re-armed task.
+      expect(sandbox.calls.started).toHaveLength(1);
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("settles a live attempt that somehow carries the boot epoch it just stamped", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-startup-same-epoch-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        }),
+      );
+      const attempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      // A live attempt wearing the epoch this boot is about to stamp cannot be
+      // explained by a previous process, so it is settled with its own reason.
+      sandbox.opened.sqlite
+        .prepare("UPDATE orchestration_attempts SET runtime_epoch = ? WHERE id = ?")
+        .run("epoch-under-test", attempt?.id ?? "");
+
+      await run(sandbox.preparing.recoverActiveRunsOnStartup("epoch-under-test"));
+      await sandbox.waitIdle();
+
+      expect(sandbox.store.currentRuntimeEpoch()).toBe("epoch-under-test");
+      const settledAttempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(-1);
+      expect(settledAttempt?.lastError).toBe(
+        "settled: live attempt carried the current epoch at boot",
+      );
+      expect(settledAttempt?.liveness).toBe("unverifiable");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+});
+
 describe("DagScheduler retry and resume guards", () => {
   it("manage_task retry refuses a task with a live worker and names the attempt", async () => {
     const sandbox = makeDagSandbox("sakti-dag-retry-live-");
