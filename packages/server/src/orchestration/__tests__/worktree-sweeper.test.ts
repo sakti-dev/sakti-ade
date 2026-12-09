@@ -185,3 +185,112 @@ describe("sweepOrphanedWorktrees", () => {
     expect(fs.existsSync(releasedPath)).toBe(true);
   });
 });
+
+/**
+ * Two attempts can share one worktree by design: a conflict repair reuses its
+ * predecessor's directory. The sweep must then judge the *path*, not whichever
+ * row it happened to read last.
+ */
+describe("sweepOrphanedWorktrees with a shared worktree path", () => {
+  interface SharedFixture {
+    readonly root: string;
+    readonly sharedPath: string;
+  }
+
+  const withSharedPath = (
+    prefix: string,
+    rows: (sharedPath: string) => readonly AttemptWorktreeRow[],
+    body: (fixture: SharedFixture, store: FakeStore, root: string) => void
+  ): void => {
+    const dir = makeTempDir(prefix);
+    const root = makeRepo(dir);
+    const sharedPath = addWorktree(root, "shared-1");
+    const store = fakeStore(rows(sharedPath));
+    body({ root, sharedPath }, store, root);
+  };
+
+  const sweep = (input: {
+    readonly root: string;
+    readonly store: FakeStore;
+  }): ReturnType<typeof sweepOrphanedWorktrees> =>
+    sweepOrphanedWorktrees({
+      projectRoot: input.root,
+      store: input.store,
+      workersRoot: workerWorktreesRoot(input.root),
+    });
+
+  it("keeps the directory while any attempt sharing it is live", () => {
+    withSharedPath(
+      "sakti-worktree-sweep-shared-live-",
+      (sharedPath) => [
+        attemptRow({ id: "a-failed", status: "failed", worktreePath: sharedPath }),
+        attemptRow({ id: "a-running", status: "running", worktreePath: sharedPath }),
+      ],
+      ({ root, sharedPath }, store) => {
+        const outcome = sweep({ root, store });
+
+        expect(outcome.removed).toEqual([]);
+        expect(outcome.kept).toContain(sharedPath);
+        expect(store.released).toEqual([]);
+        expect(fs.existsSync(sharedPath)).toBe(true);
+      }
+    );
+  });
+
+  it("keeps the directory while one attempt is parked", () => {
+    withSharedPath(
+      "sakti-worktree-sweep-shared-parked-",
+      (sharedPath) => [
+        attemptRow({ id: "a-parked", status: "parked", worktreePath: sharedPath }),
+        attemptRow({ id: "a-failed", status: "failed", worktreePath: sharedPath }),
+      ],
+      ({ root, sharedPath }, store) => {
+        expect(sweep({ root, store }).removed).toEqual([]);
+        expect(store.released).toEqual([]);
+        expect(fs.existsSync(sharedPath)).toBe(true);
+      }
+    );
+  });
+
+  it("removes the directory once every attempt on it settled, releasing all rows", () => {
+    withSharedPath(
+      "sakti-worktree-sweep-shared-settled-",
+      (sharedPath) => [
+        attemptRow({ id: "a-failed", status: "failed", worktreePath: sharedPath }),
+        attemptRow({
+          id: "a-completed",
+          status: "completed",
+          worktreePath: sharedPath,
+        }),
+      ],
+      ({ root, sharedPath }, store) => {
+        const outcome = sweep({ root, store });
+
+        expect(outcome.removed).toEqual([sharedPath]);
+        // Every row on the path is marked: otherwise the still-unreleased row
+        // would make the sweeper re-check a directory that is already gone.
+        expect(new Set(store.released)).toStrictEqual(
+          new Set(["a-failed", "a-completed"])
+        );
+        expect(fs.existsSync(sharedPath)).toBe(false);
+      }
+    );
+  });
+
+  it("decides the same way whatever order the rows arrive in", () => {
+    withSharedPath(
+      "sakti-worktree-sweep-shared-order-",
+      (sharedPath) => [
+        attemptRow({ id: "a-running", status: "running", worktreePath: sharedPath }),
+        attemptRow({ id: "a-failed", status: "failed", worktreePath: sharedPath }),
+      ],
+      ({ root, sharedPath }, store) => {
+        // The reverse of the fixture above: a last-row-wins map would now see
+        // the settled row and delete a directory a live worker is using.
+        expect(sweep({ root, store }).removed).toEqual([]);
+        expect(store.released).toEqual([]);
+        expect(fs.existsSync(sharedPath)).toBe(true);
+      }
+    );
+  });
+});

@@ -114,17 +114,24 @@ const removeDirectory = (input: {
  */
 export const sweepOrphanedWorktrees = (input: SweepInput): SweepOutcome => {
   const nowMs = (input.now ?? Date.now)();
-  const attempts = input.store.listAttemptWorktrees();
-  const attemptByPath = new Map(
-    attempts.map((attempt) => [path.resolve(attempt.worktreePath), attempt])
-  );
+  // Group by resolved path, not "last row wins": a conflict repair deliberately
+  // reuses its predecessor's worktree, so one directory can carry a settled row
+  // and a live one. Judging one arbitrary row would delete a directory a worker
+  // is writing into.
+  const attemptsByPath = new Map<string, AttemptWorktreeRow[]>();
+  for (const attempt of input.store.listAttemptWorktrees()) {
+    const key = path.resolve(attempt.worktreePath);
+    const rows = attemptsByPath.get(key) ?? [];
+    rows.push(attempt);
+    attemptsByPath.set(key, rows);
+  }
   const registeredPaths = new Set(worktreePathsOnDisk(input.projectRoot));
   const removed: string[] = [];
   const kept: string[] = [];
 
   const sweep = (
     worktreePath: string,
-    attempt: AttemptWorktreeRow | null
+    attempts: readonly AttemptWorktreeRow[]
   ): void => {
     const removal = removeDirectory({
       projectRoot: input.projectRoot,
@@ -133,36 +140,43 @@ export const sweepOrphanedWorktrees = (input: SweepInput): SweepOutcome => {
     });
     if (!removal.ok) {
       console.log("[worktree-sweeper] remove.failed", {
-        attemptId: attempt?.id ?? null,
+        attemptIds: attempts.map((attempt) => attempt.id),
         message: removal.message ?? null,
         worktreePath,
       });
       kept.push(worktreePath);
       return;
     }
-    if (attempt !== null) {
+    // Every row on the path is marked released, so no still-open row keeps the
+    // guard re-checking a directory that no longer exists.
+    for (const attempt of attempts) {
       input.store.markAttemptWorktreeReleased(attempt.id);
     }
     removed.push(worktreePath);
   };
 
   for (const worktreePath of registeredPaths) {
-    const attempt = attemptByPath.get(worktreePath);
+    const attempts = attemptsByPath.get(worktreePath);
     // Not ours: the project root, the Mission worktree, another checkout.
-    if (attempt === undefined || attempt.worktreeReleased === 1) {
+    if (attempts === undefined) {
       continue;
     }
-    if (!SETTLED_ATTEMPT_STATUSES.has(attempt.status)) {
+    // A path is removable only when *every* attempt sharing it settled and at
+    // least one of them was never released.
+    if (attempts.some((attempt) => !SETTLED_ATTEMPT_STATUSES.has(attempt.status))) {
       kept.push(worktreePath);
       continue;
     }
-    sweep(worktreePath, attempt);
+    if (attempts.every((attempt) => attempt.worktreeReleased === 1)) {
+      continue;
+    }
+    sweep(worktreePath, attempts);
   }
 
   for (const worktreePath of workerDirectoriesOnDisk(input.workersRoot)) {
     // Attempt rows are swept above, and a path git does not list is not a
     // worktree git can remove — an attempt's directory is handled once.
-    if (attemptByPath.has(worktreePath)) {
+    if (attemptsByPath.has(worktreePath)) {
       continue;
     }
     let ageMs: number;
@@ -176,7 +190,7 @@ export const sweepOrphanedWorktrees = (input: SweepInput): SweepOutcome => {
       kept.push(worktreePath);
       continue;
     }
-    sweep(worktreePath, null);
+    sweep(worktreePath, []);
   }
 
   return { kept, removed };

@@ -857,6 +857,7 @@ export class OrchestrationStore {
         worktreeReleased: orchestrationAttempts.worktreeReleased,
       })
       .from(orchestrationAttempts)
+      .orderBy(asc(orchestrationAttempts.attemptNumber))
       .all();
   }
 
