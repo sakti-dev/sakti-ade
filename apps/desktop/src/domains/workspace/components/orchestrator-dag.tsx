@@ -75,7 +75,8 @@ const EDGE_STYLE_BY_STATE: Record<
 };
 
 const isAlertNode = (node: OrchestratorNodeDto): boolean =>
-  node.lastAlert !== undefined || node.health === "struggling" || node.health === "asking";
+  node.status !== "interrupted" &&
+  (node.lastAlert !== undefined || node.health === "struggling" || node.health === "asking");
 
 const attemptLabel = (node: OrchestratorNodeDto): string | null =>
   node.attemptNumber !== undefined && node.attemptNumber > 1 ? `#${node.attemptNumber}` : null;
@@ -136,6 +137,12 @@ const statusBadge = (
       return {
         className: "border-warning/40 bg-warning/15 text-warning",
         label: "Parked",
+      };
+    }
+    case "interrupted": {
+      return {
+        className: "border-warning/50 bg-warning/15 text-warning",
+        label: "Interrupted",
       };
     }
     case "failed": {
@@ -327,6 +334,9 @@ export const OrchestratorDag = () => {
   const hasFailedNodes = createMemo(
     () => (snapshot()?.nodes ?? []).some((n) => n.status === "failed"),
   );
+  const hasInterruptedNodes = createMemo(
+    () => (snapshot()?.nodes ?? []).some((n) => n.status === "interrupted"),
+  );
 
   let graphRef: HTMLDivElement | undefined;
   const [measured, setMeasured] = createSignal<MeasuredGeometry | null>(null);
@@ -435,6 +445,16 @@ export const OrchestratorDag = () => {
                   type="button"
                 >
                   Retry failed
+                </button>
+              </Show>
+              <Show when={hasInterruptedNodes()}>
+                <button
+                  class="border-warning/50 bg-warning/15 text-warning hover:bg-warning/25 inline-flex cursor-pointer items-center rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors"
+                  data-testid="dag-resume-all"
+                  onClick={() => resumeMission(graph().workspaceId)}
+                  type="button"
+                >
+                  Resume All
                 </button>
               </Show>
             </div>

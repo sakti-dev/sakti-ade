@@ -47,6 +47,7 @@ const EDGE_STATE_BY_TARGET: Record<OrchestratorNodeStatus, OrchestratorEdgeState
   active: "active",
   done: "done",
   failed: "active-amber",
+  interrupted: "active-amber",
   parked: "active-amber",
   waiting: "waiting",
 };

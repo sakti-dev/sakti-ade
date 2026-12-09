@@ -329,6 +329,38 @@ describe(OrchestratorDag, () => {
     expect(container.querySelectorAll('[data-testid^="dag-node-todos"]')).toHaveLength(0);
   });
 
+  it("shows an Interrupted badge and resumes the preserved run with Resume All", async () => {
+    vi.mocked(resumeMission).mockClear();
+    setMissionOrchestrationSnapshot({
+      edges: [],
+      mode: "dag",
+      nodes: [
+        {
+          branch: "sakti/timeline-divider",
+          detail: "Slice",
+          id: "worker-1",
+          missionStep: "build",
+          role: "worker",
+          status: "interrupted",
+          subtitle: "attempt 1 · interrupted",
+          title: "Build · DB",
+        },
+      ],
+      phase: "workers",
+      workspaceId: missionId,
+    });
+    flush();
+
+    render(() => <OrchestratorDag />);
+
+    const badge = screen.getByTestId("dag-node-status-worker-1");
+    expect(badge.textContent).toBe("Interrupted");
+    expect(badge.className).toContain("text-warning");
+    expect(screen.queryByTestId("dag-retry-failed")).toBeNull();
+    await fireEvent.click(screen.getByTestId("dag-resume-all"));
+    expect(resumeMission).toHaveBeenCalledWith(missionId);
+  });
+
   it("offers Retry failed only for a wedged run and revives it on click", async () => {
     // Healthy run: no failed node, so the retry affordance stays hidden.
     seedTodoSlices();

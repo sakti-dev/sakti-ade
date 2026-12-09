@@ -3802,6 +3802,18 @@ describe("DagScheduler recovery honesty", () => {
       const before = newestAttempt(sandbox, "a");
       await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-resume"));
       expect(sandbox.snapshot()?.run.status).toBe("interrupted");
+      const interruptedProjection = buildDbOrchestrationSnapshot(
+        sandbox.snapshot() as OrchestrationRunSnapshot,
+        missionSnapshotInput(sandbox, "build")
+      );
+      expect(
+        interruptedProjection.nodes.find((node) => node.id === before.taskId)
+          ?.status
+      ).toBe("interrupted");
+      expect(
+        interruptedProjection.nodes.find((node) => node.id === before.taskId)
+          ?.subtitle
+      ).toContain("interrupted");
 
       await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
       await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));

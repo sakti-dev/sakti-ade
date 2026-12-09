@@ -387,6 +387,7 @@ const EDGE_STATE_FOR_TARGET: Record<
   active: "active",
   done: "done",
   failed: "active-amber",
+  interrupted: "active-amber",
   parked: "active-amber",
   waiting: "waiting",
 };
@@ -405,7 +406,7 @@ const PHASE_TO_GRAPH_PHASE: Record<
 
 const attemptSubtitle = (input: {
   readonly attemptNumber: number | undefined;
-  readonly status: OrchestrationTaskStatus;
+  readonly status: OrchestrationTaskStatus | "interrupted";
 }): string => {
   const attempt =
     input.attemptNumber === undefined
@@ -421,6 +422,9 @@ const attemptSubtitle = (input: {
     }
     case "integrating": {
       return `${attempt} · merging`;
+    }
+    case "interrupted": {
+      return `${attempt} · interrupted`;
     }
     default: {
       return attempt;
@@ -528,6 +532,10 @@ export const buildDbOrchestrationSnapshot = (
     const attempt = latestAttempt.get(task.id);
     const alert = alerts.get(task.id);
     const todos = todosOfTask(task);
+    const nodeStatus: OrchestratorNodeStatus =
+      attempt?.status === "interrupted"
+        ? "interrupted"
+        : TASK_NODE_STATUS[task.status];
     const health: OrchestratorNodeHealth =
       task.status === "parked"
         ? "asking"
@@ -546,10 +554,10 @@ export const buildDbOrchestrationSnapshot = (
       ...(alert === undefined ? {} : { lastAlert: alert }),
       missionStep: task.role === VERIFY_ROLE ? "verify" : "build",
       role: TASK_NODE_ROLE[task.role],
-      status: TASK_NODE_STATUS[task.status],
+      status: nodeStatus,
       subtitle: attemptSubtitle({
         attemptNumber: attempt?.attemptNumber,
-        status: task.status,
+        status: nodeStatus === "interrupted" ? "interrupted" : task.status,
       }),
       title: task.title,
       ...(todos.length === 0 ? {} : { todos }),
@@ -561,7 +569,13 @@ export const buildDbOrchestrationSnapshot = (
 
   const statusById = new Map(
     snapshot.tasks.map(
-      (task) => [task.id, TASK_NODE_STATUS[task.status]] as const
+      (task) =>
+        [
+          task.id,
+          latestAttempt.get(task.id)?.status === "interrupted"
+            ? "interrupted"
+            : TASK_NODE_STATUS[task.status],
+        ] as const
     )
   );
   const edges: OrchestratorEdgeDto[] = [];

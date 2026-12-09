@@ -569,7 +569,8 @@ export type OrchestratorNodeStatus =
   | "active"
   | "done"
   | "failed"
-  | "parked";
+  | "parked"
+  | "interrupted";
 export type OrchestratorNodeHealth = "healthy" | "asking" | "struggling";
 export type OrchestratorEdgeState =
   | "waiting"
