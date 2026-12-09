@@ -112,6 +112,7 @@ import type {
   DagSchedulerCallbacks,
 } from "../orchestration/dag-scheduler.ts";
 import { LeaderWakeQueue } from "../orchestration/leader-wake-queue.ts";
+import { WorkerPromptQueue } from "./worker-prompt-queue.ts";
 import { OrchestrationStore } from "../orchestration/orchestration-store.ts";
 import type {
   ReceiptKeyInput,
@@ -1358,6 +1359,10 @@ export class ChatHub extends Context.Service<
         // Leader wake briefs that arrived while the Leader already had an
         // active turn: delivered when the turn ends instead of being dropped.
         const leaderWakeQueue = new LeaderWakeQueue();
+        // Worker prompts that arrive while their workspace already has an
+        // active turn: delivered when that turn ends instead of dropped (a
+        // dropped prompt wedged the attempt in `starting` forever).
+        const workerPromptQueue = new WorkerPromptQueue();
         // Like Orca's staged `pendingProviderSwitch`: a Profile update or
         // activation while a turn streams waits until the turn goes idle.
         const pendingProfileSync = new Set<string>();
@@ -3306,12 +3311,20 @@ export class ChatHub extends Context.Service<
             // timer (a follow-up turn, steering, or permission request
             // cancels it again).
             yield* scheduleIdleEviction(workspaceId);
+            // A queued worker prompt continues the conversation in a fresh
+            // turn: this settle is not a missing report, so the turn-stop
+            // heuristic must not fail the attempt over it.
+            const queuedWorkerPrompt =
+              dagScheduler?.isWorkerWorkspace(workspaceId) === true
+                ? workerPromptQueue.dequeue(workspaceId)
+                : null;
             // Phase 2 turn-stop heuristic: a worker turn that settled without
             // `complete_task` or `message_leader` never reported, so the
             // scheduler retries it or trips the circuit breaker. A completed,
-            // parked, or cancelled attempt — or a cancel that an immediate
-            // steer caused — makes this a no-op.
+            // parked, or cancelled attempt, a cancel that an immediate steer
+            // caused, or a delivered queued prompt makes this a no-op.
             if (
+              queuedWorkerPrompt === null &&
               dagScheduler?.isWorkerWorkspace(workspaceId) === true &&
               !steerCancels.delete(workspaceId)
             ) {
@@ -3320,6 +3333,12 @@ export class ChatHub extends Context.Service<
                 status === "completed"
                   ? undefined
                   : `worker turn ended with status "${status}"`
+              );
+            }
+            if (queuedWorkerPrompt !== null) {
+              console.log("[chat-hub] worker.prompt.delivered", { workspaceId });
+              yield* Effect.forkIn(hubScope)(
+                startTurn(workspaceId, queuedWorkerPrompt)
               );
             }
             // A `full_access` -> restricted downgrade waited for this turn to
@@ -3934,6 +3953,26 @@ export class ChatHub extends Context.Service<
             // A new turn pins the workspace: stop any pending idle eviction.
             yield* cancelIdleEviction(workspaceId);
             if (activeTurns.has(workspaceId)) {
+              // A worker prompt that arrives mid-turn is queued and delivered
+              // when the active turn ends; dropping it wedged the attempt in
+              // `starting` forever because no later turn ever picked it up.
+              if (dagScheduler?.isWorkerWorkspace(workspaceId) === true) {
+                const queued = workerPromptQueue.enqueue(workspaceId, text);
+                console.log("[chat-hub] turn.queued", {
+                  workspaceId,
+                  dropped: queued.dropped,
+                  queued: queued.size,
+                });
+                if (queued.dropped > 0) {
+                  yield* broadcast({
+                    type: "server.error",
+                    workspaceId,
+                    message:
+                      "worker prompt queue overflowed; the oldest prompt was dropped",
+                  });
+                }
+                return;
+              }
               // Internal wakes (leader wake packets, worker prompts) land here
               // when their workspace is mid-turn: without this line the drop
               // is invisible in server.log.
@@ -3957,6 +3996,11 @@ export class ChatHub extends Context.Service<
               turnId: created.turnId,
               seq: created.turnSeq,
             });
+            if (dagScheduler?.isWorkerWorkspace(workspaceId) === true) {
+              // A real turn exists for this worker now: its claimed attempt is
+              // dispatched (a queued prompt only marks when it is delivered).
+              dagScheduler.markWorkerDispatched(workspaceId);
+            }
             activeTurns.set(workspaceId, {
               turnId: created.turnId,
               transcript: "",
@@ -4494,6 +4538,8 @@ export class ChatHub extends Context.Service<
           workerWorkspaceId: string
         ): Effect.Effect<void> =>
           Effect.gen(function* releaseWorkerWorkspace() {
+            // A released worker never continues: its queued prompts are stale.
+            workerPromptQueue.clear(workerWorkspaceId);
             yield* scriptRunner.killWorkspace(workerWorkspaceId);
             yield* terminalManager.killWorkspace(workerWorkspaceId);
             yield* recycleConnection(workerWorkspaceId);
@@ -4536,7 +4582,11 @@ export class ChatHub extends Context.Service<
                 permissionModeFor(missionWorkspaceId)
               );
               yield* hydrateWorkspaceState(workerWorkspaceId);
+              // `activeTurns` decides whether startTurn dispatches now or
+              // queues the prompt behind the running turn.
+              const active = activeTurns.has(workerWorkspaceId);
               yield* startMissionTurn(workerWorkspaceId, prompt);
+              return active ? ("queued" as const) : ("sent" as const);
             }),
           steerWorkerTurn: (workerWorkspaceId, message) =>
             Effect.gen(function* steerWorkerTurn() {

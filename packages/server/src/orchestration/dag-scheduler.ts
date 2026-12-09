@@ -177,12 +177,16 @@ export interface DagSchedulerCallbacks {
   readonly requestVerify: (missionWorkspaceId: string) => Effect.Effect<void>;
   /** Runs the project's setup command (e.g. `bun install`) in a fresh Worker worktree. */
   readonly setupWorktree: (worktreePath: string) => Effect.Effect<WorktreeSetupResult>;
-  /** Starts (or restarts) one worker ACP turn in its worktree. */
+  /**
+   * Starts (or restarts) one worker ACP turn in its worktree. "queued" means
+   * the prompt waits behind an active turn and is delivered at its end, so the
+   * attempt must not read as dispatched yet.
+   */
   readonly startWorkerTurn: (
     workerWorkspaceId: string,
     prompt: string,
     missionWorkspaceId: string,
-  ) => Effect.Effect<void>;
+  ) => Effect.Effect<"queued" | "sent">;
   /** Delivers a Leader `steer` into the running worker turn. */
   readonly steerWorkerTurn: (workerWorkspaceId: string, message: string) => Effect.Effect<void>;
   /** Wakes the Mission (Leader) session with a question or failure packet. */
@@ -1007,6 +1011,12 @@ export const workerWorkspaceIdFor = (
 export interface DagScheduler {
   /** True when `workspaceId` is a worker workspace this scheduler drives. */
   readonly isWorkerWorkspace: (workspaceId: string) => boolean;
+  /**
+   * Marks the workspace's claimed attempt `running` at the moment a real turn
+   * starts for it. The hub calls this from `startTurn`, so a queued prompt only
+   * counts as dispatched once it is actually delivered.
+   */
+  readonly markWorkerDispatched: (workerWorkspaceId: string) => boolean;
   /** Newest run of a Mission (any status), for the Orchestrator projection. */
   readonly snapshotForMission: (missionWorkspaceId: string) => OrchestrationRunSnapshot | null;
   readonly startDagRun: (
@@ -1082,6 +1092,28 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   const workerWorkspaces = new Set<string>();
   /** True when `workspaceId` is a worker workspace this scheduler drives. */
   const isWorkerWorkspace = (workspaceId: string): boolean => workerWorkspaces.has(workspaceId);
+  /** workerWorkspaceId -> the claimed attempt waiting for its first real turn. */
+  const dispatchAttempts = new Map<string, string>();
+  /**
+   * Called by the hub when `startTurn` actually creates a turn for a worker
+   * workspace. A queued prompt keeps its attempt `starting` until this fires,
+   * so "running" means "a harness turn exists", not "a prompt was accepted".
+   */
+  const markWorkerDispatched = (workerWorkspaceId: string): boolean => {
+    const attemptId = dispatchAttempts.get(workerWorkspaceId);
+    if (attemptId === undefined) {
+      return false;
+    }
+    dispatchAttempts.delete(workerWorkspaceId);
+    const changed = store.markAttemptDispatched(attemptId);
+    if (!changed) {
+      console.log("[dag-scheduler] launch.dispatch.stale", {
+        attemptId,
+        workerWorkspaceId,
+      });
+    }
+    return changed;
+  };
   /** Tasks whose claimed attempt has a preparation fiber in flight. */
   const launchInFlight = new Set<string>();
   /** One scheduling pass per run, so two callers never claim the same task. */
@@ -2023,6 +2055,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           taskId: task.id,
         });
       }
+      dispatchAttempts.set(workerWorkspaceId, claim.attempt.id);
       store.recordMessage({
         attemptId: claim.attempt.id,
         body: `claimed attempt ${claim.attempt.attemptNumber} on ${plan.branch}`,
@@ -2058,6 +2091,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     readonly workerWorkspaceId: string;
   }): Effect.Effect<void> =>
     Effect.gen(function* settleFailed() {
+      dispatchAttempts.delete(input.workerWorkspaceId);
       clearWatchdogAttempt(input.workerWorkspaceId);
       const outcome = settleAttemptFailureOrConflict(
         {
@@ -2166,7 +2200,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
           taskId: task.id,
         });
       }
-      yield* callbacks.startWorkerTurn(
+      const delivery = yield* callbacks.startWorkerTurn(
         claimed.workerWorkspaceId,
         buildWorkerPrompt({
           attemptNumber: attempt.attemptNumber,
@@ -2194,13 +2228,10 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         task,
         workerWorkspaceId: claimed.workerWorkspaceId,
       });
-      if (!store.markAttemptDispatched(attempt.id)) {
-        // The attempt settled while its worktree was prepared (a cancel or an
-        // interrupt): the dispatch is a logged no-op, never a resurrection.
-        console.log("[dag-scheduler] launch.dispatch.stale", {
-          attemptId: attempt.id,
-          taskId: task.id,
-        });
+      // A queued prompt must not make the attempt read as `running`: it is
+      // marked when the hub's `startTurn` delivers it (`markWorkerDispatched`).
+      if (delivery === "sent") {
+        markWorkerDispatched(claimed.workerWorkspaceId);
       }
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
     }).pipe(
@@ -2968,6 +2999,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     handleWatchdogToolEvent,
     handleWorkerTurnEndedWithoutCompletion,
     isWorkerWorkspace,
+    markWorkerDispatched,
     recoverActiveRunsOnStartup,
     scheduleReadyTasks,
     snapshotForMission,

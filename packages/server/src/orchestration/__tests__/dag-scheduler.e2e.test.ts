@@ -238,6 +238,7 @@ const makeDagSandbox = (
           Effect.sync(() => {
             calls.started.push({ missionWorkspaceId, prompt, workerWorkspaceId });
             calls.order.push(`start:${workerWorkspaceId}`);
+            return "sent" as const;
           })),
       steerWorkerTurn: (workerWorkspaceId, message) =>
         Effect.sync(() => {
@@ -757,7 +758,7 @@ describe("DagScheduler claim-then-fork launches", () => {
     });
     const sandbox = makeDagSandbox("sakti-dag-launch-fail-", SUCCESS_SETUP, {
       startWorkerTurn: () =>
-        Effect.sync(() => {
+        Effect.sync((): "queued" | "sent" => {
           throw new Error("harness exploded");
         }),
     });
@@ -828,6 +829,7 @@ describe("DagScheduler launch progress and watchdog timing", () => {
       startWorkerTurn: (workerWorkspaceId) =>
         Effect.sync(() => {
           events.push(`start:${workerWorkspaceId}`);
+          return "sent" as const;
         }),
       watchdog: makeRecordingWatchdog(events),
     });
@@ -860,7 +862,7 @@ describe("DagScheduler launch progress and watchdog timing", () => {
     const events: string[] = [];
     const sandbox = makeDagSandbox("sakti-dag-watchdog-no-dispatch-", SUCCESS_SETUP, {
       startWorkerTurn: () =>
-        Effect.sync(() => {
+        Effect.sync((): "queued" | "sent" => {
           throw new Error("harness exploded");
         }),
       watchdog: makeRecordingWatchdog(events),
