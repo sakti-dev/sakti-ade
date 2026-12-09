@@ -12,6 +12,7 @@ import type { ProjectWithWorkspacesDto, ServerEvent, WorkspaceRowDto } from "../
 import { startRuntime } from "../../runtime.ts";
 import type { RuntimeHandle } from "../../runtime.ts";
 import { createMissionWorktree } from "../../worktree/worktree-manager.ts";
+import type { WorktreeSetupResult } from "../../worktree/worktree-setup.ts";
 import { commitMissionContractChanges } from "../branch-integrator.ts";
 import type { TaskEdgeInput, TaskSpecInput } from "../dag-graph.ts";
 import {
@@ -77,18 +78,32 @@ interface DagSandbox {
       workerWorkspaceId: string;
     }[];
     readonly steered: { message: string; workerWorkspaceId: string }[];
+    readonly setups: { worktreePath: string; ok: boolean }[];
+    readonly order: string[];
     readonly wakeLeader: { missionWorkspaceId: string; prompt: string }[];
   };
   readonly snapshot: () => OrchestrationRunSnapshot | null;
   readonly dispose: () => void;
 }
 
+/** The default sandbox setup result: a successful `bun install`. */
+const SUCCESS_SETUP: WorktreeSetupResult = {
+  command: "bun install",
+  exitCode: 0,
+  ok: true,
+  ran: true,
+  tail: [],
+};
+
 /**
  * A real temp git repo + mission worktree, the shared SQLite file, and a
  * `DagScheduler` whose harness callbacks are recorded instead of spawning ACP
  * workers. Everything else (worktree allocation, merges, DB writes) is real.
  */
-const makeDagSandbox = (prefix: string): DagSandbox => {
+const makeDagSandbox = (
+  prefix: string,
+  setupResult: WorktreeSetupResult = SUCCESS_SETUP,
+): DagSandbox => {
   const dir = makeTempDir(prefix);
   const root = makeProjectRepo(dir);
   const created = createMissionWorktree({
@@ -138,6 +153,8 @@ const makeDagSandbox = (prefix: string): DagSandbox => {
     reviews: [],
     started: [],
     steered: [],
+    setups: [],
+    order: [],
     wakeLeader: [],
   };
   const scheduler = createDagScheduler({
@@ -160,9 +177,16 @@ const makeDagSandbox = (prefix: string): DagSandbox => {
         Effect.sync(() => {
           calls.reviews.push(missionWorkspaceId);
         }),
+      setupWorktree: (worktreePath) =>
+        Effect.sync(() => {
+          calls.setups.push({ ok: setupResult.ok, worktreePath });
+          calls.order.push(`setup:${worktreePath}`);
+          return setupResult;
+        }),
       startWorkerTurn: (workerWorkspaceId, prompt, missionWorkspaceId) =>
         Effect.sync(() => {
           calls.started.push({ missionWorkspaceId, prompt, workerWorkspaceId });
+          calls.order.push(`start:${workerWorkspaceId}`);
         }),
       steerWorkerTurn: (workerWorkspaceId, message) =>
         Effect.sync(() => {
@@ -460,6 +484,80 @@ describe("DagScheduler parallel dag run", () => {
       expect(projection.nodes.every((node) => node.health === "healthy")).toBe(true);
       expect(projection.edges).toHaveLength(2);
       expect(projection.edges.every((edge) => edge.state === "done")).toBe(true);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("runs each worker's worktree setup before its turn starts", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-setup-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          edges: DIAMOND_EDGES,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: DIAMOND,
+        }),
+      );
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(sandbox.calls.setups).toHaveLength(2);
+      // Every worker's setup lands before its own turn starts. Spawns run
+      // concurrently, so entries may interleave across workers; per worker,
+      // setup must strictly precede the turn start.
+      for (const attempt of sandbox.snapshot()?.attempts ?? []) {
+        const setupIndex = sandbox.calls.order.indexOf(`setup:${attempt.worktreePath}`);
+        const startIndex = sandbox.calls.order.indexOf(
+          `start:${attempt.workerWorkspaceId}`,
+        );
+        expect(setupIndex).toBeGreaterThanOrEqual(0);
+        expect(startIndex).toBeGreaterThan(setupIndex);
+      }
+      const worktreePaths = new Set(
+        (sandbox.snapshot()?.attempts ?? []).map((attempt) => attempt.worktreePath),
+      );
+      expect(new Set(sandbox.calls.setups.map((call) => call.worktreePath))).toEqual(
+        worktreePaths,
+      );
+      // A successful setup stays silent: no run message is recorded.
+      const messages = sandbox.opened.sqlite
+        .prepare(`SELECT body FROM orchestration_messages WHERE kind = 'progress'`)
+        .all() as { body: string }[];
+      expect(
+        messages.some((message) => message.body.startsWith("worktree setup")),
+      ).toBe(false);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("records a progress message when a worker's worktree setup fails", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-setup-fail-", {
+      command: "bun install",
+      exitCode: 1,
+      ok: false,
+      ran: true,
+      tail: ["error: peer dep missing"],
+    });
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          edges: DIAMOND_EDGES,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: DIAMOND,
+        }),
+      );
+      // A failed setup never blocks the spawn: the worker still starts.
+      expect(sandbox.calls.started).toHaveLength(2);
+      const messages = sandbox.opened.sqlite
+        .prepare(`SELECT body FROM orchestration_messages WHERE kind = 'progress'`)
+        .all() as { body: string }[];
+      const setupFailures = messages.filter((message) =>
+        message.body.startsWith("worktree setup failed"),
+      );
+      expect(setupFailures).toHaveLength(2);
+      expect(setupFailures[0]?.body).toContain("error: peer dep missing");
     } finally {
       sandbox.dispose();
     }

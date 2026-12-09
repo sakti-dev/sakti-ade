@@ -32,6 +32,7 @@ import type {
   TaskTodoItemDto,
 } from "../protocol.ts";
 import { runGit } from "../worktree/git.ts";
+import type { WorktreeSetupResult } from "../worktree/worktree-setup.ts";
 import {
   allocateWorkerWorktree,
   commitMissionSpecFiles,
@@ -165,6 +166,8 @@ export interface DagSchedulerCallbacks {
   readonly releaseWorkerWorkspace: (workerWorkspaceId: string) => Effect.Effect<void>;
   /** Marks the Mission ready for Adversarial Review once the DAG is done. */
   readonly requestVerify: (missionWorkspaceId: string) => Effect.Effect<void>;
+  /** Runs the project's setup command (e.g. `bun install`) in a fresh Worker worktree. */
+  readonly setupWorktree: (worktreePath: string) => Effect.Effect<WorktreeSetupResult>;
   /** Starts (or restarts) one worker ACP turn in its worktree. */
   readonly startWorkerTurn: (
     workerWorkspaceId: string,
@@ -1899,6 +1902,22 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       yield* Effect.promise(() =>
         seedCodedbIndex(context.missionWorktreePath, allocated.worktreePath),
       );
+      // The fresh Worker worktree runs the project's own setup (e.g. `bun
+      // install`) before its turn starts, so no worker burns its first
+      // attempt on missing dependencies. Best-effort: a failed setup never
+      // blocks the spawn, it only surfaces as a progress message.
+      const setup = yield* callbacks.setupWorktree(allocated.worktreePath);
+      if (setup.ran && !setup.ok) {
+        store.recordMessage({
+          attemptId: attempt.id,
+          body: `worktree setup failed (${setup.command}): ${setup.tail.join(" | ")}`,
+          generation: run.consumerGeneration,
+          kind: "progress",
+          runId: run.id,
+          sender: "leader",
+          taskId: task.id,
+        });
+      }
       yield* callbacks.startWorkerTurn(
         workerWorkspaceId,
         buildWorkerPrompt({

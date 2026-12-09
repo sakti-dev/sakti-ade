@@ -166,6 +166,7 @@ import {
   previewMissionWorktree,
   renameMissionBranch,
 } from "../worktree/worktree-manager.ts";
+import { runWorktreeSetup } from "../worktree/worktree-setup.ts";
 import {
   cachedOptionsForHarness,
   createSettingsSurface,
@@ -4319,6 +4320,8 @@ export class ChatHub extends Context.Service<
             transitionMission(missionWorkspaceId, { to: "verify" }).pipe(
               Effect.ignore
             ),
+          setupWorktree: (worktreePath) =>
+            Effect.promise(() => runWorktreeSetup(worktreePath)),
           startWorkerTurn: (workerWorkspaceId, prompt, missionWorkspaceId) =>
             Effect.gen(function* startWorkerTurn() {
               // Workers follow the Mission's permission mode: the user already
