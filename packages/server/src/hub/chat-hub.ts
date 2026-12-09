@@ -369,6 +369,13 @@ const asAcpToolStatus = (
 /** How often `ChatHub` sweeps the watchdog for silent worker attempts. */
 const WATCHDOG_SWEEP_INTERVAL_MS = 15_000;
 
+/**
+ * How long `workspace.resume` waits for boot recovery before proceeding.
+ * Recovery settlements are compare-and-set guarded, so acting after a timeout
+ * is safe; hanging Resume All forever is not.
+ */
+const RECOVERY_GATE_TIMEOUT_MS = 60_000;
+
 /** How often `ChatHub` reaps orphaned worker worktrees after the boot sweep. */
 const WORKTREE_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -6723,8 +6730,18 @@ export class ChatHub extends Context.Service<
                 );
                 for (const missionId of missions) {
                   // Startup recovery settles the attempts a crash left behind;
-                  // resuming before it finishes would race those repairs.
-                  yield* Effect.promise(() => recoveryGate.wait());
+                  // resuming before it finishes would race those repairs. A
+                  // recovery that hangs must not hang Resume All with it, so
+                  // the wait is bounded and the timeout is reported.
+                  const opened = yield* Effect.promise(() =>
+                    recoveryGate.waitBounded(RECOVERY_GATE_TIMEOUT_MS)
+                  );
+                  if (!opened) {
+                    console.log("[chat-hub] resume.barrier_timeout", {
+                      missionId,
+                      timeoutMs: RECOVERY_GATE_TIMEOUT_MS,
+                    });
+                  }
                   yield* scheduler.resumeRun(missionId);
                 }
                 yield* emitInterruptedSummary();
@@ -7037,8 +7054,11 @@ export class ChatHub extends Context.Service<
                   });
                 })
             );
-            recoveryGate.open();
-          })
+          }).pipe(
+            // A defect must not leave the gate shut forever: every waiter
+            // would hang. Opening is idempotent, so the guarantee costs nothing.
+            Effect.onExit(() => Effect.sync(() => recoveryGate.open()))
+          )
         );
         // Silence is the only watchdog trigger without an ACP event, so one
         // clean interval sweeps every live worker attempt; forking on the hub

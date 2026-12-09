@@ -48,3 +48,30 @@ describe("createCompletionGate", () => {
     await expect(gate.wait()).resolves.toBeUndefined();
   });
 });
+
+describe("createCompletionGate.waitBounded", () => {
+  it("reports the open instead of waiting", async () => {
+    const gate = createCompletionGate();
+    gate.open();
+
+    await expect(gate.waitBounded(50)).resolves.toBe(true);
+    expect(gate.isOpen()).toBe(true);
+  });
+
+  it("gives up after the timeout so a hung pass cannot block the caller", async () => {
+    const gate = createCompletionGate();
+
+    // A recovery fiber that never opens (or was never scheduled) must not hold
+    // `workspace.resume` forever.
+    await expect(gate.waitBounded(20)).resolves.toBe(false);
+    expect(gate.isOpen()).toBe(false);
+  });
+
+  it("releases a bounded waiter when the gate opens later", async () => {
+    const gate = createCompletionGate();
+    const settled = gate.waitBounded(5_000);
+    gate.open();
+
+    await expect(settled).resolves.toBe(true);
+  });
+});
