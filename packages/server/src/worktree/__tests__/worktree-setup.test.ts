@@ -141,4 +141,18 @@ describe("runWorktreeSetup", () => {
     expect(result.ok).toBe(false);
     expect(result.tail.some((line) => line.includes("timed out"))).toBe(true);
   });
+
+  it("records the cause when the setup command fails to start", async () => {
+    const dir = makeWorktree();
+    writeSaktiConfig(
+      dir,
+      '{"worktreeSetup": {"command": "echo hi", "cwd": "no-such-dir"}}',
+    );
+    const result = await runWorktreeSetup(dir, { timeoutMs: 5_000 });
+    expect(result.ran).toBe(true);
+    expect(result.ok).toBe(false);
+    expect(
+      result.tail.some((line) => line.includes("failed to start")),
+    ).toBe(true);
+  });
 });

@@ -101,15 +101,18 @@ const runCommandDefault = (
             stdio: ["ignore", "pipe", "pipe"],
           });
     const tail: string[] = [];
+    const pushLine = (line: string): void => {
+      tail.push(clampTailLine(line));
+      if (tail.length > TAIL_LINE_COUNT) {
+        tail.shift();
+      }
+    };
     const pushTail = (chunk: Buffer): void => {
       for (const line of chunk.toString("utf8").split(/\r?\n/u)) {
         if (line.length === 0) {
           continue;
         }
-        tail.push(clampTailLine(line));
-        if (tail.length > TAIL_LINE_COUNT) {
-          tail.shift();
-        }
+        pushLine(line);
       }
     };
     child.stdout.on("data", pushTail);
@@ -140,13 +143,14 @@ const runCommandDefault = (
       } catch {
         child.kill("SIGKILL");
       }
-      tail.push(`setup timed out after ${timeoutMs}ms`);
+      pushLine(`setup timed out after ${timeoutMs}ms`);
       // Grace period: if grandchildren still hold the pipes, `close` never
       // fires — resolve anyway so the spawn can never stall forever.
       timer = setTimeout(() => resolveOnce(null), KILL_GRACE_MS);
     }, timeoutMs);
-    child.on("error", () => {
+    child.on("error", (error) => {
       clearTimer();
+      pushLine(`setup failed to start: ${error.message}`);
       resolveOnce(null);
     });
     child.on("close", (code) => {
@@ -155,38 +159,49 @@ const runCommandDefault = (
     });
   });
 
+const setupFailedResult = (
+  command: string | null,
+  error: unknown,
+): WorktreeSetupResult => ({
+  command,
+  exitCode: null,
+  ok: false,
+  ran: true,
+  tail: [
+    `setup failed: ${error instanceof Error ? error.message : String(error)}`,
+  ],
+});
+
 export const runWorktreeSetup = async (
   worktreePath: string,
   options: WorktreeSetupOptions = {},
 ): Promise<WorktreeSetupResult> => {
-  const detected = detectSetupCommand(worktreePath);
-  if (detected === null) {
-    return { command: null, exitCode: null, ok: true, ran: false, tail: [] };
-  }
   const run = options.runCommand ?? runCommandDefault;
   const timeoutMs = options.timeoutMs ?? WORKTREE_SETUP_TIMEOUT_MS;
   try {
-    const { exitCode, tail } = await run(
-      detected.command,
-      path.join(worktreePath, detected.cwd),
-      timeoutMs,
-    );
-    return {
-      command: detected.command,
-      exitCode,
-      ok: exitCode === 0,
-      ran: true,
-      tail,
-    };
+    const detected = detectSetupCommand(worktreePath);
+    if (detected === null) {
+      return { command: null, exitCode: null, ok: true, ran: false, tail: [] };
+    }
+    try {
+      const { exitCode, tail } = await run(
+        detected.command,
+        path.join(worktreePath, detected.cwd),
+        timeoutMs,
+      );
+      return {
+        command: detected.command,
+        exitCode,
+        ok: exitCode === 0,
+        ran: true,
+        tail,
+      };
+    } catch (error) {
+      return setupFailedResult(detected.command, error);
+    }
   } catch (error) {
-    return {
-      command: detected.command,
-      exitCode: null,
-      ok: false,
-      ran: true,
-      tail: [
-        `setup failed: ${error instanceof Error ? error.message : String(error)}`,
-      ],
-    };
+    // Detection itself failed (unthrowable today, but the never-throw
+    // contract holds by construction, not by luck).
+    return setupFailedResult(null, error);
   }
 };
