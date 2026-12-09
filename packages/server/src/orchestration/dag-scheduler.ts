@@ -151,8 +151,9 @@ const INTERRUPTED_RUN_REFUSAL =
   "run interrupted by an app restart — the human must press Resume All; it will continue this task in place";
 
 /** Attempt statuses a `manage_task` cancel may still stop. */
-const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][] =
-  ["starting", "running", "parked"];
+const CANCELLABLE_ATTEMPT_STATUSES = new Set<OrchestrationAttemptRow["status"]>(
+  ["starting", "running", "parked"]
+);
 
 /**
  * Task statuses `manage_task retry` may reset. `failed` only: a `completed`
@@ -3813,13 +3814,12 @@ export const createDagScheduler = (
         if (parked) {
           const question = store
             .getRunSnapshot(run.id)
-            ?.messages.filter(
+            ?.messages.findLast(
               (message) =>
                 message.attemptId === attempt.id &&
                 message.kind === "question" &&
                 message.sender === "worker"
-            )
-            .at(-1);
+            );
           if (
             question !== undefined &&
             !pendingWakeAttemptIds.has(attempt.id)
@@ -4418,7 +4418,7 @@ export const createDagScheduler = (
     if (row === undefined) {
       return null;
     }
-    return CANCELLABLE_ATTEMPT_STATUSES.includes(row.status) ? row : null;
+    return CANCELLABLE_ATTEMPT_STATUSES.has(row.status) ? row : null;
   };
 
   const downstreamTasks = (

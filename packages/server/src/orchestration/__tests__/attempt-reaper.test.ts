@@ -97,7 +97,7 @@ describe("reapStaleAttempts", () => {
   it("leaves a fresh starting attempt alone", () => {
     const fresh = attempt({
       id: "a2",
-      startedAt: isoAgo(1_000),
+      startedAt: isoAgo(1000),
       status: "starting",
     });
     const { store, failures } = fakeStore([fresh]);
@@ -150,7 +150,7 @@ describe("reapStaleAttempts", () => {
     expect(outcome.reaped.map((reaped) => reaped.attemptId)).toEqual(["a4"]);
     expect(failures.map((call) => call.attemptId)).toEqual(["a4"]);
     expect(failures[0]?.lastError).toContain(
-      `${Math.round((RUNNING_ATTEMPT_DEADLINE_MS + 1_000) / 1000)}s`
+      `${Math.round((RUNNING_ATTEMPT_DEADLINE_MS + 1000) / 1000)}s`
     );
   });
 

@@ -76,7 +76,9 @@ const EDGE_STYLE_BY_STATE: Record<
 
 const isAlertNode = (node: OrchestratorNodeDto): boolean =>
   node.status !== "interrupted" &&
-  (node.lastAlert !== undefined || node.health === "struggling" || node.health === "asking");
+  (node.lastAlert !== undefined ||
+    node.health === "struggling" ||
+    node.health === "asking");
 
 const attemptLabel = (node: OrchestratorNodeDto): string | null =>
   node.attemptNumber !== undefined && node.attemptNumber > 1 ? `#${node.attemptNumber}` : null;
@@ -334,8 +336,8 @@ export const OrchestratorDag = () => {
   const hasFailedNodes = createMemo(
     () => (snapshot()?.nodes ?? []).some((n) => n.status === "failed"),
   );
-  const hasInterruptedNodes = createMemo(
-    () => (snapshot()?.nodes ?? []).some((n) => n.status === "interrupted"),
+  const hasInterruptedNodes = createMemo(() =>
+    (snapshot()?.nodes ?? []).some((n) => n.status === "interrupted")
   );
 
   let graphRef: HTMLDivElement | undefined;

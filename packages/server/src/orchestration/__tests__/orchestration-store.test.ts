@@ -675,25 +675,25 @@ describe("OrchestrationStore messages", () => {
   });
 });
 
-describe("OrchestrationStore message delivery truth", () => {
-  const seedRunRow = (
-    sqlite: DatabaseSync
-  ): { runId: string; taskId: string } => {
-    seedMission(sqlite);
-    sqlite
-      .prepare(
-        "INSERT INTO orchestration_runs (id, mission_workspace_id, mode, status) VALUES ('r1', 'ws-mission', 'dag', 'running')"
-      )
-      .run();
-    sqlite
-      .prepare(
-        `INSERT INTO orchestration_tasks (id, run_id, key, title, description, role, status)
-         VALUES ('t1', 'r1', 'a', 'A', 'a', 'worker', 'running')`
-      )
-      .run();
-    return { runId: "r1", taskId: "t1" };
-  };
+const seedRunRow = (
+  sqlite: DatabaseSync
+): { runId: string; taskId: string } => {
+  seedMission(sqlite);
+  sqlite
+    .prepare(
+      "INSERT INTO orchestration_runs (id, mission_workspace_id, mode, status) VALUES ('r1', 'ws-mission', 'dag', 'running')"
+    )
+    .run();
+  sqlite
+    .prepare(
+      `INSERT INTO orchestration_tasks (id, run_id, key, title, description, role, status)
+       VALUES ('t1', 'r1', 'a', 'A', 'a', 'worker', 'running')`
+    )
+    .run();
+  return { runId: "r1", taskId: "t1" };
+};
 
+describe("OrchestrationStore message delivery truth", () => {
   it("writes ordinary messages as already delivered", () => {
     withDb(({ opened, store }) => {
       const { runId, taskId } = seedRunRow(opened.sqlite);

@@ -270,7 +270,7 @@ describe("orchestration status report", () => {
         ],
         runStatus: "interrupted",
         withUiDependency: false,
-      }),
+      })
     );
 
     expect(report).toContain("status=interrupted");
