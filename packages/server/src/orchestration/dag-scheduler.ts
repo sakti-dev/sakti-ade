@@ -68,7 +68,6 @@ import {
   seedTodosJson,
   todosOfTask,
 } from "./orchestration-store.ts";
-import { parseIsoMs } from "./timestamps.ts";
 import type {
   AttemptFailureOutcome,
   CompleteTaskInput,
@@ -88,6 +87,7 @@ import type {
 } from "./orchestration-store.ts";
 import type { WatchdogAlert, WatchdogToolEvent } from "./struggle-watchdog.ts";
 import { StruggleWatchdog } from "./struggle-watchdog.ts";
+import { parseIsoMs } from "./timestamps.ts";
 
 /**
  * Phase 2 `DagScheduler`: owns the DB-backed task DAG of one Mission `dag` /
@@ -146,11 +146,8 @@ const SLOT_HOLDING_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][
 export { SCHEDULABLE_RUN_STATUSES } from "./orchestration-store.ts";
 
 /** Attempt statuses a `manage_task` cancel may still stop. */
-const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][] = [
-  "starting",
-  "running",
-  "parked",
-];
+const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][] =
+  ["starting", "running", "parked"];
 
 /**
  * Task statuses `manage_task retry` may reset. `failed` only: a `completed`
@@ -2834,6 +2831,7 @@ export const createDagScheduler = (
             )
           )
           .all();
+        let interruptedAny = false;
         for (const attempt of liveAttempts) {
           workerWorkspaces.add(attempt.workerWorkspaceId);
           if (attempt.runtimeEpoch === runtimeEpoch) {
@@ -2851,32 +2849,35 @@ export const createDagScheduler = (
             continue;
           }
           if (attempt.status === "parked") {
-            // A restart is neither the worker's fault nor a circuit event: a
-            // parked worker merely awaited a reply, so it settles `cancelled`
-            // without a failure credit or a breaker scar.
-            const parked = store.settleAttemptCancelled({
-              attemptId: attempt.id,
-              lastError:
-                "parked: server restarted while this worker awaited a reply",
-            });
-            // Same write `retryTask` performs, without its live-attempt guard:
-            // the attempt settled on the line above, so nothing can refuse it.
-            db.update(orchestrationTasks)
-              .set({ failureCount: 0, status: "ready", updatedAt: nowIso() })
-              .where(eq(orchestrationTasks.id, parked.task.id))
-              .run();
+            // The question is still open. Preserve the parked attempt and its
+            // worktree; Resume All re-briefs the question instead of sending a
+            // continuation prompt across it.
+            store.markAttemptInterrupted(
+              attempt.id,
+              "parked: server restarted while this worker awaited a reply"
+            );
+            interruptedAny = true;
+            const task = store
+              .getRunSnapshot(run.id)
+              ?.tasks.find((row) => row.id === attempt.taskId);
+            if (task === undefined) {
+              throw new Error(
+                `orchestration task not found: ${attempt.taskId}`
+              );
+            }
             store.recordMessage({
               attemptId: attempt.id,
-              body: `task \`${parked.task.key}\` re-armed: server restarted while this worker was parked — resume the run to launch a fresh worker`,
+              body: `task \`${task.key}\` interrupted: the app restarted while this worker awaited a reply — press Resume All to continue it in place`,
               generation: run.consumerGeneration,
               kind: "progress",
               runId: run.id,
               sender: "leader",
-              taskId: parked.task.id,
+              taskId: task.id,
             });
-            console.log("[dag-scheduler] startup.parked_revived", {
+            console.log("[dag-scheduler] startup.task_interrupted", {
+              attemptId: attempt.id,
               missionWorkspaceId: run.missionWorkspaceId,
-              taskKey: parked.task.key,
+              taskKey: task.key,
             });
             continue;
           }
@@ -2894,44 +2895,39 @@ export const createDagScheduler = (
               continue;
             }
           }
-          const outcome = store.recordAttemptFailure({
-            attemptId: attempt.id,
-            failedStage:
-              attempt.integrationStartedAt === null
-                ? "execution"
-                : "integration",
-            lastError:
-              attempt.integrationStartedAt === null
-                ? "server restarted while this worker was running"
-                : "interrupted mid-integration",
-          });
-          db.update(orchestrationAttempts)
-            .set({ liveness: "unverifiable" })
-            .where(eq(orchestrationAttempts.id, attempt.id))
-            .run();
-          // A restart is not a verdict on the work, but nothing may respawn
-          // on its own: park the task for the human (Retry failed / Resume
-          // All) instead of auto-retrying, and record the wedge in the run
-          // history so the Leader reads it on its next turn.
-          if (!outcome.circuitBroken) {
-            db.update(orchestrationTasks)
-              .set({ status: "failed", updatedAt: nowIso() })
-              .where(eq(orchestrationTasks.id, outcome.task.id))
-              .run();
+          store.markAttemptInterrupted(
+            attempt.id,
+            attempt.integrationStartedAt === null
+              ? "server restarted while this worker was running"
+              : "interrupted mid-integration"
+          );
+          interruptedAny = true;
+          const task = store
+            .getRunSnapshot(run.id)
+            ?.tasks.find((row) => row.id === attempt.taskId);
+          if (task === undefined) {
+            throw new Error(`orchestration task not found: ${attempt.taskId}`);
           }
           store.recordMessage({
             attemptId: attempt.id,
-            body: `task \`${outcome.task.key}\` parked: server restarted while this worker was running — resume the run to retry with a fresh worker`,
+            body: `task \`${task.key}\` interrupted: the app restarted mid-work — press Resume All to continue it in place`,
             generation: run.consumerGeneration,
             kind: "progress",
             runId: run.id,
             sender: "leader",
-            taskId: outcome.task.id,
+            taskId: task.id,
           });
-          console.log("[dag-scheduler] startup.task_wedged", {
-            circuitBroken: outcome.circuitBroken,
+          console.log("[dag-scheduler] startup.task_interrupted", {
+            attemptId: attempt.id,
             missionWorkspaceId: run.missionWorkspaceId,
-            taskKey: outcome.task.key,
+            taskKey: task.key,
+          });
+        }
+        if (interruptedAny && run.status !== "failed") {
+          store.markRunInterrupted(run.id);
+          console.log("[dag-scheduler] startup.run_interrupted", {
+            missionWorkspaceId: run.missionWorkspaceId,
+            runId: run.id,
           });
         }
         // Re-register surviving worker workspaces so `endTurn` still detects
@@ -2946,6 +2942,14 @@ export const createDagScheduler = (
           workerWorkspaces.add(attempt.workerWorkspaceId);
         }
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+        const recoveredRun = db
+          .select()
+          .from(orchestrationRuns)
+          .where(eq(orchestrationRuns.id, run.id))
+          .get();
+        if (recoveredRun?.status === "interrupted") {
+          continue;
+        }
         // Briefs the previous process never delivered: replay them, bounded, so
         // a crash cannot silently swallow the Leader's escalation (review M6).
         // A wake that fails again stays pending for the next boot.

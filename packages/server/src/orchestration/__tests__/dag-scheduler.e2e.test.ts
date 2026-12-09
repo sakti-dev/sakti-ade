@@ -1365,19 +1365,18 @@ describe("DagScheduler turn-stop circuit breaker", () => {
       expect(sandbox.calls.started).toHaveLength(1);
       expect(sandbox.calls.wakeLeader).toHaveLength(0);
 
-      // The server restarts while the attempt is live: the failure parks the
-      // task, but the Leader must not be woken into an automatic turn — the
-      // human sees the failed node and resumes via the UI. The wedge is
-      // recorded in the run history instead.
+      // The server restarts while the attempt is live: preserve the attempt
+      // and park the run, but never wake the Leader into an automatic retry.
       await run(sandbox.scheduler.recoverActiveRunsOnStartup());
 
-      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(newestAttempt(sandbox, "a").status).toBe("interrupted");
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
       expect(sandbox.calls.started).toHaveLength(1);
       expect(sandbox.calls.wakeLeader).toHaveLength(0);
       const restartNotes = (sandbox.snapshot()?.messages ?? []).filter(
         (message) =>
-          message.kind === "progress" &&
-          message.body.includes("server restarted")
+          message.kind === "progress" && message.body.includes("app restarted")
       );
       expect(restartNotes).toHaveLength(1);
       expect(restartNotes[0]?.body).toContain("`a`");
@@ -1386,7 +1385,7 @@ describe("DagScheduler turn-stop circuit breaker", () => {
     }
   });
 
-  it("startup recovery wedges a restart-killed attempt with budget left instead of respawning", async () => {
+  it("startup recovery preserves retry budget and waits for Resume All", async () => {
     const sandbox = makeDagSandbox("sakti-dag-startup-wedge-");
     try {
       await run(
@@ -1405,27 +1404,22 @@ describe("DagScheduler turn-stop circuit breaker", () => {
       );
       expect(sandbox.calls.started).toHaveLength(1);
 
-      // The server restarts while the attempt is live. Even with retry
-      // budget left, nothing may respawn on its own: the human sees the
-      // failed node and resumes via Retry failed / Resume All.
+      // The server restarts while the attempt is live. The attempt keeps its
+      // identity and worktree; only Resume All may move it again.
       await run(sandbox.scheduler.recoverActiveRunsOnStartup());
 
       const task = taskByKey(sandbox, "a");
-      expect(task.status).toBe("failed");
-      expect(task.failureCount).toBe(1);
+      expect(newestAttempt(sandbox, "a").status).toBe("interrupted");
+      expect(task.status).toBe("running");
+      expect(task.failureCount).toBe(0);
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
       expect(sandbox.calls.started).toHaveLength(1);
       expect(sandbox.calls.wakeLeader).toHaveLength(0);
       const restartNotes = (sandbox.snapshot()?.messages ?? []).filter(
         (message) =>
-          message.kind === "progress" &&
-          message.body.includes("server restarted")
+          message.kind === "progress" && message.body.includes("app restarted")
       );
       expect(restartNotes).toHaveLength(1);
-
-      // The human resumes: the wedged task retries with a fresh attempt.
-      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
-      expect(sandbox.calls.started).toHaveLength(2);
-      expect(taskByKey(sandbox, "a").status).toBe("running");
     } finally {
       sandbox.dispose();
     }
@@ -1498,7 +1492,7 @@ describe("DagScheduler turn-stop circuit breaker", () => {
 });
 
 describe("DagScheduler epoch-fenced startup recovery", () => {
-  it("revives a parked attempt on restart and re-arms its task for a retry", async () => {
+  it("preserves a parked attempt on restart until the human resumes", async () => {
     const sandbox = makeDagSandbox("sakti-dag-startup-parked-");
     try {
       await run(
@@ -1526,22 +1520,18 @@ describe("DagScheduler epoch-fenced startup recovery", () => {
       const parkedAttempt = attemptsFor(sandbox, taskByKey(sandbox, "a").id).at(
         -1
       );
-      expect(parkedAttempt?.status).not.toBe("parked");
+      // The attempt keeps its identity and question; recovery never respawns.
+      expect(parkedAttempt?.status).toBe("interrupted");
       expect(parkedAttempt?.lastError).toContain("awaited a reply");
-      // Worth noting: the attempt cancels without a failure credit.
-      expect(parkedAttempt?.status).toBe("cancelled");
-      expect(taskByKey(sandbox, "a").status).toBe("ready");
+      expect(taskByKey(sandbox, "a").status).toBe("parked");
       expect(taskByKey(sandbox, "a").failureCount).toBe(0);
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
       expect(
-        progressBodies(sandbox).some((body) => body.includes("re-armed"))
+        progressBodies(sandbox).some((body) =>
+          body.includes("press Resume All")
+        )
       ).toBe(true);
-
-      // Recovery never respawns on its own; the human resume launches the
-      // fresh worker for the re-armed task.
       expect(sandbox.calls.started).toHaveLength(1);
-      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
-      expect(sandbox.calls.started).toHaveLength(2);
-      expect(taskByKey(sandbox, "a").status).toBe("running");
     } finally {
       sandbox.dispose();
     }
@@ -3709,7 +3699,39 @@ describe("DagScheduler recovery honesty", () => {
     }
   });
 
-  it("settles a restart-parked attempt as cancelled without a breaker scar", async () => {
+  it("keeps pending wakes undelivered while a run is interrupted", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-recovery-pending-wake-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      const runId = sandbox.snapshot()?.run.id ?? "";
+      sandbox.store.recordPendingWake({
+        body: "restart intervention brief",
+        generation: 1,
+        runId,
+        taskId: taskByKey(sandbox, "a").id,
+      });
+
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-new"));
+
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
+      expect(sandbox.store.listPendingWakes(runId)).toHaveLength(1);
+      expect(sandbox.store.listPendingWakes(runId)[0]?.deliveryState).toBe(
+        "pending"
+      );
+      expect(sandbox.calls.wakeLeader).toHaveLength(0);
+      expect(sandbox.calls.started).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("parks a restart-parked attempt as interrupted without a breaker scar", async () => {
     const sandbox = makeDagSandbox("sakti-dag-recovery-parked-");
     try {
       await run(
@@ -3739,14 +3761,15 @@ describe("DagScheduler recovery honesty", () => {
         sandbox.scheduler.recoverActiveRunsOnStartup("epoch-after-restart")
       );
 
-      // Awaiting a reply is not a failure: no credit, no breaker, and the task
-      // is re-armed for a fresh worker.
-      expect(newestAttempt(sandbox, "a").status).toBe("cancelled");
+      // Awaiting a reply is not a failure: the attempt and task stay parked,
+      // and the run is parked until the human explicitly resumes it.
+      expect(newestAttempt(sandbox, "a").status).toBe("interrupted");
       expect(newestAttempt(sandbox, "a").lastError).toContain(
         "awaited a reply"
       );
-      expect(taskByKey(sandbox, "a").status).toBe("ready");
+      expect(taskByKey(sandbox, "a").status).toBe("parked");
       expect(taskByKey(sandbox, "a").failureCount).toBe(0);
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
     } finally {
       sandbox.dispose();
     }
@@ -3803,7 +3826,7 @@ describe("DagScheduler recovery honesty", () => {
     }
   });
 
-  it("fails an interrupted integration whose branch never merged", async () => {
+  it("marks an unmerged interrupted integration as interrupted for human resume", async () => {
     const sandbox = makeDagSandbox("sakti-dag-recovery-unmerged-");
     try {
       await run(
@@ -3832,10 +3855,10 @@ describe("DagScheduler recovery honesty", () => {
       await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-new"));
 
       const settled = newestAttempt(sandbox, "a");
-      expect(settled.status).toBe("failed");
-      expect(settled.failedStage).toBe("integration");
+      expect(settled.status).toBe("interrupted");
       expect(settled.lastError).toBe("interrupted mid-integration");
-      expect(taskByKey(sandbox, "a").status).toBe("failed");
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
     } finally {
       sandbox.dispose();
     }
@@ -4433,7 +4456,7 @@ describe("DagScheduler run status repair", () => {
     }
   });
 
-  it("ends a run failed when startup recovery parks its only task", async () => {
+  it("parks the run interrupted when startup recovery preserves its only task", async () => {
     const sandbox = makeDagSandbox("sakti-dag-run-recovery-failed-");
     try {
       await run(
@@ -4453,8 +4476,9 @@ describe("DagScheduler run status repair", () => {
 
       await run(sandbox.scheduler.recoverActiveRunsOnStartup());
 
-      expect(taskByKey(sandbox, "a").status).toBe("failed");
-      expect(sandbox.snapshot()?.run.status).toBe("failed");
+      expect(newestAttempt(sandbox, "a").status).toBe("interrupted");
+      expect(taskByKey(sandbox, "a").status).toBe("running");
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
     } finally {
       sandbox.dispose();
     }
