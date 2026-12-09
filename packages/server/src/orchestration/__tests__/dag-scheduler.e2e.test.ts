@@ -3782,6 +3782,199 @@ describe("DagScheduler recovery honesty", () => {
     }
   });
 
+  it("resumes a running attempt in place and deduplicates repeated Resume All", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-resume-in-place-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            {
+              description: "Create alpha.ts",
+              key: "a",
+              ownedPaths: ["src/alpha.ts"],
+              title: "Alpha",
+            },
+          ],
+        })
+      );
+      const before = newestAttempt(sandbox, "a");
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-resume"));
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
+
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+
+      const after = newestAttempt(sandbox, "a");
+      expect(attemptsFor(sandbox, before.taskId)).toHaveLength(1);
+      expect(after.id).toBe(before.id);
+      expect(after.workerWorkspaceId).toBe(before.workerWorkspaceId);
+      expect(after.worktreePath).toBe(before.worktreePath);
+      expect(after.branch).toBe(before.branch);
+      expect(after.status).toBe("running");
+      expect(after.revivalCount).toBe(1);
+      expect(after.lastRevivedAt).not.toBeNull();
+      expect(after.runtimeEpoch).toBe("epoch-resume");
+      expect(sandbox.snapshot()?.run.status).toBe("running");
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(sandbox.calls.setups).toHaveLength(1);
+      expect(sandbox.calls.started[1]?.workerWorkspaceId).toBe(
+        before.workerWorkspaceId
+      );
+      expect(sandbox.calls.started[1]?.prompt).toContain("Continue task `a`");
+      expect(sandbox.calls.started[1]?.prompt).toContain("src/alpha.ts");
+      expect(sandbox.calls.started[1]?.prompt).toContain(
+        "may have completed or may still be running"
+      );
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("re-briefs the outstanding question when resuming a parked attempt in place", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-resume-parked-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      await run(
+        sandbox.scheduler.handleMessageLeader({
+          kind: "question",
+          message: "Should alpha export a factory?",
+          workerWorkspaceId: workerWorkspaceIdOf(sandbox, "a"),
+        })
+      );
+      const before = newestAttempt(sandbox, "a");
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-parked"));
+
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+
+      const after = newestAttempt(sandbox, "a");
+      expect(after.id).toBe(before.id);
+      expect(after.workerWorkspaceId).toBe(before.workerWorkspaceId);
+      expect(after.worktreePath).toBe(before.worktreePath);
+      expect(after.status).toBe("running");
+      expect(after.revivalCount).toBe(1);
+      expect(attemptsFor(sandbox, before.taskId)).toHaveLength(1);
+      expect(sandbox.calls.started).toHaveLength(2);
+      expect(sandbox.calls.started[1]?.prompt).toContain(
+        "Should alpha export a factory?"
+      );
+      expect(sandbox.calls.started[1]?.prompt).toContain(
+        "Do not treat the restart as an answer"
+      );
+      expect(sandbox.calls.started[1]?.prompt).not.toContain(
+        "may have completed or may still be running"
+      );
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("revives interrupted attempts only within the run concurrency bound", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-resume-capacity-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          maxConcurrent: 2,
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { description: "Create alpha.ts", key: "a", title: "Alpha" },
+            { description: "Create beta.ts", key: "b", title: "Beta" },
+          ],
+        })
+      );
+      expect(sandbox.calls.started).toHaveLength(2);
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-capacity"));
+      sandbox.opened.sqlite
+        .prepare(
+          "UPDATE orchestration_runs SET max_concurrent = 1 WHERE mission_workspace_id = ?"
+        )
+        .run(sandbox.context.missionId);
+
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+
+      expect(sandbox.calls.started).toHaveLength(3);
+      expect(
+        sandbox.store.listInterruptedAttempts(sandbox.snapshot()?.run.id ?? "")
+      ).toHaveLength(1);
+      expect(
+        sandbox.store.countRunningAttempts(sandbox.snapshot()?.run.id ?? "")
+      ).toBe(1);
+      expect(sandbox.snapshot()?.run.status).toBe("running");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("keeps a queued revival starting until its turn is dispatched", async () => {
+    const prompts: string[] = [];
+    let starts = 0;
+    const sandbox = makeDagSandbox("sakti-dag-resume-queued-", SUCCESS_SETUP, {
+      startWorkerTurn: (_workerWorkspaceId, prompt) =>
+        Effect.sync(() => {
+          prompts.push(prompt);
+          starts += 1;
+          return starts === 1 ? ("sent" as const) : ("queued" as const);
+        }),
+    });
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      const before = newestAttempt(sandbox, "a");
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-queued"));
+
+      await run(sandbox.preparing.resumeRun(sandbox.context.missionId));
+
+      expect(newestAttempt(sandbox, "a").status).toBe("starting");
+      expect(newestAttempt(sandbox, "a").id).toBe(before.id);
+      expect(prompts).toHaveLength(2);
+      sandbox.scheduler.markWorkerDispatched(before.workerWorkspaceId);
+      expect(newestAttempt(sandbox, "a").status).toBe("running");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("stops a revival chain at the bounded retry limit", async () => {
+    const sandbox = makeDagSandbox("sakti-dag-resume-loop-guard-");
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [{ description: "Create alpha.ts", key: "a", title: "Alpha" }],
+        })
+      );
+      const attempt = newestAttempt(sandbox, "a");
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup("epoch-loop"));
+      sandbox.opened.sqlite
+        .prepare(
+          "UPDATE orchestration_attempts SET revival_count = 3 WHERE id = ?"
+        )
+        .run(attempt.id);
+
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+
+      expect(sandbox.calls.started).toHaveLength(1);
+      expect(newestAttempt(sandbox, "a").status).toBe("interrupted");
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
   it("parks a restart-parked attempt as interrupted without a breaker scar", async () => {
     const sandbox = makeDagSandbox("sakti-dag-recovery-parked-");
     try {

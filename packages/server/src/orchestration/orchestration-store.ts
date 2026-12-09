@@ -857,7 +857,7 @@ export class OrchestrationStore {
   reviveAttemptInPlace(input: {
     readonly attemptId: string;
     readonly runtimeEpoch: string;
-    readonly to: "running" | "parked";
+    readonly to: "starting" | "running" | "parked";
   }): {
     readonly attempt: OrchestrationAttemptRow;
     readonly task: OrchestrationTaskRow;
@@ -887,7 +887,7 @@ export class OrchestrationStore {
         from: ["running", "parked"],
         id: task.id,
         projection: { updated_at: timestamp },
-        to: input.to,
+        to: input.to === "parked" ? "parked" : "running",
       });
       const outcome = {
         attempt: this.requireAttempt(attempt.id),

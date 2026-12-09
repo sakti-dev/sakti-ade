@@ -67,6 +67,7 @@ export const LEGAL_ATTEMPT_TRANSITIONS: Record<string, readonly string[]> = {
   failed: ["failed"],
   interrupted: [
     "interrupted",
+    "starting",
     "running",
     "parked",
     "failed",

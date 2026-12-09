@@ -145,6 +145,8 @@ const SLOT_HOLDING_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][
 /** Run statuses the scheduler may still drive work for; the store owns the list. */
 export { SCHEDULABLE_RUN_STATUSES } from "./orchestration-store.ts";
 
+const MAX_REVIVAL_CHAIN = 3;
+
 /** Attempt statuses a `manage_task` cancel may still stop. */
 const CANCELLABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptRow["status"][] =
   ["starting", "running", "parked"];
@@ -752,6 +754,50 @@ ${todosSection}
 - \`update_todos({ todos })\` — replace your **Todos** list with \`{ content, status }\` items, where \`status\` is \`"pending"\`, \`"in_progress"\`, or \`"completed"\`. Call it as each step starts and lands so the Orchestrator shows live progress; you may refine the steps if the work splits differently. Unfinished **Todos** never block \`complete_task\`.
 - \`complete_task({ summary, outputJson })\` — finish only after your checks pass; the leader merges your branch and unblocks downstream tasks.${schemaSection}`;
 };
+
+/** The prompt that continues an existing attempt after a human resume. */
+export const buildContinuationPrompt = (input: {
+  readonly attemptNumber: number;
+  readonly missionBranch: string;
+  readonly ownedPaths: readonly string[];
+  readonly taskDescription: string;
+  readonly taskKey: string;
+  readonly taskTitle: string;
+  readonly worktreePath: string;
+}): string => {
+  const ownedPaths =
+    input.ownedPaths.length === 0
+      ? "- (unscoped: keep every change minimal and local to this task)"
+      : input.ownedPaths.map((owned) => `- \`${owned}\``).join("\n");
+  return `# Continue task \`${input.taskKey}\` — ${input.taskTitle}
+
+The app restarted while attempt ${input.attemptNumber} was working in \`${input.worktreePath}\` on branch \`${input.missionBranch}\`. Continue the same task in this same worktree and harness session; do not create a new branch or restart completed work.
+
+Commands started before the interruption may have completed or may still be running. Inspect the worktree, git status, running processes, and test state before repeating any state-changing operation.
+
+## Task
+${input.taskDescription.trim()}
+
+## Owned paths
+${ownedPaths}
+
+Finish the remaining work, run the relevant checks, commit it, and call \`complete_task\`. Use \`message_leader\` for progress or questions.`;
+};
+
+/** The prompt that restores a parked worker's outstanding question. */
+export const buildQuestionRebriefPrompt = (input: {
+  readonly attemptNumber: number;
+  readonly question: string;
+  readonly taskKey: string;
+  readonly taskTitle: string;
+  readonly worktreePath: string;
+}): string => `# Resume parked task \`${input.taskKey}\` — ${input.taskTitle}
+
+The app restarted while attempt ${input.attemptNumber} in \`${input.worktreePath}\` was waiting for a Leader reply. Your outstanding question was:
+
+> ${input.question.trim()}
+
+Do not treat the restart as an answer. Re-read the latest Mission messages for a reply. If the Leader has answered, continue the task with that answer; otherwise wait for the reply instead of duplicating or abandoning the work.`;
 
 /** The prompt that continues an attempt whose branch conflicted on merge. */
 export const buildConflictRepairPrompt = (input: {
@@ -3562,6 +3608,130 @@ export const createDagScheduler = (
    * Mission runs at a time — two overlapping resumes would reset each other's
    * fresh tasks.
    */
+  const resumeInterruptedAttempts = (
+    run: OrchestrationRunRow
+  ): Effect.Effect<boolean> =>
+    Effect.gen(function* resumeInterrupted() {
+      const interrupted = store.listInterruptedAttempts(run.id);
+      if (interrupted.length === 0) {
+        return true;
+      }
+      const guarded = interrupted.find(
+        (attempt) => attempt.revivalCount >= MAX_REVIVAL_CHAIN
+      );
+      if (guarded !== undefined) {
+        console.log("[dag-scheduler] revive.loop_guard", {
+          attemptId: guarded.id,
+          maxRevivalChain: MAX_REVIVAL_CHAIN,
+          missionWorkspaceId: run.missionWorkspaceId,
+          revivalCount: guarded.revivalCount,
+          runId: run.id,
+        });
+        return false;
+      }
+      const runtimeEpoch = store.getRuntimeEpoch();
+      const context = yield* callbacks.missionContext(run.missionWorkspaceId);
+      setRunStatus(run.id, "running");
+      for (const attempt of interrupted) {
+        if (store.countRunningAttempts(run.id) >= run.maxConcurrent) {
+          console.log("[dag-scheduler] revive.capacity_skip", {
+            attemptId: attempt.id,
+            maxConcurrent: run.maxConcurrent,
+            runId: run.id,
+          });
+          continue;
+        }
+        const task = requireTask(attempt.taskId);
+        const parked = task.status === "parked";
+        const revived = store.reviveAttemptInPlace({
+          attemptId: attempt.id,
+          runtimeEpoch,
+          to: parked ? "parked" : "starting",
+        });
+        workerWorkspaces.add(attempt.workerWorkspaceId);
+        dispatchAttempts.set(attempt.workerWorkspaceId, attempt.id);
+        let prompt: string;
+        if (parked) {
+          const question = store
+            .getRunSnapshot(run.id)
+            ?.messages.filter(
+              (message) =>
+                message.attemptId === attempt.id &&
+                message.kind === "question" &&
+                message.sender === "worker"
+            )
+            .at(-1);
+          prompt = buildQuestionRebriefPrompt({
+            attemptNumber: attempt.attemptNumber,
+            question:
+              question?.body ??
+              "The original question was not retained; check the Mission timeline before continuing.",
+            taskKey: task.key,
+            taskTitle: task.title,
+            worktreePath: attempt.worktreePath,
+          });
+        } else {
+          prompt = buildContinuationPrompt({
+            attemptNumber: attempt.attemptNumber,
+            missionBranch: context?.missionBranch ?? attempt.branch,
+            ownedPaths: parseStringArray(task.ownedPathsJson),
+            taskDescription: task.description,
+            taskKey: task.key,
+            taskTitle: task.title,
+            worktreePath: attempt.worktreePath,
+          });
+        }
+        store.recordMessage({
+          attemptId: attempt.id,
+          body: `revived attempt ${attempt.attemptNumber} in place after human Resume All`,
+          generation: run.consumerGeneration,
+          kind: "progress",
+          runId: run.id,
+          sender: "leader",
+          taskId: task.id,
+        });
+        const delivery = yield* callbacks
+          .startWorkerTurn(
+            attempt.workerWorkspaceId,
+            prompt,
+            run.missionWorkspaceId
+          )
+          .pipe(
+            Effect.map((value) => ({ ok: true as const, value })),
+            Effect.catchCause((cause) =>
+              Effect.succeed({ cause, ok: false as const })
+            )
+          );
+        if (!delivery.ok) {
+          dispatchAttempts.delete(attempt.workerWorkspaceId);
+          yield* settleFailedAttempt({
+            attemptId: attempt.id,
+            failedStage: "session_start",
+            lastError: `resume turn failed to start: ${String(delivery.cause)}`,
+            run,
+            task,
+            workerWorkspaceId: attempt.workerWorkspaceId,
+          });
+          continue;
+        }
+        registerWatchdogAttempt({
+          attemptId: attempt.id,
+          task: revived.task,
+          workerWorkspaceId: attempt.workerWorkspaceId,
+        });
+        if (delivery.value === "sent") {
+          markWorkerDispatched(attempt.workerWorkspaceId);
+        } else {
+          console.log("[dag-scheduler] revive.queued", {
+            attemptId: attempt.id,
+            runId: run.id,
+          });
+        }
+        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+      }
+      return true;
+    });
+
   const resumeRun = (missionWorkspaceId: string): Effect.Effect<void> =>
     resumeLock.withLock(
       missionWorkspaceId,
@@ -3584,6 +3754,11 @@ export const createDagScheduler = (
             missionWorkspaceId,
             runId: run.id,
           });
+        } else if (run.status === "interrupted") {
+          const resumed = yield* resumeInterruptedAttempts(run);
+          if (!resumed) {
+            return;
+          }
         } else if (!SCHEDULABLE_RUN_STATUSES.includes(run.status)) {
           return;
         }
