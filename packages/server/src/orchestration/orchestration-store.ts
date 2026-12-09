@@ -328,6 +328,22 @@ export interface IdempotentReceiptInput {
   readonly commandType: string;
 }
 
+/** Key of one receipt row: the ledger is unique on this pair. */
+export interface ReceiptKeyInput {
+  readonly scopeId: string;
+  readonly requestId: string;
+}
+
+/** One stored receipt: the JSON result the first call produced. */
+export interface ReceiptSnapshot {
+  readonly resultJson: string;
+}
+
+export interface RecordReceiptInput extends ReceiptKeyInput {
+  readonly commandType: string;
+  readonly resultJson: string;
+}
+
 export class OrchestrationStore {
   private readonly db: Db;
   private readonly sqlite: DatabaseSync;
@@ -851,6 +867,45 @@ export class OrchestrationStore {
       .where(inArray(orchestrationMessages.id, [...messageIds]))
       .run();
     return Number(result.changes);
+  }
+
+  /**
+   * The receipt stored for `(scopeId, requestId)`, or `null` before the first
+   * write. The two-step `peekReceipt` / `recordReceipt` pair is how callers
+   * whose mutation is an `Effect` — and therefore cannot run inside the
+   * synchronous transaction `withIdempotentReceipt` needs — replay a call.
+   */
+  peekReceipt(input: ReceiptKeyInput): ReceiptSnapshot | null {
+    const row = this.db
+      .select({ resultJson: orchestrationMutationReceipts.resultJson })
+      .from(orchestrationMutationReceipts)
+      .where(
+        and(
+          eq(orchestrationMutationReceipts.scopeId, input.scopeId),
+          eq(orchestrationMutationReceipts.requestId, input.requestId),
+        ),
+      )
+      .get();
+    return row === undefined ? null : { resultJson: row.resultJson };
+  }
+
+  /**
+   * Stores one receipt. Two writers for the same `(scopeId, requestId)` cannot
+   * both land — the pair is the primary key — and the first result wins, so a
+   * racing replay is a no-op instead of a constraint error.
+   */
+  recordReceipt(input: RecordReceiptInput): void {
+    this.db
+      .insert(orchestrationMutationReceipts)
+      .values({
+        commandType: input.commandType,
+        createdAt: nowIso(),
+        requestId: input.requestId,
+        resultJson: input.resultJson,
+        scopeId: input.scopeId,
+      })
+      .onConflictDoNothing()
+      .run();
   }
 
   /**

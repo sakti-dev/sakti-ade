@@ -113,6 +113,11 @@ import type {
 } from "../orchestration/dag-scheduler.ts";
 import { LeaderWakeQueue } from "../orchestration/leader-wake-queue.ts";
 import { OrchestrationStore } from "../orchestration/orchestration-store.ts";
+import type {
+  ReceiptKeyInput,
+  ReceiptSnapshot,
+  RecordReceiptInput,
+} from "../orchestration/orchestration-store.ts";
 import type { WatchdogToolEvent } from "../orchestration/struggle-watchdog.ts";
 import {
   resolveProfileRole,
@@ -556,6 +561,175 @@ const mergeToolCallPayload = (
     ...(locations === undefined ? {} : { locations }),
   };
 };
+
+/**
+ * Leader-facing orchestration mutations that are receipt-guarded: replaying one
+ * ACP tool call returns the result the first execution produced instead of
+ * running the mutation twice. Read-only tools stay unguarded.
+ */
+const RECEIPT_GUARDED_TOOL_NAMES = new Set([
+  "complete_task",
+  "manage_task",
+  "message_worker",
+]);
+
+/** Cap on remembered ACP calls per (workspace, tool) before the oldest drops. */
+const MAX_PENDING_TOOL_CALLS = 32;
+
+/** Object keys sorted at every depth, so equal args always stringify equal. */
+const sortJsonKeys = (value: unknown): unknown => {
+  if (Array.isArray(value)) {
+    return value.map(sortJsonKeys);
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    sorted[key] = sortJsonKeys((value as Record<string, unknown>)[key]);
+  }
+  return sorted;
+};
+
+/** Stable JSON of a tool's arguments, used to pair an ACP call with its run. */
+export const stableToolJson = (value: unknown): string =>
+  JSON.stringify(sortJsonKeys(value) ?? null);
+
+/**
+ * The guarded tool a harness-reported tool name refers to. Harnesses decorate
+ * MCP names (`sakti__manage_task`, `mcp.sakti.complete_task`), so a suffixed
+ * match keeps the guard working across dialects.
+ */
+export const guardedToolName = (rawName: string): string | undefined => {
+  const name = rawName.trim().toLowerCase();
+  for (const guarded of RECEIPT_GUARDED_TOOL_NAMES) {
+    if (
+      name === guarded ||
+      name.endsWith(`__${guarded}`) ||
+      name.endsWith(`.${guarded}`) ||
+      name.endsWith(`:${guarded}`)
+    ) {
+      return guarded;
+    }
+  }
+  return undefined;
+};
+
+/** ACP tool call ids waiting for the orchestration executor they belong to. */
+export interface ToolCallIdRegistry {
+  /** The pending ACP call id for this tool and argument set, consumed once. */
+  readonly claim: (input: {
+    readonly argsJson: string;
+    readonly toolName: string;
+    readonly workspaceId: string;
+  }) => string | undefined;
+  /** Remembers one ACP call announced for a receipt-guarded tool. */
+  readonly note: (input: {
+    readonly argsJson: string;
+    readonly toolCallId: string;
+    readonly toolName: string;
+    readonly workspaceId: string;
+  }) => void;
+}
+
+/**
+ * Correlates an ACP tool call with the orchestration executor it invokes.
+ *
+ * The executors run behind the `/mcp` transport, which never sees the ACP
+ * `toolCallId` the harness assigned to the call, so the hub records the ids the
+ * ACP frames announce and each executor claims the one whose arguments match
+ * its own input. A call that is never announced with matching arguments claims
+ * nothing and runs unguarded — the safe direction, because the receipt only
+ * ever protects against a harness replaying one tool call.
+ */
+export const createToolCallIdRegistry = (): ToolCallIdRegistry => {
+  const pending = new Map<string, { argsJson: string; toolCallId: string }[]>();
+  const keyOf = (workspaceId: string, toolName: string): string =>
+    `${workspaceId}\u0000${toolName}`;
+  return {
+    claim: ({ argsJson, toolName, workspaceId }) => {
+      const key = keyOf(workspaceId, toolName);
+      const entries = pending.get(key);
+      if (entries === undefined) {
+        return undefined;
+      }
+      const index = entries.findIndex((entry) => entry.argsJson === argsJson);
+      const claimed = index === -1 ? undefined : entries[index];
+      if (claimed === undefined) {
+        return undefined;
+      }
+      entries.splice(index, 1);
+      if (entries.length === 0) {
+        pending.delete(key);
+      }
+      return claimed.toolCallId;
+    },
+    note: ({ argsJson, toolCallId, toolName, workspaceId }) => {
+      if (!RECEIPT_GUARDED_TOOL_NAMES.has(toolName)) {
+        return;
+      }
+      const key = keyOf(workspaceId, toolName);
+      const entries = pending.get(key) ?? [];
+      entries.push({ argsJson, toolCallId });
+      while (entries.length > MAX_PENDING_TOOL_CALLS) {
+        entries.shift();
+      }
+      pending.set(key, entries);
+    },
+  };
+};
+
+/** The ledger surface `withToolReceipt` needs; `OrchestrationStore` fits. */
+export interface ToolReceiptLedger {
+  readonly peekReceipt: (input: ReceiptKeyInput) => ReceiptSnapshot | null;
+  readonly recordReceipt: (input: RecordReceiptInput) => void;
+}
+
+/**
+ * Receipt-guards one leader orchestration tool call.
+ *
+ * A call with a known ACP `toolCallId` peeks the ledger first, so a harness
+ * retry of that same call replays the stored result instead of running the
+ * mutation again; a first execution runs the executor and records its JSON
+ * result. The peek and the record are two statements around an `await`, which
+ * would be racy for a correctness guard — that is acceptable here because the
+ * underlying store mutations are already compare-and-set guarded (attempt
+ * claims, settlements, task transitions). This receipt is UX-level replay
+ * protection against an ACP retry of one tool call, not the correctness
+ * boundary.
+ *
+ * A call with no `toolCallId` is not guarded at all rather than deduplicated
+ * under one empty id, and a failed execution records nothing so a genuine retry
+ * can surface the error again.
+ */
+export const withToolReceipt = <A, E, R>(input: {
+  readonly commandType: string;
+  readonly ledger: ToolReceiptLedger;
+  readonly run: Effect.Effect<A, E, R>;
+  readonly scopeId: string;
+  readonly toolCallId: string | undefined;
+}): Effect.Effect<A, E, R> =>
+  Effect.gen(function* toolReceipt() {
+    const { commandType, ledger, scopeId, toolCallId } = input;
+    if (toolCallId === undefined || toolCallId.length === 0) {
+      return yield* input.run;
+    }
+    const stored = ledger.peekReceipt({ requestId: toolCallId, scopeId });
+    if (stored !== null) {
+      return JSON.parse(stored.resultJson) as A;
+    }
+    const result = yield* input.run;
+    const resultJson = JSON.stringify(result);
+    if (resultJson !== undefined) {
+      ledger.recordReceipt({
+        commandType,
+        requestId: toolCallId,
+        resultJson,
+        scopeId,
+      });
+    }
+    return result;
+  });
 
 /**
  * Persisted model/thinking preferences that still differ from the options the
@@ -1090,6 +1264,12 @@ export class ChatHub extends Context.Service<
           lastActivityAt: number;
         }
         const runningBackgroundTools = new Map<string, Map<string, string>>();
+        /**
+         * ACP tool call ids of the leader's orchestration mutations, recorded
+         * from the tool-call frames and claimed by the executors those frames
+         * announce (see `createToolCallIdRegistry`).
+         */
+        const leaderToolCalls = createToolCallIdRegistry();
         const postSettleHolds = new Map<string, PostSettleHold>();
         const postSettleFibers = new Map<string, Fiber.Fiber<void, never>>();
         const postSettleQuietDebounceMs =
@@ -1413,7 +1593,23 @@ export class ChatHub extends Context.Service<
               active.toolCalls.get(update.toolCallId),
               update
             );
+            const firstFrame = !active.toolCalls.has(update.toolCallId);
             active.toolCalls.set(update.toolCallId, payload);
+            // First sight of a receipt-guarded orchestration call: remember its
+            // ACP id so the executor it is about to invoke can replay a retry
+            // of this exact call instead of re-running the mutation.
+            const guardedName =
+              payload.toolName === undefined
+                ? undefined
+                : guardedToolName(payload.toolName);
+            if (firstFrame && guardedName !== undefined) {
+              leaderToolCalls.note({
+                argsJson: stableToolJson(payload.rawInput ?? {}),
+                toolCallId: update.toolCallId,
+                toolName: guardedName,
+                workspaceId,
+              });
+            }
             console.log("[chat-hub] tool_call", {
               workspaceId,
               toolCallId: payload.toolCallId,
@@ -5977,24 +6173,51 @@ export class ChatHub extends Context.Service<
             };
           });
 
+        /**
+         * The ACP tool call id this executor run belongs to, when the hub saw
+         * the frame that announced it. Missing means this call is never
+         * deduplicated, which is the safe direction: the receipt only protects
+         * against a harness replaying one tool call.
+         */
+        const toolCallIdFor = (
+          workspaceId: string,
+          toolName: string,
+          args: unknown
+        ): string | undefined =>
+          leaderToolCalls.claim({
+            argsJson: stableToolJson(args),
+            toolName,
+            workspaceId,
+          });
+
         const missionTools: MissionToolExecutor = {
           explore: runExploreSubagent,
           completeTask: (workerWorkspaceId, input) =>
-            Effect.gen(function* completeTask() {
-              const worker = yield* requireWorkspaceRow(workerWorkspaceId);
-              if (worker.kind !== "worker") {
-                return yield* missionError(
-                  "wrong_workspace_kind",
-                  "complete_task is only available to a worker workspace"
-                );
-              }
-              return yield* scheduler.handleCompleteTask({
+            withToolReceipt({
+              commandType: "complete_task",
+              ledger: orchestrationStore,
+              run: Effect.gen(function* completeTask() {
+                const worker = yield* requireWorkspaceRow(workerWorkspaceId);
+                if (worker.kind !== "worker") {
+                  return yield* missionError(
+                    "wrong_workspace_kind",
+                    "complete_task is only available to a worker workspace"
+                  );
+                }
+                return yield* scheduler.handleCompleteTask({
+                  workerWorkspaceId,
+                  summary: input.summary,
+                  ...(input.outputJson === undefined
+                    ? {}
+                    : { outputJson: input.outputJson }),
+                });
+              }),
+              scopeId: workerWorkspaceId,
+              toolCallId: toolCallIdFor(
                 workerWorkspaceId,
-                summary: input.summary,
-                ...(input.outputJson === undefined
-                  ? {}
-                  : { outputJson: input.outputJson }),
-              });
+                "complete_task",
+                input
+              ),
             }),
           createMission,
           getMission: (workspaceId, missionId) =>
@@ -6086,17 +6309,29 @@ export class ChatHub extends Context.Service<
               );
             }),
           manageTask: (missionWorkspaceId, input) =>
-            Effect.gen(function* manageTask() {
-              const mission = yield* requireMission(missionWorkspaceId);
-              return yield* scheduler.handleManageTask({
-                action: input.action,
-                missionId: mission.id,
-                taskId: input.taskId,
-                ...(input.reason === undefined ? {} : { reason: input.reason }),
-                ...(input.subtasks === undefined
-                  ? {}
-                  : { subtasks: input.subtasks }),
-              });
+            withToolReceipt({
+              commandType: "manage_task",
+              ledger: orchestrationStore,
+              run: Effect.gen(function* manageTask() {
+                const mission = yield* requireMission(missionWorkspaceId);
+                return yield* scheduler.handleManageTask({
+                  action: input.action,
+                  missionId: mission.id,
+                  taskId: input.taskId,
+                  ...(input.reason === undefined
+                    ? {}
+                    : { reason: input.reason }),
+                  ...(input.subtasks === undefined
+                    ? {}
+                    : { subtasks: input.subtasks }),
+                });
+              }),
+              scopeId: missionWorkspaceId,
+              toolCallId: toolCallIdFor(
+                missionWorkspaceId,
+                "manage_task",
+                input
+              ),
             }),
           messageLeader: (workerWorkspaceId, input) =>
             Effect.gen(function* messageLeader() {
@@ -6114,14 +6349,24 @@ export class ChatHub extends Context.Service<
               });
             }),
           messageWorker: (missionWorkspaceId, input) =>
-            Effect.gen(function* messageWorker() {
-              const mission = yield* requireMission(missionWorkspaceId);
-              return yield* scheduler.handleMessageWorker({
-                message: input.message,
-                missionId: mission.id,
-                taskId: input.taskId,
-                ...(input.mode === undefined ? {} : { mode: input.mode }),
-              });
+            withToolReceipt({
+              commandType: "message_worker",
+              ledger: orchestrationStore,
+              run: Effect.gen(function* messageWorker() {
+                const mission = yield* requireMission(missionWorkspaceId);
+                return yield* scheduler.handleMessageWorker({
+                  message: input.message,
+                  missionId: mission.id,
+                  taskId: input.taskId,
+                  ...(input.mode === undefined ? {} : { mode: input.mode }),
+                });
+              }),
+              scopeId: missionWorkspaceId,
+              toolCallId: toolCallIdFor(
+                missionWorkspaceId,
+                "message_worker",
+                input
+              ),
             }),
           orchestrationStatus: (missionWorkspaceId) =>
             Effect.gen(function* orchestrationStatus() {
