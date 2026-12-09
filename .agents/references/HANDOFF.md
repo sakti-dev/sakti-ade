@@ -1,5 +1,18 @@
 # Session Handoff (2026-12-07)
 
+## Latest Update — Orchestration Restart Parking (2026-12-10)
+
+- **Branch / HEAD**: `main` through `8c712a9`, building on the earlier orchestration reliability work at `40c95a8`.
+- **Restart behavior**: startup recovery hard-parks stale `starting`, `running`, and `parked` attempts as `interrupted`; it does not schedule work, retry tasks, or wake the Leader. The run remains non-schedulable until the human presses **Resume All**.
+- **Resume behavior**: Resume All revives the same attempt, worker workspace, worktree, branch, and saved harness context. Capacity-skipped attempts revive when a slot frees. Missing worktrees fall back to a fresh attempt; failed session delivery falls back to a fresh attempt on the same worktree and branch. Parked attempts stay `parked` and their outstanding question is re-briefed to the Leader.
+- **Leader / UI contract**: `manage_task retry` and `split` refuse interrupted runs with the canonical Resume All message; every Leader prompt teaches the gate. The desktop DAG shows an **Interrupted** badge and **Resume All** action.
+- **Schema**: migration 23 rebuilds the run/attempt tables to widen CHECK constraints and adds `revival_count` / `last_revived_at`; interrupted attempts are protected from reaping/sweeping but hold no capacity.
+- **Decision record**: [docs/adr/0005-restart-parking-and-resume-in-place.md](docs/adr/0005-restart-parking-and-resume-in-place.md).
+- **Verified**: root `pnpm test` passed (`11/11` tasks; server 651 tests, desktop 350 tests); root `pnpm typecheck` passed (`7/7`); changed-line Ultracite findings: 0. Migration 23 applied to a copy of the live DB with `integrity_check = ok`, no foreign-key violations, 16 attempts / 1 run preserved, and the live-attempt index including `interrupted`.
+- **Remaining**: manual desktop smoke — restart mid-mission, confirm nothing launches and the UI shows Interrupted, then press Resume All and confirm the same workers continue in their worktrees.
+
+The remainder of this file is the earlier 2026-12-07 handoff snapshot.
+
 ## Current Repo State
 
 - **Branch / HEAD**: `main` through `23a4aec` (building on `.scratch/sakti-v1-completion` tickets 01–08 at `2577b20`).
