@@ -3778,6 +3778,14 @@ describe("DagScheduler recovery honesty", () => {
       );
       expect(sandbox.calls.wakeLeader).toHaveLength(0);
       expect(sandbox.calls.started).toHaveLength(1);
+
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+
+      expect(sandbox.store.listPendingWakes(runId)).toHaveLength(0);
+      expect(sandbox.calls.wakeLeader).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader[0]?.prompt).toContain(
+        "restart intervention brief"
+      );
     } finally {
       sandbox.dispose();
     }
@@ -3871,18 +3879,14 @@ describe("DagScheduler recovery honesty", () => {
       expect(after.id).toBe(before.id);
       expect(after.workerWorkspaceId).toBe(before.workerWorkspaceId);
       expect(after.worktreePath).toBe(before.worktreePath);
-      expect(after.status).toBe("running");
+      expect(after.status).toBe("parked");
+      expect(taskByKey(sandbox, "a").status).toBe("parked");
       expect(after.revivalCount).toBe(1);
       expect(attemptsFor(sandbox, before.taskId)).toHaveLength(1);
-      expect(sandbox.calls.started).toHaveLength(2);
-      expect(sandbox.calls.started[1]?.prompt).toContain(
+      expect(sandbox.calls.started).toHaveLength(1);
+      expect(sandbox.calls.wakeLeader).toHaveLength(2);
+      expect(sandbox.calls.wakeLeader.at(-1)?.prompt).toContain(
         "Should alpha export a factory?"
-      );
-      expect(sandbox.calls.started[1]?.prompt).toContain(
-        "Do not treat the restart as an answer"
-      );
-      expect(sandbox.calls.started[1]?.prompt).not.toContain(
-        "may have completed or may still be running"
       );
     } finally {
       sandbox.dispose();

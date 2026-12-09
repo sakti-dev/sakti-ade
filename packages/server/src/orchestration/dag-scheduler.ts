@@ -801,21 +801,6 @@ ${ownedPaths}
 Finish the remaining work, run the relevant checks, commit it, and call \`complete_task\`. Use \`message_leader\` for progress or questions.`;
 };
 
-/** The prompt that restores a parked worker's outstanding question. */
-export const buildQuestionRebriefPrompt = (input: {
-  readonly attemptNumber: number;
-  readonly question: string;
-  readonly taskKey: string;
-  readonly taskTitle: string;
-  readonly worktreePath: string;
-}): string => `# Resume parked task \`${input.taskKey}\` — ${input.taskTitle}
-
-The app restarted while attempt ${input.attemptNumber} in \`${input.worktreePath}\` was waiting for a Leader reply. Your outstanding question was:
-
-> ${input.question.trim()}
-
-Do not treat the restart as an answer. Re-read the latest Mission messages for a reply. If the Leader has answered, continue the task with that answer; otherwise wait for the reply instead of duplicating or abandoning the work.`;
-
 /** The prompt that continues an attempt whose branch conflicted on merge. */
 export const buildConflictRepairPrompt = (input: {
   readonly conflictPaths: readonly string[];
@@ -3769,6 +3754,12 @@ export const createDagScheduler = (
       const runtimeEpoch = store.getRuntimeEpoch();
       const context = yield* callbacks.missionContext(run.missionWorkspaceId);
       const revivedTaskIds: string[] = [];
+      const pendingWakeAttemptIds = new Set(
+        store
+          .listPendingWakes(run.id)
+          .flatMap((wake) => (wake.attemptId === null ? [] : [wake.attemptId]))
+      );
+      let parkedFallbackQuestion: string | null = null;
       setRunStatus(run.id, "running");
       for (const attempt of interrupted) {
         if (store.countRunningAttempts(run.id) >= run.maxConcurrent) {
@@ -3810,7 +3801,15 @@ export const createDagScheduler = (
         });
         workerWorkspaces.add(attempt.workerWorkspaceId);
         dispatchAttempts.set(attempt.workerWorkspaceId, attempt.id);
-        let prompt: string;
+        store.recordMessage({
+          attemptId: attempt.id,
+          body: `revived attempt ${attempt.attemptNumber} in place after human Resume All`,
+          generation: run.consumerGeneration,
+          kind: "progress",
+          runId: run.id,
+          sender: "leader",
+          taskId: task.id,
+        });
         if (parked) {
           const question = store
             .getRunSnapshot(run.id)
@@ -3821,34 +3820,23 @@ export const createDagScheduler = (
                 message.sender === "worker"
             )
             .at(-1);
-          prompt = buildQuestionRebriefPrompt({
-            attemptNumber: attempt.attemptNumber,
-            question:
-              question?.body ??
-              "The original question was not retained; check the Mission timeline before continuing.",
-            taskKey: task.key,
-            taskTitle: task.title,
-            worktreePath: attempt.worktreePath,
-          });
-        } else {
-          prompt = buildContinuationPrompt({
-            attemptNumber: attempt.attemptNumber,
-            missionBranch: context?.missionBranch ?? attempt.branch,
-            ownedPaths: parseStringArray(task.ownedPathsJson),
-            taskDescription: task.description,
-            taskKey: task.key,
-            taskTitle: task.title,
-            worktreePath: attempt.worktreePath,
-          });
+          if (
+            question !== undefined &&
+            !pendingWakeAttemptIds.has(attempt.id)
+          ) {
+            parkedFallbackQuestion ??= question.body;
+          }
+          revivedTaskIds.push(task.id);
+          continue;
         }
-        store.recordMessage({
-          attemptId: attempt.id,
-          body: `revived attempt ${attempt.attemptNumber} in place after human Resume All`,
-          generation: run.consumerGeneration,
-          kind: "progress",
-          runId: run.id,
-          sender: "leader",
-          taskId: task.id,
+        const prompt = buildContinuationPrompt({
+          attemptNumber: attempt.attemptNumber,
+          missionBranch: context?.missionBranch ?? attempt.branch,
+          ownedPaths: parseStringArray(task.ownedPathsJson),
+          taskDescription: task.description,
+          taskKey: task.key,
+          taskTitle: task.title,
+          worktreePath: attempt.worktreePath,
         });
         const delivery = yield* callbacks
           .startWorkerTurn(
@@ -3888,6 +3876,26 @@ export const createDagScheduler = (
         }
         yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
         revivedTaskIds.push(task.id);
+      }
+      for (const wake of store.listPendingWakes(run.id)) {
+        yield* callbacks
+          .wakeLeader(run.missionWorkspaceId, wake.body, { wakeId: wake.id })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.sync(() => {
+                console.log("[dag-scheduler] resume.wake_redrive_failed", {
+                  cause: String(cause),
+                  wakeId: wake.id,
+                });
+              })
+            )
+          );
+      }
+      if (parkedFallbackQuestion !== null) {
+        yield* callbacks.wakeLeader(
+          run.missionWorkspaceId,
+          `# Interrupted worker needs a Leader reply\n\nThe app restarted while this worker was parked. Its outstanding question is still unanswered:\n\n${parkedFallbackQuestion}`
+        );
       }
       return revivedTaskIds;
     });
