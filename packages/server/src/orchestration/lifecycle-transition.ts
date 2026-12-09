@@ -43,11 +43,14 @@ export const LEGAL_TASK_TRANSITIONS: Record<string, readonly string[]> = {
   completed: ["completed"],
   failed: ["failed", "ready"],
   integrating: ["integrating", "completed", "failed", "cancelled"],
-  parked: ["parked", "running", "failed", "cancelled"],
+  // `ready` is the retry edge: a dead worker hands its task back for another
+  // attempt. Reopening never leaves `completed`/`integrating`/`cancelled`.
+  parked: ["parked", "ready", "running", "failed", "cancelled"],
   pending: ["pending", "ready", "cancelled"],
   ready: ["ready", "running", "cancelled"],
   running: [
     "running",
+    "ready",
     "parked",
     "integrating",
     "completed",
@@ -62,7 +65,9 @@ export const LEGAL_ATTEMPT_TRANSITIONS: Record<string, readonly string[]> = {
   circuit_broken: ["circuit_broken"],
   completed: ["completed"],
   failed: ["failed"],
-  parked: ["parked", "running", "failed", "cancelled"],
+  // An attempt that exhausts `maxRetries` trips the breaker from wherever it
+  // was still live, including a park or a preparation that never dispatched.
+  parked: ["parked", "running", "failed", "circuit_broken", "cancelled"],
   running: [
     "running",
     "parked",
@@ -71,7 +76,14 @@ export const LEGAL_ATTEMPT_TRANSITIONS: Record<string, readonly string[]> = {
     "circuit_broken",
     "cancelled",
   ],
-  starting: ["starting", "running", "failed", "cancelled"],
+  starting: [
+    "starting",
+    "running",
+    "completed",
+    "failed",
+    "circuit_broken",
+    "cancelled",
+  ],
 };
 
 const LEGAL_TRANSITIONS: Record<

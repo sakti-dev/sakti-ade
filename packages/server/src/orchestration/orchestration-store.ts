@@ -15,7 +15,13 @@ import {
   orchestrationTasks,
 } from "../db/schema.ts";
 import type { TaskTodoItemDto } from "../protocol.ts";
-import { transitionTask } from "./lifecycle-transition.ts";
+import {
+  beginLifecycleWriteTransaction,
+  commitLifecycleWriteTransaction,
+  rollbackLifecycleWriteTransaction,
+  transitionAttempt,
+  transitionTask,
+} from "./lifecycle-transition.ts";
 
 /**
  * SQLite-backed Phase 2 orchestration state: runs, task DAGs, worker attempts,
@@ -64,6 +70,33 @@ const ACTIVE_RUN_STATUSES: readonly OrchestrationRunStatus[] = SCHEDULABLE_RUN_S
 
 /** Attempt statuses that still occupy a concurrency slot. */
 const RUNNING_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = ["starting", "running"];
+
+/**
+ * Attempt statuses a settlement may still close. Anything else is final, so a
+ * repeated settlement reports the stored row instead of writing a second time.
+ */
+const SETTLEABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
+  "starting",
+  "running",
+  "parked",
+];
+
+/**
+ * Task statuses a failed attempt may reopen. `completed`, `integrating` and
+ * `cancelled` are never reopened by a late failure.
+ */
+const REOPENABLE_TASK_STATUSES: readonly OrchestrationTaskStatus[] = ["running", "parked"];
+
+/**
+ * Attempt statuses `complete_task` may close. `starting` is included because a
+ * fast worker can report before the dispatch stamp lands; everything settled is
+ * refused with `LifecycleConflictError`.
+ */
+const COMPLETABLE_ATTEMPT_STATUSES: readonly OrchestrationAttemptStatus[] = [
+  "starting",
+  "running",
+  "parked",
+];
 
 /** Newest messages returned by `getRunSnapshot` per run. */
 const SNAPSHOT_MESSAGE_LIMIT = 50;
@@ -646,121 +679,126 @@ export class OrchestrationStore {
   }
 
   /**
-   * Closes a failed attempt. The task either returns to `ready` for another
+   * Closes a failed attempt under a compare-and-set guard. The attempt must
+   * still be live (`starting|running|parked`); an already terminal attempt is
+   * reported as-is without a write, so a settlement that runs twice — a raced
+   * turn-end plus a watchdog, say — is idempotent instead of corrupting.
+   *
+   * The task only moves when this was its **only** live attempt and the task is
+   * still in flight (`running|parked`): it returns to `ready` for another
    * worker or, once `failureCount` reaches `maxRetries`, trips the circuit
-   * breaker: the attempt is `circuit_broken` and the task `failed`.
+   * breaker (attempt `circuit_broken`, task `failed`). A late failure can never
+   * reopen a `completed`, `integrating` or `cancelled` task, and a surplus
+   * duplicate's death can never disturb a task that still has a live worker.
    */
   recordAttemptFailure(input: RecordAttemptFailureInput): AttemptFailureOutcome {
-    return transaction(this.sqlite, (): AttemptFailureOutcome => {
-      const attempt = this.db
-        .select()
-        .from(orchestrationAttempts)
-        .where(eq(orchestrationAttempts.id, input.attemptId))
-        .get();
-      if (attempt === undefined) {
-        throw new Error(`orchestration attempt not found: ${input.attemptId}`);
-      }
-      const task = this.requireTask(attempt.taskId);
-      const endedAt = nowIso();
-      const failureCount = task.failureCount + 1;
-      const circuitBroken = failureCount >= task.maxRetries;
-      const nextAttempt: OrchestrationAttemptRow = {
-        ...attempt,
-        endedAt,
-        failedStage: input.failedStage,
-        lastError: input.lastError ?? null,
-        liveness: "exited",
-        status: circuitBroken ? "circuit_broken" : "failed",
-      };
-      this.db
-        .update(orchestrationAttempts)
-        .set({
-          endedAt: nextAttempt.endedAt,
-          failedStage: nextAttempt.failedStage,
-          lastError: nextAttempt.lastError,
-          liveness: nextAttempt.liveness,
-          status: nextAttempt.status,
-        })
-        .where(eq(orchestrationAttempts.id, attempt.id))
-        .run();
-      const nextTask: OrchestrationTaskRow = {
-        ...task,
-        failureCount,
-        status: circuitBroken ? "failed" : "ready",
-        updatedAt: endedAt,
-      };
-      this.db
-        .update(orchestrationTasks)
-        .set({
-          failureCount: nextTask.failureCount,
-          status: nextTask.status,
-          updatedAt: nextTask.updatedAt,
-        })
-        .where(eq(orchestrationTasks.id, task.id))
-        .run();
-      return { attempt: nextAttempt, circuitBroken, task: nextTask };
-    });
+    const write = beginLifecycleWriteTransaction(this.sqlite, "settle_attempt_failure");
+    try {
+      const outcome = this.settleAttemptFailure(input);
+      commitLifecycleWriteTransaction(this.sqlite, write);
+      return outcome;
+    } catch (error) {
+      rollbackLifecycleWriteTransaction(this.sqlite, write);
+      throw error;
+    }
+  }
+
+  /**
+   * `starting` becomes `running` once the worker's ACP turn is dispatched.
+   * Guarded so a dispatch that lost its claim — or a settled attempt — is never
+   * resurrected; `false` means the attempt was no longer `starting`.
+   */
+  markAttemptDispatched(attemptId: string): boolean {
+    const result = this.sqlite
+      .prepare(
+        `UPDATE orchestration_attempts
+            SET status = 'running', heartbeat_at = NULL, updated_at = ?
+          WHERE id = ? AND status = 'starting'`,
+      )
+      .run(nowIso(), attemptId);
+    return Number(result.changes) === 1;
   }
 
   /**
    * Stores the task's artifact, completes it (and its attempt), then promotes
    * every downstream task whose incoming edges are all `completed`.
+   *
+   * The attempt settles first under a compare-and-set: only an attempt that has
+   * not settled yet (`starting|running|parked`) can be completed, so a
+   * duplicate or late `complete_task` for an already settled attempt throws
+   * `LifecycleConflictError` and writes no second artifact.
    */
   completeTaskAndPromote(input: CompleteTaskInput): CompleteTaskOutcome {
-    return transaction(this.sqlite, (): CompleteTaskOutcome => {
-      const task = this.requireTask(input.taskId);
-      const createdAt = nowIso();
-      const artifact: OrchestrationArtifactRow = {
-        attemptId: input.attemptId,
-        changedFilesJson: JSON.stringify(input.changedFiles ?? []),
-        commitSha: input.commitSha ?? null,
-        createdAt,
-        diffStatText: input.diffStatText ?? null,
-        id: randomUUID(),
-        outputJson: input.outputJson ?? null,
-        summary: input.summary,
-        taskId: task.id,
-      };
-      this.db.insert(orchestrationArtifacts).values(artifact).run();
-      const completedTask: OrchestrationTaskRow = {
-        ...task,
-        resultArtifactId: artifact.id,
-        status: "completed",
-        updatedAt: createdAt,
-      };
-      this.db
-        .update(orchestrationTasks)
-        .set({
-          resultArtifactId: artifact.id,
-          status: completedTask.status,
-          updatedAt: completedTask.updatedAt,
-        })
-        .where(eq(orchestrationTasks.id, task.id))
-        .run();
-      this.db
-        .update(orchestrationAttempts)
-        .set({ endedAt: createdAt, liveness: "exited", status: "completed" })
-        .where(eq(orchestrationAttempts.id, input.attemptId))
-        .run();
+    const write = beginLifecycleWriteTransaction(this.sqlite, "complete_task");
+    try {
+      const outcome = this.completeSettledTask(input);
+      commitLifecycleWriteTransaction(this.sqlite, write);
+      return outcome;
+    } catch (error) {
+      rollbackLifecycleWriteTransaction(this.sqlite, write);
+      throw error;
+    }
+  }
 
-      const promotedTaskIds: string[] = [];
-      const downstream = this.db
-        .select()
-        .from(orchestrationTaskEdges)
-        .where(
-          and(
-            eq(orchestrationTaskEdges.runId, task.runId),
-            eq(orchestrationTaskEdges.fromTaskId, task.id),
-          ),
-        )
-        .all();
-      for (const edge of downstream) {
-        if (this.promoteIfUnblocked(task.runId, edge.toTaskId)) {
-          promotedTaskIds.push(edge.toTaskId);
-        }
-      }
-      return { artifact, promotedTaskIds, task: completedTask };
+  /** Body of `completeTaskAndPromote`; runs inside the caller's transaction. */
+  private completeSettledTask(input: CompleteTaskInput): CompleteTaskOutcome {
+    const task = this.requireTask(input.taskId);
+    const createdAt = nowIso();
+    transitionAttempt(this.sqlite, {
+      from: [...COMPLETABLE_ATTEMPT_STATUSES],
+      id: input.attemptId,
+      projection: {
+        ended_at: createdAt,
+        liveness: "exited",
+        updated_at: createdAt,
+      },
+      to: "completed",
     });
+    const artifact: OrchestrationArtifactRow = {
+      attemptId: input.attemptId,
+      changedFilesJson: JSON.stringify(input.changedFiles ?? []),
+      commitSha: input.commitSha ?? null,
+      createdAt,
+      diffStatText: input.diffStatText ?? null,
+      id: randomUUID(),
+      outputJson: input.outputJson ?? null,
+      summary: input.summary,
+      taskId: task.id,
+    };
+    this.db.insert(orchestrationArtifacts).values(artifact).run();
+    const completedTask: OrchestrationTaskRow = {
+      ...task,
+      resultArtifactId: artifact.id,
+      status: "completed",
+      updatedAt: createdAt,
+    };
+    this.db
+      .update(orchestrationTasks)
+      .set({
+        resultArtifactId: artifact.id,
+        status: completedTask.status,
+        updatedAt: completedTask.updatedAt,
+      })
+      .where(eq(orchestrationTasks.id, task.id))
+      .run();
+
+    const promotedTaskIds: string[] = [];
+    const downstream = this.db
+      .select()
+      .from(orchestrationTaskEdges)
+      .where(
+        and(
+          eq(orchestrationTaskEdges.runId, task.runId),
+          eq(orchestrationTaskEdges.fromTaskId, task.id),
+        ),
+      )
+      .all();
+    for (const edge of downstream) {
+      if (this.promoteIfUnblocked(task.runId, edge.toTaskId)) {
+        promotedTaskIds.push(edge.toTaskId);
+      }
+    }
+    return { artifact, promotedTaskIds, task: completedTask };
   }
 
   /**
@@ -885,6 +923,85 @@ export class OrchestrationStore {
       .where(eq(orchestrationTasks.id, taskId))
       .run();
     return true;
+  }
+
+  /** Body of `recordAttemptFailure`; runs inside the caller's transaction. */
+  private settleAttemptFailure(input: RecordAttemptFailureInput): AttemptFailureOutcome {
+    const attempt = this.requireAttempt(input.attemptId);
+    if (!SETTLEABLE_ATTEMPT_STATUSES.includes(attempt.status)) {
+      return {
+        attempt,
+        circuitBroken: attempt.status === "circuit_broken",
+        task: this.requireTask(attempt.taskId),
+      };
+    }
+    const task = this.requireTask(attempt.taskId);
+    const endedAt = nowIso();
+    const failureCount = task.failureCount + 1;
+    const exhausted = failureCount >= task.maxRetries;
+    transitionAttempt(this.sqlite, {
+      from: [...SETTLEABLE_ATTEMPT_STATUSES],
+      id: attempt.id,
+      projection: {
+        ended_at: endedAt,
+        failed_stage: input.failedStage,
+        last_error: input.lastError ?? null,
+        liveness: "exited",
+        updated_at: endedAt,
+      },
+      to: exhausted ? "circuit_broken" : "failed",
+    });
+    const settledAttempt = this.requireAttempt(attempt.id);
+    // The task reopens only when the attempt that just died was its last live
+    // one; a sibling's failure must leave a task its other worker still holds.
+    const stillLive = this.countLiveAttemptsForTask(task.id);
+    if (stillLive > 0 || !REOPENABLE_TASK_STATUSES.includes(task.status)) {
+      return { attempt: settledAttempt, circuitBroken: false, task };
+    }
+    const settled = transitionTask(this.sqlite, {
+      from: [...REOPENABLE_TASK_STATUSES],
+      id: task.id,
+      projection: {
+        failure_count: failureCount,
+        updated_at: endedAt,
+      },
+      to: exhausted ? "failed" : "ready",
+    });
+    if (!settled.changed) {
+      return { attempt: settledAttempt, circuitBroken: false, task };
+    }
+    return {
+      attempt: settledAttempt,
+      circuitBroken: exhausted,
+      task: this.requireTask(task.id),
+    };
+  }
+
+  /** Live workers (`starting`/`running`) a task currently holds. */
+  private countLiveAttemptsForTask(taskId: string): number {
+    const row = this.db
+      .select({ count: sql<number>`count(*)` })
+      .from(orchestrationAttempts)
+      .where(
+        and(
+          eq(orchestrationAttempts.taskId, taskId),
+          inArray(orchestrationAttempts.status, [...RUNNING_ATTEMPT_STATUSES]),
+        ),
+      )
+      .get();
+    return Number(row?.count ?? 0);
+  }
+
+  private requireAttempt(attemptId: string): OrchestrationAttemptRow {
+    const attempt = this.db
+      .select()
+      .from(orchestrationAttempts)
+      .where(eq(orchestrationAttempts.id, attemptId))
+      .get();
+    if (attempt === undefined) {
+      throw new Error(`orchestration attempt not found: ${attemptId}`);
+    }
+    return attempt;
   }
 
   private requireTask(taskId: string): OrchestrationTaskRow {

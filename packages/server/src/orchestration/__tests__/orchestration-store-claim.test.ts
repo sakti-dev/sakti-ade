@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { openDb } from "../../db/db.ts";
 import type { OpenedDb } from "../../db/db.ts";
+import { LifecycleConflictError } from "../lifecycle-transition.ts";
 import { OrchestrationStore } from "../orchestration-store.ts";
 import type { ClaimRefused, LaunchClaim } from "../orchestration-store.ts";
 
@@ -280,6 +281,249 @@ describe("OrchestrationStore.claimTaskForLaunch", () => {
       ).toEqual({
         refused: "run_not_schedulable",
       });
+    });
+  });
+});
+
+/** The attempt row as stored, for assertions a snapshot does not expose. */
+const attemptRow = (sqlite: DatabaseSync, attemptId: string) =>
+  sqlite
+    .prepare("SELECT * FROM orchestration_attempts WHERE id = ?")
+    .get(attemptId) as Record<string, unknown> | undefined;
+
+const taskRow = (sqlite: DatabaseSync, taskId: string) =>
+  sqlite
+    .prepare("SELECT * FROM orchestration_tasks WHERE id = ?")
+    .get(taskId) as Record<string, unknown> | undefined;
+
+/**
+ * Inserts a second live attempt for a task the way a pre-guard database could
+ * carry one: the partial unique index is dropped first so the duplicate is
+ * representable, because the store's "is this the last live attempt?" read
+ * must stay honest even when the index is absent.
+ */
+const seedSurplusLiveAttempt = (
+  sqlite: DatabaseSync,
+  input: { readonly taskId: string; readonly workerWorkspaceId: string }
+): string => {
+  sqlite.exec("DROP INDEX IF EXISTS orchestration_attempts_one_live_idx");
+  const id = "attempt-surplus";
+  sqlite
+    .prepare(
+      `INSERT INTO orchestration_attempts
+         (id, task_id, attempt_number, worker_workspace_id, branch, worktree_path, status, liveness, started_at, updated_at)
+       VALUES (?, ?, 2, ?, 'mission/surplus', '/tmp/worktrees/surplus', 'starting', 'live', ?, ?)`
+    )
+    .run(id, input.taskId, input.workerWorkspaceId, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+  return id;
+};
+
+describe("OrchestrationStore.recordAttemptFailure", () => {
+  it("leaves the task running when a surplus attempt dies beside a live one", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const live = expectClaimed(claim(store, runId, taskId, "api"));
+      const surplusId = seedSurplusLiveAttempt(opened.sqlite, {
+        taskId,
+        workerWorkspaceId: live.attempt.workerWorkspaceId,
+      });
+
+      const outcome = store.recordAttemptFailure({
+        attemptId: surplusId,
+        failedStage: "execution",
+        lastError: "duplicate launch died",
+      });
+
+      expect(outcome.attempt.status).toBe("failed");
+      expect(outcome.circuitBroken).toBe(false);
+      expect(statusOf(store, runId, taskId)).toBe("running");
+      expect(taskRow(opened.sqlite, taskId)?.failure_count).toBe(0);
+      expect(attemptRow(opened.sqlite, live.attempt.id)?.status).toBe(
+        "starting"
+      );
+      expect(outcome.task.status).toBe("running");
+    });
+  });
+
+  it("reopens the task for the only live attempt, then trips the breaker", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const first = expectClaimed(claim(store, runId, taskId, "api"));
+
+      const one = store.recordAttemptFailure({
+        attemptId: first.attempt.id,
+        failedStage: "execution",
+        lastError: "boom",
+      });
+
+      expect(one.circuitBroken).toBe(false);
+      expect(one.attempt.status).toBe("failed");
+      expect(one.task.status).toBe("ready");
+      expect(one.task.failureCount).toBe(1);
+      expect(statusOf(store, runId, taskId)).toBe("ready");
+
+      const second = expectClaimed(claim(store, runId, taskId, "api"));
+      const two = store.recordAttemptFailure({
+        attemptId: second.attempt.id,
+        failedStage: "execution",
+        lastError: "boom again",
+      });
+
+      expect(two.circuitBroken).toBe(true);
+      expect(two.attempt.status).toBe("circuit_broken");
+      expect(two.task.status).toBe("failed");
+      expect(two.task.failureCount).toBe(2);
+      expect(statusOf(store, runId, taskId)).toBe("failed");
+    });
+  });
+
+  it("never reopens a task that already completed or moved to integrating", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const claimed = expectClaimed(claim(store, runId, taskId, "api"));
+
+      const lateStatuses = ["completed", "integrating"] as const;
+      for (const status of lateStatuses) {
+        opened.sqlite
+          .prepare("UPDATE orchestration_tasks SET status = ? WHERE id = ?")
+          .run(status, taskId);
+        opened.sqlite
+          .prepare(
+            "UPDATE orchestration_attempts SET status = 'running' WHERE id = ?"
+          )
+          .run(claimed.attempt.id);
+
+        const outcome = store.recordAttemptFailure({
+          attemptId: claimed.attempt.id,
+          failedStage: "execution",
+          lastError: "late failure",
+        });
+
+        expect(outcome.attempt.status).toBe("failed");
+        expect(statusOf(store, runId, taskId)).toBe(status);
+        expect(taskRow(opened.sqlite, taskId)?.failure_count).toBe(0);
+      }
+    });
+  });
+
+  it("re-settles an already terminal attempt without writing again", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const claimed = expectClaimed(claim(store, runId, taskId, "api"));
+      store.recordAttemptFailure({
+        attemptId: claimed.attempt.id,
+        failedStage: "execution",
+        lastError: "first death",
+      });
+
+      const again = store.recordAttemptFailure({
+        attemptId: claimed.attempt.id,
+        failedStage: "integration",
+        lastError: "second death",
+      });
+
+      expect(again.attempt.lastError).toBe("first death");
+      expect(again.attempt.failedStage).toBe("execution");
+      expect(again.task.failureCount).toBe(1);
+      expect(again.task.status).toBe("ready");
+      expect(statusOf(store, runId, taskId)).toBe("ready");
+    });
+  });
+});
+
+describe("OrchestrationStore.markAttemptDispatched", () => {
+  it("moves a starting attempt to running and refuses a settled one", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const claimed = expectClaimed(claim(store, runId, taskId, "api"));
+
+      expect(store.markAttemptDispatched(claimed.attempt.id)).toBe(true);
+      const running = attemptRow(opened.sqlite, claimed.attempt.id);
+      expect(running?.status).toBe("running");
+      expect(running?.heartbeat_at).toBeNull();
+      // A second dispatch of the same attempt is not a resurrection.
+      expect(store.markAttemptDispatched(claimed.attempt.id)).toBe(false);
+
+      store.recordAttemptFailure({
+        attemptId: claimed.attempt.id,
+        failedStage: "execution",
+        lastError: "boom",
+      });
+      expect(store.markAttemptDispatched(claimed.attempt.id)).toBe(false);
+      expect(attemptRow(opened.sqlite, claimed.attempt.id)?.status).toBe(
+        "failed"
+      );
+    });
+  });
+});
+
+describe("OrchestrationStore.completeTaskAndPromote", () => {
+  it("refuses a second completion for an attempt that already settled", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const claimed = expectClaimed(claim(store, runId, taskId, "api"));
+      store.markAttemptDispatched(claimed.attempt.id);
+      store.completeTaskAndPromote({
+        attemptId: claimed.attempt.id,
+        summary: "done",
+        taskId,
+      });
+
+      const artifactsAfterFirst = store.getRunSnapshot(runId)?.artifacts.length;
+
+      expect(() =>
+        store.completeTaskAndPromote({
+          attemptId: claimed.attempt.id,
+          summary: "done again",
+          taskId,
+        })
+      ).toThrow(LifecycleConflictError);
+      expect(store.getRunSnapshot(runId)?.artifacts).toHaveLength(
+        artifactsAfterFirst ?? 0
+      );
+    });
+  });
+
+  it("refuses to complete a task whose attempt already failed", () => {
+    withDb(({ opened, store }) => {
+      const { runId, taskIdFor } = seedRun(store, opened.sqlite, {
+        keys: ["api"],
+      });
+      const taskId = taskIdFor("api");
+      const claimed = expectClaimed(claim(store, runId, taskId, "api"));
+      store.recordAttemptFailure({
+        attemptId: claimed.attempt.id,
+        failedStage: "execution",
+        lastError: "boom",
+      });
+
+      expect(() =>
+        store.completeTaskAndPromote({
+          attemptId: claimed.attempt.id,
+          summary: "done",
+          taskId,
+        })
+      ).toThrow(LifecycleConflictError);
+      expect(store.getRunSnapshot(runId)?.artifacts).toHaveLength(0);
+      expect(statusOf(store, runId, taskId)).toBe("ready");
     });
   });
 });

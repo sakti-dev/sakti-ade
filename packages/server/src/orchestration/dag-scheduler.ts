@@ -49,6 +49,7 @@ import type {
   TaskSpecInput,
 } from "./dag-graph.ts";
 import { detectOverlappingOwnedPaths, validateDagGraph } from "./dag-graph.ts";
+import { LifecycleConflictError } from "./lifecycle-transition.ts";
 import {
   contractFilesOf,
   SCHEDULABLE_RUN_STATUSES,
@@ -56,6 +57,9 @@ import {
   todosOfTask,
 } from "./orchestration-store.ts";
 import type {
+  AttemptFailureOutcome,
+  CompleteTaskInput,
+  CompleteTaskOutcome,
   CreatedRunGraph,
   OrchestrationArtifactRow,
   OrchestrationAttemptRow,
@@ -66,6 +70,7 @@ import type {
   OrchestrationStore,
   OrchestrationTaskRow,
   OrchestrationTaskStatus,
+  RecordAttemptFailureInput,
 } from "./orchestration-store.ts";
 import type { WatchdogAlert, WatchdogToolEvent } from "./struggle-watchdog.ts";
 import { StruggleWatchdog } from "./struggle-watchdog.ts";
@@ -1374,6 +1379,48 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     );
 
   /**
+   * Settles one attempt through the store's compare-and-set. `null` means a
+   * sibling path already settled it — an expected outcome after the claim
+   * guards, so it is logged instead of surfaced to the Leader.
+   */
+  const settleAttemptFailureOrConflict = (
+    input: RecordAttemptFailureInput,
+    context: Record<string, unknown>,
+  ): AttemptFailureOutcome | null => {
+    try {
+      return store.recordAttemptFailure(input);
+    } catch (error) {
+      if (!(error instanceof LifecycleConflictError)) {
+        throw error;
+      }
+      console.log("[dag-scheduler] settle.conflict", {
+        attemptId: input.attemptId,
+        reason: error.message,
+        ...context,
+      });
+      return null;
+    }
+  };
+
+  /** Same guard for `complete_task`: `null` means the attempt already settled. */
+  const completeTaskOrConflict = (input: CompleteTaskInput): CompleteTaskOutcome | null => {
+    try {
+      return store.completeTaskAndPromote(input);
+    } catch (error) {
+      if (!(error instanceof LifecycleConflictError)) {
+        throw error;
+      }
+      console.log("[dag-scheduler] settle.conflict", {
+        attemptId: input.attemptId,
+        reason: error.message,
+        stage: "complete_task",
+        taskId: input.taskId,
+      });
+      return null;
+    }
+  };
+
+  /**
    * `complete_task`: validates the worker's output, merges its branch under the
    * per-Mission mutex, promotes downstream tasks, and hands the Mission to
    * Adversarial Review once every non-verify task is done.
@@ -1431,7 +1478,7 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       }
 
       clearWatchdogAttempt(attempt.workerWorkspaceId);
-      const completed = store.completeTaskAndPromote({
+      const completed = completeTaskOrConflict({
         attemptId: attempt.id,
         changedFiles: integrated.changedFiles,
         commitSha: integrated.mergeCommitSha,
@@ -1440,6 +1487,14 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         summary: input.summary,
         taskId: task.id,
       });
+      if (completed === null) {
+        const current = latestAttemptForTask(task.id);
+        const status = current !== null && current.id === attempt.id ? current.status : "settled";
+        return yield* missionError(
+          "invalid_input",
+          `attempt ${attempt.id} already settled (status: ${status})`,
+        );
+      }
       removeWorkerWorktree({
         projectRoot: context.projectRoot,
         workerBranch: attempt.branch,
@@ -1493,13 +1548,21 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
       }
       const task = requireTask(attempt.taskId);
       const run = requireRun(task.runId);
-      const outcome = store.recordAttemptFailure({
-        attemptId: attempt.id,
-        failedStage: "execution",
-        lastError: errorText ?? "worker turn ended without complete_task or message_leader",
-      });
+      const outcome = settleAttemptFailureOrConflict(
+        {
+          attemptId: attempt.id,
+          failedStage: "execution",
+          lastError: errorText ?? "worker turn ended without complete_task or message_leader",
+        },
+        { stage: "worker.turn_ended", taskId: task.id },
+      );
       clearWatchdogAttempt(workerWorkspaceId);
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+      if (outcome === null) {
+        // Another path — a completion, the reaper, a cancel — settled this
+        // attempt first; there is nothing left to settle or escalate.
+        return;
+      }
 
       if (outcome.circuitBroken) {
         yield* escalateToLeader({
@@ -1964,8 +2027,9 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
 
   /**
    * Settles a claimed attempt whose preparation died: its worktree could not be
-   * created, or its first turn could not start. Safe to run twice — the store's
-   * settlement is idempotent for an already settled attempt.
+   * created, or its first turn could not start. The store's settlement is
+   * compare-and-set guarded, so a second caller (a raced turn-end, the reaper)
+   * finds the attempt already terminal and this becomes a logged no-op.
    */
   const settleFailedAttempt = (input: {
     readonly attemptId: string;
@@ -1977,11 +2041,18 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
   }): Effect.Effect<void> =>
     Effect.gen(function* settleFailed() {
       clearWatchdogAttempt(input.workerWorkspaceId);
-      const outcome = store.recordAttemptFailure({
-        attemptId: input.attemptId,
-        failedStage: input.failedStage,
-        lastError: input.lastError,
-      });
+      const outcome = settleAttemptFailureOrConflict(
+        {
+          attemptId: input.attemptId,
+          failedStage: input.failedStage,
+          lastError: input.lastError,
+        },
+        { stage: "launch.prepare", taskId: input.task.id },
+      );
+      if (outcome === null) {
+        yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
+        return;
+      }
       console.log("[dag-scheduler] launch.settle.failed", {
         attemptId: input.attemptId,
         failedStage: input.failedStage,
@@ -2084,7 +2155,14 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
         }),
         run.missionWorkspaceId,
       );
-      markAttemptRunning(attempt.id);
+      if (!store.markAttemptDispatched(attempt.id)) {
+        // The attempt settled while its worktree was prepared (a cancel or an
+        // interrupt): the dispatch is a logged no-op, never a resurrection.
+        console.log("[dag-scheduler] launch.dispatch.stale", {
+          attemptId: attempt.id,
+          taskId: task.id,
+        });
+      }
       yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
     }).pipe(
       Effect.catchCause((cause) =>
@@ -2655,14 +2733,6 @@ export const createDagScheduler = (options: DagSchedulerOptions): DagScheduler =
     db.update(orchestrationTasks)
       .set({ status, updatedAt: nowIso() })
       .where(eq(orchestrationTasks.id, taskId))
-      .run();
-  };
-
-  /** `starting` becomes `running` once the worker's ACP turn is dispatched. */
-  const markAttemptRunning = (attemptId: string): void => {
-    db.update(orchestrationAttempts)
-      .set({ status: "running" })
-      .where(eq(orchestrationAttempts.id, attemptId))
       .run();
   };
 
