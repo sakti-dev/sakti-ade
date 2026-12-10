@@ -5,6 +5,7 @@ import path from "node:path";
 import { Effect, Exit, Scope } from "effect";
 import { describe, expect, it } from "vite-plus/test";
 
+import { openDb } from "../db/db.ts";
 import type { BlockPayload, ServerEvent } from "../protocol.ts";
 import { startRuntime, type RuntimeHandle } from "../runtime.ts";
 
@@ -1112,6 +1113,73 @@ describe("ACP resilience (Phase 5: post-settle continuation & background work)",
 });
 
 describe("ACP resilience (Phase 6: pre-dispatch crash recovery & handshake retry)", () => {
+  it("commits review acceptance with the turn and never replays a crashed reviewer as a user message", async () => {
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "sakti-review-reservation-")
+    );
+    const label = "review-crash";
+    const workspaceId = "review-mission";
+    try {
+      const first = await startTestRuntime(dir, label);
+      try {
+        await seedWorkspace(first.runtime, workspaceId);
+        const opened = openDb(path.join(dir, `${label}.sqlite3`));
+        try {
+          opened.sqlite
+            .prepare(
+              "UPDATE workspaces SET phase = 'build', kind = 'mission' WHERE id = ?"
+            )
+            .run(workspaceId);
+          opened.sqlite
+            .prepare(
+              "INSERT INTO orchestration_runs(id, mission_workspace_id, mode, status) VALUES ('r', ?, 'dag', 'completed')"
+            )
+            .run(workspaceId);
+          opened.sqlite.exec(
+            "INSERT INTO orchestration_tasks(id, run_id, key, title, description, role, status) VALUES ('t','r','task','Task','Task','worker','completed')"
+          );
+          opened.sqlite.exec(
+            "INSERT INTO orchestration_review_handoffs(run_id) VALUES ('r')"
+          );
+          const reserve = () =>
+            Effect.runPromise(
+              first.runtime.historyStore.createTurn(
+                workspaceId,
+                "Review the merge",
+                "r"
+              )
+            );
+          const created = await reserve();
+          expect(created.turnId).toBe("review:r");
+          await expect(reserve()).rejects.toThrow();
+          expect(
+            opened.sqlite
+              .prepare("SELECT phase FROM workspaces WHERE id = ?")
+              .get(workspaceId)?.phase
+          ).toBe("verify");
+        } finally {
+          opened.sqlite.close();
+        }
+      } finally {
+        await Effect.runPromise(Scope.close(first.scope, Exit.void));
+      }
+      const second = await startTestRuntime(dir, label);
+      try {
+        expect(
+          await Effect.runPromise(
+            second.runtime.historyStore.listQueuedMessages(workspaceId)
+          )
+        ).toEqual([]);
+        const turns = await fetchTurns(second.runtime, workspaceId);
+        expect(turns.map((turn) => turn.status)).toEqual(["interrupted"]);
+      } finally {
+        await Effect.runPromise(Scope.close(second.scope, Exit.void));
+      }
+    } finally {
+      fs.rmSync(dir, { force: true, recursive: true });
+    }
+  });
+
   it("separates dispatched vs undispatched crashes on restart and restores undispatched turns into queued_messages", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-predispatch-"));
     try {

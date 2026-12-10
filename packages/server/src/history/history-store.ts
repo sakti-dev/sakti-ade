@@ -306,6 +306,39 @@ const recoverCrashingTurnsAtBoot = (
     { id: string; user_text: string }[]
   >();
   for (const row of streamingTurns) {
+    // A reviewer prompt must never enter the ordinary user-message replay queue.
+    // Once a local review turn exists, provider acceptance can be ambiguous.
+    if (row.id.startsWith("review:")) {
+      const runId = row.id.slice("review:".length);
+      runTx(sqlite, () => {
+        sqlite
+          .prepare(
+            "UPDATE turns SET status = 'interrupted', completed_at = ? WHERE id = ?"
+          )
+          .run(now, row.id);
+        sqlite
+          .prepare(
+            "UPDATE orchestration_review_handoffs SET state = 'failed' WHERE run_id = ?"
+          )
+          .run(runId);
+        sqlite
+          .prepare(`INSERT INTO orchestration_messages(id, run_id, task_id, sender, kind, body, generation, created_at, delivery_state)
+          SELECT ?, r.id, t.id, 'watchdog', 'progress', ?, r.consumer_generation, ?, 'delivered'
+          FROM orchestration_runs r JOIN orchestration_tasks t ON t.run_id = r.id WHERE r.id = ? LIMIT 1`)
+          .run(
+            randomUUID(),
+            "Review interrupted by restart. Inspect the review turn before requesting verification again.",
+            now,
+            runId
+          );
+      });
+      console.warn("[history] review.interrupted", {
+        runId,
+        turnId: row.id,
+        workspaceId: row.workspace_id,
+      });
+      continue;
+    }
     if (row.dispatched_at === null) {
       sqlite
         .prepare(
@@ -1033,7 +1066,8 @@ export class HistoryStore extends Context.Service<
     }) => Effect.Effect<void, HistoryError>;
     readonly createTurn: (
       workspaceId: string,
-      userText: string
+      userText: string,
+      reviewRunId?: string
     ) => Effect.Effect<TurnCreated, HistoryError>;
     readonly appendStreamingBlock: (
       workspaceId: string,
@@ -1536,11 +1570,31 @@ export class HistoryStore extends Context.Service<
 
         const createTurn = (
           workspaceId: string,
-          userText: string
+          userText: string,
+          reviewRunId?: string
         ): Effect.Effect<TurnCreated, HistoryError> =>
           runDb(() =>
             runTx(sqlite, (): TurnCreated => {
-              const turnId = randomUUID();
+              const turnId =
+                reviewRunId === undefined
+                  ? randomUUID()
+                  : `review:${reviewRunId}`;
+              if (reviewRunId !== undefined) {
+                const reserved = sqlite
+                  .prepare(`UPDATE orchestration_review_handoffs SET state = 'accepted'
+                  WHERE run_id = ? AND state = 'pending' AND run_id = (
+                    SELECT id FROM orchestration_runs WHERE mission_workspace_id = ?
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1)`)
+                  .run(reviewRunId, workspaceId);
+                const advanced = sqlite
+                  .prepare(
+                    "UPDATE workspaces SET phase = 'verify' WHERE id = ? AND phase = 'build' AND status != 'done'"
+                  )
+                  .run(workspaceId);
+                if (!reserved.changes || !advanced.changes) {
+                  throw new Error("review reservation no longer current");
+                }
+              }
               const userBlockId = randomUUID();
               sqlite
                 .prepare(

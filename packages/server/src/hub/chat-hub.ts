@@ -4001,6 +4001,7 @@ export class ChatHub extends Context.Service<
           text: string,
           turnOptions?: {
             readonly missionStep?: "verify" | undefined;
+            readonly reviewRunId?: string | undefined;
             /** Mission lifecycle turns must not inherit build conversation. */
             readonly suppressHandoff?: boolean | undefined;
             /** Avoid double-printing when the turn prompt itself is the role brief. */
@@ -4060,7 +4061,11 @@ export class ChatHub extends Context.Service<
             // call ids so a stale entry cannot hand this turn a receipted id.
             leaderToolCalls.clear(workspaceId);
             const created = yield* Effect.orDie(
-              historyStore.createTurn(workspaceId, text)
+              historyStore.createTurn(
+                workspaceId,
+                text,
+                turnOptions?.reviewRunId
+              )
             );
             // Register the unwind signal before the turn becomes visible so a
             // cancel racing the prompt start still gets a watchdog target.
@@ -4681,17 +4686,30 @@ export class ChatHub extends Context.Service<
           cancelWorkerTurn: stopWorkerTurn,
           missionContext: missionGitContext,
           releaseWorkerWorkspace,
-          requestVerify: (missionWorkspaceId) =>
-            transitionMission(missionWorkspaceId, { to: "verify" }).pipe(
-              Effect.catchCause((cause) =>
-                Effect.sync(() => {
-                  console.log("[chat-hub] requestVerify.failed", {
-                    cause: String(cause),
-                    missionWorkspaceId,
-                  });
-                })
-              )
-            ),
+          requestVerify: (missionId, runId) =>
+            Effect.gen(function* deliverRunReview() {
+              const row = yield* requireMission(missionId);
+              if (row.phase !== "build" || row.status === "done") {
+                return "obsolete" as const;
+              }
+              if (activeTurns.has(missionId)) {
+                return "deferred" as const;
+              }
+              const project = yield* requireProject(row);
+              yield* launchVerifyTurn(row, project, runId);
+              if (orchestrationStore.pendingReviewRuns().includes(runId)) {
+                return "deferred" as const;
+              }
+              yield* broadcastProjectsChanged(
+                row.projectId,
+                "mission_updated",
+                row.id
+              );
+              yield* broadcastMissionOrchestration(
+                yield* requireMission(row.id)
+              );
+              return "accepted" as const;
+            }).pipe(Effect.forkIn(hubScope), Effect.flatMap(Fiber.join)),
           setupWorktree: (worktreePath) =>
             Effect.promise(() => runWorktreeSetup(worktreePath)),
           startWorkerTurn: (workerWorkspaceId, prompt, missionWorkspaceId) =>
@@ -5190,7 +5208,8 @@ export class ChatHub extends Context.Service<
         /** Fresh, zero-history verify session: only spec + diff + worktree. */
         const launchVerifyTurn = (
           row: WorkspaceRowDto,
-          project: ProjectRow
+          project: ProjectRow,
+          reviewRunId?: string
         ): Effect.Effect<void, MissionError> =>
           Effect.gen(function* launchVerifyTurn() {
             const baseBranch =
@@ -5225,14 +5244,16 @@ export class ChatHub extends Context.Service<
                 workspaceId: row.id,
               })
             );
-            yield* Effect.forkIn(hubScope)(
-              withSpawner(
-                startTurn(row.id, prompt, {
-                  missionStep: "verify",
-                  suppressHandoff: true,
-                })
-              )
-            ).pipe(Effect.asVoid);
+            const launch = withSpawner(
+              startTurn(row.id, prompt, {
+                missionStep: "verify",
+                reviewRunId,
+                suppressHandoff: true,
+              })
+            );
+            yield* reviewRunId === undefined
+              ? Effect.forkIn(hubScope)(launch)
+              : launch;
           });
 
         /**
@@ -6378,6 +6399,8 @@ export class ChatHub extends Context.Service<
             // unguarded. That is the safe direction, but it must be visible:
             // silent degradation is how a replay guard stops protecting anyone.
             console.log("[chat-hub] tool.receipt.uncorrelated", {
+              detail:
+                "No matching tool-call ID; mutation outcome is recorded separately.",
               toolName,
               workspaceId,
             });
@@ -7137,6 +7160,7 @@ export class ChatHub extends Context.Service<
               yield* Effect.sleep(Duration.millis(WATCHDOG_SWEEP_INTERVAL_MS));
               yield* Effect.catchCause(
                 Effect.gen(function* reapStale() {
+                  yield* scheduler.drainReviewHandoffs();
                   const outcome = reapStaleAttempts(orchestrationStore);
                   if (outcome.reaped.length === 0) {
                     return;

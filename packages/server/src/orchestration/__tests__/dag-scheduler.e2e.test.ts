@@ -153,6 +153,8 @@ const makeRecordingWatchdog = (events: string[]): StruggleWatchdog => {
 
 /** Callback replacements a test may need (slow setup, a dying turn start). */
 interface DagSandboxOverrides {
+  readonly releaseWorkerWorkspace?: DagSchedulerCallbacks["releaseWorkerWorkspace"];
+  readonly requestVerify?: DagSchedulerCallbacks["requestVerify"];
   readonly missionContext?: DagSchedulerCallbacks["missionContext"] | undefined;
   readonly recoveryGate?: CompletionGate | undefined;
   readonly setupWorktree?: DagSchedulerCallbacks["setupWorktree"] | undefined;
@@ -248,14 +250,19 @@ const makeDagSandbox = (
         overrides.missionContext ??
         ((missionWorkspaceId) =>
           Effect.succeed(missionWorkspaceId === missionId ? context : null)),
-      releaseWorkerWorkspace: (workerWorkspaceId) =>
-        Effect.sync(() => {
-          calls.released.push(workerWorkspaceId);
-        }),
-      requestVerify: (missionWorkspaceId) =>
-        Effect.sync(() => {
-          calls.reviews.push(missionWorkspaceId);
-        }),
+      releaseWorkerWorkspace:
+        overrides.releaseWorkerWorkspace ??
+        ((workerWorkspaceId) =>
+          Effect.sync(() => {
+            calls.released.push(workerWorkspaceId);
+          })),
+      requestVerify:
+        overrides.requestVerify ??
+        ((missionWorkspaceId) =>
+          Effect.sync(() => {
+            calls.reviews.push(missionWorkspaceId);
+            return "accepted" as const;
+          })),
       setupWorktree:
         overrides.setupWorktree ??
         ((worktreePath) =>
@@ -711,6 +718,121 @@ describe("DagScheduler parallel dag run", () => {
       expect(projection.edges.every((edge) => edge.state === "done")).toBe(
         true
       );
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("commits completion and delivers review before a failing worker release", async () => {
+    const order: string[] = [];
+    const sandbox = makeDagSandbox("sakti-release-failure-", SUCCESS_SETUP, {
+      releaseWorkerWorkspace: () =>
+        Effect.sync(() => {
+          order.push("release");
+          throw new Error("worker harness disconnected");
+        }),
+      requestVerify: () =>
+        Effect.sync(() => {
+          order.push("review");
+          return "accepted" as const;
+        }),
+    });
+    try {
+      await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { key: "last", title: "Last worker", description: "Ship it" },
+          ],
+        })
+      );
+      await writeAndComplete(sandbox, {
+        fileName: "last.ts",
+        key: "last",
+        summary: "merged",
+      });
+      expect(order).toEqual(["review", "release"]);
+      expect(sandbox.snapshot()?.run.status).toBe("completed");
+      expect(sandbox.snapshot()?.artifacts).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("retains a deferred review across recovery and accepts it only once", async () => {
+    let busy = true;
+    const accepted: string[] = [];
+    const sandbox = makeDagSandbox("sakti-deferred-review-", SUCCESS_SETUP, {
+      requestVerify: (_missionId, runId) =>
+        Effect.sync(() => {
+          if (busy) {
+            return "deferred" as const;
+          }
+          accepted.push(runId);
+          return "accepted" as const;
+        }),
+    });
+    try {
+      const row = await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { key: "last", title: "Last worker", description: "Ship it" },
+          ],
+        })
+      );
+      await writeAndComplete(sandbox, {
+        fileName: "last.ts",
+        key: "last",
+        summary: "merged",
+      });
+      expect(sandbox.snapshot()?.run.status).toBe("completed");
+      expect(accepted).toEqual([]);
+      busy = false;
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup());
+      await run(sandbox.scheduler.drainReviewHandoffs());
+      expect(accepted).toEqual([row.id]);
+      expect(sandbox.calls.started).toHaveLength(1);
+    } finally {
+      sandbox.dispose();
+    }
+  });
+
+  it("repairs a running all-merged Mission once without dispatching workers", async () => {
+    const sandbox = makeDagSandbox("sakti-review-repair-");
+    try {
+      const row = await run(
+        sandbox.scheduler.startDagRun({
+          missionId: sandbox.context.missionId,
+          mode: "dag",
+          tasks: [
+            { key: "last", title: "Last worker", description: "Ship it" },
+          ],
+        })
+      );
+      await writeAndComplete(sandbox, {
+        fileName: "last.ts",
+        key: "last",
+        summary: "merged",
+      });
+      // Reconstruct the pre-migration crash window; preserve the real merge and artifact.
+      sandbox.opened.sqlite
+        .prepare("DELETE FROM orchestration_review_handoffs WHERE run_id = ?")
+        .run(row.id);
+      sandbox.opened.sqlite
+        .prepare(
+          "UPDATE orchestration_runs SET status = 'running', completed_at = NULL WHERE id = ?"
+        )
+        .run(row.id);
+      sandbox.calls.reviews.length = 0;
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup());
+      await run(sandbox.scheduler.drainReviewHandoffs());
+      expect(sandbox.snapshot()?.run.status).toBe("completed");
+      expect(sandbox.calls.reviews).toEqual([sandbox.context.missionId]);
+      expect(sandbox.calls.started).toHaveLength(1);
+      expect(sandbox.snapshot()?.attempts).toHaveLength(1);
     } finally {
       sandbox.dispose();
     }

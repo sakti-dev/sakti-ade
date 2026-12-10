@@ -291,7 +291,10 @@ export interface DagSchedulerCallbacks {
     workerWorkspaceId: string
   ) => Effect.Effect<void>;
   /** Marks the Mission ready for Adversarial Review once the DAG is done. */
-  readonly requestVerify: (missionWorkspaceId: string) => Effect.Effect<void>;
+  readonly requestVerify: (
+    missionWorkspaceId: string,
+    runId: string
+  ) => Effect.Effect<"accepted" | "obsolete" | "deferred", MissionError>;
   /** Runs the project's setup command (e.g. `bun install`) in a fresh Worker worktree. */
   readonly setupWorktree: (
     worktreePath: string
@@ -1483,6 +1486,7 @@ export interface DagScheduler {
    * `failed` task is reset to `ready` and the scheduler runs again.
    */
   readonly resumeRun: (missionWorkspaceId: string) => Effect.Effect<void>;
+  readonly drainReviewHandoffs: () => Effect.Effect<void>;
   readonly recoverActiveRunsOnStartup: (epoch?: string) => Effect.Effect<void>;
   /** Feeds one normalized ACP tool event of a live worker into the watchdog. */
   readonly handleWatchdogToolEvent: (
@@ -1680,6 +1684,66 @@ export const createDagScheduler = (
       .get();
     return run === undefined ? null : store.getRunSnapshot(run.id);
   };
+
+  const deliveringReview = new Set<string>();
+  const deferredReview = new Set<string>();
+  const drainReviewHandoffs = (): Effect.Effect<void> =>
+    Effect.gen(function* drainReviews() {
+      store.repairCompletedRuns();
+      for (const runId of store.pendingReviewRuns()) {
+        if (deliveringReview.has(runId)) {
+          continue;
+        }
+        deliveringReview.add(runId);
+        try {
+          const run = requireRun(runId);
+          if (snapshotForMission(run.missionWorkspaceId)?.run.id !== runId) {
+            store.acceptReview(runId);
+            continue;
+          }
+          yield* callbacks.requestVerify(run.missionWorkspaceId, runId).pipe(
+            Effect.tap((result) =>
+              Effect.sync(() => {
+                if (result === "deferred" && !deferredReview.has(runId)) {
+                  deferredReview.add(runId);
+                  console.info("[dag-scheduler] review.deferred", {
+                    runId,
+                    missionWorkspaceId: run.missionWorkspaceId,
+                  });
+                }
+                if (result !== "deferred") {
+                  deferredReview.delete(runId);
+                  store.acceptReview(runId);
+                  console.info(`[dag-scheduler] review.${result}`, { runId });
+                }
+              })
+            ),
+            Effect.catchCause(() =>
+              Effect.sync(() => {
+                const exhausted = store.delayFailedReview(runId);
+                console.error("[dag-scheduler] review.delivery_failed", {
+                  runId,
+                  exhausted,
+                });
+                const task = store.getRunSnapshot(runId)?.tasks[0];
+                if (exhausted && task !== undefined) {
+                  store.recordMessage({
+                    body: "Automatic review delivery failed three times. Inspect the Mission and request verification manually; do not retry merged workers.",
+                    generation: run.consumerGeneration,
+                    kind: "progress",
+                    runId,
+                    sender: "watchdog",
+                    taskId: task.id,
+                  });
+                }
+              })
+            )
+          );
+        } finally {
+          deliveringReview.delete(runId);
+        }
+      }
+    });
 
   const watchdog = options.watchdog ?? new StruggleWatchdog();
   /** workerWorkspaceId -> the attempt the watchdog currently tracks. */
@@ -2202,25 +2266,52 @@ export const createDagScheduler = (
           `attempt ${attempt.id} already settled (status: ${status})`
         );
       }
+      const finalized = requireRun(run.id).status === "completed";
+      const trace = {
+        missionWorkspaceId: run.missionWorkspaceId,
+        runId: run.id,
+        taskId: task.id,
+        attemptId: attempt.id,
+      };
+      console.info("[dag-scheduler] task.completion_committed", {
+        ...trace,
+        finalized,
+      });
+      if (finalized) {
+        console.info("[dag-scheduler] review.pending", trace);
+      }
+      yield* finalized
+        ? drainReviewHandoffs()
+        : scheduleReadyTasks(run.id).pipe(
+            logSchedulerError("schedule", run.id)
+          );
+      yield* callbacks
+        .broadcastOrchestration(run.missionWorkspaceId)
+        .pipe(logSchedulerError("snapshot.broadcast", run.id));
       dropWorkerWorktree(context, attempt);
       setWorkerWorkspaceStatus(attempt.workerWorkspaceId, "done");
-      yield* callbacks.releaseWorkerWorkspace(attempt.workerWorkspaceId);
-      yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
+      const releaseStarted = Date.now();
+      console.info("[dag-scheduler] worker.release_started", trace);
+      yield* callbacks.releaseWorkerWorkspace(attempt.workerWorkspaceId).pipe(
+        Effect.tap(() =>
+          Effect.sync(() =>
+            console.info("[dag-scheduler] worker.release_finished", {
+              ...trace,
+              durationMs: Date.now() - releaseStarted,
+            })
+          )
+        ),
+        logSchedulerError("worker.release", run.id)
+      );
 
-      if (allNonVerifyTasksCompleted(run.id)) {
-        setRunStatus(run.id, "completed");
-        yield* callbacks.broadcastOrchestration(run.missionWorkspaceId);
-        yield* callbacks.requestVerify(run.missionWorkspaceId);
+      if (finalized) {
         return {
-          detail: "every task merged; Mission handed to Adversarial Review",
+          detail: "every task merged; Adversarial Review handoff recorded",
           taskId: task.id,
           taskStatus: completed.task.status,
         };
       }
 
-      yield* scheduleReadyTasks(run.id).pipe(
-        logSchedulerError("schedule", run.id)
-      );
       const promoted = completed.promotedTaskIds.length;
       return {
         detail:
@@ -2868,6 +2959,7 @@ export const createDagScheduler = (
        * of assumed.
        */
       store.stampRuntimeEpoch(runtimeEpoch);
+      store.repairCompletedRuns();
       const runs = db
         .select()
         .from(orchestrationRuns)
@@ -3023,7 +3115,10 @@ export const createDagScheduler = (
           .from(orchestrationRuns)
           .where(eq(orchestrationRuns.id, run.id))
           .get();
-        if (recoveredRun?.status === "interrupted") {
+        if (
+          recoveredRun?.status === "interrupted" ||
+          recoveredRun?.status === "completed"
+        ) {
           continue;
         }
         // Briefs the previous process never delivered: replay them, bounded, so
@@ -3048,9 +3143,9 @@ export const createDagScheduler = (
             );
         }
         // No auto-scheduling here: a restart parks the run for the human.
-        // Resume All / Retry failed schedules again via `resumeRun`.
         settleRunAfterTerminalPass(run.id);
       }
+      yield* drainReviewHandoffs();
     });
 
   /**
@@ -4265,20 +4360,6 @@ export const createDagScheduler = (
     return row ?? null;
   };
 
-  const allNonVerifyTasksCompleted = (runId: string): boolean => {
-    const rows = db
-      .select({ status: orchestrationTasks.status })
-      .from(orchestrationTasks)
-      .where(
-        and(
-          eq(orchestrationTasks.runId, runId),
-          ne(orchestrationTasks.role, VERIFY_ROLE)
-        )
-      )
-      .all();
-    return rows.length > 0 && rows.every((row) => row.status === "completed");
-  };
-
   const setRunStatus = (
     runId: string,
     status: OrchestrationRunStatus
@@ -4556,6 +4637,7 @@ export const createDagScheduler = (
     handleWorkerTurnEndedWithoutCompletion,
     isWorkerWorkspace,
     markWorkerDispatched,
+    drainReviewHandoffs,
     recoverActiveRunsOnStartup,
     scheduleReadyTasks,
     snapshotForMission,
