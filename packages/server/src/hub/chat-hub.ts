@@ -102,7 +102,6 @@ import {
   commitMissionContractChanges,
   workerWorktreesRoot,
 } from "../orchestration/branch-integrator.ts";
-import { missionWorktreeLock } from "../orchestration/mission-worktree-lock.ts";
 import {
   buildDbOrchestrationSnapshot,
   buildOrchestrationStatusReport,
@@ -119,12 +118,7 @@ import type {
 } from "../orchestration/dag-scheduler.ts";
 import { LeaderWakeQueue } from "../orchestration/leader-wake-queue.ts";
 import type { LeaderWake } from "../orchestration/leader-wake-queue.ts";
-import {
-  createWakeDeliveryHandshake,
-  MAX_WAKES_PER_DRAIN,
-  selectWakesForDrain,
-} from "./leader-wake-delivery.ts";
-import { WorkerPromptQueue } from "./worker-prompt-queue.ts";
+import { missionWorktreeLock } from "../orchestration/mission-worktree-lock.ts";
 import { OrchestrationStore } from "../orchestration/orchestration-store.ts";
 import type {
   ReceiptKeyInput,
@@ -187,11 +181,17 @@ import {
 } from "../worktree/worktree-manager.ts";
 import { runWorktreeSetup } from "../worktree/worktree-setup.ts";
 import {
+  createWakeDeliveryHandshake,
+  MAX_WAKES_PER_DRAIN,
+  selectWakesForDrain,
+} from "./leader-wake-delivery.ts";
+import {
   cachedOptionsForHarness,
   createSettingsSurface,
   resolveInitialWorkspaceHarness,
 } from "./settings-surface.ts";
 import { createCompletionGate } from "./startup-gate.ts";
+import { WorkerPromptQueue } from "./worker-prompt-queue.ts";
 
 export class ChatHubError extends Schema.TaggedError<ChatHubError>()(
   "ChatHubError",
@@ -690,12 +690,12 @@ export const createToolCallIdRegistry = (): ToolCallIdRegistry => {
       const key = keyOf(workspaceId, toolName);
       const entries = pending.get(key);
       if (entries === undefined) {
-        return undefined;
+        return;
       }
       const index = entries.findIndex((entry) => entry.argsJson === argsJson);
       const claimed = index === -1 ? undefined : entries[index];
       if (claimed === undefined) {
-        return undefined;
+        return;
       }
       entries.splice(index, 1);
       if (entries.length === 0) {
@@ -3396,7 +3396,9 @@ export class ChatHub extends Context.Service<
               }
             }
             if (queuedWorkerPrompt !== null) {
-              console.log("[chat-hub] worker.prompt.delivered", { workspaceId });
+              console.log("[chat-hub] worker.prompt.delivered", {
+                workspaceId,
+              });
               yield* Effect.forkIn(hubScope)(
                 startTurn(workspaceId, queuedWorkerPrompt)
               );
@@ -4002,6 +4004,7 @@ export class ChatHub extends Context.Service<
           turnOptions?: {
             readonly missionStep?: "verify" | undefined;
             readonly reviewRunId?: string | undefined;
+            readonly resumeReviewTurnId?: string | undefined;
             /** Mission lifecycle turns must not inherit build conversation. */
             readonly suppressHandoff?: boolean | undefined;
             /** Avoid double-printing when the turn prompt itself is the role brief. */
@@ -4064,7 +4067,8 @@ export class ChatHub extends Context.Service<
               historyStore.createTurn(
                 workspaceId,
                 text,
-                turnOptions?.reviewRunId
+                turnOptions?.reviewRunId,
+                turnOptions?.resumeReviewTurnId
               )
             );
             // Register the unwind signal before the turn becomes visible so a
@@ -4587,7 +4591,7 @@ export class ChatHub extends Context.Service<
           if (runSnapshot === null) {
             return orchestrationSnapshotFor(row);
           }
-          return buildDbOrchestrationSnapshot(runSnapshot, {
+          const snapshot = buildDbOrchestrationSnapshot(runSnapshot, {
             approval: row.pendingApproval,
             branch: row.branch,
             goal: row.goal,
@@ -4597,6 +4601,10 @@ export class ChatHub extends Context.Service<
             specSummary: row.specSummary,
             status: row.status,
           });
+          if (row.phase === "verify" && orchestrationStore.interruptedReview(row.id) !== null) {
+            return { ...snapshot, awaitingResume: true };
+          }
+          return snapshot;
         };
 
         const broadcastMissionOrchestration = (
@@ -6487,7 +6495,8 @@ export class ChatHub extends Context.Service<
                       mission.baseBranch ??
                       project.defaultBranch ??
                       "main",
-                    missionWorktreePath: mission.worktreePath ?? project.rootPath,
+                    missionWorktreePath:
+                      mission.worktreePath ?? project.rootPath,
                   })
                 )
               );
@@ -6662,7 +6671,8 @@ export class ChatHub extends Context.Service<
           void,
           never,
           ChildProcessSpawner.ChildProcessSpawner
-        > => {          switch (command.type) {
+        > => {
+          switch (command.type) {
             case "chat.send": {
               return startUserTurn(command.workspaceId, command.text);
             }
@@ -6797,6 +6807,30 @@ export class ChatHub extends Context.Service<
                         );
                         return;
                       }
+                      if (row?.kind === "mission" && row.phase === "verify") {
+                        const review = orchestrationStore.interruptedReview(
+                          row.id,
+                          info.turnId
+                        );
+                        if (review !== null) {
+                          console.info("[chat-hub] review.resume_requested", {
+                            runId: review.runId,
+                            interruptedTurnId: info.turnId,
+                            workspaceId: row.id,
+                          });
+                          yield* startTurn(
+                            row.id,
+                            `${review.prompt}\n\nResume this interrupted review. Inspect current state before repeating checks.`,
+                            {
+                              missionStep: "verify",
+                              reviewRunId: review.runId,
+                              resumeReviewTurnId: info.turnId,
+                              suppressHandoff: true,
+                            }
+                          );
+                          return;
+                        }
+                      }
                       if (row?.kind === "mission") {
                         // Healthy runs no-op; a wedged run revives below.
                         missions.add(row.id);
@@ -6831,7 +6865,9 @@ export class ChatHub extends Context.Service<
               return Effect.gen(function* handleCommand() {
                 // A human cancel of a worker turn is a decision, not a worker
                 // defect: remember it so the turn stop is not scored as one.
-                if (dagScheduler?.isWorkerWorkspace(command.workspaceId) === true) {
+                if (
+                  dagScheduler?.isWorkerWorkspace(command.workspaceId) === true
+                ) {
                   userCancels.add(command.workspaceId);
                 }
                 yield* requestCancel(command.workspaceId);

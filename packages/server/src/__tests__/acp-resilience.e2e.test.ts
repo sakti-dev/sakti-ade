@@ -1113,7 +1113,7 @@ describe("ACP resilience (Phase 5: post-settle continuation & background work)",
 });
 
 describe("ACP resilience (Phase 6: pre-dispatch crash recovery & handshake retry)", () => {
-  it("commits review acceptance with the turn and never replays a crashed reviewer as a user message", async () => {
+  it.each([false, true])("offers resume and processes the reviewer verdict (completed legacy continuation: %s)", async (legacy) => {
     const dir = fs.mkdtempSync(
       path.join(os.tmpdir(), "sakti-review-reservation-")
     );
@@ -1127,7 +1127,7 @@ describe("ACP resilience (Phase 6: pre-dispatch crash recovery & handshake retry
         try {
           opened.sqlite
             .prepare(
-              "UPDATE workspaces SET phase = 'build', kind = 'mission' WHERE id = ?"
+              "UPDATE workspaces SET phase = 'build', status = 'in_progress', kind = 'mission' WHERE id = ?"
             )
             .run(workspaceId);
           opened.sqlite
@@ -1145,13 +1145,21 @@ describe("ACP resilience (Phase 6: pre-dispatch crash recovery & handshake retry
             Effect.runPromise(
               first.runtime.historyStore.createTurn(
                 workspaceId,
-                "Review the merge",
+                "Adversarial Review agent: mock_review:pass",
                 "r"
               )
             );
           const created = await reserve();
           expect(created.turnId).toBe("review:r");
           await expect(reserve()).rejects.toThrow();
+          if (legacy) {
+            opened.sqlite.exec("UPDATE turns SET status = 'interrupted' WHERE id = 'review:r'");
+            opened.sqlite.exec("UPDATE orchestration_review_handoffs SET state = 'failed' WHERE run_id = 'r'");
+            const continuation = await Effect.runPromise(first.runtime.historyStore.createTurn(
+              workspaceId, "The previous turn was interrupted by an application restart before it completed. Continue the original request from where it stopped without repeating completed work. Original request: Adversarial Review agent: mock_review:pass"
+            ));
+            await Effect.runPromise(first.runtime.historyStore.completeTurn(continuation.turnId, "completed"));
+          }
           expect(
             opened.sqlite
               .prepare("SELECT phase FROM workspaces WHERE id = ?")
@@ -1171,7 +1179,42 @@ describe("ACP resilience (Phase 6: pre-dispatch crash recovery & handshake retry
           )
         ).toEqual([]);
         const turns = await fetchTurns(second.runtime, workspaceId);
-        expect(turns.map((turn) => turn.status)).toEqual(["interrupted"]);
+        expect(turns).toHaveLength(legacy ? 2 : 1);
+        const resumable = await Effect.runPromise(second.runtime.historyStore.listInterruptedWorkspaces());
+        expect(resumable.map((entry) => entry.workspaceId)).toEqual([workspaceId]);
+        // `workspace.resume` must revive the interrupted reviewer turn
+        // instead of replaying it as an ordinary user message.
+        const ws = await openWs(`${second.runtime.wsUrl}?token=test-token`);
+        const opened = openDb(path.join(dir, `${label}.sqlite3`));
+        try {
+          sendCommand(ws, {
+            type: "workspace.resume",
+            workspaceIds: [workspaceId],
+          });
+          await waitForCondition(
+            () =>
+              Boolean(
+                opened.sqlite
+                  .prepare(
+                    "SELECT 1 FROM turns WHERE workspace_id = ? AND id LIKE 'review:r:%'"
+                  )
+                  .get(workspaceId)
+              ),
+            "explicit resume creates a reviewer turn"
+          );
+          expect(
+            opened.sqlite
+              .prepare(
+                "SELECT state FROM orchestration_review_handoffs WHERE run_id = 'r'"
+              )
+              .get()?.state
+          ).toBe("accepted");
+          await waitForCondition(() => opened.sqlite.prepare("SELECT status FROM workspaces WHERE id = ?").get(workspaceId)?.status === "in_review", "review verdict processed");
+          expect(await Effect.runPromise(second.runtime.historyStore.listInterruptedWorkspaces())).toEqual([]);
+        } finally {
+          ws.close();
+          opened.sqlite.close();
+        }
       } finally {
         await Effect.runPromise(Scope.close(second.scope, Exit.void));
       }

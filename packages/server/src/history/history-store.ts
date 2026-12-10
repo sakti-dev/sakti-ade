@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { and, asc, desc, eq, inArray, isNull, lt } from "drizzle-orm";
 import { Context, Effect, Layer, Schema } from "effect";
 
+import { RESUMABLE_REVIEWS_SQL } from "../orchestration/resumable-reviews.ts";
 import { openDb } from "../db/db.ts";
 import {
   blocks,
@@ -309,25 +310,24 @@ const recoverCrashingTurnsAtBoot = (
     // A reviewer prompt must never enter the ordinary user-message replay queue.
     // Once a local review turn exists, provider acceptance can be ambiguous.
     if (row.id.startsWith("review:")) {
-      const runId = row.id.slice("review:".length);
+      const [, runId] = row.id.split(":");
+      if (!runId) {
+        throw new Error("Missing run ID on interrupted review turn");
+      }
       runTx(sqlite, () => {
         sqlite
           .prepare(
             "UPDATE turns SET status = 'interrupted', completed_at = ? WHERE id = ?"
           )
           .run(now, row.id);
-        sqlite
-          .prepare(
-            "UPDATE orchestration_review_handoffs SET state = 'failed' WHERE run_id = ?"
-          )
-          .run(runId);
+        // Delivery already succeeded. It is the turn, not its handoff, that was interrupted.
         sqlite
           .prepare(`INSERT INTO orchestration_messages(id, run_id, task_id, sender, kind, body, generation, created_at, delivery_state)
           SELECT ?, r.id, t.id, 'watchdog', 'progress', ?, r.consumer_generation, ?, 'delivered'
           FROM orchestration_runs r JOIN orchestration_tasks t ON t.run_id = r.id WHERE r.id = ? LIMIT 1`)
           .run(
             randomUUID(),
-            "Review interrupted by restart. Inspect the review turn before requesting verification again.",
+            "Review interrupted by restart. Press Resume All to continue the review.",
             now,
             runId
           );
@@ -740,7 +740,7 @@ const parsePlannedTask = (value: unknown): TaskSpecInput | undefined => {
   ) {
     return undefined;
   }
-  const role = record.role;
+  const { role } = record;
   const taskRole =
     role === "contract" ||
     role === "worker" ||
@@ -791,7 +791,7 @@ const parsePlannedEdge = (value: unknown): TaskEdgeInput | undefined => {
   if (fromKey === undefined || toKey === undefined) {
     return undefined;
   }
-  const kind = record.kind;
+  const { kind } = record;
   return {
     fromKey,
     toKey,
@@ -876,7 +876,7 @@ const parseMissionProgressDigest = (
   const missionId = asOptionalString(record.missionId);
   const name = asOptionalString(record.name);
   const workflow = asOptionalWorkflow(record.workflow);
-  const outcome = record.outcome;
+  const { outcome } = record;
   if (
     missionId === undefined ||
     name === undefined ||
@@ -1067,7 +1067,8 @@ export class HistoryStore extends Context.Service<
     readonly createTurn: (
       workspaceId: string,
       userText: string,
-      reviewRunId?: string
+      reviewRunId?: string,
+      resumeReviewTurnId?: string
     ) => Effect.Effect<TurnCreated, HistoryError>;
     readonly appendStreamingBlock: (
       workspaceId: string,
@@ -1571,15 +1572,39 @@ export class HistoryStore extends Context.Service<
         const createTurn = (
           workspaceId: string,
           userText: string,
-          reviewRunId?: string
+          reviewRunId?: string,
+          resumeReviewTurnId?: string
         ): Effect.Effect<TurnCreated, HistoryError> =>
           runDb(() =>
             runTx(sqlite, (): TurnCreated => {
               const turnId =
                 reviewRunId === undefined
                   ? randomUUID()
-                  : `review:${reviewRunId}`;
-              if (reviewRunId !== undefined) {
+                  : `review:${reviewRunId}${resumeReviewTurnId ? `:${randomUUID()}` : ""}`;
+              if (
+                resumeReviewTurnId !== undefined &&
+                reviewRunId !== undefined
+              ) {
+                const restored = sqlite
+                  .prepare(`UPDATE orchestration_review_handoffs SET state = 'accepted'
+                  WHERE run_id = ? AND state IN ('accepted','failed')
+                  AND run_id = (SELECT id FROM orchestration_runs WHERE mission_workspace_id = ?
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1)
+                  AND EXISTS (SELECT 1 FROM workspaces WHERE id = ? AND phase = 'verify' AND status != 'done')
+                  AND EXISTS (SELECT 1 FROM (${RESUMABLE_REVIEWS_SQL})
+                    WHERE turn_id = ? AND workspace_id = ? AND run_id = ?)`)
+                  .run(
+                    reviewRunId,
+                    workspaceId,
+                    workspaceId,
+                    resumeReviewTurnId,
+                    workspaceId,
+                    reviewRunId
+                  );
+                if (!restored.changes) {
+                  throw new Error("Interrupted review is no longer current");
+                }
+              } else if (reviewRunId !== undefined) {
                 const reserved = sqlite
                   .prepare(`UPDATE orchestration_review_handoffs SET state = 'accepted'
                   WHERE run_id = ? AND state = 'pending'
@@ -2539,7 +2564,7 @@ export class HistoryStore extends Context.Service<
                    FROM turns
                    GROUP BY workspace_id
                  ) latest ON latest.workspace_id = t.workspace_id AND latest.max_seq = t.seq
-                 WHERE t.status = 'interrupted'
+                 WHERE t.status = 'interrupted' OR t.id IN (SELECT turn_id FROM (${RESUMABLE_REVIEWS_SQL}))
                  ORDER BY t.seq`
               )
               .all() as {

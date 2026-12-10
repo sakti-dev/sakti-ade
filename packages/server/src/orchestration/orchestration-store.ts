@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { RESUMABLE_REVIEWS_SQL } from "./resumable-reviews.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 import { and, asc, desc, eq, inArray, like, sql } from "drizzle-orm";
@@ -1227,10 +1228,12 @@ export class OrchestrationStore {
 
   /** Completed work stays completed; only its undelivered review is held at restart. */
   parkPendingReviews(runId: string | null = null): void {
-    const parked = this.sqlite.prepare(`UPDATE orchestration_runs SET status = 'interrupted'
+    const parked = this.sqlite
+      .prepare(`UPDATE orchestration_runs SET status = 'interrupted'
       WHERE status = 'completed' AND (? IS NULL OR id = ?) AND id IN (
         SELECT run_id FROM orchestration_review_handoffs WHERE state = 'pending'
-      ) RETURNING id, mission_workspace_id`).all(runId, runId);
+      ) RETURNING id, mission_workspace_id`)
+      .all(runId, runId);
     for (const row of parked) {
       console.info("[dag-scheduler] review.awaiting_resume", {
         missionWorkspaceId: row.mission_workspace_id,
@@ -1240,11 +1243,19 @@ export class OrchestrationStore {
   }
 
   releaseParkedReview(runId: string): boolean {
-    const result = this.sqlite.prepare(`UPDATE orchestration_runs SET status = 'completed'
+    const result = this.sqlite
+      .prepare(`UPDATE orchestration_runs SET status = 'completed'
       WHERE id = ? AND status = 'interrupted' AND completed_at IS NOT NULL AND EXISTS (
         SELECT 1 FROM orchestration_review_handoffs WHERE run_id = ? AND state = 'pending'
-      )`).run(runId, runId);
+      )`)
+      .run(runId, runId);
     return Number(result.changes) === 1;
+  }
+
+  interruptedReview(workspaceId: string, turnId?: string): { runId: string; prompt: string } | null {
+    const row = this.sqlite.prepare(`SELECT run_id, prompt FROM (${RESUMABLE_REVIEWS_SQL})
+      WHERE workspace_id = ? AND (? IS NULL OR turn_id = ?)`).get(workspaceId, turnId ?? null, turnId ?? null);
+    return row ? { runId: String(row.run_id), prompt: String(row.prompt) } : null;
   }
 
   pendingReviewRuns(): string[] {
