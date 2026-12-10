@@ -361,6 +361,32 @@ describe(OrchestratorDag, () => {
     expect(resumeMission).toHaveBeenCalledWith(missionId);
   });
 
+  it("offers Resume All for a held review when the worker is already done", async () => {
+    vi.mocked(resumeMission).mockClear();
+    setMissionOrchestrationSnapshot({
+      awaitingResume: true,
+      edges: [],
+      mode: "dag",
+      nodes: [{
+        branch: "sakti/build",
+        detail: "Merged",
+        id: "worker-1",
+        missionStep: "build",
+        role: "worker",
+        status: "done",
+        subtitle: "Merged",
+        title: "Build",
+      }],
+      phase: "workers",
+      workspaceId: missionId,
+    });
+    flush();
+    render(() => <OrchestratorDag />);
+    expect(resumeMission).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByTestId("dag-resume-all"));
+    expect(resumeMission).toHaveBeenCalledWith(missionId);
+  });
+
   it("offers Retry failed only for a wedged run and revives it on click", async () => {
     // Healthy run: no failed node, so the retry affordance stays hidden.
     seedTodoSlices();

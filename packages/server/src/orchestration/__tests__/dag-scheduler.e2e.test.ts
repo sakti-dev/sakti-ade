@@ -793,6 +793,11 @@ describe("DagScheduler parallel dag run", () => {
       busy = false;
       await run(sandbox.scheduler.recoverActiveRunsOnStartup());
       await run(sandbox.scheduler.drainReviewHandoffs());
+      expect(accepted).toEqual([]);
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
+      await run(sandbox.scheduler.recoverActiveRunsOnStartup());
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
       expect(accepted).toEqual([row.id]);
       expect(sandbox.calls.started).toHaveLength(1);
     } finally {
@@ -829,6 +834,9 @@ describe("DagScheduler parallel dag run", () => {
       sandbox.calls.reviews.length = 0;
       await run(sandbox.scheduler.recoverActiveRunsOnStartup());
       await run(sandbox.scheduler.drainReviewHandoffs());
+      expect(sandbox.snapshot()?.run.status).toBe("interrupted");
+      expect(sandbox.calls.reviews).toEqual([]);
+      await run(sandbox.scheduler.resumeRun(sandbox.context.missionId));
       expect(sandbox.snapshot()?.run.status).toBe("completed");
       expect(sandbox.calls.reviews).toEqual([sandbox.context.missionId]);
       expect(sandbox.calls.started).toHaveLength(1);

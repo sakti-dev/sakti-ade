@@ -621,6 +621,7 @@ export const buildDbOrchestrationSnapshot = (
 
   return {
     edges,
+    awaitingResume: snapshot.run.status === "interrupted",
     mode: snapshot.run.mode,
     nodes,
     phase:
@@ -2960,6 +2961,7 @@ export const createDagScheduler = (
        */
       store.stampRuntimeEpoch(runtimeEpoch);
       store.repairCompletedRuns();
+      store.parkPendingReviews();
       const runs = db
         .select()
         .from(orchestrationRuns)
@@ -3060,6 +3062,7 @@ export const createDagScheduler = (
               runtimeEpoch,
             });
             if (reconciled) {
+              store.parkPendingReviews(run.id);
               continue;
             }
           }
@@ -4017,6 +4020,12 @@ export const createDagScheduler = (
           .orderBy(desc(orchestrationRuns.createdAt))
           .get();
         if (run === undefined) {
+          return;
+        }
+        if (store.releaseParkedReview(run.id)) {
+          console.info("[dag-scheduler] review.resumed", { missionWorkspaceId, runId: run.id });
+          yield* drainReviewHandoffs();
+          yield* callbacks.broadcastOrchestration(missionWorkspaceId);
           return;
         }
         if (run.status === "failed") {

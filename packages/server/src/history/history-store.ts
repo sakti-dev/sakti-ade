@@ -1582,7 +1582,9 @@ export class HistoryStore extends Context.Service<
               if (reviewRunId !== undefined) {
                 const reserved = sqlite
                   .prepare(`UPDATE orchestration_review_handoffs SET state = 'accepted'
-                  WHERE run_id = ? AND state = 'pending' AND run_id = (
+                  WHERE run_id = ? AND state = 'pending'
+                  AND EXISTS (SELECT 1 FROM orchestration_runs r WHERE r.id = run_id AND r.status = 'completed')
+                  AND run_id = (
                     SELECT id FROM orchestration_runs WHERE mission_workspace_id = ?
                     ORDER BY created_at DESC, rowid DESC LIMIT 1)`)
                   .run(reviewRunId, workspaceId);

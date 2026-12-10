@@ -613,6 +613,7 @@ export interface OrchestratorEdgeDto {
 
 /** Shared Orchestrator DAG snapshot consumed by Phase 1 (`seq`) and Phase 2 (`dag` / `max`). */
 export interface MissionOrchestrationSnapshotDto {
+  readonly awaitingResume?: boolean;
   readonly workspaceId: string;
   readonly mode: BuildExecutionMode;
   readonly phase: "specify" | "workers" | "wiring" | "verify" | "done";

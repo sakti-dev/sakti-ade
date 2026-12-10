@@ -336,8 +336,8 @@ export const OrchestratorDag = () => {
   const hasFailedNodes = createMemo(
     () => (snapshot()?.nodes ?? []).some((n) => n.status === "failed"),
   );
-  const hasInterruptedNodes = createMemo(() =>
-    (snapshot()?.nodes ?? []).some((n) => n.status === "interrupted")
+  const needsResume = createMemo(
+    () => snapshot()?.awaitingResume || (snapshot()?.nodes ?? []).some((n) => n.status === "interrupted"),
   );
 
   let graphRef: HTMLDivElement | undefined;
@@ -449,7 +449,7 @@ export const OrchestratorDag = () => {
                   Retry failed
                 </button>
               </Show>
-              <Show when={hasInterruptedNodes()}>
+              <Show when={needsResume()}>
                 <button
                   class="border-warning/50 bg-warning/15 text-warning hover:bg-warning/25 inline-flex cursor-pointer items-center rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors"
                   data-testid="dag-resume-all"

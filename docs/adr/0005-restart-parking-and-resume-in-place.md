@@ -19,6 +19,7 @@ T3 Code can opt into automatic continuation after restart. Sakti's product contr
 6. **Running work receives a continuation brief.** The prompt names the existing task, attempt, worktree, and owned paths, and warns that pre-restart commands may have completed or may still be running. The worker verifies state before repeating side effects.
 7. **Leader mutations cannot bypass the human gate.** While a run is `interrupted`, `manage_task retry` and `manage_task split` refuse with an instruction to press Resume All. Cancellation remains available.
 8. **The UI names the state.** Interrupted attempts project to a distinct Orchestrator DAG badge and expose **Resume All**. The existing **Retry failed** action remains for genuinely failed runs.
+9. **A pending Adversarial Review is delegated work too.** If the final merge landed before restart but its review turn was not accepted, recovery preserves the completed slices and holds the run as `interrupted`. The watchdog cannot deliver the review. **Resume All** releases only the pending review; it does not reopen a worker attempt. This does not delay reviews earned during uninterrupted execution.
 
 ## Considered Options
 

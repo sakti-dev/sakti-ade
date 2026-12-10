@@ -1225,10 +1225,33 @@ export class OrchestrationStore {
     }
   }
 
+  /** Completed work stays completed; only its undelivered review is held at restart. */
+  parkPendingReviews(runId: string | null = null): void {
+    const parked = this.sqlite.prepare(`UPDATE orchestration_runs SET status = 'interrupted'
+      WHERE status = 'completed' AND (? IS NULL OR id = ?) AND id IN (
+        SELECT run_id FROM orchestration_review_handoffs WHERE state = 'pending'
+      ) RETURNING id, mission_workspace_id`).all(runId, runId);
+    for (const row of parked) {
+      console.info("[dag-scheduler] review.awaiting_resume", {
+        missionWorkspaceId: row.mission_workspace_id,
+        runId: row.id,
+      });
+    }
+  }
+
+  releaseParkedReview(runId: string): boolean {
+    const result = this.sqlite.prepare(`UPDATE orchestration_runs SET status = 'completed'
+      WHERE id = ? AND status = 'interrupted' AND completed_at IS NOT NULL AND EXISTS (
+        SELECT 1 FROM orchestration_review_handoffs WHERE run_id = ? AND state = 'pending'
+      )`).run(runId, runId);
+    return Number(result.changes) === 1;
+  }
+
   pendingReviewRuns(): string[] {
     const rows = this.sqlite
       .prepare(
-        "SELECT run_id FROM orchestration_review_handoffs WHERE state = 'pending' AND retry_at <= ?"
+        `SELECT h.run_id FROM orchestration_review_handoffs h JOIN orchestration_runs r ON r.id = h.run_id
+           WHERE h.state = 'pending' AND h.retry_at <= ? AND r.status = 'completed'`
       )
       .all(Date.now());
     return rows.map((row) => String(row.run_id));
