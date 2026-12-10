@@ -1225,6 +1225,69 @@ export class OrchestrationStore {
     }
   }
 
+  pendingReviewRuns(): string[] {
+    const rows = this.sqlite
+      .prepare(
+        "SELECT run_id FROM orchestration_review_handoffs WHERE state = 'pending' AND retry_at <= ?"
+      )
+      .all(Date.now());
+    return rows.map((row) => String(row.run_id));
+  }
+
+  acceptReview(runId: string): void {
+    this.sqlite
+      .prepare(
+        "UPDATE orchestration_review_handoffs SET state = 'accepted' WHERE run_id = ? AND state = 'pending'"
+      )
+      .run(runId);
+  }
+
+  delayFailedReview(runId: string): boolean {
+    const row = this.sqlite
+      .prepare(`UPDATE orchestration_review_handoffs SET failures = failures + 1,
+      state = CASE WHEN failures >= 2 THEN 'failed' ELSE 'pending' END,
+      retry_at = ? + 15000 * (failures + 1) WHERE run_id = ? AND state = 'pending' RETURNING state`)
+      .get(Date.now(), runId);
+    return row?.state === "failed";
+  }
+
+  repairCompletedRuns(): void {
+    const candidates = this.sqlite
+      .prepare(`SELECT r.id FROM orchestration_runs r JOIN workspaces w ON w.id = r.mission_workspace_id
+      WHERE r.status IN ('running','integrating') AND w.phase = 'build'
+      AND NOT EXISTS (SELECT 1 FROM orchestration_tasks t JOIN orchestration_attempts a ON a.task_id = t.id
+        WHERE t.run_id = r.id AND a.status IN ('starting','running','parked','interrupted'))
+      AND r.id = (SELECT id FROM orchestration_runs WHERE mission_workspace_id = w.id ORDER BY created_at DESC, rowid DESC LIMIT 1)
+      AND NOT EXISTS (SELECT 1 FROM orchestration_tasks t WHERE t.run_id = r.id AND t.role != 'verify' AND t.status != 'completed')`)
+      .all();
+    for (const candidate of candidates) {
+      const runId = String(candidate.id);
+      if (transaction(this.sqlite, () => this.finalizeMergedRun(runId))) {
+        console.warn("[dag-scheduler] run.finalization_missing", {
+          runId,
+          repaired: true,
+        });
+      }
+    }
+  }
+
+  private finalizeMergedRun(runId: string): boolean {
+    const changed = this.sqlite
+      .prepare(`UPDATE orchestration_runs SET status = 'completed', completed_at = ?
+      WHERE id = ? AND status IN ('running','paused','integrating')
+      AND EXISTS (SELECT 1 FROM orchestration_tasks WHERE run_id = ? AND role != 'verify')
+      AND NOT EXISTS (SELECT 1 FROM orchestration_tasks WHERE run_id = ? AND role != 'verify' AND status != 'completed')`)
+      .run(nowIso(), runId, runId, runId);
+    if (!changed.changes) {
+      return false;
+    }
+    this.sqlite
+      .prepare("INSERT INTO orchestration_review_handoffs(run_id) VALUES (?)")
+      .run(runId);
+    this.closePendingWakes(runId);
+    return true;
+  }
+
   /** Body of `completeTaskAndPromote`; runs inside the caller's transaction. */
   private completeSettledTask(input: CompleteTaskInput): CompleteTaskOutcome {
     const task = this.requireTask(input.taskId);
@@ -1283,6 +1346,7 @@ export class OrchestrationStore {
         promotedTaskIds.push(edge.toTaskId);
       }
     }
+    this.finalizeMergedRun(task.runId);
     return { artifact, promotedTaskIds, task: completedTask };
   }
 

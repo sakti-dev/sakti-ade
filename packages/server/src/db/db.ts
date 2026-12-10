@@ -753,6 +753,18 @@ export const MIGRATIONS: readonly Migration[] = [
         WHERE status IN ('starting', 'running', 'parked', 'interrupted')`,
     ],
   },
+  {
+    id: 24,
+    name: "orchestration-review-handoff",
+    statements: [
+      `CREATE TABLE orchestration_review_handoffs (
+        run_id TEXT PRIMARY KEY REFERENCES orchestration_runs(id) ON DELETE CASCADE,
+        state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','accepted','failed')),
+        failures INTEGER NOT NULL DEFAULT 0,
+        retry_at INTEGER NOT NULL DEFAULT 0
+      )`,
+    ],
+  },
 ];
 
 export interface OpenedDb {

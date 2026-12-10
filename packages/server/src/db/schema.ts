@@ -396,6 +396,21 @@ export const orchestrationRuns = sqliteTable(
   ]
 );
 
+/** One durable obligation to start the first review after worker integration. */
+export const orchestrationReviewHandoffs = sqliteTable(
+  "orchestration_review_handoffs",
+  {
+    runId: text("run_id")
+      .primaryKey()
+      .references(() => orchestrationRuns.id, { onDelete: "cascade" }),
+    state: text("state", { enum: ["pending", "accepted", "failed"] })
+      .notNull()
+      .default("pending"),
+    failures: integer("failures").notNull().default(0),
+    retryAt: integer("retry_at").notNull().default(0),
+  }
+);
+
 /** One node of a run's task DAG; `key` is the stable spec key (`(runId, key)` unique). */
 export const orchestrationTasks = sqliteTable(
   "orchestration_tasks",

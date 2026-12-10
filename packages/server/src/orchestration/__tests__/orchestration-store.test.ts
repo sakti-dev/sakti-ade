@@ -515,6 +515,10 @@ describe("OrchestrationStore.completeTaskAndPromote", () => {
 
       const snapshot = store.getRunSnapshot(run.id);
       expect(snapshot?.artifacts).toHaveLength(2);
+      expect(snapshot?.run.status).toBe("running");
+      complete("join");
+      expect(store.getRunSnapshot(run.id)?.run.status).toBe("completed");
+      expect(store.pendingReviewRuns()).toEqual([run.id]);
       expect(snapshot?.artifacts[0]?.changedFilesJson).toBe('["src/left.ts"]');
       expect(snapshot?.tasks.find((task) => task.key === "join")?.status).toBe(
         "ready"
