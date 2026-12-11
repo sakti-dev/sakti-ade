@@ -2,7 +2,7 @@
 
 Sakti is dark-first and keyboard-driven on desktop. Use hairline borders and a restrained palette. Keep labels that orient the user or help them act, and pair color with text or an icon for status.
 
-The scaffold presents a native connection status and **Check again** action. The workspaces below describe the planned product UI.
+A compatible local Host opens **Plan** directly. The connection screen keeps **Check again** when it cannot connect. Plan uses one transcript with a persistent composer and a fixed connection/status area; it has no Project picker. The screen owns the draft and connection lifecycle. In the Linux Client, Tab reaches the composer and Send, and Enter in the composer sends. Plan uses NSH's system theme roles for both appearances; the wider product workspaces below remain planned.
 
 ## Desktop
 
@@ -38,3 +38,14 @@ Open global Plan or a Mission from the Project and Mission list. Give chat, prog
 Use system sans for interface text and system monospace for code. The desktop reference uses 13–13.5 px for UI text and 11–12 px for code and tabular data. Scale typography for platform accessibility settings.
 
 The Electron design and full desktop prototype are available through the archive paths `old:DESIGN.md` and `old:prototype/index.html`.
+
+
+## Plan motion inventory
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Open Plan after the health probe | Native fade in and rise, 240 ms | Show immediately |
+| Send and Check again hover/press | Token color wash and press scale (0.97), 180 ms ease-out | Color change only, immediately |
+| Reply begins, grows, completes or fails | Keep the composer fixed; update transcript text in place without animating chunks | Same |
+| Connection drops or recovers | Replace status text in a fixed header; no jump or transcript transition | Same |
+| Empty history becomes a transcript | The first accepted row replaces empty guidance; no decorative motion on recycled rows | Same |

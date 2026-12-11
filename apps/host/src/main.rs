@@ -1,5 +1,6 @@
 mod config;
 mod http;
+mod plan;
 
 use std::{future::Future, io, process::ExitCode};
 
@@ -36,11 +37,17 @@ async fn run() -> Result<(), String> {
     let shutdown = shutdown_signal()
         .map_err(|error| format!("Could not install Host shutdown handlers: {error}"))?;
 
+    let host = plan::PlanHost::start(config::data_dir()?).await?;
+    let stop = host.stop.clone();
     tracing::info!(event = "host_started", address = %bound_address, "Host listening");
-    axum::serve(listener, http::router())
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|error| format!("Could not serve Host HTTP: {error}"))
+    let served = axum::serve(listener, http::router(host.plan.clone()))
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            stop.send_replace(true);
+        })
+        .await;
+    host.shutdown().await?;
+    served.map_err(|error| format!("Could not serve Host HTTP: {error}"))
 }
 
 #[cfg(unix)]

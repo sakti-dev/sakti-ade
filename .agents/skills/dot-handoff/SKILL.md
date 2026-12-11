@@ -89,7 +89,7 @@ When the user says Dot's output is ready (e.g., "apply patch", "sudah di .dot", 
    - Re-run `scripts/dot-zip.sh` to refresh `.dot/project.zip`.
    - Write a new `.dot/DOT_PROMPT.md` with `Mode: FIX` containing what was applied, `git diff --stat`, exact error logs, and where the implementation failed.
    - Tell the user the updated `.dot/project.zip` + `.dot/DOT_PROMPT.md` are ready to send back to Dot.
-5. **Report on success:** Summarize `git status -s`, any minor local fixes made outside Dot's patch, and verification results. Do **not** run `git commit` unless requested.
+5. **Commit and report on success:** Follow [COMMITS.md](../../../COMMITS.md). Report the commit, integration fixes, and verification results.
 
 ```
 

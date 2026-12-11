@@ -38,7 +38,7 @@
           ]) ++ extras;
         } // extraAttrs);
       in {
-        devShells.default = shell [ pkgs.forge ] {
+        devShells.default = shell [ pkgs.forge pkgs.uv ] {
           shellHook = ''
             # The upstream NSH Linux development host uses system libraries.
             export NIX_LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nshRuntimeLibraries}''${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}"

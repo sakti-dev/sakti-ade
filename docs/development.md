@@ -52,7 +52,7 @@ cargo test --locked --workspace
 scripts/smoke-host.sh
 ```
 
-The smoke script starts Host on an OS-assigned loopback port, reads the listening address from its startup event, tests the health route and a missing route, then verifies clean SIGTERM exit. On failure it prints any captured Host output.
+The smoke script starts Host on an OS-assigned loopback port with a temporary data directory, reads the listening address from its startup event, tests the health route and a missing route, then verifies clean SIGTERM exit. On failure it prints any captured Host output.
 
 ## Client setup
 
@@ -74,11 +74,34 @@ Follow the [two-terminal launch](../README.md#quick-start) for normal use. To ve
 1. With Host stopped, launch Client and look for **Host unavailable**.
 2. Start Host on its default address, then select **Check again**. Expect **Host connected**.
 3. Close Client and run `curl -fsS http://127.0.0.1:47735/v1/health` to confirm Host still responds. Reopen Client while the same Host process is running and check that it connects.
-4. Stop Host with Ctrl+C, then select **Check again** in Client. Expect **Host unavailable**.
+4. Stop Host with Ctrl+C while Plan has a running reply, or start a new Client with the Host stopped. The open Plan screen retains its transcript while reconnecting; a fresh Client shows **Host unavailable** and **Check again**.
 
-The Client uses NSH's default window and grants a GET request to the loopback health endpoint in `nsh.json`.
+The Client uses NSH's default window. Its manifest allows only GET on the exact health and Plan snapshot paths and POST on the exact Plan turn submission path.
 
 The Client currently checks the default address. The `SAKTI_HOST_ADDR` override is for Host-only tests and diagnostics. [Health contract](architecture/protocol.md)
+
+## Provision Vibe for global Plan
+
+The default dev shell includes `uv`. Provision a dedicated installation and profile, not the Nix-profile executable or Electron data. For acceptance use a fresh directory and keep it through the Host restart:
+
+```sh
+export SAKTI_HOST_DATA_DIR="$(mktemp -d)"
+vibe_venv="$SAKTI_HOST_DATA_DIR/harnesses/mistral-vibe/3.2.1/.venv"
+uv venv --python 3.12 "$vibe_venv"
+uv pip install --python "$vibe_venv/bin/python" 'mistral-vibe==3.2.1'
+VIBE_HOME="$SAKTI_HOST_DATA_DIR/vibe-home" "$vibe_venv/bin/vibe-acp" --setup
+```
+
+Before launch, the Host sets `enabled_tools = ["re:^$"]`, a pattern that matches no tool names, alongside `disabled_tools = ["*"]`, `enable_connectors = false`, and `enable_mcp = false` in the dedicated profile. Vibe 3.2.1 can still advertise built-in tool schemas to the model. The Host declines ACP permission requests. The Host runs the exact managed executable directly, and an absolute `SAKTI_VIBE_ACP_BIN` can select a compatible test fixture. ACP errors appear as typed turn errors. [Tagged Vibe setup guide](https://github.com/mistralai/mistral-vibe/blob/v3.2.1/docs/acp-setup.md) · [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
+
+Before live acceptance, confirm the managed executable responds with `result.protocolVersion == 1` to ACP initialize. This checks the protocol, not provider sign-in:
+
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' |
+  VIBE_HOME="$SAKTI_HOST_DATA_DIR/vibe-home" "$vibe_venv/bin/vibe-acp"
+```
+
+Run `scripts/smoke-plan.sh` for the credential-free test (requires Python 3.11+ for the fake fixture). For the real acceptance sequence, start `cargo run --locked -p sakti-host` and `nsh run apps/client --target linux` in separate terminals. Send a prompt with a distinctive label with zero Projects, close and reopen the Client mid-turn, and look for one completed exchange. Restart Host with the same data directory, ask for the label without repeating it, and check both exchanges in order. In both themes verify the composer, focus, Enter-to-send, long text, failure/reconnect feedback and the motion inventory.
 
 ## Read Host logs
 

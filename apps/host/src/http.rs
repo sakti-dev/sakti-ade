@@ -1,6 +1,119 @@
-use axum::{Json, Router, routing::get};
-use sakti_protocol::{HEALTH_PATH, HealthResponse};
+use axum::{
+    Json, Router,
+    body::{Bytes, to_bytes},
+    extract::{Request, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use sakti_protocol::{
+    HEALTH_PATH, HealthResponse, PLAN_PATH, PLAN_TURNS_PATH, PlanHttpError,
+    PlanHttpErrorCode as Error, SubmitPlanTurn,
+};
 
-pub(crate) fn router() -> Router {
-    Router::new().route(HEALTH_PATH, get(|| async { Json(HealthResponse::ready()) }))
+use crate::plan::Plan;
+
+const BODY_LIMIT: usize = 64 * 1024;
+const TEXT_LIMIT: usize = 8 * 1024;
+
+pub(crate) fn router(plan: Plan) -> Router {
+    Router::new()
+        .route(HEALTH_PATH, get(|| async { Json(HealthResponse::ready()) }))
+        .route(PLAN_PATH, get(snapshot).fallback(method_not_allowed))
+        .route(PLAN_TURNS_PATH, post(submit).fallback(method_not_allowed))
+        .with_state(plan)
+}
+
+async fn method_not_allowed() -> Response {
+    json(
+        StatusCode::METHOD_NOT_ALLOWED,
+        PlanHttpError {
+            code: Error::InvalidRequest,
+        },
+    )
+}
+
+async fn snapshot(State(plan): State<Plan>) -> Response {
+    match plan.snapshot().await {
+        Ok(snapshot) => json(StatusCode::OK, snapshot),
+        Err(code) => error(code),
+    }
+}
+
+async fn submit(State(plan): State<Plan>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    if parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|length| length > BODY_LIMIT as u64)
+    {
+        return error(Error::RequestTooLarge);
+    }
+    let bytes = match to_bytes(body, BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(err)
+            if std::error::Error::source(&err)
+                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>()) =>
+        {
+            return error(Error::RequestTooLarge);
+        }
+        Err(_) => return error(Error::InvalidRequest),
+    };
+    let json_content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if !json_content_type {
+        return error(Error::InvalidRequest);
+    }
+    let input = match decode(bytes) {
+        Ok(input) => input,
+        Err(code) => return error(code),
+    };
+    match plan.submit(input).await {
+        Ok((true, turn)) => json(StatusCode::ACCEPTED, turn),
+        Ok((false, turn)) => json(StatusCode::OK, turn),
+        Err(code) => error(code),
+    }
+}
+
+fn decode(bytes: Bytes) -> Result<SubmitPlanTurn, Error> {
+    let mut input: SubmitPlanTurn =
+        serde_json::from_slice(&bytes).map_err(|_| Error::InvalidRequest)?;
+    if input.text.len() > TEXT_LIMIT {
+        return Err(Error::RequestTooLarge);
+    }
+    if !is_uuid_v4(&input.request_id) || input.text.trim().is_empty() {
+        return Err(Error::InvalidRequest);
+    }
+    input.request_id.make_ascii_lowercase();
+    Ok(input)
+}
+
+fn is_uuid_v4(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, &byte)| match i {
+            8 | 13 | 18 | 23 => byte == b'-',
+            14 => byte == b'4',
+            19 => matches!(byte, b'8' | b'9' | b'a' | b'b' | b'A' | b'B'),
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+fn error(code: Error) -> Response {
+    let status = match code {
+        Error::InvalidRequest => StatusCode::BAD_REQUEST,
+        Error::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        Error::RequestIdConflict | Error::TurnInProgress => StatusCode::CONFLICT,
+        Error::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    json(status, PlanHttpError { code })
+}
+
+fn json(status: StatusCode, value: impl serde::Serialize) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }

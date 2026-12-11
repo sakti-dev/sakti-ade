@@ -9,9 +9,41 @@
         {
           "host": "127.0.0.1",
           "port": 47735,
-          "schemes": ["http"],
-          "paths": ["/v1/health"],
-          "methods": ["GET"]
+          "schemes": [
+            "http"
+          ],
+          "paths": [
+            "/v1/health"
+          ],
+          "methods": [
+            "GET"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "paths": [
+            "/v1/plan"
+          ],
+          "methods": [
+            "GET"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "paths": [
+            "/v1/plan/turns"
+          ],
+          "methods": [
+            "POST"
+          ]
         }
       ]
     }

@@ -1,4 +1,5 @@
-const healthUrl = "http://127.0.0.1:47735/v1/health";
+export const hostOrigin = "http://127.0.0.1:47735";
+const healthUrl = `${hostOrigin}/v1/health`;
 const protocolVersion = 1;
 const probeTimeoutMs = 5_000;
 

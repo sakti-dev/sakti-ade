@@ -39,7 +39,7 @@ trap cleanup 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-SAKTI_HOST_ADDR=127.0.0.1:0 RUST_LOG=info \
+SAKTI_HOST_ADDR=127.0.0.1:0 SAKTI_HOST_DATA_DIR="$smoke_directory/data" RUST_LOG=info \
     "$target_directory/debug/sakti-host" >"$host_stdout" 2>"$host_log" &
 host_pid=$!
 

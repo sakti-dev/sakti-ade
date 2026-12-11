@@ -22,6 +22,29 @@ pub(crate) fn parse_listen_addr(value: &str) -> Result<SocketAddr, String> {
     Ok(address)
 }
 
+pub(crate) fn data_dir() -> Result<std::path::PathBuf, String> {
+    use std::path::PathBuf;
+
+    let path = if let Some(path) = env::var_os("SAKTI_HOST_DATA_DIR") {
+        if path.is_empty() {
+            return Err("SAKTI_HOST_DATA_DIR must not be empty".into());
+        }
+        PathBuf::from(path)
+    } else if let Some(path) = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        path.join("sakti-code")
+    } else {
+        env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or("Set SAKTI_HOST_DATA_DIR or an absolute HOME")?
+            .join(".local/share/sakti-code")
+    };
+    std::path::absolute(path).map_err(|error| format!("Could not resolve Host data path: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_listen_addr;

@@ -10,6 +10,8 @@ Do not load, invoke, recommend, or require Superpowers skills for Sakti work. Th
 
 Prefer Matt Pocock's skills when they fit the task. Use `grill-with-docs`, when available, to clarify product or architecture decisions against Sakti's glossary, product model, and ADRs. Follow the project-specific Rust, NSH, and Dot workflows for their respective tasks.
 
+Follow [COMMITS.md](COMMITS.md) after integrating a Dot implementation.
+
 ## First milestone after the scaffold
 
 Deliver one local **Plan** turn end to end. Begin by drafting the Client–Host contract for submitting a message, observing the turn, and reloading the conversation. Agree on that contract before dividing implementation work between the NSH Client and the Rust Host. The Host should run one real Vibe ACP turn and persist the conversation in an isolated local data directory. Project registration, Missions, remote Runner, and Android are later milestones. [Scaffold roadmap](docs/superpowers/plans/2026-12-11-rust-scaffold.md#next-work-after-scaffold)

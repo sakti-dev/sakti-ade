@@ -1,6 +1,14 @@
 # Data and specifications
 
-The scaffold health probe is stateless. The planned product puts durable conversations, Projects, Missions, approvals, work attempts, and per-repository merge results in SQLite owned by the Host. The Client will reload the current state when it connects.
+The health probe is stateless. The global Plan transcript lives in SQLite owned by the Host. Projects, Missions, approvals, work attempts, and merge results are later milestones.
+
+## Host data directory
+
+`SAKTI_HOST_DATA_DIR` overrides the location. The Linux default is `$XDG_DATA_HOME/sakti-code` if XDG_DATA_HOME is absolute, or `$HOME/.local/share/sakti-code` otherwise. The directory contains `host.sqlite3`, `host.lock`, the dedicated Vibe profile `vibe-home/`, and the isolated process/session directory `plan-cwd/`. Keep `plan-cwd/` free of project files.
+
+The Host takes an exclusive process lock before opening and recovering the database. Do not remove the lock file while a Host could be running. Startup changes any unfinished running turn to interrupted without replaying it. On graceful shutdown the Host signals its Plan worker, terminates and reaps its active ACP child, and waits for the worker before releasing the data lock.
+
+Each accepted turn and assistant chunk is committed before it is returned or observed. One running row is allowed; duplicate requests are resolved before testing for overlap. SQLite operations run off the async workers, and no transaction spans an ACP request. The complete transcript persists, including failed/interrupted partial text. Only the newest contiguous suffix of completed exchanges within 64 KiB of original text goes to a fresh ACP session, with whole pairs intact. Vibe's profile and local session history are not the source of transcript truth.
 
 ## Mission specifications
 
