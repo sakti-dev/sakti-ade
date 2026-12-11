@@ -6818,6 +6818,29 @@ export class ChatHub extends Context.Service<
                             interruptedTurnId: info.turnId,
                             workspaceId: row.id,
                           });
+                          // Same session hygiene as `launchVerifyTurn`: the
+                          // stored session may have carried build/fix turns
+                          // since the review started (a verdict's fix turn
+                          // reuses the workspace session), so resuming it
+                          // would let the builder review its own work.
+                          if (!(yield* overridesProfileFor(row.id))) {
+                            yield* applyRoleConfig(row.id, "verify");
+                          }
+                          yield* recycleConnection(row.id);
+                          const reviewHarnessId = harnessIdFor(row.id);
+                          yield* Effect.orDie(
+                            historyStore.clearWorkspaceHarnessSession(
+                              row.id,
+                              reviewHarnessId
+                            )
+                          );
+                          yield* Effect.orDie(
+                            historyStore.setWorkspaceSession({
+                              harnessId: reviewHarnessId,
+                              harnessSessionId: null,
+                              workspaceId: row.id,
+                            })
+                          );
                           yield* startTurn(
                             row.id,
                             `${review.prompt}\n\nResume this interrupted review. Inspect current state before repeating checks.`,
