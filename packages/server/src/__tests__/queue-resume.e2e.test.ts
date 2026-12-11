@@ -505,7 +505,9 @@ describe("chat server queue / steer / cancel / resume", () => {
       expect(resumedWorkspaceIds).toHaveLength(2);
       expect(resumedWorkspaceIds).toContain(workspaceA);
       expect(resumedWorkspaceIds).toContain(workspaceB);
-      expect(summary.workspaces[0]?.userText).toBe("original hung request");
+      expect(summary.workspaces[0]).toMatchObject({
+        userText: "original hung request",
+      });
 
       // Resume All: both workspaces reopen (session/load or session/new +
       // SQLite handoff) and run compact continuation prompts in parallel.

@@ -6,6 +6,7 @@ import { Effect, Exit, Scope } from "effect";
 import { describe, expect, it } from "vite-plus/test";
 
 import { openDb } from "../db/db.ts";
+import { buildVerifyPrompt } from "../mission/mission-prompts.ts";
 import type { BlockPayload, ServerEvent } from "../protocol.ts";
 import { startRuntime, type RuntimeHandle } from "../runtime.ts";
 
@@ -1113,6 +1114,133 @@ describe("ACP resilience (Phase 5: post-settle continuation & background work)",
 });
 
 describe("ACP resilience (Phase 6: pre-dispatch crash recovery & handshake retry)", () => {
+  it.each([
+    "completed legacy build",
+    "interrupted later review",
+    "review harness error",
+    "completed turn with unapplied verdict",
+    "global resume of parked review",
+    "parked review with interrupted Leader",
+  ])("recovers %s through Resume All", async (scenario) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sakti-review-resume-"));
+    const label = "review-resume";
+    const dbPath = path.join(dir, `${label}.sqlite3`);
+    const workspaceId = "review-mission";
+    const specSummary = "mock_review:pass";
+    const verifyPrompt = (round: number) =>
+      buildVerifyPrompt({ diff: "", maxRounds: 3, round, specSummary, worktreePath: null });
+    const pendingReview =
+      scenario === "global resume of parked review" ||
+      scenario === "parked review with interrupted Leader";
+    try {
+      const first = await startTestRuntime(dir, label);
+      try {
+        await seedWorkspace(first.runtime, workspaceId);
+        const { sqlite } = openDb(dbPath);
+        try {
+          sqlite
+            .prepare(`UPDATE workspaces SET phase = 'build', status = 'in_progress',
+            kind = 'mission', spec_summary = ? WHERE id = ?`)
+            .run(specSummary, workspaceId);
+          sqlite
+            .prepare(`INSERT INTO orchestration_runs(id, mission_workspace_id, mode, status, completed_at)
+            VALUES ('r', ?, 'dag', 'completed', CURRENT_TIMESTAMP)`)
+            .run(workspaceId);
+          sqlite.exec(`INSERT INTO orchestration_tasks(id, run_id, key, title, description, role, status)
+            VALUES ('t', 'r', 'task', 'Task', 'Task', 'worker', 'completed')`);
+          if (scenario !== "completed legacy build") {
+            sqlite.exec("INSERT INTO orchestration_review_handoffs(run_id) VALUES ('r')");
+          }
+          const history = first.runtime.historyStore;
+          if (scenario === "parked review with interrupted Leader") {
+            const leader = await Effect.runPromise(
+              history.createTurn(workspaceId, "Finish building"),
+            );
+            await Effect.runPromise(history.markTurnDispatched(leader.turnId));
+          } else if (!pendingReview && scenario !== "completed legacy build") {
+            const initial = await Effect.runPromise(
+              history.createTurn(workspaceId, verifyPrompt(1), { round: 1, runId: "r" }),
+            );
+            const status = scenario === "review harness error" ? "error" : "completed";
+            await Effect.runPromise(history.completeTurn(initial.turnId, status));
+            if (scenario === "interrupted later review") {
+              sqlite
+                .prepare("UPDATE workspaces SET verify_round = 1 WHERE id = ?")
+                .run(workspaceId);
+              // Before turn metadata existed, later rounds had ordinary UUIDs.
+              const later = await Effect.runPromise(
+                history.createTurn(workspaceId, verifyPrompt(2)),
+              );
+              await Effect.runPromise(history.markTurnDispatched(later.turnId));
+            }
+          }
+        } finally {
+          sqlite.close();
+        }
+      } finally {
+        await Effect.runPromise(Scope.close(first.scope, Exit.void));
+      }
+
+      const second = await startTestRuntime(dir, label);
+      try {
+        const ws = await openWs(`${second.runtime.wsUrl}?token=test-token`);
+        const { sqlite } = openDb(dbPath);
+        try {
+          const events = collectEvents(ws);
+          if (pendingReview) {
+            sendCommand(ws, { type: "workspace.subscribe", workspaceId });
+            await expect
+              .poll(() =>
+                eventsOf(events, "interrupted.summary")
+                  .at(-1)
+                  ?.workspaces.some((workspace) => workspace.workspaceId === workspaceId),
+              )
+              .toBe(true);
+            expect(
+              sqlite.prepare("SELECT status FROM orchestration_runs WHERE id = 'r'").get()?.status,
+            ).toBe("interrupted");
+          }
+          sendCommand(
+            ws,
+            pendingReview
+              ? { type: "workspace.resume" }
+              : {
+                  type: "workspace.resume",
+                  workspaceIds: [workspaceId],
+                },
+          );
+          await expect
+            .poll(
+              () =>
+                sqlite.prepare("SELECT status FROM workspaces WHERE id = ?").get(workspaceId)
+                  ?.status,
+              { timeout: 3000 },
+            )
+            .toBe("in_review");
+          expect(
+            sqlite.prepare("SELECT count(*) AS count FROM orchestration_attempts").get()?.count,
+          ).toBe(0);
+          const turns = await fetchTurns(second.runtime, workspaceId);
+          expect(turns.at(-1)?.userText).toContain("Adversarial Review agent");
+          expect(
+            sqlite.prepare("SELECT verify_round FROM turns WHERE workspace_id = ? ORDER BY seq DESC LIMIT 1")
+              .get(workspaceId)?.verify_round,
+          ).toBe(scenario === "interrupted later review" ? 2 : 1);
+          expect(
+            turns.some((turn) => turn.userText.startsWith("The previous turn was interrupted")),
+          ).toBe(false);
+        } finally {
+          ws.close();
+          sqlite.close();
+        }
+      } finally {
+        await Effect.runPromise(Scope.close(second.scope, Exit.void));
+      }
+    } finally {
+      fs.rmSync(dir, { force: true, recursive: true });
+    }
+  });
+
   it.each([false, true])("offers resume and processes the reviewer verdict (completed legacy continuation: %s)", async (legacy) => {
     const dir = fs.mkdtempSync(
       path.join(os.tmpdir(), "sakti-review-reservation-")
@@ -1146,7 +1274,7 @@ describe("ACP resilience (Phase 6: pre-dispatch crash recovery & handshake retry
               first.runtime.historyStore.createTurn(
                 workspaceId,
                 "Adversarial Review agent: mock_review:pass",
-                "r"
+                { round: 1, runId: "r" }
               )
             );
           const created = await reserve();

@@ -125,6 +125,7 @@ import type {
   ReceiptSnapshot,
   RecordReceiptInput,
 } from "../orchestration/orchestration-store.ts";
+import type { ReviewTurnReservation } from "../orchestration/resumable-reviews.ts";
 import type { WatchdogToolEvent } from "../orchestration/struggle-watchdog.ts";
 import { sweepOrphanedWorktrees } from "../orchestration/worktree-sweeper.ts";
 import {
@@ -164,6 +165,7 @@ import type {
   WorkspaceRowDto,
 } from "../protocol.ts";
 import { ScriptRunner } from "../scripts/script-runner.ts";
+import { make as makeKeyedLock } from "../shared/keyed-lock.ts";
 import { TerminalManager } from "../terminal/terminal-manager.ts";
 import {
   branchExists,
@@ -298,6 +300,20 @@ const isCompactionRequest = (text: string): boolean => {
 
 /** Project row as returned by `HistoryStore.getProjectById`. */
 type ProjectRow = ProjectWithWorkspacesDto;
+
+const verifyPromptFor = (mission: WorkspaceRowDto, defaultBranch: string | null): string => {
+  const baseBranch = mission.baseBranch ?? defaultBranch ?? "main";
+  const diff = mission.worktreePath === null
+    ? ""
+    : readRangeDiff(mission.worktreePath, baseBranch, "HEAD");
+  return buildVerifyPrompt({
+    diff,
+    maxRounds: MAX_VERIFY_ROUNDS,
+    round: mission.verifyRound + 1,
+    specSummary: mission.specSummary,
+    worktreePath: mission.worktreePath,
+  });
+};
 
 interface Subscriber {
   readonly send: (event: ServerEvent) => Effect.Effect<void, unknown>;
@@ -1248,6 +1264,7 @@ export class ChatHub extends Context.Service<
 
         const subscribers = new Set<Subscriber>();
         const activeTurns = new Map<string, ActiveTurn>();
+        const reviewTurnLock = yield* makeKeyedLock<string>();
         /** Live ACP subprocess plus the dialect and spawn-time permission flags. */
         interface WorkspaceConnection {
           readonly connection: AcpConnection;
@@ -3178,14 +3195,17 @@ export class ChatHub extends Context.Service<
 
         const emitInterruptedSummary = (): Effect.Effect<void> =>
           Effect.gen(function* emitInterruptedSummary() {
-            const workspaces = yield* Effect.orDie(
-              historyStore.listInterruptedWorkspaces()
-            );
+            const turns = yield* Effect.orDie(historyStore.listInterruptedWorkspaces());
+            const parkedReviews = orchestrationStore.parkedReviewWorkspaces();
+            const parkedIds = new Set(parkedReviews.map((review) => review.workspaceId));
+            const workspaces = [
+              ...turns.filter((turn) => !parkedIds.has(turn.workspaceId)),
+              ...parkedReviews,
+            ].filter((workspace) => !activeTurns.has(workspace.workspaceId));
             if (workspaces.length > 0) {
-              console.log(
-                "[chat-hub] interrupted.summary",
-                workspaces.map((w) => w.workspaceId)
-              );
+              console.info("[chat-hub] interrupted.summary", {
+                workspaceIds: workspaces.map((w) => w.workspaceId),
+              });
             }
             yield* broadcast({ type: "interrupted.summary", workspaces });
             for (const workspace of workspaces) {
@@ -3289,7 +3309,7 @@ export class ChatHub extends Context.Service<
             return true;
           });
 
-        const endTurn = (
+        const settleTurn = (
           workspaceId: string,
           turnId: string,
           status: "completed" | "interrupted" | "cancelled" | "error"
@@ -3298,7 +3318,7 @@ export class ChatHub extends Context.Service<
           never,
           ChildProcessSpawner.ChildProcessSpawner
         > =>
-          Effect.gen(function* endTurn() {
+          Effect.gen(function* settleTurn() {
             // Phase 5: settling the turn releases its post-settle hold (the
             // hold fiber may be the caller, so it never interrupts itself).
             yield* clearPostSettleHoldForTurn(workspaceId, turnId);
@@ -3421,6 +3441,9 @@ export class ChatHub extends Context.Service<
                   })
                 );
               }
+              if (missionStep === "verify") {
+                return;
+              }
               // An errored, cancelled or interrupted turn is exactly what a
               // crashed harness leaves behind, so it must still drain the wake
               // queue: leaving the briefs there is how escalations were lost.
@@ -3466,6 +3489,35 @@ export class ChatHub extends Context.Service<
             }
             yield* emitQueueUpdated(workspaceId);
             yield* Effect.forkIn(hubScope)(startTurn(workspaceId, head.text));
+          });
+
+        const endTurn = (
+          workspaceId: string,
+          turnId: string,
+          status: "completed" | "interrupted" | "cancelled" | "error",
+        ) =>
+          Effect.suspend(() => {
+            const settle = settleTurn(workspaceId, turnId, status);
+            if (activeTurns.get(workspaceId)?.missionStep !== "verify") {
+              return settle;
+            }
+            return reviewTurnLock.withLock(
+              workspaceId,
+              Effect.gen(function* settleReview() {
+                if (activeTurns.get(workspaceId)?.turnId !== turnId) {
+                  return;
+                }
+                yield* settle;
+                if (status === "error" || status === "interrupted") {
+                  yield* recycleConnection(workspaceId);
+                  const row = yield* Effect.orDie(historyStore.getWorkspaceRow(workspaceId));
+                  if (row !== null) {
+                    yield* broadcastMissionOrchestration(row);
+                  }
+                  yield* emitInterruptedSummary();
+                }
+              }),
+            );
           });
 
         const emitDeferredSwitchNotice = (
@@ -3943,6 +3995,9 @@ export class ChatHub extends Context.Service<
                       message: mapped.message,
                     });
                     yield* endTurn(workspaceId, turnId, "error");
+                    if (stillActive.missionStep === "verify") {
+                      return;
+                    }
                   }
                   // The connection is in an unknown state after a failed
                   // prompt: drop it so the next turn spawns a fresh harness.
@@ -4002,9 +4057,7 @@ export class ChatHub extends Context.Service<
           workspaceId: string,
           text: string,
           turnOptions?: {
-            readonly missionStep?: "verify" | undefined;
-            readonly reviewRunId?: string | undefined;
-            readonly resumeReviewTurnId?: string | undefined;
+            readonly review?: ReviewTurnReservation | undefined;
             /** Mission lifecycle turns must not inherit build conversation. */
             readonly suppressHandoff?: boolean | undefined;
             /** Avoid double-printing when the turn prompt itself is the role brief. */
@@ -4067,8 +4120,7 @@ export class ChatHub extends Context.Service<
               historyStore.createTurn(
                 workspaceId,
                 text,
-                turnOptions?.reviewRunId,
-                turnOptions?.resumeReviewTurnId
+                turnOptions?.review
               )
             );
             // Register the unwind signal before the turn becomes visible so a
@@ -4098,9 +4150,9 @@ export class ChatHub extends Context.Service<
             activeTurns.set(workspaceId, {
               turnId: created.turnId,
               transcript: "",
-              ...(turnOptions?.missionStep === undefined
+              ...(turnOptions?.review === undefined
                 ? {}
-                : { missionStep: turnOptions.missionStep }),
+                : { missionStep: "verify" as const }),
               cancelRequested: false,
               absorbCompaction: isCompactionRequest(text),
               compactionNoticeWritten: false,
@@ -4585,23 +4637,27 @@ export class ChatHub extends Context.Service<
          * a Phase 2 run exists, otherwise the Phase 1 `seq` synthesis.
          */
         const orchestrationSnapshotForMission = (
-          row: WorkspaceRowDto
+          row: WorkspaceRowDto,
         ): MissionOrchestrationSnapshotDto => {
           const runSnapshot = scheduler.snapshotForMission(row.id);
-          if (runSnapshot === null) {
-            return orchestrationSnapshotFor(row);
-          }
-          const snapshot = buildDbOrchestrationSnapshot(runSnapshot, {
-            approval: row.pendingApproval,
-            branch: row.branch,
-            goal: row.goal,
-            id: row.id,
-            phase: row.phase,
-            verifyRound: row.verifyRound,
-            specSummary: row.specSummary,
-            status: row.status,
-          });
-          if (row.phase === "verify" && orchestrationStore.interruptedReview(row.id) !== null) {
+          const snapshot =
+            runSnapshot === null
+              ? orchestrationSnapshotFor(row)
+              : buildDbOrchestrationSnapshot(runSnapshot, {
+                  approval: row.pendingApproval,
+                  branch: row.branch,
+                  goal: row.goal,
+                  id: row.id,
+                  phase: row.phase,
+                  verifyRound: row.verifyRound,
+                  specSummary: row.specSummary,
+                  status: row.status,
+                });
+          if (
+            row.phase === "verify" &&
+            !activeTurns.has(row.id) &&
+            orchestrationStore.interruptedReview(row.id) !== null
+          ) {
             return { ...snapshot, awaitingResume: true };
           }
           return snapshot;
@@ -4704,7 +4760,7 @@ export class ChatHub extends Context.Service<
                 return "deferred" as const;
               }
               const project = yield* requireProject(row);
-              yield* launchVerifyTurn(row, project, runId);
+              yield* launchVerifyTurn(row, project, { runId });
               if (orchestrationStore.pendingReviewRuns().includes(runId)) {
                 return "deferred" as const;
               }
@@ -5217,52 +5273,64 @@ export class ChatHub extends Context.Service<
         const launchVerifyTurn = (
           row: WorkspaceRowDto,
           project: ProjectRow,
-          reviewRunId?: string
+          options?: Omit<ReviewTurnReservation, "round">,
         ): Effect.Effect<void, MissionError> =>
-          Effect.gen(function* launchVerifyTurn() {
-            const baseBranch =
-              row.baseBranch ?? project.defaultBranch ?? "main";
-            const diff =
-              row.worktreePath === null
-                ? ""
-                : readRangeDiff(row.worktreePath, baseBranch, "HEAD");
-            const prompt = buildVerifyPrompt({
-              diff,
-              maxRounds: MAX_VERIFY_ROUNDS,
-              round: row.verifyRound + 1,
-              specSummary: row.specSummary,
-              worktreePath: row.worktreePath,
-            });
-            // The Adversarial Review session follows the active Profile's
-            // `verify` role unless this workspace pinned its own settings.
-            if (!(yield* overridesProfileFor(row.id))) {
-              yield* applyRoleConfig(row.id, "verify");
-            }
-            // Drop the warm build subprocess and its stored session so the
-            // reviewer cannot inherit the builder's assumptions.
-            yield* recycleConnection(row.id);
-            const reviewHarnessId = harnessIdFor(row.id);
-            yield* Effect.orDie(
-              historyStore.clearWorkspaceHarnessSession(row.id, reviewHarnessId)
-            );
-            yield* Effect.orDie(
-              historyStore.setWorkspaceSession({
-                harnessId: reviewHarnessId,
-                harnessSessionId: null,
-                workspaceId: row.id,
-              })
-            );
-            const launch = withSpawner(
-              startTurn(row.id, prompt, {
-                missionStep: "verify",
-                reviewRunId,
-                suppressHandoff: true,
-              })
-            );
-            yield* reviewRunId === undefined
-              ? Effect.forkIn(hubScope)(launch)
-              : launch;
-          });
+          reviewTurnLock.withLock(
+            row.id,
+            Effect.gen(function* launchVerifyTurn() {
+              const current = yield* requireMission(row.id);
+              const expectedPhase = options?.runId === undefined ? "verify" : "build";
+              if (
+                activeTurns.has(row.id) ||
+                current.status !== "in_progress" ||
+                current.phase !== expectedPhase ||
+                current.verifyRound !== row.verifyRound
+              ) {
+                return;
+              }
+              const resumeTurnId = options?.resumeTurnId;
+              const interrupted =
+                resumeTurnId === undefined
+                  ? null
+                  : orchestrationStore.interruptedReview(row.id, resumeTurnId);
+              if (resumeTurnId !== undefined && interrupted === null) {
+                return;
+              }
+              const prompt =
+                interrupted === null
+                  ? verifyPromptFor(current, project.defaultBranch)
+                  : `${interrupted.prompt}\n\nResume this interrupted review. Inspect current state before repeating checks.`;
+              // The Adversarial Review session follows the active Profile's
+              // `verify` role unless this workspace pinned its own settings.
+              if (!(yield* overridesProfileFor(row.id))) {
+                yield* applyRoleConfig(row.id, "verify");
+              }
+              // Drop the warm build subprocess and its stored session so the
+              // reviewer cannot inherit the builder's assumptions.
+              yield* recycleConnection(row.id);
+              const reviewHarnessId = harnessIdFor(row.id);
+              yield* Effect.orDie(
+                historyStore.clearWorkspaceHarnessSession(row.id, reviewHarnessId),
+              );
+              yield* Effect.orDie(
+                historyStore.setWorkspaceSession({
+                  harnessId: reviewHarnessId,
+                  harnessSessionId: null,
+                  workspaceId: row.id,
+                }),
+              );
+              yield* withSpawner(
+                startTurn(row.id, prompt, {
+                  review: {
+                    round: current.verifyRound + 1,
+                    runId: options?.runId ?? interrupted?.runId,
+                    resumeTurnId,
+                  },
+                  suppressHandoff: true,
+                }),
+              );
+            }),
+          );
 
         /**
          * Mission lifecycle transitions: `build` (`specSummary`) records the
@@ -5414,7 +5482,8 @@ export class ChatHub extends Context.Service<
             const activeRun = scheduler.snapshotForMission(workspaceId);
             if (
               activeRun !== null &&
-              SCHEDULABLE_RUN_STATUSES.includes(activeRun.run.status)
+              (SCHEDULABLE_RUN_STATUSES.includes(activeRun.run.status) ||
+                activeRun.run.status === "interrupted")
             ) {
               return yield* missionError(
                 "invalid_transition",
@@ -5452,7 +5521,12 @@ export class ChatHub extends Context.Service<
             const row = yield* Effect.orDie(
               historyStore.getWorkspaceRow(workspaceId)
             );
-            if (row === null || row.kind !== "mission") {
+            if (
+              row === null ||
+              row.kind !== "mission" ||
+              row.phase !== "verify" ||
+              row.status !== "in_progress"
+            ) {
               return;
             }
             const project = yield* Effect.orDie(
@@ -6760,19 +6834,30 @@ export class ChatHub extends Context.Service<
             }
             case "workspace.resume": {
               return Effect.gen(function* handleCommand() {
-                const interrupted = yield* Effect.orDie(
-                  historyStore.listInterruptedWorkspaces()
+                // The startup pass may still be parking reviews with no turns.
+                const opened = yield* Effect.promise(() =>
+                  recoveryGate.waitBounded(RECOVERY_GATE_TIMEOUT_MS),
                 );
-                const targets =
-                  command.workspaceIds === undefined
-                    ? interrupted
-                    : interrupted.filter((w) =>
-                        command.workspaceIds?.includes(w.workspaceId)
-                      );
-                console.log(
-                  "[chat-hub] workspace.resume",
-                  targets.map((w) => w.workspaceId)
+                if (!opened) {
+                  console.info("[chat-hub] resume.barrier_timeout");
+                }
+                const interrupted = yield* Effect.orDie(historyStore.listInterruptedWorkspaces());
+                const requested =
+                  command.workspaceIds === undefined ? null : new Set(command.workspaceIds);
+                const parkedReviewIds = new Set(
+                  orchestrationStore
+                    .parkedReviewWorkspaces()
+                    .map((review) => review.workspaceId)
+                    .filter((id) => requested === null || requested.has(id)),
                 );
+                const targets = interrupted.filter(
+                  ({ workspaceId }) =>
+                    !parkedReviewIds.has(workspaceId) &&
+                    (requested === null || requested.has(workspaceId)),
+                );
+                console.info("[chat-hub] workspace.resume", {
+                  workspaceIds: [...parkedReviewIds, ...targets.map((target) => target.workspaceId)],
+                });
                 // A crashed worker turn means its orchestration attempt is
                 // already settled, so replaying the continuation prompt into
                 // the stale session only errors ("A turn is already running");
@@ -6780,7 +6865,7 @@ export class ChatHub extends Context.Service<
                 // runs with fresh attempts below. Explicitly named ids are
                 // revival candidates too, so a wedged run can be resumed even
                 // when no turn is left `interrupted` (healthy runs no-op).
-                const missions = new Set<string>(command.workspaceIds ?? []);
+                const missions = new Set([...parkedReviewIds, ...(command.workspaceIds ?? [])]);
                 yield* Effect.forEach(
                   targets,
                   (info) =>
@@ -6789,11 +6874,11 @@ export class ChatHub extends Context.Service<
                         return;
                       }
                       const row = yield* Effect.orDie(
-                        historyStore.getWorkspaceRow(info.workspaceId)
+                        historyStore.getWorkspaceRow(info.workspaceId),
                       );
                       if (row?.kind === "worker") {
                         const parent = yield* Effect.orDie(
-                          historyStore.getWorkspaceParentId(info.workspaceId)
+                          historyStore.getWorkspaceParentId(info.workspaceId),
                         );
                         if (parent !== null) {
                           missions.add(parent);
@@ -6802,54 +6887,22 @@ export class ChatHub extends Context.Service<
                         // a fresh attempt replaces it — so settle its stale
                         // turn, or every summary re-broadcasts it and the
                         // Resume All toast re-arms on each click.
-                        yield* Effect.orDie(
-                          historyStore.completeTurn(info.turnId, "cancelled")
-                        );
+                        yield* Effect.orDie(historyStore.completeTurn(info.turnId, "cancelled"));
                         return;
                       }
                       if (row?.kind === "mission" && row.phase === "verify") {
-                        const review = orchestrationStore.interruptedReview(
-                          row.id,
-                          info.turnId
-                        );
+                        const review = orchestrationStore.interruptedReview(row.id, info.turnId);
                         if (review !== null) {
                           console.info("[chat-hub] review.resume_requested", {
                             runId: review.runId,
                             interruptedTurnId: info.turnId,
                             workspaceId: row.id,
                           });
-                          // Same session hygiene as `launchVerifyTurn`: the
-                          // stored session may have carried build/fix turns
-                          // since the review started (a verdict's fix turn
-                          // reuses the workspace session), so resuming it
-                          // would let the builder review its own work.
-                          if (!(yield* overridesProfileFor(row.id))) {
-                            yield* applyRoleConfig(row.id, "verify");
-                          }
-                          yield* recycleConnection(row.id);
-                          const reviewHarnessId = harnessIdFor(row.id);
+                          const project = yield* Effect.orDie(requireProject(row));
                           yield* Effect.orDie(
-                            historyStore.clearWorkspaceHarnessSession(
-                              row.id,
-                              reviewHarnessId
-                            )
-                          );
-                          yield* Effect.orDie(
-                            historyStore.setWorkspaceSession({
-                              harnessId: reviewHarnessId,
-                              harnessSessionId: null,
-                              workspaceId: row.id,
-                            })
-                          );
-                          yield* startTurn(
-                            row.id,
-                            `${review.prompt}\n\nResume this interrupted review. Inspect current state before repeating checks.`,
-                            {
-                              missionStep: "verify",
-                              reviewRunId: review.runId,
-                              resumeReviewTurnId: info.turnId,
-                              suppressHandoff: true,
-                            }
+                            launchVerifyTurn(row, project, {
+                              resumeTurnId: info.turnId,
+                            }),
                           );
                           return;
                         }
@@ -6858,27 +6911,11 @@ export class ChatHub extends Context.Service<
                         // Healthy runs no-op; a wedged run revives below.
                         missions.add(row.id);
                       }
-                      yield* startTurn(
-                        info.workspaceId,
-                        buildContinuationPrompt(info)
-                      );
+                      yield* startTurn(info.workspaceId, buildContinuationPrompt(info));
                     }),
-                  { concurrency: "unbounded", discard: true }
+                  { concurrency: "unbounded", discard: true },
                 );
                 for (const missionId of missions) {
-                  // Startup recovery settles the attempts a crash left behind;
-                  // resuming before it finishes would race those repairs. A
-                  // recovery that hangs must not hang Resume All with it, so
-                  // the wait is bounded and the timeout is reported.
-                  const opened = yield* Effect.promise(() =>
-                    recoveryGate.waitBounded(RECOVERY_GATE_TIMEOUT_MS)
-                  );
-                  if (!opened) {
-                    console.log("[chat-hub] resume.barrier_timeout", {
-                      missionId,
-                      timeoutMs: RECOVERY_GATE_TIMEOUT_MS,
-                    });
-                  }
                   yield* scheduler.resumeRun(missionId);
                 }
                 yield* emitInterruptedSummary();
@@ -7182,9 +7219,6 @@ export class ChatHub extends Context.Service<
           }
         };
 
-        // Announce interrupted workspaces at startup (no-op until the first
-        // client connects; re-emitted on every WS connect and subscribe).
-        yield* Effect.forkIn(hubScope)(emitInterruptedSummary());
         // Phase 2 restart recovery: reconcile worker attempts a crash left
         // `running`, re-emit their DAG snapshots, and resume ready scheduling.
         // `recoveryGate` opens once this finishes, so a resume that arrives
@@ -7203,7 +7237,8 @@ export class ChatHub extends Context.Service<
           }).pipe(
             // A defect must not leave the gate shut forever: every waiter
             // would hang. Opening is idempotent, so the guarantee costs nothing.
-            Effect.onExit(() => Effect.sync(() => recoveryGate.open()))
+            Effect.onExit(() => Effect.sync(() => recoveryGate.open())),
+            Effect.andThen(emitInterruptedSummary())
           )
         );
         // Silence is the only watchdog trigger without an ACP event, so one

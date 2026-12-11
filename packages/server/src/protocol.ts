@@ -554,13 +554,19 @@ export interface InterruptedWorkspaceDto {
   readonly userText: string;
 }
 
+export interface ParkedReviewWorkspaceDto {
+  readonly workspaceId: string;
+  readonly workspaceName: string;
+  readonly turnId: null;
+}
+
 /**
- * Snapshot of workspaces whose latest turn ended `interrupted`, emitted on
- * connect/startup and refreshed (possibly empty) after `workspace.resume`.
+ * Snapshot of interrupted turns and parked reviews, emitted on connect and
+ * after startup recovery, and refreshed after `workspace.resume`.
  */
 export interface InterruptedSummaryEvent {
   readonly type: "interrupted.summary";
-  readonly workspaces: readonly InterruptedWorkspaceDto[];
+  readonly workspaces: readonly (InterruptedWorkspaceDto | ParkedReviewWorkspaceDto)[];
 }
 
 export type OrchestratorNodeRole = "leader" | "worker" | "wire" | "verify";

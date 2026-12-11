@@ -31,7 +31,7 @@ export interface PermissionQuestion {
 
 export interface InterruptedMission {
   workspaceId: string;
-  turnId: string;
+  turnId: string | null;
 }
 
 export interface ScriptToast {

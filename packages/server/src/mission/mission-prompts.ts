@@ -23,6 +23,7 @@ export const MAX_VERIFY_ROUNDS = 3;
 /** Marker the Adversarial Review turn must end with. */
 export const VERIFY_VERDICT_PASS = "VERIFY_VERDICT: PASS";
 export const VERIFY_VERDICT_ISSUES = "VERIFY_VERDICT: ISSUES";
+export const VERIFY_PROMPT_HEADING = "# Role Directive: Adversarial Review Agent";
 
 /** Cap on the diff handed to the verify session (tokens are finite). */
 const MAX_DIFF_CHARS = 60_000;
@@ -216,7 +217,7 @@ const buildDirectiveLines = (baseBranch: string): readonly string[] => [
 const verifyDirectiveLines = (
   worktreePath: string | null
 ): readonly string[] => [
-  "# Role Directive: Adversarial Review Agent",
+  VERIFY_PROMPT_HEADING,
   "You are the Adversarial Review agent for a Mission. You have no prior conversation: judge only what is below and verify read-only if needed.",
   worktreePath === null ? "" : `Worktree: ${worktreePath}`,
   "",

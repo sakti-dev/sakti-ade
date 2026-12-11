@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { RESUMABLE_REVIEWS_SQL } from "./resumable-reviews.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 import { and, asc, desc, eq, inArray, like, sql } from "drizzle-orm";
@@ -15,7 +14,7 @@ import {
   orchestrationTaskEdges,
   orchestrationTasks,
 } from "../db/schema.ts";
-import type { TaskTodoItemDto } from "../protocol.ts";
+import type { ParkedReviewWorkspaceDto, TaskTodoItemDto } from "../protocol.ts";
 import {
   beginLifecycleWriteTransaction,
   commitLifecycleWriteTransaction,
@@ -24,6 +23,7 @@ import {
   transitionAttempt,
   transitionTask,
 } from "./lifecycle-transition.ts";
+import { RESUMABLE_REVIEWS_SQL } from "./resumable-reviews.ts";
 
 /**
  * SQLite-backed Phase 2 orchestration state: runs, task DAGs, worker attempts,
@@ -1252,17 +1252,48 @@ export class OrchestrationStore {
     return Number(result.changes) === 1;
   }
 
-  interruptedReview(workspaceId: string, turnId?: string): { runId: string; prompt: string } | null {
-    const row = this.sqlite.prepare(`SELECT run_id, prompt FROM (${RESUMABLE_REVIEWS_SQL})
-      WHERE workspace_id = ? AND (? IS NULL OR turn_id = ?)`).get(workspaceId, turnId ?? null, turnId ?? null);
-    return row ? { runId: String(row.run_id), prompt: String(row.prompt) } : null;
+  parkedReviewWorkspaces(): ParkedReviewWorkspaceDto[] {
+    const rows = this.sqlite
+      .prepare(`SELECT w.id, w.name
+      FROM orchestration_review_handoffs h
+      JOIN orchestration_runs r ON r.id = h.run_id
+      JOIN workspaces w ON w.id = r.mission_workspace_id
+      WHERE h.state = 'pending' AND r.status = 'interrupted'
+        AND w.kind = 'mission' AND w.phase = 'build' AND w.status = 'in_progress'
+        AND r.id = (SELECT id FROM orchestration_runs WHERE mission_workspace_id = w.id
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1)`)
+      .all();
+    return rows.map((row) => ({
+      workspaceId: String(row.id),
+      workspaceName: String(row.name),
+      turnId: null,
+    }));
+  }
+
+  interruptedReview(
+    workspaceId: string,
+    turnId?: string,
+  ): {
+    prompt: string;
+    runId: string | undefined;
+  } | null {
+    const row = this.sqlite
+      .prepare(`SELECT run_id, first_prompt FROM (${RESUMABLE_REVIEWS_SQL})
+      WHERE workspace_id = ? AND (? IS NULL OR turn_id = ?)`)
+      .get(workspaceId, turnId ?? null, turnId ?? null);
+    return row === undefined
+      ? null
+      : {
+          prompt: String(row.first_prompt),
+          runId: row.run_id === null ? undefined : String(row.run_id),
+        };
   }
 
   pendingReviewRuns(): string[] {
     const rows = this.sqlite
       .prepare(
         `SELECT h.run_id FROM orchestration_review_handoffs h JOIN orchestration_runs r ON r.id = h.run_id
-           WHERE h.state = 'pending' AND h.retry_at <= ? AND r.status = 'completed'`
+           WHERE h.state = 'pending' AND h.retry_at <= ? AND r.status = 'completed'`,
       )
       .all(Date.now());
     return rows.map((row) => String(row.run_id));
@@ -1271,7 +1302,7 @@ export class OrchestrationStore {
   acceptReview(runId: string): void {
     this.sqlite
       .prepare(
-        "UPDATE orchestration_review_handoffs SET state = 'accepted' WHERE run_id = ? AND state = 'pending'"
+        "UPDATE orchestration_review_handoffs SET state = 'accepted' WHERE run_id = ? AND state = 'pending'",
       )
       .run(runId);
   }
@@ -1285,39 +1316,41 @@ export class OrchestrationStore {
     return row?.state === "failed";
   }
 
-  repairCompletedRuns(): void {
+  repairCompletedRuns(includeLegacyCompletions = false): void {
     const candidates = this.sqlite
-      .prepare(`SELECT r.id FROM orchestration_runs r JOIN workspaces w ON w.id = r.mission_workspace_id
-      WHERE r.status IN ('running','integrating') AND w.phase = 'build'
+      .prepare(`SELECT r.id, r.status FROM orchestration_runs r JOIN workspaces w ON w.id = r.mission_workspace_id
+      WHERE (r.status IN ('running','integrating') OR (? AND r.status = 'completed' AND w.verify_round = 0))
+      AND w.phase = 'build' AND w.status = 'in_progress'
+      AND NOT EXISTS (SELECT 1 FROM orchestration_review_handoffs h WHERE h.run_id = r.id)
       AND NOT EXISTS (SELECT 1 FROM orchestration_tasks t JOIN orchestration_attempts a ON a.task_id = t.id
         WHERE t.run_id = r.id AND a.status IN ('starting','running','parked','interrupted'))
       AND r.id = (SELECT id FROM orchestration_runs WHERE mission_workspace_id = w.id ORDER BY created_at DESC, rowid DESC LIMIT 1)
       AND NOT EXISTS (SELECT 1 FROM orchestration_tasks t WHERE t.run_id = r.id AND t.role != 'verify' AND t.status != 'completed')`)
-      .all();
+      .all(Number(includeLegacyCompletions));
     for (const candidate of candidates) {
       const runId = String(candidate.id);
-      if (transaction(this.sqlite, () => this.finalizeMergedRun(runId))) {
-        console.warn("[dag-scheduler] run.finalization_missing", {
-          runId,
-          repaired: true,
-        });
+      if (
+        transaction(this.sqlite, () =>
+          this.finalizeMergedRun(runId, candidate.status === "completed"),
+        )
+      ) {
+        console.warn("[dag-scheduler] run.finalization_missing", { runId, repaired: true });
       }
     }
   }
 
-  private finalizeMergedRun(runId: string): boolean {
+  private finalizeMergedRun(runId: string, repairLegacyCompletion = false): boolean {
     const changed = this.sqlite
-      .prepare(`UPDATE orchestration_runs SET status = 'completed', completed_at = ?
-      WHERE id = ? AND status IN ('running','paused','integrating')
+      .prepare(`UPDATE orchestration_runs SET status = 'completed', completed_at = COALESCE(completed_at, ?)
+      WHERE id = ? AND (status IN ('running','paused','integrating') OR (? AND status = 'completed'))
+      AND NOT EXISTS (SELECT 1 FROM orchestration_review_handoffs WHERE run_id = ?)
       AND EXISTS (SELECT 1 FROM orchestration_tasks WHERE run_id = ? AND role != 'verify')
       AND NOT EXISTS (SELECT 1 FROM orchestration_tasks WHERE run_id = ? AND role != 'verify' AND status != 'completed')`)
-      .run(nowIso(), runId, runId, runId);
+      .run(nowIso(), runId, Number(repairLegacyCompletion), runId, runId, runId);
     if (!changed.changes) {
       return false;
     }
-    this.sqlite
-      .prepare("INSERT INTO orchestration_review_handoffs(run_id) VALUES (?)")
-      .run(runId);
+    this.sqlite.prepare("INSERT INTO orchestration_review_handoffs(run_id) VALUES (?)").run(runId);
     this.closePendingWakes(runId);
     return true;
   }

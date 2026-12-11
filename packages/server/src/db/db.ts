@@ -765,6 +765,11 @@ export const MIGRATIONS: readonly Migration[] = [
       )`,
     ],
   },
+  {
+    id: 25,
+    name: "persist-turn-verify-round",
+    statements: ["ALTER TABLE turns ADD COLUMN verify_round INTEGER"],
+  },
 ];
 
 export interface OpenedDb {

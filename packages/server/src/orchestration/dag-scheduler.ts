@@ -1681,7 +1681,7 @@ export const createDagScheduler = (
       .select()
       .from(orchestrationRuns)
       .where(eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId))
-      .orderBy(desc(orchestrationRuns.createdAt))
+      .orderBy(desc(orchestrationRuns.createdAt), desc(sql`rowid`))
       .get();
     return run === undefined ? null : store.getRunSnapshot(run.id);
   };
@@ -2960,7 +2960,7 @@ export const createDagScheduler = (
        * of assumed.
        */
       store.stampRuntimeEpoch(runtimeEpoch);
-      store.repairCompletedRuns();
+      store.repairCompletedRuns(true);
       store.parkPendingReviews();
       const runs = db
         .select()
@@ -4017,7 +4017,7 @@ export const createDagScheduler = (
           .select()
           .from(orchestrationRuns)
           .where(eq(orchestrationRuns.missionWorkspaceId, missionWorkspaceId))
-          .orderBy(desc(orchestrationRuns.createdAt))
+          .orderBy(desc(orchestrationRuns.createdAt), desc(sql`rowid`))
           .get();
         if (run === undefined) {
           return;

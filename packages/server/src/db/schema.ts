@@ -134,6 +134,7 @@ export const turns = sqliteTable(
     harnessSessionId: text("harness_session_id"),
     dispatchedAt: text("dispatched_at"),
     userText: text("user_text").notNull(),
+    verifyRound: integer("verify_round"),
     usageJson: text("usage_json"),
     createdAt: text("created_at")
       .notNull()
