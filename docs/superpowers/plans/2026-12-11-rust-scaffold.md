@@ -336,7 +336,7 @@ fn interprets_health_status() {
 ```
 
 - [ ] **Wire actual networking and feedback.** Form the endpoint as `format!("http://{DEFAULT_HOST_ADDR}{HEALTH_PATH}")`. In an NSH task, call `fetch`, then `decode(response.status(), &response.text())` on success and return `Unavailable` on request error. Deserialize with `serde_json::from_str::<HealthResponse>` and check the shared protocol version. In the root, store one reactive status, run the initial check, and expose `Check again`. Keep only one request in flight and attach the task to the component lifecycle so closing the window cancels the probe. Keep typography and controls keyboard-accessible. No tabs or mock project data are required by this screen. [NSH Rust networking](https://nsh.dev/docs/networking/#from-rust-components)
-- [ ] **Keep the portable Client root.** Use `#[component]` on the Rust root and the NSH-generated bootstrap. Keep Linux window setup in `main.rs`. Give the NSH CLI runner a matching identity and an explicit network grant for `http://127.0.0.1:47735/v1/health` with method GET. The direct Cargo launcher fixes the probe to the same URL in Rust. Test the NSH CLI launch separately so it consumes `nsh.json`.
+- [ ] **Keep the portable Client root.** Use `#[component]` on the Rust root and the NSH-generated bootstrap. Keep Linux window setup in `main.rs`. Give the NSH CLI runner a matching identity, permission to open one normal window, and an explicit network grant for `http://127.0.0.1:47735/v1/health` with method GET. The direct Cargo launcher fixes the probe to the same URL in Rust. Test the NSH CLI launch separately so it consumes `nsh.json`.
 
 ```json
 {
@@ -346,6 +346,7 @@ fn interprets_health_status() {
   "rust": ".",
   "root": "App",
   "capabilities": {
+    "windows": {"kinds": ["normal"], "levels": ["normal"], "max": 1},
     "network": {
       "http": [
         {"host": "127.0.0.1", "port": 47735, "schemes": ["http"], "paths": ["/v1/health"], "methods": ["GET"]}

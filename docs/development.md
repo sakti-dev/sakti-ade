@@ -66,6 +66,8 @@ Follow the [two-terminal launch](../README.md#quick-start) for normal use. To ve
 
 For the Native Shell launcher, install the upstream NSH CLI matching the Client dependency, verify it with `nsh --version`, then run `nsh run --target linux` from `apps/client` with Host running. The CLI reads `nsh.json` and mounts the Rust root in a native window. [NSH Rust development](https://nsh.dev/docs/rust/)
 
+The NSH development runner compiles extra platform features on its first launch. The Client grants one normal window and a GET request to the loopback health endpoint in `nsh.json`. Keep both grants when changing the launcher configuration.
+
 The Client currently checks the default address. The `SAKTI_HOST_ADDR` override is for Host-only tests and diagnostics. [Health contract](architecture/protocol.md)
 
 ## Read Host logs

@@ -5,6 +5,11 @@
   "rust": ".",
   "root": "App",
   "capabilities": {
+    "windows": {
+      "kinds": ["normal"],
+      "levels": ["normal"],
+      "max": 1
+    },
     "network": {
       "http": [
         {
