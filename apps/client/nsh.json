@@ -1,0 +1,20 @@
+{
+  "name": "Sakti Code",
+  "id": "dev.sakti.code",
+  "appearance": "system",
+  "rust": ".",
+  "root": "App",
+  "capabilities": {
+    "network": {
+      "http": [
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": ["http"],
+          "paths": ["/v1/health"],
+          "methods": ["GET"]
+        }
+      ]
+    }
+  }
+}

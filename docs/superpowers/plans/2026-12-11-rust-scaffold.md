@@ -167,7 +167,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ```
 
-The resolved dependency set must build with the declared Rust floor, or update the floor and docs together before dispatch. Keep existing ignore coverage for local runtime paths such as `.direnv/`, `.scratch/`, `.logs/`, and `node_modules/`. Add `/target/`, `.nsh/`, `*.apk`, `*.log`, and untracked local env files. Add `!/.envrc` so Git tracks the root activation file even where a developer's global ignore list includes it. Cover retained paths from the Electron checkout, including `/vendor/velomark/` after its tracked gitlink is removed. Check other existing ignored paths before cutover so the new workspace does not pick them up as source.
+The resolved dependency set must build with the declared Rust floor, or update the floor and docs together before dispatch. Keep existing ignore coverage for local runtime paths such as `.direnv/`, `.scratch/`, `.logs/`, and `node_modules/`. Add `target/`, `.nsh/`, `*.apk`, `*.log`, and untracked local env files. Add `!/.envrc` so Git tracks the root activation file even where a developer's global ignore list includes it. Cover retained paths from the Electron checkout, including `/vendor/velomark/` after its tracked gitlink is removed. Check other existing ignored paths before cutover so the new workspace does not pick them up as source.
 
 - [ ] **Pin the Linux development shell and Forge.** Start with this `flake.nix`. Keep the current `nixpkgs` and `flake-utils` revisions. Stage the new `flake.nix` with `git add -- flake.nix`, extend the archived `flake.lock` with `nix flake lock`, and review the added Forge input and its Rust overlay. `pkgs.forge` is the wrapped package. Its pinned `FORGE_CARGO`, `FORGE_RUSTC`, and `FORGE_BACKEND` select a matching nightly ABI. Leave those wrapper defaults intact. Update Forge by selecting and testing a new input commit, then committing the updated lock. [Forge wrapper source](https://github.com/0xtlt/forge/blob/3d67651fed3d7c99d6664f549d66b2c7a3504063/flake.nix#L107-L135)
 
@@ -189,15 +189,29 @@ The resolved dependency set must build with the declared Rust floor, or update t
       let
         pkgs = import nixpkgs {
           inherit system;
-          overlays = [ forge.overlays.default ];
-        };
-      in {
-        devShells.default = pkgs.mkShell {
-          packages = with pkgs; [
-            rustc cargo rustfmt clippy pkgs.forge git pkg-config clang curl jq python3
+          overlays = [
+            # Match the native libraries selected by the nixpkgs Cargo hooks.
+            (final: prev: forge.overlays.default (final // {
+              makeRustPlatform = toolchain:
+                let platform = final.makeRustPlatform toolchain;
+                in platform // {
+                  buildRustPackage = args: platform.buildRustPackage (args // {
+                    nativeBuildInputs = (args.nativeBuildInputs or []) ++ [ final.pkg-config ];
+                    buildInputs = (args.buildInputs or []) ++ [ final.zstd final.aws-lc ];
+                  });
+                };
+            }) prev)
           ];
+        };
+        shell = extras: pkgs.mkShell {
+          packages = (with pkgs; [
+            rustc cargo rustfmt clippy git pkg-config clang curl jq python3
+          ]) ++ extras;
           buildInputs = [ pkgs.gtk4 ];
         };
+      in {
+        devShells.default = shell [ pkgs.forge ];
+        devShells.cargo = shell [];
       });
 }
 ```
@@ -259,7 +273,7 @@ impl HealthResponse {
 
 ```sh
 set -eu
-nix flake check --no-build --no-update-lock-file
+nix flake check --all-systems --no-build --no-update-lock-file
 nix develop --no-update-lock-file -c rustc --version
 nix develop --no-update-lock-file -c pkg-config --modversion gtk4
 nix develop --no-update-lock-file -c forge --forge-version
@@ -388,8 +402,8 @@ Owned by the integration owner. Merge task commits into `rust-scaffold`; update 
 set -eu
 cargo check --locked -p sakti-host -p sakti-protocol
 cargo tree --locked -p sakti-host -p sakti-protocol
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo-fmt fmt --all -- --check
+cargo-clippy clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 scripts/smoke-host.sh
 git diff --check old..HEAD

@@ -1,40 +1,18 @@
 # Product
 
-<!-- impeccable:product-schema 1 -->
+Sakti Code is a native Rust coding workspace for developers who want to plan, supervise, and review work across repositories. Linux desktop is the first target. Android is a companion Client for following work and reviewing changes on the same Host.
 
-## Platform
+## The scaffold
 
-web
+The native Linux Client opens a connection status screen. It checks the health of an independently launched local Host and lets the user check again. The same Rust UI root is the foundation for the Android Client.
 
-## Stack
+## The planned workflow
 
-Electron + SolidJS v2 + Effect v4 (in-process HTTP/WS server) + SQLite (`better-sqlite3` + Drizzle) + ACP harnesses (Mistral Vibe first)
+- Start in global **Plan** with a goal, even before registering a repository. Plan can help set up a Project, explore relevant Projects, and propose work for approval.
+- Approve a **Mission** with its Projects and base branches. Define the technical approach with its Leader during **Specify**. A Mission can cover several repositories when they share an acceptance check.
+- Follow **Build** as agents execute Work Slices. Inspect verification results and repository diffs, then decide what merges. Sakti records each merge and shows where intervention is needed.
+- Reopen the Client to continue a conversation or monitor active work. The Host owns history and execution and can run locally or coordinate with a Runner on another machine.
 
-## Users
+Keep the active conversation and the user's next decision in view. Project navigation should make it easy to return to work. Permission requests and restart recovery should stay visible while the user continues in another workspace.
 
-Software developers working in a desktop coding agent environment.
-
-## Product Purpose
-
-A desktop coding agent built from scratch to replace the previous `sakti-code` implementation, prioritizing an uncluttered, focused interface over the previous crowded layout.
-
-## Operating Context
-
-- Desktop application (Electron) for coding with an AI agent.
-- Successor to `/home/eekrain/CODE/sakti-code`, which suffered from UI clutter.
-
-## Capabilities and Constraints
-
-- Must run as an Electron desktop app using SolidJS v2.
-- **Multi-harness ACP runtime**: Communicate with external coding agent harnesses (starting with Mistral Vibe) over ACP, running multiple Missions in parallel.
-- **ADE-owned persistence**: Store canonical chat history, Mission state, and pending permissions in local SQLite (`userData`), keeping user repos free of runtime state (`.agents/` is reserved for declarative skills, commands, rules, and scripts).
-- **Non-blocking parallel UX**: Surface cross-workspace permission requests and force-close **Resume All** recovery in a non-blocking top-right queue.
-
-## Product Principles
-
-- **Uncluttered by default**: Eliminate visual noise, redundant chrome, and crowded panels.
-- **Clarity of focus**: Keep the developer's primary task front and center.
-
-## Brand Commitments
-
-- **Craft bar**: Must sit alongside **Cursor** and **Linear**—dark-first, keyboard-driven, razor-sharp hierarchy, zero decorative clutter.
+See the [product model](docs/architecture/product-model.md), [design](DESIGN.md), and [glossary](GLOSSARY.md).

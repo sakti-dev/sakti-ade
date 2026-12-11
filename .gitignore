@@ -1,5 +1,12 @@
-.gemini/*
-!.gemini/skills
+!/.envrc
+.env
+.env.*
+.direnv/
+.agent-sources/
+.gemini/settings.json
+.scratch/
+.logs/
+.superpowers/sdd/
 .impeccable/config.local.json
 .impeccable/mocks/
 .impeccable/questions/
@@ -7,13 +14,11 @@
 node_modules/
 dist/
 out/
-
-# codedb binaries staged at package time (apps/desktop/scripts/fetch-codedb.mjs)
-apps/desktop/resources/bin/
-
-# direnv
-.direnv/
-.logs/
-
-# agent working notes and key dumps (never commit; contains credential-shaped material)
-.scratch/
+.codedb/
+codedb.snapshot
+/vendor/velomark/
+target/
+.nsh/
+*.apk
+*.log
+*.ndjson

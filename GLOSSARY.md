@@ -1,90 +1,71 @@
 # Glossary
 
-## Project
+Terms for the planned Sakti workflow. See the [product model](docs/architecture/product-model.md) for how the terms fit together.
 
-A top-level codebase/repository registered in Sakti Code, accessible from the bottom dock of the left sidebar.
+## Planning and delivery
 
-## Plan
+### Project
 
-The single pinned routing/planning agent per **Project**, bound to the default (`main`) branch. Users talk to **Plan** to delegate requests and relevant context into **Missions**.
+A registered Git repository on a specific machine.
 
-Proposed model: **Plan** is the global planning agent. It coordinates requests across **Projects** and is available before the first **Project** is added. See [ADR-0006](docs/adr/0006-global-plan-and-project-missions.md).
+### Plan
 
-## Mission
+The global planning conversation and agent. **Plan** helps the user scope outcomes, explore **Projects**, and propose **Missions**.
 
-An isolated git worktree (and its associated agent) in one **Project**, created by **Plan** to execute a specific task. Its lifecycle progresses through **Todo** (`specify`, interactive alignment with the user), **In Progress** (`build` ↔ `adversarial review` loop), **In Review** (manual human review that can return to **In Progress** or **Todo** if changes are requested), and **Done** (`done`).
+### Shared Goal
 
-Proposed model: A **Mission** is a unit of work with one **Leader**, conversation, and lifecycle. It can span multiple **Projects**, with a worktree for each participating repository.
+One user outcome that relates several **Mission** proposals or **Missions** that can be delivered independently.
 
-## Shared Goal (proposed)
+### Mission
 
-A user outcome coordinated by **Plan** and tracked across related **Mission** proposals and **Missions**, which can belong to different **Projects**.
+An approved unit of work across one or more **Projects**, with one **Leader**, conversation, specification, lifecycle, and dependency graph.
 
-## Archived
+### Leader
 
-A **Mission** that has been completed or dismissed and moved out of the active **Missions** list and Kanban board.
+The primary agent session for a **Mission**. The **Leader** develops the specification with the user and coordinates **Work Slices**.
 
-## Adversarial Review
+### Work Slice
 
-The agent verification loop inside **In Progress** (`build` ↔ `adversarial review`): a fresh, zero-history session that judges the **Mission**'s diff against the spec, strictly read-only. A clean pass hands the **Mission** to **In Review**; findings loop back into **Build**.
+A dependency-tracked unit of work within a **Mission**. A **Work Slice** that writes changes targets one **Project**.
 
-## In Review
+### Worker
 
-The manual human phase after **Adversarial Review** passes: the user checks the finished work and completes the merge, requests changes (back to **In Progress**), or returns the **Mission** to **Todo**.
+An agent session assigned to execute one **Work Slice**.
 
-## Workspace
+### Specify
 
-The active **Plan** or **Mission** currently selected in the left sidebar, which scopes the center **Tabs** and **Chat**.
+The **Mission** phase where the user and **Leader** agree on the technical approach and acceptance criteria.
 
-## Chat
+### Build
 
-The pinned, non-closable first **Tab** in the center header, representing the 1:1 conversation for the active **Workspace**.
+The **Mission** phase where the **Leader** and **Workers** implement the approved specification.
 
-## Tab
+### Adversarial Review
 
-A Chrome-style tab in the 40px top header, scoped to the active **Workspace** (e.g., **Chat**, files, diffs, or terminals).
+A fresh, read-only agent session in Verify that evaluates combined **Mission** changes against the specification.
 
-## Inspector
+### In Review
 
-The right-side panel containing **Files** and **Context**.
+The human review stage where the user inspects the **Mission** result, requests changes, or approves merge.
 
-## Context
+### Conflict Recovery
 
-The **Inspector** view that displays the active **Workspace**'s memory/knowledge according to the configured memory mode.
+The **Leader**'s repair of a failed repository merge and the validation required before the user retries it.
 
-## Standard Memory
+## Runtime
 
-A memory mode (configured in Settings) for explicit rules, facts, and project instructions.
+### Client
 
-## Observational Memory
+The native Sakti interface that connects to a **Host**.
 
-A memory mode (configured in Settings) for automatically distilled session observations.
+### Host
 
-## Harness
+The Sakti service that owns conversation history and **Mission** state and schedules work. It can execute work locally or assign it to a **Runner**.
 
-An external coding agent runtime (such as Mistral Vibe or Antigravity) that Sakti Code communicates with over ACP to execute turns inside a **Workspace**.
+### Runner
 
-## Profile
+A process on a machine that accepts execution work from a **Host** and reports its progress and results. A **Runner** can run **Harnesses** for **Worker** sessions.
 
-A named configuration preset (stored in SQLite and edited on `#/settings`) assigning default `(Harness, model, thinking level)` values across **Plan**, **Specify**, **Build**, and **Adversarial Review** roles.
+### Harness
 
-## Leader
-
-The **Mission**'s primary session that aligns on the spec during **Todo** (`specify`), authors the **Contract Freeze** in **Max Parallel** mode, and coordinates **Workers** (answering questions, steering, retrying, or splitting **Work Slices**) during **In Progress** (`build`).
-
-## Worker
-
-A short-lived, zero-history agent session spawned by the **Leader** inside its own git worktree to execute a single **Work Slice** and merge back into the **Mission** branch.
-
-## Work Slice
-
-One worktree-isolated unit of parallelizable work (stored as a DAG task) owned by a single **Worker**, with explicit `ownedPaths` and dependency edges.
-_Avoid_: Todo (for parallel worktree units)
-
-## Todos
-
-An ordered list of sequential implementation steps attached to a **Work Slice** (or **Mission**) that guides a **Worker** through execution and tracks step-by-step progress (`pending`, `in_progress`, `completed`).
-
-## Contract Freeze
-
-The initial **Leader** turn in **Max Parallel** mode (after **Approve to Build**) that writes and commits shared interfaces, schemas, DTOs, and compilable stubs on the **Mission** branch—verified by typecheck—before **Workers** cut their worktrees.
+An external coding-agent runtime that executes agent turns through the Agent Client Protocol.
