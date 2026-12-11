@@ -2,7 +2,7 @@
 
 > This plan records the original Rust UI scaffold. The Client now starts in NSH TSX. Use the [current development guide](../../development.md#client-setup) for Client setup and verification.
 
-> **For agentic workers:** Use superpowers:subagent-driven-development or superpowers:executing-plans. Work from the shared scaffold commit and use the task checkboxes to track progress.
+> **For agentic workers:** Follow [AGENTS.md](../../../AGENTS.md). Work from the shared scaffold commit and use the task checkboxes to track progress.
 
 **Goal.** Preserve the Electron project at a verified Git checkpoint and deliver a Rust workspace that opens a native Linux Client, connects to a separately running Host, and gives parallel contributors a common code and documentation baseline.
 
@@ -429,10 +429,14 @@ nix develop --no-update-lock-file -c forge build --locked -p sakti-host \
 
 Use the new directory boundaries when assigning these deliverables. Each wave adds code when its input interfaces are ready.
 
+- Use [rust-best-practices](../../../.agents/skills/rust-best-practices/SKILL.md) for Rust implementation and refactoring. Keep the Host application code direct and give shared protocol types explicit contracts.
+- Pair it with [rust-review](../../../.agents/skills/rust-review/SKILL.md) for read-only reviews of Rust changes. Lead with correctness and soundness, cite each finding, and verify with the workspace commands in [AGENTS.md](../../../AGENTS.md#verify-changes).
+- Use [rust-port](../../../.agents/skills/rust-port/SKILL.md) with `rust-best-practices` when deliberately carrying behavior over from `old`. Establish parity with the original inputs and tests before translating the implementation.
+
 | Wave | Split and dependency | Acceptance |
 | --- | --- | --- |
-| 1. Local Plan turn | Host persistence and ACP adapter can start from a frozen Plan message and run-event contract. Client adds global Plan chat against a fixture in parallel. Integrate with Vibe ACP and a fresh, isolated Host data directory. | Send a message with zero Projects. Close Client during the turn, reconnect, and read the same conversation and completed response. Restart Host and verify persisted history. |
-| 2. Project and Mission | Freeze Project identity, Mission scope, and revision IDs. One agent owns repository registration and worktrees; another owns approval and specification projection; Client takes navigation and views after agreeing the DTOs. | Approve one Mission across two local repos, see it under both Projects, share one conversation, and read repo-specific context from each worktree. |
+| 1. Local Plan conversation | Agree on the [Client–Host contract](2026-12-11-local-plan-conversation.md) before assigning the Rust Host and NSH Client work to Dot. Integrate Vibe ACP with an isolated Host data directory. | Send a message with zero Projects. Close the Client during the turn and reopen it to see the reply. Restart the Host, reopen the same conversation, and send a follow-up that uses the earlier exchange. |
+| 2. Project and Mission | Freeze Project identity, Mission scope, and revision IDs. Extend global Plan with Project registration, scoped exploration, and a Mission proposal. One agent owns registration and worktrees, another owns approval and specification projection, and Client takes navigation and views after agreeing the DTOs. | From global Plan, approve one Mission across two local repos, see it under both Projects, and use one Mission conversation and shared specification. Read repo-specific context from each worktree. |
 | 3. Build, Verify, merge | Freeze attempt lifecycle and merge result types. Scheduler, verification/recovery, and Client review UI each own distinct modules. Reuse the old orchestration tests and research as regression cases. | Cross-repo dependencies release in order. Host restart keeps attempts recoverable, including Adversarial Review via Resume All. A merge conflict preserves already-merged repos and blocks Done until the remaining work passes. |
 | 4. Remote Runner | Extract the proven local execution interface into a shared crate. Split Host enrollment and scheduling, Runner execution, and Client connection UX after locking authentication and reconnect behavior. | Run a real turn and worktree check on one remote machine. Reconnect after a temporary disconnect. Then complete a Mission whose repos run on different machines. |
 | Android companion | Toolchain and root rendering can be tested after scaffold. Product flows use the same Host contract and need authenticated remote Client access. | Launch on emulator/device, connect to the same Host as desktop, reopen the same Mission, and perform a supported user action without creating a second scheduler or database. |

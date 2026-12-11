@@ -1,5 +1,21 @@
 # Sakti Code agent instructions
 
+## Implementation requires an explicit command
+
+Start coding only when the user explicitly asks for implementation. Keep questions, roadmap discussions, and planning requests within investigation and documentation. Wait for an explicit implementation command before editing source, tests, or build configuration, or delegating those changes to another agent.
+
+## Project skills
+
+Do not load, invoke, recommend, or require Superpowers skills for Sakti work. This applies to the `superpowers:` namespace and copies of those skills installed without the namespace.
+
+Prefer Matt Pocock's skills when they fit the task. Use `grill-with-docs`, when available, to clarify product or architecture decisions against Sakti's glossary, product model, and ADRs. Follow the project-specific Rust, NSH, and Dot workflows for their respective tasks.
+
+## First milestone after the scaffold
+
+Deliver one local **Plan** turn end to end. Begin by drafting the Client–Host contract for submitting a message, observing the turn, and reloading the conversation. Agree on that contract before dividing implementation work between the NSH Client and the Rust Host. The Host should run one real Vibe ACP turn and persist the conversation in an isolated local data directory. Project registration, Missions, remote Runner, and Android are later milestones. [Scaffold roadmap](docs/superpowers/plans/2026-12-11-rust-scaffold.md#next-work-after-scaffold)
+
+Acceptance starts with zero registered Projects. Send a message from Plan, close and reopen the Client during the turn, and confirm the same conversation shows the completed reply. Restart the Host and verify that the conversation and reply are still available.
+
 ## Work in the workspace
 
 1. Load the pinned environment with `nix develop` or approve the trusted worktree with `direnv allow .`. Use `nix develop -c <command>` for a single unattended command.

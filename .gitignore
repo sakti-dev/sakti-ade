@@ -6,6 +6,7 @@
 .gemini/settings.json
 .scratch/
 .logs/
+/.dot/
 .superpowers/sdd/
 .impeccable/config.local.json
 .impeccable/mocks/
