@@ -1,10 +1,10 @@
 # Product
 
-Sakti Code is a native Rust coding workspace for developers who want to plan, supervise, and review work across repositories. Linux desktop is the first target. Android is a companion Client for following work and reviewing changes on the same Host.
+Sakti Code is a native coding workspace for developers who want to plan, supervise, and review work across repositories. Linux desktop is the first target. Android is a companion Client for following work and reviewing changes on the same Host.
 
 ## The scaffold
 
-The native Linux Client opens a connection status screen. It checks the health of an independently launched local Host and lets the user check again. The same Rust UI root is the foundation for the Android Client.
+The native Linux Client opens a connection status screen. It checks the health of an independently launched local Host and lets the user check again. The Client uses NSH TSX for the UI and can share that entry point with Android. The standalone Host is written in Rust.
 
 ## The planned workflow
 

@@ -1,5 +1,7 @@
 # Sakti Rust Scaffold Implementation Plan
 
+> This plan records the original Rust UI scaffold. The Client now starts in NSH TSX. Use the [current development guide](../../development.md#client-setup) for Client setup and verification.
+
 > **For agentic workers:** Use superpowers:subagent-driven-development or superpowers:executing-plans. Work from the shared scaffold commit and use the task checkboxes to track progress.
 
 **Goal.** Preserve the Electron project at a verified Git checkpoint and deliver a Rust workspace that opens a native Linux Client, connects to a separately running Host, and gives parallel contributors a common code and documentation baseline.

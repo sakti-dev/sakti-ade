@@ -1,6 +1,6 @@
 # Client–Host protocol
 
-The scaffold performs a single versioned health check. Its wire constants and response type live in `crates/protocol`.
+The scaffold performs a single versioned health check. The Rust wire types and constants live in `crates/protocol`. The TSX Client validates the JSON response in `apps/client/src/host-connection.ts`. Update both sides and their contract tests together when the wire format changes.
 
 | Item | Contract |
 | --- | --- |

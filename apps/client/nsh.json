@@ -2,14 +2,8 @@
   "name": "Sakti Code",
   "id": "dev.sakti.code",
   "appearance": "system",
-  "rust": ".",
-  "root": "App",
+  "entry": "App.tsx",
   "capabilities": {
-    "windows": {
-      "kinds": ["normal"],
-      "levels": ["normal"],
-      "max": 1
-    },
     "network": {
       "http": [
         {

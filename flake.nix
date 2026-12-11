@@ -1,5 +1,5 @@
 {
-  description = "Sakti Rust development environment";
+  description = "Sakti Rust and Native Shell development environment";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -29,14 +29,21 @@
             }) prev)
           ];
         };
-        shell = extras: pkgs.mkShell {
+        nshRuntimeLibraries = with pkgs; [
+          cairo fontconfig glib graphene gtk4 harfbuzz libsoup_3 pango webkitgtk_6_0
+        ];
+        shell = extras: extraAttrs: pkgs.mkShell ({
           packages = (with pkgs; [
             rustc cargo rustfmt clippy git pkg-config clang curl jq python3
           ]) ++ extras;
-          buildInputs = [ pkgs.gtk4 ];
-        };
+        } // extraAttrs);
       in {
-        devShells.default = shell [ pkgs.forge ];
-        devShells.cargo = shell [];
+        devShells.default = shell [ pkgs.forge ] {
+          shellHook = ''
+            # The upstream NSH Linux development host uses system libraries.
+            export NIX_LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nshRuntimeLibraries}''${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}"
+          '';
+        };
+        devShells.cargo = shell [] {};
       });
 }
