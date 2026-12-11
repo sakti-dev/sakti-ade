@@ -8,9 +8,17 @@ A top-level codebase/repository registered in Sakti Code, accessible from the bo
 
 The single pinned routing/planning agent per **Project**, bound to the default (`main`) branch. Users talk to **Plan** to delegate requests and relevant context into **Missions**.
 
+Proposed model: **Plan** is the global planning agent. It coordinates requests across **Projects** and is available before the first **Project** is added. See [ADR-0006](docs/adr/0006-global-plan-and-project-missions.md).
+
 ## Mission
 
-An isolated git worktree (and its associated agent) created by **Plan** to execute a specific task. Its lifecycle progresses through **Todo** (`specify`, interactive alignment with the user), **In Progress** (`build` ↔ `adversarial review` loop), **In Review** (manual human review that can return to **In Progress** or **Todo** if changes are requested), and **Done** (`done`).
+An isolated git worktree (and its associated agent) in one **Project**, created by **Plan** to execute a specific task. Its lifecycle progresses through **Todo** (`specify`, interactive alignment with the user), **In Progress** (`build` ↔ `adversarial review` loop), **In Review** (manual human review that can return to **In Progress** or **Todo** if changes are requested), and **Done** (`done`).
+
+Proposed model: A **Mission** is a unit of work with one **Leader**, conversation, and lifecycle. It can span multiple **Projects**, with a worktree for each participating repository.
+
+## Shared Goal (proposed)
+
+A user outcome coordinated by **Plan** and tracked across related **Mission** proposals and **Missions**, which can belong to different **Projects**.
 
 ## Archived
 

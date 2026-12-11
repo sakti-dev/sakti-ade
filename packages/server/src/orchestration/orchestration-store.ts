@@ -14,6 +14,7 @@ import {
   orchestrationTaskEdges,
   orchestrationTasks,
 } from "../db/schema.ts";
+import { logFor } from "../logging/logger.ts";
 import type { ParkedReviewWorkspaceDto, TaskTodoItemDto } from "../protocol.ts";
 import {
   beginLifecycleWriteTransaction,
@@ -1235,7 +1236,8 @@ export class OrchestrationStore {
       ) RETURNING id, mission_workspace_id`)
       .all(runId, runId);
     for (const row of parked) {
-      console.info("[dag-scheduler] review.awaiting_resume", {
+      logFor("dag-scheduler").info({
+        event: "review.awaiting_resume",
         missionWorkspaceId: row.mission_workspace_id,
         runId: row.id,
       });
@@ -1272,7 +1274,7 @@ export class OrchestrationStore {
 
   interruptedReview(
     workspaceId: string,
-    turnId?: string,
+    turnId?: string
   ): {
     prompt: string;
     runId: string | undefined;
@@ -1293,7 +1295,7 @@ export class OrchestrationStore {
     const rows = this.sqlite
       .prepare(
         `SELECT h.run_id FROM orchestration_review_handoffs h JOIN orchestration_runs r ON r.id = h.run_id
-           WHERE h.state = 'pending' AND h.retry_at <= ? AND r.status = 'completed'`,
+           WHERE h.state = 'pending' AND h.retry_at <= ? AND r.status = 'completed'`
       )
       .all(Date.now());
     return rows.map((row) => String(row.run_id));
@@ -1302,7 +1304,7 @@ export class OrchestrationStore {
   acceptReview(runId: string): void {
     this.sqlite
       .prepare(
-        "UPDATE orchestration_review_handoffs SET state = 'accepted' WHERE run_id = ? AND state = 'pending'",
+        "UPDATE orchestration_review_handoffs SET state = 'accepted' WHERE run_id = ? AND state = 'pending'"
       )
       .run(runId);
   }
@@ -1331,26 +1333,42 @@ export class OrchestrationStore {
       const runId = String(candidate.id);
       if (
         transaction(this.sqlite, () =>
-          this.finalizeMergedRun(runId, candidate.status === "completed"),
+          this.finalizeMergedRun(runId, candidate.status === "completed")
         )
       ) {
-        console.warn("[dag-scheduler] run.finalization_missing", { runId, repaired: true });
+        logFor("dag-scheduler").warn({
+          event: "run.finalization_missing",
+          runId,
+          repaired: true,
+        });
       }
     }
   }
 
-  private finalizeMergedRun(runId: string, repairLegacyCompletion = false): boolean {
+  private finalizeMergedRun(
+    runId: string,
+    repairLegacyCompletion = false
+  ): boolean {
     const changed = this.sqlite
       .prepare(`UPDATE orchestration_runs SET status = 'completed', completed_at = COALESCE(completed_at, ?)
       WHERE id = ? AND (status IN ('running','paused','integrating') OR (? AND status = 'completed'))
       AND NOT EXISTS (SELECT 1 FROM orchestration_review_handoffs WHERE run_id = ?)
       AND EXISTS (SELECT 1 FROM orchestration_tasks WHERE run_id = ? AND role != 'verify')
       AND NOT EXISTS (SELECT 1 FROM orchestration_tasks WHERE run_id = ? AND role != 'verify' AND status != 'completed')`)
-      .run(nowIso(), runId, Number(repairLegacyCompletion), runId, runId, runId);
+      .run(
+        nowIso(),
+        runId,
+        Number(repairLegacyCompletion),
+        runId,
+        runId,
+        runId
+      );
     if (!changed.changes) {
       return false;
     }
-    this.sqlite.prepare("INSERT INTO orchestration_review_handoffs(run_id) VALUES (?)").run(runId);
+    this.sqlite
+      .prepare("INSERT INTO orchestration_review_handoffs(run_id) VALUES (?)")
+      .run(runId);
     this.closePendingWakes(runId);
     return true;
   }

@@ -7,34 +7,44 @@ import { electronApp, is, optimizer } from "@electron-toolkit/utils";
 import { startRuntimeAsync } from "@sakti-code/server";
 import { BrowserWindow, app, dialog, ipcMain, shell } from "electron";
 
-const logsDir = path.resolve(import.meta.dirname, "../../../../.logs");
-const serverLogPath = path.join(logsDir, "server.log");
-const uiLogPath = path.join(logsDir, "ui.log");
-
-const appendLog = (
-  filePath: string,
-  level: string,
-  ...args: unknown[]
-): void => {
+/**
+ * One JSON object per line, so every log file stays jq-queryable. A failed
+ * append is swallowed: logging must never take the app down.
+ */
+const appendNdjson = (filePath: string, record: object): void => {
   try {
-    fs.mkdirSync(logsDir, { recursive: true });
-    const line = `[${new Date().toISOString()}] [${level}] ${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}\n`;
-    fs.appendFileSync(filePath, line);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`);
   } catch {
     // ignore logging errors
   }
 };
 
-const origLog = console.log.bind(console);
-const origErr = console.error.bind(console);
-console.log = (...args: unknown[]) => {
-  appendLog(serverLogPath, "info", ...args);
-  origLog(...args);
+/**
+ * Captures main-process console output that predates pino (the logger's
+ * console fallback, Electron main's own lines, library noise) into the same
+ * boot's server NDJSON file with a `console` scope, so the file stays pure
+ * JSON even for non-migrated output.
+ */
+const installConsoleCapture = (serverLogPath: string): void => {
+  const capture =
+    (level: "info" | "error", original: (...args: unknown[]) => void) =>
+    (...args: unknown[]): void => {
+      appendNdjson(serverLogPath, {
+        time: new Date().toISOString(),
+        level,
+        scope: "console",
+        event: "raw",
+        args,
+      });
+      original(...args);
+    };
+  console.log = capture("info", console.log.bind(console));
+  console.error = capture("error", console.error.bind(console));
 };
-console.error = (...args: unknown[]) => {
-  appendLog(serverLogPath, "error", ...args);
-  origErr(...args);
-};
+
+/** Electron `console-message` levels: 0 verbose, 1 info, 2 warning, 3 error. */
+const isRendererWarning = (level: number): boolean => level >= 2;
 
 const runtimeArgs = (runtime: {
   httpUrl: string;
@@ -46,7 +56,7 @@ const runtimeArgs = (runtime: {
   `sakti-token=${runtime.token}`,
 ];
 
-const createWindow = (args: readonly string[]): void => {
+const createWindow = (args: readonly string[], uiLogPath: string): void => {
   const mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -65,7 +75,18 @@ const createWindow = (args: readonly string[]): void => {
   });
 
   mainWindow.webContents.on("console-message", (_event, level, message) => {
-    appendLog(uiLogPath, `renderer:${level}`, message);
+    // Renderer chatter (every render log, extension noise) is voluminous;
+    // only warnings and errors reach this boot's UI log.
+    if (!isRendererWarning(level)) {
+      return;
+    }
+    appendNdjson(uiLogPath, {
+      time: new Date().toISOString(),
+      level: level >= 3 ? "error" : "warn",
+      scope: "renderer",
+      event: "renderer.console",
+      message,
+    });
   });
 
   mainWindow.on("ready-to-show", () => {
@@ -167,24 +188,33 @@ const main = async (): Promise<void> => {
 
   try {
     const harnessScriptPath = resolveHarnessScriptPath();
+    // Dev logs stay in the repo's `.logs` (where the legacy flat logs live,
+    // so their removal on first boot lands there); packaged builds write
+    // under userData, which is always writable.
+    const logsDir = app.isPackaged
+      ? path.join(app.getPath("userData"), ".logs")
+      : path.resolve(import.meta.dirname, "../../../../.logs");
     console.log("[electron-main] starting runtime", { harnessScriptPath });
     const runtime = await startRuntimeAsync({
       dbPath: path.join(app.getPath("userData"), "sakti-code.sqlite3"),
       harnessScriptPath,
+      logsDir,
     });
+    installConsoleCapture(runtime.serverLogPath);
     console.log("[electron-main] runtime started", {
       httpUrl: runtime.httpUrl,
       wsUrl: runtime.wsUrl,
+      logsDir,
     });
     app.on("will-quit", () => {
       void runtime.stop();
     });
 
     const args = runtimeArgs(runtime);
-    createWindow(args);
+    createWindow(args, runtime.uiLogPath);
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {
-        createWindow(args);
+        createWindow(args, runtime.uiLogPath);
       }
     });
   } catch (error) {

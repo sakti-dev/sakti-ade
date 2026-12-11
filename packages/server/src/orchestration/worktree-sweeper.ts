@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { logFor } from "../logging/logger.ts";
 import { runGit } from "../worktree/git.ts";
 import { removeWorkerWorktree } from "./branch-integrator.ts";
 import type { AttemptWorktreeRow } from "./orchestration-store.ts";
@@ -48,7 +49,10 @@ export interface SweepOutcome {
 const worktreePathsOnDisk = (projectRoot: string): readonly string[] => {
   const listed = runGit(projectRoot, ["worktree", "list", "--porcelain"]);
   if (!listed.ok) {
-    console.log("[worktree-sweeper] list.failed", { stderr: listed.stderr });
+    logFor("worktree-sweeper").info({
+      event: "list.failed",
+      stderr: listed.stderr,
+    });
     return [];
   }
   return [
@@ -139,7 +143,8 @@ export const sweepOrphanedWorktrees = (input: SweepInput): SweepOutcome => {
       worktreePath,
     });
     if (!removal.ok) {
-      console.log("[worktree-sweeper] remove.failed", {
+      logFor("worktree-sweeper").info({
+        event: "remove.failed",
         attemptIds: attempts.map((attempt) => attempt.id),
         message: removal.message ?? null,
         worktreePath,
@@ -163,7 +168,9 @@ export const sweepOrphanedWorktrees = (input: SweepInput): SweepOutcome => {
     }
     // A path is removable only when *every* attempt sharing it settled and at
     // least one of them was never released.
-    if (attempts.some((attempt) => !SETTLED_ATTEMPT_STATUSES.has(attempt.status))) {
+    if (
+      attempts.some((attempt) => !SETTLED_ATTEMPT_STATUSES.has(attempt.status))
+    ) {
       kept.push(worktreePath);
       continue;
     }

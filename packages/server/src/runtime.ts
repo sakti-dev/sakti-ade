@@ -9,19 +9,20 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodePath from "@effect/platform-node/NodePath";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 import { HttpServer } from "effect/http";
-import { ServeError } from "effect/http/HttpServerError";
+import type { ServeError } from "effect/http/HttpServerError";
 
 import {
   keepCodedbCurrent,
   resolveCodedbBinary,
 } from "./codedb/codedb-bundle.ts";
 import { codedbMcpServerFor } from "./codedb/codedb-workspace.ts";
+import type { AcpMcpServer } from "./harness/acp-session-setup.ts";
 import { createHarnessInstaller } from "./harness/harness-installer.ts";
 import type { CreateHarnessRegistryOptions } from "./harness/harness-registry.ts";
-import type { AcpMcpServer } from "./harness/acp-session-setup.ts";
-import { HistoryError } from "./history/history-store.ts";
-import { HistoryStore } from "./history/history-store.ts";
+import type { HistoryError, HistoryStore } from "./history/history-store.ts";
 import { ChatHub } from "./hub/chat-hub.ts";
+import { bootIdFor, prepareBootLogFiles } from "./logging/log-files.ts";
+import { initLogger } from "./logging/logger.ts";
 import { MCP_BRIDGE_ENV } from "./mcp/acp-mcp-stdio-bridge.ts";
 import {
   createMcpHttpHandler,
@@ -30,9 +31,9 @@ import {
 } from "./mcp/mcp-http-server.ts";
 import type { McpToolExposureMode } from "./mcp/mcp-invocation-context.ts";
 import { ScriptRunner } from "./scripts/script-runner.ts";
-import { TerminalManager } from "./terminal/terminal-manager.ts";
 import type { McpHandlerSlot } from "./server/chat-server.ts";
 import { handleHttpRequest, makeToken } from "./server/chat-server.ts";
+import { TerminalManager } from "./terminal/terminal-manager.ts";
 
 /** How a harness reaches the built-in `/mcp` endpoint. */
 export type McpTransport = "http" | "stdio";
@@ -171,11 +172,23 @@ export interface RuntimeHandle {
   readonly httpUrl: string;
   readonly wsUrl: string;
   readonly worktreesRoot: string;
+  /** Directory holding this boot's NDJSON logs. */
+  readonly logsDir: string;
+  /** This boot's server NDJSON file (also `server-current.ndjson`). */
+  readonly serverLogPath: string;
+  /** This boot's UI NDJSON file (also `ui-current.ndjson`). */
+  readonly uiLogPath: string;
   readonly historyStore: Context.Service.Shape<typeof HistoryStore>;
 }
 
 export interface RuntimeOptions {
   readonly dbPath: string;
+  /**
+   * Root for per-boot NDJSON log files (`server-<bootId>.ndjson`, the
+   * `server-current.ndjson` symlink, same for `ui-*`). Defaults to
+   * `<db dir>/.logs`; Electron passes its own app data / repo `.logs`.
+   */
+  readonly logsDir?: string | undefined;
   /**
    * Harness executable, or a `.ts`/`.js`/`.mjs` script that stands in for both
    * registered harnesses (tests, custom harnesses).
@@ -272,7 +285,21 @@ const postSettleLayerOptions = (
 export const startRuntime = (
   options: RuntimeOptions
 ): Effect.Effect<RuntimeHandle, HistoryError | ServeError, Scope.Scope> =>
-  Effect.gen(function* () {
+  Effect.gen(function* startRuntime() {
+    // Per-boot NDJSON logs come first: everything after this line logs into
+    // this boot's file. A logging-setup failure must not block the boot — the
+    // logger keeps its legacy console fallback until the next start.
+    const logsDir =
+      options.logsDir ?? path.join(path.dirname(options.dbPath), ".logs");
+    const bootId = bootIdFor();
+    const serverLogPath = path.join(logsDir, `server-${bootId}.ndjson`);
+    const uiLogPath = path.join(logsDir, `ui-${bootId}.ndjson`);
+    try {
+      prepareBootLogFiles({ logsDir, bootId });
+      initLogger({ filePath: serverLogPath });
+    } catch {
+      // Keep the console fallback; the boot file just stays absent.
+    }
     // Managed `codedb`: seed `~/.sakti/tools/bin` from the app bundle, then
     // keep it current in the background for the life of the runtime scope.
     // Never blocks startup, and the hourly timers stop when the scope closes.
@@ -343,27 +370,29 @@ export const startRuntime = (
               token,
               workspaceId,
             }) as unknown as readonly AcpMcpServer[],
-          ...(options.cancelUnwindTimeoutMs !== undefined
-            ? { cancelUnwindTimeoutMs: options.cancelUnwindTimeoutMs }
-            : {}),
-          ...(options.idleTimeoutMs !== undefined
-            ? { idleTimeoutMs: options.idleTimeoutMs }
-            : {}),
-          ...(options.noResumeIdleTimeoutMs !== undefined
-            ? { noResumeIdleTimeoutMs: options.noResumeIdleTimeoutMs }
-            : {}),
-          ...(options.maxIdlePinMs !== undefined
-            ? { maxIdlePinMs: options.maxIdlePinMs }
-            : {}),
-          ...(options.startupTimeoutMs !== undefined
-            ? { startupTimeoutMs: options.startupTimeoutMs }
-            : {}),
-          ...(options.sessionLoadReplayIdleGapMs !== undefined
-            ? { sessionLoadReplayIdleGapMs: options.sessionLoadReplayIdleGapMs }
-            : {}),
-          ...(options.promptInactivityTimeoutMs !== undefined
-            ? { promptInactivityTimeoutMs: options.promptInactivityTimeoutMs }
-            : {}),
+          ...(options.cancelUnwindTimeoutMs === undefined
+            ? {}
+            : { cancelUnwindTimeoutMs: options.cancelUnwindTimeoutMs }),
+          ...(options.idleTimeoutMs === undefined
+            ? {}
+            : { idleTimeoutMs: options.idleTimeoutMs }),
+          ...(options.noResumeIdleTimeoutMs === undefined
+            ? {}
+            : { noResumeIdleTimeoutMs: options.noResumeIdleTimeoutMs }),
+          ...(options.maxIdlePinMs === undefined
+            ? {}
+            : { maxIdlePinMs: options.maxIdlePinMs }),
+          ...(options.startupTimeoutMs === undefined
+            ? {}
+            : { startupTimeoutMs: options.startupTimeoutMs }),
+          ...(options.sessionLoadReplayIdleGapMs === undefined
+            ? {}
+            : {
+                sessionLoadReplayIdleGapMs: options.sessionLoadReplayIdleGapMs,
+              }),
+          ...(options.promptInactivityTimeoutMs === undefined
+            ? {}
+            : { promptInactivityTimeoutMs: options.promptInactivityTimeoutMs }),
           ...postSettleLayerOptions(options),
         })
       ),
@@ -395,7 +424,7 @@ export const startRuntime = (
     terminalManager.onEvent((event) => {
       void Effect.runPromise(chatHub.broadcast(event)).catch(() => {});
     });
-    const address = server.address;
+    const { address } = server;
     const port = address._tag === "UnixPathAddress" ? 0 : address.port;
     mcpEndpoint.httpUrl = `http://127.0.0.1:${port}`;
     return {
@@ -404,6 +433,9 @@ export const startRuntime = (
       httpUrl: `http://127.0.0.1:${port}`,
       wsUrl: `ws://127.0.0.1:${port}/ws`,
       worktreesRoot,
+      logsDir,
+      serverLogPath,
+      uiLogPath,
       historyStore,
     };
   });
@@ -415,7 +447,7 @@ export const startRuntime = (
 export const startRuntimeAsync = (
   options: RuntimeOptions
 ): Promise<RuntimeHandle & { readonly stop: () => Promise<void> }> =>
-  Effect.gen(function* () {
+  Effect.gen(function* startRuntimeAsync() {
     const scope = yield* Scope.make();
     const handle = yield* startRuntime(options).pipe(Scope.provide(scope));
     return {

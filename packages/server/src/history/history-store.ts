@@ -16,6 +16,7 @@ import {
 } from "../db/schema.ts";
 import { dialectForHarnessId } from "../harness/acp-dialect.ts";
 import type { RegisteredProviderSpec } from "../harness/harness-contracts.ts";
+import { logFor } from "../logging/logger.ts";
 import type { PendingMaxBuildPlan } from "../mission/mission-service.ts";
 import type {
   TaskEdgeInput,
@@ -25,8 +26,8 @@ import type { OrchestrationDb } from "../orchestration/orchestration-store.ts";
 import {
   CURRENT_REVIEW_TURNS_SQL,
   RESUMABLE_REVIEWS_SQL,
-  type ReviewTurnReservation,
 } from "../orchestration/resumable-reviews.ts";
+import type { ReviewTurnReservation } from "../orchestration/resumable-reviews.ts";
 import type {
   BlockDto,
   BlockPayload,
@@ -60,7 +61,7 @@ const runTx = <T>(sqlite: { exec: (sql: string) => void }, fn: () => T): T => {
   }
 };
 
-export class HistoryError extends Schema.TaggedError<HistoryError>()(
+export class HistoryError extends new Schema.TaggedError<HistoryError>()(
   "HistoryError",
   {
     message: Schema.String,
@@ -345,7 +346,8 @@ const recoverCrashingTurnsAtBoot = (
             );
         }
       });
-      console.warn("[history] review.interrupted", {
+      logFor("history").warn({
+        event: "review.interrupted",
         runId,
         turnId: row.id,
         workspaceId: row.workspace_id,
@@ -1583,7 +1585,7 @@ export class HistoryStore extends Context.Service<
 
         const reserveReviewTurn = (
           workspaceId: string,
-          { round, runId, resumeTurnId }: ReviewTurnReservation,
+          { round, runId, resumeTurnId }: ReviewTurnReservation
         ): string => {
           if (resumeTurnId !== undefined) {
             const current = sqlite
@@ -1599,7 +1601,9 @@ export class HistoryStore extends Context.Service<
                   WHERE run_id = ? AND state = 'failed'`)
                 .run(runId);
             }
-            return runId === undefined ? randomUUID() : `review:${runId}:${randomUUID()}`;
+            return runId === undefined
+              ? randomUUID()
+              : `review:${runId}:${randomUUID()}`;
           }
           if (runId === undefined) {
             const current = sqlite
@@ -1631,21 +1635,23 @@ export class HistoryStore extends Context.Service<
         const createTurn = (
           workspaceId: string,
           userText: string,
-          review?: ReviewTurnReservation,
+          review?: ReviewTurnReservation
         ): Effect.Effect<TurnCreated, HistoryError> =>
           runDb(() =>
             runTx(sqlite, (): TurnCreated => {
               const turnId =
-                review === undefined ? randomUUID() : reserveReviewTurn(workspaceId, review);
+                review === undefined
+                  ? randomUUID()
+                  : reserveReviewTurn(workspaceId, review);
               const userBlockId = randomUUID();
               sqlite
                 .prepare(
-                  "INSERT OR IGNORE INTO projects (id, name, root_path) VALUES ('default', 'Default', '.')",
+                  "INSERT OR IGNORE INTO projects (id, name, root_path) VALUES ('default', 'Default', '.')"
                 )
                 .run();
               sqlite
                 .prepare(
-                  "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name) VALUES (?, 'default', 'plan', ?)",
+                  "INSERT OR IGNORE INTO workspaces (id, project_id, kind, name) VALUES (?, 'default', 'plan', ?)"
                 )
                 .run(workspaceId, workspaceId);
               const createdAtMs = Date.now();
@@ -1654,13 +1660,20 @@ export class HistoryStore extends Context.Service<
               sqlite
                 .prepare(
                   `INSERT INTO turns (id, workspace_id, seq, status, user_text, created_at, verify_round)
-                   VALUES (?, ?, ?, 'streaming', ?, ?, ?)`,
+                   VALUES (?, ?, ?, 'streaming', ?, ?, ?)`
                 )
-                .run(turnId, workspaceId, turnSeq, userText, createdAtIso, review?.round ?? null);
+                .run(
+                  turnId,
+                  workspaceId,
+                  turnSeq,
+                  userText,
+                  createdAtIso,
+                  review?.round ?? null
+                );
               const userBlockSeq = allocateSeq(workspaceId);
               sqlite
                 .prepare(
-                  "INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'text', ?, 'settled', ?, ?)",
+                  "INSERT INTO blocks (id, turn_id, workspace_id, seq, kind, content_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'text', ?, 'settled', ?, ?)"
                 )
                 .run(
                   userBlockId,
@@ -1672,7 +1685,7 @@ export class HistoryStore extends Context.Service<
                     text: userText,
                   } satisfies BlockPayload),
                   createdAtIso,
-                  createdAtIso,
+                  createdAtIso
                 );
               return {
                 turnId,
@@ -1681,7 +1694,7 @@ export class HistoryStore extends Context.Service<
                 userBlockSeq,
                 createdAt: createdAtMs,
               };
-            }),
+            })
           );
 
         const appendStreamingBlock = (
@@ -2580,7 +2593,7 @@ export class HistoryStore extends Context.Service<
                    OR (review.turn_id IS NULL AND t.status = 'interrupted'
                        AND t.verify_round IS NULL AND t.id NOT LIKE 'review:%'
                        AND t.seq = (SELECT MAX(seq) FROM turns WHERE workspace_id = w.id))
-                 ORDER BY t.seq`,
+                 ORDER BY t.seq`
               )
               .all() as {
               turn_id: string;

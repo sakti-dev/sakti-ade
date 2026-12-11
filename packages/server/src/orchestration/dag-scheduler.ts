@@ -16,6 +16,7 @@ import {
   workspaces,
 } from "../db/schema.ts";
 import type { CompletionGate } from "../hub/startup-gate.ts";
+import { logFor } from "../logging/logger.ts";
 import { missionError } from "../mission/mission-service.ts";
 import type { MissionError } from "../mission/mission-service.ts";
 import type { SequentialOrchestrationInput } from "../mission/orchestration-snapshot.ts";
@@ -1565,14 +1566,16 @@ export const createDagScheduler = (
       // The attempt was closed between the claim and its first turn (a reaper,
       // a recovery pass, a cancel). The prompt still went out, so the loss has
       // to reach the run history instead of only the server log.
-      console.log("[dag-scheduler] launch.dispatch.settled", {
+      logFor("dag-scheduler").info({
+        event: "launch.dispatch.settled",
         attemptId,
         workerWorkspaceId,
       });
       recordLaunchLostItsAttempt(attemptId);
       return false;
     }
-    console.log("[dag-scheduler] launch.dispatch.stale", {
+    logFor("dag-scheduler").info({
+      event: "launch.dispatch.stale",
       attemptId,
       workerWorkspaceId,
     });
@@ -1645,7 +1648,8 @@ export const createDagScheduler = (
         duration: Duration.millis(RECOVERY_GATE_TIMEOUT_MS),
         orElse: () =>
           Effect.sync(() => {
-            console.log("[dag-scheduler] recovery.gate_timeout", {
+            logFor("dag-scheduler").info({
+              event: "recovery.gate_timeout",
               timeoutMs: RECOVERY_GATE_TIMEOUT_MS,
             });
           }),
@@ -1664,7 +1668,8 @@ export const createDagScheduler = (
       effect.pipe(
         Effect.catchCause((cause) =>
           Effect.sync(() => {
-            console.log(`[dag-scheduler] ${label}.failed`, {
+            logFor("dag-scheduler").info({
+              event: `${label}.failed`,
               cause: String(cause),
               runId,
             });
@@ -1707,7 +1712,8 @@ export const createDagScheduler = (
               Effect.sync(() => {
                 if (result === "deferred" && !deferredReview.has(runId)) {
                   deferredReview.add(runId);
-                  console.info("[dag-scheduler] review.deferred", {
+                  logFor("dag-scheduler").info({
+                    event: "review.deferred",
                     runId,
                     missionWorkspaceId: run.missionWorkspaceId,
                   });
@@ -1715,14 +1721,18 @@ export const createDagScheduler = (
                 if (result !== "deferred") {
                   deferredReview.delete(runId);
                   store.acceptReview(runId);
-                  console.info(`[dag-scheduler] review.${result}`, { runId });
+                  logFor("dag-scheduler").info({
+                    event: `review.${result}`,
+                    runId,
+                  });
                 }
               })
             ),
             Effect.catchCause(() =>
               Effect.sync(() => {
                 const exhausted = store.delayFailedReview(runId);
-                console.error("[dag-scheduler] review.delivery_failed", {
+                logFor("dag-scheduler").error({
+                  event: "review.delivery_failed",
                   runId,
                   exhausted,
                 });
@@ -1798,7 +1808,8 @@ export const createDagScheduler = (
       store.touchAttemptHeartbeat(attemptId);
     } catch (error) {
       // A heartbeat is advisory; never let a store hiccup break the turn.
-      console.log("[dag-scheduler] heartbeat.failed", {
+      logFor("dag-scheduler").info({
+        event: "heartbeat.failed",
         attemptId,
         error: String(error),
       });
@@ -1833,7 +1844,8 @@ export const createDagScheduler = (
       .pipe(
         Effect.catchCause((cause) =>
           Effect.sync(() => {
-            console.log("[dag-scheduler] leader.wake.failed", {
+            logFor("dag-scheduler").info({
+              event: "leader.wake.failed",
               cause: String(cause),
               missionWorkspaceId: input.run.missionWorkspaceId,
               taskKey: input.task.key,
@@ -1862,7 +1874,8 @@ export const createDagScheduler = (
       }
       const task = requireTask(attempt.taskId);
       const run = requireRun(task.runId);
-      console.log("[dag-scheduler] watchdog.alert", {
+      logFor("dag-scheduler").info({
+        event: "watchdog.alert",
         attemptId: attempt.id,
         reason: alert.reason,
         summary: alert.summary,
@@ -2022,7 +2035,8 @@ export const createDagScheduler = (
         );
       }
       if (specCommit.committed) {
-        console.log("[dag-scheduler] spec.commit", {
+        logFor("dag-scheduler").info({
+          event: "spec.commit",
           commitSha: specCommit.commitSha,
           missionWorkspaceId: input.missionId,
         });
@@ -2147,7 +2161,8 @@ export const createDagScheduler = (
       if (!(error instanceof LifecycleConflictError)) {
         throw error;
       }
-      console.log("[dag-scheduler] settle.conflict", {
+      logFor("dag-scheduler").info({
+        event: "settle.conflict",
         attemptId: input.attemptId,
         reason: error.message,
         ...context,
@@ -2166,7 +2181,8 @@ export const createDagScheduler = (
       if (!(error instanceof LifecycleConflictError)) {
         throw error;
       }
-      console.log("[dag-scheduler] settle.conflict", {
+      logFor("dag-scheduler").info({
+        event: "settle.conflict",
         attemptId: input.attemptId,
         reason: error.message,
         stage: "complete_task",
@@ -2274,12 +2290,13 @@ export const createDagScheduler = (
         taskId: task.id,
         attemptId: attempt.id,
       };
-      console.info("[dag-scheduler] task.completion_committed", {
+      logFor("dag-scheduler").info({
+        event: "task.completion_committed",
         ...trace,
         finalized,
       });
       if (finalized) {
-        console.info("[dag-scheduler] review.pending", trace);
+        logFor("dag-scheduler").info({ event: "review.pending", ...trace });
       }
       yield* finalized
         ? drainReviewHandoffs()
@@ -2292,11 +2309,15 @@ export const createDagScheduler = (
       dropWorkerWorktree(context, attempt);
       setWorkerWorkspaceStatus(attempt.workerWorkspaceId, "done");
       const releaseStarted = Date.now();
-      console.info("[dag-scheduler] worker.release_started", trace);
+      logFor("dag-scheduler").info({
+        event: "worker.release_started",
+        ...trace,
+      });
       yield* callbacks.releaseWorkerWorkspace(attempt.workerWorkspaceId).pipe(
         Effect.tap(() =>
           Effect.sync(() =>
-            console.info("[dag-scheduler] worker.release_finished", {
+            logFor("dag-scheduler").info({
+              event: "worker.release_finished",
               ...trace,
               durationMs: Date.now() - releaseStarted,
             })
@@ -2560,7 +2581,8 @@ export const createDagScheduler = (
         // A steer grants the attempt a fresh struggle budget, then the steer is
         // pushed straight into the live turn instead of queueing behind it.
         watchdog.resetOnSteer(attempt.id);
-        console.log("[dag-scheduler] worker.steer", {
+        logFor("dag-scheduler").info({
+          event: "worker.steer",
           attemptId: attempt.id,
           taskId: task.id,
           workerWorkspaceId: attempt.workerWorkspaceId,
@@ -2632,7 +2654,8 @@ export const createDagScheduler = (
       });
       dispatchAttempts.delete(workerWorkspaceId);
       clearWatchdogAttempt(workerWorkspaceId);
-      console.log("[dag-scheduler] worker.user_cancelled", {
+      logFor("dag-scheduler").info({
+        event: "worker.user_cancelled",
         attemptId: attempt.id,
         alreadySettled: outcome.alreadySettled === true,
         taskId: task.id,
@@ -2930,7 +2953,8 @@ export const createDagScheduler = (
         sender: "watchdog",
         taskId: completed.task.id,
       });
-      console.log("[dag-scheduler] startup.integration_recovered", {
+      logFor("dag-scheduler").info({
+        event: "startup.integration_recovered",
         attemptId: input.attempt.id,
         missionWorkspaceId: input.run.missionWorkspaceId,
         runtimeEpoch: input.runtimeEpoch,
@@ -3012,7 +3036,8 @@ export const createDagScheduler = (
               .set({ liveness: "unverifiable" })
               .where(eq(orchestrationAttempts.id, attempt.id))
               .run();
-            console.log("[dag-scheduler] startup.live_attempt.kept", {
+            logFor("dag-scheduler").info({
+              event: "startup.live_attempt.kept",
               attemptId: attempt.id,
               missionWorkspaceId: run.missionWorkspaceId,
             });
@@ -3044,7 +3069,8 @@ export const createDagScheduler = (
               sender: "leader",
               taskId: task.id,
             });
-            console.log("[dag-scheduler] startup.task_interrupted", {
+            logFor("dag-scheduler").info({
+              event: "startup.task_interrupted",
               attemptId: attempt.id,
               missionWorkspaceId: run.missionWorkspaceId,
               taskKey: task.key,
@@ -3088,7 +3114,8 @@ export const createDagScheduler = (
             sender: "leader",
             taskId: task.id,
           });
-          console.log("[dag-scheduler] startup.task_interrupted", {
+          logFor("dag-scheduler").info({
+            event: "startup.task_interrupted",
             attemptId: attempt.id,
             missionWorkspaceId: run.missionWorkspaceId,
             taskKey: task.key,
@@ -3096,7 +3123,8 @@ export const createDagScheduler = (
         }
         if (interruptedAny && run.status !== "failed") {
           store.markRunInterrupted(run.id);
-          console.log("[dag-scheduler] startup.run_interrupted", {
+          logFor("dag-scheduler").info({
+            event: "startup.run_interrupted",
             missionWorkspaceId: run.missionWorkspaceId,
             runId: run.id,
           });
@@ -3128,7 +3156,8 @@ export const createDagScheduler = (
         // a crash cannot silently swallow the Leader's escalation (review M6).
         // A wake that fails again stays pending for the next boot.
         for (const wake of store.listPendingWakes(run.id)) {
-          console.log("[dag-scheduler] startup.wake_redriven", {
+          logFor("dag-scheduler").info({
+            event: "startup.wake_redriven",
             missionWorkspaceId: run.missionWorkspaceId,
             wakeId: wake.id,
           });
@@ -3137,7 +3166,8 @@ export const createDagScheduler = (
             .pipe(
               Effect.catchCause((cause) =>
                 Effect.sync(() => {
-                  console.log("[dag-scheduler] startup.wake_redrive_failed", {
+                  logFor("dag-scheduler").info({
+                    event: "startup.wake_redrive_failed",
                     cause: String(cause),
                     wakeId: wake.id,
                   });
@@ -3167,7 +3197,8 @@ export const createDagScheduler = (
       yield* awaitRecoveryGate();
       const context = yield* callbacks.missionContext(run.missionWorkspaceId);
       if (context === null) {
-        console.log("[dag-scheduler] launch.refused", {
+        logFor("dag-scheduler").info({
+          event: "launch.refused",
           reason: "unknown_mission",
           taskId: task.id,
         });
@@ -3206,7 +3237,8 @@ export const createDagScheduler = (
         worktreePath: plan.worktreePath,
       });
       if ("refused" in claim) {
-        console.log("[dag-scheduler] launch.refused", {
+        logFor("dag-scheduler").info({
+          event: "launch.refused",
           reason: claim.refused,
           taskId: task.id,
           taskKey: task.key,
@@ -3218,7 +3250,8 @@ export const createDagScheduler = (
         return { refused: claim.refused };
       }
       if (claim.attempt.attemptNumber !== plannedAttempt) {
-        console.log("[dag-scheduler] launch.naming.drift", {
+        logFor("dag-scheduler").info({
+          event: "launch.naming.drift",
           claimed: claim.attempt.attemptNumber,
           planned: plannedAttempt,
           taskId: task.id,
@@ -3276,7 +3309,8 @@ export const createDagScheduler = (
         yield* callbacks.broadcastOrchestration(input.run.missionWorkspaceId);
         return;
       }
-      console.log("[dag-scheduler] launch.settle.failed", {
+      logFor("dag-scheduler").info({
+        event: "launch.settle.failed",
         attemptId: input.attemptId,
         failedStage: input.failedStage,
         lastError: input.lastError,
@@ -3297,7 +3331,8 @@ export const createDagScheduler = (
   /** Forks a claimed attempt's preparation off the scheduling pass. */
   const forkPrepare = (claimed: ClaimedLaunch): Effect.Effect<void> => {
     if (prepareScope === undefined) {
-      console.log("[dag-scheduler] launch.prepare.inline", {
+      logFor("dag-scheduler").info({
+        event: "launch.prepare.inline",
         reason: "no prepareScope: this launch blocks the scheduling pass",
         taskId: claimed.task.id,
       });
@@ -3422,7 +3457,8 @@ export const createDagScheduler = (
           ? Effect.sync(() => {
               // A shutting-down scope interrupts preparation: the restart /
               // reaper path owns that attempt, not a failure settlement.
-              console.log("[dag-scheduler] launch.prepare.interrupted", {
+              logFor("dag-scheduler").info({
+                event: "launch.prepare.interrupted",
                 taskId: claimed.task.id,
               });
             })
@@ -3859,7 +3895,8 @@ export const createDagScheduler = (
         (attempt) => attempt.revivalCount >= MAX_REVIVAL_CHAIN
       );
       if (guarded !== undefined) {
-        console.log("[dag-scheduler] revive.loop_guard", {
+        logFor("dag-scheduler").info({
+          event: "revive.loop_guard",
           attemptId: guarded.id,
           maxRevivalChain: MAX_REVIVAL_CHAIN,
           missionWorkspaceId: run.missionWorkspaceId,
@@ -3880,7 +3917,8 @@ export const createDagScheduler = (
       setRunStatus(run.id, "running");
       for (const attempt of interrupted) {
         if (store.countRunningAttempts(run.id) >= run.maxConcurrent) {
-          console.log("[dag-scheduler] revive.capacity_skip", {
+          logFor("dag-scheduler").info({
+            event: "revive.capacity_skip",
             attemptId: attempt.id,
             maxConcurrent: run.maxConcurrent,
             runId: run.id,
@@ -3978,7 +4016,8 @@ export const createDagScheduler = (
         if (delivery.value === "sent") {
           markWorkerDispatched(attempt.workerWorkspaceId);
         } else {
-          console.log("[dag-scheduler] revive.queued", {
+          logFor("dag-scheduler").info({
+            event: "revive.queued",
             attemptId: attempt.id,
             runId: run.id,
           });
@@ -3992,7 +4031,8 @@ export const createDagScheduler = (
           .pipe(
             Effect.catchCause((cause) =>
               Effect.sync(() => {
-                console.log("[dag-scheduler] resume.wake_redrive_failed", {
+                logFor("dag-scheduler").info({
+                  event: "resume.wake_redrive_failed",
                   cause: String(cause),
                   wakeId: wake.id,
                 });
@@ -4023,7 +4063,11 @@ export const createDagScheduler = (
           return;
         }
         if (store.releaseParkedReview(run.id)) {
-          console.info("[dag-scheduler] review.resumed", { missionWorkspaceId, runId: run.id });
+          logFor("dag-scheduler").info({
+            event: "review.resumed",
+            missionWorkspaceId,
+            runId: run.id,
+          });
           yield* drainReviewHandoffs();
           yield* callbacks.broadcastOrchestration(missionWorkspaceId);
           return;
@@ -4033,7 +4077,8 @@ export const createDagScheduler = (
           // back to `running` before the retries reset, so the run reads as
           // driven again instead of dead.
           setRunStatus(run.id, "running");
-          console.log("[dag-scheduler] run.resume.revived", {
+          logFor("dag-scheduler").info({
+            event: "run.resume.revived",
             missionWorkspaceId,
             runId: run.id,
           });
@@ -4060,12 +4105,14 @@ export const createDagScheduler = (
             )
           );
           if (specCommit.ok && specCommit.committed) {
-            console.log("[dag-scheduler] spec.commit", {
+            logFor("dag-scheduler").info({
+              event: "spec.commit",
               commitSha: specCommit.commitSha,
               missionWorkspaceId,
             });
           } else if (!specCommit.ok) {
-            console.log("[dag-scheduler] spec.commit.failed", {
+            logFor("dag-scheduler").info({
+              event: "spec.commit.failed",
               message: specCommit.message,
               missionWorkspaceId,
             });
@@ -4087,7 +4134,8 @@ export const createDagScheduler = (
           // not landed yet): resetting it would spawn a second attempt.
           const live = store.liveAttemptForTask(task.id);
           if (live !== null) {
-            console.log("[dag-scheduler] run.resume.skipped", {
+            logFor("dag-scheduler").info({
+              event: "run.resume.skipped",
               liveAttemptId: live.id,
               taskId: task.id,
             });
@@ -4097,7 +4145,8 @@ export const createDagScheduler = (
             resetKeys.push(task.key);
           }
         }
-        console.log("[dag-scheduler] run.resume", {
+        logFor("dag-scheduler").info({
+          event: "run.resume",
           missionWorkspaceId,
           resetTasks: resetKeys,
           runId: run.id,
@@ -4331,7 +4380,8 @@ export const createDagScheduler = (
       workerWorktreePath: attempt.worktreePath,
     });
     if (!removal.ok) {
-      console.log("[dag-scheduler] worktree.remove_failed", {
+      logFor("dag-scheduler").info({
+        event: "worktree.remove_failed",
         attemptId: attempt.id,
         message: removal.message ?? null,
         worktreePath: attempt.worktreePath,
@@ -4433,7 +4483,8 @@ export const createDagScheduler = (
       sender: "watchdog",
       taskId: firstFailed.id,
     });
-    console.log("[dag-scheduler] run.failed_terminal", {
+    logFor("dag-scheduler").info({
+      event: "run.failed_terminal",
       failedTasks: failedTasks.map((task) => task.key),
       runId: run.id,
     });

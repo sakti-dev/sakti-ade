@@ -1,3 +1,4 @@
+import { logFor } from "../logging/logger.ts";
 import { WORKTREE_SETUP_TIMEOUT_MS } from "../worktree/worktree-setup.ts";
 import type { OrchestrationAttemptRow } from "./orchestration-store.ts";
 import { parseIsoMs } from "./timestamps.ts";
@@ -110,7 +111,8 @@ export const reapStaleAttempts = (
         lastError: `reaped: no worker activity for ${Math.round(idleMs / 1000)}s`,
       });
     } catch (error) {
-      console.log("[attempt-reaper] settle.failed", {
+      logFor("attempt-reaper").info({
+        event: "settle.failed",
         attemptId: attempt.id,
         error: String(error),
       });
