@@ -1,0 +1,396 @@
+//! Exercise the standalone service exactly where the integrator will attach it.
+#[path = "../src/agents/mod.rs"]
+mod agents;
+
+use std::{fs, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf};
+
+use rusqlite::Connection;
+use sakti_protocol::{AgentAvailability, AgentSelection};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+use uuid::Uuid;
+
+const CATALOG: &str = "/v1/agents";
+const PROFILES: &str = "/v1/agent-profiles";
+const PREFS: &str = "/v1/agent-preferences";
+const PICKS: &str = "/v1/agent-preferences/selections";
+const SCHEMA: &str = include_str!("../src/agents/schema.sql");
+const EMPTY: &str = include_str!("../../../tests/fixtures/protocol/agent/preferences.json");
+const CREATE: &str = include_str!("../../../tests/fixtures/protocol/agent/create-profile.json");
+const PICK: &str = include_str!("../../../tests/fixtures/protocol/agent/explicit-selection.json");
+const UPDATE: &str = include_str!("../../../tests/fixtures/protocol/agent/update-preferences.json");
+const VIBE: &str = "mistral-vibe";
+
+fn fixture(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+struct Host(PathBuf);
+
+impl Host {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("sakti-agents-{}", id()));
+        fs::create_dir(&dir).unwrap();
+        assert!(agents::open(&dir).is_err());
+        assert!(!dir.join("host.sqlite3").exists());
+
+        let host = Self(dir);
+        let db = host.db();
+        // Minimal version-two fixture rather than importing sibling workers or
+        // invoking another migration owner. Verify their data stays untouched.
+        db.execute_batch("CREATE TABLE projects(project_id TEXT PRIMARY KEY, name TEXT, root_path TEXT, common_dir TEXT);
+            CREATE TABLE plan_turns(sequence INTEGER PRIMARY KEY, request_id TEXT UNIQUE, status TEXT, user_text TEXT, assistant_text TEXT);
+            CREATE TABLE plan_turn_projects(request_id TEXT, project_id TEXT, PRIMARY KEY(request_id,project_id));
+            CREATE TABLE explorations(exploration_id TEXT PRIMARY KEY, request_id TEXT UNIQUE);
+            INSERT INTO plan_turns(request_id,status,user_text,assistant_text) VALUES('existing','completed','hello','hi');
+            PRAGMA user_version=2;").unwrap();
+        assert!(agents::open(&host.0).is_err());
+        db.execute_batch(SCHEMA).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row("SELECT assistant_text FROM plan_turns", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "hi"
+        );
+        assert!(agents::open(&host.0).is_ok());
+        host
+    }
+
+    fn db(&self) -> Connection {
+        Connection::open(self.0.join("host.sqlite3")).unwrap()
+    }
+
+    fn executable(&self, name: &str) {
+        let path = self.0.join(name);
+        fs::write(&path, "#!/bin/sh\nexit 99\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn service(&self) -> agents::Agents {
+        agents::with_discovery(&self.0, self.0.join("vibe-acp"), vec![self.0.clone()]).unwrap()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Server {
+    addr: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl Server {
+    async fn start(service: agents::Agents) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, agents::router(service))
+                .await
+                .unwrap();
+        });
+        Self { addr, task }
+    }
+
+    async fn request(&self, verb: &str, path: &str, input: Option<&Value>) -> (u16, Value) {
+        let body = input.map(ToString::to_string).unwrap_or_default();
+        let mut stream = TcpStream::connect(self.addr).await.unwrap();
+        let message = format!(
+            "{verb} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(message.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("cache-control: no-store"))
+        );
+        assert!(
+            headers
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("content-type: application/json"))
+        );
+        let status = headers
+            .split_ascii_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, fixture(body))
+    }
+
+    async fn check(&self, verb: &str, path: &str, input: Option<&Value>, status: u16) -> Value {
+        let (actual, body) = self.request(verb, path, input).await;
+        assert_eq!(actual, status, "{verb} {path}: {body}");
+        body
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn truthful_default_only_discovery_and_execution_gate() {
+    let host = Host::new();
+    let service = host.service();
+    let config = fixture(CREATE)["selection"].clone();
+    let selection: AgentSelection =
+        serde_json::from_value(fixture(PICK)["selection"].clone()).unwrap();
+    assert_eq!(
+        service.catalog().await.unwrap().agents[0].availability,
+        AgentAvailability::Unavailable
+    );
+    assert_eq!(
+        service.validate(selection.clone(), false).await.unwrap(),
+        selection
+    );
+    assert_eq!(
+        service.validate(selection.clone(), true).await.unwrap_err(),
+        "agent_unavailable"
+    );
+
+    host.executable("vibe-acp");
+    let server = Server::start(service.clone()).await;
+    assert_eq!(
+        server.check("GET", CATALOG, None, 200).await,
+        fixture(include_str!(
+            "../../../tests/fixtures/protocol/agent/catalog.json"
+        ))
+    );
+    assert_eq!(
+        service.validate(selection.clone(), true).await.unwrap(),
+        selection
+    );
+    assert_eq!(service.preferences().await.unwrap().revision, 0);
+
+    host.executable("codex");
+    host.executable("claude");
+    let catalog = service.catalog().await.unwrap();
+    assert_eq!(
+        catalog
+            .agents
+            .iter()
+            .map(|a| a.agent_id.as_str())
+            .collect::<Vec<_>>(),
+        ["claude-code", "codex", VIBE]
+    );
+    assert!(
+        catalog.agents[..2]
+            .iter()
+            .all(|a| a.availability == AgentAvailability::Unsupported)
+    );
+    for (key, value) in [
+        ("model", json!("invented")),
+        ("options", json!({"tool":"arbitrary"})),
+        ("agent_id", json!("codex")),
+    ] {
+        let mut body = fixture(CREATE);
+        body["selection"] = config.clone();
+        body["selection"][key] = value;
+        assert_eq!(
+            server.check("POST", PROFILES, Some(&body), 422).await,
+            json!({"code":"unsupported_configuration"})
+        );
+    }
+    fs::remove_file(host.0.join("vibe-acp")).unwrap();
+    assert_eq!(
+        server
+            .check("POST", PROFILES, Some(&fixture(CREATE)), 201)
+            .await["selection"],
+        config
+    );
+    assert_eq!(service.preferences().await.unwrap().revision, 0);
+}
+
+#[tokio::test]
+async fn profile_default_and_manual_pick_are_independent_and_durable() {
+    let host = Host::new();
+    host.executable("vibe-acp");
+    host.executable("codex");
+    let server = Server::start(host.service()).await;
+    assert_eq!(
+        server.check("GET", PROFILES, None, 200).await,
+        json!({"profiles":[]})
+    );
+    assert_eq!(server.check("GET", PREFS, None, 200).await, fixture(EMPTY));
+
+    let create = fixture(CREATE);
+    let profile = server.check("POST", PROFILES, Some(&create), 201).await;
+    let mut pick = fixture(PICK);
+    pick["request_id"] = json!(id());
+    pick["selection"]["profile_id"] = profile["profile_id"].clone();
+    let (a, b) = tokio::join!(
+        server.request("POST", PICKS, Some(&pick)),
+        server.request("POST", PICKS, Some(&pick))
+    );
+    assert_eq!(a, b);
+    assert_eq!(a.0, 200);
+    assert_eq!(a.1["revision"], 1);
+    assert_eq!(a.1["agents"][0]["explicit_selections"], 1);
+    assert!(a.1["default_selection"].is_null());
+
+    let mut update = fixture(UPDATE);
+    update["expected_revision"] = json!(1);
+    update["request_id"] = json!(id());
+    update["default_selection"] = pick["selection"].clone();
+    update["pinned_agent_ids"] = json!(["codex"]);
+    let current = server.check("PUT", PREFS, Some(&update), 200).await;
+    assert_eq!(current["revision"], 2);
+    assert_eq!(
+        current["agents"],
+        json!([
+            {"agent_id":"codex","pinned":true,"explicit_selections":0},
+            {"agent_id":VIBE,"pinned":false,"explicit_selections":1}
+        ])
+    );
+    drop(server);
+
+    let service = host.service();
+    let server = Server::start(service.clone()).await;
+    assert_eq!(
+        server.check("GET", PROFILES, None, 200).await,
+        json!({"profiles":[profile.clone()]})
+    );
+    assert_eq!(
+        server.check("POST", PROFILES, Some(&create), 200).await,
+        profile
+    );
+    assert_eq!(server.check("GET", PREFS, None, 200).await, current);
+    assert_eq!(server.check("POST", PICKS, Some(&pick), 200).await, current);
+    assert_eq!(
+        server.check("PUT", PREFS, Some(&update), 200).await,
+        current
+    );
+    let mut selection: AgentSelection = serde_json::from_value(pick["selection"].clone()).unwrap();
+    selection.profile_id = selection.profile_id.map(|s| s.to_ascii_uppercase());
+    assert_eq!(
+        serde_json::to_value(service.validate(selection, false).await.unwrap()).unwrap(),
+        current["default_selection"]
+    );
+
+    update["expected_revision"] = json!(0);
+    assert_eq!(
+        server.check("PUT", PREFS, Some(&update), 409).await,
+        json!({"code":"request_id_conflict"})
+    );
+    update["request_id"] = json!(id());
+    assert_eq!(
+        server.check("PUT", PREFS, Some(&update), 409).await,
+        json!({"code":"stale_revision"})
+    );
+    pick["request_id"] = create["request_id"].clone();
+    assert_eq!(
+        server.check("POST", PICKS, Some(&pick), 409).await,
+        json!({"code":"request_id_conflict"})
+    );
+    pick["request_id"] = json!(id());
+    pick["selection"]["profile_id"] = json!(id());
+    assert_eq!(
+        server.check("POST", PICKS, Some(&pick), 422).await,
+        json!({"code":"profile_mismatch"})
+    );
+    assert_eq!(server.check("GET", PREFS, None, 200).await, current);
+}
+
+#[tokio::test]
+async fn rejects_malformed_budget_overflow_and_exhaustion_atomically() {
+    let host = Host::new();
+    let server = Server::start(host.service()).await;
+    for (key, value, code, status) in [
+        ("request_id", json!("not-a-uuid"), "invalid_request", 400),
+        ("name", json!("  "), "invalid_request", 400),
+        ("name", json!("a\nb"), "invalid_request", 400),
+        ("name", json!("é".repeat(65)), "request_too_large", 413),
+        ("name", json!("z".repeat(65536)), "request_too_large", 413),
+    ] {
+        let mut create = fixture(CREATE);
+        create[key] = value;
+        assert_eq!(
+            server.check("POST", PROFILES, Some(&create), status).await,
+            json!({"code":code})
+        );
+    }
+    let mut create = fixture(CREATE);
+    create["selection"].as_object_mut().unwrap().remove("model");
+    assert_eq!(
+        server.check("POST", PROFILES, Some(&create), 400).await,
+        json!({"code":"invalid_request"})
+    );
+    let mut unknown = fixture(UPDATE);
+    unknown["default_selection"]["configuration"]["agent_id"] = json!("absent");
+    assert_eq!(
+        server.check("PUT", PREFS, Some(&unknown), 422).await,
+        json!({"code":"unknown_agent"})
+    );
+
+    let db = host.db();
+    db.execute(
+        "INSERT INTO agents_ranking(agent_id,explicit_selections) VALUES(?,4294967295)",
+        [VIBE],
+    )
+    .unwrap();
+    let pick = fixture(PICK);
+    assert_eq!(
+        server.check("POST", PICKS, Some(&pick), 200).await["agents"][0]["explicit_selections"],
+        u32::MAX
+    );
+    db.execute("UPDATE agents_preferences SET revision=4294967295", [])
+        .unwrap();
+    assert_eq!(
+        server.check("POST", PICKS, Some(&pick), 200).await["revision"],
+        u32::MAX
+    );
+    let mut next = pick.clone();
+    next["request_id"] = json!(id());
+    assert_eq!(
+        server.check("POST", PICKS, Some(&next), 409).await,
+        json!({"code":"revision_exhausted"})
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM agents_operations", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<128)
+        INSERT INTO agents_profiles(profile_id,name,configuration)
+        SELECT printf('00000000-0000-4000-8000-%012d',i),'existing',? FROM n",
+        [fixture(CREATE)["selection"].to_string()],
+    )
+    .unwrap();
+    let mut create = fixture(CREATE);
+    create["request_id"] = json!(id());
+    assert_eq!(
+        server.check("POST", PROFILES, Some(&create), 409).await,
+        json!({"code":"profile_limit_reached"})
+    );
+
+    db.execute("DROP TABLE agents_operations", []).unwrap();
+    assert_eq!(
+        server.check("POST", PICKS, Some(&pick), 503).await,
+        json!({"code":"store_unavailable"})
+    );
+}

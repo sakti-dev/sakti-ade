@@ -1,7 +1,10 @@
+mod agents;
 mod config;
 mod http;
+mod missions;
 mod plan;
 mod projects;
+mod services;
 
 use std::{future::Future, io, process::ExitCode};
 
@@ -38,16 +41,34 @@ async fn run() -> Result<(), String> {
     let shutdown = shutdown_signal()
         .map_err(|error| format!("Could not install Host shutdown handlers: {error}"))?;
 
-    let host = plan::PlanHost::start(config::data_dir()?).await?;
+    let data_dir = config::data_dir()?;
+    let host = plan::PlanHost::start(data_dir.clone()).await?;
+    let services =
+        match services::Services::start(data_dir, host.plan.clone(), host.stop.subscribe()).await {
+            Ok(services) => services,
+            Err(error) => {
+                host.stop.send_replace(true);
+                host.shutdown().await?;
+                return Err(error);
+            }
+        };
     let stop = host.stop.clone();
     tracing::info!(event = "host_started", address = %bound_address, "Host listening");
-    let served = axum::serve(listener, http::router(host.plan.clone()))
+    let router = http::router(host.plan.clone())
+        .merge(agents::router(services.agents.clone()))
+        .merge(missions::router(services.missions.clone()));
+    let served = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             shutdown.await;
             stop.send_replace(true);
         })
         .await;
-    host.shutdown().await?;
+    host.stop.send_replace(true);
+    // Reap both services before releasing PlanHost's exclusive data-directory lock.
+    let services_stopped = services.shutdown().await;
+    let plan_stopped = host.shutdown().await;
+    services_stopped?;
+    plan_stopped?;
     served.map_err(|error| format!("Could not serve Host HTTP: {error}"))
 }
 

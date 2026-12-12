@@ -1,9 +1,9 @@
 # Durable scoped exploration and its Plan card
 
-Status: wire contract and shared fixtures published. The separate Exploration
-record, schema migration, lookup route, and linked Client card below are
-planned, not implemented by publication. The current Host emits the nullable
-Plan turn field as `null` even for scoped turns.
+Status: integrated implementation contract. The Host persists separate Exploration
+records, serves their lookup route, and the Client links them from Plan cards.
+Scoped turns have durable Exploration IDs; unscoped turns retain null references.
+The shared batch assembly is described in `parallel-plan-services.md`.
 
 ## Outcome
 

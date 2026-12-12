@@ -1,6 +1,9 @@
 mod explore;
+mod schema;
 mod store;
 mod vibe;
+
+pub(crate) use vibe::isolated_turn;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -109,6 +112,17 @@ impl Plan {
     pub(crate) async fn snapshot(&self) -> Result<PlanSnapshot, HttpError> {
         self.store
             .snapshot()
+            .await
+            .map_err(|_| HttpError::StoreUnavailable)
+    }
+
+    /// Reads a single persisted Exploration; the HTTP layer normalizes its UUID.
+    pub(crate) async fn exploration(
+        &self,
+        id: String,
+    ) -> Result<Option<sakti_protocol::Exploration>, HttpError> {
+        self.store
+            .exploration(id)
             .await
             .map_err(|_| HttpError::StoreUnavailable)
     }

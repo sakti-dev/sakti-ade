@@ -1,7 +1,8 @@
 # Parallel Plan services: frozen implementation boundary
 
-Status: contract baseline for the Exploration, Agents, and Mission Dot batch.
-Runtime routes below are planned, not yet served. This document takes precedence
+Status: shared contract for the integrated Exploration, Agents, and Mission services.
+The Host serves these routes; model-backed execution requires a provisioned
+managed Mistral Vibe installation and provider authentication. This document takes precedence
 for this batch over the older Mission planning draft's tentative flattened shapes.
 Existing wire sources remain authoritative: `crates/protocol/src/{exploration,agent,mission}.rs`.
 Shared examples live in `tests/fixtures/protocol/{exploration,agent,mission}/`.
@@ -228,6 +229,14 @@ All callbacks own inputs and execute outside SQLite transactions. Error strings
 are frozen error codes where mapping is required. Mock Ports provide all exact
 fixtures, allowing this task to build independently of the other two services.
 Own missing/unavailable callbacks must yield real failures, never invented results.
+
+Assembly is implemented in `apps/host/src/services.rs`. It applies the Agents and
+Mission schemas under the existing Host lock, starts the dispatcher, and records
+proposal-preparation identities separately so reopening Host does not rerun every
+historical message through the model. Failed/interrupted preparation is logged,
+not silently repeated on every poll. A new completed Plan turn can prepare a new
+draft. During the first installation, already completed history is marked skipped;
+new completed turns are eligible for automatic preparation.
 
 The prepare_proposal integration adapter is a separate isolated ACP structured
 output pass using only the completed scoped turn and explicitly provided evidence.

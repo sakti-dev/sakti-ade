@@ -5,7 +5,9 @@ import { ActionButton, MessageInput } from "./ui/plan-controls";
 
 import { chooseProjectFolder } from "./project-picker";
 import { listProjects, registerProject, scopeLimit, type Project } from "./projects-api";
+import { ExplorationCard } from "./ExplorationCard";
 import { ProjectScopeBar } from "./ProjectScopeBar";
+import { MissionProposalList } from "./missions/MissionProposalList";
 
 const pollMs = 500;
 const maxBackoffMs = 8_000;
@@ -29,10 +31,11 @@ function failureText(turn: PlanTurn) {
   return turn.error_code ? turnFeedback[turn.error_code] : "";
 }
 
-export function PlanScreen() {
+export function PlanScreen(props: { onOpenSettings?: () => void; onOpenMission?: (id: string) => void } = {}) {
   const entrance = createMotion({ enter: "fadeInUp", duration: enterMs });
   const turns = signal<PlanTurn[]>([]);
   const draft = signal("");
+  const openExploration = signal<string | null>(null);
   const projects = signal<Project[]>([]);
   const selected = signal<Project[]>([]);
   const projectBusy = signal(false);
@@ -265,6 +268,9 @@ export function PlanScreen() {
     <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]" style={entrance.style}>
       <View class="h-10 flex-row items-center justify-between border-b border-border px-4">
         <Text class="text-base font-semibold text-foreground">Plan</Text>
+        <If when={props.onOpenSettings}>
+          <ActionButton label="Agents" onPress={() => props.onOpenSettings?.()} />
+        </If>
         <Text class="text-sm text-muted-foreground">
           {link() === "online" ? "Host connected" :
             link() === "loading" ? "Loading conversation…" : "Reconnecting to Host…"}
@@ -298,6 +304,22 @@ export function PlanScreen() {
                   </If>
                   <If when={!!turn().error_code}>
                     <Text class="text-sm text-destructive">{failureText(turn())}</Text>
+                  </If>
+                  <If when={turn().status === "completed" && props.onOpenMission}>
+                    <MissionProposalList originRequestId={turn().request_id} onOpenMission={(id) => props.onOpenMission?.(id)} />
+                  </If>
+                  <If when={turn().exploration_id}>
+                    {(id) => (
+                      <View class="gap-2">
+                        <View class="items-start">
+                          <ActionButton label={openExploration() === id() ? "Back" : "View exploration"}
+                            onPress={() => openExploration.set(openExploration() === id() ? null : id())} />
+                        </View>
+                        <If when={openExploration() === id()}>
+                          <ExplorationCard explorationId={id()} />
+                        </If>
+                      </View>
+                    )}
                   </If>
                 </View>
               </View>

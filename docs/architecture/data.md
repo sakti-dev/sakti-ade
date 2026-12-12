@@ -1,6 +1,6 @@
 # Data and specifications
 
-The health probe is stateless. The global Plan transcript lives in SQLite owned by the Host. Registered local Projects and turn provenance are also durable. Missions, approvals, work attempts, and merge results are later milestones.
+The health probe is stateless. The global Plan transcript lives in SQLite owned by the Host. Registered Projects, separate Explorations, agent profiles/preferences, Mission proposals/revisions, approvals, and initial Specify Leader attempts are durable. Build work attempts and merge results remain later milestones.
 
 ## Host data directory
 
@@ -24,6 +24,6 @@ The first Rust release starts with a fresh data directory. The Electron applicat
 
 Registration normalizes the confirmed local checkout with Git. The private deduplication key is its canonical common directory. A linked worktree or path alias returns the first registered UUID, name and root; another clone remains independent. An unavailable registered root, or one resolving to a different root or common directory, is not silently substituted.
 
-SQLite schema version 1 transactionally migrates the original version-zero transcript under the existing process lock. The old turn order, exact text, partial replies and errors survive; old rows have no scope members. An accepted turn records sorted Project IDs and names in the same transaction as the running row. Each commit is recorded once, before that Project's inventory is offered to Vibe. Unresolved commits stay null on failure or interruption; a failed Project is identified by its ID.
+SQLite migrates the original version-zero transcript through schema 1, adds separate Exploration records at schema 2, Agents storage at schema 3, and Mission storage at schema 4 under the existing process lock. Turn order, exact text, partial replies and errors survive. Accepted scoped turns create their Exploration and sorted Project membership in the same transaction; unscoped turns have no Exploration. Membership is stored once in exploration_projects and projected into both wire views. Each commit is recorded once before inventory reaches Vibe. Visible chunks and terminal states update the turn and its Exploration atomically. Unresolved commits stay null on failure/interruption; a failed Project is identified by its ID.
 
 The Host alone reads regular tracked text blobs at those recorded commits. An isolated selection session receives only a bounded Project inventory and eligible conversation history. Its private reply can only select exact advertised paths; it is not saved as an answer. A separate answer session receives bounded, labeled evidence, never a checkout root. The full visible transcript is independent of model context: a completed exchange is replayable only when every Project in its saved scope belongs to the current turn.

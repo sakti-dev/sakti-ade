@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sakti_protocol::{
-    PlanProject, PlanSnapshot, PlanTurn, PlanTurnErrorCode, PlanTurnStatus, Project,
+    Exploration, PlanProject, PlanSnapshot, PlanTurn, PlanTurnErrorCode, PlanTurnStatus, Project,
     ProjectSnapshot, SubmitPlanTurn,
 };
 use serde::de::DeserializeOwned;
@@ -10,45 +10,9 @@ use uuid::Uuid;
 
 use crate::projects::Registration;
 
-const COLUMNS: &str = "request_id, status, user_text, assistant_text, error_code, error_project_id";
+const COLUMNS: &str = "request_id, status, user_text, assistant_text, error_code, error_project_id,
+    (SELECT exploration_id FROM explorations WHERE request_id=plan_turns.request_id)";
 const CONTEXT_BYTES: usize = 64 * 1024;
-
-// Version zero is the 2a1803e schema. Its CHECK constraint does not admit
-// project_unavailable, so add the new fields AND replace that constraint atomically.
-const SCHEMA: &str = "
-CREATE TABLE projects (
-    project_id TEXT PRIMARY KEY NOT NULL,
-    name TEXT NOT NULL,
-    root_path TEXT NOT NULL,
-    common_dir TEXT UNIQUE NOT NULL
-);
-CREATE TABLE plan_turns (
-    sequence INTEGER PRIMARY KEY,
-    request_id TEXT NOT NULL UNIQUE,
-    status TEXT NOT NULL,
-    user_text TEXT NOT NULL,
-    assistant_text TEXT NOT NULL DEFAULT '',
-    error_code TEXT,
-    error_project_id TEXT REFERENCES projects(project_id),
-    CHECK (
-      (status IN ('running','completed') AND error_code IS NULL AND error_project_id IS NULL)
-      OR (status = 'interrupted' AND error_code IS NOT NULL
-          AND error_code = 'host_interrupted' AND error_project_id IS NULL)
-      OR (status = 'failed' AND error_code IS NOT NULL AND (
-           (error_code = 'project_unavailable' AND error_project_id IS NOT NULL)
-           OR (error_project_id IS NULL AND error_code IN (
-               'harness_unavailable','harness_auth_required','harness_failed',
-               'harness_timeout','reply_too_large'))))
-    )
-);
-CREATE TABLE plan_turn_projects (
-    request_id TEXT NOT NULL REFERENCES plan_turns(request_id),
-    project_id TEXT NOT NULL REFERENCES projects(project_id),
-    name TEXT NOT NULL,
-    commit_id TEXT,
-    PRIMARY KEY(request_id, project_id)
-);
-";
 
 #[derive(Clone)]
 pub(super) struct Store(PathBuf);
@@ -67,32 +31,12 @@ impl Store {
         let mut connection = Connection::open(&path)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        match version {
-            0 => {
-                let upgrade = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='plan_turns')",
-                    [], |row| row.get::<_, bool>(0),
-                )?;
-                if upgrade {
-                    tx.execute_batch("ALTER TABLE plan_turns RENAME TO old_plan_turns;")?;
-                }
-                tx.execute_batch(SCHEMA)?;
-                if upgrade {
-                    tx.execute_batch(
-                        "INSERT INTO plan_turns(sequence,request_id,status,user_text,assistant_text,error_code)
-                         SELECT sequence,request_id,status,user_text,assistant_text,error_code FROM old_plan_turns;
-                         DROP TABLE old_plan_turns;",
-                    )?;
-                }
-                tx.execute_batch(
-                    "CREATE UNIQUE INDEX only_one_running ON plan_turns(status) WHERE status='running';
-                     PRAGMA user_version=1;",
-                )?;
-            }
-            1 => {}
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        }
+        super::schema::migrate(&tx)?;
+        tx.execute(
+            "UPDATE explorations SET status='interrupted', error_code='host_interrupted'
+             WHERE status='running'",
+            [],
+        )?;
         tx.execute(
             "UPDATE plan_turns SET status='interrupted', error_code='host_interrupted'
              WHERE status='running'",
@@ -161,6 +105,30 @@ impl Store {
         .await
     }
 
+    pub(super) async fn exploration(&self, id: String) -> rusqlite::Result<Option<Exploration>> {
+        self.run(move |connection| {
+            let tx = connection.transaction()?;
+            tx.query_row(
+                "SELECT exploration_id, request_id, status, findings_text, error_code, error_project_id
+                 FROM explorations WHERE exploration_id=?1",
+                [&id],
+                |row| {
+                    Ok(Exploration {
+                        exploration_id: row.get(0)?,
+                        request_id: row.get(1)?,
+                        status: decode_enum(2, row.get(2)?)?,
+                        findings_text: row.get(3)?,
+                        error_code: decode_error(row)?,
+                        error_project_id: row.get(5)?,
+                        project_scope: read_scope(&tx, &id)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await
+    }
+
     pub(super) async fn accept(&self, submission: SubmitPlanTurn) -> rusqlite::Result<Acceptance> {
         let scope = canonical_scope(&submission.project_ids);
         self.run(move |connection| {
@@ -218,12 +186,24 @@ impl Store {
                 "INSERT INTO plan_turns(request_id,status,user_text) VALUES (?1,'running',?2)",
                 params![submission.request_id, submission.text],
             )?;
-            for project in &project_scope {
+            let exploration_id = if project_scope.is_empty() {
+                None
+            } else {
+                let id = Uuid::new_v4().to_string();
                 tx.execute(
-                    "INSERT INTO plan_turn_projects(request_id,project_id,name) VALUES (?1,?2,?3)",
-                    params![submission.request_id, project.project_id, project.name],
+                    "INSERT INTO explorations(exploration_id, request_id, status)
+                     VALUES (?1, ?2, 'running')",
+                    params![id, submission.request_id],
                 )?;
-            }
+                for project in &project_scope {
+                    tx.execute(
+                        "INSERT INTO exploration_projects(exploration_id,project_id,name)
+                         VALUES (?1,?2,?3)",
+                        params![id, project.project_id, project.name],
+                    )?;
+                }
+                Some(id)
+            };
             tx.commit()?;
             Ok(Acceptance::New(PlanTurn {
                 request_id: submission.request_id,
@@ -233,7 +213,7 @@ impl Store {
                 error_code: None,
                 project_scope,
                 error_project_id: None,
-                exploration_id: None,
+                exploration_id,
             }))
         })
         .await
@@ -266,8 +246,8 @@ impl Store {
     ) -> rusqlite::Result<()> {
         self.run(move |connection| {
             updated(connection.execute(
-                "UPDATE plan_turn_projects SET commit_id=?3 WHERE request_id=?1 AND project_id=?2
-                 AND commit_id IS NULL AND EXISTS(SELECT 1 FROM plan_turns WHERE request_id=?1 AND status='running')",
+                "UPDATE exploration_projects SET commit_id=?3 WHERE project_id=?2 AND commit_id IS NULL
+                 AND exploration_id=(SELECT exploration_id FROM explorations WHERE request_id=?1 AND status='running')",
                 params![id,project,commit],
             )?)
         }).await
@@ -276,11 +256,20 @@ impl Store {
     pub(super) async fn append(&self, request_id: &str, chunk: &str) -> rusqlite::Result<()> {
         let (id, chunk) = (request_id.to_owned(), chunk.to_owned());
         self.run(move |connection| {
-            updated(connection.execute(
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            updated(tx.execute(
                 "UPDATE plan_turns SET assistant_text = assistant_text || ?2
                  WHERE request_id = ?1 AND status = 'running'",
                 params![id, chunk],
-            )?)
+            )?)?;
+            if let Some(link) = exploration_for_turn(&tx, &id)? {
+                updated(tx.execute(
+                    "UPDATE explorations SET findings_text=findings_text || ?2
+                     WHERE exploration_id=?1 AND status='running'",
+                    params![link, chunk],
+                )?)?;
+            }
+            tx.commit()
         })
         .await
     }
@@ -303,11 +292,25 @@ impl Store {
             Some(ProjectUnavailable) => ("failed", Some("project_unavailable")),
         };
         self.run(move |connection| {
-            updated(connection.execute(
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exploration = exploration_for_turn(&tx, &request_id)?;
+            if project.is_some() && exploration.is_none() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            updated(tx.execute(
                 "UPDATE plan_turns SET status=?2, error_code=?3, error_project_id=?4
                  WHERE request_id=?1 AND status='running'",
                 params![request_id, status, code, project],
-            )?)
+            )?)?;
+            if let Some(link) = exploration {
+                // The composite FK checks that a Project error identifies a saved member.
+                updated(tx.execute(
+                    "UPDATE explorations SET status=?2, error_code=?3, error_project_id=?4
+                     WHERE exploration_id=?1 AND status='running'",
+                    params![link, status, code, project],
+                )?)?;
+            }
+            tx.commit()
         })
         .await
     }
@@ -322,9 +325,10 @@ impl Store {
             let mut query = connection.prepare(
                 "SELECT user_text, assistant_text FROM plan_turns t
                  WHERE status='completed' AND NOT EXISTS (
-                    SELECT 1 FROM plan_turn_projects old WHERE old.request_id=t.request_id
-                    AND NOT EXISTS (SELECT 1 FROM plan_turn_projects current
-                        WHERE current.request_id=?1 AND current.project_id=old.project_id))
+                    SELECT 1 FROM explorations e JOIN exploration_projects old USING (exploration_id)
+                    WHERE e.request_id=t.request_id AND NOT EXISTS (
+                        SELECT 1 FROM explorations c JOIN exploration_projects current USING (exploration_id)
+                        WHERE c.request_id=?1 AND current.project_id=old.project_id))
                  ORDER BY sequence DESC",
             )?;
             let mut rows = query.query([current_id])?;
@@ -403,31 +407,168 @@ fn decode_project(row: &Row<'_>) -> rusqlite::Result<Project> {
     })
 }
 
-fn decode_turn(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<PlanTurn> {
-    let id: String = row.get(0)?;
+fn exploration_for_turn(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT exploration_id FROM explorations WHERE request_id=?1",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn read_scope(conn: &Connection, id: &str) -> rusqlite::Result<Vec<PlanProject>> {
     let mut scope = conn.prepare_cached(
-        "SELECT project_id, name, commit_id FROM plan_turn_projects WHERE request_id=?1 ORDER BY project_id",
+        "SELECT project_id, name, commit_id FROM exploration_projects WHERE exploration_id=?1 ORDER BY project_id",
     )?;
-    let project_scope = scope
-        .query_map([&id], |p| {
+    scope
+        .query_map([id], |p| {
             Ok(PlanProject {
                 project_id: p.get(0)?,
                 name: p.get(1)?,
                 commit: p.get(2)?,
             })
         })?
-        .collect::<Result<_, _>>()?;
+        .collect()
+}
+
+fn decode_error(row: &Row<'_>) -> rusqlite::Result<Option<PlanTurnErrorCode>> {
+    row.get::<_, Option<String>>(4)?
+        .map(|text| decode_enum(4, text))
+        .transpose()
+}
+
+fn decode_turn(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<PlanTurn> {
+    let exploration_id: Option<String> = row.get(6)?;
+    let project_scope = match &exploration_id {
+        Some(id) => read_scope(conn, id)?,
+        None => Vec::new(),
+    };
     Ok(PlanTurn {
-        request_id: id,
+        request_id: row.get(0)?,
         status: decode_enum(1, row.get(1)?)?,
         user_text: row.get(2)?,
         assistant_text: row.get(3)?,
-        error_code: row
-            .get::<_, Option<String>>(4)?
-            .map(|text| decode_enum(4, text))
-            .transpose()?,
+        error_code: decode_error(row)?,
         error_project_id: row.get(5)?,
         project_scope,
-        exploration_id: None,
+        exploration_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Database(PathBuf);
+
+    impl Database {
+        fn create() -> rusqlite::Result<(Self, Store)> {
+            let path = std::env::temp_dir().join(format!("sakti-plan-{}.sqlite3", Uuid::new_v4()));
+            let store = Store::initialize(path.clone())?;
+            Ok((Self(path), store))
+        }
+    }
+
+    impl Drop for Database {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    async fn register(store: &Store, name: &str) -> rusqlite::Result<String> {
+        let (_, project) = store
+            .register(Registration {
+                name: name.to_owned(),
+                root: format!("/{name}"),
+                common: format!("/{name}/.git"),
+            })
+            .await?;
+        Ok(project.project_id)
+    }
+
+    #[tokio::test]
+    async fn scoped_updates_roll_back_together_and_replay_never_repins() -> rusqlite::Result<()> {
+        let (db, store) = Database::create()?;
+        let member = register(&store, "member").await?;
+        let outsider = register(&store, "outsider").await?;
+        let request = SubmitPlanTurn {
+            request_id: Uuid::new_v4().to_string(),
+            text: "compare".into(),
+            project_ids: vec![member.clone()],
+        };
+        let Acceptance::New(turn) = store.accept(request.clone()).await? else {
+            panic!("first submission must be accepted")
+        };
+        let id = turn.exploration_id.expect("scoped turn must be linked");
+        let request_id = request.request_id.clone();
+        let pin = "a".repeat(40);
+        store
+            .pin(request_id.clone(), member.clone(), pin.clone())
+            .await?;
+        assert!(
+            store
+                .pin(request_id.clone(), member, "b".repeat(40))
+                .await
+                .is_err()
+        );
+
+        // Failure of the second row update must roll back the first row.
+        open_existing(&db.0)?.execute_batch(
+            "CREATE TRIGGER fail_findings BEFORE UPDATE OF findings_text ON explorations
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+        )?;
+        assert!(store.append(&request_id, "do not persist").await.is_err());
+        open_existing(&db.0)?.execute_batch("DROP TRIGGER fail_findings;")?;
+        store.append(&request_id, "retained").await?;
+        // The Project exists but is not in this scope: even the turn must remain running.
+        assert!(
+            store
+                .finish(
+                    request_id,
+                    Some(PlanTurnErrorCode::ProjectUnavailable),
+                    Some(outsider)
+                )
+                .await
+                .is_err()
+        );
+        let before = store.exploration(id.clone()).await?.expect("linked record");
+        assert_eq!(before.status, PlanTurnStatus::Running);
+        assert_eq!(before.findings_text, "retained");
+        let Acceptance::Replay(turn) = store.accept(request.clone()).await? else {
+            panic!("running replay must not dispatch")
+        };
+        assert_eq!(turn.assistant_text, before.findings_text);
+        assert_eq!(turn.project_scope, before.project_scope);
+
+        let reopened = Store::initialize(db.0.clone())?;
+        let after = reopened
+            .exploration(id.clone())
+            .await?
+            .expect("durable record");
+        assert_eq!(after.status, PlanTurnStatus::Interrupted);
+        assert_eq!(after.error_code, Some(PlanTurnErrorCode::HostInterrupted));
+        assert_eq!(after.findings_text, "retained");
+        assert_eq!(after.project_scope[0].commit.as_deref(), Some(pin.as_str()));
+        let Acceptance::Replay(turn) = reopened.accept(request).await? else {
+            panic!("terminal replay must not dispatch")
+        };
+        assert_eq!(turn.exploration_id.as_deref(), Some(id.as_str()));
+        assert_eq!(turn.status, after.status);
+        assert_eq!(turn.assistant_text, after.findings_text);
+        assert_eq!(turn.error_code, after.error_code);
+        assert_eq!(turn.project_scope, after.project_scope);
+        let (queue, _commands) = tokio::sync::mpsc::channel(1);
+        let plan = super::super::Plan {
+            store: reopened,
+            queue,
+        };
+        assert_eq!(plan.exploration(id.clone()).await, Ok(Some(after)));
+        assert_eq!(plan.exploration(Uuid::new_v4().to_string()).await, Ok(None));
+        open_existing(&db.0)?.execute_batch("ALTER TABLE explorations RENAME TO unavailable;")?;
+        assert_eq!(
+            plan.exploration(id).await,
+            Err(sakti_protocol::PlanHttpErrorCode::StoreUnavailable)
+        );
+        Ok(())
+    }
 }

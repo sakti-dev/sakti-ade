@@ -20,6 +20,7 @@ export interface ProjectScope {
 
 export interface PlanTurn {
   request_id: string;
+  exploration_id: string | null;
   user_text: string;
   assistant_text: string;
   status: "running" | "completed" | "failed" | "interrupted";
@@ -47,6 +48,10 @@ type SubmitResult = { turn: PlanTurn } | { code: HttpError };
 
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
+export function isUuidV4(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36 && uuidV4.test(value);
+}
+
 export function sameIds(left: readonly string[], right: readonly string[]) {
   if (left.length !== right.length) return false;
   const ordered = [...right].sort();
@@ -58,15 +63,35 @@ export function sameTurn(input: Submission, turn: PlanTurn) {
     sameIds(input.project_ids ?? [], turn.project_scope.map((project) => project.project_id));
 }
 
-function isScope(value: unknown): value is ProjectScope {
+export function isScope(value: unknown): value is ProjectScope {
   return object(value) && isProjectId(value.project_id) && typeof value.name === "string" &&
     value.name.length > 0 && (value.commit === null ||
       (typeof value.commit === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.commit)));
 }
 
-function parseTurn(value: unknown): PlanTurn {
+// Both wire records share the same lifecycle; Exploration additionally requires
+// explicit nullable keys and canonical, nonempty membership.
+export function parseLifecycle(value: Record<string, unknown>, text: string, scope: ProjectScope[]) {
+  const { status, error_code, error_project_id } = value;
+  const invalid = () => new Error("Invalid Plan lifecycle");
+  if (status !== "running" && status !== "completed" && status !== "interrupted" && status !== "failed") throw invalid();
+  const failure = failures.find((code) => code === error_code);
+  if (((status === "running" || status === "completed") && error_code !== null) ||
+      (status === "completed" && (!text.trim() || scope.some((project) => project.commit === null))) ||
+      (status === "interrupted" && error_code !== "host_interrupted") ||
+      (status === "failed" && !failure)) throw invalid();
+  if (error_code === "project_unavailable") {
+    if (!isProjectId(error_project_id) || !scope.some((project) => project.project_id === error_project_id)) throw invalid();
+  } else if (error_project_id != null) throw invalid();
+  return {
+    status, error_code: error_code === "host_interrupted" ? error_code : failure ?? null,
+    error_project_id: isProjectId(error_project_id) ? error_project_id : null,
+  } as const;
+}
+
+export function parseTurn(value: unknown): PlanTurn {
   const invalid = () => new Error("Invalid Plan turn");
-  if (!object(value) || typeof value.request_id !== "string" || !uuidV4.test(value.request_id) ||
+  if (!object(value) || !isUuidV4(value.request_id) ||
       typeof value.user_text !== "string" || !value.user_text.trim() || typeof value.assistant_text !== "string") {
     throw invalid();
   }
@@ -74,20 +99,13 @@ function parseTurn(value: unknown): PlanTurn {
   const scope: unknown = value.project_scope === undefined ? [] : value.project_scope;
   if (!Array.isArray(scope) || scope.length > scopeLimit || !scope.every(isScope) ||
       new Set(scope.map((project) => project.project_id)).size !== scope.length) throw invalid();
-  const { status, error_code, error_project_id } = value;
-  if (status !== "running" && status !== "completed" && status !== "interrupted" && status !== "failed") throw invalid();
-  const failure = failures.find((code) => code === error_code);
-  if (((status === "running" || status === "completed") && error_code !== null) ||
-      (status === "completed" && (!value.assistant_text.trim() || scope.some((project) => project.commit === null))) ||
-      (status === "interrupted" && error_code !== "host_interrupted") ||
-      (status === "failed" && !failure)) throw invalid();
-  if (error_code === "project_unavailable") {
-    if (!isProjectId(error_project_id) || !scope.some((project) => project.project_id === error_project_id)) throw invalid();
-  } else if (error_project_id != null) throw invalid();
+  const explorationId = value.exploration_id ?? null;
+  if (explorationId !== null && (!isUuidV4(explorationId) || scope.length === 0)) throw invalid();
+  const { status, error_code, error_project_id } = parseLifecycle(value, value.assistant_text, scope);
   return {
-    request_id: value.request_id, user_text: value.user_text, assistant_text: value.assistant_text,
-    status, error_code: error_code === "host_interrupted" ? error_code : failure ?? null,
-    project_scope: scope, ...(isProjectId(error_project_id) ? { error_project_id } : {}),
+    request_id: value.request_id, exploration_id: explorationId,
+    user_text: value.user_text, assistant_text: value.assistant_text, status, error_code,
+    project_scope: scope, ...(error_project_id !== null ? { error_project_id } : {}),
   };
 }
 

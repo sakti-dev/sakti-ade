@@ -1,4 +1,7 @@
 import { expect, open, test } from "nsh/test";
+import linkedTurn from "../../tests/fixtures/protocol/exploration/scoped-turn.json";
+import legacyTurn from "../../tests/fixtures/protocol/exploration/legacy-turn.json";
+import unlinkedTurn from "../../tests/fixtures/protocol/exploration/unscoped-turn.json";
 
 const healthUrl = "http://127.0.0.1:47735/v1/health";
 const planUrl = "http://127.0.0.1:47735/v1/plan";
@@ -116,7 +119,8 @@ test("a fresh launch reads an existing turn and never submits it again", async (
   const reopened = await open("./App.tsx", options);
   await reopened.waitFor("Stored Cedar.");
   expect(reopened.texts().filter((text) => text === "Remember Cedar").length).toBe(1);
-  expect(reopened.requests().map(({ method }) => method)).toEqual(["GET", "GET", "GET"]);
+  expect(reopened.requests().filter(({ url }) => !url.includes("/mission-proposals")).map(({ method }) => method)).toEqual(["GET", "GET", "GET"]);
+  expect(reopened.requests().every(({ method }) => method === "GET")).toBe(true);
 });
 
 test("refreshes and reuses exactly the same ID when retrying an unconfirmed send", async () => {
@@ -370,4 +374,41 @@ test("an unavailable Project names the affected checkout and keeps unresolved pr
   });
   await app.waitFor("Desktop is unavailable. Restore the checkout or change your selection and send again.");
   expect(app.texts()).toContain("Desktop · Revision not resolved");
+});
+
+test("only linked turns expose View exploration; detail errors and Back preserve draft and Projects", async () => {
+  const explorationUrl = `http://127.0.0.1:47735/v1/explorations/${linkedTurn.exploration_id}`;
+  const app = await open("./App.tsx", {
+    height: 1200, clock: {},
+    network: {
+      [healthUrl]: healthy, [projectsUrl]: { body: { projects: [api] } },
+      [planUrl]: { body: { turns: [legacyTurn, linkedTurn] } },
+      [explorationUrl]: { error: "Connection refused" },
+    },
+  });
+  await app.waitFor("View exploration");
+  expect(app.texts().filter((text) => text === "View exploration").length).toBe(1);
+  expect(app.requests().filter((r) => r.url === explorationUrl).length).toBe(0);
+  await app.type(input, "Keep this draft");
+  await app.press("Choose Projects");
+  await app.press("label:Include API, /src/api");
+  await app.press("Hide Projects");
+  await app.press("View exploration");
+  await app.waitFor("Couldn’t refresh exploration.");
+  await app.press("Check again");
+  await app.press("Back");
+  await app.waitFor("View exploration");
+  expect(app.texts()).toContain("Selected: API");
+  expect(app.value(input)).toBe("Keep this draft");
+  expect(app.enabled("Send")).toBe(true);
+  expect(app.requests().filter((r) => r.method === "POST").length).toBe(0);
+});
+
+test("explicit null references never become actions, even if the reply mentions exploration", async () => {
+  const app = await open("./App.tsx", { network: {
+    [healthUrl]: healthy, [projectsUrl]: emptyRegistry,
+    [planUrl]: { body: { turns: [{ ...unlinkedTurn, assistant_text: "Open your exploration." }] } },
+  } });
+  await app.waitFor("Open your exploration.");
+  expect(app.texts()).not.toContain("View exploration");
 });

@@ -58,6 +58,129 @@
             "GET",
             "POST"
           ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "GET"
+          ],
+          "paths": [
+            "/v1/agents"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "GET",
+            "POST"
+          ],
+          "paths": [
+            "/v1/agent-profiles"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "GET",
+            "PUT"
+          ],
+          "paths": [
+            "/v1/agent-preferences"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "POST"
+          ],
+          "paths": [
+            "/v1/agent-preferences/selections"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "GET"
+          ],
+          "pathPrefixes": [
+            "/v1/explorations/"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "GET",
+            "POST"
+          ],
+          "paths": [
+            "/v1/mission-proposals"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "GET",
+            "PUT",
+            "POST"
+          ],
+          "pathPrefixes": [
+            "/v1/mission-proposals/"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "GET"
+          ],
+          "paths": [
+            "/v1/missions"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "GET",
+            "POST"
+          ],
+          "pathPrefixes": [
+            "/v1/missions/"
+          ]
         }
       ]
     }

@@ -186,6 +186,64 @@ fn full_oid(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Suggest a local base from origin's declared default or a sole local branch.
+pub(crate) fn default_branch(path: &Path) -> Result<Option<String>, GitError> {
+    let deadline = Instant::now() + GIT_TIME;
+    let remote = run(
+        command()?.arg("-C").arg(path).args([
+            "symbolic-ref",
+            "--quiet",
+            "refs/remotes/origin/HEAD",
+        ]),
+        &[],
+        4096,
+        false,
+        deadline,
+    );
+    if let Ok(bytes) = remote {
+        let remote = str::from_utf8(&bytes)
+            .map_err(|_| GitError)?
+            .trim_end_matches('\n');
+        if let Some(branch) = remote.strip_prefix("refs/remotes/origin/") {
+            let local = format!("refs/heads/{branch}");
+            if query(
+                path,
+                &[
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{local}^{{commit}}"),
+                ],
+                deadline,
+            )
+            .is_ok()
+            {
+                return Ok(Some(local));
+            }
+        }
+        return Ok(None);
+    }
+    let bytes = run(
+        command()?.arg("-C").arg(path).args([
+            "for-each-ref",
+            "--count=2",
+            "--format=%(refname)",
+            "refs/heads/",
+        ]),
+        &[],
+        4096,
+        false,
+        deadline,
+    )?;
+    let text = str::from_utf8(&bytes).map_err(|_| GitError)?;
+    let mut branches = text.lines();
+    let first = branches.next();
+    Ok(if branches.next().is_none() {
+        first.map(str::to_owned)
+    } else {
+        None
+    })
+}
+
 pub(crate) fn checkout(path: &Path) -> Result<GitCheckout, GitError> {
     if !path.is_absolute() {
         return Err(GitError);

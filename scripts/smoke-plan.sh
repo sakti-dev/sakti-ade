@@ -125,7 +125,7 @@ request 413 /v1/plan/turns -H 'Content-Type: application/json' --data-binary "@$
 assert_json '. == {"code":"request_too_large"}'
 
 post 202 "$one" '  Remember Cedar.  '
-assert_json '.status == "running" and .user_text == "  Remember Cedar.  " and .assistant_text == "" and .error_code == null'
+assert_json 'has("exploration_id") and .exploration_id == null and .status == "running" and .user_text == "  Remember Cedar.  " and .assistant_text == "" and .error_code == null'
 post 200 "$one" '  Remember Cedar.  '
 assert_json '.status == "running"'
 post 409 "$one" 'Different text'
@@ -271,17 +271,33 @@ scoped() {
 }
 expect_body() { jq -e "$@" "$body" >/dev/null || fail "Unexpected response: $*"; }
 
+# Call only at a stable checkpoint (terminal, or a held ACP session). Compare
+# the entire wire object, including explicit nulls and the saved member names.
+check_detail() {
+    turn=$(jq -ce . "$body")
+    eid=$(jq -er '.exploration_id | select(test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))' "$body")
+    request 200 "/v1/explorations/$eid"
+    expect_body --argjson turn "$turn" '. == ($turn | {
+        exploration_id, request_id, status, findings_text: .assistant_text,
+        error_code, error_project_id, project_scope})'
+}
+
 start_host
 request 200 /v1/projects
 assert_json '. == {"projects":[]}'
+request 400 /v1/explorations/not-a-uuid
+assert_json '. == {"code":"invalid_request"}'
+request 404 "/v1/explorations/$wide"
+assert_json '. == {"code":"exploration_not_found"}'
 get_plan
+expect_body 'all(.turns[]; has("exploration_id") and .exploration_id == null)'
 expect_body --arg id "$legacy" --arg second "$legacy_running" '
     (.turns | length) == 2 and (.turns[0] | .request_id == $id and .status == "completed"
       and .assistant_text == "Legacy answer" and .project_scope == [])
     and (.turns[1] | .request_id == $second and .status == "interrupted"
       and .error_code == "host_interrupted" and .assistant_text == "private old partial" and .project_scope == [])'
 scoped 200 "$legacy" 'Legacy greeting' '[]'
-assert_json '.status == "completed" and .project_scope == []'
+assert_json 'has("exploration_id") and .exploration_id == null and .status == "completed" and .project_scope == []'
 
 register 400 relative/path
 assert_json '. == {"code":"invalid_request"}'
@@ -325,9 +341,10 @@ scoped 202 "$wide" "$wide_text" "$wide_scope"
 expect_body --argjson ids "$wide_scope" '
     .status == "running" and .assistant_text == "" and ([.project_scope[].project_id] == ($ids|sort))
     and all(.project_scope[]; .commit == null)'
+wide_link=$(jq -er .exploration_id "$body")
 reordered=$(jq -nc --arg a "$api_id" --arg d "$desktop_id" '[($d|ascii_upcase),$a,$d]')
 scoped 200 "$wide" "$wide_text" "$reordered"
-assert_json '.status == "running"'
+expect_body --arg link "$wide_link" '.status == "running" and .exploration_id == $link'
 scoped 409 "$wide" "$wide_text" "$api_scope"
 assert_json '. == {"code":"request_id_conflict"}'
 scoped 409 "$legacy" 'Legacy greeting' "$api_scope"
@@ -345,6 +362,13 @@ scope_v1=$(jq -nc --arg a "$api_id" --arg ac "$api_v1" --arg d "$desktop_id" --a
 expect_body --arg id "$wide" --argjson scope "$scope_v1" '
     .turns[-1] | .request_id == $id and .project_scope == $scope and .assistant_text == "" and .status == "running"'
 
+scoped 200 "$wide" "$wide_text" "$wide_scope"
+check_detail
+expect_body --arg link "$wide_link" --argjson scope "$scope_v1" '
+    .exploration_id == $link and .status == "running" and .findings_text == "" and .project_scope == $scope'
+request 200 "/v1/explorations/$(printf %s "$wide_link" | tr 'a-f' 'A-F')"
+expect_body --arg link "$wide_link" '.exploration_id == $link'
+
 # Deliberately move HEAD while selection is paused. The answer must still use
 # the originally recorded OIDs; the next, narrower turn must see the new commit.
 printf '%s\n' 'API-COMMITTED-v2: route still returns status.' >"$api/src/route impl.rs"
@@ -359,12 +383,51 @@ wide_answer="WIDE-ANSWER api:src/route impl.rs@$api_v1; desktop:ui/render view.t
 expect_body --arg answer "$wide_answer" --argjson scope "$scope_v1" '
     .turns[-1] | .assistant_text == $answer and .project_scope == $scope'
 stop_host TERM
+# For one crash probe, hold the terminal ACP frame after forwarding a real
+# visible fixture chunk. The fixture and its assertions are otherwise unchanged.
+ln -s "$SAKTI_VIBE_ACP_BIN" "$scratch/original-acp"
+cat >"$scratch/gated-acp" <<'GATE'
+#!/bin/sh
+set -eu
+original="$(dirname "$0")/original-acp"
+[ -f hold-answer ] || exec "$original"
+"$original" | while IFS= read -r frame; do
+    printf '%s\n' "$frame"
+    case "$frame" in
+        *NARROW-ANSWER*)
+            remaining=150
+            while [ -f hold-answer ] && [ "$remaining" -gt 0 ]; do
+                remaining=$((remaining - 1)); sleep .1
+            done ;;
+    esac
+done
+GATE
+chmod +x "$scratch/gated-acp"
+export SAKTI_VIBE_ACP_BIN="$scratch/gated-acp"
 start_host
 request 200 /v1/projects
 expect_body --argjson projects "$registry" '(.projects | sort_by(.project_id)) == $projects'
 scoped 200 "$wide" "$wide_text" "$wide_scope"
 expect_body --arg answer "$wide_answer" --argjson scope "$scope_v1" '
     .status == "completed" and .assistant_text == $answer and .project_scope == $scope'
+expect_body --arg link "$wide_link" '.exploration_id == $link'
+check_detail
+crash=16ecbd21-4b83-41a1-81ac-000000000008
+: >"$data/plan-cwd/hold-answer"
+scoped 202 "$crash" "$narrow_text" "$api_scope"
+crash_link=$(jq -er .exploration_id "$body")
+poll_turn '.turns[-1] | .status == "running" and (.assistant_text | startswith("NARROW-ANSWER"))'
+scoped 200 "$crash" "$narrow_text" "$api_scope"
+check_detail
+partial=$(jq -er .findings_text "$body")
+stop_host KILL
+rm "$data/plan-cwd/hold-answer"
+start_host
+scoped 200 "$crash" "$narrow_text" "$api_scope"
+expect_body --arg link "$crash_link" --arg text "$partial" --arg pin "$api_v2" '
+    .exploration_id == $link and .status == "interrupted" and .error_code == "host_interrupted"
+    and .assistant_text == $text and .project_scope[0].commit == $pin'
+check_detail
 scoped 202 "$narrow" "$narrow_text" "$api_scope"
 poll_turn '.turns[-1].status == "completed"'
 expect_body --arg answer "NARROW-ANSWER api:src/route impl.rs@$api_v2" --arg id "$api_id" \
@@ -392,5 +455,75 @@ poll_turn '.turns[-1].status == "failed"'
 expect_body --arg id "$desktop_id" '.turns[-1] | .error_code == "project_unavailable"
     and .error_project_id == $id and .assistant_text == ""
     and any(.project_scope[]; .project_id == $id and .commit == null)'
+scoped 200 "$unavailable" 'Must fail unavailable.' "$wide_scope"
+check_detail
+
 stop_host TERM
-printf '%s\n' 'Plan smoke passed, including scoped exploration and old-store migration'
+# Build a real v1 database directly from its frozen legacy DDL, not by
+# downgrading a v2 DB. Saved names differ from today's registry on purpose.
+data="$scratch/v1-data"
+export SAKTI_HOST_DATA_DIR="$data"
+mkdir "$data"
+v1_schema="$repo/apps/host/src/plan/schema-v1.sql"
+python3 - "$data/host.sqlite3" "$v1_schema" "$wide" "$unavailable" "$plain" "$narrow" "$api_id" "$desktop_id" "$api_v1" <<'PY'
+import pathlib, sqlite3, sys
+path, schema, done, failed, plain, running, api, desktop, pin = sys.argv[1:]
+with sqlite3.connect(path) as db:
+    db.execute("PRAGMA foreign_keys=ON")
+    db.executescript(pathlib.Path(schema).read_text())
+    db.executescript("""
+        CREATE UNIQUE INDEX only_one_running ON plan_turns(status) WHERE status='running';
+        PRAGMA user_version=1;
+    """)
+    for project, name in [(api, "renamed api"), (desktop, "renamed desktop")]:
+        db.execute("INSERT INTO projects VALUES(?,?,?,?)", (project, name, "/unused/"+name, "/unused/"+name+"/.git"))
+    db.executemany("INSERT INTO plan_turns VALUES(?,?,?,?,?,?,?)", [
+        (2, done, "completed", "  v1 done  ", "  exact findings\n", None, None),
+        (8, failed, "failed", "v1 failure", "failure partial", "project_unavailable", desktop),
+        (10, plain, "completed", "legacy unscoped", "plain answer", None, None),
+        (15, running, "running", "v1 pending", "résumé\npartial", None, None)])
+    db.executemany("INSERT INTO plan_turn_projects VALUES(?,?,?,?)", [
+        (done, api, "saved api", pin), (failed, api, "saved api", pin),
+        (failed, desktop, "saved desktop", None), (running, api, "saved api", pin)])
+PY
+start_host
+get_plan
+expect_body --arg done "$wide" --arg failed "$unavailable" --arg plain "$plain" --arg running "$narrow" '
+    [.turns[].request_id] == [$done,$failed,$plain,$running] and
+    (.turns[2] | has("exploration_id") and .exploration_id == null and .project_scope == [])'
+scoped 200 "$wide" '  v1 done  ' "$api_scope"
+check_detail
+expect_body --arg id "$api_id" --arg pin "$api_v1" '.status == "completed" and .findings_text == "  exact findings\n"
+    and .project_scope == [{project_id:$id,name:"saved api",commit:$pin}]'
+scoped 200 "$unavailable" 'v1 failure' "$wide_scope"
+check_detail
+expect_body --arg id "$desktop_id" '.status == "failed" and .error_code == "project_unavailable"
+    and .error_project_id == $id and .findings_text == "failure partial"
+    and any(.project_scope[]; .project_id == $id and .name == "saved desktop" and .commit == null)'
+scoped 200 "$narrow" 'v1 pending' "$api_scope"
+check_detail
+expect_body --arg pin "$api_v1" '.status == "interrupted" and .error_code == "host_interrupted" and .error_project_id == null
+    and .findings_text == "résumé\npartial" and .project_scope[0].commit == $pin'
+get_plan
+before_restart=$(jq -c . "$body")
+stop_host TERM
+start_host
+get_plan
+expect_body --argjson original "$before_restart" '. == $original'
+python3 - "$data/host.sqlite3" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    # This smoke also runs in the joined service batch, after migrations 2→3→4.
+    assert db.execute("PRAGMA user_version").fetchone()[0] >= 2
+    assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert db.execute("SELECT count(*) FROM explorations").fetchone() == (3,)
+    assert db.execute("SELECT count(*) FROM exploration_projects").fetchone() == (4,)
+    assert db.execute("SELECT count(*) FROM sqlite_schema WHERE name='plan_turn_projects'").fetchone() == (0,)
+    # This disposable DB has no work pending. Force the real store read to fail.
+    db.execute("ALTER TABLE explorations RENAME TO smoke_unavailable")
+PY
+link=$(jq -r '.turns[0].exploration_id' "$body")
+request 503 "/v1/explorations/$link"
+assert_json '. == {"code":"store_unavailable"}'
+stop_host TERM
+printf '%s\n' 'Plan smoke passed, including scoped Exploration, replay and v0/v1 migration'

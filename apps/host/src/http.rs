@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     body::{Bytes, to_bytes},
-    extract::{Request, State},
+    extract::{Path, Request, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -23,6 +23,10 @@ pub(crate) fn router(plan: Plan) -> Router {
         .route(PLAN_PATH, get(snapshot).fallback(method_not_allowed))
         .route(PLAN_TURNS_PATH, post(submit).fallback(method_not_allowed))
         .route(
+            "/v1/explorations/{id}",
+            get(exploration).fallback(method_not_allowed),
+        )
+        .route(
             PROJECTS_PATH,
             get(projects).post(register).fallback(method_not_allowed),
         )
@@ -42,6 +46,45 @@ async fn snapshot(State(plan): State<Plan>) -> Response {
     match plan.snapshot().await {
         Ok(snapshot) => json(StatusCode::OK, snapshot),
         Err(code) => error(code),
+    }
+}
+
+async fn exploration(
+    State(plan): State<Plan>,
+    id: Result<Path<String>, axum::extract::rejection::PathRejection>,
+) -> Response {
+    use sakti_protocol::{ExplorationHttpError, ExplorationHttpErrorCode as Code};
+    let Ok(Path(mut id)) = id else {
+        return json(
+            StatusCode::BAD_REQUEST,
+            ExplorationHttpError {
+                code: Code::InvalidRequest,
+            },
+        );
+    };
+    if !is_uuid_v4(&id) {
+        return json(
+            StatusCode::BAD_REQUEST,
+            ExplorationHttpError {
+                code: Code::InvalidRequest,
+            },
+        );
+    }
+    id.make_ascii_lowercase();
+    match plan.exploration(id).await {
+        Ok(Some(record)) => json(StatusCode::OK, record),
+        Ok(None) => json(
+            StatusCode::NOT_FOUND,
+            ExplorationHttpError {
+                code: Code::ExplorationNotFound,
+            },
+        ),
+        Err(_) => json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ExplorationHttpError {
+                code: Code::StoreUnavailable,
+            },
+        ),
     }
 }
 

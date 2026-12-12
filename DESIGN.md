@@ -61,3 +61,21 @@ Before Send, the composer names its selected Projects or says **No Projects sele
 | Open or cancel folder selection | Native GTK dialog; no simultaneous custom overlay or page transition | System behavior |
 | Check/uncheck a Project | Update the checkbox and scope summary together; leave transcript and keyboard focus in place | Same |
 | Register, reject, or resolve commits | Inline label changes; no celebration, spinner loop or animated transcript reordering | Same |
+
+## Plan service navigation
+
+The Plan header opens **Agents** settings. Returning to Plan preserves its mounted
+composer draft and Project selection. Agents settings starts with detected runtimes
+and defaults; advanced settings and saved profiles are optional. Unsupported
+runtimes must be identified rather than presented as executable choices.
+
+Completed turns can show Mission proposal cards. Each names all participating
+Projects, reviewed branch/commit snapshots and the displayed Leader selection.
+**Approve Mission** opens one Specify conversation; a failed Leader start remains
+visible there with retry. Back returns to the same Plan transcript.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Open Agents or Mission, return to Plan | Replace the active view; preserve the Plan subtree and draft | Same |
+| Proposal status or Leader result changes | Update text in place, no chunk animation | Same |
+| Approval/retry pending | Disable repeat action with a visible pending label | Same |

@@ -137,3 +137,36 @@ Verify that the debug runtime permits loopback HTTP and that **Host connected** 
 ### Native Project folder chooser (Linux)
 
 The Client is a mixed NSH 0.9.0 app: NSH builds the custom host with the local `sakti-folder-picker` crate declared in `apps/client/nsh.json`. Its first check or run can take longer than the prebuilt TSX-only host. Use the default Nix dev shell (with GTK 4.14+ and WebKitGTK development inputs). In a graphical Linux session use `nsh run apps/client --target linux`; no separate picker daemon, folder-reading capability or terminal path entry is needed. Headless tests stub the module method, not a fake GTK window. Verify actual chooser cancellation, selection of a valid checkout, rejection of a non-checkout, and registration retry on Linux.
+
+## Integrated Plan services
+
+The Host serves Exploration lookup, Agents settings, and Mission proposal and
+approval routes. Agent selection starts with discovered runtimes and defaults;
+profiles are optional. Only managed Mistral Vibe currently has an execution adapter.
+Detected Codex/Claude installations are marked unsupported rather than launched
+through another runtime. Discovery proves executable availability, not sign-in.
+
+Completed Plan turns can prepare a structured draft proposal. Missing requirements
+or ambiguous base branches can produce no proposal. The separate model pass has
+no approval authority. Proposal cards appear after asynchronous preparation; only
+**Approve revision** creates a Mission and queues its initial Specify turn.
+Leader start failure leaves that Mission available with **Retry Leader turn**.
+No Build/worktrees or repository mutations happen in this slice. The initial
+Leader response is committed when its ACP attempt returns; this is not yet an
+interactive follow-up Specify chat or crash-durable streamed Leader output.
+
+The existing data-directory lock covers all service startup, migrations and
+shutdown. Current schema version is 4. Startup interrupts running Leader attempts
+and leaves queued attempts available for dispatch. Existing completed Plan history
+is not retroactively sent through proposal preparation when installing the feature.
+
+Run the assembled service smoke test inside the Cargo shell:
+
+```sh
+nix develop .#cargo -c env -u CARGO scripts/smoke-services.sh
+```
+
+It uses a deterministic ACP fixture with temporary local repositories/data and
+checks proposal preparation, two-Project approval, first Leader execution,
+idempotent replay, preference counters and Host restart. It needs no provider
+credentials. This validates the assembled protocol, not a live provider response.

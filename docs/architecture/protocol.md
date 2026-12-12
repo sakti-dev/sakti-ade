@@ -1,6 +1,6 @@
 # Client–Host protocol
 
-The next parallel implementation batch uses the frozen [Plan services contract](../plans/parallel-plan-services.md), executable Agent/Mission wire types in `crates/protocol/src/agent.rs` and `mission.rs`, and shared JSON fixtures. These new service routes are not served yet; existing runtime behavior below remains unchanged until integration.
+The Host serves the [Plan services contract](../plans/parallel-plan-services.md): Exploration lookup, agent discovery/profiles/preferences, and Mission proposal/approval/first-Leader-attempt routes. Executable wire types live in `crates/protocol/src/{exploration,agent,mission}.rs`; shared JSON fixtures cover their shapes. Agent discovery currently exposes the managed Mistral Vibe adapter as supported; other detected runtimes are explicitly unsupported until an adapter exists.
 
 The Client performs a versioned health check before opening global Plan. The Rust wire types and constants live in `crates/protocol`. The TSX Client validates the JSON response in `apps/client/src/host-connection.ts`. Update both sides and their contract tests together when the wire format changes.
 
