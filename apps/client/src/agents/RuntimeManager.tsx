@@ -1,0 +1,149 @@
+import { cleanup, signal, Text, View, type JSX } from "nsh";
+import { ActionButton } from "../ui/plan-controls";
+import { ChoiceField } from "./controls";
+import type { AgentDescriptor } from "./api";
+import {
+  InstallationError, installAgent, installFailure, probeAgent, readInstallation,
+  type AgentInstallation, type AgentProbe, type InstallAgentRequest,
+} from "./installation-api";
+
+// Preserve an unconfirmed ID across navigation in this Client, not in a saved profile or selection.
+// After process restart, GET recovers any accepted operation. Mounting never submits one.
+const receipts = new Map<string, InstallAgentRequest>();
+function stateText(i: AgentInstallation) {
+  switch (i.state) {
+    case "not_installed": return "No managed installation.";
+    case "installing": return "Installing version " + i.requested_version + "…";
+    case "installed": return "Managed installation available.";
+    case "unsupported_platform": return "No managed distribution is available for this platform.";
+    case "failed": return "Installation failed. " + (i.error_code ? installFailure[i.error_code] : "");
+  }
+}
+function probeText(p: AgentProbe) {
+  switch (p.status) {
+    case "ready": return "Ready for read-only requests. No model prompt was sent.";
+    case "auth_required": return "Sign-in required. Sign in separately, then check again.";
+    case "incompatible": return "This runtime is incompatible. Check its version and required bridge.";
+    case "unavailable": return "Runtime unavailable. Check the installation and its prerequisites.";
+    case "policy_unsupported": return "This runtime cannot enforce no-tools mode. Choose a different runtime.";
+  }
+}
+export function RuntimeManager(props: {
+  agents: AgentDescriptor[]; initialAgent: string | null; disabled: boolean; onProbe: (result: AgentProbe) => void;
+}): JSX.Element {
+  const expanded = signal(false), target = signal<string | null>(null);
+  const state = signal<AgentInstallation | null>(null), probe = signal<AgentProbe | null>(null);
+  const notice = signal(""), working = signal<"read" | "install" | "probe" | null>(null);
+  const ambiguous = signal(false), stale = signal(false);
+  let life = new AbortController(), timer: ReturnType<typeof setTimeout> | undefined;
+  function stopTimer() { if (timer !== undefined) clearTimeout(timer); timer = undefined; }
+  function stop() { stopTimer(); life.abort(); }
+  cleanup(stop);
+  const locked = () => props.disabled || working() !== null;
+  const name = () => props.agents.find(a => a.agent_id === target())?.name ?? "";
+  function select(id: string | null) {
+    stop(); life = new AbortController();
+    target.set(id); state.set(null); probe.set(null); notice.set(""); working.set(null); stale.set(false);
+    ambiguous.set(!!id && receipts.has(id));
+    if (id) void refresh();
+  }
+  function show() {
+    if (locked()) return;
+    if (expanded()) { select(null); expanded.set(false); return; }
+    expanded.set(true);
+    const initial = props.initialAgent;
+    select(initial && props.agents.some(a => a.agent_id === initial) ? initial :
+      props.agents.length === 1 ? props.agents[0].agent_id : null);
+  }
+  function display(i: AgentInstallation) {
+    state.set(i); stale.set(false); notice.set("");
+    const receipt = receipts.get(i.agent_id);
+    if (receipt && i.request_id === receipt.request_id && i.requested_version === receipt.expected_version) {
+      receipts.delete(i.agent_id);
+    }
+    ambiguous.set(receipts.has(i.agent_id));
+    stopTimer();
+    if (i.state === "installing") timer = setTimeout(() => { timer = undefined; void refresh(); }, 800);
+  }
+  async function refresh() {
+    const id = target(), scope = life.signal;
+    if (!id || working() || scope.aborted) return;
+    stopTimer(); working.set("read");
+    try {
+      const next = await readInstallation(id, scope);
+      if (!scope.aborted) display(next);
+    } catch (err) {
+      if (!scope.aborted) {
+        stale.set(true);
+        notice.set(err instanceof InstallationError ? err.message : "Could not read installation status. Refresh to check again.");
+      }
+    } finally { if (!scope.aborted) working.set(null); }
+  }
+  function mayInstall() {
+    const i = state();
+    return !!i && !stale() && i.state !== "installing" && (ambiguous() || (i.state !== "unsupported_platform" &&
+      (i.active_version !== i.requested_version || i.state === "failed")));
+  }
+  async function install() {
+    const id = target(), i = state(), scope = life.signal;
+    if (!id || !i || locked() || scope.aborted || !mayInstall()) return;
+    const request = receipts.get(id) ?? { request_id: crypto.randomUUID(), expected_version: i.requested_version };
+    receipts.set(id, request); working.set("install"); stopTimer(); notice.set(""); probe.set(null);
+    try {
+      const next = await installAgent(id, request, scope);
+      if (!scope.aborted) display(next);
+    } catch (err) {
+      if (scope.aborted) return;
+      if (err instanceof InstallationError && err.code !== "store_unavailable") {
+        receipts.delete(id); ambiguous.set(false); stale.set(true); notice.set(err.message);
+      } else {
+        ambiguous.set(true);
+        notice.set("Installation was not confirmed. Refresh status or retry the same request.");
+      }
+    } finally { if (!scope.aborted) working.set(null); }
+  }
+  async function check() {
+    const id = target(), scope = life.signal;
+    if (!id || locked() || ambiguous() || state()?.state === "installing" || scope.aborted) return;
+    stopTimer(); working.set("probe"); notice.set(""); probe.set(null);
+    try {
+      const result = await probeAgent(id, scope);
+      if (!scope.aborted) { probe.set(result); props.onProbe(result); }
+    } catch (err) {
+      if (!scope.aborted) notice.set(err instanceof InstallationError ? err.message : "Could not check this runtime. Try again.");
+    } finally { if (!scope.aborted) working.set(null); }
+  }
+  return <View class="gap-2">
+    <ActionButton label={expanded() ? "Close runtime setup" : "Runtime setup"} disabled={locked()} onPress={show} />
+    <If when={expanded()}>
+      <View class="gap-2 rounded-(--radius) border border-border p-3">
+        <ChoiceField label="Runtime to manage" value={target()} disabled={locked()}
+          items={props.agents.map(a => ({ value: a.agent_id, title: a.name }))}
+          onChange={id => { if (!locked() && id !== target() && props.agents.some(a => a.agent_id === id)) select(id); }} />
+        <If when={target()} else={<Text class="text-sm text-muted-foreground">Choose a runtime to check its installation. This does not change your agent selection.</Text>}>
+          <If when={state()}>{i => <View class="gap-1">
+            <Text class="text-sm text-foreground">{"Registry version: " + i().requested_version}</Text>
+            <Text class="text-sm text-foreground">{stateText(i())}</Text>
+            <Text class="text-sm text-muted-foreground">{"Active managed version: " + (i().active_version ?? "none")}</Text>
+          </View>}</If>
+          <If when={working() !== null}><Text class="text-sm text-muted-foreground">{working() === "probe"
+            ? "Checking compatibility and sign-in…" : working() === "install" ? "Requesting installation…" : "Reading installation status…"}</Text></If>
+          <If when={!!notice()}><Text class="text-sm text-destructive">{notice()}</Text></If>
+          <If when={probe()}>{p => <View class="gap-1">
+            <Text class="text-sm text-foreground">{probeText(p())}</Text>
+            <If when={p().protocol_version !== null}><Text class="text-sm text-muted-foreground">{"ACP version: " + p().protocol_version}</Text></If>
+            <If when={p().status === "auth_required" && !!p().sign_in_hint}><Text class="text-sm text-foreground">{p().sign_in_hint}</Text></If>
+          </View>}</If>
+          <View class="flex-row flex-wrap gap-2">
+            <ActionButton label="Refresh installation status" disabled={locked()} onPress={() => void refresh()} />
+            <ActionButton label={"Check " + name()} disabled={locked() || ambiguous() || state()?.state === "installing"} onPress={() => void check()} />
+            <If when={mayInstall()}>
+              <ActionButton label={ambiguous() ? "Retry same installation" : "Install " + name() + " " + state()?.requested_version}
+                disabled={locked()} onPress={() => void install()} />
+            </If>
+          </View>
+        </If>
+      </View>
+    </If>
+  </View>;
+}

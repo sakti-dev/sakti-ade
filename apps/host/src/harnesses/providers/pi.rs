@@ -1,0 +1,147 @@
+//! Audited native Pi v0.99.0 + managed pi-acp v0.0.36 only. The bridge
+//! explicitly passes PI_ACP_PI_COMMAND when spawning the native RPC process.
+//! Do not authorize unverified global bridges or bare native launchers.
+use super::super::{disk, installation::Active, launch, registry::Record};
+use sakti_runtime_contract::RunErrorCode as E;
+use serde_json::Value;
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+use tokio::process::Command;
+use uuid::Uuid;
+
+pub(super) fn prepare(c: &mut Command) {
+    c.env("PI_SKIP_VERSION_CHECK", "1");
+}
+const WRAPPER: &[u8] = include_bytes!("pi-rpc.sh");
+pub(in super::super) struct Guard {
+    dir: PathBuf,
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // This fresh UUID directory held only our ephemeral empty HOME and RPC metadata.
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+impl Guard {
+    pub(in super::super) fn used(&self) -> bool {
+        let p = self.dir.join("invoked");
+        fs::symlink_metadata(&p).is_ok_and(|m| {
+            m.is_file() && m.len() == b"pi-0.99.0:no-tools:no-extensions".len() as u64
+        }) && fs::read(p).is_ok_and(|s| s == b"pi-0.99.0:no-tools:no-extensions")
+    }
+}
+fn native() -> Option<PathBuf> {
+    launch::trusted("pi").into_iter().find_map(|p| {
+        let entry = p.canonicalize().ok()?;
+        let pkg = entry.parent()?.parent()?.parent()?;
+        if entry != pkg.join("dist/bundle/cli.js") {
+            return None;
+        }
+        let m = disk::read::<Value>(&pkg.join("package.json"), 262144).ok()?;
+        (m["name"] == "@earendil-works/pi-coding-agent"
+            && m["version"] == "0.99.0"
+            && m["bin"]["pi"] == "dist/bundle/cli.js")
+            .then_some(entry)
+    })
+}
+pub(in super::super) fn guard(
+    cmd: &mut Command,
+    root: &Path,
+    cwd: &Path,
+    rec: &Record,
+    exe: &Path,
+) -> Result<Option<Guard>, E> {
+    if rec.key() != "pi" || rec.version != "0.0.36" {
+        return Ok(None);
+    }
+    let base = root.join("harnesses/pi");
+    let Some(a) = disk::read::<Active>(&base.join("active.json"), 16384).ok() else {
+        return Ok(None);
+    };
+    let Some(active) = a.checked(&base, rec) else {
+        return Ok(None);
+    };
+    if active.canonicalize().ok() != exe.canonicalize().ok() {
+        return Ok(None);
+    }
+    let Some(entry) = native() else {
+        return Ok(None);
+    };
+    let Some(node) = launch::trusted("node")
+        .into_iter()
+        .next()
+        .and_then(|n| n.canonicalize().ok())
+    else {
+        return Ok(None);
+    };
+    // Neither native nor ACP should see custom project settings, pre-trust extensions,
+    // or automatic package configuration, including from ancestors of the requested cwd.
+    if cwd.ancestors().any(|a| {
+        [".pi", ".agents"]
+            .iter()
+            .any(|m| fs::symlink_metadata(a.join(m)).is_ok())
+    }) {
+        return Ok(None);
+    }
+    let parent = base.join("private-sessions");
+    disk::directory(&parent).map_err(|_| E::PolicyUnsupported)?;
+    let dir = parent.join(Uuid::new_v4().to_string());
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| E::PolicyUnsupported)?;
+    let g = Guard { dir };
+    let home = g.dir.join("home");
+    disk::directory(&home).map_err(|_| E::PolicyUnsupported)?;
+    let agent = g.dir.join("agent");
+    disk::directory(&agent).map_err(|_| E::PolicyUnsupported)?;
+    let wrapper = g.dir.join("pi-rpc");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&wrapper)
+        .map_err(|_| E::PolicyUnsupported)?;
+    file.write_all(WRAPPER)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| E::PolicyUnsupported)?;
+    drop(file);
+    let Some(node_dir) = node.parent() else {
+        return Ok(None);
+    };
+    let path = std::env::join_paths([node_dir, Path::new("/usr/bin"), Path::new("/bin")])
+        .map_err(|_| E::PolicyUnsupported)?;
+    cmd.env_clear()
+        .env("PATH", path)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("PI_CODING_AGENT_DIR", &agent)
+        .env("PI_ACP_PI_COMMAND", &wrapper)
+        .env("PI_OFFLINE", "1")
+        .env("PI_SKIP_VERSION_CHECK", "1")
+        .env("SAKTI_PI_NODE", node)
+        .env("SAKTI_PI_ENTRY", entry)
+        .env("SAKTI_PI_RECEIPT", g.dir.join("invoked"));
+    // Do not copy credentials, read a keyring, inherit Node preload paths, run auth,
+    // or admit shell-backed credential settings. Only pass provider env values already
+    // available to this Host to the same local provider invocation.
+    for k in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "MISTRAL_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "LANG",
+    ] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    Ok(Some(g))
+}

@@ -43,7 +43,13 @@ pub(super) fn configuration(
     {
         return Err(Fault::TooLarge);
     }
-    if config.options.len() > 32 || config.options.keys().any(String::is_empty) {
+    if config.options.len() > 32
+        || config
+            .options
+            .iter()
+            .any(|(k, v)| k.trim().is_empty() || v.trim().is_empty())
+        || config.model.as_ref().is_some_and(|m| m.trim().is_empty())
+    {
         return Err(Fault::Invalid);
     }
     let agent = catalog

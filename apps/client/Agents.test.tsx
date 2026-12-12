@@ -9,6 +9,14 @@ import create from "../../tests/fixtures/protocol/agent/create-profile.json";
 import pick from "../../tests/fixtures/protocol/agent/explicit-selection.json";
 import update from "../../tests/fixtures/protocol/agent/update-preferences.json";
 
+import { isInstallation, isProbe } from "./src/agents/installation-api";
+import notInstalled from "../../tests/fixtures/protocol/adapters/not-installed.json";
+import installing from "../../tests/fixtures/protocol/adapters/installing.json";
+import failedUpdate from "../../tests/fixtures/protocol/adapters/failed-update.json";
+import authRequired from "../../tests/fixtures/protocol/adapters/auth-required.json";
+import unsupportedPolicy from "../../tests/fixtures/protocol/adapters/policy-unsupported.json";
+import installRequest from "../../tests/fixtures/protocol/adapters/install.json";
+
 const entry = "./src/agents/testing/FixtureApp.tsx";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const root = { platform: "linux" as const, width: 900, height: 1100, reducedMotion: true };
@@ -110,4 +118,88 @@ test("settings replace only explicit defaults and pins; conflicts require a fres
   await app.waitFor("Explicit default: Mistral Vibe · Runtime default model");
   await app.press("Close view"); await app.press("Open picker"); await app.waitFor("Using default: Mistral Vibe · Runtime default model");
   expect(writes(app).length).toBe(4);
+});
+
+async function managePi(app: App, settings = true, previousVersion = false) {
+  await app.press("Use adapter fixtures");
+  if (previousVersion) await app.press("Fixture: managed prior version");
+  await app.press(settings ? "Open settings" : "Open picker");
+  await app.waitFor("Runtime setup"); await app.press("Runtime setup");
+  await choose(app, "Runtime to manage", "Pi");
+  await app.waitFor("Registry version: 0.0.36");
+}
+test("adapter fixtures require explicit nulls, coherent installation states and scoped preflight data", () => {
+  expect(isInstallation(notInstalled) && isInstallation(installing) && isInstallation(failedUpdate)).toBe(true);
+  expect(isProbe(authRequired) && isProbe(unsupportedPolicy)).toBe(true);
+  const { active_version: _old, ...missingActive } = failedUpdate;
+  expect(isInstallation(missingActive)).toBe(false);
+  expect(isInstallation({ ...installing, error_code: "interrupted" })).toBe(false);
+  expect(isInstallation({ ...failedUpdate, error_code: "raw stderr" })).toBe(false);
+  expect(isInstallation({ ...failedUpdate, request_id: "missing" })).toBe(false);
+  expect(isInstallation({ ...notInstalled, state: "installed" })).toBe(false);
+  expect(isProbe({ ...authRequired, status: "ready" })).toBe(false);
+  expect(isProbe({ ...authRequired, protocol_version: 0 })).toBe(false);
+  expect(isProbe({ ...authRequired, sign_in_hint: "first line\nsecret" })).toBe(false);
+  expect(isProbe({ ...unsupportedPolicy, catalog: catalog.agents[0] })).toBe(false);
+  expect(isProbe({ ...unsupportedPolicy, sign_in_hint: undefined })).toBe(false);
+});
+
+test("install is explicit, a lost response replays the reviewed ID, and a failed update keeps the active version", async () => {
+  const app = await open(entry, root); await app.setColorScheme("dark"); await managePi(app, true, true);
+  await app.waitFor("Active managed version: 0.0.35");
+  expect(writes(app)).toEqual([]);
+  await app.press("Lose next response"); await app.press("Install Pi 0.0.36");
+  await app.waitFor("Retry same installation"); await app.press("Retry same installation");
+  await app.waitFor("Installing version 0.0.36…");
+  expect(app.shows("Install Pi 0.0.36")).toBe(false);
+  expect(app.enabled("Check Pi")).toBe(false);
+  const log = writes(app);
+  expect(log.length).toBe(2); expect(log[1]).toEqual(log[0]);
+  expect(log[0].path).toBe("/v1/agents/pi/installation");
+  const request = JSON.parse(log[0].body);
+  expect(uuid.test(request.request_id)).toBe(true);
+  expect({ ...request, request_id: installRequest.request_id }).toEqual(installRequest);
+  await app.press("Fixture: fail update"); await app.waitFor("Installation failed. The download did not match its checksum.");
+  await app.waitFor("Active managed version: 0.0.35");
+  await app.press("Close view"); await app.press("Open settings"); await app.waitFor("Runtime setup"); await app.press("Runtime setup");
+  await choose(app, "Runtime to manage", "Pi"); await app.waitFor("Active managed version: 0.0.35");
+  expect(writes(app)).toEqual(log); expect(app.openedUrls()).toEqual([]);
+});
+
+test("a changed registry pin needs a fresh review and a new deliberate action", async () => {
+  const app = await open(entry, root); await managePi(app); await app.press("Fixture: registry changed");
+  await app.press("Install Pi 0.0.36"); await app.waitFor("The registry version changed. Refresh and review the new version.");
+  expect(app.shows("Install Pi 0.0.36")).toBe(false);
+  await app.press("Refresh installation status"); await app.waitFor("Install Pi 0.0.37");
+  expect(writes(app).length).toBe(1);
+  await app.press("Install Pi 0.0.37"); await app.waitFor("Installing version 0.0.37…");
+  const [first, second] = writes(app).map(w => JSON.parse(w.body));
+  expect(second.expected_version).toBe("0.0.37"); expect(first.request_id === second.request_id).toBe(false);
+});
+
+test("probe shows auth, policy and exact advertised choices; neither probe nor setup selects a runtime or starts login", async () => {
+  const app = await open(entry, root); await app.setColorScheme("light"); await managePi(app, false);
+  await app.press("label:Runtime to manage"); await app.keyboard.press("escape");
+  await app.waitFor("Runtime to manage: Pi"); expect(writes(app)).toEqual([]);
+  await app.press("Check Pi"); await app.waitFor(authRequired.sign_in_hint);
+  await app.press("Fixture: policy unsupported"); await app.press("Check Pi");
+  await app.waitFor("This runtime cannot enforce no-tools mode. Choose a different runtime.");
+  expect(app.texts().includes(authRequired.sign_in_hint)).toBe(false);
+  expect(writes(app).every(w => w.path === "/v1/agents/pi/probe" && w.body === "")).toBe(true);
+  await app.press("Fixture: ready"); await app.press("Check Pi");
+  await app.waitFor("Ready for read-only requests. No model prompt was sent.");
+  await app.press("Close runtime setup"); await app.waitFor("No agent override"); await app.press("Choose agent");
+  await choose(app, "Runtime", "Pi · available"); await app.press("Advanced choices");
+  await choose(app, "Model", "Fixture model"); await choose(app, "Effort", "focused");
+  await app.press("Use selection"); await app.waitFor("Selected: Pi · fixture-model · effort: focused");
+  const log = writes(app); expect(log.length).toBe(4);
+  expect(JSON.parse(log[3].body).selection).toEqual({ configuration: { agent_id: "pi", model: "fixture-model", options: { effort: "focused" } }, profile_id: null });
+  expect(app.openedUrls()).toEqual([]);
+});
+
+test("an uncorrelated accepted response cannot confirm an install; refresh recovers it without posting again", async () => {
+  const app = await open(entry, root); await managePi(app); await app.press("Fixture: unrelated receipt");
+  await app.press("Install Pi 0.0.36"); await app.waitFor("Retry same installation");
+  await app.press("Refresh installation status"); await app.waitFor("Installing version 0.0.36…");
+  expect(app.shows("Retry same installation")).toBe(false); expect(writes(app).length).toBe(1);
 });

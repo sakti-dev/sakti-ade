@@ -1,0 +1,149 @@
+//! One bounded JSON-RPC conversation with no delegated fs, terminal or MCP capabilities.
+use sakti_runtime_contract::RunErrorCode as Code;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, ChildStdout},
+    time::{Duration, timeout},
+};
+
+pub(super) struct Rpc {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    next: u64,
+    pub options: Option<Value>,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+}
+impl Rpc {
+    pub fn new(i: ChildStdin, o: ChildStdout) -> Self {
+        Self {
+            input: i,
+            output: BufReader::new(o),
+            next: 0,
+            options: None,
+            model: None,
+            session_id: None,
+        }
+    }
+    pub async fn send(&mut self, msg: &Value) -> Result<(), Code> {
+        let mut bytes = serde_json::to_vec(msg).map_err(|_| Code::Protocol)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(Code::Protocol);
+        }
+        bytes.push(b'\n');
+        self.input
+            .write_all(&bytes)
+            .await
+            .map_err(|_| Code::Protocol)
+    }
+    pub async fn start(&mut self, method: &str, params: Value) -> Result<u64, Code> {
+        self.next += 1;
+        let id = self.next;
+        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        Ok(id)
+    }
+    pub async fn next(&mut self, id: u64) -> Result<Frame, Code> {
+        let mut buf = Vec::new();
+        loop {
+            let b = self.output.fill_buf().await.map_err(|_| Code::Protocol)?;
+            if b.is_empty() {
+                return Err(Code::Protocol);
+            }
+            let lf = b.iter().position(|x| *x == b'\n');
+            let len = lf.unwrap_or(b.len());
+            if len + buf.len() > 1024 * 1024 {
+                return Err(Code::Protocol);
+            }
+            buf.extend_from_slice(&b[..len]);
+            self.output.consume(len + usize::from(lf.is_some()));
+            if lf.is_some() {
+                break;
+            }
+        }
+        let msg: Value = serde_json::from_slice(&buf).map_err(|_| Code::Protocol)?;
+        if msg["jsonrpc"] != "2.0" {
+            return Err(Code::Protocol);
+        }
+        if let Some(m) = msg.get("method") {
+            let m = m.as_str().ok_or(Code::Protocol)?;
+            if let Some(peer_id) = msg.get("id") {
+                if !peer_id.is_i64()
+                    && !peer_id.is_u64()
+                    && !peer_id
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 128)
+                {
+                    return Err(Code::Protocol);
+                }
+                let resp = if m == "session/request_permission" {
+                    json!({"jsonrpc":"2.0","id":peer_id,"result":{"outcome":{"outcome":"cancelled"}}})
+                } else {
+                    json!({"jsonrpc":"2.0","id":peer_id,"error":{"code":-32601,"message":"Method not supported"}})
+                };
+                self.send(&resp).await?;
+            } else if m == "session/update"
+                && self.session_id.is_some()
+                && msg["params"]["sessionId"].as_str() == self.session_id.as_deref()
+            {
+                let u = &msg["params"]["update"];
+                match u["sessionUpdate"].as_str() {
+                    Some("config_option_update") => self.options = Some(u["configOptions"].clone()),
+                    Some("current_model_update") => {
+                        self.model = u["currentModelId"].as_str().map(str::to_owned)
+                    }
+                    Some("agent_message_chunk") if u["content"]["type"] == "text" => {
+                        return Ok(Frame::Text(
+                            u["content"]["text"]
+                                .as_str()
+                                .ok_or(Code::Protocol)?
+                                .to_owned(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(Frame::Other);
+        }
+        if msg["id"].as_u64() != Some(id) {
+            return Err(Code::Protocol);
+        }
+        match (msg.get("result"), msg.get("error")) {
+            (Some(v), None) if v.is_object() => Ok(Frame::Result(v.clone())),
+            (None, Some(e)) if e["code"].as_i64() == Some(-32000) => Err(Code::AuthRequired),
+            _ => Err(Code::Protocol),
+        }
+    }
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, Code> {
+        let id = self.start(method, params).await?;
+        loop {
+            if let Frame::Result(v) = self.next(id).await? {
+                return Ok(v);
+            }
+        }
+    }
+    pub async fn initialize(&mut self) -> Result<Value, Code> {
+        let v=self.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"sakti-host","version":env!("CARGO_PKG_VERSION")}})).await?;
+        if v["protocolVersion"].as_u64() != Some(1) {
+            return Err(Code::Protocol);
+        }
+        Ok(v)
+    }
+    pub async fn cancel(&mut self) {
+        if let Some(id) = self.session_id.clone() {
+            let _ = timeout(
+                Duration::from_millis(100),
+                self.send(
+                    &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}),
+                ),
+            )
+            .await;
+        }
+    }
+}
+pub(super) enum Frame {
+    Other,
+    Text(String),
+    Result(Value),
+}

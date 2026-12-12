@@ -2,7 +2,12 @@
 #[path = "../src/agents/mod.rs"]
 mod agents;
 
-use std::{fs, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    fs,
+    net::SocketAddr,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::PathBuf,
+};
 
 use rusqlite::Connection;
 use sakti_protocol::{AgentAvailability, AgentSelection};
@@ -76,7 +81,20 @@ impl Host {
     fn executable(&self, name: &str) {
         let path = self.0.join(name);
         fs::write(&path, "#!/bin/sh\nexit 99\n").unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // Seed a controlled preflight observation; an executable bit alone is never proof.
+        let (key, display, availability) = match name {
+            "vibe-acp" => (VIBE, "Mistral Vibe", "available"),
+            "codex" => ("codex", "Codex", "unsupported"),
+            _ => return,
+        };
+        let m = fs::metadata(&path).unwrap();
+        let dir = self.0.join("harnesses").join(key);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("probe.json"), json!({
+            "executable":path,"fingerprint":[m.dev(),m.ino(),m.ctime(),m.ctime_nsec()],
+            "descriptor":{"agent_id":key,"name":display,"availability":availability,"models":[],"options":[]}
+        }).to_string()).unwrap();
     }
 
     fn service(&self) -> agents::Agents {
@@ -173,10 +191,10 @@ async fn truthful_default_only_discovery_and_execution_gate() {
     host.executable("vibe-acp");
     let server = Server::start(service.clone()).await;
     assert_eq!(
-        server.check("GET", CATALOG, None, 200).await,
+        server.check("GET", CATALOG, None, 200).await["agents"][2],
         fixture(include_str!(
             "../../../tests/fixtures/protocol/agent/catalog.json"
-        ))
+        ))["agents"][0]
     );
     assert_eq!(
         service.validate(selection.clone(), true).await.unwrap(),
@@ -193,12 +211,15 @@ async fn truthful_default_only_discovery_and_execution_gate() {
             .iter()
             .map(|a| a.agent_id.as_str())
             .collect::<Vec<_>>(),
-        ["claude-code", "codex", VIBE]
+        ["antigravity", "codex", VIBE, "pi"]
     );
-    assert!(
-        catalog.agents[..2]
-            .iter()
-            .all(|a| a.availability == AgentAvailability::Unsupported)
+    assert_eq!(
+        catalog.agents[0].availability,
+        AgentAvailability::Unavailable
+    );
+    assert_eq!(
+        catalog.agents[1].availability,
+        AgentAvailability::Unsupported
     );
     for (key, value) in [
         ("model", json!("invented")),

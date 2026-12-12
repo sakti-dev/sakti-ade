@@ -1,0 +1,434 @@
+use super::{
+    acp::{Frame, Rpc},
+    launch,
+    process::Tree,
+    providers,
+    registry::Record,
+};
+use sakti_protocol::{
+    AgentAvailability, AgentConfiguration, AgentDescriptor, AgentModel, AgentOption,
+};
+use sakti_runtime_contract::{
+    DispatchState as D, RunCompletion, RunErrorCode as E, RunEvent, RunFailure, RunPurpose,
+    RunRequest,
+};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
+
+pub(super) async fn stopped(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+pub(super) fn fail(code: E, sent: bool) -> RunFailure {
+    RunFailure {
+        code,
+        dispatch: if sent {
+            D::Dispatched
+        } else {
+            D::NotDispatched
+        },
+    }
+}
+pub(super) fn text_input(r: &RunRequest, root: &Path) -> Result<Value, E> {
+    if r.data_dir != root
+        || !r.cwd.is_absolute()
+        || !r.cwd.is_dir()
+        || !r.cwd.canonicalize().is_ok_and(|p| {
+            p.starts_with(root)
+                && p != root
+                && !p.components().any(|c| c.as_os_str() == "worktrees")
+        })
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    let id = uuid::Uuid::parse_str(&r.attempt_id)
+        .ok()
+        .filter(|id| id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122);
+    let c = &r.selection.configuration;
+    if id.is_none()
+        || r.attempt_id.len() != 36
+        || c.agent_id.len() > 64
+        || c.options.len() > 32
+        || c.model
+            .as_ref()
+            .is_some_and(|v| v.trim().is_empty() || v.len() > 256)
+        || c.options.iter().any(|(k, v)| {
+            k.trim().is_empty() || v.trim().is_empty() || k.len() > 64 || v.len() > 256
+        })
+        || r.selection.profile_id.as_ref().is_some_and(|s| {
+            s.len() != 36
+                || !uuid::Uuid::parse_str(s).is_ok_and(|id| {
+                    id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
+                })
+        })
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    let lim = if matches!(
+        r.purpose,
+        RunPurpose::Proposal | RunPurpose::SpecificationDraft
+    ) {
+        32768
+    } else {
+        8192
+    };
+    if r.instructions.len() > 128 * 1024
+        || r.prompt.is_empty()
+        || r.prompt.len() > lim
+        || r.history.len() > 32768
+        || r.history
+            .iter()
+            .try_fold(0usize, |n, t| {
+                n.checked_add(t.user.len())?.checked_add(t.assistant.len())
+            })
+            .is_none_or(|n| n > 65536)
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    let history = r
+        .history
+        .iter()
+        .map(|t| json!({"user":t.user,"assistant":t.assistant}))
+        .collect::<Vec<_>>();
+    // Prefix literal user input so leading slash commands cannot enter a provider's command UI.
+    let payload = json!([{"type":"text","text":r.instructions},{"type":"text","text":format!("Completed Host exchanges (JSON): {}",json!(history))},
+        {"type":"text","text":format!("Current user message (JSON string): {}",json!(r.prompt))}]);
+    if serde_json::to_vec(&payload).map_err(|_| E::Protocol)?.len()
+        + serde_json::to_vec(&r.selection)
+            .map_err(|_| E::Protocol)?
+            .len()
+        + r.attempt_id.len()
+        + r.cwd.as_os_str().len()
+        + 512
+        > 256 * 1024
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    Ok(payload)
+}
+fn short(s: &Value, limit: usize) -> Option<&str> {
+    s.as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control))
+}
+fn options(v: &Value) -> Result<Vec<&Value>, E> {
+    if v.is_null() {
+        return Ok(vec![]);
+    }
+    let opts = v.as_array().filter(|a| a.len() <= 128).ok_or(E::Protocol)?;
+    Ok(opts.iter().collect())
+}
+fn values(opt: &Value) -> Result<Vec<String>, E> {
+    let vals = opt["options"]
+        .as_array()
+        .filter(|a| a.len() <= 128)
+        .ok_or(E::Protocol)?;
+    let mut out = Vec::new();
+    for item in vals {
+        let items = if let Some(g) = item.get("options") {
+            g.as_array().ok_or(E::Protocol)?.as_slice()
+        } else {
+            std::slice::from_ref(item)
+        };
+        if out.len() + items.len() > 128 {
+            return Err(E::Protocol);
+        }
+        for it in items {
+            let val = short(&it["value"], 256).ok_or(E::Protocol)?.to_owned();
+            if out.contains(&val) {
+                return Err(E::Protocol);
+            }
+            out.push(val);
+        }
+    }
+    Ok(out)
+}
+fn model_opt(v: &Value) -> bool {
+    v["category"] == "model" || v["id"] == "model"
+}
+fn allowed_option(id: &str) -> bool {
+    matches!(
+        id,
+        "thinking"
+            | "reasoning"
+            | "reasoning_effort"
+            | "reasoning-effort"
+            | "thought_level"
+            | "thought-level"
+            | "thinking_level"
+            | "thinkingLevel"
+    )
+}
+fn descriptor(rec: &Record, new: &Value, opts: &Value) -> Result<AgentDescriptor, E> {
+    let mut models = Vec::new();
+    let mut fields = Vec::new();
+    for opt in options(opts)? {
+        if opt["type"] != "select" {
+            continue;
+        }
+        let id = short(&opt["id"], 64).ok_or(E::Protocol)?;
+        if model_opt(opt) {
+            if !models.is_empty() {
+                return Err(E::Protocol);
+            }
+            models = values(opt)?
+                .into_iter()
+                .map(|v| AgentModel {
+                    model_id: v.clone(),
+                    name: v,
+                })
+                .collect();
+        } else if allowed_option(id) {
+            let choices = values(opt)?;
+            if choices.is_empty() || fields.iter().any(|v: &AgentOption| v.option_id == id) {
+                return Err(E::Protocol);
+            }
+            fields.push(AgentOption {
+                option_id: id.to_owned(),
+                name: short(&opt["name"], 256).unwrap_or(id).into(),
+                values: choices,
+            });
+        }
+    }
+    if models.is_empty()
+        && let Some(old) = new["models"]["availableModels"].as_array()
+    {
+        if old.len() > 128 {
+            return Err(E::Protocol);
+        }
+        for m in old {
+            let id = short(&m["modelId"], 256).ok_or(E::Protocol)?;
+            if models.iter().any(|m| m.model_id == id) {
+                return Err(E::Protocol);
+            }
+            models.push(AgentModel {
+                model_id: id.into(),
+                name: short(&m["name"], 256).unwrap_or(id).into(),
+            });
+        }
+    }
+    Ok(AgentDescriptor {
+        agent_id: rec.key().into(),
+        name: rec.name.clone(),
+        availability: AgentAvailability::Available,
+        models,
+        options: fields,
+    })
+}
+async fn apply(
+    rpc: &mut Rpc,
+    new: &Value,
+    id: &str,
+    c: &AgentConfiguration,
+    d: &AgentDescriptor,
+) -> Result<(), E> {
+    let mut desired = Vec::new();
+    if let Some(m) = &c.model {
+        if !d.models.iter().any(|a| &a.model_id == m) {
+            return Err(E::UnsupportedConfiguration);
+        }
+        let opts = rpc.options.as_ref().unwrap_or(&Value::Null);
+        if let Some(opt) = options(opts)?.into_iter().find(|o| model_opt(o)) {
+            desired.push((
+                short(&opt["id"], 64).ok_or(E::Protocol)?.to_owned(),
+                m.clone(),
+            ));
+        } else if new["models"]["currentModelId"].as_str() != Some(m.as_str()) {
+            rpc.model = None;
+            let result = rpc
+                .call("session/set_model", json!({"sessionId":id,"modelId":m}))
+                .await
+                .map_err(|_| E::UnsupportedConfiguration)?;
+            if result["currentModelId"].as_str() != Some(m.as_str())
+                && rpc.model.as_ref() != Some(m)
+            {
+                return Err(E::UnsupportedConfiguration);
+            }
+        }
+    }
+    for (k, v) in &c.options {
+        if !d
+            .options
+            .iter()
+            .any(|o| &o.option_id == k && o.values.contains(v))
+        {
+            return Err(E::UnsupportedConfiguration);
+        }
+        desired.push((k.clone(), v.clone()));
+    }
+    for (key, val) in &desired {
+        let current = |rpc: &Rpc| {
+            rpc.options
+                .as_ref()
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find(|o| o["id"].as_str() == Some(key.as_str())))
+                .is_some_and(|o| o["currentValue"].as_str() == Some(val.as_str()))
+        };
+        if !current(rpc) {
+            let result = rpc
+                .call(
+                    "session/set_config_option",
+                    json!({"sessionId":id,"configId":key,"value":val}),
+                )
+                .await
+                .map_err(|_| E::UnsupportedConfiguration)?;
+            if let Some(o) = result.get("configOptions") {
+                rpc.options = Some(o.clone());
+            }
+            if !current(rpc) {
+                return Err(E::UnsupportedConfiguration);
+            }
+        }
+    }
+    if desired.iter().any(|(k, v)| {
+        !rpc.options
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|o| o["id"] == k.as_str() && o["currentValue"] == v.as_str())
+            })
+    }) {
+        return Err(E::UnsupportedConfiguration);
+    }
+    Ok(())
+}
+pub(super) struct Ready {
+    pub descriptor: AgentDescriptor,
+    pub completion: Option<RunCompletion>,
+}
+pub(super) struct Input<'a> {
+    pub config: &'a AgentConfiguration,
+    pub prompt: Value,
+    pub tx: &'a mpsc::Sender<RunEvent>,
+}
+pub(super) async fn exchange(
+    root: &Path,
+    cwd: &Path,
+    rec: &Record,
+    path: &Path,
+    input: Option<&Input<'_>>,
+    stop: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Ready, RunFailure> {
+    let pre = |e| fail(e, false);
+    if *stop.borrow() || *shutdown.borrow() {
+        return Err(pre(E::Cancelled));
+    }
+    let mut command = launch::command(root, cwd, rec, path).map_err(pre)?;
+    let pi_guard = providers::pi::guard(&mut command, root, cwd, rec, path).map_err(pre)?;
+    let mut tree = Tree::spawn(command).map_err(pre)?;
+    let mut rpc = Rpc::new(
+        tree.child.stdin.take().expect("piped stdin"),
+        tree.child.stdout.take().expect("piped stdout"),
+    );
+    let sent = AtomicBool::new(false);
+    let task = async {
+        let (session, d) = timeout(Duration::from_secs(15), async {
+            let init = rpc.initialize().await?;
+            let version = init["agentInfo"]["version"].as_str();
+            if version != Some(rec.version.as_str()) {
+                return Err(E::Protocol);
+            }
+            if pi_guard.is_none() && !providers::enforces_no_tools(rec.key(), version, path) {
+                // Vibe v3.2.1 has a credential-free ACP _auth/status extension.
+                // Do not open a Pi session just to discover auth: that can load hooks.
+                if rec.key() == "mistral-vibe"
+                    && let Ok(v) = rpc.call("_auth/status", json!({})).await
+                    && v["authenticated"].as_bool() == Some(false)
+                {
+                    return Err(E::AuthRequired);
+                }
+                return Err(E::PolicyUnsupported);
+            }
+            let new = rpc
+                .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+                .await?;
+            let id = short(&new["sessionId"], 256).ok_or(E::Protocol)?.to_owned();
+            rpc.session_id = Some(id.clone());
+            rpc.options = new.get("configOptions").cloned();
+            if pi_guard.as_ref().is_some_and(|g| !g.used()) {
+                return Err(E::PolicyUnsupported);
+            }
+            let d = descriptor(rec, &new, &new["configOptions"])?;
+            if let Some(i) = input {
+                apply(&mut rpc, &new, &id, i.config, &d).await?;
+            }
+            Ok::<_, E>((id, d))
+        })
+        .await
+        .map_err(|_| E::Timeout)??;
+        let Some(input) = input else {
+            return Ok(Ready {
+                descriptor: d,
+                completion: None,
+            });
+        };
+        // Set BEFORE the first prompt byte can reach the process.
+        sent.store(true, Ordering::Release);
+        let id = rpc
+            .start(
+                "session/prompt",
+                json!({"sessionId":session,"prompt":input.prompt}),
+            )
+            .await?;
+        let mut total = 0;
+        let mut nonblank = false;
+        loop {
+            match timeout(Duration::from_secs(45), rpc.next(id))
+                .await
+                .map_err(|_| E::Timeout)??
+            {
+                Frame::Text(t) => {
+                    total += t.len();
+                    if total > 32768 {
+                        return Err(E::ReplyTooLarge);
+                    }
+                    nonblank |= !t.trim().is_empty();
+                    if !t.is_empty() {
+                        input
+                            .tx
+                            .send(RunEvent::TextDelta(t))
+                            .await
+                            .map_err(|_| E::Protocol)?;
+                    }
+                }
+                Frame::Result(v) => {
+                    if !nonblank || v["stopReason"] != "end_turn" {
+                        return Err(E::Protocol);
+                    }
+                    break;
+                }
+                Frame::Other => {}
+            }
+        }
+        Ok(Ready {
+            descriptor: d,
+            completion: Some(RunCompletion {
+                provider_session_id: Some(session),
+            }),
+        })
+    };
+    let result = tokio::select! {biased; _=stopped(stop)=>Err(E::Cancelled),_=stopped(shutdown)=>Err(E::Cancelled),
+    r=timeout(Duration::from_secs(180),task)=>r.unwrap_or(Err(E::Timeout))};
+    if matches!(result, Err(E::Cancelled) | Err(E::Timeout)) {
+        rpc.cancel().await;
+    }
+    drop(rpc);
+    let was_sent = sent.load(Ordering::Acquire);
+    tree.reap().await.map_err(|e| fail(e, was_sent))?;
+    result.map_err(|e| fail(e, was_sent))
+}

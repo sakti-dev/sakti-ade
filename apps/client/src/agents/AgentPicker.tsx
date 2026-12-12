@@ -1,5 +1,7 @@
-import { cleanup, signal, Text, View, type JSX } from "nsh";
+import { cleanup, Scroll, signal, Text, View, type JSX } from "nsh";
 import { ActionButton } from "../ui/plan-controls";
+import { RuntimeManager } from "./RuntimeManager";
+import type { AgentProbe } from "./installation-api";
 import { ChoiceField, ProfileNameField } from "./controls";
 import {
   AgentError, createProfile, issue, loadAgents, profileName, ranked, recordPick, savePreferences,
@@ -11,7 +13,7 @@ export function AgentPicker(props: AgentPickerProps): JSX.Element {
   return <AgentEditor settings={false} value={props.value} onChange={v => props.onChange(v)} />;
 }
 export function AgentsSettings(): JSX.Element {
-  return <AgentEditor settings={true} value={null} onChange={() => {}} />;
+  return <Scroll class="flex-1"><View class="p-4"><AgentEditor settings={true} value={null} onChange={() => {}} /></View></Scroll>;
 }
 
 function describe(s: AgentSelection | null, data: AgentData | null) {
@@ -54,6 +56,18 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
   const available = () => choices().filter(a => a.availability === "available");
   const pinned = () => data()?.preferences.agents.filter(p => p.pinned).map(p => p.agent_id) ?? [];
   function writePrefs(p: AgentPreferences) { const d = data(); if (d) data.set({ ...d, preferences: p }); }
+  // A probe updates capability evidence only, never a draft, profile, favorite or default.
+  function applyProbe(p: AgentProbe) {
+    const d = data();
+    if (!d) return;
+    const agents = d.catalog.agents.map((a): AgentDescriptor => {
+      if (a.agent_id !== p.agent_id) return a;
+      const advertised = p.catalog ?? (p.status === "ready" ? { ...a, models: [], options: [] } : a);
+      return { ...advertised, availability: p.status === "ready" ? "available" :
+        p.status === "policy_unsupported" || p.status === "incompatible" ? "unsupported" : "unavailable" };
+    });
+    data.set({ ...d, catalog: { agents } });
+  }
   function problem(requireAvailable: boolean) {
     const d = data(), s = picked();
     return d && s ? issue(d, s, requireAvailable) : null;
@@ -211,6 +225,10 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
             <ActionButton label={props.settings ? "Save default" : "Use selection"} disabled={locked() || !dirty() || !!problem(!props.settings)} onPress={apply} />
             <ActionButton label="Cancel" disabled={locked()} onPress={() => editing.set(false)} />
           </View>
+        </If>
+        <If when={choices().length > 0}>
+          <RuntimeManager agents={choices()} disabled={locked()} onProbe={applyProbe}
+            initialAgent={(editing() ? picked() : current())?.configuration.agent_id ?? null} />
         </If>
         <If when={props.settings && !editing() && choices().length > 0}>
           <ChoiceField label="Change pin" value={null} disabled={locked()}
