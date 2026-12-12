@@ -1034,6 +1034,7 @@ dependencies = [
  "libc",
  "reqwest",
  "rusqlite",
+ "sakti-mission-diff",
  "sakti-protocol",
  "sakti-runtime-contract",
  "sakti-scheduler",
@@ -1047,6 +1048,13 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "sakti-mission-diff"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

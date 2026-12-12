@@ -3,6 +3,7 @@ mod builds;
 mod config;
 mod harnesses;
 mod http;
+mod mission_diffs;
 mod missions;
 mod plan;
 mod projects;
@@ -49,8 +50,15 @@ async fn run() -> Result<(), String> {
 
     let data_dir = config::data_dir()?;
     let host = plan::PlanHost::start(data_dir.clone()).await?;
+    let data_dir = match data_dir.canonicalize() {
+        Ok(root) => root,
+        Err(_) => {
+            host.shutdown().await?;
+            return Err("Invalid Host data root".into());
+        }
+    };
     let services = match services::Services::start(
-        data_dir,
+        data_dir.clone(),
         host.plan.clone(),
         host.harnesses.clone(),
         host.stop.subscribe(),
@@ -71,7 +79,8 @@ async fn run() -> Result<(), String> {
         .merge(missions::router(services.missions.clone()))
         .merge(specify::router(services.specify.clone()))
         .merge(builds::router((*services.builds).clone()))
-        .merge(work_slices::router(services.slices.clone()));
+        .merge(work_slices::router(services.slices.clone()))
+        .merge(mission_diffs::router(data_dir));
     tracing::info!(event = "host_started", address = %bound_address, "Host listening");
     let runtime = host.harnesses.clone();
     let served = axum::serve(listener, router)

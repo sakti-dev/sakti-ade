@@ -9,6 +9,7 @@ publish.workspace = true
 sakti-protocol.workspace = true
 sakti-runtime-contract.workspace = true
 sakti-scheduler = { path = "../../crates/scheduler" }
+sakti-mission-diff = { path = "../../crates/mission-diff" }
 axum.workspace = true
 tokio.workspace = true
 tracing.workspace = true

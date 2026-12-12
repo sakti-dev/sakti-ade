@@ -99,13 +99,13 @@ async fn default_and_adapter_readiness_wrong_version_and_post_dispatch_failure_n
 }
 
 #[tokio::test]
-async fn upgrade_and_locking_populated_v4_to_v8_restarts_without_replay() {
+async fn upgrade_and_locking_populated_v4_to_v9_restarts_without_replay() {
     let case = Case::new();
     let mission = case.schema4();
     assert_eq!(case.version(), 4);
     for _ in 0..2 {
         let host = case.start().await;
-        assert_eq!(case.version(), 8);
+        assert_eq!(case.version(), 9);
         case.rejects("Could not exclusively lock Host data directory")
             .await;
         let snapshot = host.get("/v1/plan").await;
@@ -131,12 +131,48 @@ async fn upgrade_and_locking_populated_v4_to_v8_restarts_without_replay() {
 }
 
 #[tokio::test]
+async fn upgrade_and_locking_populated_v8_adds_diff_tables() {
+    let case = Case::new();
+    let mission = case.schema4();
+    {
+        let mut db = rusqlite::Connection::open(case.database()).unwrap();
+        let tx = db.transaction().unwrap();
+        for sql in [
+            include_str!("../../../contracts/delivery-gate.sql"),
+            include_str!("../src/specify/schema.sql"),
+            include_str!("../src/builds/schema.sql"),
+            include_str!("../src/work_slices/schema.sql"),
+        ] {
+            tx.execute_batch(sql).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 8).unwrap();
+        tx.commit().unwrap();
+    }
+
+    let host = case.start().await;
+    assert_eq!(case.version(), 9);
+    assert_eq!(host.get(MISSION).await, mission);
+    let db = rusqlite::Connection::open(case.database()).unwrap();
+    for table in ["mission_diff_incidents", "mission_diff_pending_wakes"] {
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(exists, "missing migrated table {table}");
+    }
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn upgrade_and_locking_unknown_schema_is_byte_for_byte_unchanged() {
     let case = Case::new();
     case.schema4();
     rusqlite::Connection::open(case.database())
         .unwrap()
-        .pragma_update(None, "user_version", 9)
+        .pragma_update(None, "user_version", 10)
         .unwrap();
     let original = fs::read(case.database()).unwrap();
     case.rejects("Could not initialize Plan store").await;
@@ -545,6 +581,15 @@ async fn two_project_build_recovery_conflict_single_authorization_pinned_retry_a
             member["branch"].as_str().unwrap()
         );
         assert_eq!(git(worktree, &["status", "--porcelain"]), "");
+        let project_id = pin["project_id"].as_str().unwrap();
+        let diff = host
+            .get(&format!("{MISSION}/projects/{project_id}/diff"))
+            .await;
+        assert_eq!(diff["base_commit"], pin["base_commit"]);
+        assert_eq!(diff["head_commit"], pin["base_commit"]);
+        for section in ["integrated", "staged", "unstaged", "untracked"] {
+            assert_eq!(diff[section], json!({"entries": [], "incomplete": false}));
+        }
         let context = worktree
             .join(".agents/missions")
             .join(mission["mission_id"].as_str().unwrap());

@@ -170,7 +170,7 @@ fn migrate(root: &Path) -> Result<(), String> {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(2..=8).contains(&version) {
+        if !(2..=9).contains(&version) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version < 3 {
@@ -186,6 +186,7 @@ fn migrate(root: &Path) -> Result<(), String> {
             (6, include_str!("specify/schema.sql")),
             (7, include_str!("builds/schema.sql")),
             (8, include_str!("work_slices/schema.sql")),
+            (9, include_str!("mission_diffs/schema.sql")),
         ] {
             if version < next {
                 tx.execute_batch(sql)?;
