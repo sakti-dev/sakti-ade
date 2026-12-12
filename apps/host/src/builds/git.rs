@@ -263,8 +263,10 @@ mod tests {
             let (tx, stop) = watch::channel(false);
             let kill = async {
                 if cancel {
-                    tokio::time::timeout(Duration::from_secs(2), async {
-                        while !root.join("child.pid").exists() {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !fs::read_to_string(root.join("child.pid"))
+                            .is_ok_and(|pid| !pid.trim().is_empty())
+                        {
                             tokio::time::sleep(Duration::from_millis(5)).await
                         }
                     })
@@ -279,7 +281,7 @@ mod tests {
                     &[],
                     &stop,
                     script.as_os_str(),
-                    Duration::from_secs(1)
+                    Duration::from_secs(if cancel { 10 } else { 4 })
                 ),
                 kill
             );

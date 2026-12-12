@@ -17,7 +17,7 @@ use std::{
 use sakti_protocol::{
     BuildConflict, BuildPreparation, Mission, SpecificationConflict, SpecificationRevision,
 };
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, watch};
 
 pub(crate) use http::router;
 pub(crate) type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
@@ -37,7 +37,7 @@ pub(crate) struct Ports {
 pub(crate) struct Builds {
     pub(crate) data: Arc<PathBuf>,
     pub(crate) ports: Ports,
-    pub(crate) audited: Arc<Notify>,
+    pub(crate) audited: watch::Sender<bool>,
     wake: Arc<Notify>,
     worker: Arc<Mutex<()>>,
     #[cfg(test)]
@@ -99,7 +99,7 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Builds, String> {
     Ok(Builds {
         data: Arc::new(data),
         ports,
-        audited: Arc::new(Notify::new()),
+        audited: watch::Sender::new(false),
         wake: Arc::new(Notify::new()),
         worker: Arc::new(Mutex::new(())),
         #[cfg(test)]

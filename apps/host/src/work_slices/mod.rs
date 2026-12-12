@@ -99,15 +99,7 @@ impl WorkSlices {
         }
     }
 
-    pub(crate) async fn run_pending(
-        self,
-        audited: Arc<tokio::sync::Notify>,
-        stop: git::Stop,
-    ) -> Result<(), String> {
-        tokio::select! {
-            () = git::stopped(stop.clone()) => return Ok(()),
-            () = audited.notified() => {},
-        }
+    pub(crate) async fn run_pending(self, stop: git::Stop) -> Result<(), String> {
         let scheduler = Scheduler {
             store: self.store.clone(),
             ports: self.ports.clone(),

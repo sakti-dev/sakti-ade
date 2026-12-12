@@ -372,7 +372,6 @@ fn extend(c: &Connection, build: &str, graph: &mut Graph) -> Result<()> {
 }
 
 impl Published {
-    #[allow(dead_code, reason = "Used by the Worker service")]
     pub(crate) fn slice(&self) -> crate::lifecycle_contract::SliceDeclaration {
         crate::lifecycle_contract::SliceDeclaration {
             id: self.declaration.id.clone(),

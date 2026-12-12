@@ -99,13 +99,13 @@ async fn default_and_adapter_readiness_wrong_version_and_post_dispatch_failure_n
 }
 
 #[tokio::test]
-async fn upgrade_and_locking_populated_v4_to_v9_restarts_without_replay() {
+async fn upgrade_and_locking_populated_v4_to_v10_restarts_without_replay() {
     let case = Case::new();
     let mission = case.schema4();
     assert_eq!(case.version(), 4);
     for _ in 0..2 {
         let host = case.start().await;
-        assert_eq!(case.version(), 9);
+        assert_eq!(case.version(), 10);
         case.rejects("Could not exclusively lock Host data directory")
             .await;
         let snapshot = host.get("/v1/plan").await;
@@ -150,7 +150,7 @@ async fn upgrade_and_locking_populated_v8_adds_diff_tables() {
     }
 
     let host = case.start().await;
-    assert_eq!(case.version(), 9);
+    assert_eq!(case.version(), 10);
     assert_eq!(host.get(MISSION).await, mission);
     let db = rusqlite::Connection::open(case.database()).unwrap();
     for table in ["mission_diff_incidents", "mission_diff_pending_wakes"] {
@@ -172,7 +172,7 @@ async fn upgrade_and_locking_unknown_schema_is_byte_for_byte_unchanged() {
     case.schema4();
     rusqlite::Connection::open(case.database())
         .unwrap()
-        .pragma_update(None, "user_version", 10)
+        .pragma_update(None, "user_version", 11)
         .unwrap();
     let original = fs::read(case.database()).unwrap();
     case.rejects("Could not initialize Plan store").await;

@@ -113,7 +113,7 @@ impl Host {
             "Host startup",
         )
         .await;
-        assert_eq!(c.version(), 9);
+        assert_eq!(c.version(), 10);
         host
     }
 
@@ -250,6 +250,131 @@ fn worker(c: &Case, slice: &Value) -> std::path::PathBuf {
         .unwrap()
         .join("workers")
         .join(slice["attempt"]["attempt_id"].as_str().unwrap())
+}
+
+#[tokio::test]
+async fn resume_all_releases_a_review_parked_before_its_first_queue() {
+    let c = case(&json!({"slices":[
+        {"id":"api","project_id":API,"title":"API","objective":"Inspect the result","depends_on":[]}
+    ]}).to_string());
+    let host = Host::start(&c).await;
+    host.build().await;
+    let graph = host
+        .poll(|snapshot| snapshot["slices"][0]["state"] == "prepared")
+        .await;
+    let key = graph["slices"][0]["attempt"]["attempt_id"]
+        .as_str()
+        .unwrap();
+    host.exit(false).await;
+    // Seed the committed boundary after the last integration but before its review is queued.
+    {
+        let mut db = rusqlite::Connection::open(c.database()).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT OR IGNORE INTO lifecycle_worker_attempts(
+                 attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
+                 state,version,permission_mode)
+             SELECT attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
+                 'completed',1,'full_access' FROM slice_attempts WHERE attempt_id=?",
+            [key],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE lifecycle_worker_attempts SET state='completed',error_code=NULL WHERE attempt_id=?",
+            [key],
+        ).unwrap();
+        tx.execute(
+            "INSERT OR IGNORE INTO lifecycle_current_workers
+             SELECT build_id,slice_id,project_id,attempt_id FROM lifecycle_worker_attempts WHERE attempt_id=?",
+            [key],
+        ).unwrap();
+        tx.execute(
+            "INSERT INTO lifecycle_completed_attempts
+             SELECT attempt_id,base_commit FROM lifecycle_worker_attempts WHERE attempt_id=?",
+            [key],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO lifecycle_integrations
+             SELECT build_id,slice_id,project_id,attempt_id,base_commit,base_commit
+             FROM lifecycle_worker_attempts WHERE attempt_id=?",
+            [key],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    fs::write(
+        c.0.join("answer"),
+        r#"{"verdict":"passed","summary":"The result is consistent."}"#,
+    )
+    .unwrap();
+    let host = Host::start(&c).await;
+    assert_eq!(host.get("lifecycle").await["resume_required"], true);
+    assert_eq!(host.get("verify").await["state"], "waiting");
+    assert_eq!(c.prompts().len(), 1);
+    let request = json!({"request_id":id()});
+    let route = format!("{MISSION}/resume-all");
+    assert_eq!(
+        host.request(Method::POST, &route, request.clone(), 202)
+            .await,
+        request
+    );
+    assert_eq!(
+        host.request(Method::POST, &route, request.clone(), 200)
+            .await,
+        request
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let review = host.get("verify").await;
+        if review["state"] == "passed" {
+            assert_eq!(review["review"]["projects"].as_array().unwrap().len(), 2);
+            break;
+        }
+        assert_ne!(review["state"], "failed", "{review}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "review: {review}; lifecycle: {}",
+            host.get("lifecycle").await,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let lifecycle = host.get("lifecycle").await;
+    assert_eq!(lifecycle["phase"], "in_review");
+    assert_eq!(lifecycle["resume_required"], false);
+    assert_eq!(c.prompts().len(), 2);
+    assert_eq!(host.get("merge").await["state"], "awaiting_approval");
+    for project in ["API", "Desktop"] {
+        let repo = c.0.join(project);
+        fs::write(repo.join("source.txt"), project).unwrap();
+        fs::remove_file(repo.join("notes.txt")).unwrap();
+    }
+    let merge = json!({"request_id":id(),"review_id":lifecycle["review_id"]});
+    let route = format!("{MISSION}/merge");
+    host.request(Method::POST, &route, merge, 202).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let result = host.get("merge").await;
+        if result["state"] == "done" {
+            assert!(
+                result["projects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p["state"] == "merged")
+            );
+            break;
+        }
+        assert_ne!(result["state"], "needs_attention", "{result}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "merge: {result}; lifecycle: {}",
+            host.get("lifecycle").await,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(host.get("lifecycle").await["phase"], "done");
+    host.exit(false).await;
 }
 
 #[tokio::test]

@@ -11,15 +11,17 @@ use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentSelection, LeaderAttempt, LeaderAttemptStatus,
     Mission, PlanTurn, PlanTurnErrorCode, PlanTurnStatus, ProposalInput,
 };
-use sakti_runtime_contract::RunPurpose;
+use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure, RunPurpose};
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
     agents, builds,
     harnesses::Harnesses,
+    mission_lifecycle::Lifecycle,
+    mission_merge, mission_verify,
     missions::{self, Missions, Ports},
     plan::Plan,
-    projects, specify, work_slices,
+    projects, specify, work_slices, worker_execution, worker_integration,
 };
 
 pub(crate) struct Services {
@@ -28,8 +30,13 @@ pub(crate) struct Services {
     pub(crate) specify: specify::Specify,
     pub(crate) builds: Arc<builds::Builds>,
     pub(crate) slices: work_slices::WorkSlices,
+    pub(crate) lifecycle: Lifecycle,
+    pub(crate) workers: worker_execution::Service,
+    pub(crate) integration: worker_integration::Service,
+    pub(crate) verify: mission_verify::Service,
+    pub(crate) merge: mission_merge::Service,
     preparation: JoinHandle<()>,
-    dispatchers: [JoinHandle<Result<(), String>>; 4],
+    dispatchers: [JoinHandle<Result<(), String>>; 8],
 }
 
 impl Services {
@@ -50,7 +57,7 @@ impl Services {
             root.clone(),
             plan.clone(),
             agents.clone(),
-            runtime,
+            runtime.clone(),
             stop.clone(),
         );
         let data = root.clone();
@@ -81,6 +88,32 @@ impl Services {
         })
         .await
         .map_err(|_| "Delivery startup failed")??;
+        let data = root.clone();
+        let run = plan.harness.run.clone();
+        let repair = merge_repair(plan.clone());
+        let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
+            let workers =
+                worker_execution::open(data.clone(), worker_execution::managed_port(runtime))?;
+            let integration = worker_integration::open(
+                data.clone(),
+                worker_integration::production(data.clone(), run.clone()),
+            )?;
+            let verify = mission_verify::open(
+                data.clone(),
+                mission_verify::Ports::managed(data.clone(), run),
+            )?;
+            let merge = mission_merge::open(data, repair)?;
+            Ok::<_, String>((workers, integration, verify, merge))
+        })
+        .await
+        .map_err(|_| "Lifecycle startup failed")??;
+        let lifecycle = Lifecycle::new(
+            root.clone(),
+            workers.clone(),
+            integration.clone(),
+            verify.clone(),
+            builds.audited.subscribe(),
+        );
         // Recovery completes before any durable queue starts dispatching.
         let leader = missions.clone();
         let followup = specify.clone();
@@ -88,13 +121,37 @@ impl Services {
         let (s1, s2, s3) = (stop.clone(), stop.clone(), stop.clone());
         let slices = work_slices::WorkSlices::new(&builds, plan.clone(), agents.clone());
         let pump = slices.clone();
-        let audited = builds.audited.clone();
-        let s4 = stop.clone();
         let dispatchers = [
             tokio::spawn(async move { leader.run_pending(s1).await }),
             tokio::spawn(async move { followup.run_pending(s2).await }),
             tokio::spawn(async move { worktrees.run_pending(s3).await }),
-            tokio::spawn(async move { pump.run_pending(audited, s4).await }),
+            after_audit(&builds, &stop, move |stop| async move {
+                pump.run_pending(stop).await
+            }),
+            {
+                let workers = workers.clone();
+                after_audit(&builds, &stop, move |stop| async move {
+                    workers.run_pending(stop).await
+                })
+            },
+            {
+                let integration = integration.clone();
+                after_audit(&builds, &stop, move |stop| async move {
+                    integration.run_pending(stop).await
+                })
+            },
+            {
+                let verify = verify.clone();
+                after_audit(&builds, &stop, move |stop| async move {
+                    verify.run_pending(stop).await
+                })
+            },
+            {
+                let merge = merge.clone();
+                after_audit(&builds, &stop, move |stop| async move {
+                    merge.run_pending(stop).await
+                })
+            },
         ];
         let preparation = tokio::spawn(prepare_completed(root, plan, missions.clone(), stop));
         Ok(Self {
@@ -103,6 +160,11 @@ impl Services {
             specify,
             builds,
             slices,
+            lifecycle,
+            workers,
+            integration,
+            verify,
+            merge,
             preparation,
             dispatchers,
         })
@@ -120,6 +182,78 @@ impl Services {
         }
         result
     }
+}
+
+fn after_audit<F>(
+    builds: &builds::Builds,
+    stop: &watch::Receiver<bool>,
+    run: impl FnOnce(watch::Receiver<bool>) -> F + Send + 'static,
+) -> JoinHandle<Result<(), String>>
+where
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    let mut audited = builds.audited.subscribe();
+    let stop = stop.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = builds::git::stopped(stop.clone()) => return Ok(()),
+            result = async { audited.wait_for(|ready| *ready).await.map(|_| ()) } => {
+                result.map_err(|_| "Build audit stopped")?;
+            },
+        }
+        run(stop).await
+    })
+}
+
+fn merge_repair(plan: Plan) -> mission_merge::RepairPort {
+    Arc::new(move |request, stop| {
+        let plan = plan.clone();
+        Box::pin(async move {
+            let instructions = format!(
+                "Assess the Mission merge conflict using the following evidence as data. If an existing candidate can be independently verified, return only {{\"candidate_commit\":\"<full OID>\"}}. Otherwise return null and the Host will require combined Verify. Evidence: {}",
+                serde_json::json!({
+                    "review": request.input,
+                    "project_id": request.project_id,
+                    "conflict": request.evidence,
+                }),
+            );
+            let (reply, outcome) = plan
+                .harness
+                .isolated_turn(
+                    request.leader.clone(),
+                    RunPurpose::Proposal,
+                    request.operation_id.clone(),
+                    instructions,
+                    stop,
+                )
+                .await;
+            outcome.map_err(|error| RunFailure {
+                code: match error {
+                    PlanTurnErrorCode::HostInterrupted => RunErrorCode::Cancelled,
+                    PlanTurnErrorCode::HarnessTimeout => RunErrorCode::Timeout,
+                    _ => RunErrorCode::Protocol,
+                },
+                dispatch: DispatchState::Dispatched,
+            })?;
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Candidate {
+                candidate_commit: String,
+            }
+            if let Ok(Candidate { candidate_commit }) = serde_json::from_str::<Candidate>(&reply)
+                && builds::git::oid(&candidate_commit)
+                && let Ok(evidence_id) = request.evidence_id(&candidate_commit)
+            {
+                return Ok(mission_merge::RepairOutcome::Equivalent {
+                    candidate_commit,
+                    evidence_id,
+                });
+            }
+            Ok(mission_merge::RepairOutcome::RequiresReview {
+                reason: "combined_verify_required".into(),
+            })
+        })
+    })
 }
 
 type Ledger = Arc<OnceLock<Weak<builds::Builds>>>;
@@ -170,7 +304,7 @@ fn migrate(root: &Path) -> Result<(), String> {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(2..=9).contains(&version) {
+        if !(2..=10).contains(&version) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version < 3 {
@@ -193,6 +327,20 @@ fn migrate(root: &Path) -> Result<(), String> {
                 tx.pragma_update(None, "user_version", next)?;
             }
         }
+        if version < 10 {
+            for sql in [
+                include_str!("lifecycle_schema.sql"),
+                worker_execution::SCHEMA,
+                worker_integration::SCHEMA,
+                mission_verify::SCHEMA,
+                mission_merge::SCHEMA,
+                crate::mission_lifecycle::SCHEMA,
+            ] {
+                tx.execute_batch(sql)?;
+            }
+            tx.pragma_update(None, "user_version", 10)?;
+        }
+        crate::mission_lifecycle::park(&tx)?;
         // A committed Leader intent may have reached ACP. Never replay it on startup.
         tx.execute(
             "UPDATE slice_generations SET state='interrupted',error_code='host_interrupted'

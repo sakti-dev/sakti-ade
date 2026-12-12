@@ -3,12 +3,11 @@ mod builds;
 mod config;
 mod harnesses;
 mod http;
-#[allow(
-    dead_code,
-    reason = "Frozen shared declarations are consumed by the lifecycle handoff patches"
-)]
 mod lifecycle_contract;
 mod mission_diffs;
+mod mission_lifecycle;
+mod mission_merge;
+mod mission_verify;
 mod missions;
 mod plan;
 mod projects;
@@ -17,6 +16,8 @@ mod services;
 use harnesses::catalog_view;
 mod specify;
 mod work_slices;
+mod worker_execution;
+mod worker_integration;
 
 use std::{future::Future, io, process::ExitCode};
 
@@ -85,7 +86,12 @@ async fn run() -> Result<(), String> {
         .merge(specify::router(services.specify.clone()))
         .merge(builds::router((*services.builds).clone()))
         .merge(work_slices::router(services.slices.clone()))
-        .merge(mission_diffs::router(data_dir));
+        .merge(mission_diffs::router(data_dir))
+        .merge(mission_lifecycle::router(services.lifecycle.clone()))
+        .merge(worker_execution::router(services.workers.clone()))
+        .merge(worker_integration::router(services.integration.clone()))
+        .merge(mission_verify::router(services.verify.clone()))
+        .merge(mission_merge::router(services.merge.clone()));
     tracing::info!(event = "host_started", address = %bound_address, "Host listening");
     let runtime = host.harnesses.clone();
     let served = axum::serve(listener, router)

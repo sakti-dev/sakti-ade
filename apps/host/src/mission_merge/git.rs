@@ -213,13 +213,28 @@ async fn contents(root: &Path, oid: &str, stop: &Stop) -> Check<()> {
     )
     .await
     .map_err(|_| "dirty_target")?;
-    bytes(
+    // Status refreshes stat information in memory under GIT_OPTIONAL_LOCKS=0.
+    // A stat-only change must not block an otherwise identical tracked file.
+    let status = bytes(
         root,
-        &["diff-files", "--quiet", "--ignore-submodules=none", "--"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--no-renames",
+            "--ignore-submodules=none",
+        ],
         stop,
     )
     .await
     .map_err(|_| "dirty_target")?;
+    if status
+        .split(|byte| *byte == 0)
+        .any(|entry| !entry.is_empty() && entry.get(1) != Some(&b' '))
+    {
+        return Err("dirty_target");
+    }
     if !bytes(root, &["ls-files", "--others", "-z"], stop)
         .await?
         .is_empty()

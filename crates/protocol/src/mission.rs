@@ -27,6 +27,12 @@ pub enum MissionPhase {
     Specify,
     /// Explicit Build approval has authorized worktree preparation.
     Build,
+    /// A fresh adversarial review is evaluating the pinned result.
+    Verify,
+    /// A passing result awaits human review and confirmed merge.
+    InReview,
+    /// All required Project merges are confirmed.
+    Done,
 }
 
 /// Wire states for LeaderAttemptStatus.

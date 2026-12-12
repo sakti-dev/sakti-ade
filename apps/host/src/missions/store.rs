@@ -224,16 +224,32 @@ pub(super) fn mission(c: &Connection, id: &str) -> Res<Mission> {
         [id],
         |row| row.get(0),
     )?;
+    let phase = if !authorized {
+        MissionPhase::Specify
+    } else if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='lifecycle_state' AND type='table')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        c.query_row(
+            "SELECT s.phase FROM mission_delivery_gate g JOIN lifecycle_state s USING(build_id)
+             WHERE g.mission_id=?",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(enum_value)
+        .transpose()?
+        .unwrap_or(MissionPhase::Build)
+    } else {
+        MissionPhase::Build
+    };
     Ok(Mission {
         mission_id: id.to_owned(),
         conversation_id,
         proposal_id,
         proposal_revision,
-        phase: if authorized {
-            MissionPhase::Build
-        } else {
-            MissionPhase::Specify
-        },
+        phase,
         brief: parse(brief)?,
         projects,
         leader_selection: parse(selection)?,

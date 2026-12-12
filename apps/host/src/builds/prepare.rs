@@ -169,7 +169,7 @@ impl Builds {
                     .map_err(|_| "store_unavailable")?;
             } else if audit_cursor.take().is_some() {
                 // Do not race recovered Worker claims against the startup Mission audit.
-                self.audited.notify_one();
+                self.audited.send_replace(true);
             } else {
                 tokio::select! {
                     () = self.wake.notified() => {},
