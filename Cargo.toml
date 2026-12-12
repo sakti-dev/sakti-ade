@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/host", "crates/protocol", "crates/runtime-contract"]
+members = ["apps/host", "crates/protocol", "crates/runtime-contract", "crates/scheduler"]
 resolver = "3"
 
 [workspace.package]
