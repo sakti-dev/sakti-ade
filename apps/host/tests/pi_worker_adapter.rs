@@ -19,6 +19,9 @@ mod plan;
 mod projects;
 #[path = "../src/work_slices/mod.rs"]
 mod work_slices;
+mod worker_credential_fixtures;
+#[path = "../src/worker_credentials/mod.rs"]
+mod worker_credentials;
 #[path = "../src/worker_execution/mod.rs"]
 mod worker_execution;
 mod worker_execution_fixtures;
@@ -101,6 +104,25 @@ impl Fixture {
             .find(|path| path.is_absolute() && path.is_file())
             .expect("test Python is on PATH");
         let peer = include_str!("pi_worker_fixtures/peer.py");
+        private(&f.data, 0o700);
+        private(&base, 0o700);
+        let auth = base.join("worker-auth");
+        fs::create_dir(&auth).unwrap();
+        private(&auth, 0o700);
+        let file = auth.join("openai.json");
+        fs::write(&file, r#"{"OPENAI_API_KEY":"DUMMY_OPENAI_ONLY"}"#).unwrap();
+        private(&file, 0o600);
+        // Keep the existing controlled transcript and assert the exact child
+        // environment without mutating the test runner's own environment.
+        let peer = peer
+            .replace("fixture-provider", "openai")
+            .replace("args = sys.argv[1:]", r#"args = sys.argv[1:]
+assert {k: v for k, v in os.environ.items() if k.endswith("_API_KEY")} == {"OPENAI_API_KEY": "DUMMY_OPENAI_ONLY"}
+assert "DUMMY_OPENAI_ONLY" not in " ".join(args)"#)
+            .replace("assert not prompted and \"--model\" in args", "assert not prompted")
+            .replace("assert args[args.index(\"--model\")+1] == model[\"id\"]",
+                     "assert (\"--model\" not in args if case == \"single\" else args[args.index(\"--model\")+1] == model[\"id\"])")
+            .replace("if case == \"leak\":", "if case == \"echo-key\": text += os.environ[\"OPENAI_API_KEY\"]\n        if case == \"leak\":");
         let (_, source) = peer.split_once('\n').unwrap();
         let python_peer = format!("#!{}\n{source}", python.display());
         for (file, content) in [
@@ -135,7 +157,7 @@ impl Fixture {
             cwd: f.path(&aid),
             operation_id: id(),
             selection: serde_json::from_value(json!({
-                "configuration":{"agent_id":"pi","model":"fixture-provider/fixture",
+                "configuration":{"agent_id":"pi","model":"openai/fixture",
                                  "options":{"thought_level":"high"}},
                 "profile_id":null
             }))
@@ -230,6 +252,7 @@ impl Fixture {
                 }
             }
             assert!(!text.contains("PRIVATE"));
+            assert!(!text.contains("DUMMY_"));
             assert!(!text.contains("SAKTI_"));
             assert!(!text.contains(&"a".repeat(64)));
             assert!(!text.contains(self.run.data_root.to_str().unwrap()));
@@ -445,4 +468,52 @@ async fn timeout_precedes_prompt_and_reaps() {
     assert_eq!(failure.code, E::Timeout);
     assert_eq!(failure.dispatch, DispatchState::NotDispatched);
     assert!(!t.base.join("sent").exists());
+}
+
+#[tokio::test]
+async fn managed_key_resolution_never_uses_a_fallback_or_retargets() {
+    for bad in ["empty", "different", "ambiguous", "unsafe", "unknown"] {
+        let mut t = Fixture::new("ok");
+        let path = t.base.join("worker-auth/openai.json");
+        match bad {
+            "empty" => fs::remove_file(path).unwrap(),
+            "different" => t.run.selection.configuration.model = Some("google/fixture".into()),
+            "unknown" => t.run.selection.configuration.model = Some("other/fixture".into()),
+            "ambiguous" => {
+                t.run.selection.configuration.model = None;
+                let other = t.base.join("worker-auth/google.json");
+                fs::write(&other, r#"{"GEMINI_API_KEY":"DUMMY_GOOGLE_ONLY"}"#).unwrap();
+                private(&other, 0o600);
+            }
+            _ => private(&path, 0o644),
+        }
+        let failure = t.invoke("", None).await.unwrap_err();
+        let expected = match bad {
+            "ambiguous" => E::UnsupportedConfiguration,
+            "unsafe" => E::Unavailable,
+            _ => E::AuthRequired,
+        };
+        assert_eq!(failure.code, expected, "{bad}");
+        assert_eq!(failure.dispatch, DispatchState::NotDispatched);
+        assert!(!t.base.join("pid").exists());
+    }
+
+    let explicit = Fixture::new("ok");
+    fs::remove_file(explicit.base.join("worker-auth/openai.json")).unwrap();
+    worker_credential_fixtures::provision(
+        &explicit.run.data_root,
+        "pi/openai",
+        "DUMMY_OPENAI_ONLY",
+    )
+    .await;
+    let other = explicit.base.join("worker-auth/google.json");
+    fs::write(&other, r#"{"GEMINI_API_KEY":"DUMMY_GOOGLE_ONLY"}"#).unwrap();
+    private(&other, 0o600);
+    assert_eq!(explicit.invoke("", None).await.unwrap(), "visible");
+    let mut single = Fixture::new("single");
+    single.run.selection.configuration.model = None;
+    assert_eq!(single.invoke("", None).await.unwrap(), "visible");
+    let leak = Fixture::new("echo-key");
+    let failure = leak.invoke("", None).await.unwrap_err();
+    assert_eq!(failure.dispatch, DispatchState::Dispatched);
 }

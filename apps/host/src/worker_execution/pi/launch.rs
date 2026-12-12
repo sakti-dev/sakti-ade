@@ -332,36 +332,19 @@ impl Launch {
         for path in [&run.data_root, &runtime.node, &runtime.acp, &runtime.entry] {
             sensitive.push(path.to_str().ok_or(POLICY)?.to_owned());
         }
-        // A null selection keeps Pi's own default; avoid ambiguously choosing
-        // among several credentialed providers on the caller's behalf.
+        // The launch snapshot is authoritative even if Settings changes
+        // during this run. Never consult the Host API-key environment.
         let selected = config.model.as_deref().and_then(model);
-        if let Some((provider, id)) = selected {
-            cmd.args(["--provider", provider, "--model", id]);
+        let (provider, field, value) =
+            crate::worker_credentials::pi_launch_key(&run.data_root, selected.map(|(p, _)| p))?;
+        cmd.env(field, &value);
+        sensitive.push(value);
+        cmd.args(["--provider", provider]);
+        if let Some((_, id)) = selected {
+            cmd.args(["--model", id]);
         }
         if let Some(thinking) = config.options.get("thought_level") {
             cmd.arg("--thinking").arg(thinking);
-        }
-        let mut credential = None;
-        for (provider, key) in [
-            ("openai", "OPENAI_API_KEY"),
-            ("anthropic", "ANTHROPIC_API_KEY"),
-            ("mistral", "MISTRAL_API_KEY"),
-            ("google", "GEMINI_API_KEY"),
-            ("openrouter", "OPENROUTER_API_KEY"),
-        ] {
-            if selected.is_some_and(|(p, _)| p != provider) {
-                continue;
-            }
-            if let Ok(value) = std::env::var(key)
-                && !value.is_empty()
-            {
-                if credential.is_some() || value.len() > 8192 {
-                    return Err(INVALID);
-                }
-                cmd.env(key, &value);
-                sensitive.push(value);
-                credential = Some(provider);
-            }
         }
         if let Some(r) = restriction {
             cmd.arg("--extension")

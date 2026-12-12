@@ -1,0 +1,172 @@
+[
+  {
+    "name": "empty slots, sorted",
+    "method": "GET",
+    "path": "/v1/worker-credentials",
+    "request_body": null,
+    "status": 200,
+    "response_body": {
+      "credentials": [
+        {
+          "agent_id": "antigravity",
+          "provider_id": "google",
+          "storage": "managed",
+          "configured": false,
+          "auth_status": "not_checked"
+        },
+        {
+          "agent_id": "codex",
+          "provider_id": "openai",
+          "storage": "managed",
+          "configured": false,
+          "auth_status": "not_checked"
+        },
+        {
+          "agent_id": "mistral-vibe",
+          "provider_id": "mistral",
+          "storage": "external",
+          "configured": null,
+          "auth_status": "not_checked"
+        },
+        {
+          "agent_id": "pi",
+          "provider_id": "anthropic",
+          "storage": "managed",
+          "configured": false,
+          "auth_status": "not_checked"
+        },
+        {
+          "agent_id": "pi",
+          "provider_id": "google",
+          "storage": "managed",
+          "configured": false,
+          "auth_status": "not_checked"
+        },
+        {
+          "agent_id": "pi",
+          "provider_id": "mistral",
+          "storage": "managed",
+          "configured": false,
+          "auth_status": "not_checked"
+        },
+        {
+          "agent_id": "pi",
+          "provider_id": "openai",
+          "storage": "managed",
+          "configured": false,
+          "auth_status": "not_checked"
+        },
+        {
+          "agent_id": "pi",
+          "provider_id": "openrouter",
+          "storage": "managed",
+          "configured": false,
+          "auth_status": "not_checked"
+        }
+      ]
+    }
+  },
+  {
+    "name": "save dummy key",
+    "method": "PUT",
+    "path": "/v1/worker-credentials/pi/openai",
+    "request_body": {
+      "api_key": "DUMMY_TEST_KEY_ONLY"
+    },
+    "status": 200,
+    "response_body": {
+      "agent_id": "pi",
+      "provider_id": "openai",
+      "storage": "managed",
+      "configured": true,
+      "auth_status": "not_checked"
+    }
+  },
+  {
+    "name": "explicit check accepted",
+    "method": "POST",
+    "path": "/v1/worker-credentials/pi/openai/check",
+    "request_body": null,
+    "status": 200,
+    "response_body": {
+      "agent_id": "pi",
+      "provider_id": "openai",
+      "storage": "managed",
+      "configured": true,
+      "auth_status": "verified"
+    }
+  },
+  {
+    "name": "explicit check receives HTTP 401",
+    "method": "POST",
+    "path": "/v1/worker-credentials/pi/openai/check",
+    "request_body": null,
+    "status": 200,
+    "response_body": {
+      "agent_id": "pi",
+      "provider_id": "openai",
+      "storage": "managed",
+      "configured": true,
+      "auth_status": "rejected"
+    }
+  },
+  {
+    "name": "previous check lost a credential replacement race",
+    "method": "POST",
+    "path": "/v1/worker-credentials/pi/openai/check",
+    "request_body": null,
+    "status": 409,
+    "response_body": {
+      "code": "stale_credential"
+    }
+  },
+  {
+    "name": "delete resets auth result",
+    "method": "DELETE",
+    "path": "/v1/worker-credentials/pi/openai",
+    "request_body": null,
+    "status": 200,
+    "response_body": {
+      "agent_id": "pi",
+      "provider_id": "openai",
+      "storage": "managed",
+      "configured": false,
+      "auth_status": "not_checked"
+    }
+  },
+  {
+    "name": "empty slot check",
+    "method": "POST",
+    "path": "/v1/worker-credentials/pi/openai/check",
+    "request_body": null,
+    "status": 409,
+    "response_body": {
+      "code": "credential_not_configured"
+    }
+  },
+  {
+    "name": "malformed payload",
+    "method": "PUT",
+    "path": "/v1/worker-credentials/pi/openai",
+    "request_body": {
+      "api_key": "x",
+      "unexpected": "x"
+    },
+    "status": 400,
+    "response_body": {
+      "code": "invalid_request"
+    }
+  },
+  {
+    "name": "external Vibe rejected",
+    "method": "PUT",
+    "path": "/v1/worker-credentials/mistral-vibe/mistral",
+    "request_body": {
+      "api_key": "x"
+    },
+    "status": 404,
+    "response_body": {
+      "code": "credential_slot_not_found"
+    }
+  }
+]

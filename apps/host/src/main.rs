@@ -16,6 +16,7 @@ mod services;
 use harnesses::catalog_view;
 mod specify;
 mod work_slices;
+mod worker_credentials;
 mod worker_execution;
 mod worker_integration;
 #[allow(
@@ -95,6 +96,7 @@ async fn run() -> Result<(), String> {
         .merge(specify::router(services.specify.clone()))
         .merge(builds::router((*services.builds).clone()))
         .merge(work_slices::router(services.slices.clone()))
+        .merge(worker_credentials::router(data_dir.clone(), bound_address))
         .merge(mission_diffs::router(data_dir))
         .merge(mission_lifecycle::router(services.lifecycle.clone()))
         .merge(worker_execution::router(services.workers.clone()))

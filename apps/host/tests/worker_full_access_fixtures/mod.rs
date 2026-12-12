@@ -250,6 +250,16 @@ impl Peer {
     fn base(&self) -> PathBuf {
         self.dir.parent().unwrap().parent().unwrap().into()
     }
+    pub async fn provision_saved_key(&self) {
+        fs::remove_file(self.base().join("worker-auth.json")).unwrap();
+        let provider = if AGENT == "codex" { "openai" } else { "google" };
+        crate::worker_credential_fixtures::provision(
+            &self.run.data_root,
+            &format!("{AGENT}/{provider}"),
+            "PRIVATE_FIXTURE_ONLY",
+        )
+        .await;
+    }
     pub fn calls(&self, name: &str) -> usize {
         fs::read_to_string(self.dir.join("calls"))
             .unwrap_or_default()

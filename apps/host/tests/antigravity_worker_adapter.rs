@@ -19,6 +19,9 @@ mod plan;
 mod projects;
 #[path = "../src/work_slices/mod.rs"]
 mod work_slices;
+mod worker_credential_fixtures;
+#[path = "../src/worker_credentials/mod.rs"]
+mod worker_credentials;
 #[path = "../src/worker_execution/mod.rs"]
 mod worker_execution;
 mod worker_execution_fixtures;
@@ -34,6 +37,7 @@ const AGENT: &str = "antigravity";
 #[tokio::test]
 async fn one_turn_after_policy_verification() {
     let p = Peer::new("ok");
+    p.provision_saved_key().await;
     p.success(Enforcement::NativeWithHostBridge).await;
     assert_eq!(p.calls("session/prompt"), 1);
     assert_eq!(p.calls("allow_once"), 1);
