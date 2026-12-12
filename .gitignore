@@ -3,6 +3,8 @@
 .env.*
 .direnv/
 .agent-sources/
+/.agents/skills/
+/.hermes/
 .gemini/settings.json
 .scratch/
 .logs/
