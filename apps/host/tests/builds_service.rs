@@ -516,7 +516,7 @@ async fn collisions_and_changed_registered_identity_require_intervention() {
 }
 
 #[tokio::test]
-async fn startup_repairs_missing_projection_but_retains_advanced_worktree() {
+async fn startup_repairs_projection_and_preserves_clean_advance_and_dirty_worktree() {
     let f = Fixture::new();
     let s = f.service();
     let h = Http::new(s.clone()).await;
@@ -541,6 +541,7 @@ async fn startup_repairs_missing_projection_but_retains_advanced_worktree() {
     state(&restarted, &f.mid, B::Ready).await;
     w.stop().await;
     assert_eq!(fs::read(&spec).unwrap(), expected);
+    let base = git(&first, &["rev-parse", "HEAD"]);
     git(
         &first,
         &[
@@ -551,6 +552,29 @@ async fn startup_repairs_missing_projection_but_retains_advanced_worktree() {
         ],
     );
     let commit = git(&first, &["rev-parse", "HEAD"]);
+    // A Host crash can leave the Build preparing while its members are ready.
+    f.db()
+        .execute("UPDATE build_authorizations SET state='preparing'", [])
+        .unwrap();
+    let restarted = f.service();
+    let interrupted = state(&restarted, &f.mid, B::Interrupted).await;
+    let h = Http::new(restarted.clone()).await;
+    h.req(
+        "POST",
+        &f.route("build/retry"),
+        json!({ "request_id": Uuid::new_v4().to_string(), "expected_build_id": interrupted.build_id }),
+        202,
+    )
+    .await;
+    let w = Worker::start(restarted.clone());
+    let b = state(&restarted, &f.mid, B::Ready).await;
+    w.stop().await;
+    assert_eq!(b.projects[0].base_commit, base);
+    assert_eq!(commit, git(&first, &["rev-parse", "HEAD"]));
+    assert_eq!(fs::read(&spec).unwrap(), expected);
+
+    let dirty = first.join("local-notes.txt");
+    fs::write(&dirty, "keep this work").unwrap();
     let restarted = f.service();
     let w = Worker::start(restarted.clone());
     let b = state(&restarted, &f.mid, B::Failed).await;
@@ -560,6 +584,7 @@ async fn startup_repairs_missing_projection_but_retains_advanced_worktree() {
         sakti_protocol::WorktreePreparationStatus::NeedsAttention
     );
     assert_eq!(commit, git(&first, &["rev-parse", "HEAD"]));
+    assert_eq!(fs::read_to_string(dirty).unwrap(), "keep this work");
 }
 
 #[tokio::test]

@@ -19,7 +19,7 @@ const MAX: usize = 256 * 1024;
 fn fail(_: io::Error) -> E {
     E::ProjectionFailed
 }
-pub(super) struct Dir(File);
+pub(crate) struct Dir(File);
 impl Dir {
     fn open(p: &Path) -> io::Result<Self> {
         Ok(Self(
@@ -32,7 +32,7 @@ impl Dir {
     fn at(&self, n: &str) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd())).join(n)
     }
-    pub(super) fn walk(p: &Path, create: bool) -> G<Self> {
+    pub(crate) fn walk(p: &Path, create: bool) -> G<Self> {
         if !p.is_absolute() {
             return Err(E::PathTaken);
         }
@@ -57,13 +57,13 @@ impl Dir {
         }
         Ok(d)
     }
-    pub(super) fn reserve(&self, leaf: &str) -> G<Self> {
+    pub(crate) fn reserve(&self, leaf: &str) -> G<Self> {
         let p = self.at(leaf);
         fs::create_dir(&p).map_err(|_| E::PathTaken)?;
         self.0.sync_all().map_err(fail)?;
         Self::open(&p).map_err(fail)
     }
-    pub(super) fn identity(&self) -> G<String> {
+    pub(crate) fn identity(&self) -> G<String> {
         let m = self.0.metadata().map_err(fail)?;
         Ok(format!("{}:{}", m.dev(), m.ino()))
     }

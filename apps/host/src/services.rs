@@ -19,7 +19,7 @@ use crate::{
     harnesses::Harnesses,
     missions::{self, Missions, Ports},
     plan::Plan,
-    projects, specify,
+    projects, specify, work_slices,
 };
 
 pub(crate) struct Services {
@@ -27,8 +27,9 @@ pub(crate) struct Services {
     pub(crate) missions: Missions,
     pub(crate) specify: specify::Specify,
     pub(crate) builds: Arc<builds::Builds>,
+    pub(crate) slices: work_slices::WorkSlices,
     preparation: JoinHandle<()>,
-    dispatchers: [JoinHandle<Result<(), String>>; 3],
+    dispatchers: [JoinHandle<Result<(), String>>; 4],
 }
 
 impl Services {
@@ -85,10 +86,15 @@ impl Services {
         let followup = specify.clone();
         let worktrees = builds.clone();
         let (s1, s2, s3) = (stop.clone(), stop.clone(), stop.clone());
+        let slices = work_slices::WorkSlices::new(&builds, plan.clone(), agents.clone());
+        let pump = slices.clone();
+        let audited = builds.audited.clone();
+        let s4 = stop.clone();
         let dispatchers = [
             tokio::spawn(async move { leader.run_pending(s1).await }),
             tokio::spawn(async move { followup.run_pending(s2).await }),
             tokio::spawn(async move { worktrees.run_pending(s3).await }),
+            tokio::spawn(async move { pump.run_pending(audited, s4).await }),
         ];
         let preparation = tokio::spawn(prepare_completed(root, plan, missions.clone(), stop));
         Ok(Self {
@@ -96,6 +102,7 @@ impl Services {
             missions,
             specify,
             builds,
+            slices,
             preparation,
             dispatchers,
         })
@@ -163,7 +170,7 @@ fn migrate(root: &Path) -> Result<(), String> {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(2..=7).contains(&version) {
+        if !(2..=8).contains(&version) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version < 3 {
@@ -178,12 +185,19 @@ fn migrate(root: &Path) -> Result<(), String> {
             (5, include_str!("../../../contracts/delivery-gate.sql")),
             (6, include_str!("specify/schema.sql")),
             (7, include_str!("builds/schema.sql")),
+            (8, include_str!("work_slices/schema.sql")),
         ] {
             if version < next {
                 tx.execute_batch(sql)?;
                 tx.pragma_update(None, "user_version", next)?;
             }
         }
+        // A committed Leader intent may have reached ACP. Never replay it on startup.
+        tx.execute(
+            "UPDATE slice_generations SET state='interrupted',error_code='host_interrupted'
+             WHERE state='planning'",
+            [],
+        )?;
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='mission_preparations' AND type='table')", [], |r| r.get(0))?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS mission_preparations (

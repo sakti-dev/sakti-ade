@@ -1,10 +1,10 @@
 //! Explicit Build authorization and recoverable, non-executing Git worktree preparation.
 
 mod approval;
-mod git;
+pub(crate) mod git;
 mod http;
-mod prepare;
-mod projection;
+pub(crate) mod prepare;
+pub(crate) mod projection;
 mod store;
 
 use std::{
@@ -35,8 +35,9 @@ pub(crate) struct Ports {
 
 #[derive(Clone)]
 pub(crate) struct Builds {
-    data: Arc<PathBuf>,
-    ports: Ports,
+    pub(crate) data: Arc<PathBuf>,
+    pub(crate) ports: Ports,
+    pub(crate) audited: Arc<Notify>,
     wake: Arc<Notify>,
     worker: Arc<Mutex<()>>,
     #[cfg(test)]
@@ -98,6 +99,7 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Builds, String> {
     Ok(Builds {
         data: Arc::new(data),
         ports,
+        audited: Arc::new(Notify::new()),
         wake: Arc::new(Notify::new()),
         worker: Arc::new(Mutex::new(())),
         #[cfg(test)]

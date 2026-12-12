@@ -14,10 +14,10 @@ use tokio::{
     process::Command,
     sync::watch,
 };
-pub(super) type G<T> = Result<T, E>;
-pub(super) type Stop = watch::Receiver<bool>;
+pub(crate) type G<T> = Result<T, E>;
+pub(crate) type Stop = watch::Receiver<bool>;
 const LIMIT: usize = 128 * 1024;
-pub(super) async fn stopped(mut stop: Stop) {
+pub(crate) async fn stopped(mut stop: Stop) {
     if *stop.borrow() {
         return;
     }
@@ -124,7 +124,7 @@ async fn process_timed(
     }
     result
 }
-pub(super) async fn run(root: &Path, args: &[&str], stop: &Stop) -> G<Vec<u8>> {
+pub(crate) async fn run(root: &Path, args: &[&str], stop: &Stop) -> G<Vec<u8>> {
     let args = args.iter().map(OsStr::new).collect::<Vec<_>>();
     let (code, out) = process(root, &args, stop).await?;
     if code != 0 {
@@ -132,7 +132,7 @@ pub(super) async fn run(root: &Path, args: &[&str], stop: &Stop) -> G<Vec<u8>> {
     }
     Ok(out)
 }
-pub(super) async fn missing_ref(root: &Path, branch: &str, stop: &Stop) -> G<bool> {
+pub(crate) async fn missing_ref(root: &Path, branch: &str, stop: &Stop) -> G<bool> {
     let args = ["show-ref", "--verify", "--quiet", branch];
     let a = args.iter().map(OsStr::new).collect::<Vec<_>>();
     match process(root, &a, stop).await?.0 {
@@ -141,34 +141,34 @@ pub(super) async fn missing_ref(root: &Path, branch: &str, stop: &Stop) -> G<boo
         _ => Err(E::GitFailed),
     }
 }
-pub(super) async fn text(root: &Path, args: &[&str], stop: &Stop) -> G<String> {
+pub(crate) async fn text(root: &Path, args: &[&str], stop: &Stop) -> G<String> {
     let mut bytes = run(root, args, stop).await?;
     if bytes.pop() != Some(b'\n') || bytes.contains(&b'\n') || bytes.contains(&0) {
         return Err(E::GitFailed);
     }
     String::from_utf8(bytes).map_err(|_| E::GitFailed)
 }
-pub(super) fn stamp(p: &Path) -> G<String> {
+pub(crate) fn stamp(p: &Path) -> G<String> {
     let meta = fs::symlink_metadata(p).map_err(|_| E::ProjectUnavailable)?;
     if !meta.is_dir() {
         return Err(E::ProjectUnavailable);
     }
     Ok(format!("{}:{}", meta.dev(), meta.ino()))
 }
-pub(super) fn exact(p: &Path) -> G<&Path> {
+pub(crate) fn exact(p: &Path) -> G<&Path> {
     if !p.is_absolute() || p.canonicalize().map_err(|_| E::ProjectUnavailable)? != p {
         return Err(E::ProjectUnavailable);
     }
     Ok(p)
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Location {
+pub(crate) struct Location {
     pub root: PathBuf,
     pub common: PathBuf,
     root_id: String,
     common_id: String,
 }
-pub(super) async fn location(root: PathBuf, stop: &Stop) -> G<Location> {
+pub(crate) async fn location(root: PathBuf, stop: &Stop) -> G<Location> {
     exact(&root)?;
     let top = text(&root, &["rev-parse", "--show-toplevel"], stop).await?;
     if root != Path::new(&top) {
@@ -190,12 +190,12 @@ pub(super) async fn location(root: PathBuf, stop: &Stop) -> G<Location> {
         common,
     })
 }
-pub(super) fn oid(s: &str) -> bool {
+pub(crate) fn oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64)
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-pub(super) fn branch(s: &str) -> bool {
+pub(crate) fn branch(s: &str) -> bool {
     s.len() <= 255
         && s.starts_with("refs/heads/")
         && !s.ends_with('.')
@@ -206,7 +206,7 @@ pub(super) fn branch(s: &str) -> bool {
         && s.bytes()
             .all(|b| b > 32 && b != 127 && !b"~^:?*[\\".contains(&b))
 }
-pub(super) async fn tip(root: &Path, branch: &str, stop: &Stop) -> G<String> {
+pub(crate) async fn tip(root: &Path, branch: &str, stop: &Stop) -> G<String> {
     if !self::branch(branch) {
         return Err(E::BaseChanged);
     }
@@ -226,7 +226,7 @@ pub(super) async fn tip(root: &Path, branch: &str, stop: &Stop) -> G<String> {
     }
     Ok(oid)
 }
-pub(super) async fn no_filters(root: &Path, stop: &Stop) -> G<()> {
+pub(crate) async fn no_filters(root: &Path, stop: &Stop) -> G<()> {
     // Some repositories configure a smudge/process driver that checkout or status would execute.
     // Decline these rather than evaluating repository configuration as a command.
     let a = [

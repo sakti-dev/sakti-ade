@@ -99,13 +99,13 @@ async fn default_and_adapter_readiness_wrong_version_and_post_dispatch_failure_n
 }
 
 #[tokio::test]
-async fn upgrade_and_locking_populated_v4_to_v7_restarts_without_replay() {
+async fn upgrade_and_locking_populated_v4_to_v8_restarts_without_replay() {
     let case = Case::new();
     let mission = case.schema4();
     assert_eq!(case.version(), 4);
     for _ in 0..2 {
         let host = case.start().await;
-        assert_eq!(case.version(), 7);
+        assert_eq!(case.version(), 8);
         case.rejects("Could not exclusively lock Host data directory")
             .await;
         let snapshot = host.get("/v1/plan").await;
@@ -136,7 +136,7 @@ async fn upgrade_and_locking_unknown_schema_is_byte_for_byte_unchanged() {
     case.schema4();
     rusqlite::Connection::open(case.database())
         .unwrap()
-        .pragma_update(None, "user_version", 8)
+        .pragma_update(None, "user_version", 9)
         .unwrap();
     let original = fs::read(case.database()).unwrap();
     case.rejects("Could not initialize Plan store").await;
@@ -578,8 +578,24 @@ async fn two_project_build_recovery_conflict_single_authorization_pinned_retry_a
             "private notes"
         );
     }
+    let graph = host
+        .poll(&format!("{MISSION}/work-slices"), |snapshot| {
+            snapshot["graph_state"] == "failed"
+        })
+        .await;
+    assert_eq!(graph["error_code"], "graph_invalid");
     host.stop().await;
-    assert!(case.prompts().is_empty());
+    let prompts = case.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0]["params"]["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|block| block["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Submit the Work Slice graph")))
+    );
 }
 
 async fn assert_retry_blocked(host: &Host) {

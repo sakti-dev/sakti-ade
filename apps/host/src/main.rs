@@ -10,6 +10,7 @@ mod services;
 
 use harnesses::catalog_view;
 mod specify;
+mod work_slices;
 
 use std::{future::Future, io, process::ExitCode};
 
@@ -69,7 +70,8 @@ async fn run() -> Result<(), String> {
         .merge(agents::router(services.agents.clone()))
         .merge(missions::router(services.missions.clone()))
         .merge(specify::router(services.specify.clone()))
-        .merge(builds::router((*services.builds).clone()));
+        .merge(builds::router((*services.builds).clone()))
+        .merge(work_slices::router(services.slices.clone()));
     tracing::info!(event = "host_started", address = %bound_address, "Host listening");
     let runtime = host.harnesses.clone();
     let served = axum::serve(listener, router)

@@ -14,13 +14,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-async fn registration(loc: &git::Location, tree: &Path, p: &BuildWorktree, stop: &Stop) -> G<bool> {
+pub(crate) async fn registration(
+    loc: &git::Location,
+    tree: &Path,
+    p: &BuildWorktree,
+    stop: &Stop,
+) -> G<bool> {
     let list = git::run(&loc.root, &["worktree", "list", "--porcelain", "-z"], stop).await?;
     let path = tree.to_str().ok_or(E::PathTaken)?;
     let heading = format!("worktree {path}");
     let branch = format!("branch refs/heads/{}", p.branch);
     let head = format!("HEAD {}", p.base_commit);
     let mut fields = list.split(|&b| b == 0);
+    let mut found = false;
     while let Some(first) = fields.next() {
         if first.is_empty() {
             continue;
@@ -34,30 +40,25 @@ async fn registration(loc: &git::Location, tree: &Path, p: &BuildWorktree, stop:
             unsafe_state |= f.starts_with(b"prunable") || f.starts_with(b"locked");
         }
         if first == heading.as_bytes() {
-            return if branch_ok && head_ok && !unsafe_state {
-                Ok(true)
-            } else {
-                Err(E::WorktreeChanged)
-            };
-        }
-        if branch_ok {
+            if found || !branch_ok || !head_ok || unsafe_state {
+                return Err(E::WorktreeChanged);
+            }
+            found = true;
+        } else if branch_ok {
             return Err(E::BranchTaken);
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
-async fn verify(
+pub(crate) async fn verify_identity(
     loc: &git::Location,
     tree: &Path,
     p: &BuildWorktree,
     stamp: &str,
     stop: &Stop,
 ) -> G<()> {
-    if git::exact(tree).is_err()
-        || git::stamp(tree)? != stamp
-        || !registration(loc, tree, p, stop).await?
-    {
+    if git::exact(tree).is_err() || git::stamp(tree)? != stamp {
         return Err(E::WorktreeChanged);
     }
     let w = git::location(tree.to_owned(), stop).await?;
@@ -90,6 +91,21 @@ async fn verify(
     }
     if git::text(tree, &["symbolic-ref", "--quiet", "HEAD"], stop).await?
         != format!("refs/heads/{}", p.branch)
+    {
+        return Err(E::WorktreeChanged);
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify(
+    loc: &git::Location,
+    tree: &Path,
+    p: &BuildWorktree,
+    stamp: &str,
+    stop: &Stop,
+) -> G<()> {
+    verify_identity(loc, tree, p, stamp, stop).await?;
+    if !registration(loc, tree, p, stop).await?
         || git::text(tree, &["rev-parse", "--verify", "HEAD"], stop).await? != p.base_commit
     {
         return Err(E::WorktreeChanged);
@@ -151,7 +167,10 @@ impl Builds {
                 self.prepare(&mission, &stop)
                     .await
                     .map_err(|_| "store_unavailable")?;
-            } else if audit_cursor.take().is_none() {
+            } else if audit_cursor.take().is_some() {
+                // Do not race recovered Worker claims against the startup Mission audit.
+                self.audited.notify_one();
+            } else {
                 tokio::select! {
                     () = self.wake.notified() => {},
                     () = git::stopped(stop.clone()) => return Ok(()),
@@ -256,7 +275,26 @@ impl Builds {
             return Err(E::PathTaken);
         }
         let par = Dir::walk(&parent, true)?;
-        let registered = registration(&loc, &tree, p, stop).await?;
+        // A ready member can advance even if the Host was interrupted during an
+        // audit. Keep the approved projection and base pinned to the original commit.
+        let mut observed = p.clone();
+        if p.status == S::Ready {
+            observed.base_commit = git::tip(&loc.root, &branch, stop).await?;
+            if observed.base_commit != p.base_commit {
+                git::run(
+                    &loc.root,
+                    &[
+                        "merge-base",
+                        "--is-ancestor",
+                        &p.base_commit,
+                        &observed.base_commit,
+                    ],
+                    stop,
+                )
+                .await?;
+            }
+        }
+        let registered = registration(&loc, &tree, &observed, stop).await?;
         match &reservation {
             None => {
                 if registered || !git::missing_ref(&loc.root, &branch, stop).await? {
@@ -310,7 +348,7 @@ impl Builds {
                 return Err(E::HostInterrupted);
             }
         }
-        verify(&loc, &tree, p, &stamp, stop).await?;
+        verify(&loc, &tree, &observed, &stamp, stop).await?;
         let path = tree.to_str().ok_or(E::PathTaken)?.to_owned();
         self.db(move |c| {
             c.execute(
@@ -325,7 +363,7 @@ impl Builds {
         if self.fault("after_projection") {
             return Err(E::HostInterrupted);
         }
-        verify(&loc, &tree, p, &stamp, stop).await?;
+        verify(&loc, &tree, &observed, &stamp, stop).await?;
         Ok(())
     }
     fn fault(&self, _point: &str) -> bool {

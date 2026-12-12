@@ -1036,6 +1036,7 @@ dependencies = [
  "rusqlite",
  "sakti-protocol",
  "sakti-runtime-contract",
+ "sakti-scheduler",
  "serde",
  "serde_json",
  "sha2",

@@ -1,0 +1,475 @@
+//! Public Host boundary with a controlled, credential-free peer and real local repositories.
+#[allow(dead_code)]
+mod support;
+
+use reqwest::{Client, Method};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use support::{Case, MISSION, fixture, git, id, until};
+
+const API: &str = "33333333-3333-4333-8333-333333333333";
+
+fn graph() -> Value {
+    json!({"slices":[
+        {"id":"z","project_id":API,"title":"Backend","objective":"Implement search","depends_on":[]},
+        {"id":"a","project_id":API,"title":"Checks","objective":"Add tests","depends_on":[]},
+        {"id":"join","project_id":API,"title":"Combine","objective":"Check together","depends_on":["a","z"]}
+    ]})
+}
+
+fn case(answer: &str) -> Case {
+    let c = Case::new();
+    c.repositories();
+    c.schema4();
+    // A non-default frozen model must be honored, including after restart.
+    let db = rusqlite::Connection::open(c.database()).unwrap();
+    db.execute(
+        "UPDATE mission_approvals SET selection_json=json_set(selection_json,'$.configuration.model','large')",
+        [],
+    )
+    .unwrap();
+    db.execute_batch(concat!(
+        include_str!("../../../contracts/delivery-gate.sql"),
+        include_str!("../src/specify/schema.sql"),
+        include_str!("../src/builds/schema.sql"),
+        "PRAGMA user_version=7;"
+    ))
+    .unwrap();
+    fs::write(c.0.join("answer"), answer).unwrap();
+    let python = fs::read_link(c.0.join("python3")).unwrap();
+    let peer = c.0.join("leader");
+    fs::write(
+        &peer,
+        format!(
+            "#!{}\n{}",
+            python.display(),
+            include_str!("work_slice_fixtures/leader.py")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(peer, fs::Permissions::from_mode(0o700)).unwrap();
+    c
+}
+
+struct Host {
+    child: Child,
+    http: Client,
+    origin: String,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Host {
+    async fn start(c: &Case) -> Self {
+        let log = c.0.join(id());
+        let mut host = Self {
+            child: Command::new(env!("CARGO_BIN_EXE_sakti-host"))
+                .env_clear()
+                .env("HOME", &c.0)
+                .env("TOKIO_WORKER_THREADS", "2")
+                .env("PATH", &c.0)
+                .env("SAKTI_HOST_ADDR", "127.0.0.1:0")
+                .env("SAKTI_HOST_DATA_DIR", c.0.join("data"))
+                .env("SAKTI_VIBE_ACP_BIN", c.0.join("leader"))
+                .current_dir(&c.0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+            http: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap(),
+            origin: String::new(),
+        };
+        until(
+            || {
+                let log = fs::read_to_string(&log).unwrap();
+                assert!(host.child.try_wait().unwrap().is_none(), "{log}");
+                for line in log.lines() {
+                    if let Ok(v) = serde_json::from_str::<Value>(line)
+                        && v["fields"]["event"] == "host_started"
+                    {
+                        host.origin =
+                            format!("http://{}", v["fields"]["address"].as_str().unwrap());
+                        return true;
+                    }
+                }
+                false
+            },
+            "Host startup",
+        )
+        .await;
+        assert_eq!(c.version(), 8);
+        host
+    }
+
+    async fn exit(mut self, crash: bool) {
+        if crash {
+            self.child.kill().unwrap();
+        } else {
+            // SAFETY: this child belongs to the test and has not been reaped.
+            assert_eq!(
+                unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) },
+                0
+            );
+        }
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            until(|| self.child.try_wait().unwrap().is_some(), "Host exit"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(self.child.wait().unwrap().success(), !crash);
+    }
+
+    async fn request(&self, method: Method, path: &str, body: Value, status: u16) -> Value {
+        let res = self
+            .http
+            .request(method, format!("{}{path}", self.origin))
+            .header("Content-Type", "application/json")
+            .body(if body.is_null() {
+                String::new()
+            } else {
+                body.to_string()
+            })
+            .send()
+            .await
+            .unwrap();
+        if path.ends_with("/work-slices") {
+            assert_eq!(res.headers()["cache-control"], "no-store");
+        }
+        let code = res.status().as_u16();
+        let body = res.text().await.unwrap();
+        assert_eq!(code, status, "{path}: {body}");
+        serde_json::from_str(&body).unwrap()
+    }
+
+    async fn get(&self, part: &str) -> Value {
+        self.request(Method::GET, &format!("{MISSION}/{part}"), Value::Null, 200)
+            .await
+    }
+
+    async fn build(&self) -> Value {
+        let mut req = fixture("specify/save-spec");
+        req["request_id"] = json!(id());
+        self.request(Method::PUT, &format!("{MISSION}/specification"), req, 201)
+            .await;
+        self.request(
+            Method::POST,
+            &format!("{MISSION}/specification/approval"),
+            fixture("specify/approve-spec"),
+            200,
+        )
+        .await;
+        let mut op = fixture("build/approve");
+        op["projects"] = self.get("build-preview").await["projects"].clone();
+        self.request(Method::POST, &format!("{MISSION}/build"), op, 202)
+            .await
+    }
+
+    async fn poll(&self, ready: impl Fn(&Value) -> bool) -> Value {
+        let end = tokio::time::Instant::now() + Duration::from_secs(40);
+        loop {
+            let v = self.get("work-slices").await;
+            if ready(&v) {
+                return v;
+            }
+            assert!(tokio::time::Instant::now() < end, "timeout: {v}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn leader_graph_requires_ready_build_and_rejects_invalid_submissions_atomically() {
+    let mut foreign = graph();
+    foreign["slices"][0]["project_id"] = json!(id());
+    let mut duplicate = graph();
+    duplicate["slices"][2]["depends_on"] = json!(["a", "a"]);
+    let mut cycle = graph();
+    cycle["slices"][0]["depends_on"] = json!(["join"]);
+    let mut extra = graph();
+    extra["slices"][0]["path"] = json!("/private/path");
+    for answer in [
+        "not JSON".to_owned(),
+        foreign.to_string(),
+        duplicate.to_string(),
+        cycle.to_string(),
+        extra.to_string(),
+    ] {
+        let c = case(&answer);
+        let host = Host::start(&c).await;
+        c.hold("worktree");
+        let build = host.build().await;
+        c.reached("worktree").await;
+        assert_eq!(
+            host.get("work-slices").await,
+            json!({
+                "build_id":build["build_id"],"graph_state":"pending","error_code":null,"slices":[]
+            })
+        );
+        assert!(c.prompts().is_empty());
+        c.release("worktree");
+        let state = host.poll(|s| s["graph_state"] == "failed").await;
+        assert_eq!(
+            state,
+            json!({
+                "build_id":build["build_id"],"graph_state":"failed","error_code":"graph_invalid","slices":[]
+            })
+        );
+        assert_eq!(c.prompts().len(), 1);
+        assert_eq!(
+            fs::read_to_string(c.0.join("created"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        assert!(git(&c.0.join("API"), &["branch", "--list", "sakti/w/*"]).is_empty());
+        host.exit(false).await;
+    }
+}
+
+fn worker(c: &Case, slice: &Value) -> std::path::PathBuf {
+    c.worktrees()
+        .parent()
+        .unwrap()
+        .join("workers")
+        .join(slice["attempt"]["attempt_id"].as_str().unwrap())
+}
+
+#[tokio::test]
+async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
+    let c = case(&graph().to_string());
+    let repo = c.0.join("API");
+    let pin = git(&repo, &["rev-parse", "HEAD"]);
+    let index = fs::read(repo.join(".git/index")).unwrap();
+    let host = Host::start(&c).await;
+    let build = host.build().await;
+    let s = host.poll(|s| s["slices"][1]["state"] == "prepared").await;
+    assert_eq!(s["build_id"], build["build_id"]);
+    assert_eq!(s["graph_state"], "ready");
+    assert_eq!(s["error_code"], Value::Null);
+    assert_eq!(s["slices"].as_array().unwrap().len(), 3);
+    assert!(!s.to_string().contains(c.0.to_str().unwrap()));
+    let slices = &s["slices"];
+    assert_eq!(slices[0]["id"], "z");
+    assert_eq!(slices[1]["id"], "a");
+    assert_eq!(slices[2]["depends_on"], json!(["a", "z"]));
+    assert_eq!(slices[2]["state"], "pending");
+    assert!(slices[2]["attempt"].is_null());
+    assert_ne!(
+        slices[0]["attempt"]["attempt_id"],
+        slices[1]["attempt"]["attempt_id"]
+    );
+    assert_ne!(
+        slices[0]["attempt"]["branch"],
+        slices[1]["attempt"]["branch"]
+    );
+    for slice in [&slices[0], &slices[1]] {
+        let dir = worker(&c, slice);
+        assert_eq!(slice["state"], "prepared");
+        assert_eq!(slice["attempt"]["base_commit"], pin);
+        assert_eq!(slice["attempt"].as_object().unwrap().len(), 4);
+        assert!(slice["attempt"]["error_code"].is_null());
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]), pin);
+        assert_eq!(
+            git(&dir, &["branch", "--show-current"]),
+            slice["attempt"]["branch"].as_str().unwrap()
+        );
+        assert_eq!(fs::read_to_string(dir.join("source.txt")).unwrap(), "API");
+    }
+    assert_eq!(git(&repo, &["rev-parse", "refs/heads/main"]), pin);
+    assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+    assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        fs::read_to_string(repo.join("source.txt")).unwrap(),
+        "uncommitted"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("notes.txt")).unwrap(),
+        "private notes"
+    );
+    let prompts = c.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["model"], "large");
+    assert!(
+        Path::new(prompts[0]["cwd"].as_str().unwrap()).starts_with(c.0.join("data/proposal-cwd"))
+    );
+    let context = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
+    assert!(context.contains("Shared search") && context.contains(&pin) && context.contains(API));
+    assert!(!context.contains(repo.to_str().unwrap()));
+    host.exit(false).await;
+    let host = Host::start(&c).await;
+    assert_eq!(host.get("work-slices").await, s);
+    assert_eq!(c.prompts().len(), 1);
+    host.exit(false).await;
+}
+
+fn gated_case() -> Case {
+    let mut answer = graph();
+    answer["slices"].as_array_mut().unwrap().truncate(1);
+    let c = case(&answer.to_string());
+    let python = fs::read_link(c.0.join("python3")).unwrap();
+    let git = c.0.join("git");
+    fs::rename(&git, c.0.join("build-git")).unwrap();
+    fs::write(
+        &git,
+        format!(
+            "#!{}\n{}",
+            python.display(),
+            include_str!("work_slice_fixtures/git.py")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(git, fs::Permissions::from_mode(0o700)).unwrap();
+    c
+}
+
+#[tokio::test]
+async fn kill_after_claim_and_after_git_recovers_same_attempt_without_repinning() {
+    for point in ["claim", "created"] {
+        let c = gated_case();
+        c.hold(point);
+        let host = Host::start(&c).await;
+        host.build().await;
+        c.reached(point).await;
+        let snapshot = host.get("work-slices").await;
+        let first = &snapshot["slices"][0];
+        let dir = worker(&c, first);
+        assert_eq!(first["state"], "preparing");
+        assert_eq!(dir.join(".git").exists(), point == "created");
+        let mission = c.worktrees().join(API);
+        let before = git(&mission, &["rev-parse", "HEAD"]);
+        assert_eq!(first["attempt"]["base_commit"], before);
+        git(
+            &mission,
+            &["commit", "-q", "--allow-empty", "-m", "Mission advances"],
+        );
+        let advanced = git(&mission, &["rev-parse", "HEAD"]);
+        assert_ne!(before, advanced);
+        host.exit(true).await;
+        c.release(point);
+        let host = Host::start(&c).await;
+        let recovered = host.poll(|v| v["slices"][0]["state"] == "prepared").await;
+        assert_eq!(recovered["slices"][0]["attempt"], first["attempt"]);
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]), before);
+        assert_eq!(git(&mission, &["rev-parse", "HEAD"]), advanced);
+        assert_eq!(
+            fs::read_to_string(c.0.join("created"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        assert_eq!(c.prompts().len(), 1);
+        host.exit(false).await;
+    }
+}
+
+#[tokio::test]
+async fn foreign_contents_in_reserved_directory_require_intervention() {
+    let c = gated_case();
+    c.hold("claim");
+    let host = Host::start(&c).await;
+    host.build().await;
+    c.reached("claim").await;
+    let original = host.get("work-slices").await;
+    let dir = worker(&c, &original["slices"][0]);
+    host.exit(true).await;
+    c.release("claim");
+    fs::write(dir.join("foreign"), "retain").unwrap();
+    for _ in 0..2 {
+        let host = Host::start(&c).await;
+        let s = host
+            .poll(|v| v["slices"][0]["state"] == "needs_attention")
+            .await;
+        let attempt = &s["slices"][0]["attempt"];
+        assert_eq!(
+            attempt["attempt_id"],
+            original["slices"][0]["attempt"]["attempt_id"]
+        );
+        assert_eq!(attempt["error_code"], "needs_attention");
+        assert_eq!(fs::read_to_string(dir.join("foreign")).unwrap(), "retain");
+        assert!(!dir.join(".git").exists());
+        assert_eq!(c.prompts().len(), 1);
+        host.exit(false).await;
+    }
+}
+
+#[tokio::test]
+async fn dispatched_leader_is_terminal_on_crash_or_bounded_shutdown() {
+    for crash in [true, false] {
+        let c = case(&graph().to_string());
+        c.hold("leader");
+        let host = Host::start(&c).await;
+        host.build().await;
+        c.reached("leader").await;
+        assert_eq!(host.get("work-slices").await["graph_state"], "planning");
+        host.exit(crash).await;
+        c.release("leader");
+        let host = Host::start(&c).await;
+        let s = host.get("work-slices").await;
+        assert_eq!(s["graph_state"], "interrupted");
+        assert_eq!(s["error_code"], "host_interrupted");
+        assert_eq!(s["slices"], json!([]));
+        // Wait for the startup Build audit and two pump periods.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(host.get("work-slices").await, s);
+        assert_eq!(c.prompts().len(), 1);
+        host.exit(false).await;
+    }
+}
+
+#[tokio::test]
+async fn sanitized_errors_and_no_public_writer() {
+    let c = case("null");
+    let host = Host::start(&c).await;
+    let path = format!("{MISSION}/work-slices");
+    for (target, status, code) in [
+        (
+            "/v1/missions/bad/work-slices".into(),
+            400,
+            "invalid_request",
+        ),
+        (
+            format!("/v1/missions/{}/work-slices", id()),
+            404,
+            "mission_not_found",
+        ),
+        (path.clone(), 404, "build_not_found"),
+    ] {
+        assert_eq!(
+            host.request(Method::GET, &target, Value::Null, status)
+                .await,
+            json!({"code":code})
+        );
+    }
+    assert_eq!(
+        host.request(Method::POST, &path, graph(), 405).await,
+        json!({"code":"invalid_request"})
+    );
+    rusqlite::Connection::open(c.database())
+        .unwrap()
+        .execute_batch("ALTER TABLE slice_generations RENAME TO unavailable")
+        .unwrap();
+    assert_eq!(
+        host.request(Method::GET, &path, Value::Null, 503).await,
+        json!({"code":"store_unavailable"})
+    );
+    host.exit(false).await;
+}
