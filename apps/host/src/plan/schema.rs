@@ -14,7 +14,7 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             migrate_v1_to_v2(tx)
         }
         1 => migrate_v1_to_v2(tx),
-        2..=11 => Ok(()),
+        2..=12 => Ok(()),
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }

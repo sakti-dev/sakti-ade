@@ -7,15 +7,7 @@ pub(super) struct Graph {
     pub slices: Vec<Declaration>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Declaration {
-    pub id: String,
-    pub project_id: String,
-    pub title: String,
-    pub objective: String,
-    pub depends_on: Vec<String>,
-}
+pub(super) use crate::lifecycle_contract::SliceDeclaration as Declaration;
 
 impl Declaration {
     pub fn scheduled(&self, state: SliceState) -> Slice {
@@ -42,6 +34,9 @@ pub(super) fn parse(text: &str, approved: impl Fn(&str) -> bool) -> Option<Graph
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 || !approved(&s.project_id)
+                || s.worker
+                    .as_ref()
+                    .is_some_and(|w| !crate::lifecycle_contract::valid_worker(w))
                 || s.title.trim().is_empty()
                 || s.title.len() > 128
                 || s.objective.trim().is_empty()
@@ -84,6 +79,31 @@ mod tests {
         assert!(!valid(&json!([[good]]).to_string()));
         assert!(!valid(&json!({"slices":[good, good]}).to_string()));
         assert!(!valid(&json!({"slices":[]}).to_string()));
+        let assigned = |worker: serde_json::Value| {
+            let mut slice = good.clone();
+            slice["worker"] = worker;
+            json!({"slices":[slice]}).to_string()
+        };
+        let pi = assigned(json!({"agent_id":"pi","model":null,"options":{"thinking":"low"}}));
+        assert!(valid(&pi));
+        assert!(!valid(&pi.replace(
+            r#""thinking":"low""#,
+            r#""thinking":"high","thinking":"low""#
+        )));
+        for bad in [
+            json!(null),
+            json!(["pi", null, {}]),
+            json!({"agent_id":"pi","options":{}}),
+            json!({"agent_id":"pi","model":null}),
+            json!({"agent_id":"vibe","model":null,"options":{}}),
+            json!({"agent_id":"pi","model":null,"options":{"thinking":1}}),
+            json!({"agent_id":"pi","model":null,"options":{"permission":"approve"}}),
+            json!({"agent_id":"pi","model":null,"options":{"reasoning":"low "}}),
+            json!({"agent_id":"pi","model":"é".repeat(129),"options":{}}),
+            json!({"agent_id":"pi","model":null,"options":{},"profile_id":null}),
+        ] {
+            assert!(!valid(&assigned(bad)));
+        }
         for (key, value) in [
             ("id", json!("a/b")),
             ("id", json!("a".repeat(65))),

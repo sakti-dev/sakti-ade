@@ -94,7 +94,7 @@ pub(super) struct Ledger {
     receipts: Vec<Receipt>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Original {
     slices: Vec<SliceDeclaration>,
@@ -215,7 +215,9 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
     }
 
     let mut accepted = Vec::new();
-    let original = serde_json::from_str::<Original>(&graph)?.slices;
+    let Some(Original { slices: original }) = review::parse(&graph) else {
+        return Ok(None);
+    };
     if !review::extend(&mut accepted, original, &members, false) {
         return Ok(None);
     }
@@ -225,14 +227,10 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
     let mut round = 1u32;
     while let Some(r) = rows.next()? {
         round = round.checked_add(1).ok_or(DB)?;
-        if round != r.get::<_, u32>(0)?
-            || !review::extend(
-                &mut accepted,
-                serde_json::from_str(&r.get::<_, String>(1)?)?,
-                &members,
-                false,
-            )
-        {
+        let Some(extra) = review::parse(&r.get::<_, String>(1)?) else {
+            return Ok(None);
+        };
+        if round != r.get::<_, u32>(0)? || !review::extend(&mut accepted, extra, &members, false) {
             return Ok(None);
         }
     }

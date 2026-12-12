@@ -471,3 +471,75 @@ async fn unknown_project_cannot_authorize_and_manual_changes_require_exact_nonbl
         "2"
     );
 }
+
+#[tokio::test]
+async fn supplemental_worker_is_exact_or_the_entire_response_is_discarded() {
+    for worker in [
+        json!(null),
+        json!(["pi", null, {}]),
+        json!({"agent_id":"Pi","model":null,"options":{}}),
+        json!({"agent_id":"pi","options":{}}),
+        json!({"agent_id":"pi","model":null,"options":{"mode":"full_access"}}),
+        json!({"agent_id":"pi","model":" private","options":{}}),
+        json!({"agent_id":"pi","model":null,"options":{},"profile_id":null}),
+    ] {
+        let f = Fixture::new();
+        let mut graph = cases()["rework"].clone();
+        let mut tail = graph[0].clone();
+        tail["id"] = json!("more");
+        tail["worker"] = worker;
+        graph.as_array_mut().unwrap().push(tail);
+        let s = f.open(scripted(cases()["fail"].clone(), graph));
+        tick(&s).await;
+        tick(&s).await;
+        assert_eq!(
+            f.get("SELECT CAST(round AS TEXT) FROM lifecycle_state"),
+            "1"
+        );
+        assert_eq!(
+            f.get("SELECT CAST(count(*) AS TEXT) FROM lifecycle_rework"),
+            "0"
+        );
+        assert_eq!(
+            f.get("SELECT state FROM verify_runs WHERE kind='leader'"),
+            "failed"
+        );
+        assert_eq!(f.phase(), "build");
+    }
+    let f = Fixture::new();
+    let mut graph = cases()["rework"].clone();
+    graph[0]["worker"] = json!({"agent_id":"codex","model":"mini","options":{"reasoning":"low"}});
+    let answer = graph.to_string();
+    let s = f.open(Ports::managed(
+        f.root.clone(),
+        Arc::new(move |req, tx, _| {
+            assert_eq!(req.selection.configuration.agent_id, "vibe");
+            let text = if req.instructions.contains("frozen Mission Leader") {
+                assert!(
+                    req.instructions
+                        .contains(lifecycle_contract::WORKER_INSTRUCTIONS)
+                );
+                answer.clone()
+            } else {
+                assert!(
+                    !req.instructions
+                        .contains(lifecycle_contract::WORKER_INSTRUCTIONS)
+                );
+                cases()["fail"].to_string()
+            };
+            Box::pin(async move {
+                tx.send(RunEvent::TextDelta(text)).await.unwrap();
+                Ok(sakti_runtime_contract::RunCompletion {
+                    provider_session_id: None,
+                })
+            })
+        }),
+    ));
+    tick(&s).await;
+    tick(&s).await;
+    let stored = f.get("SELECT graph_json FROM lifecycle_rework WHERE round=2");
+    assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), graph);
+    f.integrate(P, "api-empty-response-fix");
+    tick(&f.open(pass())).await;
+    assert_eq!(f.phase(), "in_review");
+}

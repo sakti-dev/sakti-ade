@@ -113,7 +113,7 @@ impl Host {
             "Host startup",
         )
         .await;
-        assert_eq!(c.version(), 11);
+        assert_eq!(c.version(), 12);
         host
     }
 
@@ -149,7 +149,7 @@ impl Host {
             .send()
             .await
             .unwrap();
-        if path.ends_with("/work-slices") {
+        if path.ends_with("/work-slices") || path.ends_with("/workers") {
             assert_eq!(res.headers()["cache-control"], "no-store");
         }
         let code = res.status().as_u16();
@@ -196,6 +196,8 @@ impl Host {
 
 #[tokio::test]
 async fn leader_graph_requires_ready_build_and_rejects_invalid_submissions_atomically() {
+    let mut bad_worker = graph();
+    bad_worker["slices"][2]["worker"] = json!({"agent_id":"other","model":null,"options":{}});
     let mut foreign = graph();
     foreign["slices"][0]["project_id"] = json!(id());
     let mut duplicate = graph();
@@ -206,6 +208,7 @@ async fn leader_graph_requires_ready_build_and_rejects_invalid_submissions_atomi
     extra["slices"][0]["path"] = json!("/private/path");
     for answer in [
         "not JSON".to_owned(),
+        bad_worker.to_string(),
         foreign.to_string(),
         duplicate.to_string(),
         cycle.to_string(),
@@ -379,13 +382,45 @@ async fn resume_all_releases_a_review_parked_before_its_first_queue() {
 
 #[tokio::test]
 async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
-    let c = case(&graph().to_string());
+    let mut answer = graph();
+    answer["slices"][0]["worker"] = json!({"agent_id":"pi","model":null,"options":{}});
+    let c = case(&answer.to_string());
     let repo = c.0.join("API");
     let pin = git(&repo, &["rev-parse", "HEAD"]);
     let index = fs::read(repo.join(".git/index")).unwrap();
     let host = Host::start(&c).await;
     let build = host.build().await;
-    let s = host.poll(|s| s["slices"][1]["state"] == "prepared").await;
+    let s = host
+        .poll(|s| {
+            s["slices"][0]["worker_blocker"] == "runtime_unavailable"
+                && s["slices"][1]["worker_blocker"] == "runtime_unavailable"
+        })
+        .await;
+    let rows = &s["slices"];
+    assert_eq!(rows[0]["worker"], answer["slices"][0]["worker"]);
+    assert_eq!(
+        rows[0]["worker_selection"],
+        json!({"agent_id":"pi","model":null,"source":"slice","frozen":true})
+    );
+    assert!(rows[1].get("worker").is_none());
+    assert_eq!(
+        rows[2]["worker_selection"],
+        json!({"agent_id":"mistral-vibe","model":"large","source":"mission_default","frozen":false})
+    );
+    assert_eq!(rows[2].get("worker_blocker"), Some(&Value::Null));
+    let workers = host.get("workers").await;
+    assert_eq!(workers["workers"].as_array().unwrap().len(), 2);
+    for row in &rows.as_array().unwrap()[..2] {
+        let current = workers["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["attempt"]["attempt_id"] == row["attempt"]["attempt_id"])
+            .unwrap();
+        assert_eq!(current["selection"], row["worker_selection"]);
+        assert_eq!(current["error_code"], row["worker_blocker"]);
+        assert!(current.get("pending_permission").is_some());
+    }
     assert_eq!(s["build_id"], build["build_id"]);
     assert_eq!(s["graph_state"], "ready");
     assert_eq!(s["error_code"], Value::Null);
@@ -437,6 +472,9 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     );
     let context = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
     assert!(context.contains("Shared search") && context.contains(&pin) && context.contains(API));
+    for term in ["worker", "mistral-vibe", "pi", "codex", "antigravity"] {
+        assert!(context.contains(term));
+    }
     assert!(!context.contains(repo.to_str().unwrap()));
     host.exit(false).await;
     let host = Host::start(&c).await;
@@ -448,6 +486,7 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
 fn gated_case() -> Case {
     let mut answer = graph();
     answer["slices"].as_array_mut().unwrap().truncate(1);
+    answer["slices"][0]["worker"] = json!({"agent_id":"pi","model":"local","options":{}});
     let c = case(&answer.to_string());
     let python = fs::read_link(c.0.join("python3")).unwrap();
     let git = c.0.join("git");
@@ -477,6 +516,11 @@ async fn kill_after_claim_and_after_git_recovers_same_attempt_without_repinning(
         let first = &snapshot["slices"][0];
         let dir = worker(&c, first);
         assert_eq!(first["state"], "preparing");
+        assert_eq!(
+            first["worker_selection"],
+            json!({"agent_id":"pi","model":"local","source":"slice","frozen":false})
+        );
+        assert_eq!(first.get("worker_blocker"), Some(&Value::Null));
         assert_eq!(dir.join(".git").exists(), point == "created");
         let mission = c.worktrees().join(API);
         let before = git(&mission, &["rev-parse", "HEAD"]);

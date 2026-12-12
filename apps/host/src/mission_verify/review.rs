@@ -68,7 +68,7 @@ fn failure(code: RunErrorCode, dispatch: DispatchState) -> RunFailure {
     RunFailure { code, dispatch }
 }
 
-fn parse<T: DeserializeOwned + Serialize>(text: &str) -> Option<T> {
+pub(super) fn parse<T: DeserializeOwned + Serialize>(text: &str) -> Option<T> {
     if text.is_empty() || text.len() > LIMIT {
         return None;
     }
@@ -96,8 +96,19 @@ impl Ports {
                 let adapter = adapter.clone();
                 Box::pin(async move {
                     let prompt = serde_json::to_string(&request);
+                    let purpose = format!(
+                        "{LEADER} {}",
+                        crate::lifecycle_contract::WORKER_INSTRUCTIONS
+                    );
                     adapter
-                        .invoke(request.run_id, request.leader, LEADER, prompt, output, stop)
+                        .invoke(
+                            request.run_id,
+                            request.leader,
+                            &purpose,
+                            prompt,
+                            output,
+                            stop,
+                        )
                         .await
                 })
             }),
@@ -252,6 +263,9 @@ pub(super) fn extend(
                 || d.objective.trim().is_empty()
                 || d.objective.len() > 2048
                 || d.depends_on.len() > 32
+                || d.worker
+                    .as_ref()
+                    .is_some_and(|w| !crate::lifecycle_contract::valid_worker(w))
                 || !members
                     .iter()
                     .any(|p| p.id == d.project_id && (!new || p.merged.is_none()))

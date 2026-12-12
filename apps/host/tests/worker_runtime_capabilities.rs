@@ -88,6 +88,7 @@ fn run(f: &Case, agent: &str) -> WorkerRun {
         permission_mode: PermissionMode::FullAccess,
         operation_id: id(),
         slice: SliceDeclaration {
+            worker: None,
             id: "api".into(),
             project_id: PROJECT.into(),
             title: "test".into(),
@@ -276,6 +277,18 @@ async fn malformed_requests_never_enter_the_adapter() {
         |r| r.specification.revision += 1,
         |r| r.operation_id = "not-a-uuid".into(),
         |r| r.selection.profile_id = Some("bad".into()),
+        // An override cannot carry even a syntactically valid Leader profile.
+        |r| r.slice.worker = Some(r.selection.configuration.clone()),
+        |r| {
+            r.selection.profile_id = None;
+            r.slice.worker = Some(r.selection.configuration.clone());
+            r.selection.configuration.model = None;
+        },
+        |r| {
+            r.selection.profile_id = None;
+            r.slice.worker = Some(r.selection.configuration.clone());
+            r.selection.configuration.options.clear();
+        },
         |r| r.selection.configuration.model = Some(" ".into()),
         |r| r.selection.configuration.model = Some("é".repeat(129)),
         |r| r.selection.configuration.model = Some("large\nsmall".into()),
@@ -497,4 +510,104 @@ async fn sorted_modes_and_providers_and_no_untrusted_failure_text() {
         read(&app, reqwest::Method::GET, 503).await,
         json!({"code":"store_unavailable"})
     );
+}
+
+#[tokio::test]
+async fn same_project_two_assignments_and_unchanged_default_use_distinct_managed_ports() {
+    let pi = json!({"agent_id":"pi","model":"p","options":{"thought_level":"low"}});
+    let codex = json!({"agent_id":"codex","model":null,"options":{"reasoning":"medium"}});
+    let f = Case::assigned(
+        &["api", "tests", "legacy"],
+        &[("api", pi.clone()), ("tests", codex.clone())],
+        false,
+    );
+    let profile = id();
+    f.db()
+        .execute(
+            "UPDATE mission_approvals SET selection_json=json_set(selection_json,'$.profile_id',?)",
+            [&profile],
+        )
+        .unwrap();
+    let a = f.reserve("api");
+    let b = f.reserve("tests");
+    let h = harnesses::open(&f.data).unwrap();
+    install(&f, "full_access");
+    let left = Calls::default();
+    let right = Calls::default();
+    let s = f.service(managed_port_with_backends(
+        h,
+        vec![
+            backend(probe(provider("pi")), &left),
+            backend(probe(provider("codex")), &right),
+        ],
+    ));
+    let pump = start(&s);
+    f.wait(&a, "completed").await;
+    f.wait(&b, "completed").await;
+    f.receipt("api");
+    f.receipt("tests");
+    let legacy = f.claim().await;
+    f.wait(&legacy.attempt_id, "completed").await;
+    stop(pump).await;
+    for (calls, key, expected) in [(left, a, pi), (right, b, codex)] {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].attempt.attempt_id, key);
+        assert_eq!(
+            serde_json::to_value(&calls[0].selection).unwrap(),
+            json!({"configuration":expected,"profile_id":null})
+        );
+    }
+    let list = f.http(&s).await.get().await;
+    assert_eq!(
+        list["workers"][2]["selection"],
+        json!({"agent_id":"mistral-vibe","model":"large","source":"mission_default","frozen":true})
+    );
+    let original: String = f
+        .db()
+        .query_row(
+            "SELECT selection_json FROM worker_control WHERE attempt_id=?",
+            [&legacy.attempt_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&original).unwrap()["profile_id"],
+        profile
+    );
+}
+
+#[tokio::test]
+async fn unsupported_and_unavailable_slice_never_fall_back() {
+    for (mode, state, blocker) in [
+        ("full_access", "failed", "runtime_unavailable"),
+        ("ask_for_approval", "paused", "policy_unsupported"),
+    ] {
+        let worker = json!({"agent_id":"codex","model":null,"options":{}});
+        let f = Case::assigned(&["api"], &[("api", worker)], false);
+        let key = f.reserve("api");
+        let mut descriptor = provider("codex");
+        descriptor.ready = false;
+        descriptor.blocker = Some("runtime_unavailable".into());
+        let calls = Calls::default();
+        let s = f.service(managed_port_with_backends(
+            harnesses::open(&f.data).unwrap(),
+            vec![backend(probe(descriptor), &calls)],
+        ));
+        let http = f.http(&s).await;
+        if mode != "full_access" {
+            http.mode(mode).await;
+        }
+        let pump = start(&s);
+        f.wait(&key, state).await;
+        stop(pump).await;
+        let row = &http.get().await["workers"][0];
+        assert_eq!(row["error_code"], blocker);
+        assert_eq!(row["permission_mode"], mode);
+        assert_eq!(
+            row["selection"],
+            json!({"agent_id":"codex","model":null,"source":"slice","frozen":true})
+        );
+        assert!(calls.lock().unwrap().is_empty());
+    }
 }

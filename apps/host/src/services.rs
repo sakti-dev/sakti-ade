@@ -319,7 +319,7 @@ fn migrate(root: &Path) -> Result<(), String> {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(2..=11).contains(&version) {
+        if !(2..=12).contains(&version) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version < 3 {
@@ -358,6 +358,10 @@ fn migrate(root: &Path) -> Result<(), String> {
         if version < 11 {
             tx.execute_batch(worker_execution::restricted::SCHEMA)?;
             tx.pragma_update(None, "user_version", 11)?;
+        }
+        if version < 12 {
+            tx.execute_batch(include_str!("worker_execution/worker_selection_v12.sql"))?;
+            tx.pragma_update(None, "user_version", 12)?;
         }
         crate::mission_lifecycle::park(&tx)?;
         // A committed Leader intent may have reached ACP. Never replay it on startup.

@@ -218,6 +218,9 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
             let Some((state, _)) = current(c, build, &id)? else {
                 return Ok(Err(absent(c, build, &id)?));
             };
+            if store::current_selection(c, mid, build, &id)?.is_none() {
+                return Ok(Err(STALE));
+            }
             if store::action_schema(c)? {
                 match store::decide(c, &id, &p, &decision)? {
                     Ok(new) => accepted = new,
@@ -351,7 +354,7 @@ fn snapshot(c: &Connection, mid: &str) -> Outcome<Vec<Value>> {
             let slice = item.slice();
             let Some(a) = item.attempt else { continue };
             if let Some(mut row) = c.query_row(
-                "SELECT w.state,w.permission_mode,w.error_code,p.permission_id,p.summary
+                "SELECT w.state,w.permission_mode,w.error_code,p.permission_id,p.summary,k.selection_json
                  FROM lifecycle_current_workers x
                  JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
                  JOIN worker_control k USING(attempt_id)
@@ -365,7 +368,9 @@ fn snapshot(c: &Connection, mid: &str) -> Outcome<Vec<Value>> {
                     let mode: PermissionMode = store::parse(format!("\"{}\"",r.get::<_,String>(1)?))?;
                     let pending = r.get::<_,Option<String>>(3)?.zip(r.get::<_,Option<String>>(4)?)
                         .map(|(id,summary)| json!({"permission_id":id,"summary":summary}));
-                    Ok(json!({"attempt":key,"state":state,"permission_mode":mode,
+                    let frozen = store::parse(r.get(5)?)?;
+                    let selection = slices::selection_view(&frozen, slice.worker.is_some(), true);
+                    Ok(json!({"attempt":key,"state":state,"permission_mode":mode,"selection":selection,
                               "error_code":r.get::<_,Option<String>>(2)?,"pending_permission":pending}))
                 },
             ).optional()? {

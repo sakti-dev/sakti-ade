@@ -26,6 +26,16 @@ pub fn setup(names: &[&str]) -> Case {
 }
 
 pub fn service(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>) {
+    let result = v11(f, case);
+    f.db()
+        .execute_batch(include_str!(
+            "../../src/worker_execution/worker_selection_v12.sql"
+        ))
+        .unwrap();
+    result
+}
+
+pub fn v11(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>) {
     let (result, rx) = mpsc::channel(8);
     let restricted: RestrictedPiPort = Arc::new(move |run, events, mut stop, policy| {
         let result = result.clone();

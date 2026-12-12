@@ -3,7 +3,9 @@ use crate::builds::git;
 use rusqlite::{
     Connection, Error, OpenFlags, OptionalExtension, Result, TransactionBehavior, params,
 };
+use sakti_protocol::AgentSelection;
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -181,6 +183,8 @@ pub(crate) struct Snapshot {
 pub(crate) struct Published {
     #[serde(flatten)]
     pub(super) declaration: Declaration,
+    #[serde(flatten)]
+    worker: Option<WorkerView>,
     pub state: String,
     pub attempt: Option<Attempt>,
 }
@@ -254,13 +258,10 @@ pub(crate) fn lookup(c: &Connection, mid: &str) -> Result<Lookup> {
     }
     let mut slices = Vec::new();
     if let Some(raw) = graph {
-        let graph = if installed(c)? {
-            let mut original = super::graph::parse(&raw, |_| true).ok_or(Error::InvalidQuery)?;
-            extend(c, &build_id, &mut original)?;
-            original
-        } else {
-            serde_json::from_str::<Graph>(&raw).map_err(|_| Error::InvalidQuery)?
-        };
+        let mut graph = super::graph::parse(&raw, |_| true).ok_or(Error::InvalidQuery)?;
+        if installed(c)? {
+            extend(c, &build_id, &mut graph)?;
+        }
         for declaration in graph.slices {
             let (state, attempt) = match attempts.remove(&declaration.id) {
                 Some((pid, state, a)) if pid == declaration.project_id => (state, Some(a)),
@@ -269,6 +270,7 @@ pub(crate) fn lookup(c: &Connection, mid: &str) -> Result<Lookup> {
             };
             slices.push(Published {
                 declaration,
+                worker: None,
                 state,
                 attempt,
             });
@@ -283,6 +285,81 @@ pub(crate) fn lookup(c: &Connection, mid: &str) -> Result<Lookup> {
         error_code,
         slices,
     }))
+}
+
+// Retain approved JSON bytes for v11 requests and legacy profile provenance.
+pub(crate) fn approved_selection(c: &Connection, mid: &str) -> Result<(String, AgentSelection)> {
+    let raw: String = c.query_row(
+        "SELECT selection_json FROM mission_approvals WHERE mission_id=?",
+        [mid],
+        |row| row.get(0),
+    )?;
+    let approved = serde_json::from_str(&raw).map_err(|_| Error::InvalidQuery)?;
+    Ok((raw, approved))
+}
+
+#[derive(Serialize)]
+struct WorkerView {
+    worker_selection: Value,
+    worker_blocker: Option<String>,
+}
+
+pub(crate) fn selection_view(choice: &AgentSelection, explicit: bool, frozen: bool) -> Value {
+    json!({
+        "agent_id":choice.configuration.agent_id,
+        "model":choice.configuration.model,
+        "source":if explicit { "slice" } else { "mission_default" },
+        "frozen":frozen
+    })
+}
+
+// HTTP only. Use the same read transaction as lookup; don't reconcile or create
+// attempts here, and don't require Worker tables in the v8/v9 scheduler.
+pub(super) fn project(c: &Connection, mid: &str, graph: &mut Snapshot) -> Result<()> {
+    if graph.slices.is_empty() {
+        return Ok(());
+    }
+    let (_, approved) = approved_selection(c, mid)?;
+    let installed: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_control')",
+        [],
+        |r| r.get(0),
+    )?;
+    for item in &mut graph.slices {
+        let d = &item.declaration;
+        let bound = match &item.attempt {
+            Some(a) if installed => c
+                .query_row(
+                    "SELECT k.selection_json,w.error_code FROM lifecycle_current_workers x
+                 JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+                 LEFT JOIN worker_control k USING(attempt_id)
+                 WHERE x.build_id=? AND x.slice_id=? AND x.project_id=? AND x.attempt_id=?",
+                    params![graph.build_id, d.id, d.project_id, a.attempt_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?,
+            _ => None,
+        };
+        let frozen = bound.is_some();
+        let (choice, blocker) = match bound {
+            Some((raw, code)) => (
+                serde_json::from_str(&raw).map_err(|_| Error::InvalidQuery)?,
+                code,
+            ),
+            None => (
+                crate::lifecycle_contract::resolve_worker(d.worker.as_ref(), &approved),
+                None,
+            ),
+        };
+        item.worker = Some(WorkerView {
+            worker_selection: selection_view(&choice, d.worker.is_some(), frozen),
+            // A pre-creation failure is already reported on the tree attempt.
+            worker_blocker: blocker.filter(|code| {
+                item.attempt.as_ref().and_then(|a| a.error_code.as_ref()) != Some(code)
+            }),
+        });
+    }
+    Ok(())
 }
 
 // v8/v9 and the existing scheduling tests intentionally have no lifecycle tables.
@@ -323,6 +400,9 @@ fn extend(c: &Connection, build: &str, graph: &mut Graph) -> Result<()> {
     while let Some(row) = rows.next()? {
         round = round.checked_add(1).ok_or(Error::InvalidQuery)?;
         let raw: String = row.get(1)?;
+        if raw.len() > 32 * 1024 {
+            return Err(Error::InvalidQuery);
+        }
         let supplemental: Vec<Declaration> =
             serde_json::from_str(&raw).map_err(|_| Error::InvalidQuery)?;
         if row.get::<_, u32>(0)? != round
@@ -355,6 +435,9 @@ fn extend(c: &Connection, build: &str, graph: &mut Graph) -> Result<()> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             || s.depends_on.len() > 32
+            || s.worker
+                .as_ref()
+                .is_some_and(|w| !crate::lifecycle_contract::valid_worker(w))
             || s.title.trim().is_empty()
             || s.title.len() > 128
             || s.objective.trim().is_empty()
@@ -373,12 +456,6 @@ fn extend(c: &Connection, build: &str, graph: &mut Graph) -> Result<()> {
 
 impl Published {
     pub(crate) fn slice(&self) -> crate::lifecycle_contract::SliceDeclaration {
-        crate::lifecycle_contract::SliceDeclaration {
-            id: self.declaration.id.clone(),
-            project_id: self.declaration.project_id.clone(),
-            title: self.declaration.title.clone(),
-            objective: self.declaration.objective.clone(),
-            depends_on: self.declaration.depends_on.clone(),
-        }
+        self.declaration.clone()
     }
 }

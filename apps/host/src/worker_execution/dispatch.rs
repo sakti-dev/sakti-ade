@@ -145,30 +145,6 @@ fn slice_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn selection_value(value: &str) -> bool {
-    value.len() <= 256
-        && !value.is_empty()
-        && value.trim() == value
-        && !value.chars().any(char::is_control)
-}
-
-// The Host only offers reasoning settings, never launch, permission or tool
-// switches. Providers must verify the exact model and each value before prompt;
-// a cached Agent catalog is neither a current allowlist nor installation proof.
-fn option(key: &str) -> bool {
-    matches!(
-        key,
-        "thinking"
-            | "reasoning"
-            | "reasoning_effort"
-            | "reasoning-effort"
-            | "thought_level"
-            | "thought-level"
-            | "thinking_level"
-            | "thinkingLevel"
-    )
-}
-
 fn valid(run: &WorkerRun) -> bool {
     let attempt = &run.attempt;
     let build = &run.build;
@@ -210,12 +186,11 @@ fn valid(run: &WorkerRun) -> bool {
             .all(|p| canonical(&p.project_id) && p.markdown.len() <= 16 * 1024)
         && serde_json::to_vec(content).is_ok_and(|bytes| bytes.len() <= 64 * 1024)
         && selection.profile_id.as_deref().is_none_or(canonical)
-        && config.model.as_deref().is_none_or(selection_value)
-        && config.options.len() <= 32
-        && config
-            .options
-            .iter()
-            .all(|(k, v)| option(k) && selection_value(v))
+        && crate::lifecycle_contract::valid_worker(config)
+        && slice
+            .worker
+            .as_ref()
+            .is_none_or(|declared| selection.profile_id.is_none() && declared == config)
         && run
             .checkpoint
             .as_deref()

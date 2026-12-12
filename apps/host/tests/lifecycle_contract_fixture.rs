@@ -100,3 +100,23 @@ fn schema_links_immutable_attempt_and_integration_evidence() {
         "a slice can have only one winning receipt"
     );
 }
+
+#[test]
+fn worker_replaces_the_whole_configuration_and_never_inherits_a_profile() {
+    use lifecycle_contract::{resolve_worker, valid_worker};
+    use serde_json::json;
+    let leader = serde_json::from_value(json!({
+        "configuration":{"agent_id":"mistral-vibe","model":"large","options":{"thinking":"high"}},
+        "profile_id":"33333333-3333-4333-8333-333333333333"
+    }))
+    .unwrap();
+    assert_eq!(resolve_worker(None, &leader), leader);
+    for id in ["mistral-vibe", "pi", "codex", "antigravity"] {
+        let declared =
+            serde_json::from_value(json!({"agent_id":id,"model":null,"options":{}})).unwrap();
+        assert!(valid_worker(&declared));
+        let choice = resolve_worker(Some(&declared), &leader);
+        assert_eq!(choice.configuration, declared);
+        assert!(choice.profile_id.is_none());
+    }
+}

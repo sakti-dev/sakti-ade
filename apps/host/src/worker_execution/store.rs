@@ -2,7 +2,7 @@
 use super::{Answer, PermissionProof, WorkerRun, restricted};
 use crate::{
     builds::git,
-    lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration},
+    lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration, resolve_worker},
     work_slices::{
         claims,
         store::{self as slices, Ledger, Lookup},
@@ -149,6 +149,10 @@ pub(super) fn reconcile(c: &Connection, mid: &str) -> Result<Option<Ledger>> {
     let Lookup::Found(snapshot) = slices::lookup(c, mid)? else {
         return Ok(None);
     };
+    if snapshot.slices.is_empty() {
+        return Ok(Some(ledger));
+    }
+    let (approved_json, approved) = slices::approved_selection(c, mid)?;
     for item in snapshot.slices {
         if !matches!(item.state.as_str(), "prepared" | "needs_attention") {
             continue;
@@ -182,10 +186,17 @@ pub(super) fn reconcile(c: &Connection, mid: &str) -> Result<Option<Ledger>> {
             "INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)",
             params![build, slice.id, slice.project_id, a.attempt_id],
         )?;
+        // This is the only freeze point. Reopening/resuming an existing binding
+        // never reserializes it; retries get their own new binding.
+        let effective = resolve_worker(slice.worker.as_ref(), &approved);
+        let frozen = if slice.worker.is_some() {
+            serde_json::to_string(&effective).map_err(|_| Error::InvalidQuery)?
+        } else {
+            approved_json.clone()
+        };
         c.execute(
-            "INSERT INTO worker_control(attempt_id,selection_json)
-                   SELECT ?,selection_json FROM mission_approvals WHERE mission_id=?",
-            params![a.attempt_id, mid],
+            "INSERT INTO worker_control(attempt_id,selection_json) VALUES(?,?)",
+            params![a.attempt_id, frozen],
         )?;
     }
     Ok(Some(ledger))
@@ -371,6 +382,10 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
         let Lookup::Found(snapshot) = slices::lookup(c, &ledger.mission)? else {
             continue;
         };
+        if snapshot.slices.is_empty() {
+            continue;
+        }
+        let (_, approved) = slices::approved_selection(c, &ledger.mission)?;
         for item in snapshot.slices {
             let slice = item.slice();
             let Some(a) = item.attempt else { continue };
@@ -383,10 +398,11 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
                  FROM lifecycle_current_workers x
                  JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
                  JOIN worker_control k USING(attempt_id)
-                 WHERE x.attempt_id=? AND w.state='prepared' AND k.safe=1 AND k.intent IS NULL
+                 WHERE x.attempt_id=? AND x.build_id=? AND x.slice_id=? AND x.project_id=?
+                   AND w.state='prepared' AND k.safe=1 AND k.intent IS NULL
                  AND NOT EXISTS (SELECT 1 FROM lifecycle_integrations i
                    WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id)",
-                    [&a.attempt_id],
+                    params![a.attempt_id, build, slice.id, slice.project_id],
                     |r| {
                         Ok((
                             r.get::<_, u64>(0)?,
@@ -400,6 +416,16 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
             else {
                 continue;
             };
+            let selection: AgentSelection = parse(selection)?;
+            if selection != resolve_worker(slice.worker.as_ref(), &approved) {
+                c.execute(
+                    "UPDATE lifecycle_worker_attempts SET state='needs_attention',
+                       version=version+1,error_code='stale_state'
+                     WHERE attempt_id=? AND version=? AND state='prepared'",
+                    params![a.attempt_id, version],
+                )?;
+                continue;
+            }
             // The v10 fake continuation is not authorization for a real tool.
             if permission.is_some() && (action_schema(c)? || mode(c, build)? != "full_access") {
                 c.execute(
@@ -436,7 +462,7 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
                 },
                 data_root: PathBuf::new(),
                 cwd: PathBuf::from(&a.path),
-                selection: parse::<AgentSelection>(selection)?,
+                selection,
                 specification: parse(ledger.specification.clone())?,
                 operation_id: operation.clone(),
                 permission_mode: parse(format!("\"{selected}\""))?,
@@ -468,6 +494,48 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
     Ok(None)
 }
 
+// In the caller's transaction, bind the graph and its exact reservation to
+// the current attempt. Both decision and send/claim paths must re-prove this.
+pub(super) fn current_selection(
+    c: &Connection,
+    mid: &str,
+    build: &str,
+    attempt: &str,
+) -> Result<Option<(SliceDeclaration, AgentSelection)>> {
+    let Lookup::Found(graph) = slices::lookup(c, mid)? else {
+        return Ok(None);
+    };
+    if graph.build_id != build {
+        return Ok(None);
+    }
+    let Some(item) = graph.slices.iter().find(|item| {
+        item.state == "prepared"
+            && item
+                .attempt
+                .as_ref()
+                .is_some_and(|a| a.attempt_id == attempt)
+    }) else {
+        return Ok(None);
+    };
+    let slice = item.slice();
+    let Some(frozen) = c
+        .query_row(
+            "SELECT k.selection_json FROM lifecycle_current_workers x
+         JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+         JOIN worker_control k USING(attempt_id)
+         WHERE x.attempt_id=? AND x.build_id=? AND x.slice_id=? AND x.project_id=?",
+            params![attempt, build, slice.id, slice.project_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let (_, approved) = slices::approved_selection(c, mid)?;
+    let expected = resolve_worker(slice.worker.as_ref(), &approved);
+    Ok((parse::<AgentSelection>(frozen)? == expected).then_some((slice, expected)))
+}
+
 pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
     let key = &job.run.attempt;
     if authorized(c, &job.ledger.mission)?.as_ref() != Some(&job.ledger)
@@ -476,18 +544,12 @@ pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
     {
         return Ok(false);
     }
-    let frozen: String = c.query_row(
-        "SELECT selection_json FROM worker_control WHERE attempt_id=?",
-        [&key.attempt_id],
-        |r| r.get(0),
-    )?;
-    if parse::<AgentSelection>(frozen)? != job.run.selection {
-        return Ok(false);
-    }
-    let Lookup::Found(snapshot) = slices::lookup(c, &job.ledger.mission)? else {
+    let Some((declaration, selection)) =
+        current_selection(c, &job.ledger.mission, &key.build_id, &key.attempt_id)?
+    else {
         return Ok(false);
     };
-    if !snapshot.slices.iter().any(|s| s.slice() == job.run.slice) {
+    if declaration != job.run.slice || selection != job.run.selection {
         return Ok(false);
     }
     c.query_row(
@@ -501,13 +563,13 @@ pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
          WHERE w.attempt_id=? AND w.build_id=? AND w.slice_id=? AND w.project_id=?
            AND w.version=? AND w.state=? AND w.base_commit=? AND w.branch=? AND w.path=?
            AND w.directory_id=? AND w.permission_mode=? AND k.intent IS NULL
-           AND k.selection_json=m.selection_json AND a.state='prepared'
+           AND m.mission_id=? AND a.state='prepared'
            AND r.operation_id=? AND r.generation=w.version AND r.reaped=0
            AND NOT EXISTS (SELECT 1 FROM lifecycle_integrations i
              WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id))",
         params![key.attempt_id,key.build_id,key.slice_id,key.project_id,job.generation,expected,
                 job.pin,job.branch,job.run.cwd.to_str(),job.directory,mode_name(job.run.permission_mode),
-                job.run.operation_id],
+                job.ledger.mission,job.run.operation_id],
         |r| r.get(0),
     )
 }

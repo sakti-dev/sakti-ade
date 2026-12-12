@@ -37,13 +37,39 @@ use worker_restricted_fixtures::{pending, service, setup};
 
 #[tokio::test]
 async fn command_decision_is_exact_single_use_and_not_a_completion() {
-    let f = setup(&["api"]);
+    // The approved Leader is Vibe; only this slice may use the Pi bridge.
+    let pi = json!({"agent_id":"pi","model":null,"options":{}});
+    let f = Case::assigned(&["api"], &[("api", pi)], true);
     let attempt = f.reserve("api");
     let (s, mut seen) = service(&f, "two");
     let http = f.http(&s).await;
     http.mode("ask_for_approval").await;
     let pump = start(&s);
     let first = pending(&http).await;
+    assert_eq!(
+        http.get().await["workers"][0]["selection"]["source"],
+        "slice"
+    );
+    let mut db = f.db();
+    assert!(
+        db.execute("UPDATE worker_control SET selection_json='{}'", [])
+            .is_err()
+    );
+    for change in [
+        "UPDATE worker_runs SET generation=generation+1",
+        "UPDATE worker_action_requests SET selection_json='{}'",
+        "DELETE FROM lifecycle_current_workers",
+    ] {
+        let tx = db.transaction().unwrap();
+        tx.execute(change, []).unwrap();
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM worker_live_actions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        tx.rollback().unwrap();
+    }
     assert!(seen.try_recv().is_err());
     let route = format!("{attempt}/permissions/{first}");
     let answer = json!({"request_id":id(),"decision":"allow"});
@@ -401,4 +427,40 @@ async fn no_full_access_interposition_or_legacy_permission_upgrade() {
     assert_eq!(f.count("worker_permissions WHERE applied_by IS NULL"), 1);
     assert_eq!(f.count("worker_action_receipts"), 0);
     assert!(original.join("tracked").is_file());
+}
+
+#[tokio::test]
+async fn v11_default_action_keeps_its_exact_decision_and_cannot_replay_after_upgrade() {
+    let f = setup(&["api"]);
+    let attempt = f.reserve("api");
+    let (s, mut seen) = worker_restricted_fixtures::v11(&f, "command");
+    let http = f.http(&s).await;
+    http.mode("ask_for_approval").await;
+    let pump = start(&s);
+    let permission = pending(&http).await;
+    let route = format!("{attempt}/permissions/{permission}");
+    let answer = json!({"request_id":id(),"decision":"deny"});
+    assert_eq!(http.post(&route, answer.clone()).await, 202);
+    f.wait(&attempt, "completed").await;
+    stop(pump).await;
+    assert_eq!(seen.try_recv().unwrap(), "deny");
+    let mut db = f.db();
+    let tx = db.transaction().unwrap();
+    tx.execute_batch(include_str!(
+        "../src/worker_execution/worker_selection_v12.sql"
+    ))
+    .unwrap();
+    tx.commit().unwrap();
+    let reopened = f.service(Arc::new(|_, _, _| panic!("prior decision replayed")));
+    let after = f.http(&reopened).await;
+    assert_eq!(after.post(&route, answer).await, 200);
+    assert_eq!(
+        after
+            .post(&route, json!({"request_id":id(),"decision":"allow"}))
+            .await,
+        409
+    );
+    assert_eq!(f.count("worker_action_receipts WHERE decision='deny'"), 1);
+    assert_eq!(f.count("worker_runs"), 1);
+    assert_eq!(f.count("worker_live_actions"), 0);
 }

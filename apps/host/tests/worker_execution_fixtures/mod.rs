@@ -44,16 +44,20 @@ impl Deref for Case {
 
 impl Case {
     pub fn new(names: &[&str]) -> Self {
-        Self::with_fixture(Fixture::new(), names)
+        Self::assigned(names, &[], false)
     }
 
     pub fn for_bridge(names: &[&str]) -> Self {
         // Keep the fixture's socket path within the Unix sockaddr_un limit.
-        Self::with_fixture(Fixture::new_in(Path::new("/tmp")), names)
+        Self::assigned(names, &[], true)
     }
 
-    fn with_fixture(fixture: Fixture, names: &[&str]) -> Self {
-        let f = Self(fixture);
+    pub fn assigned(names: &[&str], workers: &[(&str, Value)], short: bool) -> Self {
+        let f = Self(if short {
+            Fixture::new_in(Path::new("/tmp"))
+        } else {
+            Fixture::new()
+        });
         let db = f.db();
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .unwrap();
@@ -107,6 +111,10 @@ impl Case {
             .collect::<Vec<_>>();
         graph.push(json!({"id":"join","title":"finish","objective":"finish",
                           "project_id":PROJECT,"depends_on":names}));
+        for (name, config) in workers {
+            let declaration = graph.iter_mut().find(|s| s["id"] == *name).unwrap();
+            declaration["worker"] = config.clone();
+        }
         db.execute(
             "INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)",
             params![BUILD, id(), json!({"slices":graph}).to_string()],
@@ -428,6 +436,7 @@ impl Http {
     pub async fn get(&self) -> Value {
         let r = self.client.get(&self.origin).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(r.headers()["cache-control"], "no-store");
         serde_json::from_str(&r.text().await.unwrap()).unwrap()
     }
     pub async fn mode(&self, mode: &str) {

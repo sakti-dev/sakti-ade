@@ -40,7 +40,12 @@ async fn siblings_do_not_prove_integration_and_rework_uses_advanced_pin() {
     let sibling = f.reserve("tests");
     let port: WorkerPort = Arc::new(|run, _, _| {
         Box::pin(async move {
-            assert_eq!(run.selection.configuration.model.as_deref(), Some("large"));
+            if run.slice.worker.is_some() {
+                assert_eq!(run.selection.configuration.agent_id, "antigravity");
+                assert!(run.selection.configuration.model.is_none());
+            } else {
+                assert_eq!(run.selection.configuration.model.as_deref(), Some("large"));
+            }
             if run.attempt.slice_id == "api" {
                 fs::write(run.cwd.join("tracked"), "result\n").unwrap();
                 git(&run.cwd, &["commit", "-qam", "Worker result"]);
@@ -65,6 +70,7 @@ async fn siblings_do_not_prove_integration_and_rework_uses_advanced_pin() {
     let cases: Value = serde_json::from_str(include_str!("lifecycle_fixtures/cases.json")).unwrap();
     let mut rework = cases["rework"].clone();
     rework[0]["project_id"] = json!(PROJECT);
+    rework[0]["worker"] = json!({"agent_id":"antigravity","model":null,"options":{}});
     let db = f.db();
     db.execute(
         "UPDATE lifecycle_state SET round=2,version=version+1,resume_required=1",
@@ -83,7 +89,23 @@ async fn siblings_do_not_prove_integration_and_rework_uses_advanced_pin() {
         "hook must not clear the shared restart gate"
     );
     f.release_gate();
-    assert_eq!(f.claim().await.base_commit, after);
+    let extra = f.claim().await;
+    assert_eq!(extra.base_commit, after);
+    let pump = start(&service);
+    f.wait(&extra.attempt_id, "completed").await;
+    stop(pump).await;
+    let frozen: String = f
+        .db()
+        .query_row(
+            "SELECT selection_json FROM worker_control WHERE attempt_id=?",
+            [&extra.attempt_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&frozen).unwrap()["configuration"],
+        rework[0]["worker"]
+    );
 }
 
 #[tokio::test]
@@ -221,9 +243,16 @@ async fn exact_permission_answer_queues_while_full_and_never_leaks_to_another_at
 
 #[tokio::test]
 async fn pause_narrow_resume_twice_cancel_retry_and_preserve_tree() {
-    let f = Case::new(&["api", "other", "last"]);
+    let assignment = json!({"agent_id":"pi","model":"x","options":{"thought_level":"low"}});
+    let f = Case::assigned(
+        &["api", "other", "last"],
+        &[("api", assignment.clone())],
+        false,
+    );
     let api = f.reserve("api");
-    let s = f.service(Arc::new(|run, tx, mut stop| {
+    let (entered, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let s = f.service(Arc::new(move |run, tx, mut stop| {
+        entered.send(run.attempt.attempt_id.clone()).unwrap();
         Box::pin(async move {
             if run.checkpoint.is_some() {
                 assert_eq!(
@@ -266,8 +295,37 @@ async fn pause_narrow_resume_twice_cancel_retry_and_preserve_tree() {
     assert_eq!(http.post(&route, retry).await, 200);
     assert_eq!(fs::read(f.path(&api).join("keep")).unwrap(), b"original");
     f.wait(&fresh.attempt_id, "running").await;
+    wait(|| calls.try_recv().is_ok_and(|key| key == fresh.attempt_id)).await;
     stop(pump).await;
     f.wait(&fresh.attempt_id, "interrupted").await;
+    let again = f.service(Arc::new(|run, _, _| {
+        Box::pin(async move {
+            if run.slice.id == "api" {
+                assert_eq!(run.selection.configuration.agent_id, "pi");
+                assert_eq!(run.checkpoint.as_deref(), Some("safe-point"));
+            }
+            Ok(())
+        })
+    }));
+    again.resume(MISSION, &id()).await.unwrap();
+    f.release_gate();
+    let pump = start(&again);
+    f.wait(&fresh.attempt_id, "completed").await;
+    stop(pump).await;
+    for key in [&api, &fresh.attempt_id] {
+        let row: String = f
+            .db()
+            .query_row(
+                "SELECT selection_json FROM worker_control WHERE attempt_id=?",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&row).unwrap(),
+            json!({"profile_id":null,"configuration":assignment})
+        );
+    }
 }
 
 #[tokio::test]
@@ -430,4 +488,81 @@ async fn no_permission_slot_release_until_confirmed_park_and_reap() {
     f.wait(&a, "interrupted").await;
     s.resume(MISSION, &id()).await.unwrap();
     assert_eq!(f.count("lifecycle_completed_attempts"), 0);
+}
+
+#[tokio::test]
+async fn populated_v11_upgrade_is_atomic_and_keeps_old_graph_history() {
+    let f = Case::new(&["api"]);
+    let a = f.reserve("api");
+    let s = f.service(Arc::new(|_, _, _| Box::pin(async { Ok(()) })));
+    let pump = start(&s);
+    f.wait(&a, "completed").await;
+    stop(pump).await;
+    let mut db = f.db();
+    db.execute_batch(worker_execution::restricted::SCHEMA)
+        .unwrap();
+    db.pragma_update(None, "user_version", 11).unwrap();
+    let snapshot = |db: &rusqlite::Connection| -> (String, String, i64) {
+        db.query_row(
+            "SELECT graph,selection_json,(SELECT count(*) FROM worker_runs)
+             FROM slice_generations CROSS JOIN worker_control",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let before = snapshot(&db);
+    let sql = include_str!("../src/worker_execution/worker_selection_v12.sql");
+    for rollback in [true, false] {
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(sql).unwrap();
+        tx.pragma_update(None, "user_version", 12).unwrap();
+        if rollback {
+            assert!(tx.execute_batch("CREATE TABLE worker_control(x)").is_err());
+            tx.rollback().unwrap();
+            assert_eq!(
+                db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                11
+            );
+        } else {
+            tx.commit().unwrap();
+        }
+        assert_eq!(snapshot(&db), before);
+    }
+    assert!(
+        db.execute("UPDATE worker_control SET selection_json='{}'", [])
+            .is_err()
+    );
+    let again = f.service(Arc::new(|_, _, _| panic!("completed attempt replayed")));
+    assert_eq!(
+        f.http(&again).await.get().await["workers"][0]["selection"]["source"],
+        "mission_default"
+    );
+    assert_eq!(snapshot(&db), before);
+}
+
+#[tokio::test]
+async fn mismatched_preexisting_control_cannot_launch_even_before_the_migration_guard() {
+    let worker = json!({"agent_id":"pi","model":null,"options":{}});
+    let f = Case::assigned(&["api"], &[("api", worker)], false);
+    let a = f.reserve("api");
+    let s = f.service(Arc::new(|_, _, _| panic!("stale selection dispatched")));
+    let http = f.http(&s).await;
+    assert_eq!(
+        http.get().await["workers"][0]["selection"]["agent_id"],
+        "pi"
+    );
+    // The standalone service fixture starts at v10, before the v12 trigger.
+    f.db()
+        .execute(
+            "UPDATE worker_control SET selection_json=(SELECT selection_json FROM mission_approvals)",
+            [],
+        )
+        .unwrap();
+    let pump = start(&s);
+    f.wait(&a, "needs_attention").await;
+    stop(pump).await;
+    assert_eq!(http.get().await["workers"][0]["error_code"], "stale_state");
+    assert_eq!(f.count("worker_runs"), 0);
 }

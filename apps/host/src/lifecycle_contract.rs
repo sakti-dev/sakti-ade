@@ -1,5 +1,7 @@
 //! Frozen types shared by the four Mission lifecycle handoffs.
-use serde::{Deserialize, Serialize};
+use sakti_protocol::{AgentConfiguration, AgentSelection};
+use serde::{Deserialize, Deserializer, Serialize, de};
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +112,122 @@ pub struct SliceDeclaration {
     pub title: String,
     pub objective: String,
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "declared_worker")]
+    pub worker: Option<sakti_protocol::AgentConfiguration>,
+}
+
+pub(crate) const WORKER_INSTRUCTIONS: &str = r#"A slice may also include "worker":{"agent_id":"pi","model":null,"options":{}}. Omit worker to use the approved Mission Leader selection. Otherwise supply exactly these three fields (never a null worker): agent_id is mistral-vibe, pi, codex or antigravity; model is a string or null for that runtime's default; options is a string-to-string object using only thinking, reasoning, reasoning_effort, reasoning-effort, thought_level, thought-level, thinking_level or thinkingLevel. Each model and option string must be nonempty, trimmed, free of controls and at most 256 UTF-8 bytes. This replaces the entire selection. No profiles, credentials, permissions, commands or paths."#;
+
+// Decode a present worker as a required object, not Option: null is not omission.
+// Protocol DTOs are more permissive; keep graph-only constraints at this boundary.
+fn declared_worker<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<AgentConfiguration>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Wire {
+        agent_id: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        model: Option<String>,
+        #[serde(deserialize_with = "unique_options")]
+        options: BTreeMap<String, String>,
+    }
+    struct Object;
+
+    impl<'de> de::Visitor<'de> for Object {
+        type Value = Wire;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a Worker configuration object")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            Wire::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    let fields = input.deserialize_map(Object)?;
+    Ok(Some(AgentConfiguration {
+        agent_id: fields.agent_id,
+        model: fields.model,
+        options: fields.options,
+    }))
+}
+
+fn unique_options<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Options;
+
+    impl<'de> de::Visitor<'de> for Options {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object of unique Worker options")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut options = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if options.insert(key, value).is_some() {
+                    return Err(de::Error::custom("duplicate Worker option"));
+                }
+            }
+            Ok(options)
+        }
+    }
+
+    input.deserialize_map(Options)
+}
+
+fn selection_value(value: &str) -> bool {
+    value.len() <= 256
+        && !value.is_empty()
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+// The Host only offers reasoning settings, never launch, permission or tool
+// switches. Providers must verify the exact model and each value before prompt;
+// a cached Agent catalog is neither a current allowlist nor installation proof.
+fn option(key: &str) -> bool {
+    matches!(
+        key,
+        "thinking"
+            | "reasoning"
+            | "reasoning_effort"
+            | "reasoning-effort"
+            | "thought_level"
+            | "thought-level"
+            | "thinking_level"
+            | "thinkingLevel"
+    )
+}
+
+pub(crate) fn valid_worker(config: &AgentConfiguration) -> bool {
+    matches!(
+        config.agent_id.as_str(),
+        "mistral-vibe" | "pi" | "codex" | "antigravity"
+    ) && config.model.as_deref().is_none_or(selection_value)
+        && config.options.len() <= 32
+        && config
+            .options
+            .iter()
+            .all(|(k, v)| option(k) && selection_value(v))
+}
+
+pub(crate) fn resolve_worker(
+    declared: Option<&AgentConfiguration>,
+    mission_default: &AgentSelection,
+) -> AgentSelection {
+    match declared {
+        None => mission_default.clone(),
+        Some(configuration) => AgentSelection {
+            configuration: configuration.clone(),
+            profile_id: None,
+        },
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

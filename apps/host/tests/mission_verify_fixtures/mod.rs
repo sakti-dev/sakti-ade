@@ -260,7 +260,10 @@ pub fn scripted(review: Value, graph: Value) -> Ports {
             assert!(!req.accepted.is_empty());
             Box::pin(async move {
                 tx.send(RunEvent::TextDelta(v.to_string())).await.unwrap();
-                Ok(serde_json::from_value(v).unwrap())
+                serde_json::from_value(v).map_err(|_| sakti_runtime_contract::RunFailure {
+                    code: sakti_runtime_contract::RunErrorCode::Protocol,
+                    dispatch: sakti_runtime_contract::DispatchState::Dispatched,
+                })
             })
         }),
     }

@@ -189,6 +189,7 @@ impl Peer {
             .unwrap(),
             permission_mode: PermissionMode::FullAccess,
             slice: SliceDeclaration {
+                worker: None,
                 id: "api".into(),
                 project_id: PROJECT.into(),
                 title: "Build".into(),
