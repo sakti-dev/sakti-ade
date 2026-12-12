@@ -1,0 +1,653 @@
+//! Isolated loopback router, real Git and SQLite; no sibling runtime or credentials.
+#[path = "../src/builds/mod.rs"]
+mod builds;
+
+use builds::{Builds, Ports};
+use rusqlite::{Connection, params};
+use sakti_protocol::{BuildPreparation, BuildPreparationStatus as B, BuildPreview, Mission};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    net::SocketAddr,
+    os::unix::fs::{MetadataExt, symlink},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinHandle,
+};
+use uuid::Uuid;
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Build fixture",
+            "-c",
+            "user.email=build@localhost",
+        ])
+        .args(args)
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().into()
+}
+struct Fixture {
+    base: PathBuf,
+    data: PathBuf,
+    roots: BTreeMap<String, PathBuf>,
+    mid: String,
+    ports: Ports,
+}
+impl Fixture {
+    fn new() -> Self {
+        let base = std::env::temp_dir().join(format!("sakti-build-test-{}", Uuid::new_v4()));
+        let data = base.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mission: Mission = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/protocol/mission/mission.json"
+        ))
+        .unwrap();
+        let preview: BuildPreview = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/protocol/build/preview.json"
+        ))
+        .unwrap();
+        let mid = mission.mission_id.clone();
+        let db = Connection::open(data.join("host.sqlite3")).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY NOT NULL);").unwrap();
+        db.execute_batch(include_str!("../../../contracts/delivery-gate.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("../src/builds/schema.sql"))
+            .unwrap();
+        db.execute("INSERT INTO mission_approvals VALUES(?)", [&mid])
+            .unwrap();
+        db.execute(
+            "INSERT INTO mission_delivery_gate VALUES(?,1,1,NULL)",
+            [&mid],
+        )
+        .unwrap();
+        let mut roots = BTreeMap::new();
+        for p in &mission.projects {
+            let root = base.join(&p.project_id);
+            fs::create_dir(&root).unwrap();
+            git(&root, &["init", "-q", "-b", "main"]);
+            fs::write(root.join("README"), "committed\n").unwrap();
+            git(&root, &["add", "README"]);
+            git(&root, &["commit", "-qm", "base"]);
+            roots.insert(p.project_id.clone(), root);
+        }
+        let ports = Ports {
+            mission: Arc::new(move |key| {
+                let m = mission.clone();
+                Box::pin(async move {
+                    if key == m.mission_id {
+                        Ok(m)
+                    } else {
+                        Err("mission_not_found".into())
+                    }
+                })
+            }),
+            approved_spec: Arc::new(move |key, rev| {
+                let s = preview.specification.clone();
+                Box::pin(async move { Ok((s.mission_id == key && s.revision == rev).then_some(s)) })
+            }),
+            project_location: {
+                let all = roots.clone();
+                Arc::new(move |key| {
+                    let v = all.get(&key).cloned();
+                    Box::pin(async move { v.ok_or_else(|| "project_unavailable".into()) })
+                })
+            },
+        };
+        Self {
+            base,
+            data,
+            mid,
+            roots,
+            ports,
+        }
+    }
+    fn service(&self) -> Builds {
+        builds::open(&self.data, self.ports.clone()).unwrap()
+    }
+    fn db(&self) -> Connection {
+        Connection::open(self.data.join("host.sqlite3")).unwrap()
+    }
+    fn tree(&self, p: &str) -> PathBuf {
+        self.data
+            .join("missions")
+            .join(&self.mid)
+            .join("worktrees")
+            .join(p)
+    }
+    fn route(&self, suffix: &str) -> String {
+        format!("/v1/missions/{}/{}", self.mid, suffix)
+    }
+    async fn review(&self, h: &Http) -> Value {
+        let prev = h
+            .req("GET", &self.route("build-preview"), Value::Null, 200)
+            .await;
+        json!({"request_id":Uuid::new_v4().to_string(),"specification_revision":prev["specification"]["revision"],"projects":prev["projects"]})
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+struct Http {
+    addr: SocketAddr,
+    server: JoinHandle<()>,
+}
+impl Drop for Http {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+impl Http {
+    async fn new(s: Builds) -> Self {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(l, builds::router(s)).await.unwrap() });
+        Self { addr, server }
+    }
+    async fn call(&self, verb: &str, route: &str, body: &Value) -> (u16, Value) {
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        let msg = format!(
+            "{verb} {route} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut io = TcpStream::connect(self.addr).await.unwrap();
+        io.write_all(msg.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        io.read_to_string(&mut raw).await.unwrap();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.to_lowercase().contains("cache-control: no-store"),
+            "{headers}"
+        );
+        (
+            headers.split_whitespace().nth(1).unwrap().parse().unwrap(),
+            serde_json::from_str(body).unwrap(),
+        )
+    }
+    async fn req(&self, verb: &str, route: &str, body: Value, status: u16) -> Value {
+        let (code, v) = self.call(verb, route, &body).await;
+        assert_eq!(code, status, "{verb} {route}: {v}");
+        v
+    }
+}
+struct Worker {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<Result<(), String>>,
+}
+impl Worker {
+    fn start(s: Builds) -> Self {
+        let (stop, r) = watch::channel(false);
+        let task = tokio::spawn(async move { s.run_pending(r).await });
+        Self { stop, task }
+    }
+    async fn stop(self) {
+        self.stop.send(true).unwrap();
+        self.task.await.unwrap().unwrap();
+    }
+}
+async fn state(s: &Builds, mid: &str, want: B) -> BuildPreparation {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(b) = s.current(mid.to_owned()).await.unwrap()
+                && b.status == want
+            {
+                return b;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("preparation settled")
+}
+
+#[tokio::test]
+async fn review_rejects_stale_scope_deleted_ref_and_rolls_back() {
+    let f = Fixture::new();
+    let service = f.service();
+    let h = Http::new(service).await;
+    let path = f.route("build");
+    let op = f.review(&h).await;
+    let root = f.roots.values().next().unwrap();
+    git(root, &["commit", "--allow-empty", "-qm", "moved"]);
+    let v = h.req("POST", &path, op.clone(), 409).await;
+    assert_eq!(v["code"], "base_changed");
+    assert_ne!(
+        v["preview"]["projects"][0]["base_commit"],
+        op["projects"][0]["base_commit"]
+    );
+    let mut bad = f.review(&h).await;
+    bad["projects"].as_array_mut().unwrap().pop();
+    h.req("POST", &path, bad, 400).await;
+    let mut stale = f.review(&h).await;
+    stale["specification_revision"] = json!(7);
+    let v = h.req("POST", &path, stale, 409).await;
+    assert_eq!(v["code"], "specification_conflict");
+    f.db()
+        .execute(
+            "UPDATE mission_delivery_gate SET approved_revision=NULL",
+            [],
+        )
+        .unwrap();
+    h.req("POST", &path, op.clone(), 422).await;
+    f.db()
+        .execute("UPDATE mission_delivery_gate SET approved_revision=1", [])
+        .unwrap();
+    git(root, &["branch", "-m", "other"]);
+    assert_eq!(
+        h.req("POST", &path, op, 422).await["code"],
+        "base_unavailable"
+    );
+    let count: i64 = f
+        .db()
+        .query_row("SELECT COUNT(*) FROM build_members", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(!f.data.join("missions").exists());
+}
+#[tokio::test]
+async fn two_repos_exact_once_dirty_sources_and_private_appendices() {
+    let f = Fixture::new();
+    let s = f.service();
+    let h = Http::new(s.clone()).await;
+    let path = f.route("build");
+    let op = f.review(&h).await;
+    let (a, b) = tokio::join!(h.call("POST", &path, &op), h.call("POST", &path, &op));
+    assert!(matches!((a.0, b.0), (200, 202) | (202, 200)));
+    assert_eq!(a.1["build_id"], b.1["build_id"]);
+    let mut changed = op.clone();
+    changed["projects"][0]["base_commit"] = json!("f".repeat(40));
+    assert_eq!(
+        h.req("POST", &path, changed, 409).await["code"],
+        "request_id_conflict"
+    );
+    let mut indices = Vec::new();
+    for root in f.roots.values() {
+        git(root, &["commit", "--allow-empty", "-qm", "advance"]);
+        fs::write(root.join("README"), "uncommitted\n").unwrap();
+        indices.push(fs::read(root.join(".git/index")).unwrap());
+        fs::write(root.join(".git/info/exclude"), b"# retained raw\xff").unwrap();
+    }
+    let worker = Worker::start(s.clone());
+    let b = state(&s, &f.mid, B::Ready).await;
+    worker.stop().await;
+    for (n, ((pid, root), member)) in f.roots.iter().zip(&b.projects).enumerate() {
+        let tree = f.tree(pid);
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), member.base_commit);
+        assert_eq!(git(&tree, &["branch", "--show-current"]), member.branch);
+        let ctx = tree.join(".agents/missions").join(&f.mid);
+        let preview: BuildPreview = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/protocol/build/preview.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(ctx.join("SPEC.md")).unwrap(),
+            preview.specification.content.markdown
+        );
+        let appendix = fs::read_to_string(ctx.join("PROJECT.md")).unwrap();
+        if n == 0 {
+            assert_eq!(appendix, preview.specification.content.projects[0].markdown)
+        } else {
+            assert_eq!(appendix, "No repository-specific appendix.\n")
+        }
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(ctx.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["build_id"], b.build_id);
+        assert_eq!(manifest["project_id"], *pid);
+        assert!(git(&tree, &["status", "--porcelain"]).is_empty());
+        assert!(git(&tree, &["ls-files", "--", ".agents"]).is_empty());
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), indices[n]);
+        assert_eq!(fs::read(root.join("README")).unwrap(), b"uncommitted\n");
+        assert!(
+            fs::read(root.join(".git/info/exclude"))
+                .unwrap()
+                .starts_with(b"# retained raw\xff\n")
+        );
+    }
+    assert_eq!(h.req("POST", &path, op, 200).await["status"], "ready");
+}
+#[tokio::test]
+async fn restart_reconciles_intent_git_and_projection_windows() {
+    for point in ["after_intent", "after_git", "after_projection"] {
+        let f = Fixture::new();
+        let s = f.service();
+        *s.inject.lock().unwrap() = Some(point);
+        let h = Http::new(s.clone()).await;
+        let op = f.review(&h).await;
+        let accepted = h.req("POST", &f.route("build"), op, 202).await;
+        let w = Worker::start(s.clone());
+        state(&s, &f.mid, B::Interrupted).await;
+        w.stop().await;
+        drop(h);
+        drop(s);
+        let first = f.tree(f.roots.keys().next().unwrap());
+        let stamp = fs::metadata(&first).ok().map(|m| m.ino());
+        for root in f.roots.values() {
+            git(root, &["commit", "--allow-empty", "-qm", "new upstream"]);
+        }
+        let s = f.service();
+        let h = Http::new(s.clone()).await;
+        let op = json!({ "request_id": Uuid::new_v4().to_string(), "expected_build_id": accepted["build_id"] });
+        h.req("POST", &f.route("build/retry"), op.clone(), 202)
+            .await;
+        let w = Worker::start(s.clone());
+        state(&s, &f.mid, B::Ready).await;
+        w.stop().await;
+        if let Some(ino) = stamp {
+            assert_eq!(fs::metadata(first).unwrap().ino(), ino)
+        }
+        assert_eq!(
+            h.req("POST", &f.route("build/retry"), op, 200).await["status"],
+            "ready"
+        );
+    }
+}
+#[tokio::test]
+async fn retain_foreign_path_and_edited_ready_sibling() {
+    let f = Fixture::new();
+    let s = f.service();
+    let h = Http::new(s.clone()).await;
+    let op = f.review(&h).await;
+    let approved = h.req("POST", &f.route("build"), op, 202).await;
+    let mut ids = f.roots.keys();
+    let ready = f.tree(ids.next().unwrap());
+    let foreign = f.tree(ids.next().unwrap());
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("mine"), "do not remove").unwrap();
+    let w = Worker::start(s.clone());
+    let failed = state(&s, &f.mid, B::Failed).await;
+    assert_eq!(
+        failed.projects[0].status,
+        sakti_protocol::WorktreePreparationStatus::Ready
+    );
+    assert_eq!(
+        fs::read_to_string(foreign.join("mine")).unwrap(),
+        "do not remove"
+    );
+    let inode = fs::metadata(&ready).unwrap().ino();
+    fs::write(ready.join("README"), "local change").unwrap();
+    fs::rename(&foreign, f.base.join("owner-moved")).unwrap();
+    let retry = json!({ "request_id": Uuid::new_v4().to_string(), "expected_build_id": approved["build_id"] });
+    h.req("POST", &f.route("build/retry"), retry, 202).await;
+    let failed = state(&s, &f.mid, B::Failed).await;
+    w.stop().await;
+    assert_eq!(
+        failed.projects[0].status,
+        sakti_protocol::WorktreePreparationStatus::NeedsAttention
+    );
+    assert_eq!(
+        failed.projects[1].status,
+        sakti_protocol::WorktreePreparationStatus::Ready
+    );
+    assert_eq!(fs::metadata(&ready).unwrap().ino(), inode);
+    assert_eq!(
+        fs::read_to_string(ready.join("README")).unwrap(),
+        "local change"
+    );
+}
+#[tokio::test]
+async fn symlink_parent_never_receives_worktree_and_tracked_projection_is_preserved() {
+    for alias in [true, false] {
+        let f = Fixture::new();
+        let s = f.service();
+        let h = Http::new(s.clone()).await;
+        let root = f.roots.values().next().unwrap();
+        if alias {
+            symlink(&f.base, f.data.join("missions")).unwrap()
+        } else {
+            let out = root.join(".agents/missions").join(&f.mid);
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("SPEC.md"), "tracked body").unwrap();
+            git(root, &["add", ".agents"]);
+            git(root, &["commit", "-qm", "tracked collision"]);
+        }
+        let op = f.review(&h).await;
+        h.req("POST", &f.route("build"), op, 202).await;
+        let w = Worker::start(s.clone());
+        let failed = state(&s, &f.mid, B::Failed).await;
+        w.stop().await;
+        if alias {
+            assert!(!f.base.join(&f.mid).exists())
+        } else {
+            assert_eq!(
+                failed.projects[0].status,
+                sakti_protocol::WorktreePreparationStatus::NeedsAttention
+            );
+            assert_eq!(
+                fs::read_to_string(
+                    f.tree(f.roots.keys().next().unwrap())
+                        .join(".agents/missions")
+                        .join(&f.mid)
+                        .join("SPEC.md")
+                )
+                .unwrap(),
+                "tracked body"
+            );
+        }
+    }
+}
+#[tokio::test]
+async fn db_failure_after_gate_update_rolls_back_entire_authorization() {
+    let f = Fixture::new();
+    let s = f.service();
+    let h = Http::new(s).await;
+    f.db().execute_batch("CREATE TRIGGER reject_insert BEFORE INSERT ON build_members BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    let op = f.review(&h).await;
+    h.req("POST", &f.route("build"), op, 503).await;
+    let db = f.db();
+    let gate: Option<String> = db
+        .query_row(
+            "SELECT build_id FROM mission_delivery_gate WHERE mission_id=?",
+            params![f.mid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(gate.is_none());
+    let n: i64 = db
+        .query_row("SELECT count(*) FROM build_authorizations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn collisions_and_changed_registered_identity_require_intervention() {
+    for changed_root in [false, true] {
+        let f = Fixture::new();
+        let s = f.service();
+        let h = Http::new(s.clone()).await;
+        let op = f.review(&h).await;
+        let accepted = h.req("POST", &f.route("build"), op.clone(), 202).await;
+        let (pid, root) = f.roots.first_key_value().unwrap();
+        let branch = accepted["projects"][0]["branch"].as_str().unwrap();
+        if changed_root {
+            fs::rename(root, f.base.join("old-root")).unwrap();
+            fs::create_dir(root).unwrap();
+            git(root, &["init", "-q", "-b", "main"]);
+            git(root, &["commit", "--allow-empty", "-qm", "unrelated"]);
+        } else {
+            git(root, &["branch", branch]);
+        }
+        let w = Worker::start(s.clone());
+        let state = state(&s, &f.mid, B::Failed).await;
+        w.stop().await;
+        assert!(!f.tree(pid).exists());
+        let code = if changed_root {
+            sakti_protocol::BuildPreparationError::ProjectUnavailable
+        } else {
+            sakti_protocol::BuildPreparationError::BranchTaken
+        };
+        assert_eq!(state.projects[0].error_code, Some(code));
+        assert_eq!(
+            state.projects[1].status,
+            sakti_protocol::WorktreePreparationStatus::Ready
+        );
+        assert_eq!(
+            h.req("POST", &f.route("build"), op, 200).await["build_id"],
+            accepted["build_id"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn startup_repairs_missing_projection_but_retains_advanced_worktree() {
+    let f = Fixture::new();
+    let s = f.service();
+    let h = Http::new(s.clone()).await;
+    let op = f.review(&h).await;
+    h.req("POST", &f.route("build"), op, 202).await;
+    let w = Worker::start(s.clone());
+    state(&s, &f.mid, B::Ready).await;
+    w.stop().await;
+    let first = f.tree(f.roots.keys().next().unwrap());
+    let spec = first.join(".agents/missions").join(&f.mid).join("SPEC.md");
+    let expected = fs::read(&spec).unwrap();
+    fs::remove_file(&spec).unwrap();
+    let restarted = f.service();
+    let w = Worker::start(restarted.clone());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !spec.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await
+        }
+    })
+    .await
+    .unwrap();
+    state(&restarted, &f.mid, B::Ready).await;
+    w.stop().await;
+    assert_eq!(fs::read(&spec).unwrap(), expected);
+    git(
+        &first,
+        &[
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "user advanced managed branch",
+        ],
+    );
+    let commit = git(&first, &["rev-parse", "HEAD"]);
+    let restarted = f.service();
+    let w = Worker::start(restarted.clone());
+    let b = state(&restarted, &f.mid, B::Failed).await;
+    w.stop().await;
+    assert_eq!(
+        b.projects[0].status,
+        sakti_protocol::WorktreePreparationStatus::NeedsAttention
+    );
+    assert_eq!(commit, git(&first, &["rev-parse", "HEAD"]));
+}
+
+#[tokio::test]
+async fn edit_during_base_validation_cannot_authorize_stale_revision() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut f = Fixture::new();
+    let flag = Arc::new(AtomicBool::new(false));
+    let db = f.data.join("host.sqlite3");
+    let old = f.ports.project_location.clone();
+    f.ports.project_location = {
+        let flag = flag.clone();
+        Arc::new(move |id| {
+            let result = old(id);
+            let db = db.clone();
+            let flag = flag.clone();
+            Box::pin(async move {
+                let root = result.await?;
+                if flag.swap(false, Ordering::SeqCst) {
+                    Connection::open(db)
+                        .unwrap()
+                        .execute("UPDATE mission_delivery_gate SET spec_revision=2", [])
+                        .unwrap();
+                }
+                Ok(root)
+            })
+        })
+    };
+    let h = Http::new(f.service()).await;
+    let op = f.review(&h).await;
+    flag.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.req("POST", &f.route("build"), op, 422).await["code"],
+        "specification_not_approved"
+    );
+    let locked: Option<String> = f
+        .db()
+        .query_row("SELECT build_id FROM mission_delivery_gate", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(locked.is_none());
+    assert!(!f.data.join("missions").exists());
+}
+
+#[tokio::test]
+async fn malformed_and_oversized_requests_do_not_touch_gate() {
+    let f = Fixture::new();
+    let h = Http::new(f.service()).await;
+    let mut op = f.review(&h).await;
+    let path = f.route("build");
+    let mut changed = op.clone();
+    changed["projects"].as_array_mut().unwrap().reverse();
+    h.req("POST", &path, changed, 400).await;
+    op["extra"] = json!(true);
+    h.req("POST", &path, op, 400).await;
+    h.req("POST", &path, json!({ "huge": "a".repeat(70*1024) }), 413)
+        .await;
+    h.req("GET", "/v1/missions/not-a-uuid/build", Value::Null, 400)
+        .await;
+    h.req("GET", &f.route("build"), Value::Null, 404).await;
+}
+
+#[tokio::test]
+async fn configured_checkout_driver_is_refused_not_executed() {
+    let f = Fixture::new();
+    let s = f.service();
+    let h = Http::new(s.clone()).await;
+    let root = f.roots.values().next().unwrap();
+    fs::write(root.join(".gitattributes"), "README filter=managed-test\n").unwrap();
+    git(root, &["add", ".gitattributes"]);
+    git(root, &["commit", "-qm", "attribute fixture"]);
+    let marker = f.base.join("unexpected-driver");
+    git(
+        root,
+        &[
+            "config",
+            "filter.managed-test.smudge",
+            &format!("touch {}; cat", marker.display()),
+        ],
+    );
+    let op = f.review(&h).await;
+    h.req("POST", &f.route("build"), op, 202).await;
+    let w = Worker::start(s.clone());
+    let b = state(&s, &f.mid, B::Failed).await;
+    w.stop().await;
+    assert_eq!(
+        b.projects[0].error_code,
+        Some(sakti_protocol::BuildPreparationError::GitFailed)
+    );
+    assert!(!marker.exists());
+}

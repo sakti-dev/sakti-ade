@@ -1,0 +1,257 @@
+use super::{Builds, DB, Error, INVALID, Res, git, id, store};
+use rusqlite::{TransactionBehavior, params};
+use sakti_protocol::{
+    ApproveBuild, BuildConflict, BuildConflictCode, BuildPreparation, BuildPreparationStatus as B,
+    BuildPreview, MissionPhase, MissionSpecification, ProposalProject, RetryBuildPreparation,
+    SpecificationConflict, SpecificationConflictCode, SpecificationOrigin,
+};
+use std::collections::BTreeSet;
+const UNAPPROVED: Error = Error::Code("specification_not_approved");
+fn members(projects: &mut [ProposalProject]) -> Res<()> {
+    if !(1..=8).contains(&projects.len()) {
+        return Err(INVALID);
+    }
+    for p in projects.iter_mut() {
+        p.project_id = id(&p.project_id)?;
+        if p.name.trim().is_empty()
+            || p.name.len() > 1024
+            || !git::branch(&p.base_branch)
+            || !git::oid(&p.base_commit)
+        {
+            return Err(INVALID);
+        }
+    }
+    projects.sort_by(|a, b| a.project_id.cmp(&b.project_id));
+    if projects
+        .windows(2)
+        .any(|w| w[0].project_id == w[1].project_id)
+    {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+fn stale(p: BuildPreview) -> Error {
+    let rev = p.specification.revision;
+    Error::Spec(Box::new(SpecificationConflict {
+        code: SpecificationConflictCode::SpecificationConflict,
+        specification: MissionSpecification {
+            mission_id: p.mission_id,
+            current: Some(p.specification),
+            approved_revision: Some(rev),
+        },
+    }))
+}
+impl Builds {
+    pub(super) async fn preview(&self, mid: &str) -> Res<(BuildPreview, Vec<git::Location>)> {
+        let mission = (self.ports.mission)(mid.into())
+            .await
+            .map_err(Error::callback)?;
+        if mission.mission_id != mid {
+            return Err(DB);
+        }
+        let m = mid.to_owned();
+        let (revision, approved, bid) = self
+            .db(move |c| store::gate(c, &m))
+            .await?
+            .ok_or(UNAPPROVED)?;
+        if approved != Some(revision) {
+            return Err(UNAPPROVED);
+        }
+        if bid.is_some() || mission.phase != MissionPhase::Specify {
+            return Err(Error::Code("build_in_progress"));
+        }
+        let spec = (self.ports.approved_spec)(mid.into(), revision)
+            .await
+            .map_err(Error::callback)?
+            .ok_or(UNAPPROVED)?;
+        let mut projects = mission.projects;
+        members(&mut projects).map_err(|_| DB)?;
+        let mut seen = BTreeSet::new();
+        if spec.mission_id != mid
+            || spec.revision != revision
+            || spec.content.markdown.trim().is_empty()
+            || spec.content.markdown.len() > 48 * 1024
+            || store::encode(&spec.content)?.len() > 64 * 1024
+            || spec.content.projects.len() > 8
+            || !matches!(
+                (spec.origin, &spec.source_turn_id),
+                (SpecificationOrigin::User, None) | (SpecificationOrigin::Leader, Some(_))
+            )
+            || spec
+                .source_turn_id
+                .as_ref()
+                .is_some_and(|v| id(v).ok().as_ref() != Some(v))
+            || spec.content.projects.iter().any(|p| {
+                !seen.insert(&p.project_id)
+                    || p.markdown.len() > 16 * 1024
+                    || !projects.iter().any(|q| q.project_id == p.project_id)
+            })
+        {
+            return Err(DB);
+        }
+        let (_keep, stop) = tokio::sync::watch::channel(false);
+        let mut locations = Vec::with_capacity(projects.len());
+        let mut common_dirs = BTreeSet::new();
+        for p in &mut projects {
+            let root = (self.ports.project_location)(p.project_id.clone())
+                .await
+                .map_err(Error::callback)?;
+            let loc = git::location(root, &stop)
+                .await
+                .map_err(|_| Error::Code("project_unavailable"))?;
+            if !common_dirs.insert(loc.common.clone()) {
+                return Err(Error::Code("project_unavailable"));
+            }
+            p.base_commit = git::tip(&loc.root, &p.base_branch, &stop)
+                .await
+                .map_err(|_| Error::Code("base_unavailable"))?;
+            locations.push(loc);
+        }
+        Ok((
+            BuildPreview {
+                mission_id: mid.into(),
+                specification: spec,
+                projects,
+            },
+            locations,
+        ))
+    }
+    async fn replay(
+        &self,
+        mid: &str,
+        rid: &str,
+        kind: &'static str,
+        payload: &str,
+    ) -> Res<Option<BuildPreparation>> {
+        let (m, r, p) = (mid.to_owned(), rid.to_owned(), payload.to_owned());
+        self.db(move |c| {
+            let t = c.transaction()?;
+            store::replay(&t, &m, &r, kind, &p)
+        })
+        .await
+    }
+    pub(super) async fn approve(
+        &self,
+        mid: String,
+        mut op: ApproveBuild,
+    ) -> Res<(bool, BuildPreparation)> {
+        op.request_id = id(&op.request_id)?;
+        if op.specification_revision == 0 {
+            return Err(INVALID);
+        }
+        // The reviewed preview is sorted. Do not collapse a reordered request into the accepted one.
+        if op
+            .projects
+            .windows(2)
+            .any(|w| w[0].project_id.to_ascii_lowercase() >= w[1].project_id.to_ascii_lowercase())
+        {
+            return Err(INVALID);
+        }
+        members(&mut op.projects)?;
+        let payload = store::encode(&op)?;
+        if let Some(b) = self
+            .replay(&mid, &op.request_id, "approve", &payload)
+            .await?
+        {
+            return Ok((false, b));
+        }
+        let (preview, locations) = match self.preview(&mid).await {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(b) = self
+                    .replay(&mid, &op.request_id, "approve", &payload)
+                    .await?
+                {
+                    return Ok((false, b));
+                }
+                return Err(e);
+            }
+        };
+        if op.specification_revision != preview.specification.revision {
+            return Err(stale(preview));
+        }
+        if op.projects.len() != preview.projects.len()
+            || op.projects.iter().zip(&preview.projects).any(|(a, b)| {
+                a.project_id != b.project_id || a.base_branch != b.base_branch || a.name != b.name
+            })
+        {
+            return Err(INVALID);
+        }
+        if op.projects != preview.projects {
+            return Err(Error::Bases(Box::new(BuildConflict {
+                code: BuildConflictCode::BaseChanged,
+                preview,
+            })));
+        }
+        let m = mid.clone();
+        let result = self.db(move|c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(b) = store::replay(&tx, &m, &op.request_id, "approve", &payload)? { return Ok((false, b)) }
+            let build_id = uuid::Uuid::new_v4().to_string();
+            if tx.execute("UPDATE mission_delivery_gate SET build_id=?1 WHERE mission_id=?2 AND spec_revision=?3 AND approved_revision=?3 AND build_id IS NULL", params![build_id, m, op.specification_revision])? != 1 {
+                return Err(if store::gate(&tx, &m)?.is_some_and(|v|v.2.is_some()) { Error::Code("build_in_progress") } else { Error::Code("review_again") })
+            }
+            tx.execute("INSERT INTO build_authorizations(build_id,mission_id,revision,specification,state) VALUES(?,?,?,?,'preparing')", params![build_id, m, op.specification_revision, store::encode(&preview.specification)?])?;
+            for (p, loc) in op.projects.iter().zip(locations) {
+                let branch = format!("sakti/m/{m}/{}", p.project_id);
+                tx.execute("INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,location,state) VALUES(?,?,?,?,?,?,'pending')", params![build_id, p.project_id, p.base_branch, p.base_commit, branch, store::encode(&loc)?])?;
+            }
+            tx.execute("INSERT INTO build_operations VALUES(?,?,'approve',?)", params![op.request_id, build_id, payload])?;
+            let b = store::current(&tx, &m)?.ok_or(DB)?;
+            tx.commit()?;
+            Ok((true, b))
+        }).await;
+        if matches!(&result, Err(Error::Code("review_again"))) {
+            return Err(stale(self.preview(&mid).await?.0));
+        }
+        if matches!(&result, Ok((true, _))) {
+            self.wake.notify_one()
+        }
+        result
+    }
+    pub(super) async fn retry(
+        &self,
+        mid: String,
+        mut op: RetryBuildPreparation,
+    ) -> Res<(bool, BuildPreparation)> {
+        op.request_id = id(&op.request_id)?;
+        op.expected_build_id = id(&op.expected_build_id)?;
+        let payload = store::encode(&op)?;
+        if let Some(b) = self.replay(&mid, &op.request_id, "retry", &payload).await? {
+            return Ok((false, b));
+        }
+        (self.ports.mission)(mid.clone())
+            .await
+            .map_err(Error::callback)?;
+        let result = self
+            .db(move |c| {
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if let Some(b) = store::replay(&tx, &mid, &op.request_id, "retry", &payload)? {
+                    return Ok((false, b));
+                }
+                let b = store::current(&tx, &mid)?.ok_or(Error::Code("build_not_found"))?;
+                if b.build_id != op.expected_build_id {
+                    return Err(Error::Code("build_approval_conflict"));
+                }
+                if !matches!(b.status, B::Failed | B::Interrupted) {
+                    return Err(Error::Code("build_in_progress"));
+                }
+                tx.execute(
+                    "UPDATE build_authorizations SET state='preparing',error=NULL WHERE build_id=?",
+                    [&b.build_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO build_operations VALUES(?,?,'retry',?)",
+                    params![op.request_id, b.build_id, payload],
+                )?;
+                let b = store::current(&tx, &mid)?.ok_or(DB)?;
+                tx.commit()?;
+                Ok((true, b))
+            })
+            .await?;
+        if result.0 {
+            self.wake.notify_one()
+        }
+        Ok(result)
+    }
+}

@@ -1,0 +1,342 @@
+use super::{
+    Builds, DB, Res,
+    git::{self, G, Stop},
+    projection::{self, Dir},
+    store,
+};
+use rusqlite::{OptionalExtension, params};
+use sakti_protocol::{
+    BuildPreparation, BuildPreparationError as E, BuildWorktree, SpecificationRevision,
+    WorktreePreparationStatus as S,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+async fn registration(loc: &git::Location, tree: &Path, p: &BuildWorktree, stop: &Stop) -> G<bool> {
+    let list = git::run(&loc.root, &["worktree", "list", "--porcelain", "-z"], stop).await?;
+    let path = tree.to_str().ok_or(E::PathTaken)?;
+    let heading = format!("worktree {path}");
+    let branch = format!("branch refs/heads/{}", p.branch);
+    let head = format!("HEAD {}", p.base_commit);
+    let mut fields = list.split(|&b| b == 0);
+    while let Some(first) = fields.next() {
+        if first.is_empty() {
+            continue;
+        }
+        let mut branch_ok = false;
+        let mut head_ok = false;
+        let mut unsafe_state = false;
+        for f in fields.by_ref().take_while(|v| !v.is_empty()) {
+            branch_ok |= f == branch.as_bytes();
+            head_ok |= f == head.as_bytes();
+            unsafe_state |= f.starts_with(b"prunable") || f.starts_with(b"locked");
+        }
+        if first == heading.as_bytes() {
+            return if branch_ok && head_ok && !unsafe_state {
+                Ok(true)
+            } else {
+                Err(E::WorktreeChanged)
+            };
+        }
+        if branch_ok {
+            return Err(E::BranchTaken);
+        }
+    }
+    Ok(false)
+}
+
+async fn verify(
+    loc: &git::Location,
+    tree: &Path,
+    p: &BuildWorktree,
+    stamp: &str,
+    stop: &Stop,
+) -> G<()> {
+    if git::exact(tree).is_err()
+        || git::stamp(tree)? != stamp
+        || !registration(loc, tree, p, stop).await?
+    {
+        return Err(E::WorktreeChanged);
+    }
+    let w = git::location(tree.to_owned(), stop).await?;
+    if w.common != loc.common {
+        return Err(E::WorktreeChanged);
+    }
+    let admin = PathBuf::from(git::text(tree, &["rev-parse", "--absolute-git-dir"], stop).await?);
+    if git::exact(&admin).is_err() || admin.parent() != Some(loc.common.join("worktrees").as_path())
+    {
+        return Err(E::WorktreeChanged);
+    }
+    let expected = tree.join(".git");
+    let back = fs::read_link(admin.join("gitdir"));
+    if back.is_ok() || !fs::symlink_metadata(&expected).is_ok_and(|m| m.is_file()) {
+        return Err(E::WorktreeChanged);
+    }
+    let backlink = fs::symlink_metadata(admin.join("gitdir")).map_err(|_| E::WorktreeChanged)?;
+    if !backlink.is_file() || backlink.len() > 8192 {
+        return Err(E::WorktreeChanged);
+    }
+    let actual = fs::read_to_string(admin.join("gitdir")).map_err(|_| E::WorktreeChanged)?;
+    let actual = Path::new(actual.strip_suffix('\n').unwrap_or(&actual));
+    let actual = if actual.is_absolute() {
+        actual.to_owned()
+    } else {
+        admin.join(actual)
+    };
+    if actual.canonicalize().ok().as_deref() != Some(expected.as_path()) {
+        return Err(E::WorktreeChanged);
+    }
+    if git::text(tree, &["symbolic-ref", "--quiet", "HEAD"], stop).await?
+        != format!("refs/heads/{}", p.branch)
+        || git::text(tree, &["rev-parse", "--verify", "HEAD"], stop).await? != p.base_commit
+    {
+        return Err(E::WorktreeChanged);
+    }
+    git::no_filters(tree, stop).await?;
+    if !git::run(
+        tree,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+        stop,
+    )
+    .await?
+    .is_empty()
+    {
+        return Err(E::WorktreeChanged);
+    }
+    Ok(())
+}
+
+impl Builds {
+    pub(crate) async fn run_pending(&self, stop: Stop) -> Result<(), String> {
+        let _owner = self.worker.try_lock().map_err(|_| "build_in_progress")?;
+        // One startup audit reconciles existing ready projections. Failed/interrupted authorizations
+        // are never implicitly retried. Within one run, ready members are verified but never recreated.
+        let mut audit_cursor = Some(0_i64);
+        loop {
+            if *stop.borrow() {
+                return Ok(());
+            }
+            let next = self
+                .db(move |db| {
+                    let sql = match audit_cursor {
+                        Some(_) => {
+                            "SELECT rowid,mission_id FROM build_authorizations
+                        WHERE rowid>?1 AND state IN ('preparing','ready') ORDER BY rowid LIMIT 1"
+                        }
+                        None => {
+                            "SELECT rowid,mission_id FROM build_authorizations
+                        WHERE rowid>?1 AND state='preparing' ORDER BY rowid LIMIT 1"
+                        }
+                    };
+                    Ok(db
+                        .query_row(sql, [audit_cursor.unwrap_or(0)], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .optional()?)
+                })
+                .await
+                .map_err(|_| "store_unavailable")?;
+            if let Some((sequence, mission)) = next {
+                if audit_cursor.is_some() {
+                    audit_cursor = Some(sequence);
+                }
+                self.prepare(&mission, &stop)
+                    .await
+                    .map_err(|_| "store_unavailable")?;
+            } else if audit_cursor.take().is_none() {
+                tokio::select! {
+                    () = self.wake.notified() => {},
+                    () = git::stopped(stop.clone()) => return Ok(()),
+                }
+            }
+        }
+    }
+    async fn prepare(&self, mid: &str, stop: &Stop) -> Res<()> {
+        let b = self
+            .current(mid.to_owned())
+            .await
+            .map_err(|_| DB)?
+            .ok_or(DB)?;
+        if super::id(mid).ok().as_deref() != Some(mid)
+            || super::id(&b.build_id).ok().as_ref() != Some(&b.build_id)
+            || b.projects.is_empty()
+            || b.projects.len() > 8
+            || b.projects.iter().any(|p| {
+                super::id(&p.project_id).ok().as_ref() != Some(&p.project_id)
+                    || p.branch != format!("sakti/m/{mid}/{}", p.project_id)
+                    || !git::oid(&p.base_commit)
+                    || !git::branch(&p.base_branch)
+            })
+        {
+            return Err(DB);
+        }
+        let bid = b.build_id.clone();
+        let spec=self.db(move|c|{
+            // State must not claim "ready" while a previously ready member is being audited.
+            c.execute("UPDATE build_authorizations SET state='preparing',error=NULL WHERE build_id=? AND state='ready'",[&bid])?;
+            let raw:String=c.query_row("SELECT specification FROM build_authorizations WHERE build_id=?",[bid],|r|r.get(0))?;
+            serde_json::from_str::<SpecificationRevision>(&raw).map_err(|_|DB)
+        }).await?;
+        if spec.mission_id != mid || spec.revision != b.specification_revision {
+            return Err(DB);
+        }
+        let mut interrupted = false;
+        for p in &b.projects {
+            if *stop.borrow() {
+                interrupted = true;
+                break;
+            }
+            match self.member(&b, p, &spec, stop).await {
+                Ok(()) => store::mark(self, &b.build_id, &p.project_id, S::Ready, None).await?,
+                Err(E::HostInterrupted) => {
+                    interrupted = true;
+                    break;
+                }
+                Err(e) => {
+                    let state = if matches!(e, E::WorktreeChanged) || p.status == S::Ready {
+                        S::NeedsAttention
+                    } else {
+                        S::Failed
+                    };
+                    store::mark(self, &b.build_id, &p.project_id, state, Some(e)).await?;
+                }
+            }
+        }
+        store::aggregate(self, mid, interrupted).await
+    }
+    async fn member(
+        &self,
+        b: &BuildPreparation,
+        p: &BuildWorktree,
+        spec: &SpecificationRevision,
+        stop: &Stop,
+    ) -> G<()> {
+        let bid = b.build_id.clone();
+        let pid = p.project_id.clone();
+        let (loc_json,mut reservation):(String,Option<String>)=self.db({let b=bid.clone();let p=pid.clone();
+            move|c|Ok(c.query_row("SELECT location,directory_id FROM build_members WHERE build_id=? AND project_id=?",params![b,p],|r|Ok((r.get(0)?,r.get(1)?)))?)
+        }).await.map_err(|_|E::GitFailed)?;
+        let expected: git::Location =
+            serde_json::from_str(&loc_json).map_err(|_| E::ProjectUnavailable)?;
+        let root = tokio::select! {
+            ()=git::stopped(stop.clone())=>return Err(E::HostInterrupted),
+            location=(self.ports.project_location)(pid.clone())=>location.map_err(|_|E::ProjectUnavailable)?,
+        };
+        let loc = git::location(root, stop).await?;
+        if loc != expected {
+            return Err(E::ProjectUnavailable);
+        }
+        let parent = self
+            .data
+            .join("missions")
+            .join(&b.mission_id)
+            .join("worktrees");
+        let tree = parent.join(&pid);
+        let branch = format!("refs/heads/{}", p.branch);
+        if p.status != S::Ready {
+            store::mark(self, &bid, &pid, S::Creating, None)
+                .await
+                .map_err(|_| E::GitFailed)?
+        }
+        if self.fault("after_intent") {
+            return Err(E::HostInterrupted);
+        }
+        if tree.starts_with(&loc.root)
+            || tree.starts_with(&loc.common)
+            || loc.root.starts_with(&tree)
+        {
+            return Err(E::PathTaken);
+        }
+        let par = Dir::walk(&parent, true)?;
+        let registered = registration(&loc, &tree, p, stop).await?;
+        match &reservation {
+            None => {
+                if registered || !git::missing_ref(&loc.root, &branch, stop).await? {
+                    return Err(E::BranchTaken);
+                }
+                let dir = par.reserve(&pid)?;
+                let stamp = dir.identity()?;
+                let captured = stamp.clone();
+                self.db({let b=bid.clone();let p=pid.clone();move|c|{if c.execute("UPDATE build_members SET directory_id=? WHERE build_id=? AND project_id=? AND directory_id IS NULL",params![captured,b,p])?!=1{return Err(DB)}Ok(())}}).await.map_err(|_|E::GitFailed)?;
+                reservation = Some(stamp);
+            }
+            Some(stamp) => {
+                if git::exact(&tree).is_err() || git::stamp(&tree)? != *stamp {
+                    return Err(E::WorktreeChanged);
+                }
+            }
+        }
+        let stamp = reservation.ok_or(E::WorktreeChanged)?;
+        if !registered {
+            if p.path.is_some() {
+                return Err(E::WorktreeChanged);
+            }
+            if !git::missing_ref(&loc.root, &branch, stop).await? {
+                return Err(E::BranchTaken);
+            }
+            if fs::read_dir(&tree)
+                .map_err(|_| E::PathTaken)?
+                .next()
+                .is_some()
+            {
+                return Err(E::PathTaken);
+            }
+            git::no_filters(&loc.root, stop).await?;
+            let path = tree.to_str().ok_or(E::PathTaken)?;
+            git::run(
+                &loc.root,
+                &[
+                    "worktree",
+                    "add",
+                    "--no-track",
+                    "-b",
+                    &p.branch,
+                    "--",
+                    path,
+                    &p.base_commit,
+                ],
+                stop,
+            )
+            .await?;
+            if self.fault("after_git") {
+                return Err(E::HostInterrupted);
+            }
+        }
+        verify(&loc, &tree, p, &stamp, stop).await?;
+        let path = tree.to_str().ok_or(E::PathTaken)?.to_owned();
+        self.db(move |c| {
+            c.execute(
+                "UPDATE build_members SET path=? WHERE build_id=? AND project_id=?",
+                params![path, bid, pid],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| E::GitFailed)?;
+        projection::apply(self, b, p, &tree, &loc.common, spec, stop).await?;
+        if self.fault("after_projection") {
+            return Err(E::HostInterrupted);
+        }
+        verify(&loc, &tree, p, &stamp, stop).await?;
+        Ok(())
+    }
+    fn fault(&self, _point: &str) -> bool {
+        #[cfg(test)]
+        {
+            let mut slot = self.inject.lock().expect("fault control lock");
+            if *slot == Some(_point) {
+                *slot = None;
+                return true;
+            }
+        }
+        false
+    }
+}
