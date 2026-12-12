@@ -1,0 +1,175 @@
+//! Mission-scoped Specify service. Migrations and the legacy first attempt belong to the integrator.
+mod artifacts;
+mod context;
+mod dispatch;
+mod http;
+mod store;
+
+use rusqlite::{Connection, TransactionBehavior};
+use sakti_protocol::{
+    AgentSelection, BuildPreparation, Mission, MissionSpecification, SpecificationRevision,
+};
+use sakti_runtime_contract::RunPort;
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
+use tokio::sync::{Mutex, Notify};
+
+pub(crate) use http::router;
+pub(crate) type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
+type Port<I, O> = Arc<dyn Fn(I) -> PortFuture<O> + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct Ports {
+    pub mission: Port<String, Mission>,
+    pub validate_agent: Port<AgentSelection, AgentSelection>,
+    pub run: RunPort,
+    pub build_preparation: Port<String, Option<BuildPreparation>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Specify(Arc<Inner>);
+struct Inner {
+    root: PathBuf,
+    ports: Ports,
+    wake: Notify,
+    // Serializes default resolution across awaits. SQLite remains the gate authority.
+    accepting: Mutex<()>,
+    driver: Mutex<()>,
+}
+
+#[derive(Debug)]
+enum Fault {
+    Code(&'static str),
+    Stale(Box<MissionSpecification>),
+}
+type ResultOf<T> = Result<T, Fault>;
+const STORE: Fault = Fault::Code("store_unavailable");
+const INVALID: Fault = Fault::Code("invalid_request");
+const LARGE: Fault = Fault::Code("request_too_large");
+
+impl Fault {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Code(s) => s,
+            Self::Stale(_) => "specification_conflict",
+        }
+    }
+    fn port(s: String) -> Self {
+        match s.as_str() {
+            "mission_not_found" => Self::Code("mission_not_found"),
+            "unknown_agent" => Self::Code("unknown_agent"),
+            "agent_unavailable" => Self::Code("agent_unavailable"),
+            "unsupported_configuration" => Self::Code("unsupported_configuration"),
+            "profile_mismatch" => Self::Code("profile_mismatch"),
+            "policy_unsupported" => Self::Code("policy_unsupported"),
+            "invalid_request" => INVALID,
+            "request_too_large" => LARGE,
+            _ => STORE,
+        }
+    }
+}
+impl From<rusqlite::Error> for Fault {
+    fn from(_: rusqlite::Error) -> Self {
+        STORE
+    }
+}
+impl From<serde_json::Error> for Fault {
+    fn from(_: serde_json::Error) -> Self {
+        STORE
+    }
+}
+impl From<std::io::Error> for Fault {
+    fn from(_: std::io::Error) -> Self {
+        STORE
+    }
+}
+
+pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
+    let root = data_dir.canonicalize().map_err(|_| STORE.code())?;
+    let service = Specify(Arc::new(Inner {
+        root,
+        ports,
+        wake: Notify::new(),
+        accepting: Mutex::new(()),
+        driver: Mutex::new(()),
+    }));
+    let mut c = store::connect(&service.0.root).map_err(|e| e.code())?;
+    store::recover(&mut c).map_err(|e| e.code())?;
+    // Mirrors are expendable. A bad mirror must never hide valid SQLite state.
+    if artifacts::repair_all(&service.0.root, &c).is_err() {
+        tracing::warn!("Specify revision mirrors require repair");
+    }
+    Ok(service)
+}
+
+impl Specify {
+    async fn read<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> ResultOf<T> + Send + 'static,
+    ) -> ResultOf<T> {
+        let root = self.0.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut c = store::connect(&root)?;
+            let tx = c.transaction()?;
+            let result = f(&tx)?;
+            tx.commit()?;
+            Ok(result)
+        })
+        .await
+        .map_err(|_| STORE)?
+    }
+    async fn write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> ResultOf<T> + Send + 'static,
+    ) -> ResultOf<T> {
+        let root = self.0.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut c = store::connect(&root)?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
+        .await
+        .map_err(|_| STORE)?
+    }
+    async fn mission(&self, id: &str) -> ResultOf<Mission> {
+        let m = (self.0.ports.mission)(id.to_owned())
+            .await
+            .map_err(Fault::port)?;
+        if m.mission_id != id || context::uuid(&m.conversation_id)? != m.conversation_id {
+            return Err(STORE);
+        }
+        Ok(m)
+    }
+    async fn writable_hint(&self, m: &Mission) -> ResultOf<()> {
+        if m.phase != sakti_protocol::MissionPhase::Specify
+            || (self.0.ports.build_preparation)(m.mission_id.clone())
+                .await
+                .map_err(Fault::port)?
+                .is_some()
+        {
+            return Err(Fault::Code("mission_not_in_specify"));
+        }
+        Ok(())
+    }
+    pub(crate) async fn approved_revision(
+        &self,
+        mission_id: String,
+        revision: u32,
+    ) -> Result<Option<SpecificationRevision>, String> {
+        let id = context::uuid(&mission_id).map_err(|e| e.code())?;
+        self.read(move |c| {
+            if store::gate(c, &id)?.and_then(|g| g.approved) != Some(revision) {
+                return Ok(None);
+            }
+            Ok(Some(store::revision(c, &id, revision)?))
+        })
+        .await
+        .map_err(|e| e.code().to_owned())
+    }
+}

@@ -1,0 +1,311 @@
+use super::{Fault, ResultOf, STORE, Specify, artifacts, context, store};
+use rusqlite::{Connection, OptionalExtension, params};
+use sakti_protocol::{Mission, MissionTurn, SpecificationContent};
+use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunEvent, RunPurpose, RunRequest};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+
+struct Job {
+    id: String,
+    mission: String,
+    turn: MissionTurn,
+    revision: u32,
+}
+fn claim(c: &Connection) -> ResultOf<Option<Job>> {
+    let row=c.query_row("SELECT mission_id,turn_id,revision_at_submit FROM specify_turns WHERE state='queued' ORDER BY seq LIMIT 1",[],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?))).optional()?;
+    let Some((mission, id, revision)) = row else {
+        return Ok(None);
+    };
+    c.execute(
+        "UPDATE specify_turns SET state='running' WHERE turn_id=? AND state='queued'",
+        [&id],
+    )?;
+    let turn = store::turn(c, &mission, &id)?;
+    Ok(Some(Job {
+        id,
+        mission,
+        turn,
+        revision,
+    }))
+}
+#[derive(Clone, Copy)]
+enum End {
+    Success,
+    HostStop,
+    Cancelled,
+    Fail(E, DispatchState),
+}
+impl End {
+    fn fields(self) -> (&'static str, Option<&'static str>, &'static str) {
+        match self {
+            Self::Success => ("completed", None, "dispatched"),
+            Self::HostStop => ("interrupted", Some("host_interrupted"), "dispatched"),
+            Self::Cancelled => ("cancelled", Some("user_cancelled"), "dispatched"),
+            Self::Fail(code, d) => (
+                "failed",
+                Some(match code {
+                    E::Unavailable => "harness_unavailable",
+                    E::AuthRequired => "harness_auth_required",
+                    E::UnsupportedConfiguration => "unsupported_configuration",
+                    E::PolicyUnsupported => "policy_unsupported",
+                    E::Timeout => "harness_timeout",
+                    E::ReplyTooLarge => "reply_too_large",
+                    E::Protocol | E::Cancelled => "harness_failed",
+                }),
+                if d == DispatchState::NotDispatched {
+                    "not_dispatched"
+                } else {
+                    "dispatched"
+                },
+            ),
+        }
+    }
+}
+impl Specify {
+    pub(crate) async fn run_pending(&self, mut stop: watch::Receiver<bool>) -> Result<(), String> {
+        // The integrator runs one pump under its process lock. Multiple accidental invocations cannot dispatch twice.
+        let _owner = self
+            .0
+            .driver
+            .try_lock()
+            .map_err(|_| "specify_driver_active")?;
+        loop {
+            if *stop.borrow() {
+                return Ok(());
+            }
+            if let Some(job) = self.write(claim).await.map_err(|e| e.code())? {
+                self.execute(job, stop.clone())
+                    .await
+                    .map_err(|e| e.code())?;
+                continue;
+            }
+            tokio::select! {
+                change=stop.changed()=>{if change.is_err() || *stop.borrow(){return Ok(());}},
+                ()=self.0.wake.notified()=>{},
+                ()=tokio::time::sleep(Duration::from_secs(1))=>{},
+            }
+        }
+    }
+
+    async fn cancelled(&self, id: &str) -> ResultOf<bool> {
+        let id = id.to_owned();
+        self.read(move |c| {
+            Ok(c.query_row(
+                "SELECT cancel_requested FROM specify_turns WHERE turn_id=?",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
+    async fn prepare(&self, job: &Job) -> ResultOf<(Mission, RunRequest)> {
+        let m = self.mission(&job.mission).await?;
+        let m2 = m.clone();
+        let id = job.id.clone();
+        let n = job.revision;
+        let (history, revision) = self
+            .read(move |c| {
+                let rev = if n == 0 {
+                    None
+                } else {
+                    Some(store::revision(c, &m2.mission_id, n)?)
+                };
+                Ok((store::history(c, &m2, &id)?, rev))
+            })
+            .await?;
+        let root = self.0.root.clone();
+        let cwd = tokio::task::spawn_blocking(move || artifacts::runtime_dir(&root))
+            .await
+            .map_err(|_| STORE)??;
+        let req = RunRequest {
+            attempt_id: job.id.clone(),
+            selection: job.turn.selection.clone(),
+            data_dir: self.0.root.clone(),
+            cwd,
+            purpose: RunPurpose::Specify,
+            instructions: context::instructions(&m, revision.as_ref(), false)?,
+            history,
+            prompt: job.turn.user_text.clone(),
+        };
+        Ok((m, req))
+    }
+
+    async fn execute(&self, job: Job, stop: watch::Receiver<bool>) -> ResultOf<()> {
+        let context = self.prepare(&job).await;
+        let mut draft = None;
+        let stopped = *stop.borrow();
+        let result = if stopped {
+            End::HostStop
+        } else if self.cancelled(&job.id).await? {
+            End::Cancelled
+        } else if let Ok((mission, req)) = context {
+            let (outcome, reply) = self
+                .invoke(&job.id, req.clone(), stop.clone(), true)
+                .await?;
+            if matches!(outcome, End::Success) {
+                draft = Some((mission, req, reply));
+            }
+            outcome
+        } else {
+            End::Fail(E::Protocol, DispatchState::NotDispatched)
+        };
+        let id = job.id.clone();
+        let completed=self.write(move|c|{
+            let user:bool=c.query_row("SELECT cancel_requested FROM specify_turns WHERE turn_id=?",[&id],|r|r.get(0))?;
+            let (state,err,evidence)=if user {End::Cancelled} else {result}.fields();
+            if c.execute("UPDATE specify_turns SET state=?,error=?,dispatch_evidence=? WHERE turn_id=? AND state='running'",params![state,err,evidence,id])?!=1{return Err(STORE);}
+            Ok(state=="completed")
+        }).await?;
+        let stopped = *stop.borrow();
+        if completed
+            && let Some((mission, req, reply)) = draft
+            && !stopped
+            && let Err(e) = self.draft(&job, mission, req, &reply, stop).await
+        {
+            // A stale or malformed draft must never roll back the completed natural-language reply.
+            tracing::info!(reason = e.code(), "Specify candidate not saved");
+        }
+        Ok(())
+    }
+
+    async fn draft(
+        &self,
+        job: &Job,
+        m: Mission,
+        mut req: RunRequest,
+        reply: &str,
+        stop: watch::Receiver<bool>,
+    ) -> ResultOf<()> {
+        let mission = job.mission.clone();
+        let n = job.revision;
+        let current = self
+            .read(move |c| {
+                let cur = store::editable(c, &mission)?;
+                if cur != n {
+                    return Err(Fault::Stale(Box::new(store::specification(c, &mission)?)));
+                }
+                if n == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some(store::revision(c, &mission, n)?))
+                }
+            })
+            .await?;
+        req.purpose = RunPurpose::SpecificationDraft;
+        req.attempt_id = uuid::Uuid::new_v4().to_string();
+        req.instructions = context::instructions(&m, current.as_ref(), true)?;
+        // Keep the already completed exchange whole. No clipping JSON or splitting UTF-8.
+        let exchange = sakti_runtime_contract::ContextExchange {
+            user: req.prompt,
+            assistant: reply.to_owned(),
+        };
+        req.history.push(exchange);
+        let mut size: usize = req
+            .history
+            .iter()
+            .map(|e| e.user.len() + e.assistant.len())
+            .sum();
+        let mut drop_count = 0;
+        for e in &req.history {
+            if size <= 65536 {
+                break;
+            }
+            size -= e.user.len() + e.assistant.len();
+            drop_count += 1;
+        }
+        req.history.drain(..drop_count);
+        req.prompt =
+            "Produce the updated SpecificationContent object, or null if no draft is warranted."
+                .into();
+        let (end, output) = self.invoke(&job.id, req, stop, false).await?;
+        if !matches!(end, End::Success) {
+            return Err(Fault::Code("draft_failed"));
+        }
+        let val: serde_json::Value =
+            serde_json::from_str(&output).map_err(|_| Fault::Code("invalid_candidate"))?;
+        if val.is_null() {
+            return Ok(());
+        }
+        let mut content: SpecificationContent =
+            serde_json::from_str(&output).map_err(|_| Fault::Code("invalid_candidate"))?;
+        if serde_json::to_value(&content)? != val {
+            return Err(Fault::Code("invalid_candidate"));
+        }
+        context::validate_content(&mut content)?;
+        context::scope(&content, &m)?;
+        let id = job.id.clone();
+        let (_, r) = self
+            .write(move |c| store::save(c, &m.mission_id, n, &content, None, Some(&id)))
+            .await?;
+        self.materialize(r).await;
+        Ok(())
+    }
+
+    async fn invoke(
+        &self,
+        id: &str,
+        req: RunRequest,
+        mut host: watch::Receiver<bool>,
+        persist: bool,
+    ) -> ResultOf<(End, String)> {
+        if *host.borrow() {
+            return Ok((End::HostStop, String::new()));
+        }
+        let (tx, mut rx) = mpsc::channel(8);
+        let (kill, signal) = watch::channel(false);
+        let mut run = (self.0.ports.run)(req, tx, signal);
+        let mut result = None;
+        let mut open = true;
+        let mut override_end = None;
+        let mut write_failed = false;
+        let mut output = String::new();
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while result.is_none() || open {
+            tokio::select! {
+                end=&mut run,if result.is_none()=>{
+                    result=Some(end);
+                    // The port must already have reaped and released every sender. Drain queued events before committing.
+                    rx.close();
+                },
+                event=rx.recv(),if open=>match event{
+                    None=>open=false,
+                    Some(RunEvent::TextDelta(s))=>{
+                        if s.is_empty() || write_failed || matches!(override_end,Some(End::Fail(E::ReplyTooLarge,_))){continue;}
+                        if output.len().saturating_add(s.len())>32768 {
+                            override_end=Some(End::Fail(E::ReplyTooLarge,DispatchState::Dispatched));kill.send_replace(true);continue;
+                        }
+                        output.push_str(&s);
+                        if persist {
+                            let id=id.to_owned();
+                            if self.write(move|c|{
+                                if c.execute("UPDATE specify_turns SET reply=reply || ? WHERE turn_id=? AND state='running'",params![s,id])?!=1{return Err(STORE);}
+                                Ok(())
+                            }).await.is_err(){write_failed=true;kill.send_replace(true);}
+                        }
+                    }
+                },
+                changed=host.changed(),if override_end.is_none()=>{
+                    if changed.is_err() || *host.borrow(){override_end=Some(End::HostStop);kill.send_replace(true);}
+                },
+                _=poll.tick(),if persist && override_end.is_none() && !write_failed=>{
+                    match self.cancelled(id).await {
+                        Ok(true)=>{override_end=Some(End::Cancelled);kill.send_replace(true);},
+                        Ok(false)=>{},
+                        Err(_)=>{write_failed=true;kill.send_replace(true);},
+                    }
+                }
+            }
+        }
+        if write_failed {
+            return Err(STORE);
+        }
+        let end = override_end.unwrap_or(match result.ok_or(STORE)? {
+            Ok(_) => End::Success,
+            Err(e) => End::Fail(e.code, e.dispatch),
+        });
+        Ok((end, output))
+    }
+}
