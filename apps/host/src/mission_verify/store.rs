@@ -1,0 +1,918 @@
+//! SQLite authority. Evidence is produced between read and write snapshots.
+//! Every writer compares the entire observed ledger, not just the last phase.
+use rusqlite::{Connection, OptionalExtension, params};
+use sakti_protocol::{AgentSelection, ProposalProject, SpecificationOrigin, SpecificationRevision};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{Action, DB, Fault, Res, STALE, git, id, review, uuid};
+use crate::{
+    builds::git::{branch, oid},
+    lifecycle_contract::{
+        BuildKey, RequestId, ReviewFinding, ReviewInput, ReviewVerdict, SliceDeclaration,
+    },
+};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Gate {
+    pub build: String,
+    phase: String,
+    pub round: u32,
+    version: i64,
+    pub review: Option<String>,
+    pub parked: bool,
+    blocker: Option<String>,
+}
+
+impl Gate {
+    fn change(
+        &self,
+        db: &Connection,
+        phase: &str,
+        round: u32,
+        review: Option<&str>,
+        blocker: Option<&str>,
+    ) -> Res<()> {
+        if db.execute(
+            "UPDATE lifecycle_state SET phase=?,round=?,review_id=?,blocker=?,version=version+1
+             WHERE build_id=? AND phase=? AND round=? AND version=? AND review_id IS ?
+               AND blocker IS ? AND resume_required=? AND version<9223372036854775807",
+            params![
+                phase,
+                round,
+                review,
+                blocker,
+                self.build,
+                self.phase,
+                self.round,
+                self.version,
+                self.review,
+                self.blocker,
+                self.parked
+            ],
+        )? != 1
+        {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(super) struct Member {
+    pub id: String,
+    pub target: String,
+    pub base: String,
+    pub branch: String,
+    pub location: String,
+    pub directory: String,
+    pub projection: String,
+    pub path: String,
+    pub head: String,
+    pub merged: Option<String>,
+    proof: Option<(ReviewInput, ReviewVerdict, String)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+struct Receipt {
+    slice: String,
+    project: String,
+    attempt: String,
+    base: String,
+    result: String,
+    before: String,
+    after: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(super) struct Ledger {
+    pub key: BuildKey,
+    pub spec: SpecificationRevision,
+    pub leader: AgentSelection,
+    pub members: Vec<Member>,
+    pub graph: Vec<SliceDeclaration>,
+    receipts: Vec<Receipt>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Original {
+    slices: Vec<SliceDeclaration>,
+}
+
+fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
+    let b = &g.build;
+    let Some((revision, frozen, selection, origin, source, content, graph, count)) = db.query_row(
+        "SELECT b.revision,b.specification,a.selection_json,r.origin,r.source_turn_id,
+                r.content,s.graph,(SELECT count(*) FROM mission_members WHERE mission_id=b.mission_id)
+         FROM build_authorizations b JOIN mission_delivery_gate d USING(mission_id,build_id)
+         JOIN mission_approvals a USING(mission_id)
+         JOIN specify_approvals p ON p.mission_id=b.mission_id AND p.revision=b.revision
+         JOIN specify_revisions r ON r.mission_id=b.mission_id AND r.revision=b.revision
+         JOIN slice_generations s USING(build_id)
+         WHERE b.mission_id=? AND b.build_id=? AND b.state='ready' AND s.state='ready'
+           AND d.approved_revision=b.revision AND d.spec_revision=b.revision
+           AND NOT EXISTS(SELECT 1 FROM build_members WHERE build_id=b.build_id AND state!='ready')
+           AND NOT EXISTS(SELECT 1 FROM lifecycle_worker_attempts WHERE build_id=b.build_id
+               AND state NOT IN ('completed','failed','cancelled','interrupted'))
+           AND NOT EXISTS(SELECT 1 FROM slice_attempts WHERE build_id=b.build_id AND state!='prepared')
+           AND (SELECT count(*) FROM build_members WHERE build_id=b.build_id)=
+               (SELECT count(*) FROM mission_members WHERE mission_id=b.mission_id)",
+        params![m, b],
+        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, usize>(7)?)),
+    ).optional()? else {
+        return Ok(None);
+    };
+    if !id(m) || !id(b) || !(1..=8).contains(&count) {
+        return Ok(None);
+    }
+    let spec: SpecificationRevision = serde_json::from_str(&frozen)?;
+    let leader: AgentSelection = serde_json::from_str(&selection)?;
+    let expected = match spec.origin {
+        SpecificationOrigin::Leader => "leader",
+        SpecificationOrigin::User => "user",
+    };
+    if spec.mission_id != m
+        || spec.revision != revision
+        || spec.source_turn_id != source
+        || origin != expected
+        || spec.content != serde_json::from_str::<sakti_protocol::SpecificationContent>(&content)?
+        || !review::valid_selection(&leader)
+    {
+        return Ok(None);
+    }
+
+    let mut members = Vec::new();
+    let mut stmt = db.prepare(
+        "SELECT t.project_id,t.base_branch,t.base_commit,t.branch,t.location,t.directory_id,
+                t.projection_id,t.path,a.project_json,x.review_id,x.target_branch,
+                x.reviewed_mission_commit,x.merged_commit,v.input_json,v.verdict_json
+         FROM build_members t JOIN mission_members a ON a.mission_id=? AND a.project_id=t.project_id
+         LEFT JOIN lifecycle_merged_projects x USING(build_id,project_id)
+         LEFT JOIN lifecycle_reviews v ON v.review_id=x.review_id AND v.build_id=t.build_id
+         WHERE t.build_id=? ORDER BY t.project_id",
+    )?;
+    let mut rows = stmt.query(params![m, b])?;
+    let key = BuildKey {
+        mission_id: m.into(),
+        build_id: b.clone(),
+        spec_revision: revision,
+    };
+    while let Some(r) = rows.next()? {
+        let mut member = Member {
+            id: r.get(0)?,
+            target: r.get(1)?,
+            base: r.get(2)?,
+            branch: r.get(3)?,
+            location: r.get(4)?,
+            directory: r.get(5)?,
+            projection: r.get(6)?,
+            path: r.get(7)?,
+            head: r.get(2)?,
+            merged: r.get(12)?,
+            proof: None,
+        };
+        let project: ProposalProject = serde_json::from_str(&r.get::<_, String>(8)?)?;
+        if !id(&member.id)
+            || project.project_id != member.id
+            || project.base_branch != member.target
+            || !branch(&member.target)
+            || !oid(&member.base)
+            || member.branch != format!("sakti/m/{m}/{}", member.id)
+            || member.target == format!("refs/heads/{}", member.branch)
+        {
+            return Ok(None);
+        }
+        if let Some(merged) = &member.merged {
+            let rid: String = r.get(9)?;
+            let input: ReviewInput = serde_json::from_str(&r.get::<_, String>(13)?)?;
+            let verdict: ReviewVerdict = serde_json::from_str(&r.get::<_, String>(14)?)?;
+            let reviewed: String = r.get(11)?;
+            if !id(&rid)
+                || !oid(merged)
+                || input.review_id != rid
+                || input.build != key
+                || input.round > g.round
+                || member.target != r.get::<_, String>(10)?
+                || !matches!(&verdict, ReviewVerdict::Passed { summary } if !summary.trim().is_empty())
+                || !input.projects.iter().any(|p| {
+                    p.project_id == member.id
+                        && p.target_branch == member.target
+                        && p.mission_commit == reviewed
+                        && p.merged_commit.is_none()
+                })
+            {
+                return Ok(None);
+            }
+            member.proof = Some((input, verdict, reviewed));
+        }
+        members.push(member);
+    }
+    if members.len() != count {
+        return Ok(None);
+    }
+
+    let mut accepted = Vec::new();
+    let original = serde_json::from_str::<Original>(&graph)?.slices;
+    if !review::extend(&mut accepted, original, &members, false) {
+        return Ok(None);
+    }
+    let mut q = db
+        .prepare("SELECT round,graph_json FROM lifecycle_rework WHERE build_id=? ORDER BY round")?;
+    let mut rows = q.query([b])?;
+    let mut round = 1u32;
+    while let Some(r) = rows.next()? {
+        round = round.checked_add(1).ok_or(DB)?;
+        if round != r.get::<_, u32>(0)?
+            || !review::extend(
+                &mut accepted,
+                serde_json::from_str(&r.get::<_, String>(1)?)?,
+                &members,
+                false,
+            )
+        {
+            return Ok(None);
+        }
+    }
+    if round != g.round {
+        return Ok(None);
+    }
+
+    // Integration appends immutable receipts in commit order. A joined completion
+    // must belong to the current winner; no guessed success from a Git tip.
+    let mut stmt = db.prepare(
+        "SELECT i.slice_id,i.project_id,i.attempt_id,w.base_commit,c.result_commit,
+                i.previous_mission_commit,i.mission_commit
+         FROM lifecycle_integrations i
+         JOIN lifecycle_current_workers u USING(build_id,slice_id,project_id,attempt_id)
+         JOIN lifecycle_worker_attempts w USING(build_id,slice_id,project_id,attempt_id)
+         JOIN lifecycle_completed_attempts c USING(attempt_id)
+         WHERE i.build_id=? AND w.state='completed' ORDER BY i.rowid",
+    )?;
+    let receipts = stmt
+        .query_map([b], |r| {
+            Ok(Receipt {
+                slice: r.get(0)?,
+                project: r.get(1)?,
+                attempt: r.get(2)?,
+                base: r.get(3)?,
+                result: r.get(4)?,
+                before: r.get(5)?,
+                after: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let counts: (usize, usize) = db.query_row(
+        "SELECT (SELECT count(*) FROM lifecycle_current_workers WHERE build_id=?),
+                (SELECT count(*) FROM lifecycle_integrations WHERE build_id=?)",
+        params![b, b],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if receipts.len() != accepted.len() || counts != (accepted.len(), accepted.len()) {
+        return Ok(None);
+    }
+    for r in &receipts {
+        let Some(member) = members.iter_mut().find(|t| t.id == r.project) else {
+            return Ok(None);
+        };
+        if !accepted
+            .iter()
+            .any(|s| s.id == r.slice && s.project_id == r.project)
+            || !id(&r.attempt)
+            || member.head != r.before
+            || [&r.base, &r.result, &r.after]
+                .iter()
+                .any(|s| !oid(s) || s.len() != member.base.len())
+        {
+            return Ok(None);
+        }
+        member.head.clone_from(&r.after);
+    }
+    for member in &members {
+        if let Some((input, _, reviewed)) = &member.proof
+            && (reviewed != &member.head
+                || input.projects.len() != members.len()
+                || input.projects.iter().zip(&members).any(|(p, t)| {
+                    p.project_id != t.id
+                        || p.target_branch != t.target
+                        || !oid(&p.target_commit)
+                        || !oid(&p.mission_commit)
+                }))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Ledger {
+        key,
+        spec,
+        leader,
+        members,
+        graph: accepted,
+        receipts,
+    }))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Run {
+    pub id: String,
+    pub leader: bool,
+    pub state: String,
+    pub direction: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Snapshot {
+    pub mission: String,
+    pub gate: Gate,
+    pub ledger: Option<Ledger>,
+    pub run: Option<Run>,
+    pub input: Option<ReviewInput>,
+    pub verdict: Option<ReviewVerdict>,
+    seal: Option<String>,
+}
+
+impl Snapshot {
+    pub fn ready(&self) -> bool {
+        self.gate.phase == "build"
+            && self.gate.blocker.is_none()
+            && self.gate.review.is_none()
+            && !self.gate.parked
+    }
+
+    fn owns(&self, run: &Run) -> bool {
+        if run.leader {
+            self.gate.phase == "build" && self.gate.blocker.as_deref() == Some("verify_rework")
+        } else {
+            self.gate.phase == "verify" && self.gate.blocker.is_none() && self.verdict.is_none()
+        }
+    }
+
+    pub fn queued(&self) -> bool {
+        !self.gate.parked
+            && self
+                .run
+                .as_ref()
+                .is_some_and(|r| r.state == "queued" && self.owns(r))
+    }
+
+    pub fn matches(&self, p: &git::Pins) -> bool {
+        self.input.as_ref() == Some(&p.input) && self.seal.as_ref() == Some(&p.seal)
+    }
+
+    fn check(&self, db: &Connection) -> Res<()> {
+        if load(db, &self.mission)?.as_ref() != Some(self) {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+
+    pub fn findings(&self) -> Vec<ReviewFinding> {
+        match &self.verdict {
+            Some(ReviewVerdict::Findings { findings }) => findings.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+pub(super) fn load(db: &Connection, mission: &str) -> Res<Option<Snapshot>> {
+    let gate = db
+        .query_row(
+            "SELECT s.build_id,s.phase,s.round,s.version,s.review_id,s.resume_required,s.blocker
+         FROM lifecycle_state s JOIN build_authorizations b USING(build_id) WHERE b.mission_id=?",
+            [mission],
+            |r| {
+                Ok(Gate {
+                    build: r.get(0)?,
+                    phase: r.get(1)?,
+                    round: r.get(2)?,
+                    version: r.get(3)?,
+                    review: r.get(4)?,
+                    parked: r.get(5)?,
+                    blocker: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(gate) = gate else { return Ok(None) };
+    let ledger = ledger(db, mission, &gate)?;
+    let (mut input, mut verdict, mut seal, mut run) = (None, None, None, None);
+    if let Some(rid) = &gate.review {
+        let (raw, result, digest): (String, Option<String>, Option<String>) = db.query_row(
+            "SELECT input_json,verdict_json,seal FROM lifecycle_reviews
+             LEFT JOIN verify_inputs USING(review_id) WHERE review_id=? AND build_id=? AND round=?",
+            params![rid, gate.build, gate.round],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        input = Some(serde_json::from_str(&raw)?);
+        verdict = result.as_deref().map(serde_json::from_str).transpose()?;
+        seal = digest;
+        run = db
+            .query_row(
+                "SELECT run_id,kind='leader',state,direction FROM verify_runs
+             WHERE review_id=? ORDER BY seq DESC LIMIT 1",
+                [rid],
+                |r| {
+                    Ok(Run {
+                        id: r.get(0)?,
+                        leader: r.get(1)?,
+                        state: r.get(2)?,
+                        direction: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+    }
+    Ok(Some(Snapshot {
+        mission: mission.into(),
+        gate,
+        ledger,
+        input,
+        verdict,
+        seal,
+        run,
+    }))
+}
+
+pub(super) fn pending(db: &Connection) -> Res<Vec<String>> {
+    let mut q = db.prepare(
+        "SELECT b.mission_id FROM lifecycle_state s JOIN build_authorizations b USING(build_id)
+         WHERE s.resume_required=0 AND
+         ((s.phase='build' AND s.blocker IS NULL AND s.review_id IS NULL) OR
+          (s.phase IN ('build','verify') AND EXISTS
+            (SELECT 1 FROM verify_runs WHERE review_id=s.review_id AND state='queued')))
+         ORDER BY b.rowid",
+    )?;
+    Ok(q.query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn enqueue(db: &Connection, rid: &str, leader: bool, direction: Option<&str>) -> Res<()> {
+    db.execute(
+        "INSERT INTO verify_runs(run_id,review_id,kind,direction,state) VALUES(?,?,?,?,'queued')",
+        params![
+            uuid(),
+            rid,
+            if leader { "leader" } else { "review" },
+            direction
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn queue(
+    db: &Connection,
+    s: &Snapshot,
+    pins: Result<git::Pins, git::Blocked>,
+) -> Res<()> {
+    s.check(db)?;
+    let g = &s.gate;
+    if !s.ready() {
+        return Err(STALE);
+    }
+    let mut p = match pins {
+        Err(e) => {
+            db.execute(
+                "INSERT INTO verify_waiting VALUES(?,?,?) ON CONFLICT(build_id) DO UPDATE SET
+                 error_code=excluded.error_code,project_id=excluded.project_id",
+                params![g.build, e.code, e.project],
+            )?;
+            return Ok(());
+        }
+        Ok(p) => p,
+    };
+    db.execute("DELETE FROM verify_waiting WHERE build_id=?", [&g.build])?;
+    let prior: Option<String> = db.query_row(
+        "SELECT review_id FROM lifecycle_reviews JOIN verify_inputs USING(review_id)
+         WHERE build_id=? AND round=? AND seal=? AND verdict_json IS NULL ORDER BY lifecycle_reviews.rowid DESC LIMIT 1",
+        params![g.build, g.round, p.seal], |r| r.get(0),
+    ).optional()?;
+    if let Some(review_id) = prior {
+        p.input.review_id = review_id;
+    } else {
+        db.execute(
+            "INSERT INTO lifecycle_reviews VALUES(?,?,?,?,NULL)",
+            params![
+                p.input.review_id,
+                g.build,
+                g.round,
+                serde_json::to_string(&p.input)?
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO verify_inputs VALUES(?,?)",
+            params![p.input.review_id, p.seal],
+        )?;
+    }
+    g.change(db, "verify", g.round, Some(&p.input.review_id), None)?;
+    enqueue(db, &p.input.review_id, false, None)
+}
+
+pub(super) fn claim(db: &Connection, s: &Snapshot) -> Res<()> {
+    s.check(db)?;
+    let run = s.run.as_ref().ok_or(STALE)?;
+    if !s.queued()
+        || db.execute(
+            "UPDATE verify_runs SET state='running' WHERE run_id=? AND state='queued'",
+            [&run.id],
+        )? != 1
+    {
+        return Err(STALE);
+    }
+    Ok(())
+}
+
+pub(super) fn append(db: &Connection, run: &str, delta: &str) -> Res<()> {
+    if db.execute(
+        "UPDATE verify_runs SET partial_text=partial_text||? WHERE run_id=? AND state='running'",
+        params![delta, run],
+    )? != 1
+    {
+        return Err(STALE);
+    }
+    Ok(())
+}
+
+fn terminal(db: &Connection, run: &Run, state: &str, code: Option<&str>, sent: bool) -> Res<()> {
+    if db.execute(
+        "UPDATE verify_runs SET state=?,error_code=?,dispatch=? WHERE run_id=? AND state=?",
+        params![
+            state,
+            code,
+            if sent { "dispatched" } else { "not_dispatched" },
+            run.id,
+            run.state
+        ],
+    )? != 1
+    {
+        return Err(STALE);
+    }
+    Ok(())
+}
+
+pub(super) fn invalidate(db: &Connection, s: &Snapshot) -> Res<()> {
+    let run = s.run.as_ref().ok_or(STALE)?;
+    let now = load(db, &s.mission)?.ok_or(STALE)?;
+    if now.gate != s.gate || now.run != s.run || !s.owns(run) {
+        return Err(STALE);
+    }
+    if matches!(run.state.as_str(), "queued" | "running") {
+        terminal(
+            db,
+            run,
+            "failed",
+            Some("stale_state"),
+            run.state == "running",
+        )?;
+    }
+    // A stale Leader cannot authorize a new graph or silently drop findings.
+    if run.leader {
+        s.gate.change(
+            db,
+            "build",
+            s.gate.round,
+            s.gate.review.as_deref(),
+            Some("verify_stale"),
+        )
+    } else {
+        s.gate.change(db, "build", s.gate.round, None, None)
+    }
+}
+
+fn window(db: &Connection, build: &str) -> Res<(u32, u32, Option<String>)> {
+    Ok(db
+        .query_row(
+            "SELECT start_round,allowance,direction FROM verify_windows WHERE build_id=?",
+            [build],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((1, 3, None)))
+}
+
+fn normalize(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn accept_graph(db: &Connection, s: &Snapshot, run: &Run, graph: Vec<SliceDeclaration>) -> Res<()> {
+    let l = s.ledger.as_ref().ok_or(STALE)?;
+    let g = &s.gate;
+    let reject = |reason| -> Res<()> {
+        terminal(db, run, "failed", Some(reason), true)?;
+        g.change(db, "build", g.round, g.review.as_deref(), Some(reason))
+    };
+    let (start, budget, _) = window(db, &g.build)?;
+    if g.round.checked_sub(start).is_none_or(|n| n >= budget) {
+        return reject("verify_budget");
+    }
+    let mut all = l.graph.clone();
+    if !review::extend(&mut all, graph.clone(), &l.members, true) {
+        return reject("verify_invalid_graph");
+    }
+    let mut findings = s
+        .findings()
+        .iter()
+        .map(|f| {
+            (
+                f.project_id.clone(),
+                normalize(&f.summary),
+                normalize(&f.evidence),
+            )
+        })
+        .collect::<Vec<_>>();
+    findings.sort();
+    findings.dedup();
+    let signature = serde_json::to_string(&findings)?;
+    let objectives: std::collections::BTreeSet<_> = graph
+        .iter()
+        .map(|d| (d.project_id.clone(), normalize(&d.objective)))
+        .collect();
+    let mut prior = std::collections::BTreeSet::<(String, String)>::new();
+    let mut q = db.prepare(
+        "SELECT objectives FROM verify_rounds WHERE build_id=? AND round>? AND findings=?",
+    )?;
+    let mut rows = q.query(params![g.build, start, signature])?;
+    while let Some(row) = rows.next()? {
+        prior.extend(serde_json::from_str::<Vec<(String, String)>>(
+            &row.get::<_, String>(0)?,
+        )?);
+    }
+    if !findings.is_empty() && objectives.is_subset(&prior) {
+        return reject("verify_no_progress");
+    }
+    let next = g.round.checked_add(1).ok_or(DB)?;
+    db.execute(
+        "INSERT INTO lifecycle_rework VALUES(?,?,?)",
+        params![g.build, next, serde_json::to_string(&graph)?],
+    )?;
+    db.execute(
+        "INSERT INTO verify_rounds VALUES(?,?,?,?,?)",
+        params![
+            g.build,
+            next,
+            run.id,
+            signature,
+            serde_json::to_string(&objectives)?
+        ],
+    )?;
+    terminal(db, run, "accepted", None, true)?;
+    g.change(db, "build", next, None, None)
+}
+
+pub(super) fn finish(
+    db: &Connection,
+    s: &Snapshot,
+    outcome: review::Outcome,
+    current: bool,
+    shutdown: bool,
+) -> Res<()> {
+    let run = s.run.as_ref().ok_or(DB)?;
+    let now = load(db, &s.mission)?.ok_or(STALE)?;
+    if now.run != s.run || run.state != "running" || !s.owns(run) {
+        return Err(STALE);
+    }
+    if shutdown || now.gate != s.gate {
+        return terminal(db, run, "interrupted", Some("host_interrupted"), true);
+    }
+    if !current || &now != s {
+        return invalidate(db, s);
+    }
+    let g = &s.gate;
+    let rid = g.review.as_deref().ok_or(STALE)?;
+    match outcome {
+        review::Outcome::Failure(code, sent) => terminal(db, run, "failed", Some(code), sent),
+        review::Outcome::Graph(graph) if run.leader => accept_graph(db, s, run, graph),
+        review::Outcome::Verdict(v) if !run.leader => {
+            if db.execute(
+                "UPDATE lifecycle_reviews SET verdict_json=? WHERE review_id=? AND build_id=?
+                 AND round=? AND verdict_json IS NULL",
+                params![serde_json::to_string(&v)?, rid, g.build, g.round],
+            )? != 1
+            {
+                return Err(STALE);
+            }
+            match v {
+                ReviewVerdict::Passed { .. } => {
+                    terminal(db, run, "passed", None, true)?;
+                    g.change(db, "in_review", g.round, Some(rid), None)
+                }
+                ReviewVerdict::Findings { .. } => {
+                    terminal(db, run, "findings", None, true)?;
+                    let (start, budget, direction) = window(db, &g.build)?;
+                    if g.round.checked_sub(start).is_none_or(|n| n >= budget) {
+                        return g.change(db, "build", g.round, Some(rid), Some("verify_budget"));
+                    }
+                    g.change(db, "build", g.round, Some(rid), Some("verify_rework"))?;
+                    enqueue(db, rid, true, direction.as_deref())
+                }
+            }
+        }
+        _ => Err(DB),
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Intent {
+    pub mission: String,
+    pub request: RequestId,
+    pub action: Action,
+}
+
+impl Intent {
+    // None: replay; Some(None): record only; Some(Some(snapshot)): validate Git.
+    pub fn preflight(&self, db: &Connection) -> Res<Option<Option<Snapshot>>> {
+        let m = &self.mission;
+        let previous: Option<String> = db
+            .query_row(
+                "SELECT payload FROM verify_requests WHERE mission_id=? AND request_id=?",
+                params![m, self.request.request_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(old) = previous {
+            return if old == serde_json::to_string(&self.action)? {
+                Ok(None)
+            } else {
+                Err(Fault("idempotency_conflict"))
+            };
+        }
+        mission_exists(db, m)?;
+        if let Some(rid) = self.action.review_id()
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lifecycle_reviews JOIN build_authorizations USING(build_id)
+                 WHERE mission_id=? AND review_id=?)",
+                params![m, rid], |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(Fault("review_not_found"));
+        }
+        let snapshot = load(db, m)?;
+        if matches!(self.action, Action::Resume) {
+            return Ok(Some(snapshot.filter(|s| {
+                s.run
+                    .as_ref()
+                    .is_some_and(|r| r.state == "interrupted" && s.owns(r))
+            })));
+        }
+        let s = snapshot.ok_or(STALE)?;
+        let g = &s.gate;
+        if self.action.review_id() != g.review.as_deref()
+            || matches!(
+                g.blocker.as_deref(),
+                Some("merge_active" | "merge_uncertain")
+            )
+        {
+            return Err(STALE);
+        }
+        let run = s.run.as_ref().ok_or(STALE)?;
+        let allowed = match self.action {
+            Action::Rework { .. } => {
+                !g.parked
+                    && ((g.phase == "in_review"
+                        && g.blocker.is_none()
+                        && matches!(s.verdict, Some(ReviewVerdict::Passed { .. })))
+                        || (g.phase == "build"
+                            && !s.findings().is_empty()
+                            && (matches!(
+                                g.blocker.as_deref(),
+                                Some(
+                                    "verify_budget"
+                                        | "verify_no_progress"
+                                        | "verify_invalid_graph"
+                                        | "verify_stale"
+                                )
+                            ) || (s.owns(run) && run.state == "failed"))))
+            }
+            Action::Retry { .. } => {
+                s.owns(run) && matches!(run.state.as_str(), "failed" | "interrupted")
+            }
+            Action::Resume => false,
+        };
+        if !allowed {
+            return Err(STALE);
+        }
+        Ok(Some(Some(s)))
+    }
+
+    // Outer error rolls back. A stale input on an interrupted review instead
+    // commits the move to Build, then reports conflict to an explicit retry.
+    pub fn apply(
+        &self,
+        db: &Connection,
+        before: Option<Snapshot>,
+        unchanged: bool,
+    ) -> Res<Res<bool>> {
+        let Some(current) = self.preflight(db)? else {
+            return Ok(Ok(false));
+        };
+        if current != before {
+            return Err(STALE);
+        }
+        if let Some(s) = before {
+            let g = &s.gate;
+            let rid = g.review.as_deref().ok_or(STALE)?;
+            let run = s.run.as_ref().ok_or(STALE)?;
+            if !unchanged {
+                if matches!(self.action, Action::Rework { .. }) {
+                    return Err(STALE);
+                }
+                invalidate(db, &s)?;
+                if !matches!(self.action, Action::Resume) {
+                    return Ok(Err(STALE));
+                }
+            } else if let Action::Rework { direction, .. } = &self.action {
+                db.execute(
+                    "INSERT INTO verify_windows VALUES(?,?,3,?,?) ON CONFLICT(build_id) DO UPDATE SET
+                     start_round=excluded.start_round,direction=excluded.direction,request_id=excluded.request_id",
+                    params![g.build, g.round, direction, self.request.request_id],
+                )?;
+                g.change(db, "build", g.round, Some(rid), Some("verify_rework"))?;
+                enqueue(db, rid, true, Some(direction))?;
+            } else {
+                enqueue(db, rid, run.leader, run.direction.as_deref())?;
+            }
+        }
+        db.execute(
+            "INSERT INTO verify_requests VALUES(?,?,?)",
+            params![
+                self.mission,
+                self.request.request_id,
+                serde_json::to_string(&self.action)?
+            ],
+        )?;
+        Ok(Ok(true))
+    }
+}
+
+fn mission_exists(db: &Connection, m: &str) -> Res<()> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE mission_id=?)",
+        [m],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Fault("mission_not_found"));
+    }
+    Ok(())
+}
+
+pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
+    mission_exists(db, m)?;
+    let mut out = json!({
+        "review":null, "state":"waiting", "verdict":null,
+        "partial_text":"", "error_code":null, "blocking_project_id":null
+    });
+    let mut q = db.prepare(
+        "SELECT v.input_json,v.verdict_json,r.state,r.partial_text,r.error_code,w.error_code,
+                w.project_id,s.blocker,s.review_id,v.review_id,l.error_code
+         FROM build_authorizations b JOIN lifecycle_state s USING(build_id)
+         LEFT JOIN verify_waiting w USING(build_id)
+         LEFT JOIN lifecycle_reviews v ON v.build_id=b.build_id
+         LEFT JOIN verify_runs r ON r.review_id=v.review_id AND r.kind='review'
+         LEFT JOIN verify_runs l ON l.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id)
+         WHERE b.mission_id=? ORDER BY r.seq DESC LIMIT 1",
+    )?;
+    let mut rows = q.query([m])?;
+    if let Some(r) = rows.next()? {
+        let mut error: Option<String> = r.get(5)?;
+        out["blocking_project_id"] = json!(r.get::<_, Option<String>>(6)?);
+        if let Some(state) = r.get::<_, Option<String>>(2)? {
+            let input: ReviewInput = serde_json::from_str(&r.get::<_, String>(0)?)?;
+            let result: Option<ReviewVerdict> = r
+                .get::<_, Option<String>>(1)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            let active = r.get::<_, Option<String>>(8)? == r.get::<_, Option<String>>(9)?;
+            let blocker: Option<String> = r.get(7)?;
+            let text: String = r.get(3)?;
+            let stale = !active && state == "passed";
+            if stale {
+                error = Some("stale_state".into());
+            } else if active {
+                error = blocker
+                    .filter(|v| v.starts_with("verify_") && v != "verify_rework")
+                    .or(r.get(10)?)
+                    .or(r.get(4)?);
+            } else {
+                error = error.or(r.get(4)?);
+            }
+            out["review"] = json!(input);
+            out["state"] = json!(if stale { "failed" } else { &state });
+            out["partial_text"] = json!(if review::safe(&text) {
+                &text
+            } else {
+                "[redacted]"
+            });
+            if !stale {
+                out["verdict"] = json!(result);
+            }
+        }
+        out["error_code"] = json!(error);
+    }
+    Ok(out)
+}
