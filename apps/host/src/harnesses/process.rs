@@ -59,7 +59,7 @@ fn contain(cmd: &mut Command) -> io::Result<()> {
 fn contain(_: &mut Command) -> io::Result<()> {
     Err(io::Error::other("process containment unavailable"))
 }
-pub(super) struct Tree {
+pub(crate) struct Tree {
     pub child: Child,
     group: i32,
 }

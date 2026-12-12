@@ -56,7 +56,11 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
-        let temp = std::env::temp_dir().join(format!("sakti-diff-{}", Uuid::new_v4()));
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    pub fn new_in(parent: &Path) -> Self {
+        let temp = parent.join(format!("sakti-diff-{}", Uuid::new_v4()));
         fs::create_dir(&temp).unwrap();
         let temp = temp.canonicalize().unwrap();
         let project = temp.join("repo");

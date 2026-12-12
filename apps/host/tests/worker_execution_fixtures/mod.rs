@@ -13,7 +13,12 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet, fs, ops::Deref, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc,
+    collections::BTreeSet,
+    fs,
+    ops::Deref,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -39,7 +44,16 @@ impl Deref for Case {
 
 impl Case {
     pub fn new(names: &[&str]) -> Self {
-        let f = Self(Fixture::new());
+        Self::with_fixture(Fixture::new(), names)
+    }
+
+    pub fn for_bridge(names: &[&str]) -> Self {
+        // Keep the fixture's socket path within the Unix sockaddr_un limit.
+        Self::with_fixture(Fixture::new_in(Path::new("/tmp")), names)
+    }
+
+    fn with_fixture(fixture: Fixture, names: &[&str]) -> Self {
+        let f = Self(fixture);
         let db = f.db();
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .unwrap();

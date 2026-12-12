@@ -1,0 +1,434 @@
+//! Pinned Pi 0.99 JSONL: a prompt response is preflight, not completion.
+//! Only one command outstanding; no steering, retry, session or bash RPC.
+use super::launch::{self, Launch};
+use crate::worker_execution::{WorkerEvent, WorkerRun};
+use sakti_runtime_contract::RunErrorCode as E;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, ChildStdout},
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+const BAD: E = E::Protocol;
+const LARGE: E = E::ReplyTooLarge;
+const CONFIG: E = E::UnsupportedConfiguration;
+const FRAME: usize = 1024 * 1024;
+
+pub(super) struct Rpc {
+    pub input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+    frames: usize,
+    bytes: usize,
+    pub uncertain: bool,
+}
+
+#[derive(PartialEq)]
+pub(super) struct State {
+    session: String,
+    provider: String,
+    id: String,
+    thinking: String,
+}
+
+fn string(v: &Value) -> Result<&str, E> {
+    v.as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or(BAD)
+}
+
+fn reason(error: &Value) -> E {
+    let message = error.as_str().unwrap_or_default().to_ascii_lowercase();
+    if [
+        "no api key",
+        "authentication failed",
+        "unauthorized",
+        "invalid api key",
+    ]
+    .iter()
+    .any(|hint| message.contains(hint))
+    {
+        E::AuthRequired
+    } else {
+        BAD
+    }
+}
+
+impl Rpc {
+    pub fn new(input: ChildStdin, output: ChildStdout) -> Self {
+        Self {
+            input: Some(input),
+            output: BufReader::new(output),
+            frames: 0,
+            bytes: 0,
+            uncertain: false,
+        }
+    }
+
+    async fn frame(&mut self) -> Result<Value, E> {
+        self.frames += 1;
+        let mut line = Vec::new();
+        loop {
+            let block = self.output.fill_buf().await.map_err(|_| BAD)?;
+            if block.is_empty() {
+                return Err(BAD);
+            }
+            let nl = block.iter().position(|b| *b == b'\n');
+            let n = nl.unwrap_or(block.len());
+            self.bytes += n + usize::from(nl.is_some());
+            if self.frames > 16384 || self.bytes > 16 * FRAME || line.len() + n > FRAME {
+                return Err(LARGE);
+            }
+            line.extend_from_slice(&block[..n]);
+            self.output.consume(n + usize::from(nl.is_some()));
+            if nl.is_some() {
+                break;
+            }
+        }
+        let v: Value = serde_json::from_slice(&line).map_err(|_| BAD)?;
+        if !v.is_object() || !v["type"].is_string() {
+            return Err(BAD);
+        }
+        Ok(v)
+    }
+
+    async fn call(&mut self, command: &str, mut body: Value) -> Result<Value, E> {
+        let id = uuid::Uuid::new_v4().to_string();
+        body["type"] = json!(command);
+        body["id"] = json!(id);
+        let mut bytes = serde_json::to_vec(&body).map_err(|_| BAD)?;
+        if bytes.len() > FRAME {
+            return Err(CONFIG);
+        }
+        bytes.push(b'\n');
+        self.input
+            .as_mut()
+            .ok_or(BAD)?
+            .write_all(&bytes)
+            .await
+            .map_err(|_| BAD)?;
+        let mut v = self.frame().await?;
+        if v["type"] != "response" {
+            // Unsolicited work before a prompt cannot be called safe to retry.
+            self.uncertain = true;
+            return Err(BAD);
+        }
+        if v["id"] != id || v["command"] != command {
+            self.uncertain |= v["command"] == "prompt";
+            return Err(BAD);
+        }
+        if v["success"] != true || v.get("error").is_some() {
+            return Err(reason(&v["error"]));
+        }
+        Ok(v["data"].take())
+    }
+
+    async fn state(&mut self, count: usize) -> Result<State, E> {
+        let s = self.call("get_state", json!({})).await?;
+        if s["isStreaming"] != false
+            || s["isCompacting"] != false
+            || s["pendingMessageCount"] != 0
+            || s["messageCount"] != count
+            || !s["sessionFile"].is_null()
+        {
+            self.uncertain = true;
+            return Err(BAD);
+        }
+        if s["autoCompactionEnabled"] != false {
+            return Err(E::PolicyUnsupported);
+        }
+        let thinking = string(&s["thinkingLevel"])?;
+        if !launch::level(thinking) {
+            return Err(CONFIG);
+        }
+        Ok(State {
+            session: string(&s["sessionId"])?.to_owned(),
+            provider: string(&s["model"]["provider"])?.to_owned(),
+            id: string(&s["model"]["id"])?.to_owned(),
+            thinking: thinking.to_owned(),
+        })
+    }
+
+    pub async fn configure(&mut self, run: &WorkerRun) -> Result<State, E> {
+        for command in ["set_auto_retry", "set_auto_compaction"] {
+            self.call(command, json!({"enabled":false})).await?;
+        }
+        let available = self.call("get_available_models", json!({})).await?;
+        let models = available["models"].as_array().ok_or(BAD)?;
+        if models.is_empty() {
+            return Err(E::AuthRequired);
+        }
+        let state = self.state(0).await?;
+        let config = &run.selection.configuration;
+        let effective = (state.provider.as_str(), state.id.as_str());
+        if launch::model(&format!("{}/{}", state.provider, state.id)) != Some(effective)
+            || config
+                .model
+                .as_deref()
+                .is_some_and(|m| launch::model(m) != Some(effective))
+            || config
+                .options
+                .get("thought_level")
+                .is_some_and(|t| *t != state.thinking)
+            || models
+                .iter()
+                .filter(|m| m["provider"] == state.provider && m["id"] == state.id)
+                .count()
+                != 1
+        {
+            return Err(CONFIG);
+        }
+        Ok(state)
+    }
+
+    pub async fn gate(
+        &mut self,
+        events: &mpsc::Sender<WorkerEvent>,
+        pid: Option<u32>,
+    ) -> Result<(), E> {
+        let (tx, rx) = oneshot::channel();
+        let event = match pid {
+            Some(pid) => WorkerEvent::Launched(pid, tx),
+            None => WorkerEvent::Dispatch(tx),
+        };
+        // Any bytes between commands (including while a durable ack is
+        // outstanding) are not attributable to our future prompt.
+        tokio::select! {
+            biased;
+            data = self.output.fill_buf() => {
+                self.uncertain |= data.is_ok_and(|b| !b.is_empty());
+                Err(BAD)
+            }
+            result = async {
+                events.send(event).await.map_err(|_| E::Cancelled)?;
+                rx.await.map_err(|_| E::Cancelled)
+            } => result,
+        }
+    }
+
+    async fn event(&mut self, expected: &str) -> Result<Value, E> {
+        let v = self.frame().await?;
+        if v["type"] != expected || v.get("id").is_some() {
+            return Err(BAD);
+        }
+        Ok(v)
+    }
+
+    async fn input_messages(&mut self, prompt: &str) -> Result<(), E> {
+        let system = self.event("message_start").await?["message"].take();
+        let tools = system["toolsAdded"].as_array().ok_or(BAD)?;
+        if system["role"] != "system"
+            || tools.len() != 4
+            || ["read", "bash", "edit", "write"]
+                .iter()
+                .any(|name| !tools.iter().any(|t| t["name"] == *name))
+            || system
+                .get("toolsRemoved")
+                .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+            || self.event("message_end").await?["message"] != system
+        {
+            return Err(E::PolicyUnsupported);
+        }
+        let user = self.event("message_start").await?["message"].take();
+        let content = &user["content"];
+        if user["role"] != "user"
+            || !(content == prompt || content == &json!([{"type":"text","text":prompt}]))
+            || self.event("message_end").await?["message"] != user
+        {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+
+    async fn assistant(&mut self, state: &State) -> Result<Value, E> {
+        let start = self.event("message_start").await?["message"].take();
+        if start["role"] != "assistant" {
+            return Err(BAD);
+        }
+        let mut streamed = 0;
+        loop {
+            let mut v = self.frame().await?;
+            if v.get("id").is_some() {
+                return Err(BAD);
+            }
+            if v["type"] == "message_end" {
+                let msg = v["message"].take();
+                if msg["role"] != "assistant"
+                    || msg["provider"] != state.provider
+                    || msg["model"] != state.id
+                {
+                    return Err(BAD);
+                }
+                return match msg["stopReason"].as_str() {
+                    Some("stop" | "toolUse") => Ok(msg),
+                    Some("error") => Err(reason(&msg["errorMessage"])),
+                    Some("aborted") => Err(E::Cancelled),
+                    _ => Err(BAD),
+                };
+            }
+            let update = &v["assistantMessageEvent"];
+            if v["type"] != "message_update" || !update["contentIndex"].is_u64() {
+                return Err(BAD);
+            }
+            // message_end is authoritative. Never relay reasoning, tool
+            // payloads, partial output, usage, diagnostics or extension events.
+            match update["type"].as_str() {
+                Some("text_delta") => {
+                    streamed += update["delta"].as_str().ok_or(BAD)?.len();
+                    if streamed > 32768 {
+                        return Err(LARGE);
+                    }
+                }
+                Some("thinking_delta" | "toolcall_delta") if update["delta"].is_string() => {}
+                Some(
+                    "text_start" | "text_end" | "thinking_start" | "thinking_end"
+                    | "toolcall_start" | "toolcall_end",
+                ) => {}
+                _ => return Err(BAD),
+            }
+        }
+    }
+
+    async fn tools(&mut self, calls: BTreeMap<String, Value>) -> Result<Vec<Value>, E> {
+        // Parallel execution may interleave notifications from different IDs.
+        let mut pending = calls;
+        let mut active = BTreeMap::new();
+        let mut results = Vec::new();
+        while !pending.is_empty() || !active.is_empty() {
+            let v = self.frame().await?;
+            if v.get("id").is_some() {
+                return Err(BAD);
+            }
+            let id = string(&v["toolCallId"])?;
+            match v["type"].as_str() {
+                Some("tool_execution_start") => {
+                    let call = pending.remove(id).ok_or(BAD)?;
+                    if v["toolName"] != call["name"] || v["args"] != call["arguments"] {
+                        return Err(BAD);
+                    }
+                    active.insert(id.to_owned(), call);
+                }
+                Some("tool_execution_update") => {
+                    if active.get(id).ok_or(BAD)?["name"] != v["toolName"] {
+                        return Err(BAD);
+                    }
+                }
+                Some("tool_execution_end") => {
+                    if active.remove(id).ok_or(BAD)?["name"] != v["toolName"]
+                        || !v["isError"].is_boolean()
+                    {
+                        return Err(BAD);
+                    }
+                    let result = self.event("message_start").await?["message"].take();
+                    if result["role"] != "toolResult"
+                        || result["toolCallId"] != id
+                        || result["toolName"] != v["toolName"]
+                        || result["isError"] != v["isError"]
+                        || self.event("message_end").await?["message"] != result
+                    {
+                        return Err(BAD);
+                    }
+                    results.push(result);
+                }
+                _ => return Err(BAD),
+            }
+        }
+        Ok(results)
+    }
+
+    pub async fn turn(&mut self, launch: &Launch, state: State) -> Result<String, E> {
+        // Set before starting a potentially partial write. A failed preflight
+        // response after this point is not evidence that replay is safe.
+        self.uncertain = true;
+        let reply = self
+            .call("prompt", json!({"message":launch.prompt}))
+            .await?;
+        if reply["disposition"] != "started" {
+            return Err(BAD);
+        }
+        self.event("agent_start").await?;
+        let mut count = 2;
+        let mut text = String::new();
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            self.event("turn_start").await?;
+            if count == 2 {
+                self.input_messages(&launch.prompt).await?;
+            }
+            let msg = self.assistant(&state).await?;
+            let mut calls = BTreeMap::new();
+            for part in msg["content"].as_array().ok_or(BAD)? {
+                match part["type"].as_str() {
+                    Some("thinking") => {}
+                    Some("text") => {
+                        let value = part["text"].as_str().ok_or(BAD)?;
+                        if text.len() + value.len() > 32768 {
+                            return Err(LARGE);
+                        }
+                        text.push_str(value);
+                    }
+                    Some("toolCall")
+                        if matches!(
+                            part["name"].as_str(),
+                            Some("read" | "bash" | "edit" | "write")
+                        ) && part["arguments"].is_object() =>
+                    {
+                        let id = string(&part["id"])?;
+                        if !seen.insert(id.to_owned()) || seen.len() > 512 {
+                            return Err(BAD);
+                        }
+                        calls.insert(id.to_owned(), part.clone());
+                    }
+                    _ => return Err(BAD),
+                }
+            }
+            if (msg["stopReason"] == "stop") != calls.is_empty() {
+                return Err(BAD);
+            }
+            let results = self.tools(calls).await?;
+            count += 1 + results.len();
+            let end = self.event("turn_end").await?;
+            if end["message"] != msg || end["toolResults"].as_array() != Some(&results) {
+                return Err(BAD);
+            }
+            if results.is_empty() {
+                let done = self.event("agent_end").await?;
+                let messages = done["messages"].as_array().ok_or(BAD)?;
+                if done["willRetry"] != false
+                    || messages.len() != count
+                    || messages.last() != Some(&msg)
+                {
+                    return Err(BAD);
+                }
+                break;
+            }
+        }
+        self.event("agent_settled").await?;
+        if self.state(count).await? != state || !launch.public(&text) {
+            return Err(BAD);
+        }
+        Ok(text)
+    }
+
+    pub async fn abort(&mut self) {
+        // 0.99 clears queued steering/follow-ups before abort. Do not wait on
+        // responses that might be behind a partially read frame. Reap regardless.
+        if let Some(input) = &mut self.input {
+            let _ = timeout(Duration::from_millis(250), async {
+                input.write_all(
+                    b"{\"type\":\"clear_queue\",\"id\":\"clear\"}\n{\"type\":\"abort\",\"id\":\"abort\"}\n"
+                ).await
+            }).await;
+        }
+    }
+
+    pub async fn close(&mut self) -> Result<(), E> {
+        drop(self.input.take());
+        if !self.output.fill_buf().await.map_err(|_| BAD)?.is_empty() {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+}

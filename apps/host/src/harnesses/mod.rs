@@ -13,6 +13,11 @@ mod registry;
 mod session;
 
 pub(crate) use http::router;
+#[allow(
+    unused_imports,
+    reason = "Standalone harness tests omit Pi Worker production wiring"
+)]
+pub(crate) use process::Tree as ProcessTree;
 use sakti_protocol::AgentCatalog;
 use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunPort};
 use std::{
