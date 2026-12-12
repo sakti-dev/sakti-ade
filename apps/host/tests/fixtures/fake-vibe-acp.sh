@@ -28,6 +28,96 @@ def chunk(text, session="fixture-session"):
                    "content": {"type": "text", "text": text}},
     })
 
+# Inspect the actual ACP content blocks, never a reconstruction from the HTTP
+# transcript. Test-only rendezvous files live in the isolated fixture cwd.
+compare = "Compare the registered pair."
+narrow = "Which field is in the API now?"
+no_evidence = "Try a missing evidence path."
+plain = "Continue without Projects."
+chosen_paths = {"api": "src/route impl.rs", "desktop": "ui/render view.ts"}
+
+def json_block(prefix):
+    matches = [b["text"][len(prefix):] for b in blocks[:-1]
+               if b.get("type") == "text" and b["text"].startswith(prefix)]
+    assert len(matches) <= 1
+    return json.loads(matches[0]) if matches else None
+
+def await_marker(name):
+    deadline = time.monotonic() + 20
+    while not (cwd / name).exists():
+        assert time.monotonic() < deadline, f"smoke did not create {name}"
+        time.sleep(.05)
+
+def project_turn():
+    inventory = json_block("Project inventory (JSON):\n")
+    evidence = json_block("Repository evidence (JSON):\n")
+    history = json_block("Prior conversation (JSON):\n")
+    expected = {"api", "desktop"} if text == compare else {"api"}
+    legacy = [{"role": "user", "text": "Legacy greeting"},
+              {"role": "assistant", "text": "Legacy answer"}]
+    if history is not None and text != no_evidence:
+        assert history == legacy, "ineligible or out-of-order exchange sent to model"
+    all_blocks = json.dumps(blocks, ensure_ascii=False)
+    for forbidden in ("UNTRACKED-CONTENT", "DIRTY-WORKTREE", "SYMLINK-DESTINATION",
+                      "BINARY-CONTENT", "OVERSIZE-CONTENT", "THIRD-PROJECT-ONLY",
+                      "private old partial"):
+        assert forbidden not in all_blocks
+    if text != compare:
+        assert compare not in all_blocks and "WIDE-ANSWER" not in all_blocks
+
+    if text == plain:
+        assert history == legacy and inventory is None and evidence is None
+        chunk("Plain answer.")
+        return
+    if inventory is not None:
+        assert evidence is None
+        assert len(inventory) == len(expected) and {p["name"] for p in inventory} == expected
+        candidates = []
+        for project in inventory:
+            name, paths = project["name"], project["paths"]
+            assert chosen_paths[name] in paths
+            assert len(paths) == len(set(paths)) <= 256
+            assert len(json.dumps(paths, ensure_ascii=False, separators=(",", ":")).encode()) <= 12 * 1024
+            assert not set(paths) & {"untracked.txt", "outside-link.txt", "binary.txt",
+                                     "large.txt", "vendor/module", "only-third.txt"}
+            assert "root_path" not in project
+            candidates.append({"project_id": project["project_id"], "path": chosen_paths[name]})
+        invalid = [{"project_id": inventory[0]["project_id"], "path": bad}
+                   for bad in ("../outside.txt", "outside-link.txt", "untracked.txt",
+                               "large.txt", "binary.txt", "invented.txt")]
+        invalid.append({"project_id": "00000000-0000-4000-8000-000000000001", "path": chosen_paths["api"]})
+        files = invalid if text == no_evidence else candidates + invalid
+        # Include an otherwise plausible duplicated selection; never emit a
+        # duplicate excerpt or open an arbitrary filesystem path.
+        if text != no_evidence:
+            files.append(candidates[0])
+        selection = json.dumps({"files": files})
+        if text == compare:
+            chunk(selection[:10])
+            # A response proves the preceding intermediate chunk was consumed.
+            emit(id="sync", method="session/request_permission", params={"sessionId": "fixture-session"})
+            assert receive()["result"]["outcome"]["outcome"] == "cancelled"
+            (cwd / "selection-ready").touch()
+            await_marker("continue-selection")
+            selection = selection[10:]
+        chunk(selection)
+        return
+
+    assert text != no_evidence, "invented paths must not result in an answer pass"
+    assert history == legacy and evidence is not None
+    assert len(evidence) == len(expected) and {r["name"] for r in evidence} == expected
+    cites = []
+    for row in evidence:
+        name = row["name"]
+        expected_content = ("DESKTOP-COMMITTED-v1" if name == "desktop" else
+                            "API-COMMITTED-v1" if text == compare else "API-COMMITTED-v2")
+        assert row["path"] == chosen_paths[name] and expected_content in row["text"]
+        assert "root_path" not in row
+        assert sum(len(r["text"].encode()) for r in evidence if r["name"] == name) <= 16 * 1024
+        cites.append(f"{name}:{row['path']}@{row['commit']}")
+    assert sum(len(r["text"].encode()) for r in evidence) <= 64 * 1024
+    chunk(("WIDE-ANSWER " if text == compare else "NARROW-ANSWER ") + "; ".join(sorted(cites)))
+
 cwd = pathlib.Path.cwd()
 home = pathlib.Path(os.environ["VIBE_HOME"])
 assert cwd.name == "plan-cwd" and home == cwd.parent / "vibe-home"
@@ -84,6 +174,8 @@ elif text == "What was the label?":
         {"role": "assistant", "text": "Stored Cedar."},
     ]
     chunk("The label was Cedar.")
+elif text in (compare, narrow, no_evidence, plain):
+    project_turn()
 else:
     raise AssertionError("unexpected fixture prompt")
 emit(id=i, result={"stopReason": "end_turn"})

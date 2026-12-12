@@ -1,3 +1,4 @@
+mod explore;
 mod store;
 mod vibe;
 
@@ -6,18 +7,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sakti_protocol::{PlanHttpErrorCode as HttpError, PlanSnapshot, PlanTurn, SubmitPlanTurn};
+use sakti_protocol::{
+    PlanHttpErrorCode as HttpError, PlanSnapshot, PlanTurn, Project,
+    ProjectHttpErrorCode as ProjectError, ProjectSnapshot, SubmitPlanTurn,
+};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
 };
 
+use crate::projects::Registration;
 use store::{Acceptance, Store};
 
 #[derive(Clone)]
 pub(crate) struct Plan {
     store: Store,
-    queue: mpsc::Sender<Submission>,
+    queue: mpsc::Sender<Command>,
+}
+
+enum Command {
+    Submit(Submission),
+    Register(
+        Registration,
+        oneshot::Sender<Result<(bool, Project), ProjectError>>,
+    ),
 }
 
 struct Submission {
@@ -76,6 +89,23 @@ impl PlanHost {
 }
 
 impl Plan {
+    pub(crate) async fn projects(&self) -> Result<ProjectSnapshot, ProjectError> {
+        self.store
+            .projects()
+            .await
+            .map_err(|_| ProjectError::StoreUnavailable)
+    }
+
+    pub(crate) async fn register(&self, path: String) -> Result<(bool, Project), ProjectError> {
+        let registration = crate::projects::resolve(path).await?;
+        let (reply, result) = oneshot::channel();
+        self.queue
+            .send(Command::Register(registration, reply))
+            .await
+            .map_err(|_| ProjectError::StoreUnavailable)?;
+        result.await.map_err(|_| ProjectError::StoreUnavailable)?
+    }
+
     pub(crate) async fn snapshot(&self) -> Result<PlanSnapshot, HttpError> {
         self.store
             .snapshot()
@@ -89,7 +119,7 @@ impl Plan {
     ) -> Result<(bool, PlanTurn), HttpError> {
         let (reply, result) = oneshot::channel();
         self.queue
-            .send(Submission { input, reply })
+            .send(Command::Submit(Submission { input, reply }))
             .await
             .map_err(|_| HttpError::StoreUnavailable)?;
         result.await.map_err(|_| HttpError::StoreUnavailable)?
@@ -121,7 +151,7 @@ fn private_file(path: &Path) -> std::io::Result<File> {
 async fn supervise(
     store: Store,
     harness: vibe::Harness,
-    mut submissions: mpsc::Receiver<Submission>,
+    mut submissions: mpsc::Receiver<Command>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut turns = JoinSet::new();
@@ -135,7 +165,16 @@ async fn supervise(
                 }
             }
             submission = submissions.recv() => {
-                let Some(Submission { input, reply }) = submission else { break };
+                let (input, reply) = match submission {
+                    None => break,
+                    Some(Command::Register(registration, reply)) => {
+                        // A disconnected client cannot detach a database write from the lock owner.
+                        let result = store.register(registration).await.map_err(|_| ProjectError::StoreUnavailable);
+                        let _ = reply.send(result);
+                        continue;
+                    }
+                    Some(Command::Submit(Submission { input, reply })) => (input, reply),
+                };
                 // The supervisor owns insertion and dispatch, not the HTTP connection.
                 let response = match store.accept(input).await {
                     Ok(Acceptance::New(turn)) => {
@@ -145,6 +184,8 @@ async fn supervise(
                     Ok(Acceptance::Replay(turn)) => Ok((false, turn)),
                     Ok(Acceptance::IdConflict) => Err(HttpError::RequestIdConflict),
                     Ok(Acceptance::Busy) => Err(HttpError::TurnInProgress),
+                    Ok(Acceptance::InvalidScope) => Err(HttpError::InvalidRequest),
+                    Ok(Acceptance::UnknownProject) => Err(HttpError::UnknownProject),
                     Err(_) => Err(HttpError::StoreUnavailable),
                 };
                 let _ = reply.send(response);

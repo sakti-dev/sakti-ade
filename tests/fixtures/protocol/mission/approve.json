@@ -1,0 +1,11 @@
+{
+  "revision": 1,
+  "leader_selection": {
+    "configuration": {
+      "agent_id": "mistral-vibe",
+      "model": null,
+      "options": {}
+    },
+    "profile_id": null
+  }
+}

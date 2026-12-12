@@ -44,8 +44,27 @@
           "methods": [
             "POST"
           ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "paths": [
+            "/v1/projects"
+          ],
+          "methods": [
+            "GET",
+            "POST"
+          ]
         }
       ]
+    }
+  },
+  "dependencies": {
+    "sakti-folder-picker": {
+      "path": "ext/sakti-folder-picker"
     }
   }
 }

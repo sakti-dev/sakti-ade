@@ -1,0 +1,11 @@
+{
+  "agents": [
+    {
+      "agent_id": "mistral-vibe",
+      "name": "Mistral Vibe",
+      "availability": "available",
+      "models": [],
+      "options": []
+    }
+  ]
+}

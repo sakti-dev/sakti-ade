@@ -7,8 +7,9 @@ use axum::{
     routing::{get, post},
 };
 use sakti_protocol::{
-    HEALTH_PATH, HealthResponse, PLAN_PATH, PLAN_TURNS_PATH, PlanHttpError,
-    PlanHttpErrorCode as Error, SubmitPlanTurn,
+    HEALTH_PATH, HealthResponse, PLAN_PATH, PLAN_TURNS_PATH, PROJECTS_PATH, PlanHttpError,
+    PlanHttpErrorCode as Error, ProjectHttpError, ProjectHttpErrorCode as ProjectError,
+    RegisterProject, SubmitPlanTurn,
 };
 
 use crate::plan::Plan;
@@ -21,6 +22,10 @@ pub(crate) fn router(plan: Plan) -> Router {
         .route(HEALTH_PATH, get(|| async { Json(HealthResponse::ready()) }))
         .route(PLAN_PATH, get(snapshot).fallback(method_not_allowed))
         .route(PLAN_TURNS_PATH, post(submit).fallback(method_not_allowed))
+        .route(
+            PROJECTS_PATH,
+            get(projects).post(register).fallback(method_not_allowed),
+        )
         .with_state(plan)
 }
 
@@ -40,7 +45,7 @@ async fn snapshot(State(plan): State<Plan>) -> Response {
     }
 }
 
-async fn submit(State(plan): State<Plan>, request: Request) -> Response {
+async fn read_json_body(request: Request) -> Result<Bytes, Error> {
     let (parts, body) = request.into_parts();
     if parts
         .headers
@@ -48,7 +53,7 @@ async fn submit(State(plan): State<Plan>, request: Request) -> Response {
         .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
         .is_some_and(|length| length > BODY_LIMIT as u64)
     {
-        return error(Error::RequestTooLarge);
+        return Err(Error::RequestTooLarge);
     }
     let bytes = match to_bytes(body, BODY_LIMIT).await {
         Ok(bytes) => bytes,
@@ -56,9 +61,9 @@ async fn submit(State(plan): State<Plan>, request: Request) -> Response {
             if std::error::Error::source(&err)
                 .is_some_and(|source| source.is::<http_body_util::LengthLimitError>()) =>
         {
-            return error(Error::RequestTooLarge);
+            return Err(Error::RequestTooLarge);
         }
-        Err(_) => return error(Error::InvalidRequest),
+        Err(_) => return Err(Error::InvalidRequest),
     };
     let json_content_type = parts
         .headers
@@ -67,8 +72,46 @@ async fn submit(State(plan): State<Plan>, request: Request) -> Response {
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
     if !json_content_type {
-        return error(Error::InvalidRequest);
+        return Err(Error::InvalidRequest);
     }
+    Ok(bytes)
+}
+
+async fn projects(State(plan): State<Plan>) -> Response {
+    match plan.projects().await {
+        Ok(snapshot) => json(StatusCode::OK, snapshot),
+        Err(code) => project_error(code),
+    }
+}
+
+async fn register(State(plan): State<Plan>, request: Request) -> Response {
+    let Ok(bytes) = read_json_body(request).await else {
+        return project_error(ProjectError::InvalidRequest);
+    };
+    let Ok(input) = serde_json::from_slice::<RegisterProject>(&bytes) else {
+        return project_error(ProjectError::InvalidRequest);
+    };
+    match plan.register(input.path).await {
+        Ok((true, project)) => json(StatusCode::CREATED, project),
+        Ok((false, project)) => json(StatusCode::OK, project),
+        Err(code) => project_error(code),
+    }
+}
+
+fn project_error(code: ProjectError) -> Response {
+    let status = match code {
+        ProjectError::InvalidRequest => StatusCode::BAD_REQUEST,
+        ProjectError::InvalidCheckout => StatusCode::UNPROCESSABLE_ENTITY,
+        ProjectError::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    json(status, ProjectHttpError { code })
+}
+
+async fn submit(State(plan): State<Plan>, request: Request) -> Response {
+    let bytes = match read_json_body(request).await {
+        Ok(bytes) => bytes,
+        Err(code) => return error(code),
+    };
     let input = match decode(bytes) {
         Ok(input) => input,
         Err(code) => return error(code),
@@ -109,6 +152,7 @@ fn error(code: Error) -> Response {
         Error::InvalidRequest => StatusCode::BAD_REQUEST,
         Error::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         Error::RequestIdConflict | Error::TurnInProgress => StatusCode::CONFLICT,
+        Error::UnknownProject => StatusCode::UNPROCESSABLE_ENTITY,
         Error::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
     json(status, PlanHttpError { code })

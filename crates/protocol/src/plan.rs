@@ -9,18 +9,35 @@ pub struct PlanSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanProject {
+    pub project_id: String,
+    pub name: String,
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanTurn {
     pub request_id: String,
     pub status: PlanTurnStatus,
     pub user_text: String,
     pub assistant_text: String,
     pub error_code: Option<PlanTurnErrorCode>,
+    #[serde(default)]
+    pub project_scope: Vec<PlanProject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_project_id: Option<String>,
+    /// ID of the linked Exploration, or null when no record is linked.
+    /// Older Host responses may omit this field.
+    #[serde(default)]
+    pub exploration_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitPlanTurn {
     pub request_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +58,7 @@ pub enum PlanTurnErrorCode {
     HarnessTimeout,
     ReplyTooLarge,
     HostInterrupted,
+    ProjectUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +69,7 @@ pub enum PlanHttpErrorCode {
     RequestIdConflict,
     TurnInProgress,
     StoreUnavailable,
+    UnknownProject,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 mod config;
 mod http;
 mod plan;
+mod projects;
 
 use std::{future::Future, io, process::ExitCode};
 

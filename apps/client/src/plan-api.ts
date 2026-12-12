@@ -1,4 +1,5 @@
 import { hostOrigin } from "./host-connection";
+import { isProjectId, object, scopeLimit } from "./projects-api";
 
 const snapshotUrl = hostOrigin + "/v1/plan";
 const turnsUrl = snapshotUrl + "/turns";
@@ -6,10 +7,16 @@ const requestTimeoutMs = 5_000;
 
 const failures = [
   "harness_unavailable", "harness_auth_required", "harness_failed",
-  "harness_timeout", "reply_too_large",
+  "harness_timeout", "reply_too_large", "project_unavailable",
 ] as const;
 type HarnessFailure = typeof failures[number];
 type Failure = HarnessFailure | "host_interrupted";
+
+export interface ProjectScope {
+  project_id: string;
+  name: string;
+  commit: string | null;
+}
 
 export interface PlanTurn {
   request_id: string;
@@ -17,17 +24,21 @@ export interface PlanTurn {
   assistant_text: string;
   status: "running" | "completed" | "failed" | "interrupted";
   error_code: Failure | null;
+  project_scope: ProjectScope[];
+  error_project_id?: string;
 }
 
 export interface Submission {
   request_id: string;
   text: string;
+  project_ids?: string[];
 }
 
 const rejected = {
   400: ["invalid_request"],
   413: ["request_too_large"],
   409: ["request_id_conflict", "turn_in_progress"],
+  422: ["unknown_project"],
   503: ["store_unavailable"],
 } as const;
 
@@ -36,21 +47,48 @@ type SubmitResult = { turn: PlanTurn } | { code: HttpError };
 
 const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-function object(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+export function sameIds(left: readonly string[], right: readonly string[]) {
+  if (left.length !== right.length) return false;
+  const ordered = [...right].sort();
+  return [...left].sort().every((id, index) => id === ordered[index]);
 }
 
-function isTurn(value: unknown): value is PlanTurn {
-  if (
-    !object(value) || typeof value.request_id !== "string" || !uuidV4.test(value.request_id) ||
-    typeof value.user_text !== "string" || !value.user_text.trim() ||
-    typeof value.assistant_text !== "string"
-  ) return false;
-  const { status, error_code } = value;
-  if (status === "running") return error_code === null;
-  if (status === "completed") return error_code === null && !!value.assistant_text.trim();
-  if (status === "interrupted") return error_code === "host_interrupted";
-  return status === "failed" && failures.some((code) => code === error_code);
+export function sameTurn(input: Submission, turn: PlanTurn) {
+  return turn.request_id === input.request_id && turn.user_text === input.text &&
+    sameIds(input.project_ids ?? [], turn.project_scope.map((project) => project.project_id));
+}
+
+function isScope(value: unknown): value is ProjectScope {
+  return object(value) && isProjectId(value.project_id) && typeof value.name === "string" &&
+    value.name.length > 0 && (value.commit === null ||
+      (typeof value.commit === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.commit)));
+}
+
+function parseTurn(value: unknown): PlanTurn {
+  const invalid = () => new Error("Invalid Plan turn");
+  if (!object(value) || typeof value.request_id !== "string" || !uuidV4.test(value.request_id) ||
+      typeof value.user_text !== "string" || !value.user_text.trim() || typeof value.assistant_text !== "string") {
+    throw invalid();
+  }
+  // Missing (not null) means an older v1 Host.
+  const scope: unknown = value.project_scope === undefined ? [] : value.project_scope;
+  if (!Array.isArray(scope) || scope.length > scopeLimit || !scope.every(isScope) ||
+      new Set(scope.map((project) => project.project_id)).size !== scope.length) throw invalid();
+  const { status, error_code, error_project_id } = value;
+  if (status !== "running" && status !== "completed" && status !== "interrupted" && status !== "failed") throw invalid();
+  const failure = failures.find((code) => code === error_code);
+  if (((status === "running" || status === "completed") && error_code !== null) ||
+      (status === "completed" && (!value.assistant_text.trim() || scope.some((project) => project.commit === null))) ||
+      (status === "interrupted" && error_code !== "host_interrupted") ||
+      (status === "failed" && !failure)) throw invalid();
+  if (error_code === "project_unavailable") {
+    if (!isProjectId(error_project_id) || !scope.some((project) => project.project_id === error_project_id)) throw invalid();
+  } else if (error_project_id != null) throw invalid();
+  return {
+    request_id: value.request_id, user_text: value.user_text, assistant_text: value.assistant_text,
+    status, error_code: error_code === "host_interrupted" ? error_code : failure ?? null,
+    project_scope: scope, ...(isProjectId(error_project_id) ? { error_project_id } : {}),
+  };
 }
 
 function requestSignal(signal: AbortSignal) {
@@ -63,10 +101,10 @@ export async function loadPlan(signal: AbortSignal): Promise<PlanTurn[]> {
   });
   if (response.status !== 200) throw new Error("Could not load Plan");
   const body: unknown = await response.json();
-  if (!object(body) || !Array.isArray(body.turns) || !body.turns.every(isTurn)) {
+  if (!object(body) || !Array.isArray(body.turns)) {
     throw new Error("Invalid Plan snapshot");
   }
-  const turns = body.turns;
+  const turns = body.turns.map(parseTurn);
   if (new Set(turns.map((turn) => turn.request_id)).size !== turns.length ||
       turns.some((turn, index) => turn.status === "running" && index !== turns.length - 1)) {
     throw new Error("Invalid Plan history");
@@ -85,11 +123,11 @@ export async function submitTurn(input: Submission, signal: AbortSignal): Promis
   });
   const body: unknown = await response.json();
   if (response.status === 200 || response.status === 202) {
-    if (!isTurn(body) || body.request_id !== input.request_id || body.user_text !== input.text ||
-        (response.status === 202 && body.status !== "running")) {
+    const turn = parseTurn(body);
+    if (!sameTurn(input, turn) || (response.status === 202 && turn.status !== "running")) {
       throw new Error("Invalid Plan acceptance");
     }
-    return { turn: body };
+    return { turn };
   }
   for (const [status, codes] of Object.entries(rejected)) {
     for (const code of codes) {

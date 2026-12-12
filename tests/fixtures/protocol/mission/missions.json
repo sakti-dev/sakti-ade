@@ -1,0 +1,51 @@
+{
+  "missions": [
+    {
+      "mission_id": "00000003-1111-4111-8111-111111111111",
+      "conversation_id": "00000004-1111-4111-8111-111111111111",
+      "proposal_id": "00000002-1111-4111-8111-111111111111",
+      "proposal_revision": 1,
+      "phase": "specify",
+      "brief": {
+        "title": "Add shared search",
+        "objective": "Search API and native Client share a contract.",
+        "constraints": [
+          "Preserve existing behavior."
+        ],
+        "acceptance_criteria": [
+          "The Client renders API search results."
+        ],
+        "exploration_ids": []
+      },
+      "projects": [
+        {
+          "project_id": "33333333-3333-4333-8333-333333333333",
+          "name": "API",
+          "base_branch": "refs/heads/main",
+          "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "project_id": "44444444-4444-4444-8444-444444444444",
+          "name": "Desktop",
+          "base_branch": "refs/heads/main",
+          "base_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      ],
+      "leader_selection": {
+        "configuration": {
+          "agent_id": "mistral-vibe",
+          "model": null,
+          "options": {}
+        },
+        "profile_id": null
+      },
+      "leader_attempt": {
+        "attempt_id": "00000005-1111-4111-8111-111111111111",
+        "status": "queued",
+        "assistant_text": "",
+        "error_code": null
+      }
+    }
+  ],
+  "next_cursor": null
+}

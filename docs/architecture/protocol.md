@@ -1,5 +1,7 @@
 # Client–Host protocol
 
+The next parallel implementation batch uses the frozen [Plan services contract](../plans/parallel-plan-services.md), executable Agent/Mission wire types in `crates/protocol/src/agent.rs` and `mission.rs`, and shared JSON fixtures. These new service routes are not served yet; existing runtime behavior below remains unchanged until integration.
+
 The Client performs a versioned health check before opening global Plan. The Rust wire types and constants live in `crates/protocol`. The TSX Client validates the JSON response in `apps/client/src/host-connection.ts`. Update both sides and their contract tests together when the wire format changes.
 
 | Item | Contract |
@@ -14,24 +16,84 @@ Host listens on `127.0.0.1:47735` by default. `SAKTI_HOST_ADDR` overrides it wit
 
 The Client shows **Host connected** on a valid HTTP 200 response for protocol version 1. A transport error or non-200 response shows **Host unavailable**. An invalid or unrecognized payload shows **Invalid Host response**. A valid payload with a different protocol version shows **Incompatible Host version**. **Check again** repeats the probe.
 
+## Local Project registry
+
+The Client asks the Host to register a folder only after native picker confirmation. Canceling does not send a request. The registry uses JSON and `Cache-Control: no-store`.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/projects` | `200` with `{"projects":[...]}` (empty on a fresh Host) |
+| `POST /v1/projects` with `{"path":"<absolute local directory>"}` | `201` with a new Project, or `200` with the already registered Project |
+| Malformed request or nonabsolute path | `400`, `invalid_request` |
+| Not a readable Git working tree with a resolvable HEAD (including bare/unborn/missing repositories) | `422`, `invalid_checkout` |
+| Storage unavailable | `503`, `store_unavailable` |
+
+Errors use `{"code":"<error>"}`. Each Project contains `project_id` (a Host-issued UUID), `name` (checkout basename), and `root_path` (canonical checkout root). Nested folders normalize to their checkout root. Path aliases and linked worktrees deduplicate by the private canonical Git common directory; the first registration's root, ID, and name remain unchanged. Independent clones are separate Projects, even with the same remote.
+
 ## Global Plan
 
-Plan is local to one Host data directory. It does not take a Project ID or a repository root. The Plan routes are JSON and use `Cache-Control: no-store`. The health payload and version remain unchanged.
+Plan is local to one Host data directory. Opening or reading it never requires a Project. Each submission may explicitly select zero to eight registered Projects. The Plan routes are JSON and use `Cache-Control: no-store`. The health payload and version remain unchanged.
 
 | Request | Result |
 | --- | --- |
 | `GET /v1/plan` | `200` with `{"turns":[]}` for fresh storage, otherwise turns in durable submission order |
 | `POST /v1/plan/turns` with `{"request_id":"<uuid-v4>","text":"<message>"}` | `202` with the durably accepted running turn |
-| Repeat the same ID and exact text | `200` with that turn's current state; no additional execution |
-| Repeat an ID with different text | `409`, `request_id_conflict` |
+| Repeat the same ID, exact text, and canonical scope | `200` with that turn's current state; no additional execution |
+| Repeat an ID with different text or scope | `409`, `request_id_conflict` |
 | Submit a new ID while a turn runs | `409`, `turn_in_progress`; duplicate IDs are checked first |
 | Non-JSON or malformed body, invalid ID, or blank text | `400`, `invalid_request` |
+| Invalid Project UUIDs or more than eight distinct Project IDs | `400`, `invalid_request` |
+| New submission selecting an unknown Project ID | `422`, `unknown_project` |
 | Text over 8 KiB UTF-8 or body over 64 KiB | `413`, `request_too_large` |
 | Storage cannot complete the request | `503`, `store_unavailable` |
 
-HTTP errors have one field: `{"code":"<error>"}`. UUIDs are case-insensitive and returned in lowercase. Each turn contains `request_id`, `status`, `user_text`, `assistant_text`, and `error_code`. Accepted user text is stored verbatim. `status` is `running`, `completed`, `failed`, or `interrupted`. `assistant_text` starts empty and retains committed partial text. `error_code` is always serialized: null for running and completed; `host_interrupted` for interrupted; or one of `harness_unavailable`, `harness_auth_required`, `harness_failed`, `harness_timeout`, `reply_too_large` for failed.
+An optional `project_ids` array on POST supplies the scope; omitted and empty are equivalent. UUID spelling is normalized and the set deduplicated and sorted. Submission identity is (request ID, exact text, canonical selection). Check an existing request before accepting another or reporting overlap. Retrying a turn never resolves its commits again.
 
-The Client fetches history after a compatible health check and polls every 500 ms while a turn is running. A disconnect never cancels execution or resubmits a prompt. After a lost response, refresh history before reusing the same ID for the same text.
+HTTP errors have one field: `{"code":"<error>"}`. UUIDs are case-insensitive and returned in lowercase. Each turn contains `request_id`, `status`, `user_text`, `assistant_text`, `error_code`, and `project_scope`. Accepted user text is stored verbatim. `status` is `running`, `completed`, `failed`, or `interrupted`. `assistant_text` starts empty and retains committed partial text. `error_code` is always serialized: null for running and completed; `host_interrupted` for interrupted; or one of `harness_unavailable`, `harness_auth_required`, `harness_failed`, `harness_timeout`, `reply_too_large`, or `project_unavailable` for failed.
+
+On every turn `project_scope` is an array of `{"project_id":"…","name":"…","commit":null}` records in canonical order. At acceptance, names and IDs are durable; commits start null. Each commit becomes the full resolved object ID before exploration of that Project. Partial resolution is retained on failures and interruptions. A missing/unavailable selected checkout fails the turn with `project_unavailable` and its `error_project_id`; that optional field is absent on ordinary turns. Neither private registry keys nor checkout paths appear in turn scope. Existing rows and unscoped turns have `project_scope: []`; the health contract and protocol version stay at v1.
+
+The transcript remains global and includes earlier exchanges of every scope. Only completed exchanges whose saved scope is a subset of the new selection are eligible as model history. Thus an unscoped follow-up never silently includes previously scoped evidence.
+
+The Client fetches history after a compatible health check and polls every 500 ms while a turn is running. A disconnect never cancels execution or resubmits a prompt. After a lost response, refresh history before reusing the same ID for the same text and selection.
+
+## Exploration (frozen wire contract; route not yet served)
+
+Plan turn responses now serialize an additional `exploration_id` field. It is
+explicitly `null` whenever no record is linked, including on scoped turns until
+the Host implements Exploration persistence. A missing field from an older
+Host decodes as null. No link is inferred from reply text. This does not change
+submission identity, scope, transcript text, error behavior, or health v1.
+
+The planned `GET /v1/explorations/{exploration_id}` route uses JSON with
+`Cache-Control: no-store` and existing UUID normalization. It is not served by
+this patch; there is no create, retry, list, or delete endpoint.
+
+| Planned lookup result | Response |
+| --- | --- |
+| Known Exploration ID | `200`, Exploration record |
+| Malformed ID | `400`, `{"code":"invalid_request"}` |
+| Valid unknown ID | `404`, `{"code":"exploration_not_found"}` |
+| Persistence error | `503`, `{"code":"store_unavailable"}` |
+
+The Exploration record has exactly the wire fields `exploration_id`,
+`request_id`, `status`, `findings_text`, `error_code`, `error_project_id`,
+and `project_scope`. IDs use the existing UUID vocabulary; status, error
+codes, and Project entries reuse Plan's wire types. The scope is canonical,
+nonempty, and limited to eight selected Projects. Project commits are full
+lowercase Git object IDs when pinned. The nullable errors and unresolved
+commits serialize explicitly as `null`. Findings are visible answer text only
+and retain committed partial text on failure or interruption. A Project failure
+identifies an in-scope Project; other states do not carry a failure Project.
+
+The future Client must validate all Exploration fields, including UUIDs, scope
+and commit shape, status/error consistency, and failure Project membership.
+Derived serde implements structural decoding, not these semantic checks; it
+can decode a missing nullable field as `None`. See the
+[shared fixture manifest](../../tests/fixtures/protocol/exploration/README.md)
+for the precise rejection cases and
+[the runtime plan](../plans/scoped-exploration-record.md) for the storage and UI
+behavior still to be implemented.
 
 ## Reconnect direction
 

@@ -1,0 +1,9 @@
+{
+  "request_id": "55555555-5555-4555-8555-555555555555",
+  "status": "completed",
+  "user_text": "What can Plan do?",
+  "assistant_text": "Plan can answer general questions without a selected Project.",
+  "error_code": null,
+  "project_scope": [],
+  "exploration_id": null
+}

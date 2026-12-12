@@ -3,6 +3,8 @@ import { expect, open, test } from "nsh/test";
 const healthUrl = "http://127.0.0.1:47735/v1/health";
 const planUrl = "http://127.0.0.1:47735/v1/plan";
 const turnsUrl = planUrl + "/turns";
+const projectsUrl = "http://127.0.0.1:47735/v1/projects";
+const emptyRegistry = { body: { projects: [] } };
 const input = "id:plan-message";
 const id = "eb03fdb1-9449-4e94-8808-21b6725767ad";
 const empty = { body: { turns: [] } };
@@ -12,6 +14,7 @@ test("checks Host on open and retries after a connection failure", async () => {
   let hostOnline = false;
   const app = await open("./App.tsx", {
     network: {
+      [projectsUrl]: emptyRegistry,
       [healthUrl]: () => (hostOnline ? healthy : { error: "Connection refused" }),
       [planUrl]: empty,
     },
@@ -26,6 +29,7 @@ test("checks Host on open and retries after a connection failure", async () => {
     ["GET", healthUrl],
     ["GET", healthUrl],
     ["GET", planUrl],
+    ["GET", projectsUrl],
   ]);
 });
 
@@ -63,6 +67,7 @@ test("opens empty Plan and renders incremental reply after keyboard send", async
   const app = await open("./App.tsx", {
     clock: {},
     network: {
+      [projectsUrl]: emptyRegistry,
       [healthUrl]: healthy,
       [planUrl]: () => {
         if (!accepted) return empty;
@@ -97,6 +102,7 @@ test("a fresh launch reads an existing turn and never submits it again", async (
   const options = {
     clock: {},
     network: {
+      [projectsUrl]: emptyRegistry,
       [healthUrl]: healthy,
       [planUrl]: () => ({ body: { turns: [turn] } }),
     },
@@ -110,7 +116,7 @@ test("a fresh launch reads an existing turn and never submits it again", async (
   const reopened = await open("./App.tsx", options);
   await reopened.waitFor("Stored Cedar.");
   expect(reopened.texts().filter((text) => text === "Remember Cedar").length).toBe(1);
-  expect(reopened.requests().map(({ method }) => method)).toEqual(["GET", "GET"]);
+  expect(reopened.requests().map(({ method }) => method)).toEqual(["GET", "GET", "GET"]);
 });
 
 test("refreshes and reuses exactly the same ID when retrying an unconfirmed send", async () => {
@@ -119,6 +125,7 @@ test("refreshes and reuses exactly the same ID when retrying an unconfirmed send
   const app = await open("./App.tsx", {
     clock: {},
     network: {
+      [projectsUrl]: emptyRegistry,
       [healthUrl]: healthy,
       [planUrl]: () => accepted ? { body: { turns: [accepted] } } : empty,
       [`POST ${turnsUrl}`]: (request) => {
@@ -150,6 +157,7 @@ test("recognizes an accepted turn after a lost response without posting again", 
   const app = await open("./App.tsx", {
     clock: {},
     network: {
+      [projectsUrl]: emptyRegistry,
       [healthUrl]: healthy,
       [planUrl]: () => accepted ? { body: { turns: [accepted] } } : empty,
       [`POST ${turnsUrl}`]: (request) => {
@@ -175,6 +183,7 @@ test("keeps partial text during a polling failure and recovers", async () => {
   const app = await open("./App.tsx", {
     clock: {},
     network: {
+      [projectsUrl]: emptyRegistry,
       [healthUrl]: healthy,
       [planUrl]: () => offline ? { error: "Connection lost" } : { body: { turns: [turn] } },
     },
@@ -196,10 +205,169 @@ test("does not use a malformed Plan snapshot", async () => {
   const app = await open("./App.tsx", {
     clock: {},
     network: {
+      [projectsUrl]: emptyRegistry,
       [healthUrl]: healthy,
       [planUrl]: { body: { turns: [{ ...runningTurn(), error_code: "host_interrupted" }] } },
     },
   });
   await app.waitFor("Reconnecting to Host…");
   expect(app.enabled("Send")).toBe(false);
+});
+
+const api = { project_id: "11111111-1111-4111-8111-111111111111", name: "API", root_path: "/src/api" };
+const desktop = { project_id: "22222222-2222-4222-8222-222222222222", name: "Desktop", root_path: "/src/desktop" };
+const alpha = "a".repeat(40);
+const beta = "b".repeat(64);
+
+test("only a confirmed picker choice registers; cancel, invalid, retry and alias remain distinct", async () => {
+  let choice = { status: "cancelled", path: "" };
+  let resolvePicker: (() => void) | undefined;
+  let pickerOpened: (() => void) | undefined;
+  let hold = false;
+  const registrations: string[] = [];
+  const app = await open("./App.tsx", {
+    clock: {},
+    modules: {
+      "sakti-folder-picker": { "FolderPicker.choose": async () => {
+        if (hold) await new Promise<void>((resolve) => {
+          resolvePicker = resolve;
+          pickerOpened?.();
+        });
+        return choice;
+      } },
+    },
+    network: {
+      [healthUrl]: healthy, [planUrl]: empty, [projectsUrl]: emptyRegistry,
+      [`POST ${projectsUrl}`]: (request) => {
+        const { path } = JSON.parse(request.body!);
+        registrations.push(path);
+        return path === "/invalid" ? { status: 422, body: { code: "invalid_checkout" } } :
+          { status: path === "/alias" ? 200 : 201, body: api };
+      },
+    },
+  });
+  await app.waitFor("No Projects selected");
+  const before = app.requests().length;
+  await app.press("Add Project");
+  expect(app.requests().length).toBe(before);
+  choice = { status: "selected", path: "/invalid" };
+  await app.press("Add Project");
+  await app.waitFor("Not a readable Git checkout with a commit. Choose another folder.");
+  choice = { status: "selected", path: "/src/api" };
+  hold = true;
+  const opened = new Promise<void>((resolve) => { pickerOpened = resolve; });
+  const pressed = app.press("Add Project");
+  try {
+    // NSH waits for the async press handler to settle. Observe the pending
+    // chooser before awaiting the completed press.
+    await Promise.race([opened, pressed]);
+    expect(app.enabled("Add Project")).toBe(false);
+    expect(registrations).toEqual(["/invalid"]);
+  } finally {
+    hold = false;
+    resolvePicker?.();
+    await pressed;
+  }
+  await app.waitFor("Added API.");
+  choice = { status: "selected", path: "/alias" };
+  await app.press("Add Project");
+  await app.waitFor("API is already registered.");
+  expect(registrations).toEqual(["/invalid", "/src/api", "/alias"]);
+  expect(app.texts()).toContain("No Projects selected");
+  await app.press("Choose Projects");
+  expect(app.texts().filter((text) => text === "API").length).toBe(1);
+});
+
+test("explicit scope is sorted on send and provenance stays in the global transcript when narrowing", async () => {
+  const prior = {
+    ...runningTurn(id, "Earlier question", "The earlier answer."), status: "completed",
+    project_scope: [{ project_id: desktop.project_id, name: desktop.name, commit: beta }],
+  };
+  let sent: { request_id: string; text: string; project_ids: string[] } | undefined;
+  const scope = [
+    { project_id: api.project_id, name: api.name, commit: alpha },
+    { project_id: desktop.project_id, name: desktop.name, commit: beta },
+  ];
+  const app = await open("./App.tsx", {
+    clock: {},
+    network: {
+      [healthUrl]: healthy, [projectsUrl]: { body: { projects: [desktop, api] } },
+      [planUrl]: () => ({ body: { turns: sent ? [prior, {
+        ...runningTurn(sent.request_id, sent.text, "Two sources."), status: "completed", project_scope: scope,
+      }] : [prior] } }),
+      [`POST ${turnsUrl}`]: (request) => {
+        const input = JSON.parse(request.body!);
+        sent = input;
+        return { status: 202, body: {
+          ...runningTurn(input.request_id, input.text), project_scope: scope.map((p) => ({ ...p, commit: null })),
+        } };
+      },
+    },
+  });
+  await app.waitFor("The earlier answer.");
+  await app.press("Choose Projects");
+  await app.press("label:Include Desktop, /src/desktop");
+  await app.press("label:Include API, /src/api");
+  await app.waitFor("Selected: Desktop, API");
+  await app.press("Hide Projects");
+  await app.type(input, "What connects them?");
+  await app.press("Send");
+  await app.waitFor("Waiting for Plan…");
+  expect(sent?.project_ids).toEqual([api.project_id, desktop.project_id]);
+  await app.wait(510);
+  await app.waitFor("Two sources.");
+  await app.waitFor(`API · ${alpha}`);
+  await app.waitFor(`Desktop · ${beta}`);
+  await app.press("Choose Projects");
+  await app.press("label:Include Desktop, /src/desktop");
+  await app.waitFor("Selected: API");
+  await app.press("Hide Projects");
+  expect(app.texts()).toContain("The earlier answer.");
+});
+
+test("changing only the scope after an ambiguous send creates a new request ID", async () => {
+  const attempts: { request_id: string; text: string; project_ids?: string[] }[] = [];
+  const app = await open("./App.tsx", {
+    clock: {},
+    network: {
+      [healthUrl]: healthy, [planUrl]: empty, [projectsUrl]: { body: { projects: [api] } },
+      [`POST ${turnsUrl}`]: (request) => {
+        const submission = JSON.parse(request.body!);
+        attempts.push(submission);
+        if (attempts.length === 1) return { error: "Response lost" };
+        return { status: 202, body: { ...runningTurn(submission.request_id, submission.text), project_scope: [] } };
+      },
+    },
+  });
+  await app.waitFor("No Projects selected");
+  await app.press("Choose Projects");
+  await app.press("label:Include API, /src/api");
+  await app.type(input, "Same question");
+  await app.press("Send");
+  await app.waitFor("Reconnecting to Host…");
+  await app.wait(510);
+  await app.waitFor("Host connected");
+  await app.press("label:Include API, /src/api");
+  await app.waitFor("No Projects selected");
+  await app.press("Send");
+  await app.waitFor("Waiting for Plan…");
+  expect(attempts.length).toBe(2);
+  expect(attempts[0].project_ids).toEqual([api.project_id]);
+  expect(attempts[1].project_ids ?? []).toEqual([]);
+  expect(attempts[0].request_id === attempts[1].request_id).toBe(false);
+});
+
+test("an unavailable Project names the affected checkout and keeps unresolved provenance", async () => {
+  const app = await open("./App.tsx", {
+    network: {
+      [healthUrl]: healthy, [projectsUrl]: { body: { projects: [api, desktop] } },
+      [planUrl]: { body: { turns: [{
+        ...runningTurn(), status: "failed", error_code: "project_unavailable", error_project_id: desktop.project_id,
+        project_scope: [{ project_id: api.project_id, name: api.name, commit: alpha },
+          { project_id: desktop.project_id, name: desktop.name, commit: null }],
+      }] } },
+    },
+  });
+  await app.waitFor("Desktop is unavailable. Restore the checkout or change your selection and send again.");
+  expect(app.texts()).toContain("Desktop · Revision not resolved");
 });

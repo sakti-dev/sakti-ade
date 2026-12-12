@@ -39,9 +39,15 @@
         } // extraAttrs);
       in {
         devShells.default = shell [ pkgs.forge pkgs.uv ] {
+          # NSH uses CARGO for the Rust builds it starts internally.
+          CARGO = "${pkgs.forge}/bin/forge";
+          # pkg-config inputs for the custom NSH Linux host and its GTK picker.
+          buildInputs = nshRuntimeLibraries;
           shellHook = ''
             # The upstream NSH Linux development host uses system libraries.
             export NIX_LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath nshRuntimeLibraries}''${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}"
+            # The native folder chooser reads GTK's compiled GSettings schema.
+            export XDG_DATA_DIRS="${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
           '';
         };
         devShells.cargo = shell [] {};

@@ -1,0 +1,15 @@
+{
+  "request_id": "00000007-1111-4111-8111-111111111111",
+  "expected_revision": 0,
+  "default_selection": {
+    "configuration": {
+      "agent_id": "mistral-vibe",
+      "model": null,
+      "options": {}
+    },
+    "profile_id": null
+  },
+  "pinned_agent_ids": [
+    "mistral-vibe"
+  ]
+}

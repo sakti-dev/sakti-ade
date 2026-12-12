@@ -1,0 +1,33 @@
+{
+  "proposal_id": "00000002-1111-4111-8111-111111111111",
+  "origin_request_id": "00000001-1111-4111-8111-111111111111",
+  "revision": 1,
+  "status": "draft",
+  "brief": {
+    "title": "Add shared search",
+    "objective": "Search API and native Client share a contract.",
+    "constraints": [
+      "Preserve existing behavior."
+    ],
+    "acceptance_criteria": [
+      "The Client renders API search results."
+    ],
+    "exploration_ids": []
+  },
+  "projects": [
+    {
+      "project_id": "33333333-3333-4333-8333-333333333333",
+      "name": "API",
+      "base_branch": "refs/heads/main",
+      "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "project_id": "44444444-4444-4444-8444-444444444444",
+      "name": "Desktop",
+      "base_branch": "refs/heads/main",
+      "base_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "leader_selection": null,
+  "mission_id": null
+}

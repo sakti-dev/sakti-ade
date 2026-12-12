@@ -27,9 +27,38 @@ impl HealthResponse {
     }
 }
 
+mod exploration;
 mod plan;
+mod project;
 
+pub use exploration::EXPLORATIONS_PATH;
+pub use exploration::Exploration;
+pub use exploration::ExplorationHttpError;
+pub use exploration::ExplorationHttpErrorCode;
 pub use plan::{
-    PLAN_PATH, PLAN_TURNS_PATH, PlanHttpError, PlanHttpErrorCode, PlanSnapshot, PlanTurn,
-    PlanTurnErrorCode, PlanTurnStatus, SubmitPlanTurn,
+    PLAN_PATH, PLAN_TURNS_PATH, PlanHttpError, PlanHttpErrorCode, PlanProject, PlanSnapshot,
+    PlanTurn, PlanTurnErrorCode, PlanTurnStatus, SubmitPlanTurn,
 };
+pub use project::{
+    PROJECTS_PATH, Project, ProjectHttpError, ProjectHttpErrorCode, ProjectSnapshot,
+    RegisterProject,
+};
+
+mod agent;
+pub use agent::{
+    AGENT_PREFERENCES_PATH, AGENT_PROFILES_PATH, AGENTS_PATH, AgentAvailability, AgentCatalog,
+    AgentConfiguration, AgentDescriptor, AgentModel, AgentOption, AgentPreference,
+    AgentPreferences, AgentProfile, AgentProfiles, AgentSelection, CreateAgentProfile,
+    RecordAgentSelection, UpdateAgentPreferences,
+};
+
+mod mission;
+pub use mission::{
+    ApprovalResult, ApproveMissionProposal, ChangedProposalProject, CreateMissionProposal,
+    LeaderAttempt, LeaderAttemptStatus, MISSION_PROPOSALS_PATH, MISSIONS_PATH, Mission,
+    MissionBrief, MissionPhase, MissionProposal, MissionProposals, Missions, ProposalConflict,
+    ProposalConflictCode, ProposalInput, ProposalProject, ProposalProjectInput, ProposalStatus,
+    RetryMissionLeader, ReviseMissionProposal,
+};
+
+pub use agent::{ServiceError, ServiceErrorCode};

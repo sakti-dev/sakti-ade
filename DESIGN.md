@@ -2,7 +2,7 @@
 
 Sakti is dark-first and keyboard-driven on desktop. Use hairline borders and a restrained palette. Keep labels that orient the user or help them act, and pair color with text or an icon for status.
 
-A compatible local Host opens **Plan** directly. The connection screen keeps **Check again** when it cannot connect. Plan uses one transcript with a persistent composer and a fixed connection/status area; it has no Project picker. The screen owns the draft and connection lifecycle. In the Linux Client, Tab reaches the composer and Send, and Enter in the composer sends. Plan uses NSH's system theme roles for both appearances; the wider product workspaces below remain planned.
+A compatible local Host opens **Plan** directly. The connection screen keeps **Check again** when it cannot connect. Plan uses one transcript with a persistent composer and a fixed connection/status area; it supports explicit per-message Project selection. The screen owns the draft and connection lifecycle. In the Linux Client, Tab reaches the composer and Send, and Enter in the composer sends. Plan uses NSH's system theme roles for both appearances; the wider product workspaces below remain planned.
 
 ## Desktop
 
@@ -49,3 +49,15 @@ The Electron design and full desktop prototype are available through the archive
 | Reply begins, grows, completes or fails | Keep the composer fixed; update transcript text in place without animating chunks | Same |
 | Connection drops or recovers | Replace status text in a fixed header; no jump or transcript transition | Same |
 | Empty history becomes a transcript | The first accepted row replaces empty guidance; no decorative motion on recycled rows | Same |
+
+### Project selection in Plan
+
+**Add Project** opens a native Linux folder chooser. Only confirmation registers a folder. Cancel is silent; invalid directories leave the registry and current selection unchanged, with a nearby explanation. Adding a Project never selects it implicitly.
+
+Before Send, the composer names its selected Projects or says **No Projects selected** (ordinary chat). **Choose Projects** opens a scrollable checklist with canonical checkout paths so identical names can be distinguished. At eight selected Projects, only deselection is offered. Selection is local to this composer, not a transcript filter. Each scoped turn keeps the names and full commit IDs provided by the Host. If a checkout fails, the turn names it and asks the reader to restore it or change scope.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Open or cancel folder selection | Native GTK dialog; no simultaneous custom overlay or page transition | System behavior |
+| Check/uncheck a Project | Update the checkbox and scope summary together; leave transcript and keyboard focus in place | Same |
+| Register, reject, or resolve commits | Inline label changes; no celebration, spinner loop or animated transcript reordering | Same |

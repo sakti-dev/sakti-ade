@@ -19,7 +19,7 @@ For one unattended command, use `nix develop -c` from the workspace root.
 nix develop -c forge build --locked -p sakti-host
 ```
 
-Use `nix develop .#cargo` for the plain Host and protocol toolchain.
+The default shell sets `CARGO` to the pinned Forge executable so NSH uses it for its generated Rust runners. Use `nix develop .#cargo` for the plain Host and protocol toolchain.
 
 Without Nix, install Rust at or above the version specified in [Cargo.toml](../Cargo.toml) and a C toolchain for the Host. Install `curl` and `jq` for the Host smoke script. On Linux, the upstream NSH 0.9.0 host needs GTK 4.14 or later and WebKitGTK 6.0 runtime libraries. [Native Shell installation](https://nsh.dev/docs/installation/#linux)
 
@@ -41,7 +41,7 @@ forge store path
 forge build --locked -p sakti-host --target-dir target/forge-cache-probe --explain-misses
 ```
 
-Run full workspace compatibility checks with plain Cargo, including doctests.
+Run full workspace compatibility checks with plain Cargo, including doctests. Use `nix develop .#cargo` or unset `CARGO` before running these commands in the default shell. Clippy honors `CARGO` and expects its Cargo invocation to use the matching Rust compiler.
 
 The direct `cargo-fmt` and `cargo-clippy` commands resolve to the tools on the dev-shell PATH. This keeps a different Rustup toolchain in Cargo’s home directory from taking precedence over the pinned tools.
 
@@ -76,7 +76,7 @@ Follow the [two-terminal launch](../README.md#quick-start) for normal use. To ve
 3. Close Client and run `curl -fsS http://127.0.0.1:47735/v1/health` to confirm Host still responds. Reopen Client while the same Host process is running and check that it connects.
 4. Stop Host with Ctrl+C while Plan has a running reply, or start a new Client with the Host stopped. The open Plan screen retains its transcript while reconnecting; a fresh Client shows **Host unavailable** and **Check again**.
 
-The Client uses NSH's default window. Its manifest allows only GET on the exact health and Plan snapshot paths and POST on the exact Plan turn submission path.
+The Client uses NSH's default window. Its manifest allows GET on the health, Plan snapshot and Project registry paths and POST only on the registry and Plan turn submission paths.
 
 The Client currently checks the default address. The `SAKTI_HOST_ADDR` override is for Host-only tests and diagnostics. [Health contract](architecture/protocol.md)
 
@@ -133,3 +133,7 @@ nsh run --target android
 ```
 
 Verify that the debug runtime permits loopback HTTP and that **Host connected** appears. A shipped Android companion depends on configurable Host discovery and authenticated transport. [Architecture overview](architecture/overview.md)
+
+### Native Project folder chooser (Linux)
+
+The Client is a mixed NSH 0.9.0 app: NSH builds the custom host with the local `sakti-folder-picker` crate declared in `apps/client/nsh.json`. Its first check or run can take longer than the prebuilt TSX-only host. Use the default Nix dev shell (with GTK 4.14+ and WebKitGTK development inputs). In a graphical Linux session use `nsh run apps/client --target linux`; no separate picker daemon, folder-reading capability or terminal path entry is needed. Headless tests stub the module method, not a fake GTK window. Verify actual chooser cancellation, selection of a valid checkout, rejection of a non-checkout, and registration retry on Linux.

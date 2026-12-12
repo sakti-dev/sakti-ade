@@ -1,6 +1,6 @@
 # Data and specifications
 
-The health probe is stateless. The global Plan transcript lives in SQLite owned by the Host. Projects, Missions, approvals, work attempts, and merge results are later milestones.
+The health probe is stateless. The global Plan transcript lives in SQLite owned by the Host. Registered local Projects and turn provenance are also durable. Missions, approvals, work attempts, and merge results are later milestones.
 
 ## Host data directory
 
@@ -19,3 +19,11 @@ Edits to the canonical specification go through the Mission. A newly approved re
 ## Electron archive
 
 The first Rust release starts with a fresh data directory. The Electron application's original data remains separate and readable with the archived implementation. Users register their existing repositories on the new Host. The archive branch `old` preserves the Electron source and the earlier design decisions in `old:docs/adr/`.
+
+## Project identity, committed evidence and scope
+
+Registration normalizes the confirmed local checkout with Git. The private deduplication key is its canonical common directory. A linked worktree or path alias returns the first registered UUID, name and root; another clone remains independent. An unavailable registered root, or one resolving to a different root or common directory, is not silently substituted.
+
+SQLite schema version 1 transactionally migrates the original version-zero transcript under the existing process lock. The old turn order, exact text, partial replies and errors survive; old rows have no scope members. An accepted turn records sorted Project IDs and names in the same transaction as the running row. Each commit is recorded once, before that Project's inventory is offered to Vibe. Unresolved commits stay null on failure or interruption; a failed Project is identified by its ID.
+
+The Host alone reads regular tracked text blobs at those recorded commits. An isolated selection session receives only a bounded Project inventory and eligible conversation history. Its private reply can only select exact advertised paths; it is not saved as an answer. A separate answer session receives bounded, labeled evidence, never a checkout root. The full visible transcript is independent of model context: a completed exchange is replayable only when every Project in its saved scope belongs to the current turn.

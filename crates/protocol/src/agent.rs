@@ -1,0 +1,215 @@
+//! Shared wire contracts for parallel implementation.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Base route for AGENTS_PATH.
+pub const AGENTS_PATH: &str = "/v1/agents";
+
+/// Base route for AGENT_PROFILES_PATH.
+pub const AGENT_PROFILES_PATH: &str = "/v1/agent-profiles";
+
+/// Base route for AGENT_PREFERENCES_PATH.
+pub const AGENT_PREFERENCES_PATH: &str = "/v1/agent-preferences";
+
+/// Wire states for AgentAvailability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAvailability {
+    /// Supported adapter and executable are available; authentication is checked at execution.
+    Available,
+    /// Executable or configured installation is unavailable.
+    Unavailable,
+    /// Detected runtime has no execution adapter yet.
+    Unsupported,
+}
+
+/// Wire representation of AgentConfiguration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfiguration {
+    /// Stable Host catalog key, not an executable path.
+    pub agent_id: String,
+    /// Null uses the runtime default.
+    pub model: Option<String>,
+    /// Only advertised runtime options; empty uses defaults.
+    pub options: BTreeMap<String, String>,
+}
+
+/// Wire representation of AgentModel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModel {
+    /// Provider model identifier.
+    pub model_id: String,
+    /// Human-readable model label.
+    pub name: String,
+}
+
+/// Wire representation of AgentOption.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOption {
+    /// Runtime option key.
+    pub option_id: String,
+    /// Human-readable option label.
+    pub name: String,
+    /// Nonempty permitted encoded values; booleans use true/false strings.
+    pub values: Vec<String>,
+}
+
+/// Wire representation of AgentDescriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDescriptor {
+    /// Stable runtime key.
+    pub agent_id: String,
+    /// Runtime display name.
+    pub name: String,
+    /// Discovery result, never proof of successful authentication.
+    pub availability: AgentAvailability,
+    /// Known supported models; empty supports default only.
+    pub models: Vec<AgentModel>,
+    /// Advertised supported options.
+    pub options: Vec<AgentOption>,
+}
+
+/// Wire representation of AgentCatalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCatalog {
+    /// Detected or supported runtimes in stable ID order.
+    pub agents: Vec<AgentDescriptor>,
+}
+
+/// Wire representation of AgentSelection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSelection {
+    /// Complete selected configuration.
+    pub configuration: AgentConfiguration,
+    /// Optional provenance; configuration is a snapshot, not a mutable reference.
+    pub profile_id: Option<String>,
+}
+
+/// Wire representation of AgentProfile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProfile {
+    /// Host-issued UUID.
+    pub profile_id: String,
+    /// User-selected reusable name.
+    pub name: String,
+    /// Saved runtime configuration.
+    pub selection: AgentConfiguration,
+}
+
+/// Wire representation of AgentProfiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProfiles {
+    /// Profiles in creation order; fresh storage is empty.
+    pub profiles: Vec<AgentProfile>,
+}
+
+/// Wire representation of CreateAgentProfile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentProfile {
+    /// Idempotent create operation UUID.
+    pub request_id: String,
+    /// Nonblank display name.
+    pub name: String,
+    /// Configuration to save.
+    pub selection: AgentConfiguration,
+}
+
+/// Wire representation of AgentPreference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPreference {
+    /// Catalog identity, retained while unavailable.
+    pub agent_id: String,
+    /// Explicit favorite flag.
+    pub pinned: bool,
+    /// Count of deduplicated manual selections, saturating at u32 max.
+    pub explicit_selections: u32,
+}
+
+/// Wire representation of AgentPreferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPreferences {
+    /// Optimistic revision, initially zero.
+    pub revision: u32,
+    /// Explicit default or null; rankings never set this.
+    pub default_selection: Option<AgentSelection>,
+    /// Saved ranking inputs, not execution permissions.
+    pub agents: Vec<AgentPreference>,
+}
+
+/// Wire representation of UpdateAgentPreferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAgentPreferences {
+    /// Idempotent operation UUID.
+    pub request_id: String,
+    /// Revision shown to the user.
+    pub expected_revision: u32,
+    /// Replacement explicit default.
+    pub default_selection: Option<AgentSelection>,
+    /// Replacement set of explicit favorite IDs.
+    pub pinned_agent_ids: Vec<String>,
+}
+
+/// Wire representation of RecordAgentSelection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordAgentSelection {
+    /// Deduplicates this explicit user action.
+    pub request_id: String,
+    /// A selection made manually by the user.
+    pub selection: AgentSelection,
+}
+
+/// Stable simple error response shared by agent and Mission services.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceError {
+    /// Machine-readable code; see the frozen HTTP status mapping.
+    pub code: ServiceErrorCode,
+}
+
+/// Simple service failure codes; proposal conflicts use their richer DTO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceErrorCode {
+    /// invalid request.
+    InvalidRequest,
+    /// request id conflict.
+    RequestIdConflict,
+    /// stale revision.
+    StaleRevision,
+    /// request too large.
+    RequestTooLarge,
+    /// unknown agent.
+    UnknownAgent,
+    /// agent unavailable.
+    AgentUnavailable,
+    /// unsupported configuration.
+    UnsupportedConfiguration,
+    /// profile mismatch.
+    ProfileMismatch,
+    /// store unavailable.
+    StoreUnavailable,
+    /// profile limit reached.
+    ProfileLimitReached,
+    /// revision exhausted.
+    RevisionExhausted,
+    /// proposal not found.
+    ProposalNotFound,
+    /// mission not found.
+    MissionNotFound,
+    /// origin turn not found.
+    OriginTurnNotFound,
+    /// leader attempt conflict.
+    LeaderAttemptConflict,
+    /// unknown project.
+    UnknownProject,
+    /// project unavailable.
+    ProjectUnavailable,
+    /// base unavailable.
+    BaseUnavailable,
+    /// exploration unavailable.
+    ExplorationUnavailable,
+    /// origin turn not completed.
+    OriginTurnNotCompleted,
+    /// selection required.
+    SelectionRequired,
+}
