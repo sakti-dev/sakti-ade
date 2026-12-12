@@ -1,5 +1,7 @@
 //! One service per locked Host data root. No migrations, Git integration or phase writes.
 mod http;
+#[allow(dead_code, reason = "Mounted by the joined Pi factory and migration")]
+pub(crate) mod restricted;
 mod runtime;
 mod store;
 
@@ -7,6 +9,7 @@ use crate::{
     builds::git,
     lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration},
     work_slices::store as slices,
+    worker_runtime_contract::PermissionProof,
 };
 pub(crate) use http::router;
 pub(crate) use runtime::managed_port;
@@ -39,6 +42,7 @@ pub(crate) struct WorkerRun {
 #[derive(Clone)]
 pub(crate) struct Answer {
     pub permission_id: String,
+    #[allow(dead_code, reason = "Retained for legacy permission fixture ports")]
     pub allow: bool,
 }
 
@@ -57,6 +61,19 @@ pub(crate) enum WorkerEvent {
     Permission {
         permission_id: String,
         summary: String,
+    },
+    RequestAction {
+        proof: PermissionProof,
+        summary: String,
+        ack: oneshot::Sender<bool>,
+    },
+    RequestBuiltin {
+        verified: restricted::Builtin,
+        ack: oneshot::Sender<bool>,
+    },
+    AuthorizeAction {
+        proof: PermissionProof,
+        ack: oneshot::Sender<bool>,
     },
     Parked(String),
     ReapFailed,

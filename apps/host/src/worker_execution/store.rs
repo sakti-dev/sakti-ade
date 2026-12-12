@@ -1,5 +1,5 @@
 //! All state changes run inside BEGIN IMMEDIATE. No guard spans Git or a provider call.
-use super::{Answer, WorkerRun};
+use super::{Answer, PermissionProof, WorkerRun, restricted};
 use crate::{
     builds::git,
     lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration},
@@ -230,6 +230,14 @@ pub(super) fn resume(c: &Connection, mid: &str, request: &str) -> Result<bool> {
 }
 
 pub(super) fn recover(c: &Connection) -> Result<()> {
+    // The Host lock excludes a live predecessor. A new session cannot own
+    // the prior process's blocked call. Never consume even an accepted answer.
+    if action_schema(c)? {
+        c.execute(
+            "UPDATE worker_action_requests SET disposition='abandoned' WHERE disposition='open'",
+            [],
+        )?;
+    }
     let unconfirmed = c
         .prepare(
             "SELECT operation_id,process_group FROM worker_runs WHERE reaped=0
@@ -392,6 +400,19 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
             else {
                 continue;
             };
+            // The v10 fake continuation is not authorization for a real tool.
+            if permission.is_some() && (action_schema(c)? || mode(c, build)? != "full_access") {
+                c.execute(
+                    "UPDATE worker_control SET safe=0,intent=NULL WHERE attempt_id=?",
+                    [&a.attempt_id],
+                )?;
+                c.execute(
+                    "UPDATE lifecycle_worker_attempts SET state='needs_attention',
+                     version=version+1,error_code='fresh_approval_required' WHERE attempt_id=?",
+                    [&a.attempt_id],
+                )?;
+                continue;
+            }
             let answer = permission.map(|permission_id| {
                 let allow = c.query_row("SELECT decision='allow' FROM worker_permissions WHERE
                       permission_id=? AND attempt_id=? AND decision IS NOT NULL AND applied_by IS NULL",
@@ -526,6 +547,7 @@ pub(super) struct Exit {
     pub result: Option<String>,
     pub parked: Option<String>,
     pub permission: Option<String>,
+    pub pending: Option<(PermissionProof, tokio::sync::oneshot::Sender<bool>)>,
 }
 
 // This is the only producer of completions. Pause, cancel, loss of authority and
@@ -534,7 +556,23 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
     let id = &job.run.attempt.attempt_id;
     let op = &job.run.operation_id;
     let control = intent(c, job)?;
-    let safe = !out.sent || out.parked.is_some();
+    let (unanswered, granted) = if action_schema(c)? {
+        let abandoned = c.execute(
+            "UPDATE worker_action_requests SET disposition='abandoned'
+             WHERE operation_id=? AND disposition='open'",
+            [op],
+        )?;
+        let granted = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM worker_action_receipts
+             WHERE operation_id=? AND decision='allow')",
+            [op],
+            |r| r.get::<_, bool>(0),
+        )?;
+        (abandoned > 0, granted)
+    } else {
+        (false, false)
+    };
+    let safe = !unanswered && !granted && (!out.sent || out.parked.is_some());
     let prompt = out.permission.as_deref();
     let (state, error) = if out.reap_failed {
         ("needs_attention", Some("reap_unconfirmed"))
@@ -555,6 +593,10 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
         } else {
             ("paused", (!safe).then_some("dispatch_uncertain"))
         }
+    } else if unanswered {
+        ("needs_attention", Some("fresh_approval_required"))
+    } else if granted && (out.error.is_some() || out.parked.is_some() || out.result.is_none()) {
+        ("needs_attention", Some("permission_action_uncertain"))
     } else if let Some(code) = out.error {
         let state = match code {
             "policy_unsupported" if !out.sent => "paused",
@@ -605,21 +647,8 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
     {
         return Err(Error::InvalidQuery);
     }
-    if out.sent
-        && let Some(answer) = &job.run.answer
-        && c.execute(
-            "UPDATE worker_permissions SET applied_by=? WHERE attempt_id=? AND permission_id=?
-         AND decision=? AND applied_by IS NULL",
-            params![
-                op,
-                id,
-                answer.permission_id,
-                if answer.allow { "allow" } else { "deny" }
-            ],
-        )? != 1
-    {
-        return Err(Error::InvalidQuery);
-    }
+    // A provider dispatch is not an action-use receipt. Legacy rows remain
+    // historical only; the new per-action CAS below is the sole claim path.
     let mut checkpoint = out.parked.as_deref();
     let mut waiting = prompt;
     if !out.sent {
@@ -638,4 +667,210 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
         params![state, error, id, job.generation],
     )?;
     Ok(())
+}
+
+pub(super) fn action_schema(c: &Connection) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+         WHERE type='table' AND name='worker_action_requests')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+fn unchanged(path: &Path, directory: &str) -> bool {
+    git::exact(path).is_ok() && git::stamp(path).is_ok_and(|s| s == directory)
+}
+
+fn current_proof(c: &Connection, job: &Job, proof: &PermissionProof) -> Result<bool> {
+    let run = &job.run;
+    Ok(run.selection.configuration.agent_id == "pi"
+        && run.permission_mode != PermissionMode::FullAccess
+        && run.answer.is_none()
+        && run.checkpoint.is_none()
+        && proof.attempt_id == run.attempt.attempt_id
+        && slices::uuid(&proof.permission_id).as_ref() == Some(&proof.permission_id)
+        && proof.action_sha256.len() == 64
+        && proof
+            .action_sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && restricted::context(run, &job.directory).as_ref() == Some(&proof.context_sha256)
+        && unchanged(&run.cwd, &job.directory)
+        && mode(c, &run.build.build_id)? == mode_name(run.permission_mode)
+        && valid(c, job, "running")?)
+}
+
+// BEGIN IMMEDIATE belongs to the caller. Only one exact request can be open.
+// This cannot publish a decision or grant based on assistant output or a label.
+pub(super) fn request_action(
+    c: &Connection,
+    job: &Job,
+    proof: &PermissionProof,
+    summary: &str,
+    automatic: bool,
+) -> Result<bool> {
+    if summary.trim().is_empty()
+        || summary.len() > 1024
+        || summary.chars().any(char::is_control)
+        || !current_proof(c, job, proof)?
+    {
+        return Ok(false);
+    }
+    let run = &job.run;
+    Ok(c.execute(
+        "INSERT INTO worker_action_requests(
+           permission_id,attempt_id,operation_id,action_sha256,context_sha256,summary,mode,
+           selection_json,path,directory_id,checkpoint,base_commit,branch,round,phase_version,
+           automatic,decision)
+         SELECT ?1,k.attempt_id,r.operation_id,?2,?3,?4,?5,k.selection_json,?6,?7,k.checkpoint,
+                ?8,?9,?10,?11,?12,CASE WHEN ?12 THEN 'allow' END
+         FROM worker_control k JOIN worker_runs r USING(attempt_id)
+         WHERE k.attempt_id=?13 AND r.operation_id=?14 AND r.reaped=0
+           AND r.process_group IS NOT NULL AND r.dispatch='dispatched'
+           AND k.permission_id IS NULL AND k.checkpoint IS NULL
+           AND NOT EXISTS(SELECT 1 FROM worker_permissions WHERE permission_id=?1)
+           AND (SELECT count(*) FROM worker_action_requests WHERE operation_id=?14)<128",
+        params![
+            proof.permission_id,
+            proof.action_sha256,
+            proof.context_sha256,
+            summary,
+            mode_name(run.permission_mode),
+            run.cwd.to_str(),
+            job.directory,
+            job.pin,
+            job.branch,
+            job.phase.0,
+            job.phase.1,
+            automatic,
+            proof.attempt_id,
+            run.operation_id
+        ],
+    )? == 1)
+}
+
+pub(super) fn pending_action(c: &Connection, id: &str) -> Result<Option<(String, String)>> {
+    if !action_schema(c)? {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT permission_id,summary FROM worker_live_actions
+         WHERE attempt_id=? AND decision IS NULL AND automatic=0",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+// HTTP answers are durable decisions only. Never reserve a slot, redispatch,
+// or use a decision to authorize a pending call in another provider process.
+pub(super) fn decide(
+    c: &Connection,
+    id: &str,
+    permission: &str,
+    decision: &str,
+) -> Result<std::result::Result<bool, &'static str>> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_action_requests WHERE attempt_id=?1 AND permission_id=?2)
+          OR EXISTS(SELECT 1 FROM worker_permissions WHERE attempt_id=?1 AND permission_id=?2)",
+        [id, permission],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(Err("permission_not_found"));
+    }
+    let Some((path, directory, prior)) = c
+        .query_row(
+            "SELECT path,directory_id,decision FROM worker_live_actions
+             WHERE attempt_id=? AND permission_id=? AND automatic=0",
+            [id, permission],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(Err("stale_state"));
+    };
+    if !unchanged(Path::new(&path), &directory) {
+        return Ok(Err("stale_state"));
+    }
+    if let Some(previous) = prior {
+        return Ok(if previous == decision {
+            Ok(false)
+        } else {
+            Err("stale_state")
+        });
+    }
+    let updated = c.execute(
+        "UPDATE worker_action_requests SET decision=?
+         WHERE permission_id=? AND attempt_id=? AND disposition='open' AND decision IS NULL",
+        params![decision, permission, id],
+    )?;
+    Ok(if updated == 1 {
+        Ok(true)
+    } else {
+        Err("stale_state")
+    })
+}
+
+// Missing or mismatched proof is not an outstanding decision. Distinguish it
+// from a still-live, unanswered request so the bridge cannot wait on stale data.
+pub(super) fn decision(c: &Connection, op: &str, proof: &PermissionProof) -> Result<Option<bool>> {
+    c.query_row(
+        "SELECT decision='allow' FROM worker_live_actions
+         WHERE permission_id=? AND attempt_id=? AND operation_id=?
+           AND action_sha256=? AND context_sha256=?",
+        params![
+            proof.permission_id,
+            proof.attempt_id,
+            op,
+            proof.action_sha256,
+            proof.context_sha256
+        ],
+        |r| r.get(0),
+    )
+}
+
+pub(super) fn authorize(
+    c: &Connection,
+    job: &Job,
+    proof: &PermissionProof,
+    allow: bool,
+) -> Result<bool> {
+    let op = &job.run.operation_id;
+    if !current_proof(c, job, proof)? || decision(c, op, proof)? != Some(allow) {
+        return Ok(false);
+    }
+    if c.execute(
+        "UPDATE worker_action_requests SET disposition='claimed'
+         WHERE permission_id=? AND attempt_id=? AND operation_id=? AND action_sha256=?
+           AND context_sha256=? AND decision=? AND disposition='open'",
+        params![
+            proof.permission_id,
+            proof.attempt_id,
+            op,
+            proof.action_sha256,
+            proof.context_sha256,
+            if allow { "allow" } else { "deny" }
+        ],
+    )? != 1
+    {
+        return Ok(false);
+    }
+    if c.execute(
+        "INSERT INTO worker_action_receipts
+         SELECT permission_id,attempt_id,operation_id,action_sha256,context_sha256,decision
+         FROM worker_action_requests WHERE permission_id=? AND disposition='claimed'",
+        [&proof.permission_id],
+    )? != 1
+    {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(true)
 }

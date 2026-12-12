@@ -1,5 +1,5 @@
 use super::{
-    Service, WorkerEvent, WorkerPort,
+    PermissionProof, Service, WorkerEvent, WorkerPort,
     store::{self, Exit, Job},
 };
 use crate::{
@@ -110,6 +110,17 @@ pub(crate) fn managed_port(harnesses: Harnesses) -> WorkerPort {
 }
 
 pub(super) async fn check(job: &Job, completed: bool, stop: &Stop) -> Result<String, &'static str> {
+    check_tree(job, completed, false, stop).await
+}
+
+// Mid-turn checks allow the Worker's own uncommitted edits, but not another
+// projection, branch, registration, replaced directory or unrelated history.
+async fn check_tree(
+    job: &Job,
+    completed: bool,
+    mid_turn: bool,
+    stop: &Stop,
+) -> Result<String, &'static str> {
     const CHANGED: &str = "worktree_changed";
     let run = &job.run;
     let root = &run.data_root;
@@ -159,7 +170,7 @@ pub(super) async fn check(job: &Job, completed: bool, stop: &Stop) -> Result<Str
     let tip = git::tip(&loc.root, &branch, stop)
         .await
         .map_err(|_| CHANGED)?;
-    if !completed && run.checkpoint.is_none() && tip != job.pin {
+    if !mid_turn && !completed && run.checkpoint.is_none() && tip != job.pin {
         return Err(CHANGED);
     }
     git::run(
@@ -170,7 +181,7 @@ pub(super) async fn check(job: &Job, completed: bool, stop: &Stop) -> Result<Str
     .await
     .map_err(|_| CHANGED)?;
     tree.base_commit.clone_from(&tip);
-    if completed || run.checkpoint.is_none() {
+    if completed || (!mid_turn && run.checkpoint.is_none()) {
         git::no_filters(cwd, stop).await.map_err(|_| CHANGED)?;
         if !git::run(
             cwd,
@@ -223,6 +234,75 @@ fn code(e: Code) -> &'static str {
 }
 
 impl Service {
+    async fn record_action(
+        &self,
+        job: &Job,
+        proof: PermissionProof,
+        summary: String,
+        automatic: bool,
+        ack: tokio::sync::oneshot::Sender<bool>,
+    ) -> Result<(), &'static str> {
+        let saved = job.clone();
+        let accepted = self
+            .write(move |c| store::request_action(c, &saved, &proof, &summary, automatic))
+            .await
+            .map_err(|_| "invalid_permission")?;
+        if ack.send(accepted).is_err() || !accepted {
+            return Err("invalid_permission");
+        }
+        Ok(())
+    }
+
+    // Never block the drive loop waiting for a human. A pending ack belongs
+    // to this one live process. No transaction spans Git or the socket.
+    async fn poll_action(
+        &self,
+        job: &Job,
+        exit: &mut Exit,
+        host: &Stop,
+        local: &Stop,
+    ) -> Result<(), &'static str> {
+        let Some((proof, ack)) = &exit.pending else {
+            return Ok(());
+        };
+        if ack.is_closed() || exit.error.is_some() || exit.reap_failed {
+            return Err("stale_state");
+        }
+        let op = job.run.operation_id.clone();
+        let key = proof.clone();
+        let Some(allow) = self
+            .db
+            .db(move |c| store::decision(c, &op, &key))
+            .await
+            .map_err(|_| "stale_state")?
+        else {
+            return Ok(());
+        };
+        if allow {
+            check_tree(job, false, true, host).await?;
+        }
+        if ack.is_closed() || super::stopping(host) || super::stopping(local) {
+            return Err("stale_state");
+        }
+        let (proof, ack) = exit.pending.take().ok_or("stale_state")?;
+        let saved = job.clone();
+        let gate = (host.clone(), local.clone());
+        let claimed = self
+            .write(move |c| {
+                if super::stopping(&gate.0) || super::stopping(&gate.1) {
+                    return Ok(false);
+                }
+                store::authorize(c, &saved, &proof, allow)
+            })
+            .await
+            .map_err(|_| "store_unavailable")?;
+        if !claimed || super::stopping(host) || super::stopping(local) {
+            return Err("stale_state");
+        }
+        // Service::write has committed the decision CAS and receipt.
+        ack.send(allow).map_err(|_| "permission_action_uncertain")
+    }
+
     async fn event(
         &self,
         job: &Job,
@@ -283,11 +363,32 @@ impl Service {
                     return Err("reply_too_large");
                 }
             }
+            WorkerEvent::RequestAction {
+                proof,
+                summary,
+                ack,
+            } => {
+                self.record_action(job, proof, summary, false, ack).await?;
+            }
+            WorkerEvent::RequestBuiltin { verified, ack } => {
+                let (proof, summary) = verified
+                    .parts(job.run.permission_mode)
+                    .ok_or("invalid_permission")?;
+                self.record_action(job, proof, summary, true, ack).await?;
+            }
+            WorkerEvent::AuthorizeAction { proof, ack } => {
+                if !exit.sent || exit.pending.is_some() || exit.parked.is_some() {
+                    let _ = ack.send(false);
+                    return Err("invalid_permission");
+                }
+                exit.pending = Some((proof, ack));
+            }
             WorkerEvent::Permission {
                 permission_id,
                 summary,
             } => {
-                if exit.permission.is_some()
+                if job.run.permission_mode != PermissionMode::FullAccess
+                    || exit.permission.is_some()
                     || exit.parked.is_some()
                     || uuid(&permission_id).as_ref() != Some(&permission_id)
                     || summary.len() > 1024
@@ -353,7 +454,12 @@ impl Service {
                 _ = poll.tick(), if !*stop.borrow() => {
                     let saved = job.clone();
                     match self.db.db(move |c| store::valid(c,&saved,"running")).await {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            if let Err(code) = self.poll_action(job, exit, host, local).await {
+                                exit.error = Some(code);
+                                halt = true;
+                            }
+                        }
                         _ => halt = true,
                     }
                 }
@@ -369,10 +475,12 @@ impl Service {
                 }
             }
             if halt && !*stop.borrow() {
+                exit.pending = None;
                 stop.send_replace(true);
                 deadline = Instant::now() + Duration::from_secs(8);
             }
         }
+        exit.pending = None;
         rx.close();
         while let Ok(event) = rx.try_recv() {
             if let Err(code) = self.event(job, event, exit).await {

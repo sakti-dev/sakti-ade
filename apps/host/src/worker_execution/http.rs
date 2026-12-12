@@ -172,7 +172,11 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
         return Ok(if payload == previous {
             Ok(false)
         } else {
-            Err("idempotency_conflict")
+            Err(if matches!(action, Action::Answer(..)) {
+                STALE
+            } else {
+                "idempotency_conflict"
+            })
         });
     }
     if !store::mission(c, mid)? {
@@ -182,6 +186,7 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
         return Ok(Err(STALE));
     };
     let build = &ledger.build;
+    let mut accepted = true;
     match action {
         Action::Mode(mode) => {
             let mode = store::mode_name(mode);
@@ -190,18 +195,19 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
                        ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
                 params![build, mode],
             )?;
-            // Full access is the sole unambiguous broadening across all adapters.
-            if mode != "full_access" {
-                c.execute("UPDATE worker_control SET intent='pause' WHERE intent IS NULL
-                    AND attempt_id IN (SELECT attempt_id FROM lifecycle_worker_attempts
-                        WHERE build_id=? AND state IN ('starting','running') AND permission_mode!=?)",
-                    params![build,mode])?;
-                c.execute(
-                    "UPDATE lifecycle_worker_attempts SET state='pausing'
-                    WHERE build_id=? AND state IN ('starting','running') AND permission_mode!=?",
-                    params![build, mode],
-                )?;
-            }
+            // Every policy change invalidates the old live session, including
+            // broadening. Never carry a pending grant into a different mode.
+            c.execute(
+                "UPDATE worker_control SET intent='pause' WHERE intent IS NULL
+                 AND attempt_id IN (SELECT attempt_id FROM lifecycle_worker_attempts
+                  WHERE build_id=? AND state IN ('starting','running') AND permission_mode!=?)",
+                params![build, mode],
+            )?;
+            c.execute(
+                "UPDATE lifecycle_worker_attempts SET state='pausing'
+                 WHERE build_id=? AND state IN ('starting','running') AND permission_mode!=?",
+                params![build, mode],
+            )?;
             c.execute(
                 "UPDATE lifecycle_worker_attempts SET permission_mode=? WHERE build_id=?
                        AND state='prepared'",
@@ -212,24 +218,39 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
             let Some((state, _)) = current(c, build, &id)? else {
                 return Ok(Err(absent(c, build, &id)?));
             };
-            if !c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM worker_permissions
-                            WHERE attempt_id=? AND permission_id=?)",
-                [&id, &p],
-                |r| r.get::<_, bool>(0),
-            )? {
-                return Ok(Err("permission_not_found"));
+            if store::action_schema(c)? {
+                match store::decide(c, &id, &p, &decision)? {
+                    Ok(new) => accepted = new,
+                    Err(code) => return Ok(Err(code)),
+                }
+            } else {
+                // v10-only fake continuation for the legacy Full Access test
+                // port. A restricted mode never accepts an unproven answer.
+                if !c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM worker_permissions
+                     WHERE attempt_id=? AND permission_id=?)",
+                    [&id, &p],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Ok(Err("permission_not_found"));
+                }
+                if state != "waiting_permission"
+                    || store::mode(c, build)? != "full_access"
+                    || c.execute(
+                        "UPDATE worker_permissions SET decision=? WHERE attempt_id=?
+                         AND permission_id=? AND decision IS NULL AND EXISTS (
+                           SELECT 1 FROM worker_control WHERE attempt_id=? AND permission_id=?
+                           AND safe=1 AND intent IS NULL)",
+                        params![decision, id, p, id, p],
+                    )? != 1
+                {
+                    return Ok(Err(STALE));
+                }
+                c.execute(
+                    "UPDATE worker_control SET intent='resume' WHERE attempt_id=?",
+                    [id],
+                )?;
             }
-            if state!="waiting_permission" || c.execute(
-                "UPDATE worker_permissions SET decision=? WHERE attempt_id=? AND permission_id=?
-                 AND decision IS NULL AND EXISTS (SELECT 1 FROM worker_control
-                   WHERE attempt_id=? AND permission_id=? AND safe=1 AND intent IS NULL)",
-                params![decision,id,p,id,p],
-            )? != 1 { return Ok(Err(STALE)); }
-            c.execute(
-                "UPDATE worker_control SET intent='resume' WHERE attempt_id=?",
-                [id],
-            )?;
         }
         Action::Control(id, op) => {
             let Some((state, intent)) = current(c, build, &id)? else {
@@ -285,7 +306,7 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
         "INSERT INTO worker_commands VALUES(?,?,?)",
         params![mid, request, payload],
     )?;
-    Ok(Ok(true))
+    Ok(Ok(accepted))
 }
 
 fn absent(c: &Connection, build: &str, id: &str) -> Result<&'static str> {
@@ -329,7 +350,7 @@ fn snapshot(c: &Connection, mid: &str) -> Outcome<Vec<Value>> {
         for item in graph.slices {
             let slice = item.slice();
             let Some(a) = item.attempt else { continue };
-            if let Some(row) = c.query_row(
+            if let Some(mut row) = c.query_row(
                 "SELECT w.state,w.permission_mode,w.error_code,p.permission_id,p.summary
                  FROM lifecycle_current_workers x
                  JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
@@ -347,7 +368,15 @@ fn snapshot(c: &Connection, mid: &str) -> Outcome<Vec<Value>> {
                     Ok(json!({"attempt":key,"state":state,"permission_mode":mode,
                               "error_code":r.get::<_,Option<String>>(2)?,"pending_permission":pending}))
                 },
-            ).optional()? { workers.push(row); }
+            ).optional()? {
+                // Keep the live process charged to capacity. The public state
+                // reports the blocking request; a pause is not yet proven.
+                if let Some((id, summary)) = store::pending_action(c, &a.attempt_id)? {
+                    row["state"] = json!("waiting_permission");
+                    row["pending_permission"] = json!({"permission_id":id,"summary":summary});
+                }
+                workers.push(row);
+            }
         }
     }
     Ok(Ok(workers))
