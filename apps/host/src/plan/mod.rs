@@ -3,7 +3,7 @@ mod schema;
 mod store;
 mod vibe;
 
-pub(crate) use vibe::isolated_turn;
+pub(crate) use vibe::default_vibe;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -19,12 +19,13 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use crate::projects::Registration;
+use crate::{harnesses, projects::Registration};
 use store::{Acceptance, Store};
 
 #[derive(Clone)]
 pub(crate) struct Plan {
     store: Store,
+    pub(crate) harness: vibe::Harness,
     queue: mpsc::Sender<Command>,
 }
 
@@ -43,6 +44,7 @@ struct Submission {
 
 pub(crate) struct PlanHost {
     pub(crate) plan: Plan,
+    pub(crate) harnesses: harnesses::Harnesses,
     pub(crate) stop: watch::Sender<bool>,
     supervisor: JoinHandle<()>,
     // Never unlink the lock file. Hold the open file through supervisor shutdown.
@@ -51,7 +53,7 @@ pub(crate) struct PlanHost {
 
 impl PlanHost {
     pub(crate) async fn start(data_dir: PathBuf) -> Result<Self, String> {
-        let (lock, store, harness) = tokio::task::spawn_blocking(move || {
+        let (lock, store, harness, harnesses) = tokio::task::spawn_blocking(move || {
             private_dir(&data_dir)
                 .map_err(|error| format!("Could not create Host data directory: {error}"))?;
             let root = data_dir
@@ -62,21 +64,33 @@ impl PlanHost {
             lock.try_lock().map_err(|error| {
                 format!("Could not exclusively lock Host data directory: {error}")
             })?;
-            let harness = vibe::Harness::new(&root)?;
             let database = root.join("host.sqlite3");
             private_file(&database).map_err(|_| "Could not open Plan store file".to_owned())?;
             let store = Store::initialize(database)
                 .map_err(|_| "Could not initialize Plan store".to_owned())?;
-            Ok::<_, String>((lock, store, harness))
+            let harnesses = harnesses::open(&root)?;
+            let harness = vibe::Harness::new(root, harnesses.run_port())?;
+            Ok::<_, String>((lock, store, harness, harnesses))
         })
         .await
         .map_err(|_| "Host data initialization did not finish".to_owned())??;
 
+        harnesses.preflight_default().await?;
         let (stop, stopping) = watch::channel(false);
         let (queue, submissions) = mpsc::channel(32);
-        let supervisor = tokio::spawn(supervise(store.clone(), harness, submissions, stopping));
+        let supervisor = tokio::spawn(supervise(
+            store.clone(),
+            harness.clone(),
+            submissions,
+            stopping,
+        ));
         Ok(Self {
-            plan: Plan { store, queue },
+            plan: Plan {
+                store,
+                harness,
+                queue,
+            },
+            harnesses,
             stop,
             supervisor,
             _lock: lock,
@@ -85,9 +99,11 @@ impl PlanHost {
 
     pub(crate) async fn shutdown(self) -> Result<(), String> {
         self.stop.send_replace(true);
+        let reaped = self.harnesses.shutdown().await;
         self.supervisor
             .await
-            .map_err(|_| "Plan supervisor did not shut down cleanly".into())
+            .map_err(|_| "Plan supervisor did not shut down cleanly")?;
+        reaped
     }
 }
 

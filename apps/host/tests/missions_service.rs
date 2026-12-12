@@ -80,6 +80,12 @@ impl Fixture {
         connection
             .execute_batch(include_str!("../src/missions/schema.sql"))
             .unwrap();
+        connection
+            .execute_batch(include_str!("../../../contracts/delivery-gate.sql"))
+            .unwrap();
+        connection
+            .execute_batch(include_str!("../src/specify/schema.sql"))
+            .unwrap();
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
@@ -321,7 +327,13 @@ async fn approval_is_one_transaction_and_replays_before_revalidation() {
     f.turns.lock().unwrap().clear();
     // A lost response still replays when its dependencies are unavailable.
     drop(http);
-    let restarted = Http::new(f.service()).await;
+    let reopened = f.service();
+    let stored = reopened
+        .lookup(mission["mission_id"].as_str().unwrap().to_owned())
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(stored).unwrap(), *mission);
+    let restarted = Http::new(reopened).await;
     assert_eq!(restarted.expect("POST", &path, &approve, 200).await, a.1);
     let mut wrong = approve.clone();
     wrong["leader_selection"]["configuration"]["model"] = json!("different");

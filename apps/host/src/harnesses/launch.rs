@@ -51,7 +51,12 @@ pub(super) fn candidates(root: &Path, r: &Record) -> Vec<PathBuf> {
     v.retain(|p| executable(p) && seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
     v
 }
-pub(super) fn command(root: &Path, cwd: &Path, r: &Record, exe: &Path) -> Result<Command, Code> {
+pub(super) fn command(
+    root: &Path,
+    cwd: &Path,
+    r: &Record,
+    exe: &Path,
+) -> Result<(Command, providers::Profile), Code> {
     let need_native = r.key() == "pi" && trusted("pi").is_empty();
     #[cfg(test)]
     let need_native = need_native && !providers::test_peer(exe);
@@ -67,6 +72,6 @@ pub(super) fn command(root: &Path, cwd: &Path, r: &Record, exe: &Path) -> Result
     if let Some(b) = r.binary() {
         c.args(&b.args);
     }
-    providers::environment(r.key(), &mut c, root)?;
-    Ok(c)
+    let profile = providers::environment(r.key(), &mut c, root)?;
+    Ok((c, profile))
 }

@@ -218,12 +218,22 @@ pub(super) fn mission(c: &Connection, id: &str) -> Res<Mission> {
     let (attempt_id, status, assistant_text, error): (String, String, String,
         Option<String>) = c.query_row("SELECT attempt_id,state,reply,error_code FROM mission_attempts WHERE mission_id=?1 ORDER BY sequence DESC LIMIT 1",
         [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let authorized: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mission_delivery_gate
+         WHERE mission_id=? AND build_id IS NOT NULL)",
+        [id],
+        |row| row.get(0),
+    )?;
     Ok(Mission {
         mission_id: id.to_owned(),
         conversation_id,
         proposal_id,
         proposal_revision,
-        phase: MissionPhase::Specify,
+        phase: if authorized {
+            MissionPhase::Build
+        } else {
+            MissionPhase::Specify
+        },
         brief: parse(brief)?,
         projects,
         leader_selection: parse(selection)?,

@@ -24,7 +24,11 @@ for line in sys.stdin:
         if mode=="oversized": print("x"*1048577,flush=True); break
         if mode=="init_hang": time.sleep(90)
         if mode=="init_auth": frame(dict(id=req["id"],error=dict(code=-32000,message="private")));continue
-        result=dict(protocolVersion=1,agentInfo=dict(name="controlled",version=os.getenv("SAKTI_TEST_PEER_VERSION","3.2.1")),agentCapabilities={})
+        version = os.getenv("SAKTI_TEST_PEER_VERSION", "3.2.1")
+        name = "@mistralai/mistral-vibe" if version == "3.2.1" else "controlled"
+        result=dict(protocolVersion=1,agentInfo=dict(name=name,version=version),agentCapabilities={})
+    elif method=="_auth/status":
+        result=dict(authenticated=mode!="auth",configError=None)
     elif method=="session/new":
         assert req["params"]["mcpServers"]==[]
         if "VIBE_HOME" in os.environ:

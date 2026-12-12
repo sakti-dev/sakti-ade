@@ -1,10 +1,15 @@
 mod agents;
+mod builds;
 mod config;
+mod harnesses;
 mod http;
 mod missions;
 mod plan;
 mod projects;
 mod services;
+
+use harnesses::catalog_view;
+mod specify;
 
 use std::{future::Future, io, process::ExitCode};
 
@@ -43,28 +48,39 @@ async fn run() -> Result<(), String> {
 
     let data_dir = config::data_dir()?;
     let host = plan::PlanHost::start(data_dir.clone()).await?;
-    let services =
-        match services::Services::start(data_dir, host.plan.clone(), host.stop.subscribe()).await {
-            Ok(services) => services,
-            Err(error) => {
-                host.stop.send_replace(true);
-                host.shutdown().await?;
-                return Err(error);
-            }
-        };
+    let services = match services::Services::start(
+        data_dir,
+        host.plan.clone(),
+        host.harnesses.clone(),
+        host.stop.subscribe(),
+    )
+    .await
+    {
+        Ok(services) => services,
+        Err(error) => {
+            host.stop.send_replace(true);
+            host.shutdown().await?;
+            return Err(error);
+        }
+    };
     let stop = host.stop.clone();
-    tracing::info!(event = "host_started", address = %bound_address, "Host listening");
     let router = http::router(host.plan.clone())
+        .merge(harnesses::router(host.harnesses.clone()))
         .merge(agents::router(services.agents.clone()))
-        .merge(missions::router(services.missions.clone()));
+        .merge(missions::router(services.missions.clone()))
+        .merge(specify::router(services.specify.clone()))
+        .merge(builds::router((*services.builds).clone()));
+    tracing::info!(event = "host_started", address = %bound_address, "Host listening");
+    let runtime = host.harnesses.clone();
     let served = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             shutdown.await;
             stop.send_replace(true);
+            runtime.stop();
         })
         .await;
     host.stop.send_replace(true);
-    // Reap both services before releasing PlanHost's exclusive data-directory lock.
+    // Reap every service before releasing PlanHost's exclusive data-directory lock.
     let services_stopped = services.shutdown().await;
     let plan_stopped = host.shutdown().await;
     services_stopped?;

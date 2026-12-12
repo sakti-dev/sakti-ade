@@ -22,7 +22,7 @@ impl Observation {
             .then(|| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
     }
 }
-pub(super) fn catalog(root: &Path) -> AgentCatalog {
+pub(crate) fn catalog(root: &Path) -> AgentCatalog {
     #[derive(Deserialize)]
     struct Row {
         id: String,

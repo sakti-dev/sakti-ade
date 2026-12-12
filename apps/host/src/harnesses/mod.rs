@@ -1,7 +1,7 @@
 //! Credential-free catalog, explicit managed installation, and the shared no-tools execution port.
 mod acp;
 mod archive;
-mod catalog_view;
+pub(crate) mod catalog_view;
 mod disk;
 mod http;
 mod installation;
@@ -144,11 +144,15 @@ impl Harnesses {
             })
         })
     }
+    pub(crate) fn stop(&self) {
+        self.0.stop.send_replace(true);
+    }
+
     pub(crate) async fn shutdown(&self) -> Result<(), String> {
         let mut counts = self.0.changed.subscribe();
         {
             let _lock = self.0.jobs.lock().map_err(|_| "store_unavailable")?;
-            self.0.stop.send_replace(true);
+            self.stop();
         }
         while *counts.borrow_and_update() != 0 {
             counts.changed().await.map_err(|_| "store_unavailable")?;

@@ -104,6 +104,20 @@ async fn body(response: reqwest::Response, status: u16) -> Value {
     serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
 }
 #[tokio::test]
+async fn configured_default_preflight_publishes_without_prompting() {
+    let host = Host::new();
+    host.fake("normal");
+    host.h.preflight_default().await.unwrap();
+    assert_eq!(
+        host.h.catalog().await.unwrap().agents[2].availability,
+        AgentAvailability::Available
+    );
+    let calls = fs::read_to_string(host.peer.join("calls")).unwrap();
+    assert!(calls.contains("session/new") && !calls.contains("session/prompt"));
+    host.h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_probe_discovers_real_session_and_no_catalog_side_effect() {
     let host = Host::new();
     host.fake("normal");

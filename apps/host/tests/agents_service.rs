@@ -1,6 +1,8 @@
 //! Exercise the standalone service exactly where the integrator will attach it.
 #[path = "../src/agents/mod.rs"]
 mod agents;
+#[path = "../src/harnesses/catalog_view.rs"]
+mod catalog_view;
 
 use std::{
     fs,
@@ -98,7 +100,7 @@ impl Host {
     }
 
     fn service(&self) -> agents::Agents {
-        agents::with_discovery(&self.0, self.0.join("vibe-acp"), vec![self.0.clone()]).unwrap()
+        agents::open(&self.0).unwrap()
     }
 }
 

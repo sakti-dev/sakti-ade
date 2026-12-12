@@ -88,7 +88,9 @@ fn pins_and_policy_do_not_infer_readiness_from_provider_identity() {
         assert_eq!(r.id, bridge);
         assert_eq!(r.version, version);
         assert!(!super::providers::enforces_no_tools(
+            super::providers::Profile::Unverified,
             id,
+            Some("@mistralai/mistral-vibe"),
             Some(version),
             Path::new("/nonexistent")
         ));
@@ -164,7 +166,7 @@ async fn controlled_dialects_apply_config_auth_and_emit_only_assistant_text() {
 fn antigravity_uses_manifest_args_and_scrubs_user_keyring_overrides() {
     let root = Root::new();
     let rec = registry::get("antigravity").unwrap();
-    let c = launch::command(&root.0, &root.0, rec, &root.peer("antigravity")).unwrap();
+    let (c, _) = launch::command(&root.0, &root.0, rec, &root.peer("antigravity")).unwrap();
     let c = c.as_std();
     assert_eq!(
         c.get_args()

@@ -74,8 +74,7 @@ fn connect(path: &Path) -> Outcome<Connection> {
 }
 
 pub(crate) fn open(data_dir: &Path) -> Result<Agents, String> {
-    let discovery = Discovery::from_env(data_dir);
-    with_discovery(data_dir, discovery.vibe, discovery.search)
+    open_with(data_dir, Discovery(data_dir.to_owned())).map_err(|e| e.code().to_owned())
 }
 
 fn open_with(root: &Path, discovery: Discovery) -> Outcome<Agents> {
@@ -93,14 +92,6 @@ fn open_with(root: &Path, discovery: Discovery) -> Outcome<Agents> {
         database,
         discovery,
     })))
-}
-
-pub(crate) fn with_discovery(
-    root: &Path,
-    vibe: PathBuf,
-    search: Vec<PathBuf>,
-) -> Result<Agents, String> {
-    open_with(root, Discovery { vibe, search }).map_err(|e| e.code().to_owned())
 }
 
 impl Agents {

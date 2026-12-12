@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock, Weak},
 };
 
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -11,26 +11,31 @@ use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentSelection, LeaderAttempt, LeaderAttemptStatus,
     Mission, PlanTurn, PlanTurnErrorCode, PlanTurnStatus, ProposalInput,
 };
+use sakti_runtime_contract::RunPurpose;
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
-    agents,
+    agents, builds,
+    harnesses::Harnesses,
     missions::{self, Missions, Ports},
     plan::Plan,
-    projects,
+    projects, specify,
 };
 
 pub(crate) struct Services {
     pub(crate) agents: agents::Agents,
     pub(crate) missions: Missions,
+    pub(crate) specify: specify::Specify,
+    pub(crate) builds: Arc<builds::Builds>,
     preparation: JoinHandle<()>,
-    dispatcher: JoinHandle<Result<(), String>>,
+    dispatchers: [JoinHandle<Result<(), String>>; 3],
 }
 
 impl Services {
     pub(crate) async fn start(
         root: PathBuf,
         plan: Plan,
+        runtime: Harnesses,
         stop: watch::Receiver<bool>,
     ) -> Result<Self, String> {
         let data = root.clone();
@@ -40,7 +45,13 @@ impl Services {
         })
         .await
         .map_err(|_| "Service startup failed")??;
-        let ports = ports(root.clone(), plan.clone(), agents.clone(), stop.clone());
+        let ports = ports(
+            root.clone(),
+            plan.clone(),
+            agents.clone(),
+            runtime,
+            stop.clone(),
+        );
         let data = root.clone();
         let missions = tokio::task::spawn_blocking(move || missions::open(&data, ports))
             .await
@@ -50,32 +61,98 @@ impl Services {
             event = "leader_default_loaded",
             configured = suggested.is_some()
         );
-        let worker = missions.clone();
-        let dispatcher = tokio::spawn({
-            let stop = stop.clone();
-            async move { worker.run_pending(stop).await }
-        });
+        let data = root.clone();
+        let build_missions = missions.clone();
+        let ports = specify_ports(missions.clone(), agents.clone(), plan.harness.run.clone());
+        let (specify, builds) = tokio::task::spawn_blocking(move || {
+            // The hint reads only the durable Build ledger. A weak reference
+            // breaks ownership, and approved_revision never calls the hint.
+            let (ports, ledger) = ports;
+            let specify = specify::open(&data, ports)?;
+            let builds = Arc::new(builds::open(
+                &data,
+                build_ports(data.clone(), specify.clone(), build_missions),
+            )?);
+            ledger
+                .set(Arc::downgrade(&builds))
+                .map_err(|_| "Build ledger already set")?;
+            Ok::<_, String>((specify, builds))
+        })
+        .await
+        .map_err(|_| "Delivery startup failed")??;
+        // Recovery completes before any durable queue starts dispatching.
+        let leader = missions.clone();
+        let followup = specify.clone();
+        let worktrees = builds.clone();
+        let (s1, s2, s3) = (stop.clone(), stop.clone(), stop.clone());
+        let dispatchers = [
+            tokio::spawn(async move { leader.run_pending(s1).await }),
+            tokio::spawn(async move { followup.run_pending(s2).await }),
+            tokio::spawn(async move { worktrees.run_pending(s3).await }),
+        ];
         let preparation = tokio::spawn(prepare_completed(root, plan, missions.clone(), stop));
         Ok(Self {
             agents,
             missions,
+            specify,
+            builds,
             preparation,
-            dispatcher,
+            dispatchers,
         })
     }
 
     pub(crate) async fn shutdown(self) -> Result<(), String> {
-        let preparation = self
+        // Do not detach a sibling if any one job fails.
+        let mut result = self
             .preparation
             .await
             .map_err(|_| "Proposal worker failed".to_owned());
-        let dispatch = self
-            .dispatcher
-            .await
-            .map_err(|_| "Leader worker failed".to_owned());
-        preparation?;
-        dispatch??;
-        Ok(())
+        for worker in self.dispatchers {
+            let finished = worker.await.map_err(|_| "Service worker failed".to_owned());
+            result = result.and(finished.and_then(|r| r));
+        }
+        result
+    }
+}
+
+type Ledger = Arc<OnceLock<Weak<builds::Builds>>>;
+
+fn specify_ports(
+    missions: Missions,
+    agents: agents::Agents,
+    run: sakti_runtime_contract::RunPort,
+) -> (specify::Ports, Ledger) {
+    let ledger = Ledger::default();
+    let hint = ledger.clone();
+    let ports = specify::Ports {
+        mission: Arc::new(move |id| {
+            let service = missions.clone();
+            Box::pin(async move { service.lookup(id).await })
+        }),
+        validate_agent: Arc::new(move |selection| {
+            let service = agents.clone();
+            Box::pin(async move { service.validate(selection, true).await })
+        }),
+        run,
+        build_preparation: Arc::new(move |id| {
+            let service = hint.get().and_then(Weak::upgrade);
+            Box::pin(async move { service.ok_or("store_unavailable")?.current(id).await })
+        }),
+    };
+    (ports, ledger)
+}
+
+fn build_ports(root: PathBuf, specify: specify::Specify, missions: Missions) -> builds::Ports {
+    builds::Ports {
+        mission: Arc::new(move |id| {
+            let service = missions.clone();
+            Box::pin(async move { service.lookup(id).await })
+        }),
+        approved_spec: Arc::new(move |id, revision| {
+            let service = specify.clone();
+            Box::pin(async move { service.approved_revision(id, revision).await })
+        }),
+        project_location: Arc::new(move |id| Box::pin(project_location(root.clone(), id))),
     }
 }
 
@@ -86,7 +163,7 @@ fn migrate(root: &Path) -> Result<(), String> {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(2..=4).contains(&version) {
+        if !(2..=7).contains(&version) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version < 3 {
@@ -96,6 +173,16 @@ fn migrate(root: &Path) -> Result<(), String> {
         if version < 4 {
             tx.execute_batch(include_str!("missions/schema.sql"))?;
             tx.pragma_update(None, "user_version", 4)?;
+        }
+        for (next, sql) in [
+            (5, include_str!("../../../contracts/delivery-gate.sql")),
+            (6, include_str!("specify/schema.sql")),
+            (7, include_str!("builds/schema.sql")),
+        ] {
+            if version < next {
+                tx.execute_batch(sql)?;
+                tx.pragma_update(None, "user_version", next)?;
+            }
         }
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='mission_preparations' AND type='table')", [], |r| r.get(0))?;
         tx.execute_batch(
@@ -117,13 +204,18 @@ fn migrate(root: &Path) -> Result<(), String> {
     apply().map_err(|_| "Could not migrate Plan services".to_owned())
 }
 
-fn ports(root: PathBuf, plan: Plan, agents: agents::Agents, stop: watch::Receiver<bool>) -> Ports {
+fn ports(
+    root: PathBuf,
+    plan: Plan,
+    agents: agents::Agents,
+    runtime: Harnesses,
+    stop: watch::Receiver<bool>,
+) -> Ports {
     let snapshot = plan.clone();
     let evidence = plan.clone();
     let validate = agents.clone();
     let defaults = agents.clone();
     let location = root.clone();
-    let leader_root = root.clone();
     let leader_agents = agents.clone();
     let leader_plan = plan.clone();
     let prepare_plan = plan;
@@ -146,17 +238,17 @@ fn ports(root: PathBuf, plan: Plan, agents: agents::Agents, stop: watch::Receive
         }),
         default_agent: Arc::new(move || {
             let a = defaults.clone();
-            Box::pin(async move { default_selection(&a).await })
+            let h = runtime.clone();
+            Box::pin(async move { default_selection(&a, &h).await })
         }),
         project_location: Arc::new(move |id| {
             let r = location.clone();
             Box::pin(project_location(r, id))
         }),
         run_leader: Arc::new(move |mission, stop| {
-            let r = leader_root.clone();
             let a = leader_agents.clone();
             let p = leader_plan.clone();
-            Box::pin(run_leader(r, p, a, mission, stop))
+            Box::pin(run_leader(p, a, mission, stop))
         }),
         prepare_proposal: Arc::new(move |turn| {
             let r = root.clone();
@@ -167,11 +259,14 @@ fn ports(root: PathBuf, plan: Plan, agents: agents::Agents, stop: watch::Receive
     }
 }
 
-async fn default_selection(agents: &agents::Agents) -> Result<Option<AgentSelection>, String> {
+async fn default_selection(
+    agents: &agents::Agents,
+    runtime: &Harnesses,
+) -> Result<Option<AgentSelection>, String> {
     if let Some(selection) = agents.preferences().await?.default_selection {
         return Ok(Some(selection));
     }
-    let mut supported = agents
+    let mut supported = runtime
         .catalog()
         .await?
         .agents
@@ -219,7 +314,6 @@ async fn project_location(root: PathBuf, id: String) -> Result<PathBuf, String> 
 }
 
 async fn run_leader(
-    root: PathBuf,
     plan: Plan,
     agents: agents::Agents,
     mission: Mission,
@@ -242,11 +336,16 @@ async fn run_leader(
         serde_json::to_string(&mission).map_err(|_| "harness_failed")?,
         serde_json::to_string(&evidence).map_err(|_| "harness_failed")?
     );
-    let context = format!(
-        "missions/{}/{}",
-        mission.mission_id, mission.leader_attempt.attempt_id
-    );
-    let (text, result) = crate::plan::isolated_turn(root, context, prompt, stop).await;
+    let (text, result) = plan
+        .harness
+        .isolated_turn(
+            mission.leader_selection.clone(),
+            RunPurpose::Specify,
+            mission.leader_attempt.attempt_id.clone(),
+            prompt,
+            stop,
+        )
+        .await;
     let error_code = result.err();
     let status = match error_code {
         None => LeaderAttemptStatus::Completed,
@@ -301,13 +400,16 @@ async fn prepare_proposal(
     if prompt.len() > 128 * 1024 {
         return Err("request_too_large".into());
     }
-    let (text, result) = crate::plan::isolated_turn(
-        root,
-        format!("proposal-cwd/{}", turn.request_id),
-        prompt,
-        stop,
-    )
-    .await;
+    let (text, result) = plan
+        .harness
+        .isolated_turn(
+            crate::plan::default_vibe(),
+            RunPurpose::Proposal,
+            turn.request_id.clone(),
+            prompt,
+            stop,
+        )
+        .await;
     result.map_err(|_| "harness_failed")?;
     let input: Option<ProposalInput> =
         serde_json::from_str(text.trim()).map_err(|_| "invalid_request")?;

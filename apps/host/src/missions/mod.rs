@@ -144,6 +144,12 @@ impl Missions {
     {
         self.db(TransactionBehavior::Immediate, f).await
     }
+    pub(crate) async fn lookup(&self, id: String) -> Result<Mission, String> {
+        self.read(move |c| store::mission(c, &id))
+            .await
+            .map_err(|e| e.code().to_owned())
+    }
+
     /// Suggest a selection for display only; approval never substitutes this for the body.
     pub(crate) async fn suggested_leader(&self) -> Result<Option<AgentSelection>, String> {
         (self.ports.default_agent)()
@@ -420,7 +426,16 @@ impl Missions {
                     return Ok((false, store::mission(c, &key)?));
                 }
                 let m = store::mission(c, &id)?;
-                if m.leader_attempt.attempt_id != req.expected_attempt_id
+                // The same IMMEDIATE transaction as enqueue closes both
+                // races: Specify's reciprocal idle check and Build authorization.
+                if m.phase != sakti_protocol::MissionPhase::Specify
+                    || c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM specify_turns
+                         WHERE mission_id=? AND state IN ('queued','running'))",
+                        [&id],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                    || m.leader_attempt.attempt_id != req.expected_attempt_id
                     || !matches!(
                         m.leader_attempt.status,
                         LeaderAttemptStatus::Failed | LeaderAttemptStatus::Interrupted

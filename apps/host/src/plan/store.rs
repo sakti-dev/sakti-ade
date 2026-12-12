@@ -472,6 +472,7 @@ mod tests {
     impl Drop for Database {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir_all(self.0.with_extension("runtime"));
         }
     }
 
@@ -558,9 +559,15 @@ mod tests {
         assert_eq!(turn.error_code, after.error_code);
         assert_eq!(turn.project_scope, after.project_scope);
         let (queue, _commands) = tokio::sync::mpsc::channel(1);
+        let harness = super::super::vibe::Harness::new(
+            db.0.with_extension("runtime"),
+            std::sync::Arc::new(|_, _, _| panic!("lookup must not invoke a runtime")),
+        )
+        .expect("test harness");
         let plan = super::super::Plan {
             store: reopened,
             queue,
+            harness,
         };
         assert_eq!(plan.exploration(id.clone()).await, Ok(Some(after)));
         assert_eq!(plan.exploration(Uuid::new_v4().to_string()).await, Ok(None));

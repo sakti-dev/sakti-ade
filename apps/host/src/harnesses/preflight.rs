@@ -6,6 +6,20 @@ use sakti_runtime_contract::RunErrorCode as E;
 use std::path::Path;
 
 impl Harnesses {
+    // Bootstrap only the legacy default. Reads never spawn a process, install
+    // an agent or promote an executable based merely on PATH availability.
+    pub(crate) async fn preflight_default(&self) -> Result<(), String> {
+        let rec = super::registry::get("mistral-vibe").ok_or("invalid_configuration")?;
+        let dir = self.0.root.join("harnesses/mistral-vibe");
+        if std::env::var_os("SAKTI_VIBE_ACP_BIN").is_some()
+            || dir.join("active.json").is_file()
+            || dir.join(&rec.version).join(".venv/bin/vibe-acp").is_file()
+        {
+            self.probe(rec).await?;
+        }
+        Ok(())
+    }
+
     fn record(&self, r: &Record, path: &Path, descriptor: AgentDescriptor) -> Result<(), String> {
         let fingerprint = Observation::fingerprint(path).ok_or("store_unavailable")?;
         let p = self
@@ -34,7 +48,14 @@ impl Harnesses {
             let mut status = S::Unavailable;
             let mut negotiated = None;
             let mut restricted = None;
-            for path in launch::candidates(&h.0.root, r).into_iter().take(5) {
+            let candidates = launch::candidates(&h.0.root, r);
+            if candidates.is_empty() {
+                let p = h.0.root.join("harnesses").join(r.key()).join("probe.json");
+                if p.exists() {
+                    std::fs::remove_file(p).map_err(|_| "store_unavailable")?;
+                }
+            }
+            for path in candidates.into_iter().take(5) {
                 let result = session::exchange(
                     &h.0.root,
                     &cwd,
@@ -64,7 +85,8 @@ impl Harnesses {
                             E::Cancelled => return Err("store_unavailable".into()),
                             _ => S::Incompatible,
                         };
-                        negotiated = matches!(status, S::PolicyUnsupported).then_some(1);
+                        negotiated =
+                            matches!(status, S::PolicyUnsupported | S::AuthRequired).then_some(1);
                         if matches!(status, S::PolicyUnsupported | S::AuthRequired) {
                             let d = AgentDescriptor {
                                 agent_id: r.key().into(),

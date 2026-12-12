@@ -328,7 +328,7 @@ pub(super) async fn exchange(
     if *stop.borrow() || *shutdown.borrow() {
         return Err(pre(E::Cancelled));
     }
-    let mut command = launch::command(root, cwd, rec, path).map_err(pre)?;
+    let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
     let pi_guard = providers::pi::guard(&mut command, root, cwd, rec, path).map_err(pre)?;
     let mut tree = Tree::spawn(command).map_err(pre)?;
     let mut rpc = Rpc::new(
@@ -343,16 +343,22 @@ pub(super) async fn exchange(
             if version != Some(rec.version.as_str()) {
                 return Err(E::Protocol);
             }
-            if pi_guard.is_none() && !providers::enforces_no_tools(rec.key(), version, path) {
-                // Vibe v3.2.1 has a credential-free ACP _auth/status extension.
-                // Do not open a Pi session just to discover auth: that can load hooks.
-                if rec.key() == "mistral-vibe"
-                    && let Ok(v) = rpc.call("_auth/status", json!({})).await
-                    && v["authenticated"].as_bool() == Some(false)
-                {
-                    return Err(E::AuthRequired);
-                }
+            let name = init["agentInfo"]["name"].as_str();
+            if pi_guard.is_none()
+                && !providers::enforces_no_tools(profile, rec.key(), name, version, path)
+            {
                 return Err(E::PolicyUnsupported);
+            }
+            if profile == providers::Profile::RestrictedVibe {
+                let auth = rpc.call("_auth/status", json!({})).await?;
+                if !auth["configError"].is_null() {
+                    return Err(E::PolicyUnsupported);
+                }
+                match auth["authenticated"].as_bool() {
+                    Some(true) => {}
+                    Some(false) => return Err(E::AuthRequired),
+                    None => return Err(E::Protocol),
+                }
             }
             let new = rpc
                 .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))

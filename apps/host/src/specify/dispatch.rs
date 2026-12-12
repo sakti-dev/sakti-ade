@@ -304,6 +304,9 @@ impl Specify {
         }
         let end = override_end.unwrap_or(match result.ok_or(STORE)? {
             Ok(_) => End::Success,
+            // Global adapter shutdown and the Host signal race. Either
+            // ordering must leave an interrupted (not provider-failed) turn.
+            Err(e) if e.code == E::Cancelled && *host.borrow() => End::HostStop,
             Err(e) => End::Fail(e.code, e.dispatch),
         });
         Ok((end, output))

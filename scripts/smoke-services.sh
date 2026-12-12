@@ -42,7 +42,12 @@ wait_body() {
 }
 start
 request 200 /v1/agent-profiles; jq -e '.profiles==[]' "$scratch/body" >/dev/null
-request 200 /v1/agents; jq -e 'any(.agents[]; .agent_id=="mistral-vibe" and .availability=="available")' "$scratch/body" >/dev/null
+request 200 /v1/agents
+jq -e 'any(.agents[]; .agent_id=="mistral-vibe" and .availability=="available")' "$scratch/body" >/dev/null || {
+  printf '%s\n' 'Expected configured mistral-vibe to be available. Actual catalog:' >&2
+  cat "$scratch/body" >&2
+  exit 1
+}
 selection='{"configuration":{"agent_id":"mistral-vibe","model":null,"options":{}},"profile_id":null}'
 choice="{\"request_id\":\"10000000-0000-4000-8000-000000000001\",\"selection\":$selection}"
 post 200 /v1/agent-preferences/selections "$choice"

@@ -120,7 +120,8 @@ def project_turn():
 
 cwd = pathlib.Path.cwd()
 home = pathlib.Path(os.environ["VIBE_HOME"])
-assert cwd.name == "plan-cwd" and home == cwd.parent / "vibe-home"
+assert cwd.name in ("plan-cwd", "probe-cwd") or "proposal-cwd" in cwd.parts
+assert home == pathlib.Path(os.environ["SAKTI_HOST_DATA_DIR"]).resolve() / "vibe-home"
 config = tomllib.loads((home / "config.toml").read_text())
 assert config["enabled_tools"] == ["re:^$"]
 assert config["disabled_tools"] == ["*"]
@@ -129,16 +130,42 @@ assert json.loads(os.environ["VIBE_ENABLED_TOOLS"]) == ["re:^$"]
 
 i, init = request("initialize")
 assert init["protocolVersion"] == 1
-emit(id=i, result={"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []})
+emit(id=i, result={"protocolVersion": 1, "agentCapabilities": {}, "authMethods": [],
+                   "agentInfo": {"name": "@mistralai/mistral-vibe", "version": "3.2.1"}})
+i, _ = request("_auth/status")
+emit(id=i, result={"authenticated": True, "configError": None})
 i, new = request("session/new")
 assert new == {"cwd": str(cwd), "mcpServers": []}
 emit(id=i, result={"sessionId": "fixture-session"})
 
+if cwd.name == "probe-cwd":
+    sys.exit(0)
 i, prompt = request("session/prompt")
 assert prompt["sessionId"] == "fixture-session"
 blocks = prompt["prompt"]
 assert blocks[-1]["type"] == "text"
-text = blocks[-1]["text"]
+assert len(blocks) == 3
+assert blocks[-1]["text"].startswith("Current user message (JSON string): ")
+text = json.loads(blocks[-1]["text"].split(": ", 1)[1])
+if "proposal-cwd" in cwd.parts:
+    chunk("null")
+    emit(id=i, result={"stopReason": "end_turn"})
+    sys.exit(0)
+# Decode the shared RunPort envelope before running the original scope assertions.
+assert blocks[1]["text"].startswith("Completed Host exchanges (JSON): ")
+pairs = json.loads(blocks[1]["text"].split(": ", 1)[1])
+instructions = blocks[0]["text"]
+blocks = []
+if pairs:
+    history = [{"role": role, "text": pair[role]} for pair in pairs for role in ("user", "assistant")]
+    blocks.append({"type": "text", "text": "Prior conversation (JSON):\n" + json.dumps(history)})
+for line in instructions.splitlines():
+    if line.startswith(("Project inventory (JSON):", "Repository evidence (JSON):", "Selected Projects (JSON):")):
+        label, value = line.split(": ", 1)
+        blocks.append({"type": "text", "text": label + ":\n" + value})
+    else:
+        assert not any(word in line for word in ("DIRTY-WORKTREE", "UNTRACKED-CONTENT", "private old partial"))
+blocks.append({"type": "text", "text": text})
 if text == "  Remember Cedar.  ":
     assert len(blocks) == 1
     emit(id="permission-1", method="session/request_permission", params={"sessionId": "fixture-session"})
