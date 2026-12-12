@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone)]
-pub(super) struct Store(pub Arc<PathBuf>);
+pub(crate) struct Store(pub Arc<PathBuf>);
 
 impl Store {
     pub async fn db<T, F>(&self, f: F) -> Result<T>
@@ -31,14 +31,14 @@ impl Store {
     }
 }
 
-pub(super) fn uuid(s: &str) -> Option<String> {
+pub(crate) fn uuid(s: &str) -> Option<String> {
     let id = Uuid::try_parse(s).ok()?;
     (s.len() == 36 && id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122)
         .then(|| id.to_string())
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Member {
+pub(crate) struct Member {
     pub id: String,
     pub base_branch: String,
     pub base_commit: String,
@@ -49,7 +49,7 @@ pub(super) struct Member {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Ledger {
+pub(crate) struct Ledger {
     pub mission: String,
     pub build: String,
     pub revision: u32,
@@ -58,7 +58,7 @@ pub(super) struct Ledger {
 }
 
 // Check the complete gate and exact membership inside the caller's snapshot.
-pub(super) fn ledger(c: &Connection, build: &str) -> Result<Option<Ledger>> {
+pub(crate) fn ledger(c: &Connection, build: &str) -> Result<Option<Ledger>> {
     let row = c.query_row(
         "SELECT b.mission_id,b.revision,b.specification FROM build_authorizations b
          JOIN mission_delivery_gate d USING(mission_id,build_id)
@@ -116,21 +116,26 @@ pub(super) fn ledger(c: &Connection, build: &str) -> Result<Option<Ledger>> {
     }))
 }
 
-pub(super) struct Intent {
+pub(crate) struct Intent {
     pub ledger: Ledger,
     pub operation: String,
 }
 
-pub(super) fn begin(db: &mut Connection) -> Result<Option<Intent>> {
+pub(crate) fn begin(db: &mut Connection) -> Result<Option<Intent>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let build: Option<String> = tx.query_row(
+    let candidates = tx.prepare(
         "SELECT b.build_id FROM build_authorizations b JOIN mission_approvals a USING(mission_id)
          LEFT JOIN slice_generations g USING(build_id)
-         WHERE b.state='ready' AND g.build_id IS NULL ORDER BY a.sequence LIMIT 1",
-        [],
-        |r| r.get(0),
-    ).optional()?;
-    let Some(build) = build else { return Ok(None) };
+         WHERE b.state='ready' AND g.build_id IS NULL ORDER BY a.sequence",
+    )?.query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>>>()?;
+    let mut next = None;
+    for id in candidates {
+        if enabled(&tx, &id)? {
+            next = Some(id);
+            break;
+        }
+    }
+    let Some(build) = next else { return Ok(None) };
     let ledger = ledger(&tx, &build)?.ok_or(Error::InvalidQuery)?;
     let operation = Uuid::new_v4().to_string();
     tx.execute(
@@ -141,9 +146,9 @@ pub(super) fn begin(db: &mut Connection) -> Result<Option<Intent>> {
     Ok(Some(Intent { ledger, operation }))
 }
 
-pub(super) type Submission = std::result::Result<String, &'static str>;
+pub(crate) type Submission = std::result::Result<String, &'static str>;
 
-pub(super) fn finish(db: &mut Connection, intent: &Intent, result: &Submission) -> Result<()> {
+pub(crate) fn finish(db: &mut Connection, intent: &Intent, result: &Submission) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (state, error, graph) = match result {
         Ok(json) if ledger(&tx, &intent.ledger.build)?.as_ref() == Some(&intent.ledger) => {
@@ -165,7 +170,7 @@ pub(super) fn finish(db: &mut Connection, intent: &Intent, result: &Submission) 
 }
 
 #[derive(Serialize)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub build_id: String,
     pub graph_state: String,
     pub error_code: Option<String>,
@@ -173,15 +178,15 @@ pub(super) struct Snapshot {
 }
 
 #[derive(Serialize)]
-pub(super) struct Published {
+pub(crate) struct Published {
     #[serde(flatten)]
-    pub declaration: Declaration,
+    pub(super) declaration: Declaration,
     pub state: String,
     pub attempt: Option<Attempt>,
 }
 
 #[derive(Serialize, Clone, PartialEq, Eq)]
-pub(super) struct Attempt {
+pub(crate) struct Attempt {
     pub attempt_id: String,
     pub base_commit: String,
     pub branch: String,
@@ -192,13 +197,13 @@ pub(super) struct Attempt {
     pub directory_id: Option<String>,
 }
 
-pub(super) enum Lookup {
+pub(crate) enum Lookup {
     MissingMission,
     MissingBuild,
     Found(Snapshot),
 }
 
-pub(super) fn lookup(c: &Connection, mid: &str) -> Result<Lookup> {
+pub(crate) fn lookup(c: &Connection, mid: &str) -> Result<Lookup> {
     let row = c
         .query_row(
             "SELECT b.build_id,coalesce(g.state,'pending'),g.error_code,g.graph
@@ -249,7 +254,13 @@ pub(super) fn lookup(c: &Connection, mid: &str) -> Result<Lookup> {
     }
     let mut slices = Vec::new();
     if let Some(raw) = graph {
-        let graph: Graph = serde_json::from_str(&raw).map_err(|_| Error::InvalidQuery)?;
+        let graph = if installed(c)? {
+            let mut original = super::graph::parse(&raw, |_| true).ok_or(Error::InvalidQuery)?;
+            extend(c, &build_id, &mut original)?;
+            original
+        } else {
+            serde_json::from_str::<Graph>(&raw).map_err(|_| Error::InvalidQuery)?
+        };
         for declaration in graph.slices {
             let (state, attempt) = match attempts.remove(&declaration.id) {
                 Some((pid, state, a)) if pid == declaration.project_id => (state, Some(a)),
@@ -272,4 +283,103 @@ pub(super) fn lookup(c: &Connection, mid: &str) -> Result<Lookup> {
         error_code,
         slices,
     }))
+}
+
+// v8/v9 and the existing scheduling tests intentionally have no lifecycle tables.
+pub(crate) fn installed(c: &Connection) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_state')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+pub(crate) fn enabled(c: &Connection, build: &str) -> Result<bool> {
+    if !installed(c)? {
+        return Ok(true);
+    }
+    c.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM lifecycle_state WHERE build_id=?
+         AND (phase!='build' OR resume_required=1))",
+        [build],
+        |r| r.get(0),
+    )
+}
+
+fn extend(c: &Connection, build: &str, graph: &mut Graph) -> Result<()> {
+    use sakti_scheduler::{Mission, SliceState, schedule};
+    let last = c
+        .query_row(
+            "SELECT round FROM lifecycle_state WHERE build_id=?",
+            [build],
+            |r| r.get::<_, u32>(0),
+        )
+        .optional()?
+        .unwrap_or(1);
+    let mut q =
+        c.prepare("SELECT round,graph_json FROM lifecycle_rework WHERE build_id=? ORDER BY round")?;
+    let mut rows = q.query([build])?;
+    let mut round = 1u32;
+    while let Some(row) = rows.next()? {
+        round = round.checked_add(1).ok_or(Error::InvalidQuery)?;
+        let raw: String = row.get(1)?;
+        let supplemental: Vec<Declaration> =
+            serde_json::from_str(&raw).map_err(|_| Error::InvalidQuery)?;
+        if row.get::<_, u32>(0)? != round
+            || round > last
+            || !(1..=64).contains(&supplemental.len())
+            || serde_json::to_value(&supplemental).ok()
+                != serde_json::from_str::<serde_json::Value>(&raw).ok()
+        {
+            return Err(Error::InvalidQuery);
+        }
+        graph.slices.extend(supplemental);
+        // Validate each prefix: a dependency on a future round is invalid.
+        let mission = Mission {
+            id: build.to_owned(),
+            slices: graph
+                .slices
+                .iter()
+                .map(|s| s.scheduled(SliceState::Pending))
+                .collect(),
+        };
+        schedule(&[mission], 0, None).map_err(|_| Error::InvalidQuery)?;
+    }
+    if last != round {
+        return Err(Error::InvalidQuery);
+    }
+    for s in &graph.slices {
+        if !(1..=64).contains(&s.id.len())
+            || !s
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || s.depends_on.len() > 32
+            || s.title.trim().is_empty()
+            || s.title.len() > 128
+            || s.objective.trim().is_empty()
+            || s.objective.len() > 2048
+            || !c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM build_members WHERE build_id=? AND project_id=?)",
+                params![build, s.project_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::InvalidQuery);
+        }
+    }
+    Ok(())
+}
+
+impl Published {
+    #[allow(dead_code, reason = "Used by the Worker service")]
+    pub(crate) fn slice(&self) -> crate::lifecycle_contract::SliceDeclaration {
+        crate::lifecycle_contract::SliceDeclaration {
+            id: self.declaration.id.clone(),
+            project_id: self.declaration.project_id.clone(),
+            title: self.declaration.title.clone(),
+            objective: self.declaration.objective.clone(),
+            depends_on: self.declaration.depends_on.clone(),
+        }
+    }
 }

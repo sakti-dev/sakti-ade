@@ -1,0 +1,74 @@
+{
+  "build": {
+    "mission_id": "2c139491-cf7e-495f-8000-000000000001",
+    "build_id": "2c139491-cf7e-495f-8000-000000000002",
+    "spec_revision": 1
+  },
+  "completed": {
+    "key": {
+      "build_id": "2c139491-cf7e-495f-8000-000000000002",
+      "slice_id": "api",
+      "attempt_id": "2c139491-cf7e-495f-8000-000000000003",
+      "project_id": "2c139491-cf7e-495f-8000-000000000004"
+    },
+    "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "result_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "integrated": {
+    "key": {
+      "build_id": "2c139491-cf7e-495f-8000-000000000002",
+      "slice_id": "api",
+      "attempt_id": "2c139491-cf7e-495f-8000-000000000003",
+      "project_id": "2c139491-cf7e-495f-8000-000000000004"
+    },
+    "previous_mission_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "mission_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "passed_review": {
+    "build": {
+      "mission_id": "2c139491-cf7e-495f-8000-000000000001",
+      "build_id": "2c139491-cf7e-495f-8000-000000000002",
+      "spec_revision": 1
+    },
+    "review_id": "2c139491-cf7e-495f-8000-000000000006",
+    "round": 1,
+    "projects": [
+      {
+        "project_id": "2c139491-cf7e-495f-8000-000000000004",
+        "mission_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "target_branch": "main",
+        "target_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "merged_commit": null
+      },
+      {
+        "project_id": "2c139491-cf7e-495f-8000-000000000005",
+        "mission_commit": "cccccccccccccccccccccccccccccccccccccccc",
+        "target_branch": "main",
+        "target_commit": "dddddddddddddddddddddddddddddddddddddddd",
+        "merged_commit": null
+      }
+    ]
+  },
+  "pass": {"verdict": "passed", "summary": "Both projects satisfy the agreed API contract."},
+  "fail": {
+    "verdict": "findings",
+    "findings": [
+      {
+        "project_id": "2c139491-cf7e-495f-8000-000000000004",
+        "summary": "Empty responses violate the agreed API contract.",
+        "evidence": "The empty-list acceptance case fails."
+      }
+    ]
+  },
+  "rework": [
+    {
+      "id": "api-empty-response-fix",
+      "project_id": "2c139491-cf7e-495f-8000-000000000004",
+      "title": "Fix empty API responses",
+      "objective": "Return the contract's empty-list envelope.",
+      "depends_on": ["api"]
+    }
+  ],
+  "moved_unmerged_target": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "merged_api_result": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}

@@ -324,27 +324,125 @@ pub(super) async fn exchange(
     stop: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Ready, RunFailure> {
+    exchange_inner(root, cwd, rec, path, input, stop, shutdown, None).await
+}
+
+#[allow(
+    dead_code,
+    reason = "Worker signals are consumed outside the read-only adapter"
+)]
+pub(crate) enum WorkerSignal {
+    Launched(u32, tokio::sync::oneshot::Sender<()>),
+    Dispatch(tokio::sync::oneshot::Sender<()>),
+    Text(String),
+    ReapFailed,
+}
+
+// Vibe 3.2.1: vibe/core/agents/models.py ApprovalPolicyName and
+// vibe/acp/agent.py set_config_option. An executable name is not mode evidence.
+async fn full_access(rpc: &mut Rpc, session: &str) -> Result<(), E> {
+    let result = rpc
+        .call(
+            "session/set_config_option",
+            json!({"sessionId":session,"configId":"mode","value":"auto-approve"}),
+        )
+        .await
+        .map_err(|_| E::PolicyUnsupported)?;
+    let opts = options(&result["configOptions"])?;
+    let mut modes = opts.into_iter().filter(|opt| opt["id"] == "mode");
+    let mode = modes.next().ok_or(E::PolicyUnsupported)?;
+    if modes.next().is_some()
+        || mode["type"] != "select"
+        || mode["category"] != "mode"
+        || mode["currentValue"] != "auto-approve"
+        || !values(mode)?.iter().any(|v| v == "auto-approve")
+    {
+        return Err(E::PolicyUnsupported);
+    }
+    rpc.options = Some(result["configOptions"].clone());
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserve the existing read-only adapter signature"
+)]
+pub(super) async fn exchange_inner(
+    root: &Path,
+    cwd: &Path,
+    rec: &Record,
+    path: &Path,
+    input: Option<&Input<'_>>,
+    stop: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
+    worker: Option<&mpsc::Sender<WorkerSignal>>,
+) -> Result<Ready, RunFailure> {
     let pre = |e| fail(e, false);
     if *stop.borrow() || *shutdown.borrow() {
         return Err(pre(E::Cancelled));
     }
     let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
     let pi_guard = providers::pi::guard(&mut command, root, cwd, rec, path).map_err(pre)?;
+    if worker.is_some() {
+        if profile != providers::Profile::RestrictedVibe {
+            return Err(pre(E::PolicyUnsupported));
+        }
+        // Keep the restrictive home and its config untouched. Only this fresh Worker
+        // home and this single command lose the read-only tool filters.
+        let home = root
+            .join("harnesses/worker-homes")
+            .join(uuid::Uuid::new_v4().to_string());
+        super::disk::directory(&home).map_err(|_| pre(E::Unavailable))?;
+        command
+            .env("VIBE_HOME", home)
+            .env_remove("VIBE_DISABLED_TOOLS")
+            .env_remove("VIBE_ENABLED_TOOLS");
+        #[cfg(target_os = "linux")]
+        {
+            let parent = std::process::id();
+            // SAFETY: only async-signal-safe Linux syscalls between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+                        || libc::getppid() as u32 != parent
+                    {
+                        return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
     let mut tree = Tree::spawn(command).map_err(pre)?;
     let mut rpc = Rpc::new(
         tree.child.stdin.take().expect("piped stdin"),
         tree.child.stdout.take().expect("piped stdout"),
     );
+    let launch_id = tree.child.id();
     let sent = AtomicBool::new(false);
     let task = async {
         let (session, d) = timeout(Duration::from_secs(15), async {
+            if let Some(tx) = worker {
+                let (ack, accepted) = tokio::sync::oneshot::channel();
+                tx.send(WorkerSignal::Launched(launch_id.ok_or(E::Protocol)?, ack))
+                    .await
+                    .map_err(|_| E::Cancelled)?;
+                accepted.await.map_err(|_| E::Cancelled)?;
+            }
             let init = rpc.initialize().await?;
             let version = init["agentInfo"]["version"].as_str();
             if version != Some(rec.version.as_str()) {
                 return Err(E::Protocol);
             }
             let name = init["agentInfo"]["name"].as_str();
-            if pi_guard.is_none()
+            if worker.is_some() {
+                if rec.key() != "mistral-vibe"
+                    || name != Some("@mistralai/mistral-vibe")
+                    || version != Some("3.2.1")
+                {
+                    return Err(E::PolicyUnsupported);
+                }
+            } else if pi_guard.is_none()
                 && !providers::enforces_no_tools(profile, rec.key(), name, version, path)
             {
                 return Err(E::PolicyUnsupported);
@@ -369,9 +467,24 @@ pub(super) async fn exchange(
             if pi_guard.as_ref().is_some_and(|g| !g.used()) {
                 return Err(E::PolicyUnsupported);
             }
+            if worker.is_some() {
+                full_access(&mut rpc, &id).await?;
+            }
             let d = descriptor(rec, &new, &new["configOptions"])?;
             if let Some(i) = input {
                 apply(&mut rpc, &new, &id, i.config, &d).await?;
+                if worker.is_some()
+                    && !rpc
+                        .options
+                        .as_ref()
+                        .and_then(Value::as_array)
+                        .is_some_and(|opts| {
+                            opts.iter()
+                                .any(|o| o["id"] == "mode" && o["currentValue"] == "auto-approve")
+                        })
+                {
+                    return Err(E::PolicyUnsupported);
+                }
             }
             Ok::<_, E>((id, d))
         })
@@ -383,6 +496,13 @@ pub(super) async fn exchange(
                 completion: None,
             });
         };
+        if let Some(tx) = worker {
+            let (ack, accepted) = tokio::sync::oneshot::channel();
+            tx.send(WorkerSignal::Dispatch(ack))
+                .await
+                .map_err(|_| E::Cancelled)?;
+            accepted.await.map_err(|_| E::Cancelled)?;
+        }
         // Set BEFORE the first prompt byte can reach the process.
         sent.store(true, Ordering::Release);
         let id = rpc
@@ -404,7 +524,11 @@ pub(super) async fn exchange(
                         return Err(E::ReplyTooLarge);
                     }
                     nonblank |= !t.trim().is_empty();
-                    if !t.is_empty() {
+                    if let Some(tx) = worker {
+                        tx.send(WorkerSignal::Text(t))
+                            .await
+                            .map_err(|_| E::Protocol)?;
+                    } else if !t.is_empty() {
                         input
                             .tx
                             .send(RunEvent::TextDelta(t))
@@ -435,6 +559,16 @@ pub(super) async fn exchange(
     }
     drop(rpc);
     let was_sent = sent.load(Ordering::Acquire);
-    tree.reap().await.map_err(|e| fail(e, was_sent))?;
+    if let Some(tx) = worker {
+        if !matches!(
+            timeout(Duration::from_secs(5), tree.reap()).await,
+            Ok(Ok(()))
+        ) {
+            let _ = tx.send(WorkerSignal::ReapFailed).await;
+            return Err(fail(E::Protocol, was_sent));
+        }
+    } else {
+        tree.reap().await.map_err(|e| fail(e, was_sent))?;
+    }
     result.map_err(|e| fail(e, was_sent))
 }

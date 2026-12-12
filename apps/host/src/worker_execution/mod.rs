@@ -1,0 +1,222 @@
+//! One service per locked Host data root. No migrations, Git integration or phase writes.
+mod http;
+mod runtime;
+mod store;
+
+use crate::{
+    builds::git,
+    lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration},
+    work_slices::store as slices,
+};
+pub(crate) use http::router;
+pub(crate) use runtime::managed_port;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use sakti_protocol::{AgentSelection, SpecificationRevision};
+use sakti_runtime_contract::RunFailure;
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
+use tokio::{
+    sync::{Mutex, mpsc, oneshot, watch},
+    task::JoinSet,
+};
+
+pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+
+#[derive(Clone)]
+pub(crate) struct WorkerRun {
+    pub build: BuildKey,
+    pub attempt: AttemptKey,
+    pub selection: AgentSelection,
+    pub data_root: PathBuf,
+    pub cwd: PathBuf,
+    pub permission_mode: PermissionMode,
+    pub operation_id: String,
+    pub slice: SliceDeclaration,
+    pub specification: SpecificationRevision,
+    pub checkpoint: Option<String>,
+    pub answer: Option<Answer>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Answer {
+    pub permission_id: String,
+    pub allow: bool,
+}
+
+/// A process-backed adapter must await both launch and dispatch acknowledgements.
+/// A Parked token proves safe continuation *before* any requested action, never
+/// successful execution. Returning transfers a reaped tree or explicit ReapFailed.
+#[allow(
+    dead_code,
+    reason = "Permission and checkpoint events are capability-dependent"
+)]
+#[derive(Debug)]
+pub(crate) enum WorkerEvent {
+    Launched(u32, oneshot::Sender<()>),
+    Dispatch(oneshot::Sender<()>),
+    Text(String),
+    Permission {
+        permission_id: String,
+        summary: String,
+    },
+    Parked(String),
+    ReapFailed,
+}
+
+pub(crate) type WorkerPort = Arc<
+    dyn Fn(
+            WorkerRun,
+            mpsc::Sender<WorkerEvent>,
+            watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RunFailure>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub(crate) struct Service {
+    db: slices::Store,
+    port: WorkerPort,
+    pump: Arc<Mutex<()>>,
+}
+
+pub(crate) fn open(root: PathBuf, port: WorkerPort) -> Result<Service, String> {
+    if !root.is_absolute() || root.canonicalize().ok().as_ref() != Some(&root) {
+        return Err("invalid_configuration".into());
+    }
+    let recover = || -> rusqlite::Result<()> {
+        let mut c = Connection::open_with_flags(
+            root.join("host.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        c.busy_timeout(Duration::from_secs(2))?;
+        c.pragma_update(None, "foreign_keys", true)?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        store::recover(&tx)?;
+        tx.commit()
+    };
+    recover().map_err(|_| "store_unavailable")?;
+    Ok(Service {
+        db: slices::Store(Arc::new(root)),
+        port,
+        pump: Arc::default(),
+    })
+}
+
+fn stopping(stop: &git::Stop) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
+}
+
+impl Service {
+    async fn write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> rusqlite::Result<T> {
+        self.db
+            .db(move |c| {
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let value = f(&tx)?;
+                tx.commit()?;
+                Ok(value)
+            })
+            .await
+    }
+
+    pub(crate) async fn resume(&self, mission_id: &str, request_id: &str) -> Result<(), String> {
+        let mid = slices::uuid(mission_id).ok_or("invalid_request")?;
+        let request = slices::uuid(request_id).ok_or("invalid_request")?;
+        match self.write(move |c| store::resume(c, &mid, &request)).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("mission_not_found".into()),
+            Err(_) => Err("store_unavailable".into()),
+        }
+    }
+
+    pub(crate) async fn run_pending(&self, stop: git::Stop) -> Result<(), String> {
+        let _owner = self.pump.try_lock().map_err(|_| "worker_in_progress")?;
+        let mut active = JoinSet::new();
+        let (local, stopped) = watch::channel(false);
+        let mut failed = false;
+        while !failed && !stopping(&stop) {
+            if active.len() < 2 {
+                let latched = stop.clone();
+                match self
+                    .write(move |c| {
+                        if stopping(&latched) {
+                            return Ok(None);
+                        }
+                        store::claim(c)
+                    })
+                    .await
+                {
+                    Ok(Some(mut job)) => {
+                        job.run.data_root = self.db.0.as_ref().clone();
+                        let service = self.clone();
+                        let cancel = stopped.clone();
+                        let host = stop.clone();
+                        active.spawn(async move { service.execute(job, host, cancel).await });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                () = git::stopped(stop.clone()) => break,
+                result = active.join_next(), if !active.is_empty() => {
+                    failed = !matches!(result,Some(Ok(Ok(()))));
+                }
+                () = tokio::time::sleep(Duration::from_millis(120)) => {}
+            }
+        }
+        local.send_replace(true);
+        while let Some(result) = active.join_next().await {
+            failed |= !matches!(result, Ok(Ok(())));
+        }
+        if failed {
+            Err("store_unavailable".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn execute(
+        &self,
+        job: store::Job,
+        host: git::Stop,
+        cancel: git::Stop,
+    ) -> rusqlite::Result<()> {
+        let mut exit = store::Exit::default();
+        if let Err(code) = runtime::check(&job, false, &host).await {
+            exit.error = Some(code);
+        } else if !stopping(&host) && !stopping(&cancel) {
+            let saved = job.clone();
+            if self.write(move |c| store::begin(c, &saved)).await? {
+                if !stopping(&host) && !stopping(&cancel) {
+                    self.drive(&job, &host, &cancel, &mut exit).await;
+                    if exit.error.is_none()
+                        && exit.parked.is_none()
+                        && !exit.reap_failed
+                        && !stopping(&host)
+                        && !stopping(&cancel)
+                    {
+                        match runtime::check(&job, true, &host).await {
+                            Ok(oid) => exit.result = Some(oid),
+                            Err(code) => exit.error = Some(code),
+                        }
+                    }
+                }
+            } else {
+                exit.error = Some("stale_state");
+            }
+        }
+        self.write(move |c| {
+            exit.interrupted = stopping(&host) || stopping(&cancel);
+            store::finish(c, &job, &exit)
+        })
+        .await
+    }
+}

@@ -1,0 +1,641 @@
+//! All state changes run inside BEGIN IMMEDIATE. No guard spans Git or a provider call.
+use super::{Answer, WorkerRun};
+use crate::{
+    builds::git,
+    lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration},
+    work_slices::{
+        claims,
+        store::{self as slices, Ledger, Lookup},
+    },
+};
+use rusqlite::{Connection, Error, OptionalExtension, Result, params};
+use sakti_protocol::{AgentSelection, ProposalProject, SpecificationRevision};
+use serde::de::DeserializeOwned;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub(super) fn parse<T: DeserializeOwned>(raw: String) -> Result<T> {
+    serde_json::from_str(&raw).map_err(|_| Error::InvalidQuery)
+}
+
+pub(super) fn mode_name(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::AskForApproval => "ask_for_approval",
+        PermissionMode::AcceptEdits => "accept_edits",
+        PermissionMode::FullAccess => "full_access",
+    }
+}
+
+pub(super) fn mode(c: &Connection, build: &str) -> Result<String> {
+    c.query_row(
+        "SELECT coalesce((SELECT mode FROM worker_modes WHERE build_id=?),'full_access')",
+        [build],
+        |r| r.get(0),
+    )
+}
+
+pub(super) fn mission(c: &Connection, mid: &str) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE mission_id=?)",
+        [mid],
+        |r| r.get(0),
+    )
+}
+
+// Ready Build, exact approved content and current Project registrations. Re-run inside
+// dispatch and completion transactions; never trust the folder path from a prompt.
+pub(super) fn authorized(c: &Connection, mid: &str) -> Result<Option<Ledger>> {
+    let Some(build) = c
+        .query_row(
+            "SELECT build_id FROM build_authorizations WHERE mission_id=?",
+            [mid],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(ledger) = slices::ledger(c, &build)? else {
+        return Ok(None);
+    };
+    let spec: SpecificationRevision = parse(ledger.specification.clone())?;
+    let approved = c
+        .query_row(
+            "SELECT origin,source_turn_id,content FROM specify_revisions JOIN specify_approvals
+         USING(mission_id,revision) WHERE mission_id=? AND revision=?",
+            params![mid, ledger.revision],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((origin, source, content)) = approved else {
+        return Ok(None);
+    };
+    if spec.mission_id != mid
+        || spec.revision != ledger.revision
+        || serde_json::to_value(spec.origin).ok() != Some(serde_json::Value::String(origin))
+        || spec.source_turn_id != source
+        || spec.content != parse::<sakti_protocol::SpecificationContent>(content)?
+    {
+        return Ok(None);
+    }
+    for member in &ledger.members {
+        let Some((project, root, common)) = c
+            .query_row(
+                "SELECT m.project_json,p.root_path,p.common_dir FROM mission_members m
+             JOIN projects p USING(project_id) WHERE m.mission_id=? AND m.project_id=?",
+                params![mid, member.id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let project: ProposalProject = parse(project)?;
+        let location: git::Location = parse(member.location.clone())?;
+        if project.project_id != member.id
+            || project.base_branch != member.base_branch
+            || location.root != Path::new(&root)
+            || location.common != Path::new(&common)
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(ledger))
+}
+
+pub(super) fn all(c: &Connection) -> Result<Vec<String>> {
+    c.prepare(
+        "SELECT mission_id FROM mission_approvals JOIN build_authorizations USING(mission_id)
+               JOIN slice_generations USING(build_id) WHERE slice_generations.state='ready'
+               ORDER BY sequence",
+    )?
+    .query_map([], |r| r.get(0))?
+    .collect()
+}
+
+pub(super) fn reconcile(c: &Connection, mid: &str) -> Result<Option<Ledger>> {
+    let Some(ledger) = authorized(c, mid)? else {
+        return Ok(None);
+    };
+    let build = &ledger.build;
+    c.execute(
+        "INSERT OR IGNORE INTO lifecycle_state(build_id,phase,round,version)
+               VALUES(?,'build',1,1)",
+        [build],
+    )?;
+    if !c.query_row(
+        "SELECT phase='build' FROM lifecycle_state WHERE build_id=?",
+        [build],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    let default = mode(c, build)?;
+    let Lookup::Found(snapshot) = slices::lookup(c, mid)? else {
+        return Ok(None);
+    };
+    for item in snapshot.slices {
+        if !matches!(item.state.as_str(), "prepared" | "needs_attention") {
+            continue;
+        }
+        let slice = item.slice();
+        let a = item.attempt.ok_or(Error::InvalidQuery)?;
+        if c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_current_workers WHERE build_id=? AND slice_id=?)",
+            params![build,slice.id], |r| r.get::<_,bool>(0),
+        )? { continue; }
+        // Only pre-creation failures can lack a stamp. A sentinel can never pass Git verification.
+        c.execute(
+            "INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,
+               base_commit,branch,path,directory_id,state,version,permission_mode,error_code)
+             VALUES(?,?,?,?,?,?,?,?,?,1,?,?)",
+            params![
+                a.attempt_id,
+                build,
+                slice.id,
+                slice.project_id,
+                a.base_commit,
+                a.branch,
+                a.path,
+                a.directory_id.as_deref().unwrap_or("unreserved"),
+                item.state,
+                default,
+                a.error_code
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)",
+            params![build, slice.id, slice.project_id, a.attempt_id],
+        )?;
+        c.execute(
+            "INSERT INTO worker_control(attempt_id,selection_json)
+                   SELECT ?,selection_json FROM mission_approvals WHERE mission_id=?",
+            params![a.attempt_id, mid],
+        )?;
+    }
+    Ok(Some(ledger))
+}
+
+pub(super) fn resume(c: &Connection, mid: &str, request: &str) -> Result<bool> {
+    if !mission(c, mid)? {
+        return Ok(false);
+    }
+    if c.execute(
+        "INSERT OR IGNORE INTO worker_resumes VALUES(?,?)",
+        [mid, request],
+    )? == 0
+    {
+        return Ok(true);
+    }
+    if let Some(ledger) = reconcile(c, mid)? {
+        // A stop may have raced the confirmed boundary. Surface the saved prompt,
+        // but do not treat it as a grant or clear the common gate.
+        c.execute(
+            "UPDATE lifecycle_worker_attempts SET state='waiting_permission',error_code=NULL,
+             version=version+1 WHERE state IN ('paused','interrupted') AND build_id=?
+             AND attempt_id IN (SELECT k.attempt_id FROM worker_control k
+               JOIN worker_permissions p USING(attempt_id,permission_id)
+               WHERE k.safe=1 AND k.checkpoint IS NOT NULL AND p.decision IS NULL)",
+            [&ledger.build],
+        )?;
+        c.execute(
+            "UPDATE worker_control SET intent='resume' WHERE safe=1 AND intent IS NULL
+             AND attempt_id IN (SELECT attempt_id FROM lifecycle_current_workers
+               JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
+               WHERE build_id=? AND state IN ('paused','interrupted'))
+             AND (permission_id IS NULL OR EXISTS(SELECT 1 FROM worker_permissions p
+               WHERE p.permission_id=worker_control.permission_id AND p.decision IS NOT NULL
+               AND p.applied_by IS NULL))
+             AND NOT EXISTS(SELECT 1 FROM worker_runs r
+               WHERE r.attempt_id=worker_control.attempt_id AND r.reaped=0)",
+            [&ledger.build],
+        )?;
+    }
+    Ok(true)
+}
+
+pub(super) fn recover(c: &Connection) -> Result<()> {
+    let unconfirmed = c
+        .prepare(
+            "SELECT operation_id,process_group FROM worker_runs WHERE reaped=0
+         AND error_code='reap_unconfirmed' AND process_group IS NOT NULL",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+        .collect::<Result<Vec<_>>>()?;
+    for (op, group) in unconfirmed {
+        if super::runtime::gone(group) {
+            c.execute("UPDATE worker_runs SET reaped=1 WHERE operation_id=?", [op])?;
+        }
+    }
+    let rows = c
+        .prepare(
+            "SELECT w.attempt_id,k.intent,r.operation_id,r.dispatch,r.process_group,k.safe
+         FROM lifecycle_worker_attempts w JOIN worker_control k USING(attempt_id)
+         JOIN worker_runs r USING(attempt_id)
+         WHERE w.state IN ('starting','running','pausing') AND r.reaped=0",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i32>>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    for (id, intent, op, dispatch, group, safe) in rows {
+        // Never signal a reused process ID. An unproven live group holds its slot.
+        let gone = group.is_none_or(super::runtime::gone);
+        let cancelled = intent.as_deref() == Some("cancel");
+        let safe = gone && dispatch == "not_dispatched" && safe && !cancelled;
+        let code = if !gone {
+            "reap_unconfirmed"
+        } else if cancelled {
+            "user_cancelled"
+        } else if safe {
+            "host_interrupted"
+        } else {
+            "dispatch_uncertain"
+        };
+        c.execute(
+            "UPDATE worker_runs SET error_code=?,reaped=? WHERE operation_id=?",
+            params![code, gone, op],
+        )?;
+        c.execute(
+            "UPDATE worker_control SET intent=NULL,safe=? WHERE attempt_id=?",
+            params![safe, id],
+        )?;
+        c.execute(
+            "UPDATE lifecycle_worker_attempts SET state=?,version=version+1,error_code=?
+                   WHERE attempt_id=?",
+            params![
+                if cancelled {
+                    "cancelled"
+                } else {
+                    "interrupted"
+                },
+                code,
+                id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(super) struct Job {
+    pub run: WorkerRun,
+    pub ledger: Ledger,
+    pub branch: String,
+    pub directory: String,
+    pub pin: String,
+    generation: u64,
+    phase: (u32, u64),
+}
+
+fn phase(c: &Connection, build: &str) -> Result<Option<(u32, u64)>> {
+    c.query_row(
+        "SELECT round,version FROM lifecycle_state
+                 WHERE build_id=? AND phase='build' AND resume_required=0",
+        [build],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+fn dependencies(c: &Connection, build: &str, slice: &SliceDeclaration) -> Result<bool> {
+    for dep in &slice.depends_on {
+        if !c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
+             JOIN lifecycle_current_workers USING(attempt_id,build_id,slice_id,project_id)
+             JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
+             WHERE build_id=? AND slice_id=? AND state='completed')",
+            params![build, dep],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
+    let mut ledgers = Vec::new();
+    for mid in all(c)? {
+        if let Some(ledger) = reconcile(c, &mid)? {
+            ledgers.push(ledger);
+        }
+    }
+    if c.query_row("SELECT count(*) FROM worker_runs WHERE reaped=0", [], |r| {
+        r.get::<_, usize>(0)
+    })? >= 2
+    {
+        return Ok(None);
+    }
+    // Racing with the v8 pump is safe: the same schedule and immediate writer lock guard both.
+    if let Some(target) = claims::candidate(c, &BTreeSet::new())?
+        && target.resume
+    {
+        claims::promote(c, &target)?;
+    }
+    for ledger in ledgers {
+        let build = &ledger.build;
+        let Some(phase) = phase(c, build)? else {
+            continue;
+        };
+        let Lookup::Found(snapshot) = slices::lookup(c, &ledger.mission)? else {
+            continue;
+        };
+        for item in snapshot.slices {
+            let slice = item.slice();
+            let Some(a) = item.attempt else { continue };
+            if item.state != "prepared" || !dependencies(c, build, &slice)? {
+                continue;
+            }
+            let Some((version, selection, checkpoint, permission)) = c
+                .query_row(
+                    "SELECT w.version,k.selection_json,k.checkpoint,k.permission_id
+                 FROM lifecycle_current_workers x
+                 JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+                 JOIN worker_control k USING(attempt_id)
+                 WHERE x.attempt_id=? AND w.state='prepared' AND k.safe=1 AND k.intent IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM lifecycle_integrations i
+                   WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id)",
+                    [&a.attempt_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, u64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?
+            else {
+                continue;
+            };
+            let answer = permission.map(|permission_id| {
+                let allow = c.query_row("SELECT decision='allow' FROM worker_permissions WHERE
+                      permission_id=? AND attempt_id=? AND decision IS NOT NULL AND applied_by IS NULL",
+                    params![permission_id,a.attempt_id], |r| r.get(0))?;
+                Ok::<_,Error>(Answer { permission_id, allow })
+            }).transpose()?;
+            let generation = version.checked_add(1).ok_or(Error::InvalidQuery)?;
+            let operation = Uuid::new_v4().to_string();
+            let selected = mode(c, build)?;
+            let run = WorkerRun {
+                build: BuildKey {
+                    mission_id: ledger.mission.clone(),
+                    build_id: build.clone(),
+                    spec_revision: ledger.revision,
+                },
+                attempt: AttemptKey {
+                    attempt_id: a.attempt_id.clone(),
+                    build_id: build.clone(),
+                    slice_id: slice.id.clone(),
+                    project_id: slice.project_id.clone(),
+                },
+                data_root: PathBuf::new(),
+                cwd: PathBuf::from(&a.path),
+                selection: parse::<AgentSelection>(selection)?,
+                specification: parse(ledger.specification.clone())?,
+                operation_id: operation.clone(),
+                permission_mode: parse(format!("\"{selected}\""))?,
+                checkpoint,
+                answer,
+                slice,
+            };
+            if c.execute("UPDATE lifecycle_worker_attempts SET state='starting',version=?,
+                          permission_mode=?,error_code=NULL WHERE attempt_id=? AND version=? AND state='prepared'",
+                          params![generation,selected,a.attempt_id,version])? != 1 {
+                return Err(Error::InvalidQuery);
+            }
+            c.execute(
+                "INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch)
+                       VALUES(?,?,?,'not_dispatched')",
+                params![operation, a.attempt_id, generation],
+            )?;
+            return Ok(Some(Job {
+                run,
+                ledger,
+                branch: a.branch,
+                pin: a.base_commit,
+                directory: a.directory_id.ok_or(Error::InvalidQuery)?,
+                generation,
+                phase,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
+    let key = &job.run.attempt;
+    if authorized(c, &job.ledger.mission)?.as_ref() != Some(&job.ledger)
+        || phase(c, &key.build_id)? != Some(job.phase)
+        || !dependencies(c, &key.build_id, &job.run.slice)?
+    {
+        return Ok(false);
+    }
+    let frozen: String = c.query_row(
+        "SELECT selection_json FROM worker_control WHERE attempt_id=?",
+        [&key.attempt_id],
+        |r| r.get(0),
+    )?;
+    if parse::<AgentSelection>(frozen)? != job.run.selection {
+        return Ok(false);
+    }
+    let Lookup::Found(snapshot) = slices::lookup(c, &job.ledger.mission)? else {
+        return Ok(false);
+    };
+    if !snapshot.slices.iter().any(|s| s.slice() == job.run.slice) {
+        return Ok(false);
+    }
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_worker_attempts w
+         JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
+         JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id)
+         JOIN worker_control k USING(attempt_id)
+         JOIN worker_runs r USING(attempt_id)
+         JOIN build_authorizations b USING(build_id)
+         JOIN mission_approvals m USING(mission_id)
+         WHERE w.attempt_id=? AND w.build_id=? AND w.slice_id=? AND w.project_id=?
+           AND w.version=? AND w.state=? AND w.base_commit=? AND w.branch=? AND w.path=?
+           AND w.directory_id=? AND w.permission_mode=? AND k.intent IS NULL
+           AND k.selection_json=m.selection_json AND a.state='prepared'
+           AND r.operation_id=? AND r.generation=w.version AND r.reaped=0
+           AND NOT EXISTS (SELECT 1 FROM lifecycle_integrations i
+             WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id))",
+        params![key.attempt_id,key.build_id,key.slice_id,key.project_id,job.generation,expected,
+                job.pin,job.branch,job.run.cwd.to_str(),job.directory,mode_name(job.run.permission_mode),
+                job.run.operation_id],
+        |r| r.get(0),
+    )
+}
+
+pub(super) fn begin(c: &Connection, job: &Job) -> Result<bool> {
+    let id = &job.run.attempt.attempt_id;
+    if !valid(c, job, "starting")? {
+        return Ok(false);
+    }
+    // Unknown *before* handing anything to the port. A crash cannot imply non-dispatch.
+    c.execute(
+        "UPDATE worker_runs SET dispatch='unknown' WHERE operation_id=?",
+        [&job.run.operation_id],
+    )?;
+    c.execute("UPDATE worker_control SET safe=0 WHERE attempt_id=?", [id])?;
+    c.execute(
+        "UPDATE lifecycle_worker_attempts SET state='running' WHERE attempt_id=?",
+        [id],
+    )?;
+    Ok(true)
+}
+
+pub(super) fn intent(c: &Connection, job: &Job) -> Result<Option<String>> {
+    c.query_row(
+        "SELECT intent FROM worker_control WHERE attempt_id=?",
+        [&job.run.attempt.attempt_id],
+        |r| r.get(0),
+    )
+}
+
+#[derive(Default)]
+pub(super) struct Exit {
+    pub sent: bool,
+    pub interrupted: bool,
+    pub reap_failed: bool,
+    pub error: Option<&'static str>,
+    pub result: Option<String>,
+    pub parked: Option<String>,
+    pub permission: Option<String>,
+}
+
+// This is the only producer of completions. Pause, cancel, loss of authority and
+// shutdown all outrank even a successfully observed Git result.
+pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
+    let id = &job.run.attempt.attempt_id;
+    let op = &job.run.operation_id;
+    let control = intent(c, job)?;
+    let safe = !out.sent || out.parked.is_some();
+    let prompt = out.permission.as_deref();
+    let (state, error) = if out.reap_failed {
+        ("needs_attention", Some("reap_unconfirmed"))
+    } else if control.as_deref() == Some("cancel") {
+        ("cancelled", Some("user_cancelled"))
+    } else if out.interrupted {
+        (
+            "interrupted",
+            Some(if safe {
+                "host_interrupted"
+            } else {
+                "dispatch_uncertain"
+            }),
+        )
+    } else if control.as_deref() == Some("pause") {
+        if safe && prompt.is_some() && out.parked.is_some() {
+            ("waiting_permission", None)
+        } else {
+            ("paused", (!safe).then_some("dispatch_uncertain"))
+        }
+    } else if let Some(code) = out.error {
+        let state = match code {
+            "policy_unsupported" if !out.sent => "paused",
+            "worktree_changed" | "stale_state" | "dirty_worktree" | "unproven_pause" => {
+                "needs_attention"
+            }
+            _ => "failed",
+        };
+        (state, Some(code))
+    } else if !valid(c, job, "running")? {
+        ("needs_attention", Some("stale_state"))
+    } else if out.parked.is_some() {
+        (
+            if prompt.is_some() {
+                "waiting_permission"
+            } else {
+                "paused"
+            },
+            None,
+        )
+    } else if prompt.is_some() {
+        ("needs_attention", Some("unproven_pause"))
+    } else if let Some(oid) = &out.result {
+        c.execute(
+            "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
+            params![id, oid],
+        )?;
+        ("completed", None)
+    } else {
+        ("needs_attention", Some("worktree_changed"))
+    };
+    if c.execute(
+        "UPDATE worker_runs SET reaped=?,dispatch=?,error_code=?
+         WHERE operation_id=? AND attempt_id=? AND generation=? AND reaped=0",
+        params![
+            !out.reap_failed,
+            if out.sent {
+                "dispatched"
+            } else {
+                "not_dispatched"
+            },
+            error,
+            op,
+            id,
+            job.generation
+        ],
+    )? != 1
+    {
+        return Err(Error::InvalidQuery);
+    }
+    if out.sent
+        && let Some(answer) = &job.run.answer
+        && c.execute(
+            "UPDATE worker_permissions SET applied_by=? WHERE attempt_id=? AND permission_id=?
+         AND decision=? AND applied_by IS NULL",
+            params![
+                op,
+                id,
+                answer.permission_id,
+                if answer.allow { "allow" } else { "deny" }
+            ],
+        )? != 1
+    {
+        return Err(Error::InvalidQuery);
+    }
+    let mut checkpoint = out.parked.as_deref();
+    let mut waiting = prompt;
+    if !out.sent {
+        checkpoint = job.run.checkpoint.as_deref();
+        waiting = job.run.answer.as_ref().map(|a| a.permission_id.as_str());
+    }
+    c.execute(
+        "UPDATE worker_control SET intent=NULL,checkpoint=?,permission_id=?,safe=?
+               WHERE attempt_id=?",
+        params![checkpoint, waiting, safe && !out.reap_failed, id],
+    )?;
+    // Never alter a newer version. Preserve dispatch and reap evidence even if it moved.
+    c.execute(
+        "UPDATE lifecycle_worker_attempts SET state=?,error_code=?,version=version+1
+               WHERE attempt_id=? AND version=? AND state IN ('starting','running','pausing')",
+        params![state, error, id, job.generation],
+    )?;
+    Ok(())
+}

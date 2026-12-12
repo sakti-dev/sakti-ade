@@ -163,3 +163,57 @@ impl Harnesses {
 
 #[cfg(test)]
 mod testing;
+
+// A distinct managed entry point; the read-only RunPort above cannot opt into it.
+#[allow(
+    unused_imports,
+    reason = "Used by the Worker module after lifecycle assembly"
+)]
+pub(crate) use session::WorkerSignal;
+
+#[allow(
+    dead_code,
+    reason = "Standalone read-only harness tests omit the Worker module"
+)]
+impl Harnesses {
+    pub(crate) async fn worker_turn(
+        &self,
+        root: &Path,
+        cwd: &Path,
+        config: &sakti_protocol::AgentConfiguration,
+        prompt: String,
+        signals: tokio::sync::mpsc::Sender<WorkerSignal>,
+        stop: watch::Receiver<bool>,
+    ) -> Result<(), sakti_runtime_contract::RunFailure> {
+        let pre = |e| session::fail(e, false);
+        if root != self.0.root || config.agent_id != "mistral-vibe" {
+            return Err(pre(E::PolicyUnsupported));
+        }
+        let _lease = self.lease().map_err(pre)?;
+        let rec = registry::get(&config.agent_id).ok_or_else(|| pre(E::Unavailable))?;
+        let base = root.join("harnesses").join(rec.key());
+        let active = disk::read::<installation::Active>(&base.join("active.json"), 16384)
+            .map_err(|_| pre(E::Unavailable))?;
+        let exe = active
+            .checked(&base, rec)
+            .ok_or_else(|| pre(E::Unavailable))?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let input = session::Input {
+            config,
+            prompt: serde_json::json!([{"type":"text","text":prompt}]),
+            tx: &tx,
+        };
+        session::exchange_inner(
+            root,
+            cwd,
+            rec,
+            &exe,
+            Some(&input),
+            stop,
+            self.0.stop.subscribe(),
+            Some(&signals),
+        )
+        .await
+        .map(|_| ())
+    }
+}

@@ -1,7 +1,7 @@
 use super::{
-    WorkSlices,
+    Scheduler,
     claims::{Candidate, Job},
-    store,
+    stopping, store,
 };
 use crate::builds::{
     git::{self, G, Location, Stop},
@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn path(root: &Path, mission: &str, attempt: &str) -> PathBuf {
+pub(crate) fn path(root: &Path, mission: &str, attempt: &str) -> PathBuf {
     root.join("missions")
         .join(mission)
         .join("workers")
@@ -35,7 +35,7 @@ fn worktree(target: &Candidate) -> G<BuildWorktree> {
     })
 }
 
-impl WorkSlices {
+impl Scheduler {
     async fn location(&self, target: &Candidate, stop: &Stop) -> G<Location> {
         let member = target.member().ok_or(E::ProjectUnavailable)?;
         let expected: Location =
@@ -50,7 +50,7 @@ impl WorkSlices {
         Ok(expected)
     }
 
-    pub(super) async fn pin(&self, target: &Candidate, stop: &Stop) -> G<String> {
+    pub(crate) async fn pin(&self, target: &Candidate, stop: &Stop) -> G<String> {
         let loc = self.location(target, stop).await?;
         let member = target.member().ok_or(E::ProjectUnavailable)?;
         let tree = self
@@ -98,9 +98,9 @@ impl WorkSlices {
             .await
     }
 
-    pub(super) async fn prepare(&self, job: Job, stop: &Stop) -> rusqlite::Result<()> {
+    pub(crate) async fn prepare(&self, job: Job, stop: &Stop) -> rusqlite::Result<()> {
         let outcome = self.reconcile(&job, stop).await;
-        if *stop.borrow() || matches!(outcome, Err(E::HostInterrupted)) {
+        if stopping(stop) || matches!(outcome, Err(E::HostInterrupted)) {
             // Keep the same reservation. Startup will inspect Git rather than replay a command.
             return Ok(());
         }
@@ -115,19 +115,30 @@ impl WorkSlices {
         };
         self.store
             .db(move |db| {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if job.prepared
+                    && store::installed(&tx)?
+                    && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM lifecycle_worker_attempts WHERE attempt_id=?)",
+                        [&job.attempt.attempt_id],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    return Ok(());
+                }
                 let previous = if job.prepared {
                     "prepared"
                 } else {
                     "preparing"
                 };
-                if db.execute(
+                if tx.execute(
                     "UPDATE slice_attempts SET state=?,error_code=? WHERE attempt_id=? AND state=?",
                     params![state, error, job.attempt.attempt_id, previous],
                 )? != 1
                 {
                     return Err(Error::InvalidQuery);
                 }
-                Ok(())
+                tx.commit()
             })
             .await
     }

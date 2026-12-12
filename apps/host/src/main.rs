@@ -3,6 +3,11 @@ mod builds;
 mod config;
 mod harnesses;
 mod http;
+#[allow(
+    dead_code,
+    reason = "Frozen shared declarations are consumed by the lifecycle handoff patches"
+)]
+mod lifecycle_contract;
 mod mission_diffs;
 mod missions;
 mod plan;
