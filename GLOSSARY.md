@@ -30,15 +30,15 @@ A read-only investigation of selected **Projects**, with findings that **Plan** 
 
 ### Leader
 
-The primary agent session for a **Mission**. The **Leader** develops the specification with the user and coordinates **Work Slices**.
+The agent responsible for the technical direction of a **Mission**. The **Leader** develops the specification with the user, defines **Work Slices** and their dependencies, and decides how to address review findings.
 
 ### Work Slice
 
-A dependency-tracked unit of work within a **Mission**. A **Work Slice** that writes changes targets one **Project**.
+A piece of work within a **Mission** that can depend on other **Work Slices**. A slice that writes changes targets one **Project**.
 
 ### Worker
 
-An agent session assigned to execute one **Work Slice**.
+The agent session that carries out one **Work Slice**, such as fixing a bug and testing the fix.
 
 ### Specify
 
@@ -48,13 +48,21 @@ The **Mission** phase where the user and **Leader** agree on the technical appro
 
 The **Mission** phase where the **Leader** and **Workers** implement the approved specification.
 
+### Verify
+
+The **Mission** phase where **Adversarial Review** checks the combined result of **Build**. A pass moves the Mission to **In Review**, and findings return it to **Build**.
+
 ### Adversarial Review
 
-A fresh, read-only agent session in Verify that evaluates combined **Mission** changes against the specification.
+A fresh, read-only agent session in **Verify** that checks the exact **Mission** result across all participating **Projects** against the approved specification.
 
 ### In Review
 
 The human review stage where the user inspects the **Mission** result, requests changes, or approves merge.
+
+### Done
+
+The **Mission** state reached after all required **Project** merges are confirmed and the shared acceptance criteria are satisfied.
 
 ### Conflict Recovery
 
@@ -64,11 +72,19 @@ The **Leader**'s repair of a failed repository merge and the validation required
 
 ### Client
 
-The native Sakti interface that connects to a **Host**.
+The Sakti app you open to talk to agents, follow **Missions**, and approve actions. It connects to a **Host**.
 
 ### Host
 
-The Sakti service that owns conversation history and **Mission** state and schedules work. It can execute work locally or assign it to a **Runner**.
+The background part of Sakti that keeps conversations, **Missions**, and their progress, and coordinates the work. Closing the **Client** leaves the Host running.
+
+### Scheduler
+
+The part of the **Host** that decides which **Work Slice** can start next. It follows the dependencies set by the **Leader** and starts eligible slices as room for more **Workers** becomes available.
+
+### Permission Mode
+
+The **Mission** setting that controls when a **Worker** asks for approval during **Build**. The choices are Ask for approval, Accept edits, and Full access.
 
 ### Runner
 
