@@ -11,6 +11,8 @@ mod process;
 mod providers;
 mod registry;
 mod session;
+#[path = "../worker_execution/codex/rpc.rs"]
+pub(crate) mod worker_rpc;
 
 pub(crate) use http::router;
 #[allow(
@@ -18,6 +20,7 @@ pub(crate) use http::router;
     reason = "Standalone harness tests omit Pi Worker production wiring"
 )]
 pub(crate) use process::Tree as ProcessTree;
+pub(crate) use providers::pi::worker_pi_runtime;
 use sakti_protocol::AgentCatalog;
 use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunPort};
 use std::{

@@ -29,6 +29,10 @@ use std::{future::Future, io, process::ExitCode};
 use tokio::net::TcpListener;
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
+fn worker_pi_extension() -> &'static str {
+    worker_execution::restricted::pi::extension_source()
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let filter = EnvFilter::builder()
@@ -94,6 +98,7 @@ async fn run() -> Result<(), String> {
         .merge(mission_diffs::router(data_dir))
         .merge(mission_lifecycle::router(services.lifecycle.clone()))
         .merge(worker_execution::router(services.workers.clone()))
+        .merge(services.worker_capabilities.clone())
         .merge(worker_integration::router(services.integration.clone()))
         .merge(mission_verify::router(services.verify.clone()))
         .merge(mission_merge::router(services.merge.clone()));

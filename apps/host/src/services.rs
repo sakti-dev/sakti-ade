@@ -1,5 +1,8 @@
 //! Application assembly for the independently implemented Plan services.
 
+#[path = "worker_execution/production.rs"]
+mod worker_production;
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -32,6 +35,7 @@ pub(crate) struct Services {
     pub(crate) slices: work_slices::WorkSlices,
     pub(crate) lifecycle: Lifecycle,
     pub(crate) workers: worker_execution::Service,
+    pub(crate) worker_capabilities: axum::Router,
     pub(crate) integration: worker_integration::Service,
     pub(crate) verify: mission_verify::Service,
     pub(crate) merge: mission_merge::Service,
@@ -91,9 +95,19 @@ impl Services {
         let data = root.clone();
         let run = plan.harness.run.clone();
         let repair = merge_repair(plan.clone());
+        let backends = worker_production::backends(&runtime);
+        let worker_capabilities = worker_production::dispatch::router(
+            runtime.clone(),
+            backends
+                .iter()
+                .map(|backend| backend.capability.clone())
+                .collect(),
+        );
         let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
-            let workers =
-                worker_execution::open(data.clone(), worker_execution::managed_port(runtime))?;
+            let workers = worker_execution::open(
+                data.clone(),
+                worker_production::dispatch::managed_port_with_backends(runtime, backends),
+            )?;
             let integration = worker_integration::open(
                 data.clone(),
                 worker_integration::production(data.clone(), run.clone()),
@@ -162,6 +176,7 @@ impl Services {
             slices,
             lifecycle,
             workers,
+            worker_capabilities,
             integration,
             verify,
             merge,
@@ -304,7 +319,7 @@ fn migrate(root: &Path) -> Result<(), String> {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(2..=10).contains(&version) {
+        if !(2..=11).contains(&version) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version < 3 {
@@ -339,6 +354,10 @@ fn migrate(root: &Path) -> Result<(), String> {
                 tx.execute_batch(sql)?;
             }
             tx.pragma_update(None, "user_version", 10)?;
+        }
+        if version < 11 {
+            tx.execute_batch(worker_execution::restricted::SCHEMA)?;
+            tx.pragma_update(None, "user_version", 11)?;
         }
         crate::mission_lifecycle::park(&tx)?;
         // A committed Leader intent may have reached ACP. Never replay it on startup.

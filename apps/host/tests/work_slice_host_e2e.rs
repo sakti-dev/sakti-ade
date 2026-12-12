@@ -113,7 +113,7 @@ impl Host {
             "Host startup",
         )
         .await;
-        assert_eq!(c.version(), 10);
+        assert_eq!(c.version(), 11);
         host
     }
 
@@ -596,5 +596,6 @@ async fn sanitized_errors_and_no_public_writer() {
         host.request(Method::GET, &path, Value::Null, 503).await,
         json!({"code":"store_unavailable"})
     );
-    host.exit(false).await;
+    // The schema fault can also stop a background service before shutdown.
+    host.exit(true).await;
 }

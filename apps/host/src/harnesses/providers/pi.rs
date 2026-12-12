@@ -48,6 +48,21 @@ fn native() -> Option<PathBuf> {
             .then_some(entry)
     })
 }
+
+pub(crate) fn worker_pi_runtime(
+    h: &super::super::Harnesses,
+) -> Option<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+    let root = &h.0.root;
+    let base = root.join("harnesses/pi");
+    let record = super::super::registry::get("pi")?;
+    if *h.0.stop.borrow() || record.version != "0.0.36" {
+        return None;
+    }
+    let active = disk::read::<Active>(&base.join("active.json"), 16384).ok()?;
+    let executable = active.checked(&base, record)?;
+    let node = launch::trusted("node").first()?.canonicalize().ok()?;
+    Some((root.clone(), executable, node, native()?))
+}
 pub(in super::super) fn guard(
     cmd: &mut Command,
     root: &Path,

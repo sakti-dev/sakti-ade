@@ -1,6 +1,28 @@
 //! Real JSON-RPC subprocesses and HTTP on loopback; never install or authenticate a provider.
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "Host dependencies used by Worker adapters"
+)]
+#[path = "../src/agents/mod.rs"]
+mod agents;
+#[path = "../src/builds/mod.rs"]
+mod builds;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
+#[path = "../src/lifecycle_contract.rs"]
+mod lifecycle_contract;
+#[path = "../src/plan/mod.rs"]
+mod plan;
+#[path = "../src/projects/mod.rs"]
+mod projects;
+#[path = "../src/work_slices/mod.rs"]
+mod work_slices;
+#[path = "../src/worker_execution/mod.rs"]
+mod worker_execution;
+#[path = "../src/worker_runtime_contract.rs"]
+mod worker_runtime_contract;
+use harnesses::catalog_view;
 use sakti_protocol::{AgentAvailability, AgentConfiguration, AgentSelection};
 use sakti_runtime_contract::{
     ContextExchange, DispatchState as D, RunErrorCode as E, RunEvent, RunPurpose, RunRequest,
