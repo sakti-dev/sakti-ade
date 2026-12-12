@@ -188,7 +188,7 @@ fn invalid_enum_and_missing_object_are_rejected() {
         "../../../tests/fixtures/protocol/mission/mission.json"
     ))
     .unwrap();
-    json["phase"] = "build".into();
+    json["phase"] = "unknown_phase".into();
     assert!(serde_json::from_value::<Mission>(json.clone()).is_err());
     json["phase"] = "specify".into();
     json.as_object_mut().unwrap().remove("leader_selection");

@@ -1,0 +1,22 @@
+{
+  "code": "specification_conflict",
+  "specification": {
+    "mission_id": "00000003-1111-4111-8111-111111111111",
+    "current": {
+      "mission_id": "00000003-1111-4111-8111-111111111111",
+      "revision": 1,
+      "origin": "user",
+      "source_turn_id": null,
+      "content": {
+        "markdown": "# Shared search\n\nImplement one JSON response contract and verify API/Client integration.\n",
+        "projects": [
+          {
+            "project_id": "33333333-3333-4333-8333-333333333333",
+            "markdown": "Implement the API response and contract checks.\n"
+          }
+        ]
+      }
+    },
+    "approved_revision": 1
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "build_id": "66666666-1111-4111-8111-111111111111",
+  "mission_id": "00000003-1111-4111-8111-111111111111",
+  "specification_revision": 1,
+  "status": "ready",
+  "projects": [
+    {
+      "project_id": "33333333-3333-4333-8333-333333333333",
+      "base_branch": "refs/heads/main",
+      "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "branch": "sakti/m/00000003-1111-4111-8111-111111111111/33333333-3333-4333-8333-333333333333",
+      "path": "/isolated/data/missions/00000003-1111-4111-8111-111111111111/worktrees/33333333-3333-4333-8333-333333333333",
+      "status": "ready",
+      "error_code": null
+    },
+    {
+      "project_id": "44444444-4444-4444-8444-444444444444",
+      "base_branch": "refs/heads/main",
+      "base_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "branch": "sakti/m/00000003-1111-4111-8111-111111111111/44444444-4444-4444-8444-444444444444",
+      "path": "/isolated/data/missions/00000003-1111-4111-8111-111111111111/worktrees/44444444-4444-4444-8444-444444444444",
+      "status": "ready",
+      "error_code": null
+    }
+  ],
+  "error_code": null
+}

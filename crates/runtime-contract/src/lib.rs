@@ -1,0 +1,116 @@
+//! Process-independent contract between durable Mission state and runtime adapters.
+
+use sakti_protocol::AgentSelection;
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
+use tokio::sync::{mpsc, watch};
+
+/// An exchange supplied by Host persistence; provider-local sessions are not authoritative.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextExchange {
+    /// Exact previously completed user message.
+    pub user: String,
+    /// Exact previously completed assistant reply.
+    pub assistant: String,
+}
+
+/// Purpose of this read-only model invocation; Build Worker execution comes later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunPurpose {
+    /// Global Plan answer.
+    Plan,
+    /// Structured Mission proposal preparation.
+    Proposal,
+    /// Interactive technical specification discussion.
+    Specify,
+    /// Structured technical specification draft.
+    SpecificationDraft,
+}
+
+/// Invocation data owned by the Host, never accepted as executable user-supplied paths.
+#[derive(Debug, Clone)]
+pub struct RunRequest {
+    /// Stable durable turn/attempt identity for dispatch correlation.
+    pub attempt_id: String,
+    /// Exact selected runtime/model/options snapshot.
+    pub selection: AgentSelection,
+    /// Private Host data root, including managed installations.
+    pub data_dir: PathBuf,
+    /// Isolated absolute working directory outside source checkouts/worktrees.
+    pub cwd: PathBuf,
+    /// Why this invocation runs.
+    pub purpose: RunPurpose,
+    /// Immutable instructions plus approved brief/spec/evidence, bounded by the Host.
+    pub instructions: String,
+    /// Completed whole exchanges in chronological order, bounded to 64 KiB.
+    pub history: Vec<ContextExchange>,
+    /// Exact current prompt, bounded by the caller.
+    pub prompt: String,
+}
+
+/// Events for one invocation; the channel is bound to its durable attempt by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunEvent {
+    /// Assistant-visible UTF-8 text, excluding reasoning, private selection and diagnostics.
+    TextDelta(String),
+}
+
+/// Whether a failed invocation might already have reached the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchState {
+    /// No session/prompt was sent; a bounded pre-dispatch retry may be safe.
+    NotDispatched,
+    /// Prompt was sent or dispatch cannot be disproved; never silently replay it.
+    Dispatched,
+}
+
+/// Actionable errors without provider stderr, credentials, or private paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunErrorCode {
+    /// No supported executable/bridge is available.
+    Unavailable,
+    /// Provider requires user authentication.
+    AuthRequired,
+    /// Requested model/options are unsupported or were not applied exactly.
+    UnsupportedConfiguration,
+    /// Adapter cannot enforce the read-only/no-tools execution policy.
+    PolicyUnsupported,
+    /// Setup/frame/session protocol failure.
+    Protocol,
+    /// Setup, inactivity, or absolute deadline expired.
+    Timeout,
+    /// Visible output exceeded 32 KiB.
+    ReplyTooLarge,
+    /// Caller cancellation or Host shutdown; caller distinguishes their cause.
+    Cancelled,
+}
+
+/// Failure includes dispatch evidence so durable controllers can avoid duplicate execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFailure {
+    /// Stable normalized reason.
+    pub code: RunErrorCode,
+    /// Prompt dispatch state when failure occurred.
+    pub dispatch: DispatchState,
+}
+
+/// Successful end-of-turn metadata; all visible output was sent through the event channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCompletion {
+    /// Optional opaque provider identity, never a substitute for Host history.
+    pub provider_session_id: Option<String>,
+}
+
+/// The adapter future must reap its process tree before it resolves, even on cancellation.
+pub type RunFuture = Pin<Box<dyn Future<Output = Result<RunCompletion, RunFailure>> + Send>>;
+
+/// Shared invocation seam; true cancellation means stop, not merely dropping a UI connection.
+///
+/// Every purpose is read-only/no-tools in this batch. Enforce this before sending
+/// a prompt, or return PolicyUnsupported with NotDispatched. Never enable full
+/// access as a fallback. Bound frames to 1 MiB and visible text to 32 KiB.
+/// All sends finish and all sender clones are released before the future resolves.
+/// The consumer persists events while awaiting this future, then drains the channel
+/// before committing its terminal state. Closing a Client is not cancellation.
+pub type RunPort = Arc<
+    dyn Fn(RunRequest, mpsc::Sender<RunEvent>, watch::Receiver<bool>) -> RunFuture + Send + Sync,
+>;

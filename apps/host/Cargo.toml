@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 sakti-protocol.workspace = true
+sakti-runtime-contract.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -17,3 +18,10 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 toml_edit = "0.23"
 http-body-util = "0.1"
 uuid = { version = "1", features = ["v4"] }
+# Frozen adapter-installation dependencies for the parallel implementation batch.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha2 = "0.10"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+libc = "0.2"

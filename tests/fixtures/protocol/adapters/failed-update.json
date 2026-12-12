@@ -1,0 +1,8 @@
+{
+  "agent_id": "pi",
+  "requested_version": "0.0.36",
+  "request_id": "aaaaaaaa-1111-4111-8111-111111111111",
+  "active_version": "0.0.35",
+  "state": "failed",
+  "error_code": "checksum_mismatch"
+}

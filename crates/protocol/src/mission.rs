@@ -25,6 +25,8 @@ pub enum ProposalStatus {
 pub enum MissionPhase {
     /// Leader and user clarify the technical specification.
     Specify,
+    /// Explicit Build approval has authorized worktree preparation.
+    Build,
 }
 
 /// Wire states for LeaderAttemptStatus.

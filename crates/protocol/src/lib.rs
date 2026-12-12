@@ -62,3 +62,27 @@ pub use mission::{
 };
 
 pub use agent::{ServiceError, ServiceErrorCode};
+
+mod specify;
+pub use specify::{
+    ApproveSpecification, CancelMissionTurn, MissionConversation, MissionSpecification,
+    MissionTurn, MissionTurnError, MissionTurnOrigin, MissionTurnStatus, ProjectSpecification,
+    SaveSpecification, SpecificationConflict, SpecificationContent, SpecificationOrigin,
+    SpecificationRevision, SubmitMissionTurn,
+};
+
+mod build;
+pub use build::{
+    ApproveBuild, BuildConflict, BuildPreparation, BuildPreparationError, BuildPreparationStatus,
+    BuildPreview, BuildWorktree, RetryBuildPreparation, WorktreePreparationStatus,
+};
+
+mod installation;
+pub use installation::{
+    AgentInstallError, AgentInstallState, AgentInstallation, AgentProbe, AgentProbeStatus,
+    InstallAgentRequest,
+};
+
+pub use specify::SpecificationConflictCode;
+
+pub use build::BuildConflictCode;

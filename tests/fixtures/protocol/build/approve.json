@@ -1,0 +1,18 @@
+{
+  "request_id": "88888888-1111-4111-8111-111111111111",
+  "specification_revision": 1,
+  "projects": [
+    {
+      "project_id": "33333333-3333-4333-8333-333333333333",
+      "name": "API",
+      "base_branch": "refs/heads/main",
+      "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "project_id": "44444444-4444-4444-8444-444444444444",
+      "name": "Desktop",
+      "base_branch": "refs/heads/main",
+      "base_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "turn_id": "99999999-1111-4111-8111-111111111111",
+  "request_id": "88888888-1111-4111-8111-111111111111",
+  "origin": "message",
+  "user_text": "Use a shared JSON contract.",
+  "assistant_text": "The shared contract",
+  "status": "interrupted",
+  "error_code": "host_interrupted",
+  "selection": {
+    "configuration": {
+      "agent_id": "mistral-vibe",
+      "model": null,
+      "options": {}
+    },
+    "profile_id": null
+  }
+}

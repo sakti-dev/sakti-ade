@@ -1,0 +1,7 @@
+{
+  "agent_id": "pi",
+  "status": "auth_required",
+  "protocol_version": 1,
+  "sign_in_hint": "Run pi-acp --terminal-login to sign in.",
+  "catalog": null
+}
