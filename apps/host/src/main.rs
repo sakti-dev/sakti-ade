@@ -18,6 +18,11 @@ mod specify;
 mod work_slices;
 mod worker_execution;
 mod worker_integration;
+#[allow(
+    dead_code,
+    reason = "Shared across independently applied Worker patches"
+)]
+mod worker_runtime_contract;
 
 use std::{future::Future, io, process::ExitCode};
 

@@ -20,6 +20,9 @@ mod work_slices;
 #[path = "../src/worker_execution/mod.rs"]
 mod worker_execution;
 mod worker_execution_fixtures;
+#[allow(dead_code, reason = "Shared by Worker adapter tests")]
+#[path = "../src/worker_runtime_contract.rs"]
+mod worker_runtime_contract;
 
 use harnesses::catalog_view;
 use mission_diff_fixtures::{BUILD, MISSION, PROJECT, git};

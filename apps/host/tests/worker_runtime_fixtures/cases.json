@@ -1,0 +1,36 @@
+{
+  "catalog": {
+    "providers": [
+      {
+        "agent_id": "mistral-vibe",
+        "ready": true,
+        "modes": [{
+          "mode": "full_access",
+          "enforcement": "native",
+          "restart_on_change": true,
+          "pending_action_resume": "no_pending_action"
+        }],
+        "blocker": null
+      },
+      {
+        "agent_id": "pi",
+        "ready": false,
+        "modes": [{
+          "mode": "ask_for_approval",
+          "enforcement": "host_bridge",
+          "restart_on_change": true,
+          "pending_action_resume": "requires_fresh_approval"
+        }],
+        "blocker": "runtime_unavailable"
+      }
+    ]
+  },
+  "proof": {
+    "attempt_id": "2c139491-cf7e-495f-8000-000000000003",
+    "permission_id": "2c139491-cf7e-495f-8000-000000000010",
+    "action_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "context_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "unsupported_mode": { "code": "policy_unsupported", "dispatch": "not_dispatched" },
+  "changed_action": { "code": "permission_action_changed", "dispatch": "not_dispatched" }
+}
