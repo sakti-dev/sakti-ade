@@ -20,6 +20,14 @@ One user outcome that relates several **Mission** proposals or **Missions** that
 
 An approved unit of work across one or more **Projects**, with one **Leader**, conversation, specification, lifecycle, and dependency graph.
 
+### Mission Proposal
+
+A draft prepared by **Plan** describing a proposed outcome, participating **Projects**, constraints, and acceptance criteria. User approval creates a **Mission**. A proposal may reference **Exploration** findings.
+
+### Exploration
+
+A read-only investigation of selected **Projects**, with findings that **Plan** or a **Mission Proposal** can reference. Exploration is optional when proposing a Mission.
+
 ### Leader
 
 The primary agent session for a **Mission**. The **Leader** develops the specification with the user and coordinates **Work Slices**.
