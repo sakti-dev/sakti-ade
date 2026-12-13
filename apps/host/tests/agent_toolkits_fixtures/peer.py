@@ -1,0 +1,162 @@
+"""Deterministic restricted ACP peer. Reuse session IDs to exercise Host bindings."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import tomllib
+
+home = Path(os.environ["VIBE_HOME"])
+root = home.parent.parent
+config = tomllib.loads((home / "config.toml").read_text())
+assert config["disabled_tools"] == ["*"] and config["enabled_tools"] == ["re:^$"]
+assert not config["enable_mcp"] and not config["enable_connectors"]
+assert os.environ["VIBE_ENABLE_MCP"] == os.environ["VIBE_ENABLE_CONNECTORS"] == "false"
+assert json.loads(os.environ["VIBE_DISABLED_TOOLS"]) == ["*"]
+assert "worktrees" not in Path.cwd().parts
+session = "same-session"
+seq = 0
+other = "e17a5389-54db-437b-aebf-72435fd42f44"
+
+
+def send(**fields):
+    print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
+
+
+def rpc(method, params, error=None):
+    global seq
+    seq += 1
+    send(id=f"peer-{seq}", method=method, params=params)
+    response = json.loads(sys.stdin.readline())
+    assert response["id"] == f"peer-{seq}"
+    if error is not None:
+        assert response["error"]["code"] == error, response
+    else:
+        return response["result"]
+
+
+def probe():
+    assert rpc("session/request_permission", {"sessionId": session})["outcome"]["outcome"] == "cancelled"
+    for method in ["fs/read_text_file", "fs/write_text_file", "terminal/create", "tools/call"]:
+        rpc(method, {"sessionId": session}, -32601)
+
+
+def staged(meta, current):
+    auth = {"sessionId": session, "binding": meta["binding"]}
+    rpc(meta["list"], dict(auth, sessionId="other"), -32602)
+    rpc(meta["list"], dict(auth, binding="wrong"), -32602)
+    last = root / "last-binding"
+    if last.exists():
+        rpc(meta["list"], dict(auth, binding=last.read_text()), -32602)
+    last.write_text(meta["binding"])
+    listing = rpc(meta["list"], auth)
+    tool, = listing["tools"]
+    name = tool["name"]
+    assert tool["inputSchema"]["additionalProperties"] is False
+
+    def invoke(arguments, error=None, **extra):
+        return rpc(meta["call"], {**auth, "name": name, "arguments": arguments, **extra}, error)
+
+    if current.startswith("plan-"):
+        assert name == "create_mission"
+        assert "root_path" not in json.dumps(listing)
+        project, = listing["projects"]
+        args = {
+            "brief": {"title": "Scoped draft", "objective": "Update the API.",
+                      "constraints": [], "acceptance_criteria": ["One response."],
+                      "exploration_ids": []},
+            "projects": [{"project_id": project["project_id"], "base_branch": "refs/heads/main"}],
+            "leader_selection": None,
+        }
+        if current == "plan-stage":
+            assert listing["exploration_id"]
+            args["brief"]["exploration_ids"] = [listing["exploration_id"]]
+            excluded = (root / "excluded").read_text()
+            invoke(dict(args, projects=[dict(args["projects"][0], project_id=excluded)]), -32602)
+        invoke({"revision": 1}, -32602, name="request_build_approval")
+        invoke(dict(args, origin_request_id=other), -32602)
+        invoke(dict(args, projects=[dict(args["projects"][0], project_id=other)]), -32602)
+        for ref in ["main", "refs/tags/main", "refs/heads/../main"]:
+            invoke(dict(args, projects=[dict(args["projects"][0], base_branch=ref)]), -32602)
+        invoke(dict(args, brief=dict(args["brief"], exploration_ids=[other])), -32602)
+        if current == "plan-invalid":
+            return
+    else:
+        assert name == "request_build_approval"
+        revision = tool["inputSchema"]["properties"]["revision"]["const"]
+        args = {"revision": revision}
+        invoke({}, -32602, name="create_mission")
+        invoke({"revision": revision + 1}, -32602)
+        invoke(dict(args, mission_id=other), -32602)
+        invoke(dict(args, dag=[]), -32602)
+        invoke(args, -32602, role="plan")
+    outcome = invoke(args)
+    assert outcome == {"pendingTurnCompletion": True, "requiresHumanApproval": True}
+    assert invoke(args) == outcome
+    if current.startswith("plan-"):
+        invoke(dict(args, brief=dict(args["brief"], title="Replacement")), -32602)
+    if current == "plan-fail":
+        sys.exit(7)
+    if current in ["plan-stage", "cancel", "stale"]:
+        (root / f"reached-{current}").touch()
+        end = time.monotonic() + 18
+        while (root / f"hold-{current}").exists():
+            assert time.monotonic() < end
+            time.sleep(0.02)
+        if current == "stale":
+            invoke(args, -32602)
+
+
+for line in sys.stdin:
+    req = json.loads(line)
+    method, p = req["method"], req["params"]
+    if method == "initialize":
+        assert p["clientCapabilities"] == {}
+        result = {"protocolVersion": 1,
+                  "agentInfo": {"name": "@mistralai/mistral-vibe", "version": "3.2.1"},
+                  "agentCapabilities": {"_meta": {"saktiTools": 1}}}
+        # Only the Plan adapter lacks the transport. The subsequent Proposal
+        # adapter advertises it, but must not receive any role grant.
+        if (root / "legacy").exists() and Path.cwd().name == "plan-cwd":
+            result.pop("agentCapabilities")
+    elif method == "_auth/status":
+        result = {"authenticated": True, "configError": None}
+    elif method == "session/new":
+        assert p == {"cwd": os.getcwd(), "mcpServers": []}
+        rpc("_sakti/tools/list", {"sessionId": session}, -32601)
+        result = {"sessionId": session}
+    elif method == "session/prompt":
+        assert p["sessionId"] == session
+        probe()
+        current = json.loads(p["prompt"][-1]["text"].split(": ", 1)[1])
+        instructions = p["prompt"][0]["text"]
+        if "saktiTools" in p.get("_meta", {}):
+            staged(p["_meta"]["saktiTools"], current)
+            text = "Review requested."
+        else:
+            rpc("_sakti/tools/list", {"sessionId": session}, -32601)
+            text = "null"
+            if "Decide whether this completed Plan exchange" in instructions:
+                (root / "auto-proposal").touch()
+                project, = json.JSONDecoder().raw_decode(instructions.split("\nProjects: ", 1)[1])[0]
+                text = json.dumps({
+                    "brief": {"title": "Fallback", "objective": "Update the API.",
+                              "constraints": [], "acceptance_criteria": ["One response."],
+                              "exploration_ids": []},
+                    "projects": [{"project_id": project["project_id"], "base_branch": project["base_branch"]}],
+                    "leader_selection": None,
+                })
+            if "Produce the updated SpecificationContent" in current:
+                (root / "draft-pass").touch()
+            if "Project inventory (JSON): " in instructions:
+                project, = json.loads(instructions.split("Project inventory (JSON): ", 1)[1])
+                assert "source.txt" in project["paths"]
+                text = json.dumps({"files": [{"project_id": project["project_id"], "path": "source.txt"}]})
+        send(method="session/update", params={"sessionId": session, "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}})
+        result = {"stopReason": "end_turn"}
+    elif method == "session/cancel":
+        break
+    else:
+        raise AssertionError(method)
+    send(id=req["id"], result=result)

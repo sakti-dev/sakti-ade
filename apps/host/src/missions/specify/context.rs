@@ -119,6 +119,6 @@ pub(super) fn instructions(
         "Discuss the shared Mission specification; do not claim an approval, a Build, or a file change."
     };
     Ok(format!(
-        "Read-only Specify. No tools, commands, extensions, or filesystem actions. {purpose}\nApproved brief (including evidence references): {brief}\nParticipating projects: {members}\nCurrent technical draft: {current}"
+        "Read-only Specify. No commands, extensions, connectors or filesystem actions. Only a Host-offered Sakti review request is allowed. {purpose}\nApproved brief (including evidence references): {brief}\nParticipating projects: {members}\nCurrent technical draft: {current}"
     ))
 }

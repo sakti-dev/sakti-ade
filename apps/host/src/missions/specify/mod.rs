@@ -9,12 +9,12 @@ use rusqlite::{Connection, TransactionBehavior};
 use sakti_protocol::{
     AgentSelection, BuildPreparation, Mission, MissionSpecification, SpecificationRevision,
 };
-use sakti_runtime_contract::RunPort;
+use sakti_runtime_contract::{RunPort, RunRequest};
 use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tokio::sync::{Mutex, Notify};
 
@@ -32,9 +32,14 @@ pub(crate) struct Ports {
 
 #[derive(Clone)]
 pub(crate) struct Specify(Arc<Inner>);
+type PendingReview = Arc<OnceLock<u32>>;
+type LeaderTools =
+    Arc<dyn Fn(&Mission, &RunRequest, u32) -> (RunPort, PendingReview) + Send + Sync>;
+
 struct Inner {
     root: PathBuf,
     ports: Ports,
+    tools: OnceLock<LeaderTools>,
     wake: Notify,
     // Serializes default resolution across awaits. SQLite remains the gate authority.
     accepting: Mutex<()>,
@@ -93,6 +98,7 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
     let service = Specify(Arc::new(Inner {
         root,
         ports,
+        tools: OnceLock::new(),
         wake: Notify::new(),
         accepting: Mutex::new(()),
         driver: Mutex::new(()),
@@ -107,6 +113,14 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
 }
 
 impl Specify {
+    #[allow(dead_code, reason = "Standalone Specify tests have no managed harness")]
+    pub(crate) fn install_tools(&self, tools: LeaderTools) -> Result<(), String> {
+        self.0
+            .tools
+            .set(tools)
+            .map_err(|_| "Specify tools already set".to_owned())
+    }
+
     async fn read<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection) -> ResultOf<T> + Send + 'static,

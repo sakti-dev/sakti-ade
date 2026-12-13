@@ -78,6 +78,12 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         }
         lifecycle::park(&tx)?;
         recover_preparations(&tx)?;
+        // Like mission_preparations, feature tables are additive even for a
+        // current v15 database. Install both before dispatch or roll back both.
+        tx.execute_batch(include_str!("../../sql/migrations/startup-toolkits.sql"))?;
+        // IF NOT EXISTS must not hide a table-name collision on upgrade.
+        tx.prepare("SELECT request_id,proposal FROM toolkit_plan_decisions")?;
+        tx.prepare("SELECT mission_id,revision,turn_id FROM toolkit_build_requests")?;
         tx.commit()
     };
     apply().map_err(|_| "Could not migrate Plan services".to_owned())

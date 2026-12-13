@@ -19,7 +19,7 @@ use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
     agents, db,
-    harnesses::Harnesses,
+    harnesses::{Harnesses, toolkits},
     missions::{
         approval::{self, Missions, Ports},
         build as builds, integration as worker_integration,
@@ -61,6 +61,19 @@ impl Services {
         })
         .await
         .map_err(|_| "Service startup failed")??;
+        let plan_runtime = runtime.clone();
+        plan.harness
+            .plan_tools
+            .set(Arc::new(move |turn, projects| {
+                toolkits::plan(&plan_runtime, turn, projects, |input| {
+                    approval::valid_tool_input(input)
+                        && input
+                            .projects
+                            .iter()
+                            .all(|p| builds::git::branch(&p.base_branch))
+                })
+            }))
+            .map_err(|_| "Plan tools already set")?;
         let ports = ports(
             root.clone(),
             plan.clone(),
@@ -80,11 +93,15 @@ impl Services {
         let data = root.clone();
         let build_missions = missions.clone();
         let ports = specify_ports(missions.clone(), agents.clone(), plan.harness.run.clone());
+        let specify_runtime = runtime.clone();
         let (specify, builds) = tokio::task::spawn_blocking(move || {
             // The hint reads only the durable Build ledger. A weak reference
             // breaks ownership, and approved_revision never calls the hint.
             let (ports, ledger) = ports;
             let specify = specify::open(&data, ports)?;
+            specify.install_tools(Arc::new(move |mission, request, revision| {
+                toolkits::leader(&specify_runtime, mission, request, revision)
+            }))?;
             let builds = Arc::new(builds::open(
                 &data,
                 build_ports(data.clone(), specify.clone(), build_missions),
@@ -486,6 +503,11 @@ async fn prepare_proposal(
     turn: PlanTurn,
     stop: watch::Receiver<bool>,
 ) -> Result<Option<ProposalInput>, String> {
+    // This runs behind the existing unique preparation claim and completed
+    // origin check. Reuse Missions::draft for Git, evidence and agent validation.
+    if let Some(input) = toolkits::proposal(&root, &turn.request_id).await? {
+        return Ok(Some(input));
+    }
     let registry = plan.projects().await.map_err(|_| "store_unavailable")?;
     let mut candidates = Vec::new();
     for project in registry.projects.into_iter().take(128) {

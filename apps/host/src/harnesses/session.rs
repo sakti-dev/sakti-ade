@@ -4,6 +4,7 @@ use super::{
     process::Tree,
     providers,
     registry::Record,
+    toolkits,
 };
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentDescriptor, AgentModel, AgentOption,
@@ -324,7 +325,7 @@ pub(super) async fn exchange(
     stop: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Ready, RunFailure> {
-    exchange_inner(root, cwd, rec, path, input, stop, shutdown, None).await
+    exchange_inner(root, cwd, rec, path, input, stop, shutdown, None, None).await
 }
 
 #[allow(
@@ -376,6 +377,7 @@ pub(super) async fn exchange_inner(
     stop: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
     worker: Option<(&mpsc::Sender<WorkerSignal>, &str)>,
+    tools: Option<&std::sync::Arc<toolkits::Grant>>,
 ) -> Result<Ready, RunFailure> {
     let pre = |e| fail(e, false);
     if *stop.borrow() || *shutdown.borrow() {
@@ -422,7 +424,7 @@ pub(super) async fn exchange_inner(
     let launch_id = tree.child.id();
     let sent = AtomicBool::new(false);
     let task = async {
-        let (session, d) = timeout(Duration::from_secs(15), async {
+        let (session, d, negotiated) = timeout(Duration::from_secs(15), async {
             tree.verify()?;
             if let Some(tx) = worker {
                 let (ack, accepted) = tokio::sync::oneshot::channel();
@@ -489,7 +491,10 @@ pub(super) async fn exchange_inner(
                     return Err(E::PolicyUnsupported);
                 }
             }
-            Ok::<_, E>((id, d))
+            let negotiated = worker.is_none()
+                && profile == providers::Profile::RestrictedVibe
+                && init["agentCapabilities"]["_meta"]["saktiTools"] == 1;
+            Ok::<_, E>((id, d, negotiated))
         })
         .await
         .map_err(|_| E::Timeout)??;
@@ -508,14 +513,13 @@ pub(super) async fn exchange_inner(
             accepted.await.map_err(|_| E::Cancelled)?;
         }
         tree.verify()?;
+        let mut params = json!({"sessionId":session,"prompt":input.prompt});
+        if negotiated && let Some(grant) = tools {
+            rpc.tools = Some(toolkits::Session::start(grant, &session, &mut params));
+        }
         // Set BEFORE the first prompt byte can reach the process.
         sent.store(true, Ordering::Release);
-        let id = rpc
-            .start(
-                "session/prompt",
-                json!({"sessionId":session,"prompt":input.prompt}),
-            )
-            .await?;
+        let id = rpc.start("session/prompt", params).await?;
         let mut total = 0;
         let mut nonblank = false;
         loop {
@@ -544,6 +548,9 @@ pub(super) async fn exchange_inner(
                 Frame::Result(v) => {
                     if !nonblank || v["stopReason"] != "end_turn" {
                         return Err(E::Protocol);
+                    }
+                    if let Some(tools) = rpc.tools.take() {
+                        tools.finish();
                     }
                     break;
                 }

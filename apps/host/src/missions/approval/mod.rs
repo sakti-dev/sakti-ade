@@ -98,6 +98,14 @@ fn conflict(
     }))
 }
 
+#[allow(
+    dead_code,
+    reason = "Standalone approval tests omit the managed toolkit"
+)]
+pub(crate) fn valid_tool_input(input: &ProposalInput) -> bool {
+    checks::input(input).is_ok()
+}
+
 pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Missions, String> {
     let path = data_dir.join("host.sqlite3");
     let conn = store::connect(&path).map_err(|e| e.code())?;

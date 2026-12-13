@@ -11,6 +11,8 @@ pub(crate) mod process;
 mod providers;
 mod registry;
 mod session;
+#[path = "../toolkits/mod.rs"]
+pub(crate) mod toolkits;
 #[path = "../worker_execution/codex/rpc.rs"]
 pub(crate) mod worker_rpc;
 
@@ -91,11 +93,19 @@ impl Harnesses {
         Ok(catalog_view::catalog(&self.0.root))
     }
     pub(crate) fn run_port(&self) -> RunPort {
+        self.scoped_port(None)
+    }
+
+    fn scoped_port(&self, tools: Option<Arc<toolkits::Grant>>) -> RunPort {
         let h = self.clone();
         Arc::new(move |req, tx, stop| {
             let h = h.clone();
+            let tools = tools.clone();
             Box::pin(async move {
                 let pre = |e| session::fail(e, false);
+                if tools.as_ref().is_some_and(|t| !t.claim(&req)) {
+                    return Err(pre(E::PolicyUnsupported));
+                }
                 let lease = h.lease().map_err(pre)?;
                 let job = tokio::spawn(async move {
                     let _lease = lease;
@@ -109,7 +119,7 @@ impl Harnesses {
                     };
                     let mut last = pre(E::Unavailable);
                     for path in launch::candidates(&h.0.root, rec).into_iter().take(5) {
-                        match session::exchange(
+                        match session::exchange_inner(
                             &h.0.root,
                             &req.cwd,
                             rec,
@@ -117,6 +127,8 @@ impl Harnesses {
                             Some(&input),
                             stop.clone(),
                             h.0.stop.subscribe(),
+                            None,
+                            tools.as_ref(),
                         )
                         .await
                         {
@@ -227,6 +239,7 @@ impl Harnesses {
             stop,
             self.0.stop.subscribe(),
             Some((&signals, operation_id)),
+            None,
         )
         .await
         .map(|_| ())

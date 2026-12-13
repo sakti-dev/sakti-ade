@@ -1,0 +1,241 @@
+//! Real Host, untrusted deterministic ACP subprocess, ordinary HTTP sessions.
+mod agent_toolkits_fixtures;
+#[allow(dead_code)]
+mod support;
+
+use agent_toolkits_fixtures::Host;
+use reqwest::Method;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use support::{Case, MISSION, fixture, id, turn};
+
+const PLAN: &str = "/v1/plan/turns";
+
+fn count(case: &Case, table: &str) -> i64 {
+    Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+async fn save(host: &Host, spec: &str, expected: u32) -> Value {
+    let body = json!({
+        "request_id":id(),"expected_revision":expected,
+        "content":{"markdown":format!("Saved revision {}",expected+1),"projects":[]}
+    });
+    host.request(Method::PUT, spec, &body, 201).await
+}
+
+async fn completed(host: &Host, path: &str, turn: &Value) {
+    host.poll(&format!("{path}/conversation"), |v| {
+        v["turns"].as_array().unwrap().iter().any(|t| {
+            t["turn_id"] == turn["turn_id"]
+                && t["status"] == "completed"
+                && t["assistant_text"] == "Review requested."
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approval() {
+    let case = Case::new();
+    case.repositories();
+    let host = Host::start(&case).await;
+    let project = host
+        .post("/v1/projects", &json!({"path":case.0.join("API")}), 201)
+        .await;
+    for (text, state) in [("plan-fail", "failed"), ("plan-invalid", "completed")] {
+        let request = json!({"request_id":id(),"text":text});
+        host.post(PLAN, &request, 202).await;
+        host.poll("/v1/plan", |v| {
+            v["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["request_id"] == request["request_id"] && t["status"] == state)
+        })
+        .await;
+        assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
+    }
+
+    let other = host
+        .post("/v1/projects", &json!({"path":case.0.join("Desktop")}), 201)
+        .await;
+    std::fs::write(
+        case.0.join("excluded"),
+        other["project_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    case.hold("plan-stage");
+    let origin = id();
+    let request = json!({
+        "request_id":origin,"text":"plan-stage","project_ids":[project["project_id"]]
+    });
+    host.post(PLAN, &request, 202).await;
+    case.reached("plan-stage").await;
+    let query = format!("/v1/mission-proposals?origin_request_id={origin}");
+    assert_eq!(host.get(&query).await["proposals"], json!([]));
+    assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
+    case.release("plan-stage");
+    let proposals = host.poll(&query, |v| v["proposals"][0].is_object()).await;
+    let draft = &proposals["proposals"][0];
+    assert_eq!(draft["status"], "draft");
+    assert_eq!(draft["brief"]["title"], "Scoped draft");
+    assert_eq!(draft["origin_request_id"], origin);
+    assert_eq!(
+        draft["brief"]["exploration_ids"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(draft["projects"][0]["project_id"], project["project_id"]);
+    assert_eq!(draft["projects"][0]["base_branch"], "refs/heads/main");
+    assert_eq!(host.post(PLAN, &request, 200).await["status"], "completed");
+    assert_eq!(count(&case, "mission_proposals"), 1);
+    assert_eq!(count(&case, "mission_approvals"), 0);
+    assert!(!case.0.join("auto-proposal").exists());
+
+    let approve = format!(
+        "/v1/mission-proposals/{}/approval",
+        draft["proposal_id"].as_str().unwrap()
+    );
+    let mut choice = fixture("mission/approve");
+    choice["revision"] = json!(2);
+    host.post(&approve, &choice, 409).await;
+    choice["revision"] = draft["revision"].clone();
+    let accepted = host.post(&approve, &choice, 201).await;
+    let mission = &accepted["mission"];
+    assert_eq!(mission["brief"], draft["brief"]);
+    assert_eq!(mission["projects"], draft["projects"]);
+    let path = format!("/v1/missions/{}", mission["mission_id"].as_str().unwrap());
+    host.poll(&path, |m| m["leader_attempt"]["status"] == "completed")
+        .await;
+    let spec = format!("{path}/specification");
+    let revision = save(&host, &spec, 0).await;
+    let turns = format!("{path}/turns");
+    let message = turn("review");
+    let reply = host.post(&turns, &message, 202).await;
+    completed(&host, &path, &reply).await;
+    assert_eq!(
+        host.post(&turns, &message, 200).await["turn_id"],
+        reply["turn_id"]
+    );
+    let again = host.post(&turns, &turn("repeat"), 202).await;
+    completed(&host, &path, &again).await;
+    assert_eq!(count(&case, "toolkit_build_requests"), 1);
+    assert!(!case.0.join("draft-pass").exists());
+    host.stop().await;
+
+    let host = Host::start(&case).await;
+    assert_eq!(case.version(), 15);
+    assert_eq!(count(&case, "mission_proposals"), 1);
+    let state = host.get(&spec).await;
+    assert_eq!(state["current"], revision);
+    assert_eq!(state["requested_build_revision"], 1);
+    assert!(state["approved_revision"].is_null());
+    let preview = format!("{path}/build-preview");
+    host.request(Method::GET, &preview, &Value::Null, 422).await;
+    let approval = json!({"request_id":id(),"revision":state["requested_build_revision"]});
+    assert_eq!(
+        host.post(&format!("{spec}/approval"), &approval, 200).await,
+        revision
+    );
+    let preview = host.get(&preview).await;
+    assert_eq!(preview["specification"], revision);
+    let mut build = json!({
+        "request_id":id(),"specification_revision":2,"projects":preview["projects"]
+    });
+    let endpoint = format!("{path}/build");
+    host.post(&endpoint, &build, 409).await;
+    assert_eq!(count(&case, "build_authorizations"), 0);
+    assert_eq!(count(&case, "worker_runs"), 0);
+    assert!(!case.0.join("created").exists());
+    build["specification_revision"] = revision["revision"].clone();
+    let authorized = host.post(&endpoint, &build, 202).await;
+    assert_eq!(authorized["specification_revision"], revision["revision"]);
+    let state = host.get(&spec).await;
+    assert!(state.get("requested_build_revision").is_none());
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
+    let case = Case::new();
+    case.schema4();
+    let host = Host::start(&case).await;
+    let turns = format!("{MISSION}/turns");
+    let spec = format!("{MISSION}/specification");
+    save(&host, &spec, 0).await;
+    case.hold("cancel");
+    let running = host.post(&turns, &turn("cancel"), 202).await;
+    case.reached("cancel").await;
+    let cancel = json!({"request_id":id(),"expected_turn_id":running["turn_id"]});
+    let cancelled = host.post(&format!("{turns}/cancel"), &cancel, 200).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(count(&case, "toolkit_build_requests"), 0);
+
+    case.hold("stale");
+    let stale = host.post(&turns, &turn("stale"), 202).await;
+    case.reached("stale").await;
+    let replacement = save(&host, &spec, 1).await;
+    case.release("stale");
+    completed(&host, MISSION, &stale).await;
+    assert_eq!(count(&case, "toolkit_build_requests"), 0);
+    assert_eq!(host.get(&spec).await["current"], replacement);
+    let fresh = host.post(&turns, &turn("current"), 202).await;
+    completed(&host, MISSION, &fresh).await;
+    assert_eq!(host.get(&spec).await["requested_build_revision"], 2);
+    save(&host, &spec, 2).await;
+    let state = host.get(&spec).await;
+    assert!(state.get("requested_build_revision").is_none());
+    let old = json!({"request_id":id(),"revision":2});
+    host.post(&format!("{spec}/approval"), &old, 409).await;
+    assert_eq!(count(&case, "build_authorizations"), 0);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn unadvertised_transport_uses_existing_structured_proposal_pass() {
+    let case = Case::new();
+    case.repositories();
+    std::fs::write(case.0.join("legacy"), "").unwrap();
+    let host = Host::start(&case).await;
+    host.post("/v1/projects", &json!({"path":case.0.join("API")}), 201)
+        .await;
+    let origin = id();
+    let body = json!({"request_id":origin,"text":"Implement an API change"});
+    host.post(PLAN, &body, 202).await;
+    let query = format!("/v1/mission-proposals?origin_request_id={origin}");
+    let page = host.poll(&query, |v| v["proposals"][0].is_object()).await;
+    assert_eq!(page["proposals"][0]["brief"]["title"], "Fallback");
+    assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
+    assert!(case.0.join("auto-proposal").exists());
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn toolkit_collision_rolls_back_the_existing_services_upgrade() {
+    let case = Case::new();
+    let original = case.schema4();
+    let db = Connection::open(case.database()).unwrap();
+    db.execute_batch("CREATE TABLE toolkit_build_requests(sentinel TEXT)")
+        .unwrap();
+    case.rejects("Could not migrate Plan services").await;
+    assert_eq!(case.version(), 4);
+    let absent: bool = db
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='toolkit_plan_decisions')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(absent);
+    db.execute_batch("DROP TABLE toolkit_build_requests")
+        .unwrap();
+    drop(db);
+    let host = case.start().await;
+    assert_eq!(case.version(), 15);
+    assert_eq!(host.get(MISSION).await, original);
+    assert_eq!(count(&case, "toolkit_build_requests"), 0);
+    assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
+    host.stop().await;
+}

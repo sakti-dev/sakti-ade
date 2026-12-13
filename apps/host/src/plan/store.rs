@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sakti_protocol::{
     Exploration, PlanProject, PlanSnapshot, PlanTurn, PlanTurnErrorCode, PlanTurnStatus, Project,
-    ProjectSnapshot, SubmitPlanTurn,
+    ProjectSnapshot, ProposalInput, SubmitPlanTurn,
 };
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -16,6 +16,14 @@ const CONTEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub(super) struct Store(PathBuf);
+
+// Distinguish an adapter without the negotiated transport from a managed
+// session that chose not to propose anything (or made only rejected calls).
+pub(super) enum Decision {
+    Automatic,
+    Skip,
+    Propose(Box<ProposalInput>),
+}
 
 pub(super) enum Acceptance {
     New(PlanTurn),
@@ -278,6 +286,8 @@ impl Store {
         request_id: String,
         error: Option<PlanTurnErrorCode>,
         project: Option<String>,
+        decision: Decision,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) -> rusqlite::Result<()> {
         use PlanTurnErrorCode::*;
         let (status, code) = match error {
@@ -293,6 +303,13 @@ impl Store {
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let exploration = exploration_for_turn(&tx, &request_id)?;
+            // A stop can arrive while waiting on SQLite. Check only after
+            // acquiring the writer, before publishing either completed row.
+            let (status, code) = if error.is_none() && *stop.borrow() {
+                ("interrupted", Some("host_interrupted"))
+            } else {
+                (status, code)
+            };
             if project.is_some() && exploration.is_none() {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -308,6 +325,28 @@ impl Store {
                      WHERE exploration_id=?1 AND status='running'",
                     params![link, status, code, project],
                 )?)?;
+            }
+            // The preparation pump cannot observe a completed origin without
+            // its tool decision. Failed/interrupted exchanges publish nothing.
+            if status == "completed" {
+                match decision {
+                    Decision::Automatic => {}
+                    Decision::Propose(input) => {
+                        let body = serde_json::to_string(&input)
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                        tx.execute(
+                            "INSERT INTO toolkit_plan_decisions(request_id,proposal) VALUES(?,?)",
+                            params![request_id, body],
+                        )?;
+                    }
+                    Decision::Skip => {
+                        tx.execute(
+                            "INSERT INTO mission_preparations(request_id,state)
+                             VALUES(?,'skipped')",
+                            [request_id],
+                        )?;
+                    }
+                }
             }
             tx.commit()
         })
@@ -523,7 +562,9 @@ mod tests {
                 .finish(
                     request_id,
                     Some(PlanTurnErrorCode::ProjectUnavailable),
-                    Some(outsider)
+                    Some(outsider),
+                    Decision::Automatic,
+                    tokio::sync::watch::channel(false).1,
                 )
                 .await
                 .is_err()

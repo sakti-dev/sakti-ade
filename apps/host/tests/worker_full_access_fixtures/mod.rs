@@ -21,6 +21,8 @@ mod providers;
 mod registry;
 #[path = "../../src/harnesses/session.rs"]
 mod session;
+#[path = "../../src/toolkits/mod.rs"]
+mod toolkits;
 #[path = "../../src/worker_execution/codex/rpc.rs"]
 pub(crate) mod worker_rpc;
 pub(crate) use session::WorkerSignal;
@@ -60,6 +62,9 @@ pub(crate) fn open(_: &Path) -> Result<Harnesses, String> {
 impl Harnesses {
     pub(crate) fn run_port(&self) -> sakti_runtime_contract::RunPort {
         panic!("no read-only runtime in a Worker adapter test")
+    }
+    fn scoped_port(&self, _: Option<Arc<toolkits::Grant>>) -> sakti_runtime_contract::RunPort {
+        panic!("no scoped read-only runtime in a Worker adapter test")
     }
     pub(crate) async fn preflight_default(&self) -> Result<(), String> {
         panic!("no preflight")

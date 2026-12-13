@@ -200,13 +200,44 @@ async fn cancel(
         }
     }
 }
+#[derive(Serialize)]
+struct ReviewState {
+    #[serde(flatten)]
+    specification: MissionSpecification,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_build_revision: Option<u32>,
+}
+
 async fn specification(
     State(s): State<Specify>,
     Path(id): Path<String>,
-) -> ResultOf<Json<MissionSpecification>> {
+) -> ResultOf<Json<ReviewState>> {
     let id = context::uuid(&id)?;
     s.mission(&id).await?;
-    Ok(Json(s.read(move |c| store::specification(c, &id)).await?))
+    let managed = s.0.tools.get().is_some();
+    let state = s
+        .read(move |c| {
+            let specification = store::specification(c, &id)?;
+            let requested_build_revision = if managed {
+                use rusqlite::OptionalExtension;
+                c.query_row(
+                    "SELECT revision FROM toolkit_build_requests r
+                     JOIN mission_delivery_gate g USING(mission_id)
+                     WHERE r.mission_id=? AND r.revision=g.spec_revision AND g.build_id IS NULL",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            Ok(ReviewState {
+                specification,
+                requested_build_revision,
+            })
+        })
+        .await?;
+    Ok(Json(state))
 }
 async fn revision(
     State(s): State<Specify>,

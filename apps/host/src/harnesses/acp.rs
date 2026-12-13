@@ -14,6 +14,7 @@ pub(super) struct Rpc {
     pub options: Option<Value>,
     pub model: Option<String>,
     pub session_id: Option<String>,
+    pub tools: Option<super::toolkits::Session>,
 }
 impl Rpc {
     pub fn new(i: ChildStdin, o: ChildStdout) -> Self {
@@ -24,6 +25,7 @@ impl Rpc {
             options: None,
             model: None,
             session_id: None,
+            tools: None,
         }
     }
     pub async fn send(&mut self, msg: &Value) -> Result<(), Code> {
@@ -79,6 +81,10 @@ impl Rpc {
                 }
                 let resp = if m == "session/request_permission" {
                     json!({"jsonrpc":"2.0","id":peer_id,"result":{"outcome":{"outcome":"cancelled"}}})
+                } else if let Some(tools) = &mut self.tools
+                    && super::toolkits::Session::supports(m)
+                {
+                    tools.respond(peer_id, m, &msg["params"], &buf).await
                 } else {
                     json!({"jsonrpc":"2.0","id":peer_id,"error":{"code":-32601,"message":"Method not supported"}})
                 };

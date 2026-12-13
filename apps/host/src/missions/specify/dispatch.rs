@@ -1,7 +1,9 @@
-use super::{Fault, ResultOf, STORE, Specify, artifacts, context, store};
+use super::{Fault, PendingReview, ResultOf, STORE, Specify, artifacts, context, store};
 use rusqlite::{Connection, OptionalExtension, params};
-use sakti_protocol::{Mission, MissionTurn, SpecificationContent};
-use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunEvent, RunPurpose, RunRequest};
+use sakti_protocol::{Mission, MissionPhase, MissionTurn, SpecificationContent};
+use sakti_runtime_contract::{
+    DispatchState, RunErrorCode as E, RunEvent, RunPort, RunPurpose, RunRequest,
+};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -135,29 +137,79 @@ impl Specify {
     async fn execute(&self, job: Job, stop: watch::Receiver<bool>) -> ResultOf<()> {
         let context = self.prepare(&job).await;
         let mut draft = None;
+        let mut review = None;
         let stopped = *stop.borrow();
         let result = if stopped {
             End::HostStop
         } else if self.cancelled(&job.id).await? {
             End::Cancelled
         } else if let Ok((mission, req)) = context {
+            // The initial discussion and private draft pass have no saved
+            // revision to present or no interactive authority, respectively.
+            let (run, pending) = match self.0.tools.get() {
+                Some(tools) if job.revision > 0 && mission.phase == MissionPhase::Specify => {
+                    tools(&mission, &req, job.revision)
+                }
+                _ => (self.0.ports.run.clone(), PendingReview::default()),
+            };
             let (outcome, reply) = self
-                .invoke(&job.id, req.clone(), stop.clone(), true)
+                .invoke(&job.id, req.clone(), stop.clone(), Some(run))
                 .await?;
             if matches!(outcome, End::Success) {
-                draft = Some((mission, req, reply));
+                review = pending.get().copied();
+                if review.is_none() {
+                    draft = Some((mission, req, reply));
+                }
             }
             outcome
         } else {
             End::Fail(E::Protocol, DispatchState::NotDispatched)
         };
         let id = job.id.clone();
-        let completed=self.write(move|c|{
-            let user:bool=c.query_row("SELECT cancel_requested FROM specify_turns WHERE turn_id=?",[&id],|r|r.get(0))?;
-            let (state,err,evidence)=if user {End::Cancelled} else {result}.fields();
-            if c.execute("UPDATE specify_turns SET state=?,error=?,dispatch_evidence=? WHERE turn_id=? AND state='running'",params![state,err,evidence,id])?!=1{return Err(STORE);}
-            Ok(state=="completed")
-        }).await?;
+        let mission = job.mission.clone();
+        let stopping = stop.clone();
+        let completed = self
+            .write(move |c| {
+                let user: bool = c.query_row(
+                    "SELECT cancel_requested FROM specify_turns WHERE turn_id=? AND mission_id=?",
+                    params![id, mission],
+                    |r| r.get(0),
+                )?;
+                let (state, err, evidence) = if user {
+                    End::Cancelled
+                } else if *stopping.borrow() {
+                    End::HostStop
+                } else {
+                    result
+                }
+                .fields();
+                if c.execute(
+                    "UPDATE specify_turns SET state=?,error=?,dispatch_evidence=?
+                     WHERE turn_id=? AND state='running'",
+                    params![state, err, evidence, id],
+                )? != 1
+                {
+                    return Err(STORE);
+                }
+                if state == "completed"
+                    && let Some(revision) = review
+                {
+                    // A simultaneous save or Build wins. Never retarget a stale
+                    // request or run the automatic draft pass over its revision.
+                    c.execute(
+                        "INSERT INTO toolkit_build_requests(mission_id,revision,turn_id)
+                         SELECT t.mission_id,g.spec_revision,t.turn_id FROM specify_turns t
+                         JOIN mission_delivery_gate g USING(mission_id)
+                         WHERE t.turn_id=?1 AND t.mission_id=?2 AND t.state='completed'
+                         AND t.cancel_requested=0 AND t.revision_at_submit=?3
+                         AND g.spec_revision=?3 AND g.build_id IS NULL
+                         ON CONFLICT(mission_id,revision) DO NOTHING",
+                        params![id, mission, revision],
+                    )?;
+                }
+                Ok(state == "completed")
+            })
+            .await?;
         let stopped = *stop.borrow();
         if completed
             && let Some((mission, req, reply)) = draft
@@ -219,7 +271,7 @@ impl Specify {
         req.prompt =
             "Produce the updated SpecificationContent object, or null if no draft is warranted."
                 .into();
-        let (end, output) = self.invoke(&job.id, req, stop, false).await?;
+        let (end, output) = self.invoke(&job.id, req, stop, None).await?;
         if !matches!(end, End::Success) {
             return Err(Fault::Code("draft_failed"));
         }
@@ -248,14 +300,16 @@ impl Specify {
         id: &str,
         req: RunRequest,
         mut host: watch::Receiver<bool>,
-        persist: bool,
+        interactive: Option<RunPort>,
     ) -> ResultOf<(End, String)> {
         if *host.borrow() {
             return Ok((End::HostStop, String::new()));
         }
         let (tx, mut rx) = mpsc::channel(8);
         let (kill, signal) = watch::channel(false);
-        let mut run = (self.0.ports.run)(req, tx, signal);
+        let persist = interactive.is_some();
+        let port = interactive.as_ref().unwrap_or(&self.0.ports.run);
+        let mut run = port(req, tx, signal);
         let mut result = None;
         let mut open = true;
         let mut override_end = None;
