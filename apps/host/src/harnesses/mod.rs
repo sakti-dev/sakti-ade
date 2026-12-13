@@ -2,6 +2,12 @@
 mod acp;
 mod archive;
 pub(crate) mod catalog_view;
+#[path = "../toolkits/codedb/mod.rs"]
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Test crates mount subsets of the Host")
+)]
+pub(crate) mod codedb;
 mod disk;
 mod http;
 mod installation;

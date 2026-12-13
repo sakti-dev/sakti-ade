@@ -7,6 +7,7 @@ use crate::{
         worker_rpc::{
             self as rpc, NativeSpec, Rpc, Spec,
             acp::{bound, listed, result, setting},
+            codedb_vibe,
         },
     },
     worker_execution::{
@@ -87,12 +88,29 @@ const NATIVE: NativeSpec = NativeSpec {
     exchange: |wire, run, base, store| Box::pin(turn(wire, run, base, store)),
 };
 
+// Bind the exact tool ceiling and launch descriptor in addition to (not
+// instead of) the existing mode, selection, install and session evidence.
+// Unavailable CodeDB retains the old no-MCP identity byte for byte.
+fn effective(base: [u8; 32], server: Option<&Value>) -> [u8; 32] {
+    let Some(server) = server else { return base };
+    let mut digest = Sha256::new();
+    digest.update(b"sakti.worker.vibe.codedb.v1");
+    digest.update(base);
+    digest.update(json!([codedb_vibe::TOOLS, server]).to_string());
+    digest.finalize().into()
+}
+
 pub(crate) fn native_verified(harnesses: &Harnesses, run: &WorkerRun) -> Option<Verified> {
-    rpc::native_verified(harnesses, run, &BASE)
+    let mut proof = rpc::native_verified(harnesses, run, &BASE)?;
+    let server = codedb_vibe::select(&run.data_root, &run.cwd, BASE.version);
+    proof.policy = effective(proof.policy, server.as_ref());
+    Some(proof)
 }
 
 pub(crate) fn native_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
-    rpc::native_port(harnesses, &NATIVE, store)
+    rpc::native_port_with_mcp(harnesses, &NATIVE, store, |cmd, run, home| {
+        codedb_vibe::prepare(cmd, home, &run.data_root, &run.cwd, BASE.version)
+    })
 }
 
 fn update<'a>(frame: &'a Value, sid: &str) -> Result<&'a Value, E> {
@@ -243,15 +261,18 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -
     if expected != restore {
         return Err(E::PolicyUnsupported);
     }
+    let server = wire.mcp_server.take();
+    let servers = Value::Array(server.iter().cloned().collect());
     let opened = if let Some(id) = restore.as_deref() {
         let mut frame = worker_load(&init, &run.cwd, id).ok_or(E::PolicyUnsupported)?;
+        frame["params"]["mcpServers"] = servers;
         call(wire, 4, "session/load", frame["params"].take()).await?
     } else {
         call(
             wire,
             4,
             "session/new",
-            json!({"cwd":run.cwd,"mcpServers":[]}),
+            json!({"cwd":run.cwd,"mcpServers":servers}),
         )
         .await?
     };
@@ -282,8 +303,11 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -
             }
         }
     }
-    let policy = observed(run, &options)?;
-    let prompt = wire.prompt(run, store, sid, Some(policy), base).await?;
+    let policy = effective(observed(run, &options)?, server.as_ref());
+    let mut prompt = wire.prompt(run, store, sid, Some(policy), base).await?;
+    if server.is_some() {
+        prompt = codedb_vibe::guided(&prompt);
+    }
     wire.dispatch(
         &json!({"jsonrpc":"2.0","id":8,"method":"session/prompt",
             "params":{"sessionId":sid,"prompt":[{"type":"text","text":prompt}]}}),

@@ -6,6 +6,8 @@ mod acp;
 mod archive;
 #[path = "../../src/harnesses/catalog_view.rs"]
 pub(crate) mod catalog_view;
+#[path = "../../src/toolkits/codedb/mod.rs"]
+pub(crate) mod codedb;
 #[path = "../../src/harnesses/disk.rs"]
 mod disk;
 #[path = "../../src/harnesses/installation.rs"]

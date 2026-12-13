@@ -35,6 +35,10 @@ fn worker_pi_extension() -> &'static str {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Never acquire the HTTP listener or the Host store lock for a Worker tool.
+    if let Some(status) = harnesses::codedb::entry().await {
+        return status;
+    }
     let filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::INFO.into())
         .from_env_lossy();

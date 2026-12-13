@@ -1,6 +1,10 @@
 //! Pinned Pi 0.99 JSONL: a prompt response is preflight, not completion.
 //! One outstanding command; no steering, retry, implicit restore or bash RPC.
-use super::launch::{self, Launch};
+use super::{
+    codedb::{self, Tools},
+    launch::{self, Launch},
+};
+use crate::lifecycle_contract::PermissionMode;
 use crate::worker_execution::{
     WorkerEvent, WorkerRun,
     native_resume::{Negotiation, Request, Response, evidence, pi as resume},
@@ -33,6 +37,8 @@ pub(super) struct Rpc {
     native: bool,
     store: Option<PathBuf>,
     prior: usize,
+    tools: Tools,
+    codedb: bool,
 }
 
 #[derive(PartialEq)]
@@ -46,7 +52,8 @@ pub(super) struct State {
 impl State {
     pub(super) fn policy(&self, run: &WorkerRun) -> Result<[u8; 32], E> {
         let model = format!("{}/{}", self.provider, self.id);
-        evidence::policy(run, &model, Some(&self.thinking)).ok_or(CONFIG)
+        let policy = evidence::policy(run, &model, Some(&self.thinking)).ok_or(CONFIG)?;
+        Ok(codedb::policy(run, policy))
     }
 }
 
@@ -84,10 +91,23 @@ impl Rpc {
             native,
             store: None,
             prior: 0,
+            tools: Tools::default(),
+            codedb: false,
         }
     }
 
     async fn frame(&mut self) -> Result<Value, E> {
+        loop {
+            let v = self.raw_frame().await?;
+            // The Host hook connects only during the authorized prompt. Keep the
+            // original strict unsolicited-output checks at every earlier fence.
+            if !self.codedb || !codedb::diagnostic(&v) {
+                return Ok(v);
+            }
+        }
+    }
+
+    async fn raw_frame(&mut self) -> Result<Value, E> {
         self.frames += 1;
         let mut line = Vec::new();
         loop {
@@ -107,7 +127,7 @@ impl Rpc {
                 break;
             }
         }
-        let v = if self.native {
+        let v = if self.native || self.codedb {
             serde_json::from_slice::<evidence::Unique>(&line)
                 .map_err(|_| BAD)?
                 .0
@@ -292,6 +312,12 @@ impl Rpc {
                 .map_err(|_| BAD)?;
             0
         };
+        if self.prior > 0 && run.permission_mode == PermissionMode::FullAccess {
+            let store = dir.to_owned();
+            self.tools = tokio::task::spawn_blocking(move || Tools::prior(&store))
+                .await
+                .map_err(|_| BAD)??;
+        }
         let frame = resume::restore(run, dir).ok_or(BAD)?;
         let result = self.call("switch_session", frame).await?;
         if result["cancelled"] != false {
@@ -315,22 +341,23 @@ impl Rpc {
         Ok(v)
     }
 
-    async fn input_messages(&mut self, prompt: &str) -> Result<(), E> {
-        let system = self.event("message_start").await?["message"].take();
-        let tools = system["toolsAdded"].as_array().ok_or(BAD)?;
-        if system["role"] != "system"
-            || tools.len() != 4
-            || ["read", "bash", "edit", "write"]
-                .iter()
-                .any(|name| !tools.iter().any(|t| t["name"] == *name))
-            || system
-                .get("toolsRemoved")
-                .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
-            || self.event("message_end").await?["message"] != system
-        {
-            return Err(E::PolicyUnsupported);
+    async fn input_messages(
+        &mut self,
+        launch: &Launch,
+        session: &str,
+        prompt: &str,
+    ) -> Result<usize, E> {
+        let mut user = self.event("message_start").await?["message"].take();
+        let mut count = 1;
+        if user["role"] == "system" {
+            self.tools.apply(&user)?;
+            if self.event("message_end").await?["message"] != user {
+                return Err(E::PolicyUnsupported);
+            }
+            user = self.event("message_start").await?["message"].take();
+            count += 1;
         }
-        let user = self.event("message_start").await?["message"].take();
+        launch.check_tools(session, &self.tools)?;
         let content = &user["content"];
         if user["role"] != "user"
             || !(content == prompt || content == &json!([{"type":"text","text":prompt}]))
@@ -338,7 +365,7 @@ impl Rpc {
         {
             return Err(BAD);
         }
-        Ok(())
+        Ok(count)
     }
 
     async fn assistant(&mut self, state: &State) -> Result<Value, E> {
@@ -395,10 +422,27 @@ impl Rpc {
         let mut pending = calls;
         let mut active = BTreeMap::new();
         let mut results = Vec::new();
-        while !pending.is_empty() || !active.is_empty() {
+        // Pi may finish parallel executions out of order, then emit result
+        // messages in call order. Keep all three per-ID transitions mandatory.
+        let mut finished = BTreeMap::new();
+        while !pending.is_empty() || !active.is_empty() || !finished.is_empty() {
             let v = self.frame().await?;
             if v.get("id").is_some() {
                 return Err(BAD);
+            }
+            if v["type"] == "message_start" {
+                let result = &v["message"];
+                let id = string(&result["toolCallId"])?;
+                let (name, error) = finished.remove(id).ok_or(BAD)?;
+                if result["role"] != "toolResult"
+                    || result["toolName"] != name
+                    || result["isError"] != error
+                    || &self.event("message_end").await?["message"] != result
+                {
+                    return Err(BAD);
+                }
+                results.push(result.clone());
+                continue;
             }
             let id = string(&v["toolCallId"])?;
             match v["type"].as_str() {
@@ -420,16 +464,7 @@ impl Rpc {
                     {
                         return Err(BAD);
                     }
-                    let result = self.event("message_start").await?["message"].take();
-                    if result["role"] != "toolResult"
-                        || result["toolCallId"] != id
-                        || result["toolName"] != v["toolName"]
-                        || result["isError"] != v["isError"]
-                        || self.event("message_end").await?["message"] != result
-                    {
-                        return Err(BAD);
-                    }
-                    results.push(result);
+                    finished.insert(id.to_owned(), (v["toolName"].clone(), v["isError"].clone()));
                 }
                 _ => return Err(BAD),
             }
@@ -441,18 +476,19 @@ impl Rpc {
         // Set before starting a potentially partial write. A failed preflight
         // response after this point is not evidence that replay is safe.
         self.uncertain = true;
+        self.codedb = launch.has_codedb();
         let reply = self.call("prompt", json!({"message":prompt})).await?;
         if reply["disposition"] != "started" {
             return Err(BAD);
         }
         self.event("agent_start").await?;
-        let mut count = 2;
+        let mut count = 0;
         let mut text = String::new();
         let mut seen = std::collections::BTreeSet::new();
         loop {
             self.event("turn_start").await?;
-            if count == 2 {
-                self.input_messages(prompt).await?;
+            if count == 0 {
+                count = self.input_messages(launch, &state.session, prompt).await?;
             }
             let msg = self.assistant(&state).await?;
             let mut calls = BTreeMap::new();
@@ -467,10 +503,7 @@ impl Rpc {
                         text.push_str(value);
                     }
                     Some("toolCall")
-                        if matches!(
-                            part["name"].as_str(),
-                            Some("read" | "bash" | "edit" | "write")
-                        ) && part["arguments"].is_object() =>
+                        if self.tools.permits(&part["name"]) && part["arguments"].is_object() =>
                     {
                         let id = string(&part["id"])?;
                         if !seen.insert(id.to_owned()) || seen.len() > 512 {

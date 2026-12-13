@@ -35,6 +35,8 @@ use tokio::{
 
 #[path = "../acp_native.rs"]
 pub(crate) mod acp;
+#[path = "../vibe/codedb.rs"]
+pub(crate) mod codedb_vibe;
 
 pub(crate) type Exchange<'a> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>;
 
@@ -58,7 +60,10 @@ pub(crate) struct NativeSpec {
     pub exchange: for<'a> fn(&'a mut Rpc<'_>, &'a WorkerRun, String, &'a Path) -> Exchange<'a>,
 }
 
-type Native = (&'static NativeSpec, PathBuf);
+// Optional adapter-owned launch hook. The existing NativeSpec ABI (also
+// constructed by standalone test crates) and all other providers stay intact.
+type PrepareMcp = fn(&mut Command, &WorkerRun, &Path) -> Option<Value>;
+type Native = (&'static NativeSpec, PathBuf, PrepareMcp);
 
 pub(crate) fn manifest(path: &Path) -> Option<Value> {
     disk::read(path, 256 * 1024).ok()
@@ -241,9 +246,9 @@ fn command(
     spec: &Spec,
     run: &WorkerRun,
     native: Option<&Native>,
-) -> Result<(Command, Home, String), E> {
+) -> Result<(Command, Home, String, Option<Value>), E> {
     let base = validate(h, run, spec)?;
-    let prompt = if let Some((_, store)) = native {
+    let prompt = if let Some((_, store, _)) = native {
         if !matches_store(run, store)
             || run
                 .follow_up
@@ -300,12 +305,15 @@ fn command(
             c.env(k, v);
         }
     }
-    if let Some((provider, store)) = native {
+    let mcp_server = if let Some((provider, store, prepare)) = native {
         (provider.configure)(&mut c, &home.0, &home.1, store)?;
+        let server = prepare(&mut c, run, &home.0);
         require_scope(&mut c, run)?;
+        server
     } else {
         (spec.configure)(&mut c, &home.0, &home.1)?;
-    }
+        None
+    };
     #[cfg(target_os = "linux")]
     {
         let host = std::process::id();
@@ -321,7 +329,7 @@ fn command(
             });
         }
     }
-    Ok((c, home, prompt))
+    Ok((c, home, prompt, mcp_server))
 }
 
 fn failure(code: E, sent: bool) -> RunFailure {
@@ -344,7 +352,16 @@ pub(crate) fn port(h: Harnesses, spec: &'static Spec) -> WorkerPort {
     reason = "Integration owner enables reviewed providers only"
 )]
 pub(crate) fn native_port(h: Harnesses, spec: &'static NativeSpec, store: PathBuf) -> WorkerPort {
-    launcher(h, spec.base, Some((spec, store)))
+    native_port_with_mcp(h, spec, store, |_, _, _| None)
+}
+
+pub(crate) fn native_port_with_mcp(
+    h: Harnesses,
+    spec: &'static NativeSpec,
+    store: PathBuf,
+    prepare: PrepareMcp,
+) -> WorkerPort {
+    launcher(h, spec.base, Some((spec, store, prepare)))
 }
 
 fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> WorkerPort {
@@ -364,7 +381,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             let config = native.clone();
             let setup =
                 tokio::task::spawn_blocking(move || command(&h, spec, &input, config.as_ref()));
-            let (cmd, home, prompt) = tokio::select! {
+            let (cmd, home, prompt, mcp_server) = tokio::select! {
                 biased;
                 _ = stop.wait_for(|v| *v) => return Err(pre(E::Cancelled)),
                 _ = shutdown.wait_for(|v| *v) => return Err(pre(E::Cancelled)),
@@ -386,7 +403,8 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 input: tree.child.stdin.take().expect("Tree uses piped stdin"),
                 output: BufReader::new(tree.child.stdout.take().expect("Tree uses piped stdout")),
                 tree: &tree,
-                native: native.as_ref().map(|(_, store)| NativeState {
+                mcp_server,
+                native: native.as_ref().map(|(_, store, _)| NativeState {
                     operation: &run.operation_id,
                     store,
                     phase: Phase::New,
@@ -421,7 +439,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 .await
                 .map_err(|_| E::Timeout)??;
                 rpc.membership()?;
-                if let Some((provider, store)) = &native {
+                if let Some((provider, store, _)) = &native {
                     (provider.exchange)(&mut rpc, &run, prompt, store).await?;
                     if !rpc.sent {
                         return Err(E::Protocol);
@@ -511,6 +529,11 @@ pub(crate) struct Rpc<'a> {
     events: &'a mpsc::Sender<WorkerEvent>,
     stop: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
+    #[allow(
+        dead_code,
+        reason = "Only a joined ACP adapter consumes this descriptor"
+    )]
+    pub mcp_server: Option<Value>,
     pub home: &'a Path,
     root: &'a Path,
     credential: &'a str,

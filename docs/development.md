@@ -170,3 +170,77 @@ It uses a deterministic ACP fixture with temporary local repositories/data and
 checks proposal preparation, two-Project approval, first Leader execution,
 idempotent replay, preference counters and Host restart. It needs no provider
 credentials. This validates the assembled protocol, not a live provider response.
+
+## Provision local CodeDB for Full Access Workers (Linux)
+
+CodeDB is optional. Full Access Pi Workers use the Host's private stdio bridge.
+Vibe 3.2.1 keeps its existing profile with MCP disabled pending provider conformance.
+Sakti reads the managed binary below and configures MCP for the Worker automatically.
+With Host stopped, select its real absolute data directory. Run as the Host user, with
+a private, trusted directory and no symlinks in the installation path. These digests
+come from the [0.2.5866 release assets](https://github.com/justrach/codedb/releases/expanded_assets/v0.2.5866).
+The Host verifies the binary itself, not the output of an arbitrary version probe.
+
+```sh
+(
+  set -eu
+  umask 077
+  : "${SAKTI_HOST_DATA_DIR:?set the absolute Host data directory first}"
+  case "$(uname -sm)" in
+    'Linux x86_64') asset=codedb-linux-x86_64
+      sha=c79f0175b3e32fb45f4991bb6721b4b9ceb26419831a1baeddddf2b5c920f5d8 ;;
+    'Linux aarch64') asset=codedb-linux-arm64
+      sha=2d22727fc19df2e361ba200ff6fddfeaa68a32c866ea8a4bd7f74ffd2e216b54 ;;
+    *) exit 1 ;;
+  esac
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fLsS "https://github.com/justrach/codedb/releases/download/v0.2.5866/$asset" -o "$tmp/codedb"
+  printf '%s  %s\n' "$sha" "$tmp/codedb" | sha256sum -c -
+  install -d -m 700 "$SAKTI_HOST_DATA_DIR/tools/bin"
+  dest=$SAKTI_HOST_DATA_DIR/tools/bin/codedb
+  install -m 700 "$tmp/codedb" "$dest"
+  printf '%s  %s\n' "$sha" "$dest" | sha256sum -c -
+  test "$("$dest" --version)" = 'codedb 0.2.5866'
+)
+```
+
+The Host, Git executable, installation, data directory and linked checkout must have
+trusted ownership (Host user or root) and no group/other-writable path components
+except sticky root-owned ancestors such as /tmp. Use an executable filesystem, procfs,
+Linux openat2, Landlock ABI 3 or newer and permission to install a seccomp filter.
+An absent or mismatched pin, unsupported platform or ineligible checkout yields no
+descriptor. A changed binding, denied sandbox, busy scanner or cold/failed query returns
+a recoverable tool error. Use existing direct reads and scoped literal search. Do not
+relax isolation to make the smoke test pass. This is not a sandbox for Full Access shell.
+
+The first call lazily starts [upstream stdio MCP](https://github.com/justrach/codedb/blob/v0.2.5866/src/mcp.zig).
+A per-checkout lock admits one scanner. Only a fresh, filtered source projection
+and a private HOME under the Host's tools/codedb directory are exposed to the pin.
+Git enumerates through an empty index with project ignore rules and shared info/exclude;
+root .codedbignore is a separate exclusion pass. The mirror omits symlinks, hard links,
+mount crossings, tagged caches, CodeDB settings/snapshots, environment files, binary
+content and files larger than 2 MiB. Limits include 16,384 candidates, 64 MiB total,
+128 KiB of result text and a 12-second call deadline. The bridge forces local context,
+disables telemetry and denies sockets. It checks the visible paths, identities and bytes
+around queries, discards racing results, and rebuilds on change. Disconnect, cancellation
+or 60 seconds idle drops the scanner. Interrupted projections are discarded on the next
+lease for that checkout; no inherited snapshot is considered ready.
+
+### Opt-in real-pin smoke
+
+After applying all three patches, run from the repository root. Use a trusted,
+executable temporary filesystem for the disposable repository, two linked Worker
+worktrees and copied binary. No model or provider credentials are needed.
+
+```sh
+nix develop .#cargo -c env -u CARGO cargo test --locked -p sakti-host --test codedb_bridge
+nix develop .#cargo -c env -u CARGO SAKTI_TEST_CODEDB="$SAKTI_HOST_DATA_DIR/tools/bin/codedb" \
+  cargo test --locked -p sakti-host --test codedb_bridge codedb_bridge_real_pin -- --ignored --exact --nocapture
+```
+
+The first command uses a controlled Python peer, not the real pin. The second launches
+the Host's internal entry point, checks distinct sentinel definitions and local context,
+rejects ignored and linked paths, then edits a source and checks both new and old
+results. Record architecture, digest and outcome. A passing bridge smoke does not prove
+Pi or Vibe model exposure, managed credentials, session restore or production enrollment.

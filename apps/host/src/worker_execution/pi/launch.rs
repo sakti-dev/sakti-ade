@@ -1,5 +1,6 @@
 //! Fresh, managed native Pi only. No PATH lookup, raw launcher override, ACP
 //! wrapper modification, session adoption or extension choice by the caller.
+use super::codedb;
 use crate::{
     builds::git,
     harnesses::{Harnesses, worker_pi_runtime},
@@ -42,7 +43,7 @@ child.spawn = function(file, argv, options) {
 syncBuiltinESMExports();
 "#;
 
-fn read(path: &Path, max: u64) -> Option<Vec<u8>> {
+pub(super) fn read(path: &Path, max: u64) -> Option<Vec<u8>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -140,7 +141,9 @@ pub(super) fn verified(h: &Harnesses, run: &WorkerRun) -> Option<Verified> {
         runtime.entry,
         runtime.fingerprints
     ]);
-    evidence::verified(run, package, &key)
+    let mut proof = evidence::verified(run, package, &key)?;
+    proof.policy = codedb::policy(run, proof.policy);
+    Some(proof)
 }
 
 // Registration of the initial ephemeral hook isn't evidence that the
@@ -169,7 +172,7 @@ pub(super) fn switched(run: &WorkerRun, store: &Path, id: &str) -> Result<String
     Ok(context)
 }
 
-fn protected(path: &Path, mode: u32) -> Result<fs::Metadata, E> {
+pub(super) fn protected(path: &Path, mode: u32) -> Result<fs::Metadata, E> {
     let m = fs::symlink_metadata(path).map_err(|_| POLICY)?;
     if m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o7777 != mode
@@ -302,6 +305,7 @@ pub(super) struct Launch {
     runtime: Runtime,
     home: Home,
     cwd_stamp: String,
+    codedb: Option<codedb::Profile>,
     pub prompt: String,
     sensitive: Vec<String>,
 }
@@ -402,12 +406,17 @@ impl Launch {
                 "--no-context-files",
                 "--no-approve",
                 "--offline",
-                "--tools",
-                "read,bash,edit,write",
             ]);
+        // Optional, after the same model/worktree/mode validation on both routes.
+        // Never start an MCP client on a restricted or read-only launch.
+        let codedb = codedb::Profile::prepare(run, &dir, store);
+        codedb::configure(&mut cmd, &dir, codedb.as_ref());
         let mut sensitive = vec!["SAKTI_".to_owned()];
         for path in [&run.data_root, &runtime.node, &runtime.acp, &runtime.entry] {
             sensitive.push(path.to_str().ok_or(POLICY)?.to_owned());
+        }
+        if let Some(profile) = &codedb {
+            sensitive.push(profile.command.clone());
         }
         // The launch snapshot is authoritative even if Settings changes
         // during this run. Never consult the Host API-key environment.
@@ -442,6 +451,7 @@ impl Launch {
             runtime,
             home,
             cwd_stamp,
+            codedb,
             prompt,
             sensitive,
         };
@@ -469,10 +479,21 @@ impl Launch {
         {
             return Err(POLICY);
         }
+        if let Some(profile) = &self.codedb {
+            profile.verify(&self.home.0)?;
+        }
         if let Some(r) = restriction {
             bridge(run, r, true)?;
         }
         Ok(())
+    }
+
+    pub(super) fn has_codedb(&self) -> bool {
+        self.codedb.is_some()
+    }
+
+    pub(super) fn check_tools(&self, session: &str, tools: &codedb::Tools) -> Result<(), E> {
+        tools.check(&self.home.0, session, self.has_codedb())
     }
 
     pub(super) fn still_installed(&self, h: &Harnesses) -> bool {

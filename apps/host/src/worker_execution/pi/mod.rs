@@ -1,5 +1,6 @@
 //! Separate action-capable Pi boundary. The Plan/Specify/Verify no-tools
 //! wrapper and the Host's before/after Git ledger checks remain unchanged.
+mod codedb;
 mod launch;
 mod rpc;
 

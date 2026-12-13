@@ -18,7 +18,11 @@ assert all(flag in args for flag in (
     "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates",
     "--no-context-files", "--no-themes", "--no-approve", "--offline",
 ))
-assert args[args.index("--tools")+1] == "read,bash,edit,write"
+cli = args[args.index("--tools")+1]
+builtins = ["read", "bash", "edit", "write"]
+codedb = "builtin:mcp" in args
+if not codedb:
+    assert cli == ",".join(builtins)
 assert not any(k in os.environ for k in ("NODE_OPTIONS", "PI_ACP_PI_COMMAND", "MCP_CONFIG"))
 home = Path(os.environ["HOME"])
 assert home.is_dir() and home != Path.cwd()
@@ -29,7 +33,17 @@ assert os.getpgrp() == os.getpid()
 if case == "cwd":
     os.chdir(home)
 secret = os.environ.get("SAKTI_PI_SECRET")
-if "--extension" in args:
+if codedb:
+    assert case.startswith("codedb")
+    assert not any(k.startswith("SAKTI_") for k in os.environ)
+    assert [args[i+1] for i, arg in enumerate(args) if arg == "--extension"] == [
+        "builtin:mcp", str(home / "codedb.mjs")]
+    assert not (home / "agent/mcp.json").exists()
+    assert Path(".pi/mcp.json").is_file() and Path(".pi/extensions/foreign.mjs").is_file()
+    for file in ("codedb.json", "codedb.mjs"):
+        assert (home / file).stat().st_mode & 0o777 == 0o600
+        assert "DUMMY_" not in (home / file).read_text()
+elif "--extension" in args:
     hook = Path(args[args.index("--extension")+1])
     assert hook.read_text() == "// controlled hook"
     assert Path(os.environ["SAKTI_PI_SOCKET"]) == hook.parent / "s"
@@ -53,8 +67,63 @@ def response(cmd, data=None):
     emit(**result)
 
 
+def registry():
+    # Only this fixed test script, never a command read from MCP config.
+    endpoint = base / "controlled endpoint"
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-B", endpoint, str(Path.cwd()), "opaque $HOME ; literal"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={})
+    def send(method, params, seq=None):
+        request = dict(jsonrpc="2.0", method=method, params=params)
+        if seq is not None:
+            request["id"] = seq
+        proc.stdin.write(json.dumps(request) + "\n")
+        proc.stdin.flush()
+        if seq is not None:
+            line = proc.stdout.readline()
+            if case == "codedb-down" and not line:
+                return None
+            reply = json.loads(line)
+            assert reply["id"] == seq and reply["jsonrpc"] == "2.0"
+            return reply["result"]
+
+    init = send("initialize", dict(protocolVersion="2025-11-25", capabilities={},
+                clientInfo=dict(name="fixture", version="1")), 1)
+    offered = []
+    if init:
+        assert "tools" in init["capabilities"]
+        send("notifications/initialized", {})
+        offered = send("tools/list", {}, 2)["tools"]
+    # Cargo-only shell: still validate the actual adapter's config and
+    # transcript against the tools listed by the fixed endpoint. Do not
+    # claim extension coverage without the Node driver.
+    names = ["codedb_" + suffix for suffix in ("context", "explain", "callpath",
+             "list_dir", "status", "search", "symbol", "callers", "outline", "read")]
+    assert json.loads((home / "codedb.json").read_text()) == dict(
+        name="codedb", command=str(endpoint), args=[str(Path.cwd()), "opaque $HOME ; literal"],
+        cwd=str(Path.cwd()), session=session_file, base=builtins, core=names[:5], optional=names[5:])
+    assert cli.split(",") == builtins + ["mcp__codedb__" + n for n in names]
+    if not (base / "node-path").is_file():
+        active = builtins.copy()
+        listed = {tool["name"] for tool in offered}
+        if set(names[:5]) <= listed:
+            active.extend("mcp__codedb__" + n for n in names if n in listed)
+            with (home / "codedb-active").open("x") as proof:
+                os.fchmod(proof.fileno(), 0o600)
+                json.dump(dict(session=session, tools=sorted(active)), proof)
+        return proc, send, active
+    active = subprocess.run([
+        (base / "node-path").read_text(), base / "driver.mjs",
+        home, session, session_file or "", cli, endpoint,
+    ], input=json.dumps(offered), env={"HOME": str(home)}, stdout=subprocess.PIPE,
+        check=True, text=True, timeout=8)
+    return proc, send, json.loads(active.stdout)
+
+
 model = dict(provider="fixture-provider", id="fixture")
 session = str(uuid.uuid4())
+session_file = None
+prior = []
 prompted = False
 seen = set()
 for line in sys.stdin:
@@ -69,6 +138,19 @@ for line in sys.stdin:
         response(cmd)
     elif name == "get_available_models":
         response(cmd, {"models": [] if case == "auth" else [model]})
+    elif name == "switch_session":
+        assert case == "codedb-native" and not prompted and session_file is None
+        session_file = cmd["sessionPath"]
+        file = Path(session_file)
+        assert file == base.parents[1] / "worker-native" / Path.cwd().name / "session"
+        if not file.stat().st_size:
+            header = dict(type="session", version=3, id=str(uuid.uuid4()),
+                          cwd=str(Path.cwd()), timestamp="fixture")
+            file.write_text(json.dumps(header) + "\n")
+        rows = [json.loads(row) for row in file.read_text().splitlines()]
+        session = rows[0]["id"]
+        prior = rows[1:]
+        response(cmd, {"cancelled": False})
     elif name == "get_state":
         if case == "timeout":
             time.sleep(15)
@@ -81,7 +163,8 @@ for line in sys.stdin:
             model=dict(provider="other", id="fixture") if case == "model" else model,
             thinkingLevel="low" if case == "level" else "high",
             isStreaming=False, isCompacting=False, autoCompactionEnabled=False,
-            messageCount=len(history) if prompted else 0, pendingMessageCount=int(case == "queue"),
+            sessionFile=session_file, messageCount=len(prior) + (len(history) if prompted else 0),
+            pendingMessageCount=int(case == "queue"),
         ))
     elif name == "prompt":
         assert not prompted and "--model" in args
@@ -102,6 +185,19 @@ for line in sys.stdin:
             emit(type="response", command=name, id=cmd["id"], success=False,
                  error="No API key found for fixture " + str(home))
             continue
+        active = builtins.copy()
+        if codedb:
+            peer, request, active = registry()
+            if case == "codedb-down":
+                emit(type="extension_ui_request", id=str(uuid.uuid4()), method="notify",
+                     message="MCP servers need attention:\n  codedb: failed: PRIVATE\nRun /mcp to fix.",
+                     notifyType="warning")
+            if case == "codedb-dialog":
+                emit(type="extension_ui_request", id=str(uuid.uuid4()), method="confirm")
+            if case == "codedb-proof":
+                (home / "codedb-active").unlink()
+            if case == "codedb-foreign":
+                active.append("mcp__other__codedb_read")
         response(cmd, {"disposition": "queued" if case == "queued" else "started"})
         if case == "malformed":
             print("not json", flush=True)
@@ -128,16 +224,57 @@ for line in sys.stdin:
             Path("tracked").write_text("uncommitted\n")
         emit(type="agent_start")
         emit(type="turn_start")
-        system = dict(role="system", content="", toolsAdded=[dict(name=n) for n in
-                      ("read", "bash", "edit", "write")])
-        emit(type="message_start", message=system)
-        emit(type="message_end", message=system)
+        history = []
+        previous = set()
+        for row in prior:
+            m = row["message"]
+            if m["role"] == "system":
+                previous.difference_update(t["name"] for t in m.get("toolsRemoved", []))
+                previous.update(t["name"] for t in m.get("toolsAdded", []))
+        if set(active) != previous:
+            system = dict(role="system", content="",
+                          toolsAdded=[dict(name=n) for n in active if n not in previous],
+                          toolsRemoved=[dict(name=n) for n in previous.difference(active)])
+            emit(type="message_start", message=system)
+            emit(type="message_end", message=system)
+            history.append(system)
         user = dict(role="user", content=[dict(type="text", text=cmd["message"])])
         emit(type="message_start", message=user)
         emit(type="message_end", message=user)
         msg = dict(role="assistant", model="fixture", provider="fixture-provider",
                    content=[], stopReason="pending")
-        history = [system, user]
+        history.append(user)
+        if codedb and case not in ("codedb-down", "codedb-incomplete"):
+            call = dict(type="toolCall", id="code", name="mcp__codedb__codedb_status", arguments={})
+            if case == "codedb-unknown":
+                call["name"] = "mcp__codedb__codedb_delete"
+            read = dict(type="toolCall", id="read", name="read", arguments={"path": "tracked"})
+            work = dict(msg, stopReason="toolUse", content=[call, read])
+            emit(type="message_start", message=msg)
+            emit(type="message_end", message=work)
+            for item in (call, read):
+                emit(type="tool_execution_start", toolName=item["name"], toolCallId=item["id"],
+                     args=item["arguments"])
+            if case == "codedb-unknown":
+                sys.exit(1)
+            assert call["name"] in active
+            actual = request("tools/call", dict(name="codedb_status", arguments=call["arguments"]), 3)
+            assert actual["isError"] == (case == "codedb-stale")
+            results = [dict(role="toolResult", toolCallId="code", toolName=call["name"], **actual),
+                       dict(role="toolResult", toolCallId="read", toolName="read",
+                            content=[dict(type="text", text="PRIVATE fallback")], isError=False)]
+            for item in reversed(results):
+                emit(type="tool_execution_end", toolCallId=item["toolCallId"], toolName=item["toolName"],
+                     isError=item["isError"], result=dict(content=item["content"]))
+            for item in results:
+                emit(type="message_start", message=item)
+                emit(type="message_end", message=item)
+            emit(type="turn_end", message=work, toolResults=results)
+            history.extend([work, *results])
+            emit(type="turn_start")
+        if codedb:
+            peer.stdin.close()
+            assert peer.wait(timeout=5) == 0
         if case in ("commit", "dirty", "wrong-tool"):
             call = dict(type="toolCall", id="call1", name="write",
                         arguments={"path": "tracked", "content": "controlled"})
@@ -166,6 +303,13 @@ for line in sys.stdin:
         emit(type="message_end", message=msg)
         emit(type="turn_end", message=msg, toolResults=[])
         history.append(msg)
+        if session_file:
+            parent = prior[-1]["id"] if prior else None
+            with Path(session_file).open("a") as stream:
+                for message in history:
+                    row = dict(type="message", id=str(uuid.uuid4()), parentId=parent, message=message)
+                    stream.write(json.dumps(row) + "\n")
+                    parent = row["id"]
         emit(type="agent_end", messages=history, willRetry=False)
         emit(type="agent_settled")
         if case == "late":

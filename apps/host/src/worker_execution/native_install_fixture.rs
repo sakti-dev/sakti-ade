@@ -8,12 +8,15 @@ use std::{
     path::Path,
 };
 
-fn executable(path: &Path) {
-    disk::write(path, include_bytes!("native_peer.py")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+pub(crate) fn install(root: &Path, agent: &str) {
+    install_with_peer(root, agent, include_bytes!("native_peer.py"));
 }
 
-pub(crate) fn install(root: &Path, agent: &str) {
+pub(crate) fn install_with_peer(root: &Path, agent: &str, peer: &[u8]) {
+    let executable = |path: &Path| {
+        disk::write(path, peer).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
     let rec = registry::get(agent).unwrap();
     let op = uuid::Uuid::new_v4().to_string();
     let base = root.join("harnesses").join(agent);

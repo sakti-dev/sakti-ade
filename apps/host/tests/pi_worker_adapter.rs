@@ -6,6 +6,8 @@ mod agents;
 mod base_harnesses;
 #[path = "../src/missions/build/mod.rs"]
 mod builds;
+#[path = "pi_worker_fixtures/codedb.rs"]
+mod codedb_tests;
 #[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
 mod mission_diff_fixtures;
@@ -50,6 +52,28 @@ mod harnesses {
         ProcessTree, WorkerSignal, catalog_view, recover_owned_scopes, worker_scope_proven_empty,
     };
     use std::path::{Path, PathBuf};
+
+    // Only this standalone integration test can substitute a local MCP peer.
+    pub(crate) mod codedb {
+        pub(crate) use crate::base_harnesses::codedb::{SERVER_NAME, WorkerServer};
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::Path};
+
+        pub(crate) fn worker_server(root: &Path, cwd: &Path) -> Option<WorkerServer> {
+            let command = root.join("harnesses/pi/controlled endpoint");
+            if !command.is_file() {
+                return crate::base_harnesses::codedb::worker_server(root, cwd);
+            }
+            let literal = if command.with_file_name("nonutf8").exists() {
+                OsString::from_vec(vec![0xff])
+            } else {
+                OsString::from("opaque $HOME ; literal")
+            };
+            Some(WorkerServer {
+                command,
+                args: vec![cwd.as_os_str().to_owned(), literal],
+            })
+        }
+    }
 
     #[derive(Clone)]
     pub(crate) struct Harnesses(crate::base_harnesses::Harnesses, PathBuf);

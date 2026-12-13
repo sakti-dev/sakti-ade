@@ -5,6 +5,7 @@ use super::{
     providers,
     registry::Record,
     toolkits,
+    worker_rpc::codedb_vibe,
 };
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentDescriptor, AgentModel, AgentOption,
@@ -385,6 +386,7 @@ pub(super) async fn exchange_inner(
     }
     let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
     let pi_guard = providers::pi::guard(&mut command, root, cwd, rec, path).map_err(pre)?;
+    let mut mcp_server = None;
     if worker.is_some() {
         if profile != providers::Profile::RestrictedVibe {
             return Err(pre(E::PolicyUnsupported));
@@ -396,9 +398,10 @@ pub(super) async fn exchange_inner(
             .join(uuid::Uuid::new_v4().to_string());
         super::disk::directory(&home).map_err(|_| pre(E::Unavailable))?;
         command
-            .env("VIBE_HOME", home)
+            .env("VIBE_HOME", &home)
             .env_remove("VIBE_DISABLED_TOOLS")
             .env_remove("VIBE_ENABLED_TOOLS");
+        mcp_server = codedb_vibe::prepare(&mut command, &home, root, cwd, &rec.version);
         #[cfg(target_os = "linux")]
         {
             let parent = std::process::id();
@@ -463,8 +466,9 @@ pub(super) async fn exchange_inner(
                     None => return Err(E::Protocol),
                 }
             }
+            let servers: Vec<_> = mcp_server.iter().collect();
             let new = rpc
-                .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+                .call("session/new", json!({"cwd":cwd,"mcpServers":servers}))
                 .await?;
             let id = short(&new["sessionId"], 256).ok_or(E::Protocol)?.to_owned();
             rpc.session_id = Some(id.clone());
@@ -504,6 +508,11 @@ pub(super) async fn exchange_inner(
                 completion: None,
             });
         };
+        let mut params = json!({"sessionId":session,"prompt":input.prompt});
+        if mcp_server.is_some() {
+            let text = params["prompt"][0]["text"].as_str().ok_or(E::Protocol)?;
+            params["prompt"][0]["text"] = Value::String(codedb_vibe::guided(text));
+        }
         tree.verify()?;
         if let Some(tx) = worker {
             let (ack, accepted) = tokio::sync::oneshot::channel();
@@ -513,7 +522,6 @@ pub(super) async fn exchange_inner(
             accepted.await.map_err(|_| E::Cancelled)?;
         }
         tree.verify()?;
-        let mut params = json!({"sessionId":session,"prompt":input.prompt});
         if negotiated && let Some(grant) = tools {
             rpc.tools = Some(toolkits::Session::start(grant, &session, &mut params));
         }
