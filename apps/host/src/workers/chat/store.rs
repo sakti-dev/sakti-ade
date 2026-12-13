@@ -371,32 +371,68 @@ pub(super) async fn send(
     sid: String,
     req: SendMessage,
 ) -> Result<(bool, ChatMessage)> {
-    transaction(root, true, move |db| {
-        let aid = req.attempt_id.as_str();
-        let scope = Scope::lookup(db, mid, &sid, Some(aid))?;
-        if let Some(row) = existing(db, aid, &req.request_id)? {
-            return if row.text == req.text {
-                Ok((false, row))
-            } else {
-                Err(Error::Conflict)
-            };
-        }
-        let chat = state(db, aid)?;
-        scope.gate(db, aid, chat.as_deref(), false)?;
-        if chat.is_none() {
-            db.execute(
-                "INSERT INTO worker_chat_attempts(attempt_id,state) VALUES(?,'open')",
-                [aid],
-            )?;
-        }
+    transaction(root, true, move |db| enqueue(db, mid, &sid, req)).await
+}
+
+fn enqueue(
+    db: &Connection,
+    mid: String,
+    sid: &str,
+    req: SendMessage,
+) -> Result<(bool, ChatMessage)> {
+    let aid = req.attempt_id.as_str();
+    let scope = Scope::lookup(db, mid, sid, Some(aid))?;
+    if let Some(row) = existing(db, aid, &req.request_id)? {
+        return if row.text == req.text {
+            Ok((false, row))
+        } else {
+            Err(Error::Conflict)
+        };
+    }
+    let chat = state(db, aid)?;
+    scope.gate(db, aid, chat.as_deref(), false)?;
+    if chat.is_none() {
         db.execute(
+            "INSERT INTO worker_chat_attempts(attempt_id,state) VALUES(?,'open')",
+            [aid],
+        )?;
+    }
+    db.execute(
             "INSERT INTO worker_chat_messages(attempt_id,request_id,text,status) VALUES(?,?,?,'queued')",
             params![aid, req.request_id, req.text],
         )?;
-        let inserted = existing(db, aid, &req.request_id)?.ok_or(Error::Store)?;
-        Ok((true, inserted))
-    })
-    .await
+    let inserted = existing(db, aid, &req.request_id)?.ok_or(Error::Store)?;
+    Ok((true, inserted))
+}
+
+// Reuse all normal attempt, ledger, state and queue checks without opening
+// a second writer between the observed-graph check and the domain receipt.
+pub(crate) fn toolkit_message(
+    tx: &rusqlite::Transaction<'_>,
+    mission: &str,
+    slice: &str,
+    attempt: &str,
+    text: &str,
+) -> rusqlite::Result<serde_json::Value> {
+    use serde_json::json;
+    if !valid_text(text) {
+        return Ok(json!({"error":"invalid"}));
+    }
+    let req = SendMessage {
+        attempt_id: attempt.into(),
+        request_id: uuid::Uuid::new_v4().to_string(),
+        text: text.into(),
+    };
+    match enqueue(tx, mission.into(), slice, req) {
+        Ok((_, row)) => Ok(
+            json!({"queued":true,"delivered":false,"request_id":row.request_id,
+            "reason":"next_safe_reply_only"}),
+        ),
+        Err(Error::Store) => Err(rusqlite::Error::InvalidQuery),
+        Err(Error::Full) => Ok(json!({"error":"blocked","reason":"queue_full"})),
+        Err(Error::Closed) => Ok(json!({"error":"blocked","reason":"chat_closed"})),
+        Err(_) => Ok(json!({"error":"stale","reason":"attempt_not_eligible"})),
+    }
 }
 
 pub(super) async fn finish(

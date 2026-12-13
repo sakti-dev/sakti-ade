@@ -180,6 +180,8 @@ pub(crate) struct Published {
     worker: Option<WorkerView>,
     pub state: String,
     pub attempt: Option<Attempt>,
+    #[serde(skip)]
+    pub(crate) retired: bool,
 }
 
 #[derive(Serialize, Clone, PartialEq, Eq)]
@@ -252,8 +254,9 @@ pub(crate) fn lookup(c: &Connection, mid: &str) -> Result<Lookup> {
     let mut slices = Vec::new();
     if let Some(raw) = graph {
         let mut graph = super::graph::parse(&raw, |_| true).ok_or(Error::InvalidQuery)?;
+        let mut retired = std::collections::BTreeSet::new();
         if installed(c)? {
-            extend(c, &build_id, &mut graph)?;
+            extend(c, &build_id, &mut graph, &mut retired)?;
         }
         for declaration in graph.slices {
             let (state, attempt) = match attempts.remove(&declaration.id) {
@@ -262,6 +265,7 @@ pub(crate) fn lookup(c: &Connection, mid: &str) -> Result<Lookup> {
                 None => ("pending".into(), None),
             };
             slices.push(Published {
+                retired: retired.contains(&declaration.id),
                 declaration,
                 worker: None,
                 state,
@@ -376,7 +380,12 @@ pub(crate) fn enabled(c: &Connection, build: &str) -> Result<bool> {
     )
 }
 
-fn extend(c: &Connection, build: &str, graph: &mut Graph) -> Result<()> {
+fn extend(
+    c: &Connection,
+    build: &str,
+    graph: &mut Graph,
+    retired: &mut std::collections::BTreeSet<String>,
+) -> Result<()> {
     use sakti_scheduler::{Mission, SliceState, schedule};
     let last = c
         .query_row(
@@ -390,6 +399,7 @@ fn extend(c: &Connection, build: &str, graph: &mut Graph) -> Result<()> {
         c.prepare("SELECT round,graph_json FROM lifecycle_rework WHERE build_id=? ORDER BY round")?;
     let mut rows = q.query([build])?;
     let mut round = 1u32;
+    super::toolkit::apply_round(c, build, round, graph, retired)?;
     while let Some(row) = rows.next()? {
         round = round.checked_add(1).ok_or(Error::InvalidQuery)?;
         let raw: String = row.get(1)?;
@@ -413,10 +423,16 @@ fn extend(c: &Connection, build: &str, graph: &mut Graph) -> Result<()> {
             slices: graph
                 .slices
                 .iter()
+                .filter(|s| !retired.contains(&s.id))
                 .map(|s| s.scheduled(SliceState::Pending))
                 .collect(),
         };
+        let mut ids = std::collections::BTreeSet::new();
+        if graph.slices.iter().any(|s| !ids.insert(&s.id)) {
+            return Err(Error::InvalidQuery);
+        }
         schedule(&[mission], 0, None).map_err(|_| Error::InvalidQuery)?;
+        super::toolkit::apply_round(c, build, round, graph, retired)?;
     }
     if last != round {
         return Err(Error::InvalidQuery);

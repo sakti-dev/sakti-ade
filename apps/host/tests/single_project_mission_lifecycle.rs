@@ -161,7 +161,16 @@ fn assert_checkout(dir: &std::path::Path, branch: &str, oid: &str, text: &str) {
 
 impl Mission {
     async fn build() -> Self {
-        let host = Host::start(Case::new()).await;
+        Self::build_mode("").await
+    }
+
+    async fn build_mode(mode: &str) -> Self {
+        let case = Case::new();
+        fs::write(case.0.join("toolkit-case"), mode).unwrap();
+        if mode == "build" {
+            case.hold("leader-reply");
+        }
+        let host = Host::start(case).await;
         let repo = host.case.0.join("API");
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "--initial-branch=main"]);
@@ -444,4 +453,103 @@ impl Mission {
             .unwrap();
         assert_eq!((total, matching, done), (1, 1, 1));
     }
+}
+
+async fn held_rework(mode: &str) -> Mission {
+    let m = Mission::build_mode(mode).await;
+    let first = m.worker(1, "items", &m.base, INITIAL).await;
+    let target = commit(&m.repo, TARGET, "Concurrent target");
+    m.finish(&first, &m.base).await;
+    m.review(1, &first.commit, &target).await;
+    m.host.case.release("verify-1");
+    let event = m.gate("rework", "verify").await;
+    assert_eq!(event["mode"], mode);
+    let db = Connection::open_with_flags(m.host.case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM lifecycle_rework", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    m
+}
+
+#[tokio::test]
+async fn negotiated_repair_publishes_once_only_after_the_acknowledged_turn() {
+    let m = held_rework("repair").await;
+    let before = head(&m.tree);
+    m.host.case.release("rework");
+    let _fix = m.worker(2, "total", &before, FIXED).await;
+    let db = Connection::open_with_flags(m.host.case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let (count, raw) = db
+        .query_row(
+            "SELECT count(*),graph_json FROM lifecycle_rework WHERE round=2",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap(),
+        json!([{"id":"total","project_id":m.project,"title":"Count",
+            "objective":"Add the missing zero total.","depends_on":["items"]}])
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM lifecycle_integrations WHERE slice_id='items'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    m.host.stop().await;
+}
+
+#[tokio::test]
+async fn negotiated_cancel_conflict_or_missing_candidate_never_falls_back_to_text() {
+    for mode in ["cancel", "conflict", "missing"] {
+        let m = held_rework(mode).await;
+        m.host.case.release("rework");
+        let db =
+            Connection::open_with_flags(m.host.case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        m.host
+            .poll(&format!("{}/verify", m.path), |_| {
+                db.query_row(
+                    "SELECT state='failed' FROM verify_runs WHERE kind='leader'",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+            })
+            .await;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM lifecycle_rework", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(m.get("lifecycle").await["round"], 1);
+        m.host.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn worker_mcp_message_reaches_the_frozen_build_leader_once() {
+    let m = Mission::build_mode("build").await;
+    let first = m.worker(1, "items", &m.base, INITIAL).await;
+    let event = m.gate("leader-reply", "work-slices").await;
+    let chat = m.get("work-slices/items/chat").await;
+    assert_eq!(chat["attempt_id"], first.attempt["attempt_id"]);
+    assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        chat["messages"][0]["request_id"],
+        event["receipt"]["request_id"]
+    );
+    assert_eq!(chat["messages"][0]["status"], "queued");
+    assert_eq!(event["status"]["build_id"], m.key["build_id"]);
+    m.host.stop().await;
 }

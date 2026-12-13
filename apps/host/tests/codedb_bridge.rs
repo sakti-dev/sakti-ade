@@ -4,6 +4,10 @@
 #[path = "../src/toolkits/codedb/mod.rs"]
 mod codedb;
 mod codedb_bridge_fixtures;
+#[path = "codedb_vibe_fixtures/command.rs"]
+mod command_tests;
+#[path = "../src/worker_execution/vibe/command.rs"]
+mod vibe_codedb_command;
 
 use codedb_bridge_fixtures::{Case, Client};
 use serde_json::{Value, json};

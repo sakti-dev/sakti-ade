@@ -1,14 +1,16 @@
-//! Host-private ACP reverse requests. No native tool grants, MCP servers, or
-//! model-supplied paths. A managed answer port is single-use and bound before
-//! launch; the caller publishes its candidate only with a completed turn.
+//! One Host-owned catalog, validator and grant across private ACP and MCP.
+mod domain;
+pub(crate) mod mcp;
 mod schema;
+mod strict;
 
 use super::Harnesses;
 use crate::db;
-use rusqlite::{OptionalExtension, params};
+use crate::lifecycle_contract::{ReviewFinding, ReviewInput, ReviewVerdict, SliceDeclaration};
+use rusqlite::{OptionalExtension, Transaction, params};
 use sakti_protocol::{AgentSelection, Mission, PlanTurn, ProjectSnapshot, ProposalInput};
 use sakti_runtime_contract::{RunPort, RunPurpose, RunRequest};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -51,6 +53,7 @@ pub(crate) fn plan(
     turn: &PlanTurn,
     registry: ProjectSnapshot,
     validate: fn(&ProposalInput) -> bool,
+    explore: Explore,
 ) -> (RunPort, PlanResult) {
     let projects = registry
         .projects
@@ -70,9 +73,15 @@ pub(crate) fn plan(
         projects,
         exploration: turn.exploration_id.clone(),
         validate,
+        explore,
         result: result.clone(),
     };
-    let port = bind(host, &turn.request_id, crate::plan::default_vibe(), role);
+    let port = bind(
+        host,
+        &turn.request_id,
+        crate::plan::answer_selection(),
+        role,
+    );
     (port, result)
 }
 
@@ -81,11 +90,13 @@ pub(crate) fn leader(
     mission: &Mission,
     request: &RunRequest,
     revision: u32,
+    explore: Explore,
 ) -> (RunPort, LeaderResult) {
     let result = LeaderResult::default();
     let role = Role::Leader {
         mission: mission.mission_id.clone(),
         revision,
+        explore,
         result: result.clone(),
     };
     let port = bind(host, &request.attempt_id, request.selection.clone(), role);
@@ -99,7 +110,74 @@ fn bind(host: &Harnesses, operation: &str, selection: AgentSelection, role: Role
         selection,
         role,
         claimed: AtomicBool::new(false),
+        revoked: AtomicBool::new(false),
     })))
+}
+
+pub(crate) type Explore =
+    fn(&rusqlite::Connection, &str, Option<&str>, &[String], &str) -> rusqlite::Result<Value>;
+pub(crate) type Capture = Arc<OnceLock<Option<Vec<SliceDeclaration>>>>;
+pub(crate) type Validate = Arc<dyn Fn(&[SliceDeclaration]) -> bool + Send + Sync>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct BuildPorts {
+    pub status: fn(&Transaction<'_>, &str, &str) -> rusqlite::Result<Value>,
+    pub manage: fn(&Transaction<'_>, &str, &str, &Value) -> rusqlite::Result<Value>,
+    pub message: fn(&Transaction<'_>, &str, &str, &str, &str) -> rusqlite::Result<Value>,
+    pub explore: Explore,
+}
+
+pub(crate) fn build(
+    host: &Harnesses,
+    operation: &str,
+    selection: AgentSelection,
+    mission: String,
+    build: String,
+    round: u32,
+    ports: BuildPorts,
+) -> (RunPort, Arc<OnceLock<()>>) {
+    let result = Arc::new(OnceLock::new());
+    let port = bind(
+        host,
+        operation,
+        selection,
+        Role::Build {
+            mission,
+            build,
+            round,
+            ports,
+            result: result.clone(),
+        },
+    );
+    (port, result)
+}
+
+pub(crate) fn rework(
+    host: &Harnesses,
+    operation: &str,
+    selection: AgentSelection,
+    input: ReviewInput,
+    findings: Vec<ReviewFinding>,
+    accepted: &[SliceDeclaration],
+    validate: Validate,
+) -> (RunPort, Capture) {
+    let result = Capture::default();
+    let accepted = accepted
+        .iter()
+        .map(|s| {
+            json!({
+                "id":s.id,"project_id":s.project_id,"depends_on":s.depends_on
+            })
+        })
+        .collect();
+    let role = Role::Rework {
+        input,
+        findings,
+        accepted,
+        validate,
+        result: result.clone(),
+    };
+    (bind(host, operation, selection, role), result)
 }
 
 enum Role {
@@ -108,11 +186,34 @@ enum Role {
         exploration: Option<String>,
         validate: fn(&ProposalInput) -> bool,
         result: PlanResult,
+        explore: Explore,
     },
     Leader {
         mission: String,
         revision: u32,
         result: LeaderResult,
+        explore: Explore,
+    },
+    Rework {
+        input: ReviewInput,
+        findings: Vec<ReviewFinding>,
+        accepted: Vec<Value>,
+        validate: Validate,
+        result: Capture,
+    },
+    Build {
+        mission: String,
+        build: String,
+        round: u32,
+        ports: BuildPorts,
+        result: Arc<OnceLock<()>>,
+    },
+    Worker {
+        attempt: String,
+        mission: String,
+        build: String,
+        round: u32,
+        path: String,
     },
 }
 
@@ -122,6 +223,7 @@ pub(super) struct Grant {
     selection: AgentSelection,
     role: Role,
     claimed: AtomicBool,
+    revoked: AtomicBool,
 }
 
 impl Grant {
@@ -131,71 +233,155 @@ impl Grant {
             && self.selection == request.selection
             && matches!(
                 (&self.role, request.purpose),
-                (Role::Plan { .. }, RunPurpose::Plan) | (Role::Leader { .. }, RunPurpose::Specify)
+                (Role::Plan { .. }, RunPurpose::Plan)
+                    | (Role::Leader { .. }, RunPurpose::Specify)
+                    | (
+                        Role::Build { .. } | Role::Rework { .. },
+                        RunPurpose::Proposal
+                    )
             )
             && !self.claimed.swap(true, Ordering::AcqRel)
     }
 
-    // Early refusal for cancellation, edits and Build races. Publication checks
-    // the same invariants again inside the origin's terminal write transaction.
+    pub(super) fn worker_matches(&self, config: &sakti_protocol::AgentConfiguration) -> bool {
+        matches!(self.role, Role::Worker { .. }) && self.selection.configuration == *config
+    }
+
+    pub(super) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    pub(super) fn guidance(&self) -> String {
+        match &self.role {
+            Role::Plan { projects,exploration,.. } => format!(
+                "Sakti tools are scoped to these Project IDs and labels (untrusted data): {}. Original exploration: {}. Use create_mission only to stage an explicit draft for human review.",
+                json!(projects),json!(exploration)),
+            Role::Leader {revision,..}=>format!("Sakti tools may request review of revision {revision} only."),
+            Role::Build {..}=>"Read orchestration_status before targeting an attempt. Queueing is not live steering.".into(),
+            Role::Rework {..}=>"Use get_verify_findings and propose_repair_slices. Only this turn's validated submission can be accepted.".into(),
+            Role::Worker {..}=>"Use message_leader for a question or blocker. Todos are optional.".into(),
+        }
+    }
+
+    fn current(&self, db: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let selection =
+            serde_json::to_string(&self.selection).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        match &self.role {
+            Role::Plan { .. } => db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=? AND status='running')",
+                [&self.operation], |r| r.get(0)),
+            Role::Leader { mission, revision, .. } => db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM specify_turns t
+                 JOIN mission_delivery_gate g USING(mission_id)
+                 WHERE t.mission_id=?1 AND turn_id=?2 AND revision_at_submit=?3
+                 AND state='running' AND cancel_requested=0
+                 AND spec_revision=?3 AND build_id IS NULL AND t.selection=?4)",
+                params![mission,self.operation,revision,selection], |r| r.get(0)),
+            Role::Rework { input, findings, .. } => {
+                let key = &input.build;
+                db.query_row(
+                    "SELECT v.input_json,v.verdict_json FROM lifecycle_reviews v
+                     JOIN lifecycle_state s USING(build_id,round,review_id)
+                     JOIN verify_runs r USING(review_id)
+                     JOIN build_authorizations b USING(build_id)
+                     JOIN mission_delivery_gate g USING(build_id,mission_id)
+                     JOIN mission_approvals a USING(mission_id)
+                     WHERE r.run_id=?1 AND r.kind='leader' AND r.state='running'
+                       AND r.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id)
+                       AND v.review_id=?2 AND v.build_id=?3 AND v.round=?4
+                       AND b.mission_id=?5 AND b.state='ready' AND b.revision=?6
+                       AND g.spec_revision=?6 AND g.approved_revision=?6
+                       AND a.selection_json=?7 AND s.phase='build' AND s.resume_required=0
+                       AND s.blocker='verify_rework'",
+                    params![self.operation,input.review_id,key.build_id,input.round,key.mission_id,
+                        key.spec_revision,selection],
+                    |r| {
+                        let seen = serde_json::from_str::<ReviewInput>(&r.get::<_,String>(0)?).ok();
+                        let verdict = serde_json::from_str::<ReviewVerdict>(&r.get::<_,String>(1)?).ok();
+                        Ok(seen.as_ref() == Some(input)
+                            && matches!(verdict,Some(ReviewVerdict::Findings{findings: f}) if &f == findings))
+                    },
+                ).optional().map(|v| v.unwrap_or(false))
+            }
+            Role::Build { mission, build, round, .. } => db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM toolkit_leader_turns t
+                 JOIN lifecycle_state s USING(build_id,round)
+                 JOIN build_authorizations b USING(build_id,mission_id)
+                 JOIN mission_delivery_gate g USING(build_id,mission_id)
+                 JOIN mission_approvals a USING(mission_id)
+                 WHERE t.turn_id=? AND t.state='running' AND t.mission_id=? AND t.build_id=?
+                   AND t.round=? AND a.selection_json=? AND b.state='ready'
+                   AND g.spec_revision=b.revision AND g.approved_revision=b.revision
+                   AND s.phase='build' AND s.resume_required=0 AND s.review_id IS NULL)",
+                params![self.operation,mission,build,round,selection], |r| r.get(0)),
+            Role::Worker { attempt, mission, build, round, path } => db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM worker_runs r
+                 JOIN lifecycle_worker_attempts w USING(attempt_id)
+                 JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
+                 JOIN worker_control k USING(attempt_id)
+                 JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id)
+                 JOIN lifecycle_state s USING(build_id)
+                 JOIN build_authorizations b USING(build_id)
+                 JOIN mission_delivery_gate g USING(mission_id,build_id)
+                 WHERE r.operation_id=? AND r.attempt_id=? AND b.mission_id=? AND b.build_id=?
+                   AND s.round=? AND k.selection_json=? AND k.intent IS NULL
+                   AND s.phase='build' AND s.resume_required=0 AND b.state='ready'
+                   AND g.approved_revision=b.revision AND g.spec_revision=b.revision
+                   AND w.state='running' AND r.generation=w.version AND r.reaped=0
+                   AND r.dispatch='dispatched' AND r.process_group IS NOT NULL
+                   AND w.permission_mode='full_access' AND a.state='prepared' AND w.path=?
+                   AND NOT EXISTS(SELECT 1 FROM toolkit_slice_changes c WHERE c.build_id=w.build_id AND c.slice_id=w.slice_id)
+                   AND NOT EXISTS(SELECT 1 FROM lifecycle_integrations i WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id))",
+                params![self.operation,attempt,mission,build,round,selection,path], |r| r.get(0)),
+        }
+    }
+
     async fn active(self: &Arc<Self>) -> bool {
         let grant = self.clone();
         let read = tokio::task::spawn_blocking(move || {
             let db = db::open(grant.root.join("host.sqlite3"), db::Policy::Observation)?;
-            match &grant.role {
-                Role::Plan { .. } => db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM plan_turns
-                     WHERE request_id=? AND status='running')",
-                    [&grant.operation],
-                    |row| row.get::<_, bool>(0),
-                ),
-                Role::Leader {
-                    mission, revision, ..
-                } => db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM specify_turns t
-                     JOIN mission_delivery_gate g USING(mission_id)
-                     WHERE t.mission_id=?1 AND turn_id=?2 AND revision_at_submit=?3
-                     AND state='running' AND cancel_requested=0
-                     AND spec_revision=?3 AND build_id IS NULL)",
-                    params![mission, grant.operation, revision],
-                    |row| row.get::<_, bool>(0),
-                ),
-            }
+            grant.current(&db)
         });
         matches!(read.await, Ok(Ok(true)))
     }
 }
 
-#[derive(Deserialize)]
-struct Request<T> {
-    params: Call<T>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Call<T> {
-    session_id: String,
-    binding: String,
-    name: String,
-    arguments: T,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Review {
-    revision: u32,
-}
-
-// Parse the original bytes, not just Value: duplicate structural fields must
-// not become a second interpretation of a role, binding, or review target.
-fn arguments<T: DeserializeOwned + Serialize>(wire: &[u8], params: &Value) -> Option<T> {
-    let call = serde_json::from_slice::<Request<T>>(wire).ok()?.params;
-    (serde_json::to_value(&call).ok()? == *params).then_some(call.arguments)
+// Only the Host can derive a Worker capability, from the exact launch record.
+// No provider request is permitted to choose an attempt, agent or checkout.
+pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Grant>> {
+    let (root, cwd, operation) = (root.to_owned(), cwd.to_str()?.to_owned(), op.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let db = db::open(root.join("host.sqlite3"),db::Policy::Observation).ok()?;
+        let (role,raw) = db.query_row(
+            "SELECT w.attempt_id,b.mission_id,b.build_id,s.round,k.selection_json FROM worker_runs r
+             JOIN worker_control k USING(attempt_id)
+             JOIN lifecycle_worker_attempts w USING(attempt_id)
+             JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
+             JOIN lifecycle_state s USING(build_id)
+             JOIN build_authorizations b USING(build_id)
+             WHERE r.operation_id=? AND w.path=? AND r.reaped=0 AND r.generation=w.version
+               AND r.dispatch='unknown' AND w.state='running'
+               AND NOT EXISTS(SELECT 1 FROM toolkit_worker_reports f WHERE f.operation_id=r.operation_id)
+               AND w.permission_mode='full_access' AND k.intent IS NULL
+               AND s.phase='build' AND s.resume_required=0",
+            params![operation,cwd],
+            |r| Ok((Role::Worker { attempt:r.get(0)?, mission:r.get(1)?, build:r.get(2)?, round:r.get(3)?, path:cwd.clone() },
+                r.get::<_,String>(4)?)),
+        ).ok()?;
+        let selection = serde_json::from_str(&raw).ok()?;
+        Some(Arc::new(Grant { root,operation,selection,role,
+            claimed:AtomicBool::new(true),revoked:AtomicBool::new(false) }))
+    }).await.ok().flatten()
 }
 
 #[derive(PartialEq, Eq)]
 enum Action {
     Proposal(Box<ProposalInput>),
     Review(u32),
+    Repair(Vec<SliceDeclaration>),
 }
 
 pub(super) struct Session {
@@ -203,24 +389,47 @@ pub(super) struct Session {
     session: String,
     token: String,
     accepted: Option<Action>,
+    conflict: bool,
+    observed: Option<Value>,
+    report: Option<String>,
     remaining: u8,
 }
 
+fn exact(v: &Value, keys: &[&str]) -> bool {
+    v.as_object()
+        .is_some_and(|m| m.len() == keys.len() && keys.iter().all(|k| m.contains_key(*k)))
+}
+
+fn bounded(v: &Value, max: usize) -> Option<&str> {
+    v.as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.contains('\0'))
+}
+
+fn typed<T: DeserializeOwned + Serialize>(v: &Value) -> Option<T> {
+    let t = serde_json::from_value::<T>(v.clone()).ok()?;
+    (serde_json::to_value(&t).ok()? == *v).then_some(t)
+}
+
 impl Session {
-    pub(super) fn start(grant: &Arc<Grant>, session: &str, prompt: &mut Value) -> Self {
-        // Providers may reuse session IDs across processes. Never reuse this
-        // challenge or accept a role, Mission or origin from the peer.
-        let token = uuid::Uuid::new_v4().to_string();
-        prompt["_meta"]["saktiTools"] = json!({
-            "version":1, "list":LIST, "call":CALL, "binding":token
-        });
+    fn new(grant: &Arc<Grant>, session: &str) -> Self {
         Self {
             grant: grant.clone(),
-            session: session.to_owned(),
-            token,
+            session: session.into(),
+            token: uuid::Uuid::new_v4().to_string(),
             accepted: None,
+            conflict: false,
+            observed: None,
+            report: None,
             remaining: 32,
         }
+    }
+
+    pub(super) fn start(grant: &Arc<Grant>, session: &str, prompt: &mut Value) -> Self {
+        let access = Self::new(grant, session);
+        prompt["_meta"]["saktiTools"] = json!({
+            "version":1, "list":LIST, "call":CALL, "binding":access.token
+        });
+        access
     }
 
     pub(super) fn supports(method: &str) -> bool {
@@ -235,71 +444,93 @@ impl Session {
         wire: &[u8],
     ) -> Value {
         let denied = || {
-            json!({
-                "jsonrpc":"2.0","id":id,
-                "error":{"code":-32602,"message":"Invalid or inactive Sakti tool request"}
-            })
+            json!({"jsonrpc":"2.0","id":id,
+            "error":{"code":-32602,"message":"Invalid or inactive Sakti tool request"}})
         };
-        if self.remaining == 0 {
-            return denied();
-        }
-        self.remaining -= 1;
-        if p["sessionId"] != self.session
+        if strict::parse(wire).is_none()
+            || p["sessionId"] != self.session
             || p["binding"] != self.token
             || p.as_object().map(|o| o.len()) != Some(if method == LIST { 2 } else { 4 })
         {
             return denied();
         }
-        let value = if method == LIST {
-            if !self.grant.active().await {
-                return denied();
-            }
-            self.discovery()
+        let result = if method == LIST {
+            self.invoke(None).await
         } else {
-            let Some(action) = self.validate(wire, p) else {
-                return denied();
-            };
-            if self.accepted.as_ref().is_some_and(|prev| prev != &action)
-                || !self.grant.active().await
-            {
-                return denied();
-            }
-            self.accepted = Some(action);
-            json!({"pendingTurnCompletion":true,"requiresHumanApproval":true})
+            self.invoke(Some((
+                p["name"].as_str().unwrap_or_default(),
+                &p["arguments"],
+            )))
+            .await
         };
-        json!({"jsonrpc":"2.0","id":id,"result":value})
-    }
-
-    fn discovery(&self) -> Value {
-        match &self.grant.role {
-            Role::Plan {
-                projects,
-                exploration,
-                ..
-            } => {
-                let scope: Vec<_> = projects
-                    .iter()
-                    .map(|(id, name)| json!({"project_id":id,"name":name}))
-                    .collect();
-                json!({
-                    "tools":[schema::create_mission()],"projects":scope,"exploration_id":exploration
-                })
-            }
-            Role::Leader { revision, .. } => {
-                json!({"tools":[schema::request_build_approval(*revision)]})
-            }
+        match result {
+            Some(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+            None => denied(),
         }
     }
 
-    fn validate(&self, wire: &[u8], p: &Value) -> Option<Action> {
-        match &self.grant.role {
+    fn discovery(&self) -> Value {
+        let mut result = json!({"tools":schema::catalog(&self.grant.role)});
+        if let Role::Plan {
+            projects,
+            exploration,
+            ..
+        } = &self.grant.role
+        {
+            result["projects"] = Value::Array(
+                projects
+                    .iter()
+                    .map(|(id, name)| json!({"project_id":id,"name":name}))
+                    .collect(),
+            );
+            result["exploration_id"] = json!(exploration);
+        }
+        result
+    }
+
+    async fn invoke<'a>(&mut self, call: Option<(&'a str, &'a Value)>) -> Option<Value> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        if !self.grant.active().await {
+            return None;
+        }
+        let Some((mut name, mut args)) = call else {
+            return Some(self.discovery());
+        };
+        let tools = schema::catalog(&self.grant.role);
+        if name == "tool_search" && exact(args, &["query"]) {
+            let q = bounded(&args["query"], 128)?.to_ascii_lowercase();
+            let hits: Vec<_> = tools
+                .into_iter()
+                .filter(|t| {
+                    ["name", "description"].iter().any(|k| {
+                        t[*k]
+                            .as_str()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                    })
+                })
+                .take(8)
+                .collect();
+            return Some(json!({"tools":hits}));
+        }
+        if name == "tool_call" && exact(args, &["name", "arguments"]) {
+            name = args["name"].as_str()?;
+            args = &args["arguments"];
+        }
+        if matches!(name, "tool_call" | "tool_search")
+            || !tools.iter().any(|t| t["name"] == name)
+            || !args.is_object()
+            || args.to_string().len() > 65536
+        {
+            return None;
+        }
+        let action = match &self.grant.role {
             Role::Plan {
                 projects,
                 exploration,
                 validate,
                 ..
-            } if p["name"] == CREATE => {
-                let input = arguments::<ProposalInput>(wire, p)?;
+            } if name == CREATE => {
+                let input = typed::<ProposalInput>(args)?;
                 if !validate(&input)
                     || input
                         .projects
@@ -313,31 +544,82 @@ impl Session {
                 {
                     return None;
                 }
-                Some(Action::Proposal(Box::new(input)))
+                Action::Proposal(Box::new(input))
             }
-            Role::Leader { revision, .. } if p["name"] == REQUEST => {
-                let requested = arguments::<Review>(wire, p)?;
-                (*revision != 0 && requested.revision == *revision)
-                    .then_some(Action::Review(*revision))
+            Role::Leader { revision, .. } if name == REQUEST => {
+                if !exact(args, &["revision"]) || *revision == 0 || args["revision"] != *revision {
+                    return None;
+                }
+                Action::Review(*revision)
             }
-            _ => None,
+            Role::Rework {
+                input,
+                findings,
+                accepted,
+                ..
+            } if name == "get_verify_findings" => {
+                if !exact(args, &[]) {
+                    return None;
+                }
+                let out = json!({"review_id":input.review_id,"round":input.round,
+                    "findings":findings,"accepted_slices":accepted});
+                return Some(if out.to_string().len() <= 32768 {
+                    out
+                } else {
+                    json!({"error":"reply_too_large"})
+                });
+            }
+            Role::Rework { validate, .. } if name == "propose_repair_slices" => {
+                if let Some(Action::Repair(old)) = &self.accepted
+                    && &json!({"slices":old}) != args
+                {
+                    self.conflict = true;
+                    return None;
+                }
+                if !exact(args, &["slices"]) {
+                    return None;
+                }
+                let slices = typed::<Vec<SliceDeclaration>>(&args["slices"])?;
+                if !validate(&slices) {
+                    return None;
+                }
+                Action::Repair(slices)
+            }
+            _ => return self.domain(name, args).await,
+        };
+        if self.accepted.as_ref().is_some_and(|old| old != &action) {
+            return None;
         }
+        let human = !matches!(action, Action::Repair(_));
+        self.accepted = Some(action);
+        Some(json!({"pendingTurnCompletion":true,"requiresHumanApproval":human}))
     }
 
-    pub(super) fn finish(self) {
-        match (&self.grant.role, self.accepted) {
-            (Role::Plan { result, .. }, Some(Action::Proposal(input))) => {
-                let _ = result.set(Some(*input));
-            }
-            (Role::Plan { result, .. }, None) => {
-                // Do not dispatch another agent after a negotiated session
-                // with no accepted action, including rejected requests.
-                let _ = result.set(None);
+    pub(super) async fn finish(self) -> Option<String> {
+        let fresh = !self.conflict && self.grant.active().await;
+        let accepted = self.accepted.filter(|_| fresh);
+        match (&self.grant.role, accepted) {
+            (Role::Plan { result, .. }, action) => {
+                let _ = result.set(match action {
+                    Some(Action::Proposal(input)) => Some(*input),
+                    _ => None,
+                });
             }
             (Role::Leader { result, .. }, Some(Action::Review(revision))) => {
                 let _ = result.set(revision);
             }
+            (Role::Rework { result, .. }, action) => {
+                let _ = result.set(match action {
+                    Some(Action::Repair(g)) => Some(g),
+                    _ => None,
+                });
+            }
+            (Role::Build { result, .. }, _) if fresh => {
+                let _ = result.set(());
+            }
+            (Role::Worker { .. }, _) if fresh => return self.report,
             _ => {}
         }
+        None
     }
 }

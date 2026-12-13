@@ -36,6 +36,9 @@ fn worker_pi_extension() -> &'static str {
 #[tokio::main]
 async fn main() -> ExitCode {
     // Never acquire the HTTP listener or the Host store lock for a Worker tool.
+    if let Some(status) = harnesses::toolkits::mcp::entry().await {
+        return status;
+    }
     if let Some(status) = harnesses::codedb::entry().await {
         return status;
     }

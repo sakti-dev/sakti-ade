@@ -1,0 +1,81 @@
+// Managed native Pi 0.99.0 only. No packages, shell, server discovery or
+// caller-selected extension. See https://docs.pi.dev/latest/extensions .
+import {createConnection} from "node:net";
+
+const address = process.env.SAKTI_LIFECYCLE_SOCKET;
+delete process.env.SAKTI_LIFECYCLE_SOCKET;
+delete process.env.SAKTI_PI_LIFECYCLE_EXTENSION;
+
+// Reconnecting does not reset the Host's call budget or graph observation.
+function rpc(method, params) {
+    return new Promise((resolve, reject) => {
+        const socket = createConnection(address);
+        let text = "";
+        const failed = () => {
+            socket.destroy();
+            reject(new Error("Sakti tool unavailable"));
+        };
+        const send = fields => socket.write(JSON.stringify({jsonrpc:"2.0", ...fields}) + "\n");
+        socket.setTimeout(30000, failed);
+        socket.setEncoding("utf8");
+        socket.on("error", failed);
+        socket.on("connect", () => send({id:1, method:"initialize", params:{
+            protocolVersion:"2025-06-18", capabilities:{}, clientInfo:{name:"sakti-pi",version:"1"}
+        }}));
+        socket.on("data", chunk => {
+            text += chunk;
+            if (text.length > 1024*1024) return failed();
+            if (!text.endsWith("\n")) return;
+            try {
+                const reply = JSON.parse(text);
+                text = "";
+                if (reply.error || reply.jsonrpc !== "2.0") return failed();
+                if (reply.id === 1 && reply.result.protocolVersion === "2025-06-18") {
+                    send({method:"notifications/initialized"});
+                    send({id:2,method,params});
+                } else if (reply.id === 2) {
+                    socket.destroy();
+                    resolve(reply.result);
+                } else failed();
+            } catch { failed(); }
+        });
+        socket.on("end", failed);
+    });
+}
+
+export default function install(pi) {
+    let ready = false;
+    const allowed = new Set();
+    const denied = {block:true, reason:"Only this turn's Sakti tools are available"};
+    pi.on("tool_call", async event => {
+        if (!ready || !allowed.has(event.toolName) || event.parentToolCallId) return denied;
+    });
+    pi.on("session_start", async () => {
+        ready = false;
+        try {
+            pi.setActiveTools([]);
+            const {tools} = await rpc("tools/list", {});
+            for (const tool of tools) {
+                if (pi.getAllTools().some(t => t.name === tool.name)) throw new Error();
+                allowed.add(tool.name);
+                pi.registerTool({
+                    name: tool.name, label: tool.name, description: tool.description,
+                    parameters: tool.inputSchema, exposure: "direct",
+                    async execute(_id, args) {
+                        if (!ready) throw new Error("Sakti tools not active");
+                        const reply = await rpc("tools/call", {name:tool.name, arguments:args});
+                        return {content:reply.content, details:reply.structuredContent};
+                    }
+                });
+            }
+            const names = Array.from(allowed);
+            pi.setActiveTools(names);
+            const active = pi.getActiveTools();
+            if (active.length !== names.length || active.some(name => !allowed.has(name))) throw new Error();
+            await rpc("_sakti/ready", {names});
+            ready = true;
+        } catch {
+            pi.setActiveTools([]);
+        }
+    });
+}

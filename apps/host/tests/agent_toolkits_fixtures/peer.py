@@ -50,15 +50,23 @@ def staged(meta, current):
         rpc(meta["list"], dict(auth, binding=last.read_text()), -32602)
     last.write_text(meta["binding"])
     listing = rpc(meta["list"], auth)
-    tool, = listing["tools"]
+    tool = listing["tools"][0]
+    expected = {"explore","tool_search","tool_call"}
+    expected.update({"create_mission","list_missions","get_mission"} if current.startswith("plan-") else {"request_build_approval"})
+    assert {t["name"] for t in listing["tools"]} == expected
     name = tool["name"]
     assert tool["inputSchema"]["additionalProperties"] is False
 
     def invoke(arguments, error=None, **extra):
         return rpc(meta["call"], {**auth, "name": name, "arguments": arguments, **extra}, error)
 
+    assert invoke({"query":"repair"},name="tool_search") == {"tools":[]}
+    invoke({"name":"complete_task","arguments":{"report":"x"}},-32602,name="tool_call")
+    invoke({"name":"tool_call","arguments":{}},-32602,name="tool_call")
     if current.startswith("plan-"):
         assert name == "create_mission"
+        assert invoke({},name="list_missions")["missions"] == []
+        invoke({"mission_id":other},-32602,name="get_mission")
         assert "root_path" not in json.dumps(listing)
         project, = listing["projects"]
         args = {
@@ -73,6 +81,11 @@ def staged(meta, current):
             args["brief"]["exploration_ids"] = [listing["exploration_id"]]
             excluded = (root / "excluded").read_text()
             invoke(dict(args, projects=[dict(args["projects"][0], project_id=excluded)]), -32602)
+            query = {"project_ids":[project["project_id"]],"question":"source"}
+            invoke(dict(query,project_ids=[excluded]), -32602, name="explore")
+            evidence = invoke(query, name="explore")
+            assert evidence["exploration_id"] and evidence["projects"][0]["project_id"] == project["project_id"]
+            assert invoke(query, name="explore") == evidence
         invoke({"revision": 1}, -32602, name="request_build_approval")
         invoke(dict(args, origin_request_id=other), -32602)
         invoke(dict(args, projects=[dict(args["projects"][0], project_id=other)]), -32602)
@@ -93,6 +106,7 @@ def staged(meta, current):
     outcome = invoke(args)
     assert outcome == {"pendingTurnCompletion": True, "requiresHumanApproval": True}
     assert invoke(args) == outcome
+    assert invoke({"name":name,"arguments":args},name="tool_call") == outcome
     if current.startswith("plan-"):
         invoke(dict(args, brief=dict(args["brief"], title="Replacement")), -32602)
     if current == "plan-fail":

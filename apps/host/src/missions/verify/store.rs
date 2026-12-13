@@ -127,7 +127,6 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
            AND NOT EXISTS(SELECT 1 FROM build_members WHERE build_id=b.build_id AND state!='ready')
            AND NOT EXISTS(SELECT 1 FROM lifecycle_worker_attempts WHERE build_id=b.build_id
                AND state NOT IN ('completed','failed','cancelled','interrupted'))
-           AND NOT EXISTS(SELECT 1 FROM slice_attempts WHERE build_id=b.build_id AND state!='prepared')
            AND (SELECT count(*) FROM build_members WHERE build_id=b.build_id)=
                (SELECT count(*) FROM mission_members WHERE mission_id=b.mission_id)",
         params![m, b],
@@ -226,28 +225,69 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
         return Ok(None);
     }
 
+    use crate::work_slices::{store as slices, toolkit};
+    let retired = toolkit::retired_ids(db, b)?;
+    let mut retired_current = 0;
     let mut accepted = Vec::new();
-    let Some(Original { slices: original }) = review::parse(&graph) else {
-        return Ok(None);
-    };
-    if !review::extend(&mut accepted, original, &members, false) {
-        return Ok(None);
-    }
-    let mut q = db
-        .prepare("SELECT round,graph_json FROM lifecycle_rework WHERE build_id=? ORDER BY round")?;
-    let mut rows = q.query([b])?;
-    let mut round = 1u32;
-    while let Some(r) = rows.next()? {
-        round = round.checked_add(1).ok_or(DB)?;
-        let Some(extra) = review::parse(&r.get::<_, String>(1)?) else {
+    if !retired.is_empty() {
+        let slices::Lookup::Found(projected) = slices::lookup(db, m)? else {
             return Ok(None);
         };
-        if round != r.get::<_, u32>(0)? || !review::extend(&mut accepted, extra, &members, false) {
+        if projected.build_id != *b || projected.graph_state != "ready" {
             return Ok(None);
         }
-    }
-    if round != g.round {
-        return Ok(None);
+        let mut accounted = 0;
+        for item in &projected.slices {
+            if item.retired {
+                let Some(current) = toolkit::retired_settled(db, b, item)? else {
+                    return Ok(None);
+                };
+                accounted += 1;
+                retired_current += usize::from(current);
+            } else if item.state != "prepared" {
+                return Ok(None);
+            } else {
+                accepted.push(item.slice());
+            }
+        }
+        if accounted != retired.len() || accepted.is_empty() {
+            return Ok(None);
+        }
+    } else {
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM slice_attempts WHERE build_id=? AND state!='prepared')",
+            [b],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        // Preserve the original per-round Verify validation when no Build
+        // replan changed the effective DAG.
+        let Some(Original { slices: original }) = review::parse(&graph) else {
+            return Ok(None);
+        };
+        if !review::extend(&mut accepted, original, &members, false) {
+            return Ok(None);
+        }
+        let mut q = db.prepare(
+            "SELECT round,graph_json FROM lifecycle_rework WHERE build_id=? ORDER BY round",
+        )?;
+        let mut rows = q.query([b])?;
+        let mut round = 1u32;
+        while let Some(r) = rows.next()? {
+            round = round.checked_add(1).ok_or(DB)?;
+            let Some(extra) = review::parse(&r.get::<_, String>(1)?) else {
+                return Ok(None);
+            };
+            if round != r.get::<_, u32>(0)?
+                || !review::extend(&mut accepted, extra, &members, false)
+            {
+                return Ok(None);
+            }
+        }
+        if round != g.round {
+            return Ok(None);
+        }
     }
 
     // Integration appends immutable receipts in commit order. A joined completion
@@ -280,7 +320,9 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
         params![b, b],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if receipts.len() != accepted.len() || counts != (accepted.len(), accepted.len()) {
+    if receipts.len() != accepted.len()
+        || counts != (accepted.len() + retired_current, accepted.len())
+    {
         return Ok(None);
     }
     for r in &receipts {
@@ -620,8 +662,11 @@ fn accept_graph(db: &Connection, s: &Snapshot, run: &Run, graph: Vec<SliceDeclar
     if g.round.checked_sub(start).is_none_or(|n| n >= budget) {
         return reject("verify_budget");
     }
+    let retired = crate::work_slices::toolkit::retired_ids(db, &g.build)?;
     let mut all = l.graph.clone();
-    if !review::extend(&mut all, graph.clone(), &l.members, true) {
+    if graph.iter().any(|d| retired.contains(&d.id))
+        || !review::extend(&mut all, graph.clone(), &l.members, true)
+    {
         return reject("verify_invalid_graph");
     }
     let mut findings = s

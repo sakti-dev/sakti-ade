@@ -4,6 +4,8 @@ mod store;
 mod wire;
 
 pub(crate) use http::router;
+#[cfg_attr(test, allow(unused_imports))]
+pub(crate) use store::toolkit_message;
 pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/013-chat.sql");
 
 enum Error {

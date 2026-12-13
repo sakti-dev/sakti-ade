@@ -24,6 +24,35 @@ impl Drop for Host {
 
 impl Host {
     pub async fn start(case: &Case) -> Self {
+        Self::launch(case, None).await
+    }
+
+    pub async fn live_pi(case: &Case, model: &str) -> Self {
+        let src = std::path::PathBuf::from(
+            std::env::var_os("SAKTI_LIVE_PI_INSTALL")
+                .expect("point SAKTI_LIVE_PI_INSTALL to the managed harnesses/pi directory"),
+        );
+        let active: Value =
+            serde_json::from_slice(&fs::read(src.join("active.json")).unwrap()).unwrap();
+        assert_eq!(active["version"], "0.0.36");
+        let op = active["op"].as_str().unwrap();
+        assert_eq!(uuid::Uuid::parse_str(op).unwrap().to_string(), op);
+        let dst = case.0.join("data/harnesses/pi");
+        fs::create_dir_all(dst.join("versions")).unwrap();
+        fs::copy(src.join("active.json"), dst.join("active.json")).unwrap();
+        assert!(
+            Command::new("cp")
+                .args(["-a", "--"])
+                .arg(src.join("versions").join(op))
+                .arg(dst.join("versions"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        Self::launch(case, Some(model)).await
+    }
+
+    async fn launch(case: &Case, model: Option<&str>) -> Self {
         let root = &case.0;
         let peer = root.join("agent");
         let python = fs::read_link(root.join("python3")).unwrap();
@@ -31,7 +60,8 @@ impl Host {
         fs::write(&peer, script).unwrap();
         fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
         let log = root.join(id());
-        let child = Command::new(env!("CARGO_BIN_EXE_sakti-host"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sakti-host"));
+        command
             .env_clear()
             .env("PATH", root)
             .env("HOME", root)
@@ -42,9 +72,27 @@ impl Host {
             .current_dir(root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(fs::File::create(&log).unwrap());
+        if let Some(model) = model {
+            command
+                .env_remove("SAKTI_VIBE_ACP_BIN")
+                .env("SAKTI_PLAN_PI_MODEL", model);
+            for key in [
+                "PATH",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+                "MISTRAL_API_KEY",
+                "OPENROUTER_API_KEY",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        let child = command.spawn().unwrap();
         let mut host = Self {
             child,
             origin: String::new(),

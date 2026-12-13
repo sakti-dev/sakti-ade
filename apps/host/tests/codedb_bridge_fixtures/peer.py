@@ -21,6 +21,7 @@ assert set(os.environ) <= {
     "CODEDB_MCP_LEAN", "CODEDB_ALLOW_TEMP", "CODEDB_TOOLS_PROFILE",
 }
 assert not (home / ".codedb").exists()
+(home / "scanner-pid").write_text(str(os.getpid()))
 files = {}
 for p in source.rglob("*"):
     assert not p.is_symlink()

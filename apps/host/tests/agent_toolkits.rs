@@ -239,3 +239,52 @@ async fn toolkit_collision_rolls_back_the_existing_services_upgrade() {
     assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
     host.stop().await;
 }
+
+// Opt-in: one real paid Plan turn on a disposable fixture. Never use a
+// production database and never infer success just from a textual answer.
+#[tokio::test]
+#[ignore = "requires managed pi-acp 0.0.36, native Pi 0.99.0 and a configured provider key"]
+async fn stock_pi_stages_create_mission_through_scoped_mcp() {
+    let model = std::env::var("SAKTI_LIVE_PI_MODEL").expect("exact advertised Pi model ID");
+    let case = Case::new();
+    case.repositories();
+    let host = Host::live_pi(&case, &model).await;
+    let project = host
+        .post("/v1/projects", &json!({"path":case.0.join("API")}), 201)
+        .await;
+    let origin = id();
+    let args = json!({"brief":{"title":"Scoped API draft","objective":"Document API behavior.",
+        "constraints":[],"acceptance_criteria":["One example."],"exploration_ids":[]},
+        "projects":[{"project_id":project["project_id"],"base_branch":"refs/heads/main"}],
+        "leader_selection":null});
+    host.post(PLAN,&json!({"request_id":origin,"text":format!(
+        "Use the create_mission tool once with exactly these arguments: {args}. Then briefly confirm staging only. Never approve or use another tool.")}),202).await;
+    tokio::time::timeout(std::time::Duration::from_secs(200), async {
+        loop {
+            let plan = host.get("/v1/plan").await;
+            let status = &plan["turns"][0]["status"];
+            if status != "running" {
+                assert_eq!(status, "completed");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let db =
+        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT proposal FROM toolkit_plan_decisions WHERE request_id=?",
+            [&origin],
+            |r| r.get(0),
+        )
+        .expect("no negotiated MCP create_mission capture");
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), args);
+    let url = format!("/v1/mission-proposals?origin_request_id={origin}");
+    let proposals = host.poll(&url, |v| v["proposals"][0].is_object()).await;
+    assert_eq!(proposals["proposals"][0]["status"], "draft");
+    assert_eq!(count(&case, "mission_approvals"), 0);
+    host.stop().await;
+}

@@ -1,5 +1,7 @@
 //! Host composition: migrations, service wiring and startup/shutdown barriers.
 
+#[path = "toolkits/leader.rs"]
+mod toolkit_leader;
 #[path = "worker_execution/production.rs"]
 mod worker_production;
 
@@ -46,7 +48,7 @@ pub(crate) struct Services {
     pub(crate) verify: mission_verify::Service,
     pub(crate) merge: mission_merge::Service,
     preparation: JoinHandle<()>,
-    dispatchers: [JoinHandle<Result<(), String>>; 9],
+    dispatchers: [JoinHandle<Result<(), String>>; 10],
 }
 
 impl Services {
@@ -67,13 +69,19 @@ impl Services {
         plan.harness
             .plan_tools
             .set(Arc::new(move |turn, projects| {
-                toolkits::plan(&plan_runtime, turn, projects, |input| {
-                    approval::valid_tool_input(input)
-                        && input
-                            .projects
-                            .iter()
-                            .all(|p| builds::git::branch(&p.base_branch))
-                })
+                toolkits::plan(
+                    &plan_runtime,
+                    turn,
+                    projects,
+                    |input| {
+                        approval::valid_tool_input(input)
+                            && input
+                                .projects
+                                .iter()
+                                .all(|p| builds::git::branch(&p.base_branch))
+                    },
+                    crate::plan::toolkit_explore,
+                )
             }))
             .map_err(|_| "Plan tools already set")?;
         let ports = ports(
@@ -102,7 +110,13 @@ impl Services {
             let (ports, ledger) = ports;
             let specify = specify::open(&data, ports)?;
             specify.install_tools(Arc::new(move |mission, request, revision| {
-                toolkits::leader(&specify_runtime, mission, request, revision)
+                toolkits::leader(
+                    &specify_runtime,
+                    mission,
+                    request,
+                    revision,
+                    crate::plan::toolkit_explore,
+                )
             }))?;
             let builds = Arc::new(builds::open(
                 &data,
@@ -128,6 +142,9 @@ impl Services {
                 .map(|backend| backend.capability.clone())
                 .collect(),
         );
+        let leader_runtime = runtime.clone();
+        let leader_root = root.clone();
+        let verify_runtime = runtime.clone();
         let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
             let (legacy, native) = worker_production::dispatch::ports(
                 runtime,
@@ -141,7 +158,21 @@ impl Services {
             )?;
             let verify = mission_verify::open(
                 data.clone(),
-                mission_verify::Ports::managed(data.clone(), run),
+                mission_verify::Ports::scoped(
+                    data.clone(),
+                    run,
+                    Some(Arc::new(move |request, validate| {
+                        toolkits::rework(
+                            &verify_runtime,
+                            &request.run_id,
+                            request.leader.clone(),
+                            request.input.clone(),
+                            request.findings.clone(),
+                            &request.accepted,
+                            validate,
+                        )
+                    })),
+                ),
             )?;
             let merge = mission_merge::open(data, repair)?;
             Ok::<_, String>((workers, integration, verify, merge))
@@ -195,6 +226,9 @@ impl Services {
             },
             after_audit(&builds, &stop, move |stop| async move {
                 worker_recovery::run_pending(recovery_root, recovery_run, stop).await
+            }),
+            after_audit(&builds, &stop, move |stop| async move {
+                toolkit_leader::run_pending(leader_root, leader_runtime, stop).await
             }),
         ];
         let preparation = tokio::spawn(prepare_completed(root, plan, missions.clone(), stop));

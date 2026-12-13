@@ -81,6 +81,20 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         // Like mission_preparations, feature tables are additive even for a
         // current v15 database. Install both before dispatch or roll back both.
         tx.execute_batch(include_str!("../../sql/migrations/startup-toolkits.sql"))?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-toolkit-lifecycle.sql"
+        ))?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-toolkit-live-actions.sql"
+        ))?;
+        tx.prepare("SELECT operation_id,tool,arguments,outcome FROM toolkit_receipts")?;
+        tx.prepare(
+            "SELECT build_id,slice_id,action,round,replacements FROM toolkit_slice_changes",
+        )?;
+        tx.prepare("SELECT seq,turn_id,mission_id,build_id,round,source_operation,attempt_id,message,state,error_code FROM toolkit_leader_turns")?;
+        tx.prepare("SELECT operation_id,attempt_id,report FROM toolkit_worker_reports")?;
+        tx.prepare("SELECT operation_id,attempt_id,items FROM toolkit_worker_todos")?;
+        tx.prepare("SELECT exploration_id,operation_id,mission_id,arguments,findings FROM toolkit_explorations")?;
         // IF NOT EXISTS must not hide a table-name collision on upgrade.
         tx.prepare("SELECT request_id,proposal FROM toolkit_plan_decisions")?;
         tx.prepare("SELECT mission_id,revision,turn_id FROM toolkit_build_requests")?;

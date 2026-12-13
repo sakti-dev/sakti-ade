@@ -390,7 +390,26 @@ pub(super) async fn exchange_inner(
     }
     let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
     let pi_guard = providers::pi::guard(&mut command, root, cwd, rec, path, staged).map_err(pre)?;
+    let worker_tools = if let (Some((_, op)), Some(input)) = (worker, input) {
+        toolkits::worker(root, cwd, op)
+            .await
+            .filter(|g| g.worker_matches(input.config))
+    } else {
+        None
+    };
+    let tools = tools.or(worker_tools.as_ref());
+    command
+        .env_remove("SAKTI_LIFECYCLE")
+        .env_remove("SAKTI_LIFECYCLE_SOCKET")
+        .env_remove("SAKTI_PI_LIFECYCLE_EXTENSION");
+    let mut lifecycle = None;
+    if (pi_guard.is_some() || worker.is_some())
+        && let Some(grant) = tools
+    {
+        lifecycle = toolkits::mcp::Bridge::prepare(&mut command, grant).ok();
+    }
     let mut mcp_server = None;
+    let mut command_grant = None;
     if worker.is_some() {
         if profile != providers::Profile::RestrictedVibe {
             return Err(pre(E::PolicyUnsupported));
@@ -406,6 +425,13 @@ pub(super) async fn exchange_inner(
             .env_remove("VIBE_DISABLED_TOOLS")
             .env_remove("VIBE_ENABLED_TOOLS");
         mcp_server = codedb_vibe::prepare(&mut command, &home, root, cwd, &rec.version);
+        if mcp_server.is_none()
+            && let Some((_, operation)) = worker
+        {
+            command_grant =
+                super::vibe_codedb_command::prepare(&mut command, &home, root, cwd, operation)
+                    .await;
+        }
         #[cfg(target_os = "linux")]
         {
             let parent = std::process::id();
@@ -429,6 +455,9 @@ pub(super) async fn exchange_inner(
         tree.child.stdout.take().expect("piped stdout"),
     );
     let launch_id = tree.child.id();
+    if let (Some(bridge), Some(pid)) = (&lifecycle, launch_id) {
+        bridge.bind(pid);
+    }
     let sent = AtomicBool::new(false);
     let task = async {
         let (session, d, negotiated) = timeout(Duration::from_secs(15), async {
@@ -477,7 +506,10 @@ pub(super) async fn exchange_inner(
             let id = short(&new["sessionId"], 256).ok_or(E::Protocol)?.to_owned();
             rpc.session_id = Some(id.clone());
             rpc.options = new.get("configOptions").cloned();
-            if pi_guard.as_ref().is_some_and(|g| !g.used()) {
+            if pi_guard
+                .as_ref()
+                .is_some_and(|g| !g.used(lifecycle.is_some()))
+            {
                 return Err(E::PolicyUnsupported);
             }
             if worker.is_some() {
@@ -499,8 +531,7 @@ pub(super) async fn exchange_inner(
                     return Err(E::PolicyUnsupported);
                 }
             }
-            let negotiated = worker.is_none()
-                && profile == providers::Profile::RestrictedVibe
+            let negotiated = profile == providers::Profile::RestrictedVibe
                 && init["agentCapabilities"]["_meta"]["saktiTools"] == 1;
             Ok::<_, E>((id, d, negotiated))
         })
@@ -517,6 +548,21 @@ pub(super) async fn exchange_inner(
             let text = params["prompt"][0]["text"].as_str().ok_or(E::Protocol)?;
             params["prompt"][0]["text"] = Value::String(codedb_vibe::guided(text));
         }
+        if !negotiated && worker.is_some() && lifecycle.is_some() {
+            let hint = r#"Optional Sakti tools: pipe one JSON object to "$SAKTI_LIFECYCLE" with no arguments. Send {} to list or {"name":"complete_task","arguments":{"report":"..."}} to call. Reports are unverified. Never print your environment."#;
+            params["prompt"]
+                .as_array_mut()
+                .ok_or(E::Protocol)?
+                .push(json!({"type":"text","text":hint}));
+        }
+        if let Some(grant) = &command_grant {
+            let text = params["prompt"][0]["text"].as_str().ok_or(E::Protocol)?;
+            let hint = grant.guidance();
+            if hint.len() > 2048 {
+                return Err(E::Protocol);
+            }
+            params["prompt"][0]["text"] = json!(format!("{text}\n{hint}"));
+        }
         tree.verify()?;
         if let Some(tx) = worker {
             let (ack, accepted) = tokio::sync::oneshot::channel();
@@ -526,8 +572,39 @@ pub(super) async fn exchange_inner(
             accepted.await.map_err(|_| E::Cancelled)?;
         }
         tree.verify()?;
+        if let Some(grant) = &command_grant {
+            grant.arm();
+        }
+        // Pick one transport before dispatch. A delayed MCP registration
+        // cannot turn a structured fallback into a negotiated turn.
+        if negotiated || (worker.is_none() && !lifecycle.as_ref().is_some_and(|b| b.ready())) {
+            drop(lifecycle.take());
+        }
         if negotiated && let Some(grant) = tools {
             rpc.tools = Some(toolkits::Session::start(grant, &session, &mut params));
+        } else if let Some(bridge) = &lifecycle
+            && (worker.is_some() || bridge.ready())
+        {
+            bridge.arm();
+            if let Some(grant) = tools {
+                let hints = grant.guidance();
+                if hints.len() > 32768 {
+                    return Err(E::Protocol);
+                }
+                params["prompt"]
+                    .as_array_mut()
+                    .ok_or(E::Protocol)?
+                    .push(json!({"type":"text","text":hints}));
+            }
+        } else if tools.is_some() {
+            tracing::debug!(
+                event = "lifecycle_tools_unavailable",
+                provider = rec.key(),
+                fallback = "same_turn"
+            );
+        }
+        if serde_json::to_vec(&params).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
+            return Err(E::ReplyTooLarge);
         }
         // Set BEFORE the first prompt byte can reach the process.
         sent.store(true, Ordering::Release);
@@ -561,8 +638,20 @@ pub(super) async fn exchange_inner(
                     if !nonblank || v["stopReason"] != "end_turn" {
                         return Err(E::Protocol);
                     }
-                    if let Some(tools) = rpc.tools.take() {
-                        tools.finish();
+                    let report = if let Some(tools) = rpc.tools.take() {
+                        tools.finish().await
+                    } else if let Some(bridge) = &lifecycle {
+                        bridge.finish().await
+                    } else {
+                        None
+                    };
+                    if let (Some(tx), Some(report)) = (worker, report) {
+                        if total.saturating_add(report.len()) > 32768 {
+                            return Err(E::ReplyTooLarge);
+                        }
+                        tx.send(WorkerSignal::Text(report))
+                            .await
+                            .map_err(|_| E::Protocol)?;
                     }
                     break;
                 }
@@ -578,10 +667,19 @@ pub(super) async fn exchange_inner(
     };
     let result = tokio::select! {biased; _=stopped(stop)=>Err(E::Cancelled),_=stopped(shutdown)=>Err(E::Cancelled),
     r=timeout(Duration::from_secs(180),task)=>r.unwrap_or(Err(E::Timeout))};
+    if sent.load(Ordering::Acquire)
+        && let Some(grant) = tools
+    {
+        grant.revoke();
+    }
+    drop(lifecycle);
     if matches!(result, Err(E::Cancelled) | Err(E::Timeout)) {
         rpc.cancel().await;
     }
     drop(rpc);
+    if let Some(grant) = command_grant {
+        grant.close().await;
+    }
     let was_sent = sent.load(Ordering::Acquire);
     if let Some(tx) = worker {
         if !matches!(

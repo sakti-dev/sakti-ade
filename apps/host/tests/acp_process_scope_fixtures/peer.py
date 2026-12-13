@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
 
@@ -55,16 +57,70 @@ def send(data):
     print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
 
 
+def lifecycle_access(params):
+    access = params["_meta"]["saktiTools"]
+    assert access["version"] == 1
+    bound = {"sessionId": "worker", "binding": access["binding"]}
+    serial = 4100
+
+    def rpc(method, data, code=None):
+        nonlocal serial
+        serial += 1
+        send({"id": serial, "method": method, "params": data})
+        response = json.loads(sys.stdin.readline())
+        assert response["id"] == serial
+        if code is not None:
+            assert response["error"]["code"] == code
+            return None
+        return response["result"]
+
+    catalog = rpc(access["list"], bound)
+    assert {tool["name"] for tool in catalog["tools"]} == {
+        "message_leader", "complete_task", "update_todos", "tool_search", "tool_call"
+    }
+    report = {"report": "scoped worker report",
+              "evidence": [{"check": "fixture", "result": "no repository writes"}]}
+    rpc(access["call"], dict(bound, name="get_verify_findings", arguments={}), -32602)
+    rpc(access["call"], dict(bound, binding="foreign-operation", name="complete_task",
+                             arguments=report), -32602)
+    direct = rpc(access["call"], dict(bound, name="complete_task", arguments=report))
+    assert direct == {"recorded": True, "verificationRequired": True}
+    proxy = {"name": "complete_task", "arguments": report}
+    assert rpc(access["call"], dict(bound, name="tool_call", arguments=proxy)) == direct
+    mark("lifecycle-report")
+    send({"method": "session/update", "params": {"sessionId": "worker",
+         "update": {"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Report complete."}}}})
+
+
+def codedb(expect_success):
+    command = shutil.which("sakti-tool")
+    assert command and Path(command).parent.is_absolute()
+    args = ["call", "codedb_read", json.dumps({"path": "tracked"})]
+    result = subprocess.run([command, *args], capture_output=True, check=False, timeout=30)
+    if expect_success:
+        assert result.returncode == 0, result.stderr.decode(errors="replace")[:256]
+        reply = json.loads(result.stdout)
+        assert reply.get("isError", False) is False
+        assert reply["content"] == [{"type": "text", "text": "base\n"}]
+    else:
+        assert result.returncode != 0
+
+
 for line in sys.stdin:
     msg = json.loads(line)
     method = msg["method"]
     params = msg.get("params", {})
     if method == "initialize":
         result = {"protocolVersion": 1, "agentInfo": {"name": "@mistralai/mistral-vibe", "version": "3.2.1"}}
+        if fixture in ("lifecycle-scope", "lifecycle-codedb"):
+            result["agentCapabilities"] = {"_meta": {"saktiTools": 1}}
     elif method == "_auth/status":
         result = {"authenticated": True}
     elif method == "session/new":
         assert params["cwd"] == os.getcwd() and not params["mcpServers"]
+        if fixture == "lifecycle-codedb":
+            codedb(False)  # no authority before the durable prompt dispatch fence
         result = {"sessionId": "worker", "configOptions": options()}
     elif method == "session/set_config_option":
         assert params["sessionId"] == "worker"
@@ -75,8 +131,19 @@ for line in sys.stdin:
         assert selected == {"model": "large", "mode": "auto-approve"}
         assert params["sessionId"] == "worker"
         mark("prompt")
-        time.sleep(75)
-        break
+        if fixture in ("lifecycle-scope", "lifecycle-codedb"):
+            if fixture == "lifecycle-codedb":
+                assert "sakti-tool" in params["prompt"][0]["text"]
+                codedb(True)
+                codedb(True)
+            else:
+                # A lifecycle grant alone must not activate CodeDB.
+                assert "sakti-tool call codedb_" not in params["prompt"][0]["text"]
+            lifecycle_access(params)
+            result = {"stopReason": "end_turn"}
+        else:
+            time.sleep(75)
+            break
     elif method == "session/cancel":
         break
     else:

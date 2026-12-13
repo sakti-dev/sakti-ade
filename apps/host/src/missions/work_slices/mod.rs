@@ -4,6 +4,7 @@ mod graph;
 #[cfg(test)]
 mod race;
 pub(crate) mod store;
+pub(crate) mod toolkit;
 pub(crate) mod trees;
 
 use crate::{

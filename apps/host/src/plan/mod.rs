@@ -2,7 +2,8 @@ mod explore;
 mod store;
 mod vibe;
 
-pub(crate) use vibe::default_vibe;
+pub(crate) use explore::toolkit_explore;
+pub(crate) use vibe::{answer_selection, default_vibe};
 
 use std::{
     fs::{self, File, OpenOptions},

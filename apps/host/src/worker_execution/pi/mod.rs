@@ -7,7 +7,9 @@ mod rpc;
 
 use crate::{
     builds::git,
-    harnesses::{Harnesses, ProcessTree as Tree, worker_scope_proven_empty},
+    harnesses::{
+        Harnesses, ProcessTree as Tree, toolkits::mcp::WorkerLink, worker_scope_proven_empty,
+    },
     worker_execution::{
         WorkerEvent, WorkerPort, WorkerRun,
         native_resume::{Request, Response, Verified, evidence, matches_store},
@@ -120,6 +122,7 @@ struct Session<'a> {
     restriction: Option<PiRestriction>,
     events: &'a mpsc::Sender<WorkerEvent>,
     stop: &'a watch::Receiver<bool>,
+    lifecycle: Option<WorkerLink>,
 }
 
 impl Session<'_> {
@@ -258,7 +261,23 @@ impl Session<'_> {
         })
         .await
         .map_err(|_| E::Timeout)??;
-        let text = rpc.turn(&self.launch, state, &prompt).await?;
+        // Both fresh and authorized restored operations get a fresh binding.
+        // Never arm while native history, membership or dispatch is unproven.
+        if let Some(link) = &self.lifecycle {
+            link.arm(pid);
+        }
+        let mut text = rpc.turn(&self.launch, state, &prompt).await?;
+        if let Some(link) = &self.lifecycle
+            && let Some(report) = link.finish().await
+        {
+            if text.len().saturating_add(report.len()) > 32768 {
+                return Err(E::ReplyTooLarge);
+            }
+            text.push_str(&report);
+            if !self.launch.public(&text) {
+                return Err(E::Protocol);
+            }
+        }
         // After agent_settled and fresh idle-state evidence, require clean
         // EOF and process exit. A late frame is not a second, implicit turn.
         timeout(Duration::from_secs(2), async {
@@ -286,6 +305,9 @@ impl Session<'_> {
             result = timeout(Duration::from_secs(180), self.drive(tree, &mut rpc)) =>
                 result.unwrap_or(Err(E::Timeout)),
         };
+        if let Some(link) = &self.lifecycle {
+            link.revoke();
+        }
         if result.is_err() && rpc.uncertain && rpc.input.is_some() {
             rpc.abort().await;
             drop(rpc.input.take());
@@ -332,7 +354,32 @@ async fn execute(
     if *stop.borrow() || stop.has_changed().is_err() {
         return Err(pre(E::Cancelled));
     }
+    let mut launch = launch;
+    let mut command = command;
+    let lifecycle = if restriction.is_none() {
+        WorkerLink::prepare(
+            &mut command,
+            &run.data_root,
+            &run.cwd,
+            &run.operation_id,
+            &run.selection,
+        )
+        .await
+    } else {
+        None
+    };
+    if lifecycle.is_some() {
+        let note = "Optional Sakti tools: pipe an empty JSON object to sakti-lifecycle for discovery; send a JSON object with name and arguments to call message_leader, complete_task or update_todos. Reports do not approve delivery. ";
+        if launch.prompt.len() + note.len() > 256 * 1024 {
+            return Err(pre(E::UnsupportedConfiguration));
+        }
+        launch.prompt.insert_str(0, note);
+    }
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return Err(pre(E::Cancelled));
+    }
     let session = Session {
+        lifecycle,
         harnesses,
         run,
         launch: Arc::new(launch),
@@ -349,6 +396,7 @@ async fn execute(
     .map_err(pre)?;
     let group = tree.child.id();
     let result = session.supervise(&mut tree).await;
+    drop(session);
     let reaped = matches!(
         timeout(Duration::from_secs(4), tree.reap()).await,
         Ok(Ok(()))

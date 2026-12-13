@@ -25,6 +25,8 @@ mod registry;
 mod session;
 #[path = "../../src/toolkits/mod.rs"]
 mod toolkits;
+#[path = "../../src/worker_execution/vibe/command.rs"]
+pub(crate) mod vibe_codedb_command;
 #[path = "../../src/worker_execution/codex/rpc.rs"]
 pub(crate) mod worker_rpc;
 pub(crate) use session::WorkerSignal;

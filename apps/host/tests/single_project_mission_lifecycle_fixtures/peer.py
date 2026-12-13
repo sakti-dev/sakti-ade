@@ -15,6 +15,7 @@ WORKER = Path(__file__).name == "vibe-acp"
 SESSION = "fixture"
 STATE = {"model": "small", "mode": "ask"}
 PARENT = os.getppid()
+MODE = (ROOT / "toolkit-case").read_text() if (ROOT / "toolkit-case").exists() else ""
 
 
 def send(**message):
@@ -74,9 +75,99 @@ def implement(text):
     return f"Committed {sid}"
 
 
-def readonly(text):
+
+def lifecycle(p):
+    access = p["_meta"]["saktiTools"]
+    binding = {"sessionId": SESSION, "binding": access["binding"]}
+    n = 900
+    def request(method, params, denied=False):
+        nonlocal n
+        n += 1
+        send(id=n, method=method, params=params)
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == n
+        if denied:
+            assert reply["error"]["code"] == -32602
+        else:
+            return reply["result"]
+    def call(name, args, denied=False):
+        return request(access["call"], dict(binding, name=name, arguments=args), denied)
+    request(access["list"], dict(binding, sessionId="other"), True)
+    request(access["list"], dict(binding, binding="other"), True)
+    listed = request(access["list"], binding)
+    names = {t["name"] for t in listed["tools"]}
+    call("complete_task", {"report":"should not run"}, True)
+    call("tool_call", {"name":"request_build_approval","arguments":{"revision":1}}, True)
+    return names, call
+
+
+def coordinate(p):
+    names, call = lifecycle(p)
+    assert names == {"tool_search","tool_call","explore","orchestration_status","message_worker","manage_work_slice"}
+    status = call("orchestration_status", {})
+    item, = status["slices"]
+    assert item["id"] == "items" and not item["retired"] and item["worker_state"] == "running"
+    message = {"slice_id":"items","text":"Please add a fixture."}
+    call("message_worker", dict(message,attempt_id=item["attempt"]["attempt_id"]), True)
+    call("manage_work_slice", {"slice_id":"items","action":"cancel","subtasks":[]}, True)
+    call("manage_work_slice", {"slice_id":"items","action":"split"}, True)
+    receipt = call("message_worker", message)
+    assert receipt["queued"] and not receipt["delivered"]
+    assert receipt == call("tool_call",{"name":"message_worker","arguments":message})
+    record("leader-reply", status=status, receipt=receipt)
+    return "Reply queued."
+
+
+def propose(p, context, candidate):
+    names, call = lifecycle(p)
+    assert names == {"tool_search","tool_call","get_verify_findings","propose_repair_slices"}
+    call("get_verify_findings", {"review_id":"other"}, True)
+    findings = call("get_verify_findings", {})
+    assert findings == {
+        "review_id":context["input"]["review_id"], "round":1,
+        "findings":context["findings"], "accepted_slices":[{
+            "id":"items","project_id":candidate[0]["project_id"],"depends_on":[],
+        }],
+    }
+    submit = "propose_repair_slices"
+    call(submit, {"slices":candidate,"mission_id":"other"}, True)
+    call(submit, {"slices":[dict(candidate[0], depends_on=["total"])]}, True)
+    call(submit, {"slices":[dict(candidate[0], project_id="foreign")]}, True)
+    call(submit, {"slices":[dict(candidate[0], extra="injected")]}, True)
+    args = {"slices":candidate}
+    if MODE != "missing":
+        ack = call(submit, args)
+        assert ack == {"pendingTurnCompletion":True,"requiresHumanApproval":False}
+        assert ack == call("tool_call",{"name":submit,"arguments":args})
+        assert call("get_verify_findings",{}) == findings
+        if MODE == "conflict":
+            call(submit, {"slices":[dict(candidate[0], objective="Substitute")]}, True)
+    return "Repair staged."
+
+def worker_message():
+    # Exercise the actual Host MCP client from a contained shell-capable
+    # Worker, not just a fake ACP extension. No secrets or data roots in argv.
+    def invoke(body):
+        reply = subprocess.run([os.environ["SAKTI_LIFECYCLE"]], input=json.dumps(body),
+                               text=True, capture_output=True, timeout=8, check=True)
+        return json.loads(reply.stdout)
+    assert {t["name"] for t in invoke({})["tools"]} == {
+        "message_leader","complete_task","update_todos","tool_search","tool_call"
+    }
+    pending = {"name":"message_leader","arguments":{"kind":"question","text":"Add a fixture?"}}
+    receipt = invoke(pending)
+    assert receipt["queued"] and not receipt["delivered"]
+    assert invoke({"name":"tool_call","arguments":pending}) == receipt
+    assert invoke({"name":"update_todos","arguments":{"todos":[{"text":"Tests","done":False}]}})["updated"]
+
+
+def readonly(text, p):
     assert "worktrees" not in CWD.parts and "workers" not in CWD.parts
     assert CWD.is_relative_to(ROOT / "data")
+    if text.startswith("You are the frozen Build Leader."):
+        return coordinate(p)
+    if not text.startswith("You are the frozen Mission Leader. Plan supplemental work"):
+        assert "saktiTools" not in p.get("_meta", {})
     if text.startswith("Answer the current Plan message"):
         record("plan")
         return "Update the empty search response."
@@ -137,9 +228,12 @@ def readonly(text):
     assert context["direction"] is None and review["round"] == 1
     finding, = context["findings"]
     assert finding["project_id"] == project["project_id"] and finding["summary"] == "Missing total"
-    record("rework", input=review, findings=context["findings"], specification=context["specification"])
-    return json.dumps([{"id": "total", "project_id": project["project_id"], "title": "Count",
-                        "objective": "Add the missing zero total.", "depends_on": ["items"]}])
+    candidate = [{"id":"total", "project_id":project["project_id"], "title":"Count",
+                  "objective":"Add the missing zero total.", "depends_on":["items"]}]
+    result = propose(p, context, candidate) if MODE else json.dumps(candidate)
+    record("rework", input=review, findings=context["findings"], specification=context["specification"], mode=MODE)
+    # A fully valid textual answer must not rescue a negotiated failed turn.
+    return json.dumps(candidate) if MODE in ("cancel","conflict","missing") else result
 
 
 def options():
@@ -167,6 +261,8 @@ def run():
             assert p["clientCapabilities"] == {}
             result = dict(protocolVersion=1,
                           agentInfo=dict(name="@mistralai/mistral-vibe", version="3.2.1"))
+            if MODE and CWD.name.startswith(("verify-","build-leader-")):
+                result["agentCapabilities"] = {"_meta":{"saktiTools":1}}
         elif method == "_auth/status":
             result = dict(authenticated=True, configError=None)
         elif method == "session/new":
@@ -179,10 +275,13 @@ def run():
         elif method == "session/prompt":
             assert p["sessionId"] == SESSION
             text = p["prompt"][0]["text"]
-            answer = implement(text) if WORKER else readonly(text)
+            if WORKER and MODE == "build":
+                worker_message()
+            answer = implement(text) if WORKER else readonly(text,p)
             send(method="session/update", params=dict(sessionId=SESSION, update=dict(
                 sessionUpdate="agent_message_chunk", content=dict(type="text", text=answer))))
-            result = dict(stopReason="end_turn")
+            cancelled = MODE=="cancel" and "saktiTools" in p.get("_meta",{})
+            result = dict(stopReason="cancelled" if cancelled else "end_turn")
         elif method == "session/cancel":
             break
         else:

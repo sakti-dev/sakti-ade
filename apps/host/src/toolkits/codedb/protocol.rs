@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 
@@ -160,12 +160,15 @@ async fn run(
     frames: &mut Frames,
     out: &mut (impl AsyncWrite + Unpin),
     broker: &mut Broker,
+    command: bool,
 ) -> io::Result<()> {
     let mut session = Session::default();
     loop {
         let frame = match timeout(Duration::from_secs(60), frames.recv()).await {
             Err(_) => {
-                broker.stop().await;
+                if !command {
+                    broker.stop().await;
+                }
                 continue;
             }
             Ok(None) => return Ok(()),
@@ -179,12 +182,33 @@ async fn run(
             }
             _ => continue,
         };
+        // Only the private command session reports dispatch, not the Pi
+        // stdio protocol. This signal comes from the scanner write itself.
+        let (sent, mut receipt) = oneshot::channel();
+        let mut pending = command;
+        let notice = || {
+            json!({"jsonrpc":"2.0","method":"notifications/sakti/codedbDispatched",
+                   "params":{"requestId":id}})
+        };
         let result = {
-            let mut current = Box::pin(timeout(DEADLINE, broker.call(call)));
+            let request = broker.call(call, command.then_some(sent));
+            let mut current = Box::pin(timeout(DEADLINE, request));
             loop {
                 tokio::select! {
                     biased;
-                    result = &mut current => break Some(result.unwrap_or(Err(Failure::Timeout))),
+                    ack = &mut receipt, if pending => {
+                        pending = false;
+                        if ack.is_ok() {
+                            send(out, notice()).await?;
+                        }
+                    }
+                    result = &mut current => {
+                        // A buffered reply can complete in the very same poll.
+                        if pending && receipt.try_recv().is_ok() {
+                            send(out, notice()).await?;
+                        }
+                        break Some(result.unwrap_or(Err(Failure::Timeout)));
+                    }
                     packet = frames.recv() => {
                         let Some(packet) = packet else { return Ok(()) };
                         match session.message(packet) {
@@ -209,13 +233,14 @@ async fn run(
 
 pub(super) async fn serve(
     scope: Option<Scope>,
+    command: bool,
     input: impl AsyncRead + Send + Unpin + 'static,
     mut output: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
     let (queue, mut frames) = mpsc::channel(8);
     let reader = tokio::spawn(read(input, queue));
     let mut broker = Broker::new(scope);
-    let result = run(&mut frames, &mut output, &mut broker).await;
+    let result = run(&mut frames, &mut output, &mut broker, command).await;
     reader.abort();
     broker.stop().await;
     result

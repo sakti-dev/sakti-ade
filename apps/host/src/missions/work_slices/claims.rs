@@ -64,7 +64,7 @@ fn state(c: &Connection, build: &str, s: &store::Published, ready: bool) -> Resu
     use SliceState::*;
     let pending = if ready { Pending } else { Paused };
     let Some(a) = &s.attempt else {
-        return Ok(pending);
+        return Ok(if s.retired { Cancelled } else { pending });
     };
     if store::installed(c)? {
         let observed = c
@@ -100,6 +100,7 @@ fn state(c: &Connection, build: &str, s: &store::Published, ready: bool) -> Resu
                 && idle_worker_chat(c, &a.attempt_id)?;
             return Ok(match (status.as_str(), intent.as_deref()) {
                 _ if active => Running,
+                _ if s.retired => Cancelled,
                 _ if idle_chat => Paused,
                 ("completed", _) if integrated => Integrated,
                 ("completed", _) => AwaitingIntegration,
@@ -117,6 +118,9 @@ fn state(c: &Connection, build: &str, s: &store::Published, ready: bool) -> Resu
                 _ => Failed,
             });
         }
+    }
+    if s.retired {
+        return Ok(Cancelled);
     }
     Ok(match s.state.as_str() {
         "preparing" | "prepared" => Starting,
@@ -300,6 +304,9 @@ fn outstanding(db: &mut Connection, audit: bool) -> Result<Vec<Job>> {
             continue;
         };
         for s in snapshot.slices {
+            if s.retired {
+                continue;
+            }
             // Once imported the Worker owns the tree. A real Worker HEAD can move off its pin.
             if store::installed(&tx)?
                 && s.attempt.is_some()

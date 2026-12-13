@@ -309,6 +309,117 @@ async fn managed_worker_cancel_and_shutdown_reap_all_three_members() {
 }
 
 #[tokio::test]
+async fn managed_vibe_worker_reports_once_without_codedb_pin() {
+    vibe_lifecycle(false).await;
+}
+
+#[tokio::test]
+async fn managed_vibe_worker_joins_lifecycle_and_codedb() {
+    vibe_lifecycle(true).await;
+}
+
+async fn vibe_lifecycle(codedb: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Case::for_bridge(&["api"]);
+    let attempt = f.reserve("api");
+    let manager = fake(&f.data);
+    install_peer(&f);
+    let active: serde_json::Value = serde_json::from_slice(
+        &fs::read(f.data.join("harnesses/mistral-vibe/active.json")).unwrap(),
+    )
+    .unwrap();
+    let op = active["op"].as_str().unwrap();
+    let mode = f
+        .data
+        .join("harnesses/mistral-vibe/versions")
+        .join(op)
+        .join(".venv/bin/mode");
+    fs::write(
+        mode,
+        if codedb {
+            "lifecycle-codedb"
+        } else {
+            "lifecycle-scope"
+        },
+    )
+    .unwrap();
+    let tree = f.path(&attempt);
+    let peer = f.data.join("tools/bin/codedb");
+    let _guard = if codedb {
+        let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("python3"))
+            .find(|p| p.is_file())
+            .unwrap();
+        fs::create_dir_all(peer.parent().unwrap()).unwrap();
+        fs::write(
+            &peer,
+            format!(
+                "#!{}\n{}",
+                python.display(),
+                include_str!("acp_process_scope_fixtures/codedb.py")
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
+        Some(harnesses::vibe_codedb_command::fixture::arm(
+            &f.data, &tree, &peer,
+        ))
+    } else {
+        None
+    };
+    let h = harnesses::open(&f.data).unwrap();
+    let service = f.service(worker_execution::managed_port(h.clone()));
+    f.db()
+        .execute_batch(include_str!(
+            "../sql/migrations/startup-toolkit-lifecycle.sql"
+        ))
+        .unwrap();
+    let pump = start(&service);
+    wait(|| {
+        f.data.join("lifecycle-report").exists()
+            && f.db()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=? AND reaped=1)",
+                    [&attempt],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+    })
+    .await;
+    stop(pump).await;
+    h.shutdown().await.unwrap();
+
+    let (operation, observed_attempt, report, reaped, dispatched): (
+        String,
+        String,
+        String,
+        bool,
+        String,
+    ) = f
+        .db()
+        .query_row(
+            "SELECT r.operation_id,r.attempt_id,r.report,w.reaped,w.dispatch
+             FROM toolkit_worker_reports r JOIN worker_runs w USING(operation_id,attempt_id)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(observed_attempt, attempt);
+    assert!(report.contains("scoped worker report"));
+    assert_eq!(f.count("toolkit_worker_reports"), 1);
+    assert_eq!(f.count("toolkit_receipts"), 1);
+    assert!(reaped);
+    assert_eq!(dispatched, "dispatched");
+    assert_eq!(
+        worker_scope_proven_empty(&f.data, &operation).unwrap(),
+        Some(true)
+    );
+    assert!(manager.0.lock().unwrap().kills >= 1);
+}
+
+#[tokio::test]
 async fn missing_receipt_is_not_legacy_and_never_authorizes_dispatch() {
     let f = Case::new(&["api"]);
     let m = fake(&f.data);

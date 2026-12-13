@@ -154,7 +154,7 @@ pub(super) fn reconcile(c: &Connection, mid: &str) -> Result<Option<Ledger>> {
     }
     let (approved_json, approved) = slices::approved_selection(c, mid)?;
     for item in snapshot.slices {
-        if !matches!(item.state.as_str(), "prepared" | "needs_attention") {
+        if item.retired || !matches!(item.state.as_str(), "prepared" | "needs_attention") {
             continue;
         }
         let slice = item.slice();
@@ -438,6 +438,9 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
         }
         let (_, approved) = slices::approved_selection(c, &ledger.mission)?;
         for item in snapshot.slices {
+            if item.retired {
+                continue;
+            }
             let slice = item.slice();
             let Some(a) = item.attempt else { continue };
             if item.state != "prepared" || !dependencies(c, build, &slice)? {
@@ -599,7 +602,8 @@ pub(super) fn current_selection(
         return Ok(None);
     }
     let Some(item) = graph.slices.iter().find(|item| {
-        item.state == "prepared"
+        !item.retired
+            && item.state == "prepared"
             && item
                 .attempt
                 .as_ref()

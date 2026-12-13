@@ -5,6 +5,7 @@ mod isolation;
 mod protocol;
 mod schema;
 mod scope;
+pub(crate) mod terminal;
 mod view;
 
 use std::{
@@ -61,13 +62,18 @@ fn socket(file: File) -> io::Result<UnixStream> {
     UnixStream::from_std(stream)
 }
 
-async fn serve(args: &[OsString]) -> io::Result<()> {
+fn from_args(args: &[OsString]) -> io::Result<Option<scope::Scope>> {
     let [data, tree, git, expected] = args else {
         return Err(io::Error::other("bad descriptor"));
     };
     let scope = scope::Scope::open(Path::new(data), Path::new(tree), Path::new(git))
         .ok()
         .filter(|scope| expected.to_str() == Some(scope.stamp.as_str()));
+    Ok(scope)
+}
+
+async fn serve(args: &[OsString]) -> io::Result<()> {
+    let scope = from_args(args)?;
     let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
     let rx: Box<dyn AsyncRead + Unpin + Send> = if input.metadata()?.file_type().is_socket() {
@@ -80,10 +86,13 @@ async fn serve(args: &[OsString]) -> io::Result<()> {
     } else {
         Box::new(pipe::Sender::from_file(output)?)
     };
-    protocol::serve(scope, rx, tx).await
+    protocol::serve(scope, false, rx, tx).await
 }
 
 pub(crate) async fn entry() -> Option<ExitCode> {
+    if let Some(status) = terminal::entry().await {
+        return Some(status);
+    }
     let mut args = std::env::args_os().skip(1);
     if args.next()? != SWITCH {
         return None;
@@ -125,5 +134,5 @@ pub(crate) async fn controlled(
 ) -> io::Result<()> {
     let scope = scope::Scope::controlled(&data, &tree, peer).ok();
     let (rx, tx) = tokio::io::split(stream);
-    protocol::serve(scope, rx, tx).await
+    protocol::serve(scope, false, rx, tx).await
 }

@@ -27,11 +27,15 @@ impl Drop for Guard {
     }
 }
 impl Guard {
-    pub(in super::super) fn used(&self) -> bool {
+    pub(in super::super) fn used(&self, scoped: bool) -> bool {
+        let expected: &[u8] = if scoped {
+            b"pi-0.99.0:scoped-lifecycle"
+        } else {
+            b"pi-0.99.0:no-tools:no-extensions"
+        };
         let p = self.dir.join("invoked");
-        fs::symlink_metadata(&p).is_ok_and(|m| {
-            m.is_file() && m.len() == b"pi-0.99.0:no-tools:no-extensions".len() as u64
-        }) && fs::read(p).is_ok_and(|s| s == b"pi-0.99.0:no-tools:no-extensions")
+        fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+            && fs::read(p).is_ok_and(|s| s == expected)
     }
 }
 fn native() -> Option<PathBuf> {

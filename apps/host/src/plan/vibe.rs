@@ -64,6 +64,17 @@ pub(crate) fn default_vibe() -> AgentSelection {
     }
 }
 
+// Operator opt-in only for the final Plan answer. Never change the inventory
+// selector, a frozen Mission selection, or the independent reviewer.
+pub(crate) fn answer_selection() -> AgentSelection {
+    let mut selection = default_vibe();
+    if let Ok(model) = env::var("SAKTI_PLAN_PI_MODEL") {
+        selection.configuration.agent_id = "pi".into();
+        selection.configuration.model = Some(model);
+    }
+    selection
+}
+
 pub(super) struct TurnFailure {
     code: Code,
     project_id: Option<String>,
@@ -177,6 +188,7 @@ async fn execute(
     // Only the final, visible answer gets a one-turn grant. The inventory
     // selector uses the same RunPurpose, but never this port.
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
+        request.selection = answer_selection();
         let registry = store.projects().await.map_err(|_| Code::HarnessFailed)?;
         tools(turn, registry)
     } else {

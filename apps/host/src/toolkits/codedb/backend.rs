@@ -11,6 +11,7 @@ use std::{os::fd::AsRawFd, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::oneshot,
     time::{sleep, timeout},
 };
 
@@ -38,7 +39,11 @@ impl Broker {
         }
     }
 
-    pub(super) async fn call(&mut self, call: Call) -> Result<String> {
+    pub(super) async fn call(
+        &mut self,
+        call: Call,
+        dispatched: Option<oneshot::Sender<()>>,
+    ) -> Result<String> {
         if let Some(active) = self.active.as_ref() {
             let scope = self.scope.as_ref().ok_or(Failure::Unavailable)?;
             if active.lease.capture(scope, false).await? != active.manifest {
@@ -55,7 +60,7 @@ impl Broker {
         }
         let active = self.active.as_mut().ok_or(Failure::Unavailable)?;
         call.check_paths(&active.manifest)?;
-        let text = active.tool(call.name, call.args).await?;
+        let text = active.tool(call.name, call.args, dispatched).await?;
         // Includes rechecking .git, current linked checkout, pin, the ignore
         // inventory, file identities and bytes, even for global symbol queries.
         if active.lease.capture(scope, false).await? != active.manifest {
@@ -132,10 +137,20 @@ impl Backend {
         Ok(())
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        dispatched: Option<oneshot::Sender<()>>,
+    ) -> Result<Value> {
         self.seq += 1;
         self.send(json!({"jsonrpc":"2.0","id":self.seq,"method":method,"params":params}))
             .await?;
+        // Only a flushed user query counts. Scanner initialization, status
+        // polling, a prompt, a CLI exit, and schema validation do not.
+        if let Some(sent) = dispatched {
+            let _ = sent.send(());
+        }
         let mut bytes = Vec::new();
         (&mut self.output)
             .take(RESPONSE as u64 + 1)
@@ -164,6 +179,7 @@ impl Backend {
                     "protocolVersion":REVISION, "capabilities":{},
                     "clientInfo":{"name":"sakti-worker","version":"1"}
                 }),
+                None,
             )
             .await?;
         if init["protocolVersion"] != REVISION
@@ -178,7 +194,7 @@ impl Backend {
         // The pin serves MCP before its scan completes. A "ready" phase
         // alone can precede the first scan or describe an empty index.
         for _ in 0..60 {
-            let status = self.tool("codedb_status", json!({})).await?;
+            let status = self.tool("codedb_status", json!({}), None).await?;
             if status.lines().any(|line| line.trim() == "scan: ready")
                 && status.lines().any(|line| {
                     line.trim()
@@ -194,9 +210,18 @@ impl Backend {
         Err(Failure::Cold)
     }
 
-    async fn tool(&mut self, name: &str, args: Value) -> Result<String> {
+    async fn tool(
+        &mut self,
+        name: &str,
+        args: Value,
+        dispatched: Option<oneshot::Sender<()>>,
+    ) -> Result<String> {
         let result = self
-            .request("tools/call", json!({"name":name,"arguments":args}))
+            .request(
+                "tools/call",
+                json!({"name":name,"arguments":args}),
+                dispatched,
+            )
             .await?;
         if result
             .get("isError")

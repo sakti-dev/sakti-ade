@@ -256,6 +256,14 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
             }
         }
         Action::Control(id, op) => {
+            if let Lookup::Found(graph) = slices::lookup(c, mid)?
+                && graph
+                    .slices
+                    .iter()
+                    .any(|s| s.retired && s.attempt.as_ref().is_some_and(|a| a.attempt_id == id))
+            {
+                return Ok(Err(STALE));
+            }
             let Some((state, intent)) = current(c, build, &id)? else {
                 return Ok(Err(absent(c, build, &id)?));
             };

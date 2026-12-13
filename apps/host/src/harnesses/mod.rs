@@ -19,6 +19,8 @@ mod registry;
 mod session;
 #[path = "../toolkits/mod.rs"]
 pub(crate) mod toolkits;
+#[path = "../worker_execution/vibe/command.rs"]
+pub(crate) mod vibe_codedb_command;
 #[path = "../worker_execution/codex/rpc.rs"]
 pub(crate) mod worker_rpc;
 
