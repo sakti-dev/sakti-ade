@@ -12,6 +12,8 @@ use super::{
 };
 use crate::{builds::git, lifecycle_contract::BuildKey};
 
+pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+
 fn connect(root: &Path) -> Res<Connection> {
     let db =
         Connection::open_with_flags(root.join("host.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;

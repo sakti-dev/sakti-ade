@@ -69,18 +69,18 @@ impl Fixture {
         let f = Self { base, root };
         fs::create_dir_all(f.tree(P).parent().unwrap()).unwrap();
         let db = f.db();
-        for sql in [
-            "PRAGMA journal_mode=WAL;",
-            include_str!("../../src/missions/schema.sql"),
-            include_str!("../../../../contracts/delivery-gate.sql"),
-            include_str!("../../src/missions/specify/schema.sql"),
-            include_str!("../../src/missions/build/schema.sql"),
-            include_str!("../../src/missions/work_slices/schema.sql"),
-            include_str!("../../src/missions/lifecycle/schema.sql"),
-            verify::SCHEMA,
-        ] {
-            db.execute_batch(sql).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        let host = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let paths: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mission-service-schema-paths.json"
+        )))
+        .unwrap();
+        for path in paths["verify"].as_array().unwrap() {
+            let sql = fs::read_to_string(host.join(path.as_str().unwrap())).unwrap();
+            db.execute_batch(&sql).unwrap();
         }
+        db.execute_batch(verify::SCHEMA).unwrap();
         assert_eq!(cases()["build"]["mission_id"], M);
         db.execute_batch(
             "INSERT INTO mission_proposals VALUES(1,'p','o',1);

@@ -1,0 +1,17 @@
+{
+  "verify": [
+    "src/missions/schema.sql",
+    "../../contracts/delivery-gate.sql",
+    "src/missions/specify/schema.sql",
+    "src/missions/build/schema.sql",
+    "src/missions/work_slices/schema.sql",
+    "src/missions/lifecycle/schema.sql"
+  ],
+  "merge": [
+    "src/missions/schema.sql",
+    "../../contracts/delivery-gate.sql",
+    "src/missions/build/schema.sql",
+    "src/missions/lifecycle/schema.sql",
+    "src/missions/merge/schema.sql"
+  ]
+}

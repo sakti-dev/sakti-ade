@@ -1,6 +1,8 @@
 //! SQLite authority. Evidence is produced between read and write snapshots.
 //! Every writer compares the entire observed ledger, not just the last phase.
-use rusqlite::{Connection, OptionalExtension, params};
+use std::{path::Path, time::Duration};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sakti_protocol::{AgentSelection, ProposalProject, SpecificationOrigin, SpecificationRevision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,6 +14,16 @@ use crate::{
         BuildKey, RequestId, ReviewFinding, ReviewInput, ReviewVerdict, SliceDeclaration,
     },
 };
+
+pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+
+pub(super) fn connect(root: &Path) -> Res<Connection> {
+    let c =
+        Connection::open_with_flags(root.join("host.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    c.busy_timeout(Duration::from_secs(3))?;
+    c.pragma_update(None, "foreign_keys", true)?;
+    Ok(c)
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Gate {

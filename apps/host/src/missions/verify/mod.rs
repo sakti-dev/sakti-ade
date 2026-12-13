@@ -7,7 +7,7 @@ mod store;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use serde::Serialize;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -15,9 +15,8 @@ use uuid::Uuid;
 use crate::lifecycle_contract::RequestId;
 pub(crate) use http::router;
 pub(crate) use review::{Ports, ReviewPort, ReviewRequest, ReworkPort, ReworkRequest};
-use store::Snapshot;
-
-pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+pub(crate) use store::SCHEMA;
+use store::{Snapshot, connect};
 
 #[derive(Clone)]
 pub(crate) struct Service {
@@ -52,14 +51,6 @@ fn id(s: &str) -> bool {
 
 fn uuid() -> String {
     Uuid::new_v4().to_string()
-}
-
-fn connect(root: &std::path::Path) -> Res<Connection> {
-    let c =
-        Connection::open_with_flags(root.join("host.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    c.busy_timeout(Duration::from_secs(3))?;
-    c.pragma_update(None, "foreign_keys", true)?;
-    Ok(c)
 }
 
 pub(crate) fn open(root: PathBuf, ports: Ports) -> Result<Service, String> {

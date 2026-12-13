@@ -19,7 +19,7 @@ use crate::{
 };
 
 pub(crate) use http::router;
-pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+pub(crate) use store::SCHEMA;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Conflict {

@@ -8,7 +8,8 @@ import sys
 import tempfile
 import uuid
 
-HOST = Path(__file__).resolve().parents[2]
+HOST = next(parent for parent in Path(__file__).resolve().parents
+            if (parent / "tests/fixtures/mission-service-schema-paths.json").is_file())
 SRC = HOST / "src"
 
 
@@ -39,10 +40,9 @@ def seed(tmp, variant):
     mid, bid = review["build"]["mission_id"], review["build"]["build_id"]
     db = sqlite3.connect(tmp / "host.sqlite3")
     db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-    for schema in ("missions/schema.sql", "../../../contracts/delivery-gate.sql",
-                   "missions/build/schema.sql", "missions/lifecycle/schema.sql",
-                   "missions/merge/schema.sql"):
-        db.executescript((SRC / schema).read_text())
+    paths = json.loads((HOST / "tests/fixtures/mission-service-schema-paths.json").read_text())
+    for schema in paths["merge"]:
+        db.executescript((HOST / schema).read_text())
     db.executescript("""
       INSERT INTO mission_proposals VALUES(1,'prop','origin',1);
       INSERT INTO mission_revisions VALUES('prop',1,'{}','{}');
