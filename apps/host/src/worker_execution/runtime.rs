@@ -408,6 +408,10 @@ impl Service {
                 if let Some(turn) = &native {
                     self.native.verify(job, turn, false).await?;
                 }
+                #[cfg(test)]
+                if native.is_some() {
+                    super::conformance::crash_cut(&job.run);
+                }
                 let gates = (host.clone(), local.clone());
                 let accepted = self
                     .write(move |c| {

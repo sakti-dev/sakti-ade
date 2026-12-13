@@ -284,6 +284,8 @@ pub(super) async fn turn(
         },
     )
     .await?;
+    #[cfg(test)]
+    crate::worker_execution::conformance::sent();
     wire.cancel =
         Some(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}));
     loop {

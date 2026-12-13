@@ -1,5 +1,11 @@
 //! One service per locked Host data root. No migrations, Git integration or phase writes.
 mod chat;
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Only the Host unit test arms live instrumentation"
+)]
+pub(crate) mod conformance;
 mod http;
 #[allow(
     dead_code,
@@ -182,6 +188,10 @@ impl Service {
                 match self
                     .write(move |c| {
                         if stopping(&latched) {
+                            return Ok(None);
+                        }
+                        #[cfg(test)]
+                        if conformance::held(c)? {
                             return Ok(None);
                         }
                         store::claim(c, slot)

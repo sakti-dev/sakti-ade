@@ -41,6 +41,8 @@ impl WorkerRun {
             return Err(RunErrorCode::UnsupportedConfiguration);
         }
         let prompt = self.render(base, history.as_deref())?;
+        #[cfg(test)]
+        let prompt = super::conformance::frame(self, prompt, history.is_some())?;
         if prompt.len() > 256 * 1024 {
             return Err(RunErrorCode::UnsupportedConfiguration);
         }

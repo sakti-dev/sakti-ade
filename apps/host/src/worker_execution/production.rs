@@ -54,6 +54,13 @@ fn candidates() -> [Registration; 6] {
 }
 
 pub(super) fn native_registrations() -> Vec<Registration> {
+    #[cfg(test)]
+    if let Some(case) = crate::worker_execution::conformance::LIVE.get() {
+        return candidates()
+            .into_iter()
+            .filter(|entry| entry.agent == case.agent.as_str() && entry.mode == case.mode)
+            .collect();
+    }
     const APPROVED: &[(&str, PermissionMode)] = &[];
     candidates()
         .into_iter()
@@ -94,3 +101,21 @@ pub(super) fn backends(runtime: &Harnesses) -> Vec<dispatch::Backend> {
 #[cfg(test)]
 #[path = "native_tests.rs"]
 mod native_tests;
+
+// This module is mounted only by Services in the actual Host binary. Use its
+// *unit-test executable*, not a runtime switch in the shipping executable.
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "private subprocess of the opt-in native resume matrix"]
+async fn conformance_host() {
+    if std::env::var("SAKTI_NATIVE_CHILD").as_deref() != Ok("live-v1") {
+        return;
+    }
+    crate::worker_execution::conformance::arm();
+    tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::io::stderr)
+        .init();
+    tracing::info!(event = "conformance_armed");
+    crate::run().await.expect("conformance Host failed");
+}

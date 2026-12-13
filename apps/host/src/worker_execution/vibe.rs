@@ -290,6 +290,8 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -
         |frame| update(frame, sid).is_ok_and(|u| metadata(run, u)),
     )
     .await?;
+    #[cfg(test)]
+    crate::worker_execution::conformance::sent();
     wire.cancel =
         Some(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}));
     loop {

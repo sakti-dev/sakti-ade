@@ -336,6 +336,17 @@ fn empty(probe: Scope, run: &WorkerRun, operation: &str) -> Checked<()> {
 impl Gate {
     pub(super) fn prepare(&self, job: &Job) -> Checked<Option<Turn>> {
         let run = &job.run;
+        #[cfg(test)]
+        if let Some(case) = super::conformance::LIVE.get()
+            && (case.attempt != run.attempt.attempt_id
+                || case.agent != run.selection.configuration.agent_id
+                || case.mode != run.permission_mode
+                || run.answer.is_some()
+                || run.checkpoint.is_some()
+                || (job.binding.is_none() && run.follow_up.is_some()))
+        {
+            return Err(POLICY);
+        }
         if let Some(old) = &job.binding {
             empty(self.scope, run, &old.operation)?;
             if !old.clean
@@ -352,6 +363,10 @@ impl Gate {
             return Ok(None);
         }
         let Some(trusted) = self.verified(run) else {
+            #[cfg(test)]
+            if super::conformance::LIVE.get().is_some() {
+                return Err(POLICY);
+            }
             return if job.binding.is_some() {
                 Err(POLICY)
             } else {
@@ -368,6 +383,10 @@ impl Gate {
         } else {
             false
         };
+        #[cfg(test)]
+        if missing && super::conformance::LIVE.get().is_some() {
+            return Err(POLICY);
+        }
         Ok(Some(Turn {
             operation: run.operation_id.clone(),
             missing,

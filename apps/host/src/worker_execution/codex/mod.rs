@@ -288,6 +288,8 @@ async fn turn(
         Some("account/rateLimits/updated") => true,
         _ => false,
     }).await?;
+    #[cfg(test)]
+    crate::worker_execution::conformance::sent();
     let mut announced: Option<String> = None;
     let turn_id = loop {
         let frame = wire.next().await?;

@@ -135,6 +135,10 @@ impl Rpc {
             .write_all(&bytes)
             .await
             .map_err(|_| BAD)?;
+        #[cfg(test)]
+        if command == "prompt" {
+            crate::worker_execution::conformance::sent();
+        }
         let mut v = self.frame().await?;
         if v["type"] != "response" {
             // Unsolicited work before a prompt cannot be called safe to retry.
