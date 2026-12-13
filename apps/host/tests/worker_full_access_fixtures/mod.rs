@@ -14,6 +14,7 @@ mod installation;
 mod launch;
 #[path = "../../src/harnesses/process.rs"]
 mod process;
+pub(crate) use process::{recover_owned_scopes, worker_scope_proven_empty};
 #[path = "../../src/harnesses/providers/mod.rs"]
 mod providers;
 #[path = "../../src/harnesses/registry.rs"]
@@ -76,6 +77,7 @@ impl Harnesses {
     fn workspace(&self) -> Result<PathBuf, String> {
         panic!("no install or probe")
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn worker_turn(
         &self,
         _: &Path,
@@ -84,6 +86,7 @@ impl Harnesses {
         _: String,
         _: mpsc::Sender<WorkerSignal>,
         _: watch::Receiver<bool>,
+        _: &str,
     ) -> Result<(), RunFailure> {
         panic!("must not substitute Vibe")
     }

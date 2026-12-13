@@ -68,6 +68,10 @@ impl PlanHost {
             private_file(&database).map_err(|_| "Could not open Plan store file".to_owned())?;
             let store = Store::initialize(database)
                 .map_err(|_| "Could not initialize Plan store".to_owned())?;
+            // The canonical data lock excludes a live predecessor. Reconcile
+            // before any probe, session, or Worker can use the provider.
+            harnesses::recover_owned_scopes(&root)
+                .map_err(|_| "worker_containment_recovery_required".to_owned())?;
             let harnesses = harnesses::open(&root)?;
             let harness = vibe::Harness::new(root, harnesses.run_port())?;
             Ok::<_, String>((lock, store, harness, harnesses))

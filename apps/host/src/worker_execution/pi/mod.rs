@@ -16,7 +16,6 @@ use rpc::Rpc;
 use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunFailure};
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    process::Child,
     sync::{mpsc, watch},
     task::spawn_blocking,
     time::timeout,
@@ -64,14 +63,16 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
-    async fn drive(&self, child: &mut Child, rpc: &mut Rpc) -> Result<String, E> {
-        let pid = child.id().ok_or(E::Protocol)?;
+    async fn drive(&self, tree: &mut Tree, rpc: &mut Rpc) -> Result<String, E> {
+        let pid = tree.child.id().ok_or(E::Protocol)?;
         if pid <= 1 || unsafe { libc::getpgid(pid as i32) } != pid as i32 {
             return Err(E::PolicyUnsupported);
         }
         let policy = self.restriction.as_ref();
         let state = timeout(Duration::from_secs(12), async {
+            tree.verify()?;
             rpc.gate(self.events, Some(pid)).await?;
+            tree.verify()?;
             let state = rpc.configure(&self.run).await?;
             // The installation may have changed while Pi initialized. Check
             // again off the async executor, using the same Host-owned locator.
@@ -84,7 +85,9 @@ impl Session<'_> {
                 return Err(E::Unavailable);
             }
             self.launch.verify(&self.run, policy, pid)?;
+            tree.verify()?;
             rpc.gate(self.events, None).await?;
+            tree.verify()?;
             self.launch.verify(&self.run, policy, pid)?;
             if *self.stop.borrow() || self.stop.has_changed().is_err() {
                 return Err(E::Cancelled);
@@ -98,7 +101,7 @@ impl Session<'_> {
         // EOF and process exit. A late frame is not a second, implicit turn.
         timeout(Duration::from_secs(2), async {
             rpc.close().await?;
-            if !child.wait().await.map_err(|_| E::Protocol)?.success() {
+            if !tree.child.wait().await.map_err(|_| E::Protocol)?.success() {
                 return Err(E::Protocol);
             }
             Ok(())
@@ -108,8 +111,9 @@ impl Session<'_> {
         Ok(text)
     }
 
-    async fn supervise(&self, child: &mut Child) -> Result<String, RunFailure> {
-        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+    async fn supervise(&self, tree: &mut Tree) -> Result<String, RunFailure> {
+        let (Some(input), Some(output)) = (tree.child.stdin.take(), tree.child.stdout.take())
+        else {
             return Err(failure(E::Protocol, true));
         };
         let mut rpc = Rpc::new(input, output);
@@ -117,13 +121,13 @@ impl Session<'_> {
             biased;
             () = git::stopped(self.stop.clone()) => Err(E::Cancelled),
             () = self.events.closed() => Err(E::Cancelled),
-            result = timeout(Duration::from_secs(180), self.drive(child, &mut rpc)) =>
+            result = timeout(Duration::from_secs(180), self.drive(tree, &mut rpc)) =>
                 result.unwrap_or(Err(E::Timeout)),
         };
         if result.is_err() && rpc.uncertain && rpc.input.is_some() {
             rpc.abort().await;
             drop(rpc.input.take());
-            let _ = timeout(Duration::from_millis(350), child.wait()).await;
+            let _ = timeout(Duration::from_millis(350), tree.child.wait()).await;
         }
         result.map_err(|code| failure(code, rpc.uncertain))
     }
@@ -161,9 +165,14 @@ pub(crate) async fn run_managed(
         events: &events,
         stop: &stop,
     };
-    let mut tree = Tree::spawn(command).map_err(pre)?;
+    let mut tree = Tree::managed(
+        command,
+        &session.run.data_root,
+        Some(&session.run.operation_id),
+    )
+    .map_err(pre)?;
     let group = tree.child.id();
-    let result = session.supervise(&mut tree.child).await;
+    let result = session.supervise(&mut tree).await;
     let reaped = matches!(
         timeout(Duration::from_secs(4), tree.reap()).await,
         Ok(Ok(()))

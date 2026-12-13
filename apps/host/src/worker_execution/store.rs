@@ -12,7 +12,7 @@ use rusqlite::{Connection, Error, OptionalExtension, Result, params};
 use sakti_protocol::{AgentSelection, ProposalProject, SpecificationRevision};
 use serde::de::DeserializeOwned;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -243,7 +243,31 @@ pub(super) fn resume(c: &Connection, mid: &str, request: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn recover(c: &Connection) -> Result<()> {
+pub(super) type ScopeEvidence = BTreeMap<String, Option<bool>>;
+
+pub(super) fn scope_evidence(c: &Connection, root: &Path) -> Result<ScopeEvidence> {
+    let operations = c
+        .prepare("SELECT operation_id FROM worker_runs WHERE reaped=0")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>>>()?;
+    Ok(operations
+        .into_iter()
+        .map(|operation| {
+            let proof = crate::harnesses::worker_scope_proven_empty(root, &operation)
+                .unwrap_or(Some(false));
+            (operation, proof)
+        })
+        .collect())
+}
+
+pub(super) fn recover(c: &Connection, evidence: &ScopeEvidence) -> Result<()> {
+    // Scoped proof overrides even a recycled group. Absence of a scoped
+    // receipt alone keeps legacy suspension rules; an unobserved row blocks.
+    let cleaned = |op: &str, group: Option<i32>, never_launched: bool| match evidence.get(op) {
+        Some(Some(value)) => *value,
+        Some(None) => group.map_or(never_launched, super::runtime::gone),
+        None => false,
+    };
     // The Host lock excludes a live predecessor. A new session cannot own
     // the prior process's blocked call. Never consume even an accepted answer.
     if action_schema(c)? {
@@ -255,12 +279,14 @@ pub(super) fn recover(c: &Connection) -> Result<()> {
     let unconfirmed = c
         .prepare(
             "SELECT operation_id,process_group FROM worker_runs WHERE reaped=0
-         AND error_code='reap_unconfirmed' AND process_group IS NOT NULL",
+         AND error_code='reap_unconfirmed'",
         )?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i32>>(1)?))
+        })?
         .collect::<Result<Vec<_>>>()?;
     for (op, group) in unconfirmed {
-        if super::runtime::gone(group) {
+        if cleaned(&op, group, false) {
             c.execute("UPDATE worker_runs SET reaped=1 WHERE operation_id=?", [op])?;
         }
     }
@@ -284,7 +310,7 @@ pub(super) fn recover(c: &Connection) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     for (id, intent, op, dispatch, group, safe) in rows {
         // Never signal a reused process ID. An unproven live group holds its slot.
-        let gone = group.is_none_or(super::runtime::gone);
+        let gone = cleaned(&op, group, true);
         let cancelled = intent.as_deref() == Some("cancel");
         let safe = gone && dispatch == "not_dispatched" && safe && !cancelled;
         let code = if !gone {
@@ -835,7 +861,7 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
          WHERE operation_id=? AND attempt_id=? AND generation=? AND reaped=0",
         params![
             !out.reap_failed,
-            chatting && out.sent,
+            out.reap_failed || (chatting && out.sent),
             if out.sent {
                 "dispatched"
             } else {

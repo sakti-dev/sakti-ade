@@ -103,6 +103,7 @@ pub(crate) fn managed_port(harnesses: Harnesses) -> WorkerPort {
                 prompt,
                 signals,
                 stop,
+                &run.operation_id,
             );
             let (result, ()) = tokio::join!(launch, forward);
             result

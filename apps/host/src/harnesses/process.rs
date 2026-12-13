@@ -1,5 +1,15 @@
 //! Dedicated process group per launch. On Linux forbid detaching from that group and
 //! reap adopted descendants by group, never stealing a different job's exit status.
+#[path = "process/gate.rs"]
+mod gate;
+#[path = "process/scopes.rs"]
+pub(crate) mod scopes;
+#[path = "process/systemd.rs"]
+mod systemd;
+use scopes::Scope;
+pub(crate) use scopes::{recover_owned_scopes, worker_scope_proven_empty};
+use std::path::Path;
+
 use sakti_runtime_contract::RunErrorCode as Code;
 use std::{io, process::Stdio, time::Duration};
 use tokio::process::{Child, Command};
@@ -62,33 +72,95 @@ fn contain(_: &mut Command) -> io::Result<()> {
 pub(crate) struct Tree {
     pub child: Child,
     group: i32,
+    scope: Option<Scope>,
 }
+
 impl Tree {
-    pub fn spawn(mut cmd: Command) -> Result<Self, Code> {
-        contain(&mut cmd).map_err(|_| Code::Unavailable)?;
-        let child = cmd
-            .stdin(Stdio::piped())
+    pub fn spawn(cmd: Command) -> Result<Self, Code> {
+        Self::launch(cmd, None)
+    }
+
+    pub(crate) fn managed(
+        cmd: Command,
+        root: &Path,
+        operation: Option<&str>,
+    ) -> Result<Self, Code> {
+        // A scoped failure is terminal, including during candidate preflight.
+        // Cancelled is already a non-retryable result on both existing ports.
+        match Scope::begin(root, operation) {
+            Ok(None) => Self::spawn(cmd),
+            Ok(Some(scope)) => Self::launch(cmd, Some(scope)),
+            Err(_) => {
+                tracing::error!(event = "worker_containment_recovery_required");
+                Err(Code::Cancelled)
+            }
+        }
+    }
+
+    fn launch(mut cmd: Command, mut scope: Option<Scope>) -> Result<Self, Code> {
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| Code::Unavailable)?;
+            .kill_on_drop(true);
+        let spawned = contain(&mut cmd).and_then(|()| match &mut scope {
+            Some(active) => gate::spawn(cmd, active),
+            None => cmd.spawn(),
+        });
+        let child = match spawned {
+            Ok(child) => child,
+            Err(_) => {
+                if let Some(active) = scope {
+                    active.block();
+                    let _ = active.close();
+                    return Err(Code::Cancelled);
+                }
+                return Err(Code::Unavailable);
+            }
+        };
         let group = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .filter(|n| *n > 1)
             .ok_or(Code::Protocol)?;
-        Ok(Self { child, group })
+        Ok(Self {
+            child,
+            group,
+            scope,
+        })
     }
+
+    pub(crate) fn verify(&self) -> Result<(), Code> {
+        if let Some(active) = &self.scope
+            && (self.child.id() != Some(self.group as u32)
+                || active.verify(self.group as u32).is_err()
+                || gate::owned(self.group as u32).is_err())
+        {
+            active.block();
+            return Err(Code::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn kill_live(&self) {
+        if self.group > 1 && self.child.id() == Some(self.group as u32) {
+            // SAFETY: only the unreaped direct child owns this live group.
+            unsafe {
+                libc::kill(-self.group, libc::SIGKILL);
+            }
+        }
+    }
+
     pub async fn reap(mut self) -> Result<(), Code> {
         let pg = self.group;
-        // SAFETY: negative group targets only this invocation.
-        unsafe {
-            libc::kill(-pg, libc::SIGKILL);
-        }
-        self.child.wait().await.map_err(|_| Code::Protocol)?;
+        self.kill_live();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        tokio::time::timeout_at(deadline, self.child.wait())
+            .await
+            .map_err(|_| Code::Timeout)?
+            .map_err(|_| Code::Protocol)?;
         loop {
-            // Adoption completes when each intermediate parent exits. All jobs remain in this process group.
+            // Adoption completes as each intermediate parent exits. Never
+            // signal a recycled group after the last child has been reaped.
             let rc = unsafe { libc::waitpid(-pg, std::ptr::null_mut(), libc::WNOHANG) };
             if rc > 0 {
                 continue;
@@ -100,21 +172,63 @@ impl Tree {
                     _ => return Err(Code::Protocol),
                 }
             }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Code::Timeout);
+            }
+            // SAFETY: waitpid returned 0, so we still own a child in this group.
             unsafe {
                 libc::kill(-pg, libc::SIGKILL);
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         self.group = 0;
+        if let Some(scope) = self.scope.take() {
+            scope.close().map_err(|_| Code::Cancelled)?;
+        }
         Ok(())
     }
 }
+
 impl Drop for Tree {
     fn drop(&mut self) {
-        if self.group > 1 {
-            unsafe {
-                libc::kill(-self.group, libc::SIGKILL);
+        if self.group < 2 {
+            return;
+        }
+        self.kill_live();
+        // A dropped adapter future has no async finally block. Drain this
+        // group only; never mark a scope clean on timeout or a wait error.
+        let end = std::time::Instant::now() + Duration::from_millis(350);
+        while std::time::Instant::now() < end {
+            match self.child.try_wait() {
+                Err(_) => break,
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    // SAFETY: the direct child is already reaped. Only adopted
+                    // children from this process group are eligible.
+                    let rc =
+                        unsafe { libc::waitpid(-self.group, std::ptr::null_mut(), libc::WNOHANG) };
+                    if rc > 0 {
+                        continue;
+                    }
+                    if rc < 0 {
+                        if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                            if let Some(scope) = self.scope.take() {
+                                let _ = scope.close();
+                            }
+                            return;
+                        }
+                        break;
+                    }
+                    // SAFETY: waitpid just proved a child is still present.
+                    unsafe {
+                        libc::kill(-self.group, libc::SIGKILL);
+                    }
+                }
             }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(scope) = self.scope.take() {
+            scope.block();
         }
     }
 }

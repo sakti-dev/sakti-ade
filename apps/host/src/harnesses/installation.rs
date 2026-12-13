@@ -244,11 +244,15 @@ impl Harnesses {
         Ok((true, s))
     }
 }
-async fn tool(cmd: tokio::process::Command, stop: watch::Receiver<bool>) -> Result<Vec<u8>, E> {
+async fn tool(
+    root: &Path,
+    cmd: tokio::process::Command,
+    stop: watch::Receiver<bool>,
+) -> Result<Vec<u8>, E> {
     if *stop.borrow() {
         return Err(E::Interrupted);
     }
-    let mut tree = Tree::spawn(cmd).map_err(|_| E::UnavailableToolchain)?;
+    let mut tree = Tree::managed(cmd, root, None).map_err(|_| E::UnavailableToolchain)?;
     drop(tree.child.stdin.take());
     let mut stdout = tree.child.stdout.take().ok_or(E::UnavailableToolchain)?;
     let run = async {
@@ -371,7 +375,7 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
         if r.key() == "pi" {
             let mut c = tool_cmd("pi", &dir).map_err(|_| E::PrerequisiteMissing)?;
             c.arg("--version");
-            let v = tool(c, stop.clone())
+            let v = tool(&h.0.root, c, stop.clone())
                 .await
                 .map_err(|_| E::PrerequisiteMissing)?;
             let v = std::str::from_utf8(&v)
@@ -434,7 +438,7 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
                 "--cache",
             ])
             .arg(&cache_dir);
-            tool(c, stop.clone()).await?;
+            tool(&h.0.root, c, stop.clone()).await?;
         }
         let lock: Value = disk::read(&dir.join("package-lock.json"), 8 * 1024 * 1024)
             .map_err(|_| E::InvalidManifest)?;
@@ -528,14 +532,14 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
             "--cache",
         ])
         .arg(cache_dir);
-        tool(c, stop.clone()).await?;
+        tool(&h.0.root, c, stop.clone()).await?;
         sri.to_owned()
     } else if r.key() == "mistral-vibe" {
         let venv = dir.join(".venv");
         let mut c = tool_cmd("uv", &dir)?;
         c.args(["venv", "--no-python-downloads", "--python", "3.12"])
             .arg(&venv);
-        tool(c, stop.clone()).await?;
+        tool(&h.0.root, c, stop.clone()).await?;
         let py = venv.join("bin/python");
         // Resolve a reviewed exact top-level requirement to wheel hashes; reuse that lock offline.
         let lock = cache.join(format!(
@@ -565,7 +569,7 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
             .arg(&resolved)
             .arg("--cache-dir")
             .arg(cache.join("uv"));
-            tool(c, stop.clone()).await?;
+            tool(&h.0.root, c, stop.clone()).await?;
         }
         let bytes = cached(&resolved, 4 * 1024 * 1024)?.ok_or(E::InvalidManifest)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| E::InvalidManifest)?;
@@ -591,7 +595,7 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
         .arg(&resolved)
         .arg("--cache-dir")
         .arg(cache.join("uv"));
-        tool(c, stop.clone()).await?;
+        tool(&h.0.root, c, stop.clone()).await?;
         format!("requirements-sha256:{}", archive::sha(&bytes))
     } else {
         let b = r.binary().ok_or(E::InvalidManifest)?;

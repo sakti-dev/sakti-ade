@@ -375,7 +375,7 @@ pub(super) async fn exchange_inner(
     input: Option<&Input<'_>>,
     stop: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
-    worker: Option<&mpsc::Sender<WorkerSignal>>,
+    worker: Option<(&mpsc::Sender<WorkerSignal>, &str)>,
 ) -> Result<Ready, RunFailure> {
     let pre = |e| fail(e, false);
     if *stop.borrow() || *shutdown.borrow() {
@@ -413,7 +413,8 @@ pub(super) async fn exchange_inner(
             }
         }
     }
-    let mut tree = Tree::spawn(command).map_err(pre)?;
+    let mut tree = Tree::managed(command, root, worker.map(|(_, op)| op)).map_err(pre)?;
+    let worker = worker.map(|(tx, _)| tx);
     let mut rpc = Rpc::new(
         tree.child.stdin.take().expect("piped stdin"),
         tree.child.stdout.take().expect("piped stdout"),
@@ -422,6 +423,7 @@ pub(super) async fn exchange_inner(
     let sent = AtomicBool::new(false);
     let task = async {
         let (session, d) = timeout(Duration::from_secs(15), async {
+            tree.verify()?;
             if let Some(tx) = worker {
                 let (ack, accepted) = tokio::sync::oneshot::channel();
                 tx.send(WorkerSignal::Launched(launch_id.ok_or(E::Protocol)?, ack))
@@ -429,6 +431,7 @@ pub(super) async fn exchange_inner(
                     .map_err(|_| E::Cancelled)?;
                 accepted.await.map_err(|_| E::Cancelled)?;
             }
+            tree.verify()?;
             let init = rpc.initialize().await?;
             let version = init["agentInfo"]["version"].as_str();
             if version != Some(rec.version.as_str()) {
@@ -496,6 +499,7 @@ pub(super) async fn exchange_inner(
                 completion: None,
             });
         };
+        tree.verify()?;
         if let Some(tx) = worker {
             let (ack, accepted) = tokio::sync::oneshot::channel();
             tx.send(WorkerSignal::Dispatch(ack))
@@ -503,6 +507,7 @@ pub(super) async fn exchange_inner(
                 .map_err(|_| E::Cancelled)?;
             accepted.await.map_err(|_| E::Cancelled)?;
         }
+        tree.verify()?;
         // Set BEFORE the first prompt byte can reach the process.
         sent.store(true, Ordering::Release);
         let id = rpc

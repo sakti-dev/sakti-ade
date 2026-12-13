@@ -122,8 +122,11 @@ pub(crate) fn open(root: PathBuf, port: WorkerPort) -> Result<Service, String> {
         )?;
         c.busy_timeout(Duration::from_secs(2))?;
         c.pragma_update(None, "foreign_keys", true)?;
+        // Read any live proof outside the transaction. The Host lock and
+        // startup order exclude launches until this recovery has completed.
+        let evidence = store::scope_evidence(&c, &root)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        store::recover(&tx)?;
+        store::recover(&tx, &evidence)?;
         tx.commit()
     };
     recover().map_err(|_| "store_unavailable")?;
@@ -249,6 +252,17 @@ impl Service {
             if self.write(move |c| store::begin(c, &saved)).await? {
                 if !stopping(&host) && !stopping(&cancel) {
                     self.drive(&job, &host, &cancel, &mut exit).await;
+                    // Even if the event channel closed before ReapFailed was
+                    // delivered, an unresolved scope must retain the slot.
+                    if !matches!(
+                        crate::harnesses::worker_scope_proven_empty(
+                            &job.run.data_root,
+                            &job.run.operation_id,
+                        ),
+                        Ok(None | Some(true))
+                    ) {
+                        exit.reap_failed = true;
+                    }
                     if exit.error.is_none()
                         && exit.parked.is_none()
                         && !exit.reap_failed

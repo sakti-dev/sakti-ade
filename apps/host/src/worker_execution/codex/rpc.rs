@@ -287,11 +287,13 @@ pub(crate) fn port(h: Harnesses, spec: &'static Spec) -> WorkerPort {
                     result.map_err(|_| pre(E::Timeout))?.map_err(|_| pre(E::Unavailable))?.map_err(pre)?
                 }
             };
-            let mut tree = Tree::spawn(cmd).map_err(pre)?;
+            let mut tree =
+                Tree::managed(cmd, &run.data_root, Some(&run.operation_id)).map_err(pre)?;
             let group = tree.child.id().unwrap_or(0);
             let mut rpc = Rpc {
                 input: tree.child.stdin.take().expect("Tree uses piped stdin"),
                 output: BufReader::new(tree.child.stdout.take().expect("Tree uses piped stdout")),
+                tree: &tree,
                 events: &events,
                 stop: stop.clone(),
                 shutdown: shutdown.clone(),
@@ -310,6 +312,7 @@ pub(crate) fn port(h: Harnesses, spec: &'static Spec) -> WorkerPort {
                 if group < 2 || unsafe { libc::getpgid(group as i32) } != group as i32 {
                     return Err(E::Protocol);
                 }
+                tree.verify()?;
                 let (ack, accepted) = oneshot::channel();
                 timeout_at(rpc.first, async {
                     events
@@ -320,6 +323,7 @@ pub(crate) fn port(h: Harnesses, spec: &'static Spec) -> WorkerPort {
                 })
                 .await
                 .map_err(|_| E::Timeout)??;
+                tree.verify()?;
                 (spec.exchange)(&mut rpc, &run, prompt).await
             };
             let mut result = tokio::select! {
@@ -337,16 +341,18 @@ pub(crate) fn port(h: Harnesses, spec: &'static Spec) -> WorkerPort {
             // A terminal frame by itself cannot prove that the runner stopped.
             // Close stdin and never serve a late request. Require clean EOF and
             // exit; Tree then reaps any remaining descendants even on failure.
-            drop(rpc.input);
+            let Rpc {
+                input,
+                mut output,
+                text,
+                sent,
+                ..
+            } = rpc;
+            drop(input);
             if result.is_ok() {
                 let exit = async {
                     let mut trailing = [0; 1];
-                    if rpc
-                        .output
-                        .read(&mut trailing)
-                        .await
-                        .map_err(|_| E::Protocol)?
-                        != 0
+                    if output.read(&mut trailing).await.map_err(|_| E::Protocol)? != 0
                         || !tree.child.wait().await.map_err(|_| E::Protocol)?.success()
                     {
                         return Err(E::Protocol);
@@ -369,15 +375,16 @@ pub(crate) fn port(h: Harnesses, spec: &'static Spec) -> WorkerPort {
                 let _ = events.send(WorkerEvent::ReapFailed).await;
                 return Err(failure(E::Protocol, true));
             }
-            if !rpc.text.is_empty() && events.send(WorkerEvent::Text(rpc.text)).await.is_err() {
+            if !text.is_empty() && events.send(WorkerEvent::Text(text)).await.is_err() {
                 result = Err(E::Cancelled);
             }
-            result.map_err(|e| failure(e, rpc.sent))
+            result.map_err(|e| failure(e, sent))
         })
     })
 }
 
 pub(crate) struct Rpc<'a> {
+    tree: &'a Tree,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     events: &'a mpsc::Sender<WorkerEvent>,
@@ -428,6 +435,7 @@ impl Rpc<'_> {
             return Err(E::Protocol);
         }
         let (ack, accepted) = oneshot::channel();
+        self.tree.verify()?;
         // Only setup metadata may race the durable ack. Never process a queued
         // action request as though it arrived after the prompt.
         let events = self.events;
@@ -454,6 +462,7 @@ impl Rpc<'_> {
                 }
             }
         }
+        self.tree.verify()?;
         // Even a partial write is an ambiguous dispatch. Never retry in this port.
         self.active()?;
         self.sent = true;

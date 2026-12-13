@@ -45,7 +45,9 @@ use worker_execution_fixtures::{Case, id, start, stop, wait};
 use worker_runtime_contract::{Mode, PiRestriction};
 
 mod harnesses {
-    pub(crate) use crate::base_harnesses::{ProcessTree, WorkerSignal, catalog_view};
+    pub(crate) use crate::base_harnesses::{
+        ProcessTree, WorkerSignal, catalog_view, recover_owned_scopes, worker_scope_proven_empty,
+    };
     use std::path::{Path, PathBuf};
 
     #[derive(Clone)]

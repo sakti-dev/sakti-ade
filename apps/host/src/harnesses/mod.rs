@@ -7,7 +7,7 @@ mod http;
 mod installation;
 mod launch;
 mod preflight;
-mod process;
+pub(crate) mod process;
 mod providers;
 mod registry;
 mod session;
@@ -19,7 +19,7 @@ pub(crate) use http::router;
     unused_imports,
     reason = "Standalone harness tests omit Pi Worker production wiring"
 )]
-pub(crate) use process::Tree as ProcessTree;
+pub(crate) use process::{Tree as ProcessTree, recover_owned_scopes, worker_scope_proven_empty};
 pub(crate) use providers::pi::worker_pi_runtime;
 use sakti_protocol::AgentCatalog;
 use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunPort};
@@ -184,6 +184,10 @@ pub(crate) use session::WorkerSignal;
     reason = "Standalone read-only harness tests omit the Worker module"
 )]
 impl Harnesses {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The dispatch operation, not a provider PID, owns cleanup proof"
+    )]
     pub(crate) async fn worker_turn(
         &self,
         root: &Path,
@@ -192,6 +196,7 @@ impl Harnesses {
         prompt: String,
         signals: tokio::sync::mpsc::Sender<WorkerSignal>,
         stop: watch::Receiver<bool>,
+        operation_id: &str,
     ) -> Result<(), sakti_runtime_contract::RunFailure> {
         let pre = |e| session::fail(e, false);
         if root != self.0.root || config.agent_id != "mistral-vibe" {
@@ -219,7 +224,7 @@ impl Harnesses {
             Some(&input),
             stop,
             self.0.stop.subscribe(),
-            Some(&signals),
+            Some((&signals, operation_id)),
         )
         .await
         .map(|_| ())
