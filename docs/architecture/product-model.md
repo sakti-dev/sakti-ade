@@ -14,6 +14,8 @@ Plan hands the brief, findings, and constraints to the Mission. The Leader and u
 
 A Mission has one conversation, Leader, specification, lifecycle, and dependency graph. Each participating repository has its own Mission worktree, diff, and merge outcome. Every Work Slice that writes code targets one Project. The scheduler runs eligible slices as their dependencies complete and capacity is available.
 
+The Leader presents the specification for **Approve to Build**. The user approves the exact specification revision before the first Build can dispatch Workers. When the approval shows a Work Slice graph, the first Build starts from that graph.
+
 Independent Work Slices can write in parallel within one Project. Each Worker attempt has its own worktree and branch. A writing slice satisfies a dependency once its result is integrated into the Project's Mission worktree. Failed attempts require an explicit retry. Interrupted attempts wait for **Resume All**. Dependent slices wait in either case, while independent slices can continue.
 
 When the Host claims a new attempt, it pins the current commit of the Project's Mission branch after the prerequisites have been integrated. Resume All keeps the recorded attempt, commit, and worktree. The Host integrates one Worker result at a time into each Project's Mission worktree. If integration conflicts, it aborts that merge, retains the Work Slice's changes, and asks the Leader to resolve the conflict. Dependents wait for successful integration. Other eligible slices can continue.
@@ -38,7 +40,9 @@ If the worktree changes during a diff read, the caller can retry. A confirmed wo
 
 Before merging any Project, the Host rechecks all reviewed Mission commits and approved target branch tips. If a pin has changed, it stops before the first merge. The updated result must pass Verify and get fresh merge approval. The Host checks each remaining Project again before its merge, since a target can still move after the initial check.
 
-The Host starts Verify automatically once all required Work Slices for the current Build are integrated and the Verify checks pass. If a check blocks the transition, the Mission stays in Build with the reason recorded. In Verify, a fresh read-only Adversarial Review checks the combined changes against the approved specification. Findings return to Build for the Leader to address. The Host starts Verify again when the revised Build is ready. A passing result opens **In Review**, where the user can request changes or approve merge.
+The Host starts Verify automatically once all required Work Slices for the current Build are integrated and the Verify checks pass. If a check blocks the transition, the Mission stays in Build with the reason recorded. In Verify, a fresh read-only Adversarial Review checks the combined changes against the approved specification. A passing result opens **In Review**, where the user can request changes or approve merge.
+
+When there are actionable findings, the Host gives them directly to the Mission's Leader. The Host validates and appends the Leader's repair slices as a new round of the same graph, preserving earlier slices and their outcomes. Repair rounds within the approved specification run automatically, and the Host starts Verify again after the required repairs are integrated. If a proposed repair changes the approved behavior, a shared contract, or the participating Projects, return to Specify for an updated revision and fresh user approval.
 
 Verify records the approved specification revision and the exact Mission commit for every participating Project. Staged, unstaged, or non-ignored untracked changes in a Mission worktree block entry to Verify. The Host identifies the affected Project and leaves its files alone. A change to any recorded commit or to the approved specification requires a fresh review of the new result.
 
