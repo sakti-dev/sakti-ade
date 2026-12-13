@@ -68,11 +68,13 @@ impl Services {
         let plan_runtime = runtime.clone();
         plan.harness
             .plan_tools
-            .set(Arc::new(move |turn, projects| {
+            .set(Arc::new(move |turn, projects, selection, native| {
                 toolkits::plan(
                     &plan_runtime,
                     turn,
                     projects,
+                    selection,
+                    native,
                     |input| {
                         approval::valid_tool_input(input)
                             && input

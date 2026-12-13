@@ -390,8 +390,21 @@ pub(super) async fn exchange_inner(
     }
     let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
     let model = input.and_then(|input| input.config.model.as_deref());
-    let pi_guard =
-        providers::pi::guard(&mut command, root, cwd, rec, path, staged, model).map_err(pre)?;
+    let native = tools.and_then(|grant| grant.native_plan());
+    let pi_guard = providers::pi::guard(
+        &mut command,
+        root,
+        cwd,
+        rec,
+        path,
+        staged,
+        (model, native.map(|(_, plan)| plan)),
+    )
+    .map_err(pre)?;
+    let resume = native.and_then(|(_, plan)| plan.previous.as_deref());
+    if resume.is_some() && pi_guard.is_none() {
+        return Err(pre(E::PolicyUnsupported));
+    }
     let worker_tools = if let (Some((_, op)), Some(input)) = (worker, input) {
         toolkits::worker(root, cwd, op)
             .await
@@ -506,10 +519,28 @@ pub(super) async fn exchange_inner(
                 }
             }
             let servers: Vec<_> = mcp_server.iter().collect();
-            let new = rpc
-                .call("session/new", json!({"cwd":cwd,"mcpServers":servers}))
-                .await?;
-            let id = short(&new["sessionId"], 256).ok_or(E::Protocol)?.to_owned();
+            let (new, id) = if let Some(resume) = resume {
+                if init["agentCapabilities"]["loadSession"] != true {
+                    return Err(E::PolicyUnsupported);
+                }
+                let id = resume.session_id.clone();
+                rpc.session_id = Some(id.clone());
+                let loaded = rpc
+                    .call(
+                        "session/load",
+                        json!({
+                            "sessionId":id,"cwd":cwd,"mcpServers":servers,
+                        }),
+                    )
+                    .await?;
+                (loaded, id)
+            } else {
+                let new = rpc
+                    .call("session/new", json!({"cwd":cwd,"mcpServers":servers}))
+                    .await?;
+                let id = short(&new["sessionId"], 256).ok_or(E::Protocol)?.to_owned();
+                (new, id)
+            };
             rpc.session_id = Some(id.clone());
             rpc.options = new.get("configOptions").cloned();
             if pi_guard
@@ -698,7 +729,23 @@ pub(super) async fn exchange_inner(
     } else {
         tree.reap().await.map_err(|e| fail(e, was_sent))?;
     }
-    result.map_err(|e| fail(e, was_sent))
+    let ready = result.map_err(|e| fail(e, was_sent))?;
+    if let (Some((selection, plan)), Some(guard), Some(id)) = (
+        native,
+        pi_guard.as_ref(),
+        ready
+            .completion
+            .as_ref()
+            .and_then(|value| value.provider_session_id.as_deref()),
+    ) && let Some(checkpoint) = guard
+        .checkpoint(cwd, id, selection)
+        .map_err(|e| fail(e, was_sent))?
+    {
+        plan.completed
+            .set(checkpoint)
+            .map_err(|_| fail(E::Protocol, was_sent))?;
+    }
+    Ok(ready)
 }
 
 // Worker-only Vibe request builder. This capability is not proof that a

@@ -7,6 +7,7 @@ mod strict;
 use super::Harnesses;
 use crate::db;
 use crate::lifecycle_contract::{ReviewFinding, ReviewInput, ReviewVerdict, SliceDeclaration};
+use crate::plan::native::NativePlan;
 use rusqlite::{OptionalExtension, Transaction, params};
 use sakti_protocol::{AgentSelection, Mission, PlanTurn, ProjectSnapshot, ProposalInput};
 use sakti_runtime_contract::{RunPort, RunPurpose, RunRequest};
@@ -52,6 +53,8 @@ pub(crate) fn plan(
     host: &Harnesses,
     turn: &PlanTurn,
     registry: ProjectSnapshot,
+    selection: AgentSelection,
+    native: Option<NativePlan>,
     validate: fn(&ProposalInput) -> bool,
     explore: Explore,
 ) -> (RunPort, PlanResult) {
@@ -75,13 +78,9 @@ pub(crate) fn plan(
         validate,
         explore,
         result: result.clone(),
+        native,
     };
-    let port = bind(
-        host,
-        &turn.request_id,
-        crate::plan::answer_selection(),
-        role,
-    );
+    let port = bind(host, &turn.request_id, selection, role);
     (port, result)
 }
 
@@ -182,6 +181,7 @@ pub(crate) fn rework(
 
 enum Role {
     Plan {
+        native: Option<NativePlan>,
         projects: Vec<(String, String)>,
         exploration: Option<String>,
         validate: fn(&ProposalInput) -> bool,
@@ -227,6 +227,16 @@ pub(super) struct Grant {
 }
 
 impl Grant {
+    pub(super) fn native_plan(&self) -> Option<(&AgentSelection, &NativePlan)> {
+        match &self.role {
+            Role::Plan {
+                native: Some(native),
+                ..
+            } => Some((&self.selection, native)),
+            _ => None,
+        }
+    }
+
     pub(super) fn claim(&self, request: &RunRequest) -> bool {
         self.operation == request.attempt_id
             && self.root == request.data_dir

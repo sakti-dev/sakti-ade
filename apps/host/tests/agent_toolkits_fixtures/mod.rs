@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
+    path::Path,
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -24,7 +25,7 @@ impl Drop for Host {
 
 impl Host {
     pub async fn start(case: &Case) -> Self {
-        Self::launch(case, None).await
+        Self::launch(case, None, None).await
     }
 
     pub async fn live_pi(case: &Case, model: &str) -> Self {
@@ -49,10 +50,14 @@ impl Host {
                 .unwrap()
                 .success()
         );
-        Self::launch(case, Some(model)).await
+        Self::launch(case, Some(model), None).await
     }
 
-    async fn launch(case: &Case, model: Option<&str>) -> Self {
+    pub async fn reopen_pi(case: &Case, profile: Option<&Path>) -> Self {
+        Self::launch(case, Some("unconfigured/restart-default"), profile).await
+    }
+
+    async fn launch(case: &Case, model: Option<&str>, profile: Option<&Path>) -> Self {
         let root = &case.0;
         let peer = root.join("agent");
         let python = fs::read_link(root.join("python3")).unwrap();
@@ -92,6 +97,9 @@ impl Host {
                     command.env(key, value);
                 }
             }
+        }
+        if let Some(profile) = profile {
+            command.env("PI_CODING_AGENT_DIR", profile);
         }
         let child = command.spawn().unwrap();
         let mut host = Self {

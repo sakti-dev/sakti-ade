@@ -8,6 +8,7 @@ use sakti_protocol::{
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
+use super::native::{Checkpoint, NativePlan};
 use crate::{db, projects::Registration};
 
 const COLUMNS: &str = "request_id, status, user_text, assistant_text, error_code, error_project_id,
@@ -39,6 +40,8 @@ impl Store {
         let mut connection = db::open(&path, db::Policy::PlanStartup)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         db::plan::migrate(&tx)?;
+        tx.execute_batch(include_str!("../../sql/migrations/startup-plan-native.sql"))?;
+        tx.prepare("SELECT request_id, checkpoint FROM plan_native_checkpoints")?;
         tx.execute(
             "UPDATE explorations SET status='interrupted', error_code='host_interrupted'
              WHERE status='running'",
@@ -287,6 +290,7 @@ impl Store {
         error: Option<PlanTurnErrorCode>,
         project: Option<String>,
         decision: Decision,
+        native: NativePlan,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> rusqlite::Result<()> {
         use PlanTurnErrorCode::*;
@@ -329,6 +333,15 @@ impl Store {
             // The preparation pump cannot observe a completed origin without
             // its tool decision. Failed/interrupted exchanges publish nothing.
             if status == "completed" {
+                if let Some(checkpoint) = native.completed.get() {
+                    let body = serde_json::to_string(checkpoint)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    tx.execute("DELETE FROM plan_native_checkpoints", [])?;
+                    tx.execute(
+                        "INSERT INTO plan_native_checkpoints(request_id,checkpoint) VALUES(?,?)",
+                        params![request_id, body],
+                    )?;
+                }
                 match decision {
                     Decision::Automatic => {}
                     Decision::Propose(input) => {
@@ -349,6 +362,27 @@ impl Store {
                 }
             }
             tx.commit()
+        })
+        .await
+    }
+
+    pub(super) async fn checkpoint(&self) -> rusqlite::Result<Option<Checkpoint>> {
+        self.run(|connection| {
+            let body = connection
+                .query_row(
+                    "SELECT checkpoint FROM plan_native_checkpoints
+                 WHERE request_id = (
+                   SELECT request_id FROM plan_turns
+                   WHERE status='completed' AND NOT EXISTS (
+                     SELECT 1 FROM explorations WHERE request_id=plan_turns.request_id)
+                   ORDER BY sequence DESC LIMIT 1
+                 )",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            body.map(|body| serde_json::from_str(&body).map_err(|_| rusqlite::Error::InvalidQuery))
+                .transpose()
         })
         .await
     }
@@ -564,6 +598,7 @@ mod tests {
                     Some(PlanTurnErrorCode::ProjectUnavailable),
                     Some(outsider),
                     Decision::Automatic,
+                    NativePlan::default(),
                     tokio::sync::watch::channel(false).1,
                 )
                 .await

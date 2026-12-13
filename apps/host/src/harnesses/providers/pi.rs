@@ -2,11 +2,13 @@
 //! explicitly passes PI_ACP_PI_COMMAND when spawning the native RPC process.
 //! Do not authorize unverified global bridges or bare native launchers.
 use super::super::{disk, installation::Active, launch, pi_configured, registry::Record};
+use crate::plan::native::{Checkpoint, NativePlan};
+use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::RunErrorCode as E;
 use serde_json::Value;
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -19,14 +21,60 @@ pub(super) fn prepare(c: &mut Command) {
 const WRAPPER: &[u8] = include_bytes!("pi-rpc.sh");
 pub(in super::super) struct Guard {
     dir: PathBuf,
+    profile: Option<(String, String)>,
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        // This fresh UUID directory held only our ephemeral empty HOME and RPC metadata.
+        // The private launch directory includes the disposable session copy.
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 impl Guard {
+    pub(in super::super) fn checkpoint(
+        &self,
+        cwd: &Path,
+        session_id: &str,
+        selection: &AgentSelection,
+    ) -> Result<Option<Checkpoint>, E> {
+        let Some((profile, salt)) = &self.profile else {
+            return Ok(None);
+        };
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.session())
+            .map_err(|_| E::Protocol)?;
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Err(E::Protocol);
+        }
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let mut history = String::new();
+        file.take(LIMIT + 1)
+            .read_to_string(&mut history)
+            .map_err(|_| E::Protocol)?;
+        if history.len() as u64 > LIMIT || !history.ends_with('\n') {
+            return Err(E::ReplyTooLarge);
+        }
+        let header: Value = serde_json::from_str(history.lines().next().ok_or(E::Protocol)?)
+            .map_err(|_| E::Protocol)?;
+        if header["type"] != "session"
+            || header["id"] != session_id
+            || header["cwd"].as_str() != cwd.to_str()
+        {
+            return Err(E::Protocol);
+        }
+        Ok(Some(Checkpoint {
+            selection: selection.clone(),
+            session_id: session_id.to_owned(),
+            profile: profile.clone(),
+            binding_salt: salt.clone(),
+            history,
+        }))
+    }
+
+    fn session(&self) -> PathBuf {
+        self.dir.join("agent/sessions/plan.jsonl")
+    }
     pub(in super::super) fn used(&self, scoped: bool) -> bool {
         let expected: &[u8] = if scoped {
             b"pi-0.99.0:scoped-lifecycle"
@@ -74,7 +122,7 @@ pub(in super::super) fn guard(
     rec: &Record,
     exe: &Path,
     staged: Option<&Active>,
-    model: Option<&str>,
+    settings: (Option<&str>, Option<&NativePlan>),
 ) -> Result<Option<Guard>, E> {
     if rec.key() != "pi" || rec.version != "0.0.36" {
         return Ok(None);
@@ -119,7 +167,7 @@ pub(in super::super) fn guard(
         .mode(0o700)
         .create(&dir)
         .map_err(|_| E::PolicyUnsupported)?;
-    let g = Guard { dir };
+    let mut g = Guard { dir, profile: None };
     let home = g.dir.join("home");
     disk::directory(&home).map_err(|_| E::PolicyUnsupported)?;
     let agent = g.dir.join("agent");
@@ -167,10 +215,41 @@ pub(in super::super) fn guard(
             cmd.env(k, v);
         }
     }
-    if let Some((provider, model)) = model.and_then(pi_configured::model)
-        && let Some(configured) = pi_configured::configured(provider, model)?
-    {
+    let (model, native) = settings;
+    let previous = native.and_then(|plan| plan.previous.as_deref());
+    let configured = model
+        .and_then(pi_configured::model)
+        .map(|(provider, model)| pi_configured::configured(provider, model))
+        .transpose()
+        .map_err(|error| {
+            if previous.is_some() {
+                E::AuthRequired
+            } else {
+                error
+            }
+        })?
+        .flatten();
+    if let Some(configured) = configured {
+        if native.is_some() {
+            let salt = previous.map_or_else(
+                || Uuid::new_v4().to_string(),
+                |prior| prior.binding_salt.clone(),
+            );
+            let profile = configured.identity(&salt)?;
+            let session = g.session();
+            disk::directory(session.parent().ok_or(E::Unavailable)?).map_err(|_| E::Unavailable)?;
+            if let Some(prior) = previous {
+                if prior.profile != profile {
+                    return Err(E::AuthRequired);
+                }
+                disk::write(&session, prior.history.as_bytes()).map_err(|_| E::Unavailable)?;
+            }
+            cmd.env("SAKTI_PI_PLAN_SESSION", session);
+            g.profile = Some((profile, salt));
+        }
         configured.configure(&agent, cmd)?;
+    } else if previous.is_some() {
+        return Err(E::AuthRequired);
     }
     Ok(Some(g))
 }

@@ -180,6 +180,12 @@ The Host reads `models.json` from its `PI_CODING_AGENT_DIR`, or from
 ID to use it for Plan answers. Both launchers verify the selected model against
 Pi's runtime inventory.
 
+After a completed unscoped Pi Plan turn, the Host saves its native conversation
+and selected model with the completed turn. A follow-up uses that saved
+selection across Host restarts. Restore the original profile configuration if
+the Host reports `harness_auth_required` after the profile is moved or its model
+or key changes.
+
 Sakti imports only the selected declarative model. It supports API keys set as
 literals or exact environment references, HTTPS endpoints, and local loopback HTTP.
 Pi receives the resolved key in its private process environment. The generated

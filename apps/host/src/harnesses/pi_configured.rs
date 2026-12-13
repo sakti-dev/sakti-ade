@@ -4,6 +4,7 @@ use reqwest::Url;
 use sakti_protocol::AgentModel;
 use sakti_runtime_contract::RunErrorCode as E;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{Read, Write},
@@ -99,6 +100,21 @@ fn headers_absent(value: &Value) -> bool {
 }
 
 impl Model {
+    pub(super) fn identity(&self, salt: &str) -> Result<String, E> {
+        let source = source()
+            .and_then(|p| p.canonicalize().ok())
+            .ok_or(E::AuthRequired)?;
+        let mut hash = Sha256::new();
+        hash.update(b"sakti.pi.plan.profile.v1");
+        hash.update(salt.as_bytes());
+        hash.update(source.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(serde_json::to_vec(&self.definition).map_err(|_| E::UnsupportedConfiguration)?);
+        hash.update([0]);
+        hash.update(self.key.as_bytes());
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
     fn from_provider(provider_id: &str, provider: &Value, model: &Value) -> Option<Self> {
         if !headers_absent(provider) || !headers_absent(model) {
             return None;

@@ -288,3 +288,88 @@ async fn stock_pi_stages_create_mission_through_scoped_mcp() {
     assert_eq!(count(&case, "mission_approvals"), 0);
     host.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires managed pi-acp, native Pi and an authorized declarative Pi profile"]
+async fn stock_pi_resumes_plan_with_saved_profile_after_host_restart() {
+    let model = std::env::var("SAKTI_LIVE_PI_MODEL").expect("exact advertised Pi model ID");
+    let case = Case::new();
+    let host = Host::live_pi(&case, &model).await;
+    let marker = id();
+    let first = send_plan(
+        &host,
+        &format!("Remember this exact marker: {marker}. Reply only ACK and do not invoke tools."),
+    )
+    .await;
+    assert_eq!(first["status"], "completed", "{first:#}");
+    assert!(!first["assistant_text"].as_str().unwrap().contains(&marker));
+    let session = pi_checkpoint(&case);
+    assert_eq!(session["selection"]["configuration"]["model"], model);
+    host.stop().await;
+
+    let host = Host::reopen_pi(&case, Some(&case.0.join("missing-profile"))).await;
+    let blocked = send_plan(&host, "What marker did I ask you to remember?").await;
+    assert_eq!(
+        blocked["error_code"], "harness_auth_required",
+        "{blocked:#}"
+    );
+    assert_eq!(blocked["assistant_text"], "");
+    assert_eq!(pi_checkpoint(&case), session);
+    host.stop().await;
+
+    let host = Host::reopen_pi(&case, None).await;
+    let resumed = send_plan(
+        &host,
+        "Return only the exact marker I asked you to remember. Do not invoke tools.",
+    )
+    .await;
+    assert_eq!(resumed["status"], "completed", "{resumed:#}");
+    assert!(
+        resumed["assistant_text"]
+            .as_str()
+            .unwrap()
+            .contains(&marker)
+    );
+    let checkpoint = pi_checkpoint(&case);
+    assert_eq!(checkpoint["session_id"], session["session_id"]);
+    assert_eq!(checkpoint["profile"], session["profile"]);
+    let history = checkpoint["history"].as_str().unwrap();
+    assert_eq!(history.matches("Remember this exact marker:").count(), 1);
+    assert!(!history.contains("What marker did I ask you to remember?"));
+    host.stop().await;
+}
+
+fn pi_checkpoint(case: &Case) -> Value {
+    let raw: String =
+        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT checkpoint FROM plan_native_checkpoints",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+async fn send_plan(host: &Host, text: &str) -> Value {
+    let request = id();
+    host.post(PLAN, &json!({"request_id":request,"text": text}), 202)
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(200), async {
+        loop {
+            let plan = host.get("/v1/plan").await;
+            if let Some(turn) = plan["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|turn| turn["request_id"] == request && turn["status"] != "running")
+            {
+                return turn.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap()
+}

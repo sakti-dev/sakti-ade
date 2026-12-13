@@ -22,14 +22,20 @@ use tokio::{
 };
 
 use super::{
-    explore, private_dir,
+    explore,
+    native::NativePlan,
+    private_dir,
     store::{Decision, Store},
 };
 
 const PROMPT_TIME: Duration = Duration::from_secs(180);
 
 type Pending = Arc<OnceLock<Option<ProposalInput>>>;
-type PlanTools = Arc<dyn Fn(&PlanTurn, ProjectSnapshot) -> (RunPort, Pending) + Send + Sync>;
+type PlanTools = Arc<
+    dyn Fn(&PlanTurn, ProjectSnapshot, AgentSelection, Option<NativePlan>) -> (RunPort, Pending)
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub(crate) struct Harness {
@@ -104,7 +110,10 @@ pub(super) async fn run(
     turn: PlanTurn,
     mut stop: watch::Receiver<bool>,
 ) {
-    let (code, project, decision) = match execute(&harness, &store, &turn, &mut stop).await {
+    let mut native = NativePlan::default();
+    let (code, project, decision) = match execute(&harness, &store, &turn, &mut stop, &mut native)
+        .await
+    {
         Ok(decision) => (None, None, decision),
         Err(error) => {
             tracing::warn!(event = "plan_turn_ended", request_id = %turn.request_id, code = ?error.code);
@@ -112,7 +121,14 @@ pub(super) async fn run(
         }
     };
     if store
-        .finish(turn.request_id.clone(), code, project, decision, stop)
+        .finish(
+            turn.request_id.clone(),
+            code,
+            project,
+            decision,
+            native,
+            stop,
+        )
         .await
         .is_err()
     {
@@ -125,6 +141,7 @@ async fn execute(
     store: &Store,
     turn: &PlanTurn,
     stop: &mut watch::Receiver<bool>,
+    native: &mut NativePlan,
 ) -> Result<Decision, TurnFailure> {
     let deadline = (!turn.project_scope.is_empty()).then(|| Instant::now() + PROMPT_TIME);
     let history = store
@@ -188,9 +205,25 @@ async fn execute(
     // Only the final, visible answer gets a one-turn grant. The inventory
     // selector uses the same RunPurpose, but never this port.
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
-        request.selection = answer_selection();
+        if turn.project_scope.is_empty() {
+            native.previous = store
+                .checkpoint()
+                .await
+                .map_err(|_| Code::HarnessFailed)?
+                .map(Arc::new);
+        }
+        request.selection = native
+            .previous
+            .as_ref()
+            .map_or_else(answer_selection, |prior| prior.selection.clone());
+        let resume = (turn.project_scope.is_empty()
+            && request.selection.configuration.agent_id == "pi")
+            .then(|| native.clone());
+        if native.previous.is_some() {
+            request.history.clear();
+        }
         let registry = store.projects().await.map_err(|_| Code::HarnessFailed)?;
-        tools(turn, registry)
+        tools(turn, registry, request.selection.clone(), resume)
     } else {
         (harness.run.clone(), Pending::default())
     };
