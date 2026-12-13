@@ -301,7 +301,11 @@ fn tool_cmd(name: &str, cwd: &Path) -> Result<tokio::process::Command, E> {
         }
     }
     c.env("NPM_CONFIG_USERCONFIG", "/dev/null")
-        .env("NPM_CONFIG_GLOBALCONFIG", "/dev/null")
+        // npm rejects loading the same path as both global and user config.
+        .env(
+            "NPM_CONFIG_GLOBALCONFIG",
+            cwd.join(".sakti-npm-globalconfig"),
+        )
         .env("NPM_CONFIG_REGISTRY", "https://registry.npmjs.org/")
         .env("UV_NO_CONFIG", "1")
         .env("UV_NO_PROGRESS", "1");
@@ -633,7 +637,22 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
         return Err(E::InvalidManifest);
     }
     let cwd = h.workspace().map_err(|_| E::PreflightFailed)?;
-    match session::exchange(&h.0.root, &cwd, r, &exe, None, stop.clone(), stop).await {
+    // The staged install was just checked. Pi needs its no-tools wrapper
+    // during preflight, before there is an active receipt to read.
+    match session::exchange_inner(
+        &h.0.root,
+        &cwd,
+        r,
+        &exe,
+        None,
+        stop.clone(),
+        stop,
+        None,
+        None,
+        Some(&active),
+    )
+    .await
+    {
         Ok(_) => {}
         Err(f)
             if matches!(
@@ -641,7 +660,10 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
                 RunErrorCode::AuthRequired | RunErrorCode::PolicyUnsupported
             ) => {}
         Err(f) if f.code == RunErrorCode::Cancelled => return Err(E::Interrupted),
-        Err(_) => return Err(E::PreflightFailed),
+        Err(f) => {
+            tracing::debug!(event = "agent_install_preflight_failed", agent = r.key(), code = ?f.code);
+            return Err(E::PreflightFailed);
+        }
     }
     disk::json(&dir.join("receipt.json"), &active).map_err(|_| E::StoreUnavailable)?;
     Ok(active)

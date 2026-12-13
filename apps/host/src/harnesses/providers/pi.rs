@@ -69,12 +69,17 @@ pub(in super::super) fn guard(
     cwd: &Path,
     rec: &Record,
     exe: &Path,
+    staged: Option<&Active>,
 ) -> Result<Option<Guard>, E> {
     if rec.key() != "pi" || rec.version != "0.0.36" {
         return Ok(None);
     }
     let base = root.join("harnesses/pi");
-    let Some(a) = disk::read::<Active>(&base.join("active.json"), 16384).ok() else {
+    let installed = staged
+        .is_none()
+        .then(|| disk::read::<Active>(&base.join("active.json"), 16384).ok())
+        .flatten();
+    let Some(a) = staged.or(installed.as_ref()) else {
         return Ok(None);
     };
     let Some(active) = a.checked(&base, rec) else {

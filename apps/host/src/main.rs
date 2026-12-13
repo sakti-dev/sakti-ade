@@ -107,6 +107,10 @@ async fn run() -> Result<(), String> {
         .merge(missions::lifecycle::router(services.lifecycle.clone()))
         .merge(worker_execution::router(services.workers.clone()))
         .merge(services.worker_capabilities.clone())
+        .route(
+            "/v1/worker-runtime-capabilities/pi/models",
+            axum::routing::get(services::pi_worker_models),
+        )
         .merge(missions::integration::router(services.integration.clone()))
         .merge(missions::verify::router(services.verify.clone()))
         .merge(missions::merge::router(services.merge.clone()));

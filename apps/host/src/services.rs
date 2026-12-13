@@ -3,6 +3,8 @@
 #[path = "worker_execution/production.rs"]
 mod worker_production;
 
+pub(crate) use worker_production::configured_models as pi_worker_models;
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},

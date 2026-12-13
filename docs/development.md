@@ -171,6 +171,23 @@ checks proposal preparation, two-Project approval, first Leader execution,
 idempotent replay, preference counters and Host restart. It needs no provider
 credentials. This validates the assembled protocol, not a live provider response.
 
+## Use a configured Pi model in a Work Slice
+
+The Host reads `models.json` from its `PI_CODING_AGENT_DIR`, or from
+`~/.pi/agent` when that variable is unset. List eligible configured models with
+`GET /v1/worker-runtime-capabilities/pi/models` and select the returned
+`provider/model` ID for the Pi Worker. This list reports configured definitions.
+The Worker verifies the actual model against Pi's runtime inventory at launch.
+
+Sakti imports only the selected declarative model. It supports API keys set as
+literals or exact environment references, HTTPS endpoints, and local loopback HTTP.
+The Worker receives the resolved key in its private process environment rather
+than in the generated `models.json`. Extension-defined models, command-backed
+keys, and custom headers are outside this import. A selection with the runtime
+default still uses the managed Worker credential path. Imported models can run
+through the current Worker adapter. Native resume enrollment still requires a
+managed credential generation.
+
 ## Provision local CodeDB for Full Access Workers (Linux)
 
 CodeDB is optional. Full Access Pi Workers use the Host's private stdio bridge.

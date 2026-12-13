@@ -135,6 +135,7 @@ impl Harnesses {
                             h.0.stop.subscribe(),
                             None,
                             tools.as_ref(),
+                            None,
                         )
                         .await
                         {
@@ -245,6 +246,7 @@ impl Harnesses {
             stop,
             self.0.stop.subscribe(),
             Some((&signals, operation_id)),
+            None,
             None,
         )
         .await

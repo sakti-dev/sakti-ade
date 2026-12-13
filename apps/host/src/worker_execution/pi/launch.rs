@@ -1,6 +1,6 @@
 //! Fresh, managed native Pi only. No PATH lookup, raw launcher override, ACP
 //! wrapper modification, session adoption or extension choice by the caller.
-use super::codedb;
+use super::{codedb, configured};
 use crate::{
     builds::git,
     harnesses::{Harnesses, worker_pi_runtime},
@@ -122,7 +122,11 @@ pub(super) fn verified(h: &Harnesses, run: &WorkerRun) -> Option<Verified> {
         return None;
     }
     prompt(run, true).ok()?;
-    let (provider, _) = model(c.model.as_deref()?)?;
+    let (provider, id) = model(c.model.as_deref()?)?;
+    // Imported definitions lack the managed credential-generation proof.
+    if configured::configured(provider, id).ok()?.is_some() {
+        return None;
+    }
     if !matches!(
         provider,
         "anthropic" | "google" | "mistral" | "openai" | "openrouter"
@@ -418,14 +422,25 @@ impl Launch {
         if let Some(profile) = &codedb {
             sensitive.push(profile.command.clone());
         }
-        // The launch snapshot is authoritative even if Settings changes
-        // during this run. Never consult the Host API-key environment.
         let selected = config.model.as_deref().and_then(model);
-        let (provider, field, value) =
-            crate::worker_credentials::pi_launch_key(&run.data_root, selected.map(|(p, _)| p))?;
-        cmd.env(field, &value);
-        sensitive.push(value);
-        cmd.args(["--provider", provider]);
+        let imported = match selected {
+            Some((provider, id)) => configured::configured(provider, id)?,
+            None => None,
+        };
+        if let (Some(profile), Some((provider, _))) = (imported, selected) {
+            if store.is_some() {
+                return Err(POLICY);
+            }
+            sensitive.push(profile.configure(&agent, &mut cmd)?);
+            cmd.args(["--provider", provider]);
+        } else {
+            // Default and managed models retain their dedicated Worker credential.
+            let (provider, field, value) =
+                crate::worker_credentials::pi_launch_key(&run.data_root, selected.map(|(p, _)| p))?;
+            cmd.env(field, &value);
+            sensitive.push(value);
+            cmd.args(["--provider", provider]);
+        }
         if let Some((_, id)) = selected {
             cmd.args(["--model", id]);
         }

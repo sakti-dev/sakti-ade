@@ -1,6 +1,7 @@
 //! Separate action-capable Pi boundary. The Plan/Specify/Verify no-tools
 //! wrapper and the Host's before/after Git ledger checks remain unchanged.
 mod codedb;
+mod configured;
 mod launch;
 mod rpc;
 
@@ -43,6 +44,24 @@ pub(crate) fn capabilities(harnesses: &Harnesses) -> ProviderCapability {
         }],
         blocker: (!ready).then(|| "runtime_unavailable".into()),
     }
+}
+
+pub(crate) async fn configured_models() -> Result<
+    (
+        [(axum::http::HeaderName, &'static str); 1],
+        axum::Json<Vec<sakti_protocol::AgentModel>>,
+    ),
+    axum::http::StatusCode,
+> {
+    spawn_blocking(configured::inventory)
+        .await
+        .map(|models| {
+            (
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                axum::Json(models),
+            )
+        })
+        .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)
 }
 
 pub(crate) fn managed(harnesses: Harnesses) -> WorkerPort {

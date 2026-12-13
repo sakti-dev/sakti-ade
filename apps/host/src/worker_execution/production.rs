@@ -10,6 +10,8 @@ mod pi;
 #[path = "vibe.rs"]
 mod vibe;
 
+pub(crate) use pi::configured_models;
+
 use crate::{
     harnesses::Harnesses,
     lifecycle_contract::PermissionMode,

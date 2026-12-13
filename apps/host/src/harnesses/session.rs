@@ -326,7 +326,10 @@ pub(super) async fn exchange(
     stop: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Ready, RunFailure> {
-    exchange_inner(root, cwd, rec, path, input, stop, shutdown, None, None).await
+    exchange_inner(
+        root, cwd, rec, path, input, stop, shutdown, None, None, None,
+    )
+    .await
 }
 
 #[allow(
@@ -379,13 +382,14 @@ pub(super) async fn exchange_inner(
     shutdown: watch::Receiver<bool>,
     worker: Option<(&mpsc::Sender<WorkerSignal>, &str)>,
     tools: Option<&std::sync::Arc<toolkits::Grant>>,
+    staged: Option<&super::installation::Active>,
 ) -> Result<Ready, RunFailure> {
     let pre = |e| fail(e, false);
     if *stop.borrow() || *shutdown.borrow() {
         return Err(pre(E::Cancelled));
     }
     let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
-    let pi_guard = providers::pi::guard(&mut command, root, cwd, rec, path).map_err(pre)?;
+    let pi_guard = providers::pi::guard(&mut command, root, cwd, rec, path, staged).map_err(pre)?;
     let mut mcp_server = None;
     if worker.is_some() {
         if profile != providers::Profile::RestrictedVibe {
