@@ -2,20 +2,20 @@
 #![allow(dead_code, unused_imports)]
 #[path = "../src/agents/mod.rs"]
 mod agents;
-#[path = "../src/builds/mod.rs"]
+#[path = "../src/missions/build/mod.rs"]
 mod builds;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
-#[path = "../src/lifecycle_contract.rs"]
+#[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
 mod mission_diff_fixtures;
-#[path = "../src/mission_diffs/mod.rs"]
+#[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
 #[path = "../src/plan/mod.rs"]
 mod plan;
 #[path = "../src/projects/mod.rs"]
 mod projects;
-#[path = "../src/work_slices/mod.rs"]
+#[path = "../src/missions/work_slices/mod.rs"]
 mod work_slices;
 #[path = "../src/worker_execution/mod.rs"]
 mod worker_execution;
@@ -35,8 +35,8 @@ use tokio::sync::{mpsc, oneshot};
 use worker_execution::{Service, WorkerEvent, WorkerPort, WorkerRun};
 use worker_execution_fixtures::*;
 
-const CHAT: &str = include_str!("../src/worker_chat/worker_chat_v13.sql");
-const WIRE: &str = include_str!("worker_chat_execution_fixtures/message.json");
+const CHAT: &str = include_str!("../src/workers/chat/worker_chat_v13.sql");
+const WIRE: &str = include_str!("../src/workers/chat/fixtures/message.json");
 
 fn install(f: &Case, port: WorkerPort) -> Service {
     let s = f.service(port);

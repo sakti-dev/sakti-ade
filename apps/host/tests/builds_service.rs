@@ -1,5 +1,5 @@
 //! Isolated loopback router, real Git and SQLite; no sibling runtime or credentials.
-#[path = "../src/builds/mod.rs"]
+#[path = "../src/missions/build/mod.rs"]
 mod builds;
 
 use builds::{Builds, Ports};
@@ -72,7 +72,7 @@ impl Fixture {
         db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY NOT NULL);").unwrap();
         db.execute_batch(include_str!("../../../contracts/delivery-gate.sql"))
             .unwrap();
-        db.execute_batch(include_str!("../src/builds/schema.sql"))
+        db.execute_batch(include_str!("../src/missions/build/schema.sql"))
             .unwrap();
         db.execute("INSERT INTO mission_approvals VALUES(?)", [&mid])
             .unwrap();

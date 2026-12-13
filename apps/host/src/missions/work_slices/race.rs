@@ -77,8 +77,8 @@ fn contention_reserves_once_and_rotates_only_on_committed_claims() {
     db.execute_batch(concat!(
         "CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY,mission_id TEXT UNIQUE);
          CREATE TABLE mission_members(mission_id TEXT,project_id TEXT);",
-        include_str!("../../../../contracts/delivery-gate.sql"),
-        include_str!("../builds/schema.sql"),
+        include_str!("../../../../../contracts/delivery-gate.sql"),
+        include_str!("../build/schema.sql"),
         include_str!("schema.sql")
     ))
     .unwrap();

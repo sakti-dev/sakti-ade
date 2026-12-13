@@ -19,10 +19,10 @@ in worktrees, Verify, merge, remote Runner, or Android belongs in this batch.
 
 | Track | Exclusive writable paths |
 | --- | --- |
-| Specify | apps/host/src/specify/**; apps/host/tests/specify_service.rs; apps/client/src/specify/**; apps/client/Specify.test.tsx |
-| Worktrees | apps/host/src/builds/**; apps/host/tests/builds_service.rs; apps/client/src/builds/**; apps/client/Builds.test.tsx |
+| Specify | apps/host/src/missions/specify/**; apps/host/tests/specify_service.rs; apps/client/src/specify/**; apps/client/Specify.test.tsx |
+| Worktrees | apps/host/src/missions/build/**; apps/host/tests/builds_service.rs; apps/client/src/builds/**; apps/client/Builds.test.tsx |
 | Adapters | apps/host/src/harnesses/**; apps/host/src/agents/discovery.rs; apps/host/src/agents/validation.rs; apps/host/tests/harnesses_service.rs; apps/host/tests/agents_service.rs; apps/client/src/agents/**; apps/client/Agents.test.tsx |
-| Integrator | current missions/** and its tests; plan/**; services.rs/main.rs/http.rs; App.tsx, MissionScreen.tsx and other existing mission Client files; nsh.json; root manifests/locks/flake; shared contracts/fixtures/docs |
+| Integrator | apps/host/src/missions/approval/** and its tests; apps/host/src/missions.rs and apps/host/src/missions/schema.sql; plan/**; services.rs/main.rs/http.rs; App.tsx, MissionScreen.tsx and other existing mission Client files; nsh.json; root manifests/locks/flake; shared contracts/fixtures/docs |
 
 Every task consumes the shared Rust types, TS declarations, fixtures and runtime
 port read-only. Each service is testable with injected callbacks from this
@@ -146,8 +146,8 @@ revision accessible. Show an explicit stale/conflict state in the editor.
 ## Shared delivery gate and race rules
 
 Apply `contracts/delivery-gate.sql` at schema4->5. Specify schema is5->6; Builds
-schema is6->7. Worker SQL lives at apps/host/src/specify/schema.sql and
-apps/host/src/builds/schema.sql. Only the integrator changes user_version, under the existing Host
+schema is6->7. Worker SQL lives at apps/host/src/missions/specify/schema.sql and
+apps/host/src/missions/build/schema.sql. Only the integrator changes user_version, under the existing Host
 process lock. Both services require schemas already applied; their test databases
 apply the shared gate plus owned schema and a minimal Mission fixture.
 
@@ -406,7 +406,8 @@ behavior. Mock acceptance is each worker's local boundary test, not final assemb
 
 ## Independent test and integration procedure
 
-Standalone Rust tests include the owned module with `#[path = "../src/<module>/mod.rs"]`.
+Standalone Rust tests include the owned module with `#[path]` (for example,
+`#[path = "../src/missions/specify/mod.rs"]`).
 They must not need a new `mod` in main.rs or an unreturned sibling patch to compile.
 Declare their minimal Mission fixture and callback stubs locally, apply the shared
 gate and owned schema directly, and exercise the real module router on an ephemeral

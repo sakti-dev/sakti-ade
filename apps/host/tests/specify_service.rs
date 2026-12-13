@@ -1,5 +1,5 @@
 //! Isolated router + SQLite + actual RunPort boundary; no provider credentials or sibling modules.
-#[path = "../src/specify/mod.rs"]
+#[path = "../src/missions/specify/mod.rs"]
 mod specify;
 use reqwest::{Client, Method};
 use rusqlite::{Connection, params};
@@ -156,7 +156,7 @@ impl Fixture {
             .unwrap();
         conn.execute_batch(include_str!("../../../contracts/delivery-gate.sql"))
             .unwrap();
-        conn.execute_batch(include_str!("../src/specify/schema.sql"))
+        conn.execute_batch(include_str!("../src/missions/specify/schema.sql"))
             .unwrap();
         let id = m.mission_id.clone();
         let m = Arc::new(Mutex::new(m));

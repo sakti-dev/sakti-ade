@@ -1,6 +1,6 @@
 //! Run the same router as production without assembling unrelated Host services.
 mod mission_diff_fixtures;
-#[path = "../src/mission_diffs/mod.rs"]
+#[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
 
 use std::{

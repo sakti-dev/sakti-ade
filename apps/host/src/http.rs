@@ -1,3 +1,5 @@
+//! Host health plus the global Plan, Exploration and Project registration routes.
+
 use axum::{
     Json, Router,
     body::{Bytes, to_bytes},

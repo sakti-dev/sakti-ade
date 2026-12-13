@@ -1,5 +1,5 @@
 //! Standalone service contract, before the integrator adds this module to main.
-#[path = "../src/missions/mod.rs"]
+#[path = "../src/missions/approval/mod.rs"]
 mod missions;
 use missions::{Missions, Ports};
 use rusqlite::Connection;
@@ -84,7 +84,7 @@ impl Fixture {
             .execute_batch(include_str!("../../../contracts/delivery-gate.sql"))
             .unwrap();
         connection
-            .execute_batch(include_str!("../src/specify/schema.sql"))
+            .execute_batch(include_str!("../src/missions/specify/schema.sql"))
             .unwrap();
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))

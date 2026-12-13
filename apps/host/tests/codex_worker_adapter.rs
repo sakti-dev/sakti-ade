@@ -4,20 +4,20 @@
 mod adapter;
 #[path = "../src/agents/mod.rs"]
 mod agents;
-#[path = "../src/builds/mod.rs"]
+#[path = "../src/missions/build/mod.rs"]
 mod builds;
 #[path = "worker_full_access_fixtures/mod.rs"]
 mod harnesses;
-#[path = "../src/lifecycle_contract.rs"]
+#[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
 mod mission_diff_fixtures;
-#[path = "../src/mission_diffs/mod.rs"]
+#[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
 #[path = "../src/plan/mod.rs"]
 mod plan;
 #[path = "../src/projects/mod.rs"]
 mod projects;
-#[path = "../src/work_slices/mod.rs"]
+#[path = "../src/missions/work_slices/mod.rs"]
 mod work_slices;
 mod worker_credential_fixtures;
 #[path = "../src/worker_credentials/mod.rs"]

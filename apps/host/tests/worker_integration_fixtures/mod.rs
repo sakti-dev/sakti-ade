@@ -14,7 +14,7 @@ use std::{
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
-pub const CASES: &str = include_str!("../lifecycle_fixtures/cases.json");
+pub const CASES: &str = include_str!("../../src/missions/contract/fixtures/cases.json");
 pub type Log = Arc<Mutex<Vec<Notice>>>;
 
 pub fn recording(log: Log) -> LeaderPort {

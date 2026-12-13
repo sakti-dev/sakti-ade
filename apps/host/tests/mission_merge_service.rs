@@ -4,12 +4,12 @@
     unused_imports,
     reason = "Production Build Git helpers, not its service"
 )]
-#[path = "../src/builds/mod.rs"]
+#[path = "../src/missions/build/mod.rs"]
 mod builds;
 #[allow(dead_code, reason = "Frozen contract includes other services")]
-#[path = "../src/lifecycle_contract.rs"]
+#[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
-#[path = "../src/mission_merge/mod.rs"]
+#[path = "../src/missions/merge/mod.rs"]
 mod mission_merge;
 mod mission_merge_fixtures;
 

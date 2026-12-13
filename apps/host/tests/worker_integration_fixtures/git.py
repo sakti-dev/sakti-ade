@@ -12,7 +12,7 @@ import uuid
 Path = pathlib.Path
 HERE = Path(__file__).resolve().parent
 HOST = HERE.parent.parent
-CASES = json.loads((HERE.parent / "lifecycle_fixtures/cases.json").read_text())
+CASES = json.loads((HOST / "src/missions/contract/fixtures/cases.json").read_text())
 BUILD = CASES["build"]
 MID = BUILD["mission_id"]
 BID = BUILD["build_id"]
@@ -50,9 +50,9 @@ def seed(root, mode):
     db = sqlite3.connect(data / "host.sqlite3")
     db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
     for p in ["missions/schema.sql", "../../../contracts/delivery-gate.sql",
-              "specify/schema.sql", "builds/schema.sql", "work_slices/schema.sql",
-              "mission_diffs/schema.sql", "lifecycle_schema.sql",
-              "worker_integration/schema.sql"]:
+              "missions/specify/schema.sql", "missions/build/schema.sql",
+              "missions/work_slices/schema.sql", "missions/diffs/schema.sql",
+              "missions/lifecycle/schema.sql", "missions/integration/schema.sql"]:
         db.executescript((HOST / "src" / p).read_text())
     db.execute("INSERT INTO mission_proposals VALUES(1,'p','o',1)")
     db.execute("INSERT INTO mission_revisions VALUES('p',1,'{}','{}')")

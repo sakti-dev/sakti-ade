@@ -100,8 +100,8 @@ impl Fixture {
         for schema in [
             include_str!("../../src/missions/schema.sql"),
             include_str!("../../../../contracts/delivery-gate.sql"),
-            include_str!("../../src/builds/schema.sql"),
-            include_str!("../../src/mission_diffs/schema.sql"),
+            include_str!("../../src/missions/build/schema.sql"),
+            include_str!("../../src/missions/diffs/schema.sql"),
         ] {
             db.execute_batch(schema).unwrap();
         }

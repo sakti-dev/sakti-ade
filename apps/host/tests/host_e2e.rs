@@ -163,9 +163,9 @@ async fn upgrade_and_locking_populated_v8_adds_diff_tables() {
         let tx = db.transaction().unwrap();
         for sql in [
             include_str!("../../../contracts/delivery-gate.sql"),
-            include_str!("../src/specify/schema.sql"),
-            include_str!("../src/builds/schema.sql"),
-            include_str!("../src/work_slices/schema.sql"),
+            include_str!("../src/missions/specify/schema.sql"),
+            include_str!("../src/missions/build/schema.sql"),
+            include_str!("../src/missions/work_slices/schema.sql"),
         ] {
             tx.execute_batch(sql).unwrap();
         }

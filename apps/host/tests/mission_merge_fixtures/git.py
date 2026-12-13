@@ -34,13 +34,14 @@ def commit(repo, data):
 
 def seed(tmp, variant):
     assert not any(tmp.iterdir())
-    cases = json.loads((HOST / "tests/lifecycle_fixtures/cases.json").read_text())
+    cases = json.loads((SRC / "missions/contract/fixtures/cases.json").read_text())
     review = cases["passed_review"]
     mid, bid = review["build"]["mission_id"], review["build"]["build_id"]
     db = sqlite3.connect(tmp / "host.sqlite3")
     db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
     for schema in ("missions/schema.sql", "../../../contracts/delivery-gate.sql",
-                   "builds/schema.sql", "lifecycle_schema.sql", "mission_merge/schema.sql"):
+                   "missions/build/schema.sql", "missions/lifecycle/schema.sql",
+                   "missions/merge/schema.sql"):
         db.executescript((SRC / schema).read_text())
     db.executescript("""
       INSERT INTO mission_proposals VALUES(1,'prop','origin',1);

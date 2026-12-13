@@ -1,4 +1,4 @@
-//! Application assembly for the independently implemented Plan services.
+//! Host composition: migrations, service wiring and startup/shutdown barriers.
 
 #[path = "worker_execution/production.rs"]
 mod worker_production;
@@ -18,14 +18,17 @@ use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure, RunPurpose
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
-    agents, builds,
+    agents,
     harnesses::Harnesses,
-    mission_lifecycle::Lifecycle,
-    mission_merge, mission_verify,
-    missions::{self, Missions, Ports},
+    missions::{
+        approval::{self, Missions, Ports},
+        build as builds, integration as worker_integration,
+        lifecycle::{self, Lifecycle},
+        merge as mission_merge, specify, verify as mission_verify, work_slices,
+    },
     plan::Plan,
-    projects, specify, work_slices, worker_chat, worker_execution, worker_integration,
-    worker_recovery,
+    projects, worker_execution,
+    workers::{chat as worker_chat, recovery as worker_recovery},
 };
 
 pub(crate) struct Services {
@@ -66,7 +69,7 @@ impl Services {
             stop.clone(),
         );
         let data = root.clone();
-        let missions = tokio::task::spawn_blocking(move || missions::open(&data, ports))
+        let missions = tokio::task::spawn_blocking(move || approval::open(&data, ports))
             .await
             .map_err(|_| "Mission startup failed")??;
         let suggested = missions.suggested_leader().await?;
@@ -340,10 +343,10 @@ fn migrate(root: &Path) -> Result<(), String> {
         }
         for (next, sql) in [
             (5, include_str!("../../../contracts/delivery-gate.sql")),
-            (6, include_str!("specify/schema.sql")),
-            (7, include_str!("builds/schema.sql")),
-            (8, include_str!("work_slices/schema.sql")),
-            (9, include_str!("mission_diffs/schema.sql")),
+            (6, include_str!("missions/specify/schema.sql")),
+            (7, include_str!("missions/build/schema.sql")),
+            (8, include_str!("missions/work_slices/schema.sql")),
+            (9, include_str!("missions/diffs/schema.sql")),
         ] {
             if version < next {
                 tx.execute_batch(sql)?;
@@ -352,12 +355,12 @@ fn migrate(root: &Path) -> Result<(), String> {
         }
         if version < 10 {
             for sql in [
-                include_str!("lifecycle_schema.sql"),
+                include_str!("missions/lifecycle/schema.sql"),
                 worker_execution::SCHEMA,
                 worker_integration::SCHEMA,
                 mission_verify::SCHEMA,
                 mission_merge::SCHEMA,
-                crate::mission_lifecycle::SCHEMA,
+                lifecycle::SCHEMA,
             ] {
                 tx.execute_batch(sql)?;
             }
@@ -385,7 +388,7 @@ fn migrate(root: &Path) -> Result<(), String> {
             ))?;
             tx.pragma_update(None, "user_version", 15)?;
         }
-        crate::mission_lifecycle::park(&tx)?;
+        lifecycle::park(&tx)?;
         // A committed Leader intent may have reached ACP. Never replay it on startup.
         tx.execute(
             "UPDATE slice_generations SET state='interrupted',error_code='host_interrupted'

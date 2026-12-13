@@ -2,22 +2,22 @@
 #![allow(dead_code, unused_imports)]
 #[path = "../src/agents/mod.rs"]
 mod agents;
-#[path = "../src/builds/mod.rs"]
+#[path = "../src/missions/build/mod.rs"]
 mod builds;
 #[path = "../src/worker_execution/dispatch.rs"]
 mod dispatch;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
-#[path = "../src/lifecycle_contract.rs"]
+#[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
 mod mission_diff_fixtures;
-#[path = "../src/mission_diffs/mod.rs"]
+#[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
 #[path = "../src/plan/mod.rs"]
 mod plan;
 #[path = "../src/projects/mod.rs"]
 mod projects;
-#[path = "../src/work_slices/mod.rs"]
+#[path = "../src/missions/work_slices/mod.rs"]
 mod work_slices;
 #[path = "../src/worker_execution/mod.rs"]
 mod worker_execution;
@@ -47,7 +47,10 @@ use worker_execution_fixtures::{Case, id, start, stop};
 use worker_runtime_contract::{Enforcement, Mode, ModeCapability, ProviderCapability, Resume};
 
 fn fixture() -> Value {
-    serde_json::from_str(include_str!("worker_runtime_fixtures/cases.json")).unwrap()
+    serde_json::from_str(include_str!(
+        "../src/worker_runtime_contract/fixtures/cases.json"
+    ))
+    .unwrap()
 }
 
 fn provider(agent: &str) -> ProviderCapability {

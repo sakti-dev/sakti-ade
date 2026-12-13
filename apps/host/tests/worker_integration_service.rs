@@ -1,13 +1,13 @@
 //! Standalone service acceptance: real pinned worktrees, Host tables and loopback routes.
 #[allow(dead_code, unused_imports)]
-#[path = "../src/builds/mod.rs"]
+#[path = "../src/missions/build/mod.rs"]
 mod builds;
 #[allow(dead_code)]
-#[path = "../src/lifecycle_contract.rs"]
+#[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
-#[path = "../src/mission_diffs/mod.rs"]
+#[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
-#[path = "../src/worker_integration/mod.rs"]
+#[path = "../src/missions/integration/mod.rs"]
 mod worker_integration;
 mod worker_integration_fixtures;
 

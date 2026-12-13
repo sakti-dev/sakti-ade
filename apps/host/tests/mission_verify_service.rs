@@ -1,11 +1,11 @@
 //! Service tests run independently of Host composition and neighboring lifecycle owners.
 #[allow(dead_code, unused_imports)]
-#[path = "../src/builds/mod.rs"]
+#[path = "../src/missions/build/mod.rs"]
 mod builds;
 #[allow(dead_code)]
-#[path = "../src/lifecycle_contract.rs"]
+#[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
-#[path = "../src/mission_verify/mod.rs"]
+#[path = "../src/missions/verify/mod.rs"]
 mod mission_verify;
 mod mission_verify_fixtures;
 

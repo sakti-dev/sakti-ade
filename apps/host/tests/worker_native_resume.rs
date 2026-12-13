@@ -4,24 +4,24 @@
 #![allow(dead_code, unused_imports)]
 #[path = "../src/agents/mod.rs"]
 mod agents;
-#[path = "../src/builds/mod.rs"]
+#[path = "../src/missions/build/mod.rs"]
 mod builds;
 #[path = "../src/worker_execution/dispatch.rs"]
 mod dispatch;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
-#[path = "../src/lifecycle_contract.rs"]
+#[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
 mod mission_diff_fixtures;
-#[path = "../src/mission_diffs/mod.rs"]
+#[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
 #[path = "../src/plan/mod.rs"]
 mod plan;
 #[path = "../src/projects/mod.rs"]
 mod projects;
-#[path = "../src/work_slices/mod.rs"]
+#[path = "../src/missions/work_slices/mod.rs"]
 mod work_slices;
-#[path = "../src/worker_chat/mod.rs"]
+#[path = "../src/workers/chat/mod.rs"]
 mod worker_chat;
 #[path = "../src/worker_execution/mod.rs"]
 mod worker_execution;
@@ -81,7 +81,7 @@ async fn seed(agent: &str, mode: &str, native: bool) -> (Case, String) {
         worker_execution::restricted::SCHEMA,
         include_str!("../src/worker_execution/worker_selection_v12.sql"),
         worker_chat::SCHEMA,
-        include_str!("../src/worker_recovery/worker_recovery_v14.sql"),
+        include_str!("../src/workers/recovery/worker_recovery_v14.sql"),
         "PRAGMA user_version=14;",
     ] {
         c.execute_batch(ddl).unwrap();

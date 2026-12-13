@@ -1,37 +1,32 @@
 mod agents;
-mod builds;
 mod config;
 mod harnesses;
 mod http;
-mod lifecycle_contract;
-mod mission_diffs;
-mod mission_lifecycle;
-mod mission_merge;
-mod mission_verify;
 mod missions;
 mod plan;
 mod projects;
 mod services;
-
-use harnesses::catalog_view;
-mod specify;
-mod work_slices;
-mod worker_attempt_details;
-mod worker_chat;
 mod worker_credentials;
 mod worker_execution;
-mod worker_integration;
-mod worker_recovery;
 #[allow(
     dead_code,
     reason = "Shared across independently applied Worker patches"
 )]
 mod worker_runtime_contract;
+mod workers;
 
 use std::{future::Future, io, process::ExitCode};
 
 use tokio::net::TcpListener;
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
+
+use harnesses::catalog_view;
+// Standalone service tests mount selected modules at crate root. Share those
+// dependency names without compiling a second copy in the Host.
+pub(crate) use missions::{
+    build as builds, contract as lifecycle_contract, integration as worker_integration,
+    verify as mission_verify, work_slices,
+};
 
 fn worker_pi_extension() -> &'static str {
     worker_execution::restricted::pi::extension_source()
@@ -95,21 +90,21 @@ async fn run() -> Result<(), String> {
     let router = http::router(host.plan.clone())
         .merge(harnesses::router(host.harnesses.clone()))
         .merge(agents::router(services.agents.clone()))
-        .merge(missions::router(services.missions.clone()))
-        .merge(specify::router(services.specify.clone()))
-        .merge(builds::router((*services.builds).clone()))
-        .merge(work_slices::router(services.slices.clone()))
+        .merge(missions::approval::router(services.missions.clone()))
+        .merge(missions::specify::router(services.specify.clone()))
+        .merge(missions::build::router((*services.builds).clone()))
+        .merge(missions::work_slices::router(services.slices.clone()))
         .merge(worker_credentials::router(data_dir.clone(), bound_address))
-        .merge(worker_attempt_details::router(data_dir.clone()))
-        .merge(worker_chat::router(data_dir.clone()))
-        .merge(worker_recovery::router(data_dir.clone()))
-        .merge(mission_diffs::router(data_dir))
-        .merge(mission_lifecycle::router(services.lifecycle.clone()))
+        .merge(workers::attempt_details::router(data_dir.clone()))
+        .merge(workers::chat::router(data_dir.clone()))
+        .merge(workers::recovery::router(data_dir.clone()))
+        .merge(missions::diffs::router(data_dir))
+        .merge(missions::lifecycle::router(services.lifecycle.clone()))
         .merge(worker_execution::router(services.workers.clone()))
         .merge(services.worker_capabilities.clone())
-        .merge(worker_integration::router(services.integration.clone()))
-        .merge(mission_verify::router(services.verify.clone()))
-        .merge(mission_merge::router(services.merge.clone()));
+        .merge(missions::integration::router(services.integration.clone()))
+        .merge(missions::verify::router(services.verify.clone()))
+        .merge(missions::merge::router(services.merge.clone()));
     tracing::info!(event = "host_started", address = %bound_address, "Host listening");
     let runtime = host.harnesses.clone();
     let served = axum::serve(listener, router)

@@ -10,6 +10,23 @@ The scaffold runs a Linux native Client and a standalone Host. Each process has 
 
 The Rust Host imports `crates/protocol`. The TSX Client uses the same HTTP contract through NSH networking. Native Shell renders the Client with QuickJS and GTK on Linux. Host and protocol build independently of UI toolkits. See the [protocol contract](protocol.md) for the current HTTP exchange.
 
+## Host source layout
+
+Paths are relative to `apps/host/src/`.
+
+| Path | Responsibility |
+| --- | --- |
+| `plan/`, `projects/`, `http.rs` | Global Plan and Exploration, Project registration, and their HTTP routes. Plan does not require a Mission or even a registered Project. |
+| `missions/` | Approval, Specify, Build, Work Slice scheduling, result integration, Verify, diffs, and reviewed merge. `lifecycle/` owns cross-phase status and explicit resume; `contract/` holds the handoff types. These modules decide what may happen to a Mission. |
+| `workers/`, `worker_execution/` | `workers/` owns attempt views, chat persistence, and advisory recovery. `worker_execution/` owns the run and dispatch journal and gates dispatch and native resume; its provider adapters execute the authorized turn, not Mission transitions. |
+| `harnesses/`, `worker_credentials/` | Provider catalog, installation, session transport, and Worker-only settings. `harnesses/process/` supervises owned process scopes independently of Mission decisions. |
+| `projects/git.rs`, Mission `git.rs` modules | Git operations and checks, from Project lookup to Mission worktrees, integration, Verify, and merge. The owning workflow decides when to call them. |
+| `main.rs`, `services.rs` | Start and stop the locked Host, apply existing migrations, assemble ports, enforce the recovery/audit barriers, and mount the routers. |
+
+Internal contract suites and their fixtures live with their owners; the existing Cargo test targets load them from `apps/host/tests/`. Tests that launch the real `sakti-host` binary, including `single_project_mission_lifecycle`, remain integration targets.
+
+The layout does not change database versions or the order of migration and recovery. The v4 approval schema stays at `missions/schema.sql` for the shared integration fixture.
+
 ## Planned runtime
 
 The Host will own durable product state and schedule work. It can execute a Mission on its own machine. A separate Runner on another repository machine will execute assigned harness turns, Git worktree operations, builds, and tests, reporting progress and results to the Host.

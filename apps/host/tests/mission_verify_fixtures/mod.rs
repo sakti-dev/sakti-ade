@@ -20,7 +20,10 @@ pub const P: &str = "2c139491-cf7e-495f-8000-000000000004";
 pub const Q: &str = "2c139491-cf7e-495f-8000-000000000005";
 
 pub fn cases() -> Value {
-    serde_json::from_str(include_str!("../lifecycle_fixtures/cases.json")).unwrap()
+    serde_json::from_str(include_str!(
+        "../../src/missions/contract/fixtures/cases.json"
+    ))
+    .unwrap()
 }
 
 pub fn id() -> String {
@@ -70,10 +73,10 @@ impl Fixture {
             "PRAGMA journal_mode=WAL;",
             include_str!("../../src/missions/schema.sql"),
             include_str!("../../../../contracts/delivery-gate.sql"),
-            include_str!("../../src/specify/schema.sql"),
-            include_str!("../../src/builds/schema.sql"),
-            include_str!("../../src/work_slices/schema.sql"),
-            include_str!("../../src/lifecycle_schema.sql"),
+            include_str!("../../src/missions/specify/schema.sql"),
+            include_str!("../../src/missions/build/schema.sql"),
+            include_str!("../../src/missions/work_slices/schema.sql"),
+            include_str!("../../src/missions/lifecycle/schema.sql"),
             verify::SCHEMA,
         ] {
             db.execute_batch(sql).unwrap();

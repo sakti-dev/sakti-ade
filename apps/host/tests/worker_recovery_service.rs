@@ -2,36 +2,36 @@
 #![allow(dead_code, unused_imports)]
 #[path = "../src/agents/mod.rs"]
 mod agents;
-#[path = "../src/builds/mod.rs"]
+#[path = "../src/missions/build/mod.rs"]
 mod builds;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
-#[path = "../src/lifecycle_contract.rs"]
+#[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
-#[path = "../src/mission_diffs/mod.rs"]
+#[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
-#[path = "../src/mission_lifecycle.rs"]
+#[path = "../src/missions/lifecycle/mod.rs"]
 mod mission_lifecycle;
-#[path = "../src/mission_verify/mod.rs"]
+#[path = "../src/missions/verify/mod.rs"]
 mod mission_verify;
 #[path = "../src/plan/mod.rs"]
 mod plan;
 #[path = "../src/projects/mod.rs"]
 mod projects;
 mod support;
-#[path = "../src/work_slices/mod.rs"]
+#[path = "../src/missions/work_slices/mod.rs"]
 mod work_slices;
-#[path = "../src/worker_attempt_details/mod.rs"]
+#[path = "../src/workers/attempt_details/mod.rs"]
 mod worker_attempt_details;
 mod worker_attempt_details_fixtures;
 #[path = "../src/worker_execution/mod.rs"]
 mod worker_execution;
-#[path = "../src/worker_integration/mod.rs"]
+#[path = "../src/missions/integration/mod.rs"]
 mod worker_integration;
 #[path = "../src/worker_runtime_contract.rs"]
 mod worker_runtime_contract;
 
-#[path = "../src/worker_recovery/mod.rs"]
+#[path = "../src/workers/recovery/mod.rs"]
 mod worker_recovery;
 mod worker_recovery_fixtures;
 

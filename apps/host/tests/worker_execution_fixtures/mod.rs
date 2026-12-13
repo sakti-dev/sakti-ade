@@ -63,8 +63,8 @@ impl Case {
             .unwrap();
         for schema in [
             include_str!("../../src/plan/schema-v1.sql"),
-            include_str!("../../src/specify/schema.sql"),
-            include_str!("../../src/work_slices/schema.sql"),
+            include_str!("../../src/missions/specify/schema.sql"),
+            include_str!("../../src/missions/work_slices/schema.sql"),
         ] {
             db.execute_batch(schema).unwrap();
         }
@@ -271,7 +271,7 @@ impl Case {
     pub fn service(&self, port: WorkerPort) -> Service {
         let db = self.db();
         if !crate::work_slices::store::installed(&db).unwrap() {
-            db.execute_batch(include_str!("../../src/lifecycle_schema.sql"))
+            db.execute_batch(include_str!("../../src/missions/lifecycle/schema.sql"))
                 .unwrap();
             db.execute_batch(worker_execution::SCHEMA).unwrap();
         }
@@ -333,8 +333,10 @@ impl Case {
     }
 
     pub fn receipt(&self, slice: &str) -> String {
-        let cases: Value =
-            serde_json::from_str(include_str!("../lifecycle_fixtures/cases.json")).unwrap();
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../src/missions/contract/fixtures/cases.json"
+        ))
+        .unwrap();
         let mut receipt: IntegrationReceipt =
             serde_json::from_value(cases["integrated"].clone()).unwrap();
         let db = self.db();
