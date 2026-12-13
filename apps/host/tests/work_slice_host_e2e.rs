@@ -142,7 +142,7 @@ impl Host {
             "Host startup",
         )
         .await;
-        assert_eq!(c.version(), 14);
+        assert_eq!(c.version(), 15);
         host
     }
 

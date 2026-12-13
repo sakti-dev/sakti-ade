@@ -8,8 +8,17 @@ pub(super) mod dispatch;
 #[path = "pi/mod.rs"]
 mod pi;
 
-use crate::{harnesses::Harnesses, worker_execution::restricted};
+use crate::{
+    harnesses::Harnesses,
+    worker_execution::{native_resume::Registration, restricted},
+};
 use std::sync::Arc;
+
+// Integration owner only: register one verifier/factory pair per reviewed
+// provider and mode, after pinned managed-binary crash/restart conformance.
+pub(super) fn native_registrations() -> Vec<Registration> {
+    Vec::new()
+}
 
 pub(super) fn backends(runtime: &Harnesses) -> Vec<dispatch::Backend> {
     use dispatch::Backend;

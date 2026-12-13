@@ -1,0 +1,672 @@
+//! Worker-only, one launch and at most one prompt. Everything here is
+//! private to the locked Host; a provider cannot submit one of these events.
+use super::{
+    CompletedChatTurn, Service, WorkerPort, WorkerRun, restricted, runtime,
+    store::{self, Job},
+};
+use crate::{
+    builds::git, harnesses::Harnesses, lifecycle_contract::PermissionMode, work_slices::store::uuid,
+};
+use rusqlite::{Connection, Error, OptionalExtension, Result as DbResult, params};
+use sakti_runtime_contract::RunErrorCode;
+use sha2::{Digest, Sha256};
+use std::{
+    fs, io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::sync::oneshot;
+
+#[path = "antigravity/resume.rs"]
+pub(crate) mod antigravity;
+#[path = "codex/resume.rs"]
+pub(crate) mod codex;
+#[path = "pi/resume.rs"]
+pub(crate) mod pi;
+
+type Checked<T> = Result<T, &'static str>;
+const STALE: &str = "stale_state";
+const REAP: &str = "reap_unconfirmed";
+const POLICY: &str = "policy_unsupported";
+
+// These are local verifier functions, not flags from a handshake. Installation
+// includes the pinned payload and non-secret account identity. The second
+// digest binds the effective (not merely requested) model/options/tool mode.
+// The store verifier must attest to session-only content and the exact ID.
+// Missing requires independent, adapter-specific proof, not an RPC error string.
+#[derive(Clone, Copy)]
+pub(crate) struct Verified {
+    pub install: [u8; 32],
+    pub policy: [u8; 32],
+    pub session: fn(&WorkerRun, &Path, &str) -> bool,
+    pub missing: fn(&WorkerRun, &Path, &str) -> bool,
+}
+
+// Register one reviewed provider/mode pair as a unit. Never retrieve a port
+// from an independent map after its verifier has granted a native turn.
+#[derive(Clone, Copy)]
+pub(crate) struct Registration {
+    pub agent: &'static str,
+    pub mode: PermissionMode,
+    pub verified: fn(&Harnesses, &WorkerRun) -> Option<Verified>,
+    pub port: fn(Harnesses, PathBuf) -> WorkerPort,
+}
+
+type Scope = fn(&Path, &str) -> io::Result<Option<bool>>;
+type Check = Arc<dyn Fn(&WorkerRun) -> Result<(), RunErrorCode> + Send + Sync>;
+
+struct Registry {
+    harnesses: Harnesses,
+    entries: Vec<Registration>,
+    inventory: Check,
+}
+
+#[derive(Clone)]
+pub(crate) struct Gate {
+    pub scope: Scope,
+    registry: Option<Arc<Registry>>,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            scope: crate::harnesses::worker_scope_proven_empty,
+            registry: None,
+        }
+    }
+}
+
+impl Gate {
+    pub(crate) fn registered(
+        harnesses: Harnesses,
+        entries: Vec<Registration>,
+        inventory: Check,
+    ) -> Result<Self, String> {
+        for (i, entry) in entries.iter().enumerate() {
+            if !matches!(entry.agent, "pi" | "mistral-vibe" | "antigravity" | "codex")
+                || (entry.agent != "pi" && entry.mode != PermissionMode::FullAccess)
+                || entries[..i]
+                    .iter()
+                    .any(|other| entry.agent == other.agent && entry.mode == other.mode)
+            {
+                return Err("invalid_configuration".into());
+            }
+        }
+        Ok(Self {
+            registry: Some(Arc::new(Registry {
+                harnesses,
+                entries,
+                inventory,
+            })),
+            ..Self::default()
+        })
+    }
+
+    fn registration(&self, run: &WorkerRun) -> Option<(&Registry, &Registration)> {
+        let registry = self.registry.as_deref()?;
+        let entry = registry.entries.iter().find(|entry| {
+            entry.agent == run.selection.configuration.agent_id && entry.mode == run.permission_mode
+        })?;
+        Some((registry, entry))
+    }
+
+    fn verified(&self, run: &WorkerRun) -> Option<Verified> {
+        let (registry, entry) = self.registration(run)?;
+        (entry.verified)(&registry.harnesses, &run.native_input())
+    }
+}
+
+impl WorkerRun {
+    // No native adapter callback gets historical text from the job. Only
+    // Prompt may provide it, after the missing-session grant is consumed.
+    pub(super) fn native_input(&self) -> Self {
+        let mut input = self.clone();
+        if let Some(turn) = &mut input.follow_up {
+            turn.prior.clear();
+        }
+        input
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Binding {
+    operation: String,
+    generation: u64,
+    id: String,
+    fingerprint: String,
+    clean: bool,
+}
+
+pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Binding>> {
+    if !c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+         AND name='worker_native_dispatches')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        // Standalone fixtures omit migrations. Never downgrade a broken v15.
+        let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        return if version >= 15 {
+            Err(Error::InvalidQuery)
+        } else {
+            Ok(None)
+        };
+    }
+    // Start with the latest dispatch, NOT the latest successful boundary.
+    // A dirty or interrupted newer operation must not revive an older turn.
+    c.query_row(
+        "SELECT d.operation_id,d.generation,d.native_id,d.fingerprint,
+            coalesce(d.adapter=?1 AND r.dispatch='dispatched' AND r.reaped=1
+            AND r.error_code IS NULL AND r.process_group IS NOT NULL
+            AND b.clean_oid=a.clean_oid AND a.state IN ('open','closing')
+            AND NOT EXISTS (SELECT 1 FROM worker_runs n WHERE n.attempt_id=d.attempt_id
+              AND n.generation>d.generation AND n.operation_id!=?2
+              AND (n.reaped=0 OR n.dispatch!='not_dispatched')),0)
+         FROM worker_native_dispatches d
+         LEFT JOIN worker_runs r USING(attempt_id,operation_id,generation)
+         LEFT JOIN worker_native_boundaries b USING(attempt_id,operation_id,generation)
+         LEFT JOIN worker_chat_attempts a USING(attempt_id)
+         WHERE d.attempt_id=?3 ORDER BY d.generation DESC LIMIT 1",
+        params![
+            run.selection.configuration.agent_id,
+            run.operation_id,
+            run.attempt.attempt_id
+        ],
+        |r| {
+            Ok(Binding {
+                operation: r.get(0)?,
+                generation: r.get(1)?,
+                id: r.get(2)?,
+                fingerprint: r.get(3)?,
+                clean: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn private(path: &Path) -> bool {
+    git::exact(path).is_ok()
+        && path.symlink_metadata().is_ok_and(|m| {
+            // SAFETY: geteuid has no arguments or memory preconditions.
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o700
+        })
+}
+
+// Never recreate a vanished store to manufacture "not found" evidence.
+// This directory is not an adapter HOME. No credential or configuration
+// material is written by the Host, and no path comes from a provider.
+fn directory(run: &WorkerRun, fresh: bool) -> Checked<PathBuf> {
+    let id = &run.attempt.attempt_id;
+    if uuid(id).as_ref() != Some(id) || git::exact(&run.data_root).is_err() {
+        return Err(STALE);
+    }
+    let root = run.data_root.join("worker-native");
+    let dir = root.join(id);
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    if fresh
+        && let Err(e) = builder.create(&root)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(POLICY);
+    }
+    if !private(&root) || (fresh && builder.create(&dir).is_err()) || !private(&dir) {
+        return Err(POLICY);
+    }
+    Ok(dir)
+}
+
+pub(crate) fn matches_store(run: &WorkerRun, store: &Path) -> bool {
+    directory(run, false).is_ok_and(|dir| dir.as_os_str() == store.as_os_str())
+}
+
+fn fingerprint(job: &Job, trusted: Verified, dir: &Path) -> Checked<String> {
+    let run = &job.run;
+    let bytes = serde_json::to_vec(&(
+        "sakti.worker.native.v1",
+        &run.build,
+        &run.attempt,
+        &run.selection,
+        run.permission_mode,
+        &run.specification,
+        &run.slice,
+        &run.cwd,
+        &job.pin,
+        &job.branch,
+        &job.directory,
+        dir,
+        git::stamp(dir).map_err(|_| STALE)?,
+        trusted.install,
+        trusted.policy,
+    ))
+    .map_err(|_| STALE)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn token(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        && id != "."
+        && id != ".."
+}
+
+pub(crate) enum Request {
+    Open,
+    Missing {
+        id: String,
+    },
+    Ready {
+        id: String,
+        policy: [u8; 32],
+        bridge_context: Option<String>,
+    },
+}
+
+// No Debug/Serialize: the thread identity and private location must not leak.
+pub(crate) enum Response {
+    Open {
+        store: PathBuf,
+        restore: Option<String>,
+    },
+    Replacement,
+    Prompt {
+        history: Option<Vec<CompletedChatTurn>>,
+    },
+}
+
+pub(crate) struct Negotiation {
+    pub operation: String,
+    pub request: Request,
+    pub ack: oneshot::Sender<Response>,
+}
+impl std::fmt::Debug for Negotiation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeNegotiation")
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Turn {
+    operation: String,
+    missing: bool,
+    fingerprint: String,
+    dir: PathBuf,
+    opened: bool,
+    replacing: bool,
+    ready: Option<String>,
+}
+
+impl Turn {
+    // Check accumulated output too: a provider could split a private value
+    // between deltas. Never expose a native handle, even on a failed reply.
+    pub(super) fn public(&self, c: &Connection, job: &Job, text: &str) -> DbResult<bool> {
+        c.query_row(
+            "SELECT instr(output||?1,?2)=0 AND instr(output||?1,?3)=0
+               AND (?4 IS NULL OR instr(output||?1,?4)=0)
+             FROM worker_runs WHERE operation_id=?5 AND attempt_id=?6 AND generation=?7
+               AND reaped=0 AND dispatch='dispatched'",
+            params![
+                text,
+                self.ready.as_ref().ok_or(Error::InvalidQuery)?,
+                self.dir.to_str().ok_or(Error::InvalidQuery)?,
+                job.binding.as_ref().map(|b| &b.id),
+                job.run.operation_id,
+                job.run.attempt.attempt_id,
+                job.generation
+            ],
+            |r| r.get(0),
+        )
+    }
+}
+
+fn empty(probe: Scope, run: &WorkerRun, operation: &str) -> Checked<()> {
+    match probe(&run.data_root, operation) {
+        Ok(Some(true)) => Ok(()),
+        _ => Err(REAP),
+    }
+}
+
+impl Gate {
+    pub(super) fn prepare(&self, job: &Job) -> Checked<Option<Turn>> {
+        let run = &job.run;
+        if let Some(old) = &job.binding {
+            empty(self.scope, run, &old.operation)?;
+            if !old.clean
+                || old.generation >= job.generation
+                || !token(&old.id)
+                || run.follow_up.is_none()
+                || run.answer.is_some()
+                || run.checkpoint.is_some()
+            {
+                return Err(STALE);
+            }
+        } else if run.follow_up.is_some() || run.checkpoint.is_some() || run.answer.is_some() {
+            // Pre-v15 chat and historical continuations keep their original path.
+            return Ok(None);
+        }
+        let Some(trusted) = self.verified(run) else {
+            return if job.binding.is_some() {
+                Err(POLICY)
+            } else {
+                Ok(None)
+            };
+        };
+        let dir = directory(run, job.binding.is_none())?;
+        let fingerprint = fingerprint(job, trusted, &dir)?;
+        let missing = if let Some(old) = &job.binding {
+            if old.fingerprint != fingerprint {
+                return Err(POLICY);
+            }
+            absent(run, &dir, &old.id, trusted)?
+        } else {
+            false
+        };
+        Ok(Some(Turn {
+            operation: run.operation_id.clone(),
+            missing,
+            fingerprint,
+            dir,
+            opened: false,
+            replacing: false,
+            ready: None,
+        }))
+    }
+
+    // Called only after begin() has committed the exact running generation.
+    // Share the legacy inventory fence, not its resulting fallback port.
+    pub(super) async fn port(&self, job: &Job, turn: &Turn) -> Checked<WorkerPort> {
+        let gate = self.clone();
+        let job = job.clone();
+        let turn = turn.clone();
+        tokio::task::spawn_blocking(move || {
+            let run = &job.run;
+            let (registry, entry) = gate.registration(run).ok_or(POLICY)?;
+            (registry.inventory)(run).map_err(runtime::code)?;
+            gate.evidence(&job, &turn)?;
+            Ok((entry.port)(registry.harnesses.clone(), turn.dir))
+        })
+        .await
+        .map_err(|_| "store_unavailable")?
+    }
+
+    // A populated current receipt is necessary but not sufficient. The managed
+    // launcher must independently verify actual PID membership at each barrier.
+    pub(super) async fn verify(&self, job: &Job, turn: &Turn, reaped: bool) -> Checked<Verified> {
+        let gate = self.clone();
+        let saved = job.clone();
+        let turn = turn.clone();
+        // The live receipt probe can synchronously contact the user manager.
+        // Do this outside the SQLite transaction and off the Tokio executor.
+        tokio::task::spawn_blocking(move || gate.check(&saved, &turn, reaped))
+            .await
+            .map_err(|_| REAP)?
+    }
+
+    fn check(&self, job: &Job, turn: &Turn, reaped: bool) -> Checked<Verified> {
+        let run = &job.run;
+        if reaped {
+            empty(self.scope, run, &run.operation_id)?;
+        } else if !matches!(
+            (self.scope)(&run.data_root, &run.operation_id),
+            Ok(Some(false))
+        ) {
+            return Err(REAP);
+        }
+        self.evidence(job, turn)
+    }
+
+    fn evidence(&self, job: &Job, turn: &Turn) -> Checked<Verified> {
+        let run = &job.run;
+        if run.operation_id != turn.operation {
+            return Err(STALE);
+        }
+        if let Some(old) = &job.binding {
+            empty(self.scope, run, &old.operation)?;
+        }
+        let trusted = self.verified(run).ok_or(POLICY)?;
+        if !matches_store(run, &turn.dir)
+            || fingerprint(job, trusted, &turn.dir)? != turn.fingerprint
+        {
+            return Err(POLICY);
+        }
+        // Do not reinterpret replaced, ambiguous or newly missing content as
+        // the absence verified at prepare. Replacement creates a different ID.
+        if let Some(id) = &turn.ready {
+            if absent(run, &turn.dir, id, trusted)? {
+                return Err(POLICY);
+            }
+        } else if let Some(old) = &job.binding
+            && !turn.replacing
+            && absent(run, &turn.dir, &old.id, trusted)? != turn.missing
+        {
+            return Err(POLICY);
+        }
+        Ok(trusted)
+    }
+}
+
+fn absent(run: &WorkerRun, dir: &Path, id: &str, trusted: Verified) -> Checked<bool> {
+    let input = run.native_input();
+    match (
+        (trusted.session)(&input, dir, id),
+        (trusted.missing)(&input, dir, id),
+    ) {
+        (true, false) => Ok(false),
+        (false, true) => Ok(true),
+        _ => Err(POLICY),
+    }
+}
+
+pub(super) fn current(c: &Connection, job: &Job, launched: bool) -> DbResult<bool> {
+    Ok(store::valid(c, job, "running")?
+        && binding(c, &job.run)? == job.binding
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM worker_runs WHERE operation_id=? AND attempt_id=?
+             AND generation=? AND dispatch='unknown' AND reaped=0 AND (process_group IS NOT NULL)=?
+             AND error_code IS NULL AND output='')",
+            params![
+                job.run.operation_id,
+                job.run.attempt.attempt_id,
+                job.generation,
+                launched
+            ],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
+impl Service {
+    pub(crate) fn with_native_gate(mut self, gate: Gate) -> Self {
+        self.native = gate;
+        self
+    }
+
+    pub(super) async fn negotiate(
+        &self,
+        job: &Job,
+        turn: &mut Turn,
+        event: Negotiation,
+        host: &git::Stop,
+        local: &git::Stop,
+    ) -> Checked<()> {
+        let run = &job.run;
+        if event.operation != run.operation_id
+            || event.ack.is_closed()
+            || turn.ready.is_some()
+            || super::stopping(host)
+            || super::stopping(local)
+        {
+            return Err(STALE);
+        }
+        let trusted = self.native.verify(job, turn, false).await?;
+        let old = job.binding.as_ref().map(|b| b.id.as_str());
+        let reply = match event.request {
+            Request::Open if !turn.opened => Response::Open {
+                store: turn.dir.clone(),
+                restore: old.map(str::to_owned),
+            },
+            Request::Missing { id }
+                if turn.opened
+                    && turn.missing
+                    && !turn.replacing
+                    && old == Some(id.as_str())
+                    && run
+                        .follow_up
+                        .as_ref()
+                        .is_some_and(|chat| !chat.prior.is_empty())
+                    && absent(run, &turn.dir, &id, trusted)? =>
+            {
+                Response::Replacement
+            }
+            Request::Ready {
+                id,
+                policy,
+                bridge_context,
+            } if turn.opened => {
+                let expected = if run.permission_mode != PermissionMode::FullAccess {
+                    Some(restricted::context(run, &job.directory).ok_or(POLICY)?)
+                } else {
+                    None
+                };
+                if !token(&id)
+                    || policy != trusted.policy
+                    || bridge_context != expected
+                    || old.is_some_and(|previous| (id == previous) == turn.replacing)
+                    || turn.missing != turn.replacing
+                    || absent(run, &turn.dir, &id, trusted)?
+                {
+                    return Err(POLICY);
+                }
+                turn.ready = Some(id);
+                Response::Prompt {
+                    history: if turn.replacing {
+                        Some(run.follow_up.as_ref().ok_or(STALE)?.prior.clone())
+                    } else {
+                        None
+                    },
+                }
+            }
+            _ => return Err(STALE),
+        };
+        let missing = matches!(&reply, Response::Replacement);
+        let saved = job.clone();
+        let gates = (host.clone(), local.clone());
+        let accepted = self
+            .write(move |c| {
+                if super::stopping(&gates.0)
+                    || super::stopping(&gates.1)
+                    || !current(c, &saved, true)?
+                {
+                    return Ok(false);
+                }
+                if let Some(old) = &saved.binding {
+                    if missing {
+                        return Ok(c.execute(
+                            "INSERT OR IGNORE INTO worker_native_missing
+                         (previous_operation,attempt_id,operation_id,generation) VALUES(?,?,?,?)",
+                            params![
+                                old.operation,
+                                saved.run.attempt.attempt_id,
+                                saved.run.operation_id,
+                                saved.generation
+                            ],
+                        )? == 1);
+                    }
+                    // A previous interrupted reconstruction cannot authorize a second open.
+                    if c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM worker_native_missing
+                     WHERE previous_operation=? AND operation_id!=?)",
+                        params![old.operation, saved.run.operation_id],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+            .await
+            .map_err(|_| "store_unavailable")?;
+        if !accepted || super::stopping(host) || super::stopping(local) {
+            return Err(STALE);
+        }
+        turn.opened = true;
+        turn.replacing |= missing;
+        event.ack.send(reply).map_err(|_| STALE)
+    }
+}
+
+// This is the dispatch writer, not a second acknowledgement. Failure of
+// either write aborts both. The reply is visible immediately after commit.
+pub(super) fn dispatch(c: &Connection, job: &Job, turn: Option<&Turn>) -> DbResult<bool> {
+    let run = &job.run;
+    let chat = run.follow_up.is_some();
+    if let Some(turn) = turn {
+        if turn.operation != run.operation_id || turn.ready.is_none() || !current(c, job, true)? {
+            return Ok(false);
+        }
+    } else if !store::valid(c, job, "running")? || binding(c, run)?.is_some() {
+        return Ok(false);
+    }
+    if c.execute(
+        "UPDATE worker_runs SET dispatch='dispatched'
+         WHERE operation_id=? AND dispatch='unknown' AND reaped=0
+           AND (?=0 OR process_group IS NOT NULL)",
+        params![run.operation_id, chat],
+    )? != 1
+    {
+        return Ok(false);
+    }
+    if let Some(turn) = turn {
+        let origin = job.binding.as_ref().map(|_| {
+            if turn.replacing {
+                "transcript_rebuild"
+            } else {
+                "native_resume"
+            }
+        });
+        c.execute(
+            "INSERT INTO worker_native_dispatches(attempt_id,operation_id,generation,
+             adapter,native_id,fingerprint,origin,previous_operation) VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                run.attempt.attempt_id,
+                run.operation_id,
+                job.generation,
+                run.selection.configuration.agent_id,
+                turn.ready.as_deref().ok_or(Error::InvalidQuery)?,
+                turn.fingerprint,
+                origin,
+                job.binding.as_ref().map(|previous| &previous.operation)
+            ],
+        )?;
+    }
+    Ok(true)
+}
+
+// Called after chat::advance and the reap CAS, still in the same IMMEDIATE
+// transaction. A successful port return alone can never publish a binding.
+pub(super) fn advance(c: &Connection, job: &Job, turn: &Turn, oid: &str) -> DbResult<()> {
+    if turn.operation != job.run.operation_id {
+        return Err(Error::InvalidQuery);
+    }
+    if c.execute(
+        "INSERT INTO worker_native_boundaries(attempt_id,operation_id,generation,clean_oid)
+         SELECT attempt_id,operation_id,generation,? FROM worker_native_dispatches
+         WHERE attempt_id=? AND operation_id=? AND generation=? AND fingerprint=? AND native_id=?",
+        params![
+            oid,
+            job.run.attempt.attempt_id,
+            job.run.operation_id,
+            job.generation,
+            turn.fingerprint,
+            turn.ready.as_deref().ok_or(Error::InvalidQuery)?
+        ],
+    )? != 1
+    {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(())
+}

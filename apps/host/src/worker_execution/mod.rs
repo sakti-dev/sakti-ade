@@ -1,6 +1,11 @@
 //! One service per locked Host data root. No migrations, Git integration or phase writes.
 mod chat;
 mod http;
+#[allow(
+    dead_code,
+    reason = "Managed native modes require pinned conformance before registration"
+)]
+pub(crate) mod native_resume;
 #[allow(dead_code, reason = "Mounted by the joined Pi factory and migration")]
 pub(crate) mod restricted;
 mod runtime;
@@ -71,6 +76,7 @@ pub(crate) struct Answer {
 #[derive(Debug)]
 pub(crate) enum WorkerEvent {
     Launched(u32, oneshot::Sender<()>),
+    Native(native_resume::Negotiation),
     Dispatch(oneshot::Sender<()>),
     Text(String),
     Permission {
@@ -108,6 +114,7 @@ pub(crate) type WorkerPort = Arc<
 pub(crate) struct Service {
     db: slices::Store,
     port: WorkerPort,
+    native: native_resume::Gate,
     pump: Arc<Mutex<()>>,
 }
 
@@ -134,6 +141,7 @@ pub(crate) fn open(root: PathBuf, port: WorkerPort) -> Result<Service, String> {
         db: slices::Store(Arc::new(root)),
         port,
         pump: Arc::default(),
+        native: native_resume::Gate::default(),
     })
 }
 
@@ -248,8 +256,17 @@ impl Service {
         if let Err(code) = runtime::check(&job, false, &host).await {
             exit.error = Some(code);
         } else if !stopping(&host) && !stopping(&cancel) {
+            let gate = self.native.clone();
             let saved = job.clone();
-            if self.write(move |c| store::begin(c, &saved)).await? {
+            let prepared = tokio::task::spawn_blocking(move || gate.prepare(&saved))
+                .await
+                .unwrap_or(Err("store_unavailable"));
+            let saved = job.clone();
+            if let Err(code) = prepared {
+                // A known scoped binding cannot fall through to a legacy port.
+                exit.error = Some(code);
+            } else if self.write(move |c| store::begin(c, &saved)).await? {
+                exit.native = prepared.ok().flatten();
                 if !stopping(&host) && !stopping(&cancel) {
                     self.drive(&job, &host, &cancel, &mut exit).await;
                     // Even if the event channel closed before ReapFailed was
@@ -262,6 +279,13 @@ impl Service {
                         Ok(None | Some(true))
                     ) {
                         exit.reap_failed = true;
+                    }
+                    if let Some(turn) = &exit.native
+                        && exit.launched
+                        && let Err(code) = self.native.verify(&job, turn, true).await
+                    {
+                        exit.reap_failed |= code == "reap_unconfirmed";
+                        exit.error = Some(code);
                     }
                     if exit.error.is_none()
                         && exit.parked.is_none()

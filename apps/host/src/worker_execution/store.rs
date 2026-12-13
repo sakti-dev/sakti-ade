@@ -1,5 +1,5 @@
 //! All state changes run inside BEGIN IMMEDIATE. No guard spans Git or a provider call.
-use super::{Answer, PermissionProof, WorkerRun, chat, restricted};
+use super::{Answer, PermissionProof, WorkerRun, chat, native_resume, restricted};
 use crate::{
     builds::git,
     lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration, resolve_worker},
@@ -367,7 +367,8 @@ pub(super) struct Job {
     pub pin: String,
     pub boundary: Option<String>,
     pub finalize: bool,
-    generation: u64,
+    pub generation: u64,
+    pub binding: Option<native_resume::Binding>,
     phase: (u32, u64),
 }
 
@@ -563,6 +564,7 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
                 chat::bind(c, &run)?;
             }
             let job = Job {
+                binding: native_resume::binding(c, &run)?,
                 run,
                 ledger: ledger.clone(),
                 branch: a.branch,
@@ -682,7 +684,10 @@ pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
 
 pub(super) fn begin(c: &Connection, job: &Job) -> Result<bool> {
     let id = &job.run.attempt.attempt_id;
-    if job.finalize || !valid(c, job, "starting")? {
+    if job.finalize
+        || !valid(c, job, "starting")?
+        || native_resume::binding(c, &job.run)? != job.binding
+    {
         return Ok(false);
     }
     // Unknown *before* handing anything to the port. A crash cannot imply non-dispatch.
@@ -708,6 +713,8 @@ pub(super) fn intent(c: &Connection, job: &Job) -> Result<Option<String>> {
 
 #[derive(Default)]
 pub(super) struct Exit {
+    pub launched: bool,
+    pub native: Option<native_resume::Turn>,
     pub sent: bool,
     pub interrupted: bool,
     pub reap_failed: bool,
@@ -791,11 +798,12 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
     };
     let chatting = chat::active(c, id)?;
     // A legacy checkpoint is not proof that a dispatched chat can be resent.
-    let safe = !unanswered
+    let safe = out.error != Some("reap_unconfirmed")
+        && !unanswered
         && !granted
         && (!out.sent || (out.parked.is_some() && job.run.follow_up.is_none()));
     let prompt = out.permission.as_deref();
-    let (state, error) = if out.reap_failed {
+    let (state, error) = if out.reap_failed || out.error == Some("reap_unconfirmed") {
         ("needs_attention", Some("reap_unconfirmed"))
     } else if control.as_deref() == Some("cancel") {
         ("cancelled", Some("user_cancelled"))
@@ -875,6 +883,16 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
     )? != 1
     {
         return Err(Error::InvalidQuery);
+    }
+    if state == "prepared"
+        && let Some(turn) = &out.native
+    {
+        native_resume::advance(
+            c,
+            job,
+            turn,
+            out.result.as_deref().ok_or(Error::InvalidQuery)?,
+        )?;
     }
     let resumable = safe && !out.reap_failed;
     if chatting

@@ -577,3 +577,25 @@ pub(super) async fn exchange_inner(
     }
     result.map_err(|e| fail(e, was_sent))
 }
+
+// Worker-only Vibe request builder. This capability is not proof that a
+// session is quiescent: do not feed load through the ordinary ACP call loop,
+// which intentionally does not expose all replay and pending-request events.
+#[allow(
+    dead_code,
+    reason = "Native transport requires pinned Vibe conformance"
+)]
+pub(crate) fn worker_load(init: &Value, cwd: &Path, id: &str) -> Option<Value> {
+    (!id.is_empty()
+        && id.len() <= 256
+        && !id.chars().any(char::is_control)
+        && init["protocolVersion"] == 1
+        && init["agentInfo"]["name"] == "@mistralai/mistral-vibe"
+        && init["agentInfo"]["version"] == "3.2.1"
+        && init["agentCapabilities"]["loadSession"] == true)
+        .then(|| {
+            json!({"method":"session/load","params":{
+                "sessionId":id,"cwd":cwd,"mcpServers":[]
+            }})
+        })
+}

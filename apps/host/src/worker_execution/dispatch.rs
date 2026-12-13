@@ -7,7 +7,10 @@ use crate::{
     harnesses::Harnesses,
     lifecycle_contract::PermissionMode,
     work_slices::{store::uuid, trees},
-    worker_execution::{WorkerPort, WorkerRun, managed_port},
+    worker_execution::{
+        WorkerPort, WorkerRun, managed_port,
+        native_resume::{Gate, Registration},
+    },
     worker_runtime_contract::{Mode, Resume},
 };
 pub(crate) use capabilities::{CapabilityProbe, router};
@@ -21,21 +24,46 @@ pub(crate) struct Backend {
     pub port: WorkerPort,
 }
 
+type Select = Arc<dyn Fn(&WorkerRun) -> Result<WorkerPort, Code> + Send + Sync>;
+
+/// Both routes consult the same pinned inventory, including the Vibe ledger.
+/// A native factory is not itself evidence that this installation is ready.
+pub(crate) fn ports(
+    harnesses: Harnesses,
+    backends: Vec<Backend>,
+    registrations: Vec<Registration>,
+) -> Result<(WorkerPort, Gate), String> {
+    let lookup = selector(harnesses.clone(), backends);
+    let legacy = legacy_port(lookup.clone());
+    let gate = Gate::registered(
+        harnesses,
+        registrations,
+        Arc::new(move |run| lookup(run).map(drop)),
+    )?;
+    Ok((legacy, gate))
+}
+
+#[allow(dead_code, reason = "Legacy standalone capability and adapter callers")]
 pub(crate) fn managed_port_with_backends(
     harnesses: Harnesses,
     backends: Vec<Backend>,
 ) -> WorkerPort {
+    legacy_port(selector(harnesses, backends))
+}
+
+fn selector(harnesses: Harnesses, backends: Vec<Backend>) -> Select {
     let vibe = managed_port(harnesses.clone());
     let (probes, ports): (Vec<_>, Vec<_>) = backends
         .into_iter()
         .map(|backend| (backend.capability, backend.port))
         .unzip();
-    let inventory = Arc::new(Inventory::new(harnesses, probes));
-    let ports = Arc::new(ports);
+    let inventory = Inventory::new(harnesses, probes);
+    Arc::new(move |run| select(&inventory, &ports, &vibe, run))
+}
+
+fn legacy_port(lookup: Select) -> WorkerPort {
     Arc::new(move |run, events, stop| {
-        let inventory = inventory.clone();
-        let ports = ports.clone();
-        let vibe = vibe.clone();
+        let lookup = lookup.clone();
         Box::pin(async move {
             let pre = |code| RunFailure {
                 code,
@@ -45,7 +73,7 @@ pub(crate) fn managed_port_with_backends(
                 return Err(pre(Code::Cancelled));
             }
             let (port, run) = spawn_blocking(move || {
-                let port = select(&inventory, &ports, &vibe, &run)?;
+                let port = lookup(&run)?;
                 Ok::<_, Code>((port, run))
             })
             .await

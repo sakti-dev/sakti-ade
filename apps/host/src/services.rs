@@ -107,10 +107,12 @@ impl Services {
                 .collect(),
         );
         let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
-            let workers = worker_execution::open(
-                data.clone(),
-                worker_production::dispatch::managed_port_with_backends(runtime, backends),
+            let (legacy, native) = worker_production::dispatch::ports(
+                runtime,
+                backends,
+                worker_production::native_registrations(),
             )?;
+            let workers = worker_execution::open(data.clone(), legacy)?.with_native_gate(native);
             let integration = worker_integration::open(
                 data.clone(),
                 worker_integration::production(data.clone(), run.clone()),
@@ -325,7 +327,7 @@ fn migrate(root: &Path) -> Result<(), String> {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(2..=14).contains(&version) {
+        if !(2..=15).contains(&version) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version < 3 {
@@ -376,6 +378,12 @@ fn migrate(root: &Path) -> Result<(), String> {
         if version < 14 {
             tx.execute_batch(worker_recovery::SCHEMA)?;
             tx.pragma_update(None, "user_version", 14)?;
+        }
+        if version < 15 {
+            tx.execute_batch(include_str!(
+                "worker_execution/worker_native_resume_v15.sql"
+            ))?;
+            tx.pragma_update(None, "user_version", 15)?;
         }
         crate::mission_lifecycle::park(&tx)?;
         // A committed Leader intent may have reached ACP. Never replay it on startup.

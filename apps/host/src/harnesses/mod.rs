@@ -178,6 +178,8 @@ mod testing;
     reason = "Used by the Worker module after lifecycle assembly"
 )]
 pub(crate) use session::WorkerSignal;
+#[allow(unused_imports, reason = "Managed Vibe restore is not yet enabled")]
+pub(crate) use session::worker_load;
 
 #[allow(
     dead_code,

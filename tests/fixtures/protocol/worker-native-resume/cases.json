@@ -1,0 +1,282 @@
+[
+  {
+    "case": "same native thread",
+    "prior_scope": "empty",
+    "resume": "matched idle thread",
+    "rpc": [
+      "thread/resume",
+      "turn/start"
+    ],
+    "context_origin": "native_resume",
+    "adapter": "codex"
+  },
+  {
+    "case": "proven missing thread",
+    "prior_scope": "empty",
+    "resume": "definitive missing",
+    "rpc": [
+      "thread/resume",
+      "thread/start",
+      "turn/start"
+    ],
+    "context_origin": "transcript_rebuild",
+    "adapter": "codex"
+  },
+  {
+    "case": "ambiguous resume",
+    "prior_scope": "empty",
+    "resume": "timeout",
+    "rpc": [
+      "thread/resume"
+    ],
+    "context_origin": null,
+    "adapter": "codex"
+  },
+  {
+    "case": "old scope still present",
+    "prior_scope": "populated",
+    "resume": "blocked",
+    "rpc": [],
+    "context_origin": null,
+    "adapter": "codex"
+  },
+  {
+    "case": "prior dispatch uncertain",
+    "prior_scope": "empty",
+    "resume": "blocked",
+    "rpc": [],
+    "context_origin": null,
+    "adapter": "codex"
+  },
+  {
+    "case": "native thread reports foreign ID",
+    "prior_scope": "empty",
+    "resume": "foreign ID",
+    "rpc": [
+      "thread/resume"
+    ],
+    "context_origin": null,
+    "adapter": "codex"
+  },
+  {
+    "case": "legacy process-group mode",
+    "prior_scope": "no receipt and no native binding",
+    "resume": "legacy",
+    "rpc": [
+      "thread/start",
+      "turn/start"
+    ],
+    "context_origin": null,
+    "adapter": "codex"
+  },
+  {
+    "case": "same native thread",
+    "prior_scope": "empty",
+    "resume": "matched idle thread",
+    "rpc": [
+      "session/resume",
+      "session/prompt"
+    ],
+    "context_origin": "native_resume",
+    "adapter": "antigravity"
+  },
+  {
+    "case": "proven missing thread",
+    "prior_scope": "empty",
+    "resume": "definitive missing",
+    "rpc": [
+      "session/resume",
+      "session/new",
+      "session/prompt"
+    ],
+    "context_origin": "transcript_rebuild",
+    "adapter": "antigravity"
+  },
+  {
+    "case": "ambiguous resume",
+    "prior_scope": "empty",
+    "resume": "timeout",
+    "rpc": [
+      "session/resume"
+    ],
+    "context_origin": null,
+    "adapter": "antigravity"
+  },
+  {
+    "case": "old scope still present",
+    "prior_scope": "populated",
+    "resume": "blocked",
+    "rpc": [],
+    "context_origin": null,
+    "adapter": "antigravity"
+  },
+  {
+    "case": "prior dispatch uncertain",
+    "prior_scope": "empty",
+    "resume": "blocked",
+    "rpc": [],
+    "context_origin": null,
+    "adapter": "antigravity"
+  },
+  {
+    "case": "native thread reports foreign ID",
+    "prior_scope": "empty",
+    "resume": "foreign ID",
+    "rpc": [
+      "session/resume"
+    ],
+    "context_origin": null,
+    "adapter": "antigravity"
+  },
+  {
+    "case": "legacy process-group mode",
+    "prior_scope": "no receipt and no native binding",
+    "resume": "legacy",
+    "rpc": [
+      "session/new",
+      "session/prompt"
+    ],
+    "context_origin": null,
+    "adapter": "antigravity"
+  },
+  {
+    "case": "same native thread",
+    "prior_scope": "empty",
+    "resume": "matched idle thread",
+    "rpc": [
+      "session/load",
+      "session/prompt"
+    ],
+    "context_origin": "native_resume",
+    "adapter": "mistral-vibe"
+  },
+  {
+    "case": "proven missing thread",
+    "prior_scope": "empty",
+    "resume": "definitive missing",
+    "rpc": [
+      "session/load",
+      "session/new",
+      "session/prompt"
+    ],
+    "context_origin": "transcript_rebuild",
+    "adapter": "mistral-vibe"
+  },
+  {
+    "case": "ambiguous resume",
+    "prior_scope": "empty",
+    "resume": "timeout",
+    "rpc": [
+      "session/load"
+    ],
+    "context_origin": null,
+    "adapter": "mistral-vibe"
+  },
+  {
+    "case": "old scope still present",
+    "prior_scope": "populated",
+    "resume": "blocked",
+    "rpc": [],
+    "context_origin": null,
+    "adapter": "mistral-vibe"
+  },
+  {
+    "case": "prior dispatch uncertain",
+    "prior_scope": "empty",
+    "resume": "blocked",
+    "rpc": [],
+    "context_origin": null,
+    "adapter": "mistral-vibe"
+  },
+  {
+    "case": "native thread reports foreign ID",
+    "prior_scope": "empty",
+    "resume": "foreign ID",
+    "rpc": [
+      "session/load"
+    ],
+    "context_origin": null,
+    "adapter": "mistral-vibe"
+  },
+  {
+    "case": "legacy process-group mode",
+    "prior_scope": "no receipt and no native binding",
+    "resume": "legacy",
+    "rpc": [
+      "session/new",
+      "session/prompt"
+    ],
+    "context_origin": null,
+    "adapter": "mistral-vibe"
+  },
+  {
+    "case": "same native thread",
+    "prior_scope": "empty",
+    "resume": "matched idle thread",
+    "rpc": [
+      "switch_session",
+      "prompt"
+    ],
+    "context_origin": "native_resume",
+    "adapter": "pi"
+  },
+  {
+    "case": "proven missing thread",
+    "prior_scope": "empty",
+    "resume": "definitive missing",
+    "rpc": [
+      "switch_session",
+      "new_session",
+      "prompt"
+    ],
+    "context_origin": "transcript_rebuild",
+    "adapter": "pi"
+  },
+  {
+    "case": "ambiguous resume",
+    "prior_scope": "empty",
+    "resume": "timeout",
+    "rpc": [
+      "switch_session"
+    ],
+    "context_origin": null,
+    "adapter": "pi"
+  },
+  {
+    "case": "old scope still present",
+    "prior_scope": "populated",
+    "resume": "blocked",
+    "rpc": [],
+    "context_origin": null,
+    "adapter": "pi"
+  },
+  {
+    "case": "prior dispatch uncertain",
+    "prior_scope": "empty",
+    "resume": "blocked",
+    "rpc": [],
+    "context_origin": null,
+    "adapter": "pi"
+  },
+  {
+    "case": "native thread reports foreign ID",
+    "prior_scope": "empty",
+    "resume": "foreign ID",
+    "rpc": [
+      "switch_session"
+    ],
+    "context_origin": null,
+    "adapter": "pi"
+  },
+  {
+    "case": "legacy process-group mode",
+    "prior_scope": "no receipt and no native binding",
+    "resume": "legacy",
+    "rpc": [
+      "new_session",
+      "prompt"
+    ],
+    "context_origin": null,
+    "adapter": "pi"
+  }
+]

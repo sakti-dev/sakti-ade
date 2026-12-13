@@ -493,15 +493,30 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // Only WorkerEvent::Text reaches r.output. No launch payload, permission
     // proof, journal metadata, adapter frame or provider diagnostic is returned.
-    let mut replies = db.prepare(
+    // Do not join through the latest binding: a newer reply must never
+    // relabel an older one. Standalone v13/v14 readers have no native ledger.
+    let native = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+         AND name='worker_native_dispatches')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    let origin = if native {
+        "(SELECT d.origin FROM worker_native_dispatches d
+          WHERE d.operation_id=r.operation_id AND d.attempt_id=r.attempt_id
+            AND d.generation=r.generation AND r.dispatch='dispatched' AND m.seq IS NOT NULL)"
+    } else {
+        "NULL"
+    };
+    let mut replies = db.prepare(&format!(
         "SELECT r.generation,m.seq,r.output,
                 r.reaped=0 AND r.error_code IS NULL AND w.version=r.generation
                 AND w.state IN ('starting','running','pausing') AND w.error_code IS NULL,
-                r.error_code,r.reaped,r.dispatch
+                r.error_code,r.reaped,r.dispatch,{origin}
          FROM worker_runs r JOIN lifecycle_worker_attempts w USING(attempt_id)
          LEFT JOIN worker_chat_messages m ON m.attempt_id=r.attempt_id AND m.operation_id=r.operation_id
-         WHERE r.attempt_id=? AND r.generation>? ORDER BY r.generation LIMIT ?",
-    )?;
+         WHERE r.attempt_id=? AND r.generation>? ORDER BY r.generation LIMIT ?"
+    ))?;
     chat.replies = replies
         .query_map(params![aid, page.after_reply, page.limit + 1], |row| {
             let running = row.get::<_, bool>(3)?;
@@ -513,7 +528,13 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
                 }
                 None => None,
             };
+            let context_origin = match row.get::<_, Option<String>>(7)?.as_deref() {
+                Some("native_resume") => Some("native_resume"),
+                Some("transcript_rebuild") => Some("transcript_rebuild"),
+                _ => None,
+            };
             Ok(WorkerReply {
+                context_origin,
                 generation: counter(row.get(0)?)?,
                 message_sequence: row.get::<_, Option<u64>>(1)?.map(counter).transpose()?,
                 text: row.get(2)?,

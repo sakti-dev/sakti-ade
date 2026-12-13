@@ -38,6 +38,8 @@ pub(super) struct WorkerReply {
     pub message_sequence: Option<u64>,
     pub text: String,
     pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_origin: Option<&'static str>,
     pub error_code: Option<&'static str>,
 }
 

@@ -1,5 +1,5 @@
 use super::{
-    PermissionProof, Service, WorkerEvent, WorkerPort,
+    PermissionProof, Service, WorkerEvent, WorkerPort, native_resume,
     store::{self, Exit, Job},
 };
 use crate::{
@@ -234,7 +234,7 @@ async fn check_tree(
     Ok(tip)
 }
 
-fn code(e: Code) -> &'static str {
+pub(super) fn code(e: Code) -> &'static str {
     match e {
         Code::Unavailable => "runtime_unavailable",
         Code::AuthRequired => "auth_required",
@@ -328,8 +328,53 @@ impl Service {
         let saved = job.clone();
         let id = job.run.operation_id.clone();
         let attempt = job.run.attempt.attempt_id.clone();
+        if exit.native.is_some()
+            && matches!(
+                &event,
+                WorkerEvent::Permission { .. } | WorkerEvent::Parked(_)
+            )
+        {
+            // Native sessions cannot park or resume legacy approval state.
+            return Err("protocol_error");
+        }
+        if exit.native.is_some()
+            && !exit.sent
+            && !matches!(
+                &event,
+                WorkerEvent::Launched(..)
+                    | WorkerEvent::Native(_)
+                    | WorkerEvent::Dispatch(_)
+                    | WorkerEvent::ReapFailed
+            )
+        {
+            // Historical text and requests cannot become output or grants.
+            return Err("protocol_error");
+        }
         match event {
+            WorkerEvent::Native(event) => {
+                if !exit.launched || exit.sent || exit.error.is_some() || exit.reap_failed {
+                    return Err("stale_state");
+                }
+                self.negotiate(
+                    job,
+                    exit.native.as_mut().ok_or("policy_unsupported")?,
+                    event,
+                    host,
+                    local,
+                )
+                .await?;
+            }
             WorkerEvent::Launched(pid, ack) => {
+                if let Some(turn) = &exit.native {
+                    if exit.launched
+                        || ack.is_closed()
+                        || super::stopping(host)
+                        || super::stopping(local)
+                    {
+                        return Err("stale_state");
+                    }
+                    self.native.verify(job, turn, false).await?;
+                }
                 let accepted = self
                     .write(move |c| {
                         let recorded = c.execute(
@@ -344,7 +389,8 @@ impl Service {
                 if !accepted {
                     return Err("stale_state");
                 }
-                if ack.send(()).is_err() && job.run.follow_up.is_some() {
+                exit.launched = true;
+                if ack.send(()).is_err() && (job.run.follow_up.is_some() || exit.native.is_some()) {
                     return Err("stale_state");
                 }
             }
@@ -352,24 +398,22 @@ impl Service {
                 // Setup may have taken time. Recheck at the last send barrier,
                 // outside SQLite; never trust the earlier launch observation.
                 let chat = job.run.follow_up.is_some();
-                if chat {
+                if chat || exit.native.is_some() {
                     if exit.error.is_some() || exit.reap_failed {
                         return Err("stale_state");
                     }
                     check(job, false, host).await?;
+                }
+                let native = exit.native.clone();
+                if let Some(turn) = &native {
+                    self.native.verify(job, turn, false).await?;
                 }
                 let gates = (host.clone(), local.clone());
                 let accepted = self
                     .write(move |c| {
                         Ok(!super::stopping(&gates.0)
                             && !super::stopping(&gates.1)
-                            && store::valid(c, &saved, "running")?
-                            && c.execute(
-                                "UPDATE worker_runs SET dispatch='dispatched'
-                         WHERE operation_id=? AND dispatch='unknown' AND reaped=0
-                           AND (?=0 OR process_group IS NOT NULL)",
-                                params![id, chat],
-                            )? == 1)
+                            && native_resume::dispatch(c, &saved, native.as_ref())?)
                     })
                     .await
                     .map_err(|_| "store_unavailable")?;
@@ -377,14 +421,20 @@ impl Service {
                     return Err("stale_state");
                 }
                 exit.sent = true;
-                if ack.send(()).is_err() && chat {
+                if ack.send(()).is_err() && (chat || exit.native.is_some()) {
                     return Err("dispatch_uncertain");
                 }
             }
             WorkerEvent::Text(text) => {
+                let native = exit.native.clone();
                 if text.len() > 32768
                     || !self
                         .write(move |c| {
+                            if let Some(turn) = native
+                                && !turn.public(c, &saved, &text)?
+                            {
+                                return Ok(false);
+                            }
                             Ok(c.execute(
                     "UPDATE worker_runs SET output=output || ? WHERE operation_id=? AND reaped=0
                      AND length(CAST(output AS BLOB)) + ? <= 32768",
@@ -455,7 +505,49 @@ impl Service {
     pub(super) async fn drive(&self, job: &Job, host: &Stop, local: &Stop, exit: &mut Exit) {
         let (events, mut rx) = mpsc::channel(16);
         let (stop, signal) = watch::channel(false);
-        let mut future = (self.port)(job.run.clone(), events, signal);
+        let (port, run) = if let Some(native) = &exit.native {
+            // Never launch after a stop that raced blocking inventory checks.
+            let selected = tokio::select! {
+                biased;
+                () = git::stopped(host.clone()) => return,
+                () = git::stopped(local.clone()) => return,
+                result = tokio::time::timeout(
+                    Duration::from_secs(30), self.native.port(job, native),
+                ) => result.unwrap_or(Err("runtime_timeout")),
+            };
+            match selected {
+                Ok(port) => {
+                    // A pause/cancel or superseding generation may have won
+                    // while inventory rehashed the installation.
+                    let saved = job.clone();
+                    match self
+                        .db
+                        .db(move |c| native_resume::current(c, &saved, false))
+                        .await
+                    {
+                        Ok(true) => (port, job.run.native_input()),
+                        result => {
+                            exit.error = Some(if result.is_err() {
+                                "store_unavailable"
+                            } else {
+                                "stale_state"
+                            });
+                            return;
+                        }
+                    }
+                }
+                Err(code) => {
+                    exit.error = Some(code);
+                    return;
+                }
+            }
+        } else {
+            (self.port.clone(), job.run.clone())
+        };
+        if super::stopping(host) || super::stopping(local) {
+            return;
+        }
+        let mut future = port(run, events, signal);
         let mut open = true;
         let mut deadline = Instant::now() + Duration::from_secs(210);
         let mut poll = tokio::time::interval(Duration::from_millis(80));
@@ -464,6 +556,9 @@ impl Service {
             tokio::select! {
                 result = &mut future => {
                     match result {
+                        Ok(()) if exit.native.is_some() && !exit.sent => {
+                            exit.error.get_or_insert("protocol_error");
+                        }
                         Ok(()) => exit.sent = true,
                         Err(failure) => {
                             exit.sent |= failure.dispatch==DispatchState::Dispatched;
