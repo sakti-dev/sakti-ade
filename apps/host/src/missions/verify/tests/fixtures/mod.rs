@@ -20,9 +20,10 @@ pub const P: &str = "2c139491-cf7e-495f-8000-000000000004";
 pub const Q: &str = "2c139491-cf7e-495f-8000-000000000005";
 
 pub fn cases() -> Value {
-    serde_json::from_str(include_str!(
-        "../../src/missions/contract/fixtures/cases.json"
-    ))
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/missions/contract/fixtures/cases.json"
+    )))
     .unwrap()
 }
 

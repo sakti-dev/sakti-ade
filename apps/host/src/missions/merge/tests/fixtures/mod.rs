@@ -1,5 +1,6 @@
 use std::{
     fs,
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::Arc,
@@ -18,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     lifecycle_contract::ReviewInput,
-    mission_merge::{self as merge, RepairOutcome},
+    missions::merge::{self, RepairOutcome},
 };
 
 pub fn git(repo: &Path, args: &[&str]) -> String {
@@ -56,7 +57,11 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let result = Command::new("python3")
-            .args(["-B", "tests/mission_merge_fixtures/git.py"])
+            .arg("-B")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/missions/merge/tests/fixtures/git.py"
+            ))
             .arg(&root)
             .arg(variant)
             .output()
@@ -139,8 +144,11 @@ impl Fixture {
     }
 
     pub async fn barrier(&self, stage: &str) -> Barrier {
+        const CHILD: &str = "missions::merge::tests::merge_process_child";
+        let reached = self.root.join("reached");
+        assert!(!reached.exists(), "stale Merge checkpoint");
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "merge_process_child", "--nocapture"])
+            .args(["--exact", CHILD, "--nocapture"])
             .env("SAKTI_MERGE_CHILD_STAGE", stage)
             .env("SAKTI_MERGE_CHILD_ROOT", &self.root)
             .env("SAKTI_MERGE_CHILD_CASES", self.cases.to_string())
@@ -148,13 +156,18 @@ impl Fixture {
             .unwrap();
         let mut barrier = Barrier(child);
         timeout(Duration::from_secs(45), async {
-            while !self.root.join("reached").exists() {
-                assert!(barrier.0.try_wait().unwrap().is_none());
+            // A stale --exact filter is a successful zero-test run, not a crash.
+            // Wait for the full marker: checkpoint() creates it before writing.
+            while fs::read_to_string(&reached).ok().as_deref() != Some(stage) {
+                assert!(
+                    barrier.0.try_wait().unwrap().is_none(),
+                    "{CHILD} exited before reaching {stage}"
+                );
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{CHILD} did not reach {stage}"));
         barrier
     }
 }
@@ -169,6 +182,11 @@ impl Drop for Fixture {
 
 pub struct Barrier(Child);
 impl Barrier {
+    pub fn crash(mut self) {
+        self.0.kill().unwrap();
+        assert_eq!(self.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
     pub fn release(mut self, root: &Path) {
         fs::write(root.join("release"), "").unwrap();
         assert!(self.0.wait().unwrap().success());

@@ -1,27 +1,15 @@
-//! Standalone router + durable journal with real Git and child-process crash boundaries.
-#[allow(
-    dead_code,
-    unused_imports,
-    reason = "Production Build Git helpers, not its service"
-)]
-#[path = "../src/missions/build/mod.rs"]
-mod builds;
-#[allow(dead_code, reason = "Frozen contract includes other services")]
-#[path = "../src/missions/contract/mod.rs"]
-mod lifecycle_contract;
-#[path = "../src/missions/merge/mod.rs"]
-mod mission_merge;
-mod mission_merge_fixtures;
+//! Merge router and durable journal with real Git and child-process crash boundaries.
+mod fixtures;
 
 use std::{fs, path::PathBuf};
 
-use mission_merge_fixtures::{Fixture, git};
+use fixtures::{Fixture, git};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[tokio::test]
 async fn strict_commands_replay_and_complete_both_checkouts() {
-    assert!(mission_merge::SCHEMA.contains("mission_merge_operations"));
+    assert!(super::SCHEMA.contains("mission_merge_operations"));
     for variant in ["plain", "diverged", "detached"] {
         let f = Fixture::new(variant);
         let h = f.server("accept").await;
@@ -241,7 +229,7 @@ async fn restart_at_each_boundary_never_writes_the_remaining_project() {
                 .unwrap(),
             0
         );
-        drop(barrier);
+        barrier.crash();
         for _ in 0..2 {
             let h = f.server("accept").await;
             let result = h.settled().await;
@@ -323,7 +311,7 @@ async fn concurrent_edits_and_unwitnessed_external_fast_forward_are_not_adopted(
         if matches!(stage, "before" | "during") {
             child.release(&f.root);
         } else {
-            drop(child);
+            child.crash();
         }
         let h = f.server("accept").await;
         assert_eq!(h.settled().await["state"], "needs_attention");

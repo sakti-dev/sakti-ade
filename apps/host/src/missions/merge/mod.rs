@@ -181,3 +181,6 @@ async fn checkpoint(root: &std::path::Path, stage: &str) {
 
 #[cfg(not(test))]
 async fn checkpoint(_: &std::path::Path, _: &str) {}
+
+#[cfg(test)]
+mod tests;

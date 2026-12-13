@@ -1,23 +1,16 @@
-//! Service tests run independently of Host composition and neighboring lifecycle owners.
-#[allow(dead_code, unused_imports)]
-#[path = "../src/missions/build/mod.rs"]
-mod builds;
-#[allow(dead_code)]
-#[path = "../src/missions/contract/mod.rs"]
-mod lifecycle_contract;
-#[path = "../src/missions/verify/mod.rs"]
-mod mission_verify;
-mod mission_verify_fixtures;
+//! Verify service, including real Git worktrees, HTTP routes, and the local ACP peer.
+mod fixtures;
 
 use std::{fs, sync::Arc, time::Duration};
 
-use lifecycle_contract::{ReviewInput, ReviewVerdict};
-use mission_verify::{Ports, Service, router};
-use mission_verify_fixtures::*;
 use rusqlite::params;
 use sakti_runtime_contract::{DispatchState, RunErrorCode, RunEvent, RunFailure};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+
+use super::{Ports, Service, router};
+use crate::lifecycle_contract::{self, ReviewInput, ReviewVerdict};
+use fixtures::*;
 
 async fn http(s: &Service, suffix: &str, payload: Value, expected: u16) -> Value {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
