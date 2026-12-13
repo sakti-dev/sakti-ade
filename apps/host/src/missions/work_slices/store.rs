@@ -1,12 +1,10 @@
 use super::graph::{Declaration, Graph};
-use crate::builds::git;
-use rusqlite::{
-    Connection, Error, OpenFlags, OptionalExtension, Result, TransactionBehavior, params,
-};
+use crate::{builds::git, db};
+use rusqlite::{Connection, Error, OptionalExtension, Result, TransactionBehavior, params};
 use sakti_protocol::AgentSelection;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -20,12 +18,7 @@ impl Store {
     {
         let data = self.0.clone();
         tokio::task::spawn_blocking(move || {
-            let mut db = Connection::open_with_flags(
-                data.join("host.sqlite3"),
-                OpenFlags::SQLITE_OPEN_READ_WRITE,
-            )?;
-            db.busy_timeout(Duration::from_secs(2))?;
-            db.pragma_update(None, "foreign_keys", true)?;
+            let mut db = db::open(data.join("host.sqlite3"), db::Policy::Worker)?;
             f(&mut db)
         })
         .await

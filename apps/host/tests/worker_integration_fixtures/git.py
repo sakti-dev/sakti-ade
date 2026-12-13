@@ -49,11 +49,11 @@ def seed(root, mode):
     (mission / "workers").mkdir()
     db = sqlite3.connect(data / "host.sqlite3")
     db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-    for p in ["missions/schema.sql", "../../../contracts/delivery-gate.sql",
-              "missions/specify/schema.sql", "missions/build/schema.sql",
-              "missions/work_slices/schema.sql", "missions/diffs/schema.sql",
-              "missions/lifecycle/schema.sql", "missions/integration/schema.sql"]:
-        db.executescript((HOST / "src" / p).read_text())
+    for p in ["004-missions.sql", "005-delivery-gate.sql",
+              "006-specify.sql", "007-build.sql",
+              "008-work-slices.sql", "009-diffs.sql",
+              "010a-lifecycle.sql", "010c-integration.sql"]:
+        db.executescript((HOST / "sql/migrations" / p).read_text())
     db.execute("INSERT INTO mission_proposals VALUES(1,'p','o',1)")
     db.execute("INSERT INTO mission_revisions VALUES('p',1,'{}','{}')")
     selection = {"configuration": {"agent_id": "fixture", "model": "frozen",

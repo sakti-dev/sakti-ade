@@ -1,15 +1,12 @@
 use super::{Fault, ResultOf, STORE, context};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use crate::db;
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use sakti_protocol::*;
 use serde::de::DeserializeOwned;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 pub(super) fn connect(root: &Path) -> ResultOf<Connection> {
-    let c =
-        Connection::open_with_flags(root.join("host.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    c.busy_timeout(Duration::from_secs(3))?;
-    c.pragma_update(None, "foreign_keys", true)?;
-    Ok(c)
+    db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(Into::into)
 }
 
 pub(super) fn recover(c: &mut Connection) -> ResultOf<()> {

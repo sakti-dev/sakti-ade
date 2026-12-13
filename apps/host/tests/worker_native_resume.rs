@@ -36,6 +36,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use builds::db;
 use harnesses::catalog_view;
 use mission_diff_fixtures::{BUILD, MISSION, git};
 use rusqlite::{Connection, params};
@@ -47,7 +48,7 @@ use worker_execution::{Service, WorkerEvent, WorkerPort, WorkerRun, restricted};
 use worker_execution_fixtures::{Case, id, start, stop, wait};
 use worker_native_resume_fixtures::{open, provision_vibe};
 
-const NATIVE: &str = include_str!("../src/worker_execution/worker_native_resume_v15.sql");
+const NATIVE: &str = include_str!("../sql/migrations/015-native-resume.sql");
 
 async fn page(f: &Case) -> Value {
     async fn get<S: ServiceExt<Request<Body>>>(
@@ -79,9 +80,9 @@ async fn seed(agent: &str, mode: &str, native: bool) -> (Case, String) {
     let c = f.db();
     for ddl in [
         worker_execution::restricted::SCHEMA,
-        include_str!("../src/worker_execution/worker_selection_v12.sql"),
+        include_str!("../sql/migrations/012-selection.sql"),
         worker_chat::SCHEMA,
-        include_str!("../src/workers/recovery/worker_recovery_v14.sql"),
+        include_str!("../sql/migrations/014-recovery.sql"),
         "PRAGMA user_version=14;",
     ] {
         c.execute_batch(ddl).unwrap();

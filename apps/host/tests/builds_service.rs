@@ -70,9 +70,9 @@ impl Fixture {
         let mid = mission.mission_id.clone();
         let db = Connection::open(data.join("host.sqlite3")).unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY NOT NULL);").unwrap();
-        db.execute_batch(include_str!("../../../contracts/delivery-gate.sql"))
+        db.execute_batch(include_str!("../sql/migrations/005-delivery-gate.sql"))
             .unwrap();
-        db.execute_batch(include_str!("../src/missions/build/schema.sql"))
+        db.execute_batch(include_str!("../sql/migrations/007-build.sql"))
             .unwrap();
         db.execute("INSERT INTO mission_approvals VALUES(?)", [&mid])
             .unwrap();

@@ -162,10 +162,10 @@ async fn upgrade_and_locking_populated_v8_adds_diff_tables() {
         let mut db = rusqlite::Connection::open(case.database()).unwrap();
         let tx = db.transaction().unwrap();
         for sql in [
-            include_str!("../../../contracts/delivery-gate.sql"),
-            include_str!("../src/missions/specify/schema.sql"),
-            include_str!("../src/missions/build/schema.sql"),
-            include_str!("../src/missions/work_slices/schema.sql"),
+            include_str!("../sql/migrations/005-delivery-gate.sql"),
+            include_str!("../sql/migrations/006-specify.sql"),
+            include_str!("../sql/migrations/007-build.sql"),
+            include_str!("../sql/migrations/008-work-slices.sql"),
         ] {
             tx.execute_batch(sql).unwrap();
         }

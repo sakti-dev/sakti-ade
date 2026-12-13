@@ -22,6 +22,7 @@ mod work_slices;
 mod worker_execution;
 #[path = "../src/worker_runtime_contract.rs"]
 mod worker_runtime_contract;
+use builds::db;
 use harnesses::catalog_view;
 use sakti_protocol::{AgentAvailability, AgentConfiguration, AgentSelection};
 use sakti_runtime_contract::{

@@ -1,4 +1,10 @@
 //! Isolated router + SQLite + actual RunPort boundary; no provider credentials or sibling modules.
+#[allow(
+    dead_code,
+    reason = "Standalone service uses one Host connection policy"
+)]
+#[path = "../src/db/shared.rs"]
+mod db;
 #[path = "../src/missions/specify/mod.rs"]
 mod specify;
 use reqwest::{Client, Method};
@@ -154,9 +160,9 @@ impl Fixture {
         .unwrap();
         conn.execute("INSERT INTO mission_approvals VALUES(?)", [&m.mission_id])
             .unwrap();
-        conn.execute_batch(include_str!("../../../contracts/delivery-gate.sql"))
+        conn.execute_batch(include_str!("../sql/migrations/005-delivery-gate.sql"))
             .unwrap();
-        conn.execute_batch(include_str!("../src/missions/specify/schema.sql"))
+        conn.execute_batch(include_str!("../sql/migrations/006-specify.sql"))
             .unwrap();
         let id = m.mission_id.clone();
         let m = Arc::new(Mutex::new(m));

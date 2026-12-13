@@ -28,6 +28,7 @@ mod worker_execution_fixtures;
 #[path = "../src/worker_runtime_contract.rs"]
 mod worker_runtime_contract;
 
+use builds::db;
 use harnesses::catalog_view;
 use lifecycle_contract::{AttemptKey, BuildKey, PermissionMode};
 use mission_diff_fixtures::{BUILD, MISSION, PROJECT, git};

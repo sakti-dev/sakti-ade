@@ -8,7 +8,7 @@ use sakti_protocol::{
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use crate::projects::Registration;
+use crate::{db, projects::Registration};
 
 const COLUMNS: &str = "request_id, status, user_text, assistant_text, error_code, error_project_id,
     (SELECT exploration_id FROM explorations WHERE request_id=plan_turns.request_id)";
@@ -28,10 +28,9 @@ pub(super) enum Acceptance {
 
 impl Store {
     pub(super) fn initialize(path: PathBuf) -> rusqlite::Result<Self> {
-        let mut connection = Connection::open(&path)?;
-        connection.pragma_update(None, "foreign_keys", true)?;
+        let mut connection = db::open(&path, db::Policy::PlanStartup)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        super::schema::migrate(&tx)?;
+        db::plan::migrate(&tx)?;
         tx.execute(
             "UPDATE explorations SET status='interrupted', error_code='host_interrupted'
              WHERE status='running'",
@@ -372,10 +371,7 @@ fn canonical_scope(ids: &[String]) -> Option<Vec<String>> {
 }
 
 fn open_existing(path: &Path) -> rusqlite::Result<Connection> {
-    let connection =
-        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    connection.pragma_update(None, "foreign_keys", true)?;
-    Ok(connection)
+    db::open(path, db::Policy::PlanOrAgents)
 }
 
 fn updated(rows: usize) -> rusqlite::Result<()> {

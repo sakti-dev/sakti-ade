@@ -51,10 +51,8 @@ pub fn keys() -> (BuildKey, AttemptKey) {
 pub fn fixture() -> Fixture {
     let mut f = Fixture::new();
     let db = &f.db;
-    db.execute_batch(include_str!(
-        "../../src/worker_execution/worker_selection_v12.sql"
-    ))
-    .unwrap();
+    db.execute_batch(include_str!("../../sql/migrations/012-selection.sql"))
+        .unwrap();
     db.execute_batch("PRAGMA user_version=12;").unwrap();
     graph(db, M, B);
     graph(db, N, OTHER);

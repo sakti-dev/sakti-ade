@@ -25,6 +25,7 @@ mod worker_execution_fixtures;
 #[path = "../src/worker_runtime_contract.rs"]
 mod worker_runtime_contract;
 
+use builds::db;
 use dispatch::{Backend, CapabilityProbe, managed_port_with_backends, router};
 use harnesses::catalog_view;
 use lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration};

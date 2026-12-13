@@ -1,7 +1,7 @@
 //! SQLite is the only dispatch authority. No transaction spans Git or Leader I/O.
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -10,17 +10,16 @@ use super::{
     Acceptance, Authority, Conflict, DB, Error, Job, Member, Res, ReviewInput, ReviewVerdict,
     STALE, Service, id,
 };
+#[cfg(test)]
+use crate::builds::db;
+#[cfg(not(test))]
+use crate::db;
 use crate::{builds::git, lifecycle_contract::BuildKey};
 
-pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/010e-merge.sql");
 
 fn connect(root: &Path) -> Res<Connection> {
-    let db =
-        Connection::open_with_flags(root.join("host.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.busy_timeout(Duration::from_secs(3))?;
-    db.pragma_update(None, "foreign_keys", true)?;
-    db.pragma_update(None, "synchronous", "FULL")?;
-    Ok(db)
+    db::open(root.join("host.sqlite3"), db::Policy::Merge).map_err(Into::into)
 }
 
 pub(super) fn park(root: &Path) -> Res<()> {

@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::params;
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentSelection, LeaderAttempt, LeaderAttemptStatus,
     Mission, PlanTurn, PlanTurnErrorCode, PlanTurnStatus, ProposalInput,
@@ -18,17 +18,17 @@ use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure, RunPurpose
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
-    agents,
+    agents, db,
     harnesses::Harnesses,
     missions::{
         approval::{self, Missions, Ports},
         build as builds, integration as worker_integration,
-        lifecycle::{self, Lifecycle},
+        lifecycle::Lifecycle,
         merge as mission_merge, specify, verify as mission_verify, work_slices,
     },
     plan::Plan,
     projects, worker_execution,
-    workers::{chat as worker_chat, recovery as worker_recovery},
+    workers::recovery as worker_recovery,
 };
 
 pub(crate) struct Services {
@@ -56,7 +56,7 @@ impl Services {
     ) -> Result<Self, String> {
         let data = root.clone();
         let agents = tokio::task::spawn_blocking(move || {
-            migrate(&data)?;
+            db::migrate_services(&data)?;
             agents::open(&data)
         })
         .await
@@ -323,98 +323,6 @@ fn build_ports(root: PathBuf, specify: specify::Specify, missions: Missions) -> 
     }
 }
 
-fn migrate(root: &Path) -> Result<(), String> {
-    let apply = || -> rusqlite::Result<()> {
-        let mut db = Connection::open(root.join("host.sqlite3"))?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.pragma_update(None, "foreign_keys", true)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(2..=15).contains(&version) {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        if version < 3 {
-            tx.execute_batch(include_str!("agents/schema.sql"))?;
-            tx.pragma_update(None, "user_version", 3)?;
-        }
-        if version < 4 {
-            tx.execute_batch(include_str!("missions/schema.sql"))?;
-            tx.pragma_update(None, "user_version", 4)?;
-        }
-        for (next, sql) in [
-            (5, include_str!("../../../contracts/delivery-gate.sql")),
-            (6, include_str!("missions/specify/schema.sql")),
-            (7, include_str!("missions/build/schema.sql")),
-            (8, include_str!("missions/work_slices/schema.sql")),
-            (9, include_str!("missions/diffs/schema.sql")),
-        ] {
-            if version < next {
-                tx.execute_batch(sql)?;
-                tx.pragma_update(None, "user_version", next)?;
-            }
-        }
-        if version < 10 {
-            for sql in [
-                include_str!("missions/lifecycle/schema.sql"),
-                worker_execution::SCHEMA,
-                worker_integration::SCHEMA,
-                mission_verify::SCHEMA,
-                mission_merge::SCHEMA,
-                lifecycle::SCHEMA,
-            ] {
-                tx.execute_batch(sql)?;
-            }
-            tx.pragma_update(None, "user_version", 10)?;
-        }
-        if version < 11 {
-            tx.execute_batch(worker_execution::restricted::SCHEMA)?;
-            tx.pragma_update(None, "user_version", 11)?;
-        }
-        if version < 12 {
-            tx.execute_batch(include_str!("worker_execution/worker_selection_v12.sql"))?;
-            tx.pragma_update(None, "user_version", 12)?;
-        }
-        if version < 13 {
-            tx.execute_batch(worker_chat::SCHEMA)?;
-            tx.pragma_update(None, "user_version", 13)?;
-        }
-        if version < 14 {
-            tx.execute_batch(worker_recovery::SCHEMA)?;
-            tx.pragma_update(None, "user_version", 14)?;
-        }
-        if version < 15 {
-            tx.execute_batch(include_str!(
-                "worker_execution/worker_native_resume_v15.sql"
-            ))?;
-            tx.pragma_update(None, "user_version", 15)?;
-        }
-        lifecycle::park(&tx)?;
-        // A committed Leader intent may have reached ACP. Never replay it on startup.
-        tx.execute(
-            "UPDATE slice_generations SET state='interrupted',error_code='host_interrupted'
-             WHERE state='planning'",
-            [],
-        )?;
-        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='mission_preparations' AND type='table')", [], |r| r.get(0))?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS mission_preparations (
-            request_id TEXT PRIMARY KEY REFERENCES plan_turns(request_id),
-            state TEXT NOT NULL CHECK(state IN ('skipped','running','done','failed'))
-        );",
-        )?;
-        if !exists {
-            // Installing the feature does not replay every historical chat through the model.
-            tx.execute("INSERT INTO mission_preparations SELECT request_id,'skipped' FROM plan_turns WHERE status='completed'", [])?;
-        }
-        tx.execute(
-            "UPDATE mission_preparations SET state='failed' WHERE state='running'",
-            [],
-        )?;
-        tx.commit()
-    };
-    apply().map_err(|_| "Could not migrate Plan services".to_owned())
-}
-
 fn ports(
     root: PathBuf,
     plan: Plan,
@@ -499,7 +407,8 @@ async fn default_selection(
 
 async fn project_location(root: PathBuf, id: String) -> Result<PathBuf, String> {
     tokio::task::spawn_blocking(move || {
-        let db = Connection::open(root.join("host.sqlite3")).map_err(|_| "store_unavailable")?;
+        let db = db::open(root.join("host.sqlite3"), db::Policy::ProjectLookup)
+            .map_err(|_| "store_unavailable")?;
         let row = db
             .query_row(
                 "SELECT root_path,common_dir FROM projects WHERE project_id=?1",
@@ -671,10 +580,13 @@ async fn prepare_completed(
                     let data = root.clone();
                     let id = turn.request_id.clone();
                     let claimed = tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
-                    let db = Connection::open(data.join("host.sqlite3"))?;
-                    db.busy_timeout(std::time::Duration::from_secs(5))?;
-                    Ok(db.execute("INSERT OR IGNORE INTO mission_preparations(request_id,state) VALUES (?1,'running')", [id])? == 1)
-                }).await;
+                        let db = db::open(data.join("host.sqlite3"), db::Policy::Preparation)?;
+                        Ok(db.execute(
+                            "INSERT OR IGNORE INTO mission_preparations(request_id,state) VALUES (?1,'running')",
+                            [id],
+                        )? == 1)
+                    })
+                    .await;
                     if !matches!(claimed, Ok(Ok(true))) {
                         continue;
                     }
@@ -686,8 +598,7 @@ async fn prepare_completed(
                     let state = if result.is_ok() { "done" } else { "failed" };
                     let data = root.clone();
                     let saved = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-                        let db = Connection::open(data.join("host.sqlite3"))?;
-                        db.busy_timeout(std::time::Duration::from_secs(5))?;
+                        let db = db::open(data.join("host.sqlite3"), db::Policy::Preparation)?;
                         db.execute(
                             "UPDATE mission_preparations SET state=?2 WHERE request_id=?1",
                             params![id, state],

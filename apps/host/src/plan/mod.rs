@@ -1,5 +1,4 @@
 mod explore;
-mod schema;
 mod store;
 mod vibe;
 

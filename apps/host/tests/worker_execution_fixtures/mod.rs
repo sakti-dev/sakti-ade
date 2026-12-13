@@ -62,9 +62,9 @@ impl Case {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .unwrap();
         for schema in [
-            include_str!("../../src/plan/schema-v1.sql"),
-            include_str!("../../src/missions/specify/schema.sql"),
-            include_str!("../../src/missions/work_slices/schema.sql"),
+            include_str!("../../sql/migrations/001b-plan.sql"),
+            include_str!("../../sql/migrations/006-specify.sql"),
+            include_str!("../../sql/migrations/008-work-slices.sql"),
         ] {
             db.execute_batch(schema).unwrap();
         }
@@ -271,7 +271,7 @@ impl Case {
     pub fn service(&self, port: WorkerPort) -> Service {
         let db = self.db();
         if !crate::work_slices::store::installed(&db).unwrap() {
-            db.execute_batch(include_str!("../../src/missions/lifecycle/schema.sql"))
+            db.execute_batch(include_str!("../../sql/migrations/010a-lifecycle.sql"))
                 .unwrap();
             db.execute_batch(worker_execution::SCHEMA).unwrap();
         }

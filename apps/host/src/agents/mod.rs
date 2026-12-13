@@ -5,12 +5,13 @@ mod http;
 mod store;
 mod validation;
 
+use crate::db;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use sakti_protocol::{AgentCatalog, AgentPreferences, AgentSelection};
 
 pub(crate) use http::router;
@@ -68,9 +69,7 @@ type Outcome<T> = Result<T, Fault>;
 
 fn connect(path: &Path) -> Outcome<Connection> {
     // Never create an empty Host database as a side effect of service startup.
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.pragma_update(None, "foreign_keys", true)?;
-    Ok(db)
+    db::open(path, db::Policy::PlanOrAgents).map_err(Into::into)
 }
 
 pub(crate) fn open(data_dir: &Path) -> Result<Agents, String> {

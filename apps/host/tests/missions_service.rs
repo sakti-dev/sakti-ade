@@ -1,4 +1,10 @@
 //! Standalone service contract, before the integrator adds this module to main.
+#[allow(
+    dead_code,
+    reason = "Standalone service uses one Host connection policy"
+)]
+#[path = "../src/db/shared.rs"]
+mod db;
 #[path = "../src/missions/approval/mod.rs"]
 mod missions;
 use missions::{Missions, Ports};
@@ -78,13 +84,13 @@ impl Fixture {
             CREATE TABLE plan_turn_projects(request_id TEXT, project_id TEXT, name TEXT, commit_id TEXT,PRIMARY KEY(request_id,project_id));
             CREATE TABLE explorations(exploration_id TEXT PRIMARY KEY,request_id TEXT NOT NULL UNIQUE); PRAGMA user_version=2;").unwrap();
         connection
-            .execute_batch(include_str!("../src/missions/schema.sql"))
+            .execute_batch(include_str!("../sql/migrations/004-missions.sql"))
             .unwrap();
         connection
-            .execute_batch(include_str!("../../../contracts/delivery-gate.sql"))
+            .execute_batch(include_str!("../sql/migrations/005-delivery-gate.sql"))
             .unwrap();
         connection
-            .execute_batch(include_str!("../src/missions/specify/schema.sql"))
+            .execute_batch(include_str!("../sql/migrations/006-specify.sql"))
             .unwrap();
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))

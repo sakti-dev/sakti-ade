@@ -22,7 +22,7 @@ in worktrees, Verify, merge, remote Runner, or Android belongs in this batch.
 | Specify | apps/host/src/missions/specify/**; apps/host/tests/specify_service.rs; apps/client/src/specify/**; apps/client/Specify.test.tsx |
 | Worktrees | apps/host/src/missions/build/**; apps/host/tests/builds_service.rs; apps/client/src/builds/**; apps/client/Builds.test.tsx |
 | Adapters | apps/host/src/harnesses/**; apps/host/src/agents/discovery.rs; apps/host/src/agents/validation.rs; apps/host/tests/harnesses_service.rs; apps/host/tests/agents_service.rs; apps/client/src/agents/**; apps/client/Agents.test.tsx |
-| Integrator | apps/host/src/missions/approval/** and its tests; apps/host/src/missions.rs and apps/host/src/missions/schema.sql; plan/**; services.rs/main.rs/http.rs; App.tsx, MissionScreen.tsx and other existing mission Client files; nsh.json; root manifests/locks/flake; shared contracts/fixtures/docs |
+| Integrator | apps/host/src/missions/approval/** and its tests; apps/host/src/missions.rs and apps/host/sql/migrations/004-missions.sql; plan/**; services.rs/main.rs/http.rs; App.tsx, MissionScreen.tsx and other existing mission Client files; nsh.json; root manifests/locks/flake; shared contracts/fixtures/docs |
 
 Every task consumes the shared Rust types, TS declarations, fixtures and runtime
 port read-only. Each service is testable with injected callbacks from this
@@ -38,7 +38,7 @@ only when the real services are joined, not to begin implementation against fixt
 - `contracts/{agent-selection,specify,build,installation}.ts`: shared Client structural types.
 - `crates/runtime-contract/src/lib.rs`: actual non-wire async RunPort, events and
   cancellation/dispatch errors. This crate deliberately has no provider code.
-- `contracts/delivery-gate.sql`: shared transactional authority between Specify
+- `apps/host/sql/migrations/005-delivery-gate.sql`: shared transactional authority between Specify
   approval and Build authorization. It is not a worker-private schema.
 - `tests/fixtures/protocol/{specify,build,adapters}/`: common response/input cases.
 - `contracts/agents/registry-baseline.json`: snapshot of the four requested ACP
@@ -145,9 +145,9 @@ revision accessible. Show an explicit stale/conflict state in the editor.
 
 ## Shared delivery gate and race rules
 
-Apply `contracts/delivery-gate.sql` at schema4->5. Specify schema is5->6; Builds
-schema is6->7. Worker SQL lives at apps/host/src/missions/specify/schema.sql and
-apps/host/src/missions/build/schema.sql. Only the integrator changes user_version, under the existing Host
+Apply `apps/host/sql/migrations/005-delivery-gate.sql` at schema4->5. Specify schema is5->6; Builds
+schema is6->7. Worker SQL lives at apps/host/sql/migrations/006-specify.sql and
+apps/host/sql/migrations/007-build.sql. Only the integrator changes user_version, under the existing Host
 process lock. Both services require schemas already applied; their test databases
 apply the shared gate plus owned schema and a minimal Mission fixture.
 

@@ -1,4 +1,10 @@
 //! Run the same router as production without assembling unrelated Host services.
+#[allow(
+    dead_code,
+    reason = "Standalone service uses one Host connection policy"
+)]
+#[path = "../src/db/shared.rs"]
+mod db;
 mod mission_diff_fixtures;
 #[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;

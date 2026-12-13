@@ -4,14 +4,15 @@ use super::{
 };
 use crate::{
     builds::git,
+    db,
     lifecycle_contract::{SliceDeclaration, resolve_worker},
     work_slices::store::{self as slices, Lookup},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sakti_protocol::{
     AgentSelection, ProposalProject, SpecificationContent, SpecificationRevision,
 };
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 async fn transaction<T: Send + 'static>(
     root: PathBuf,
@@ -23,20 +24,12 @@ async fn transaction<T: Send + 'static>(
         if !file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             return Err(Error::Store);
         }
-        let (flags, behavior) = if write {
-            (
-                OpenFlags::SQLITE_OPEN_READ_WRITE,
-                TransactionBehavior::Immediate,
-            )
+        let (policy, behavior) = if write {
+            (db::Policy::Worker, TransactionBehavior::Immediate)
         } else {
-            (
-                OpenFlags::SQLITE_OPEN_READ_ONLY,
-                TransactionBehavior::Deferred,
-            )
+            (db::Policy::ChatRead, TransactionBehavior::Deferred)
         };
-        let mut db = Connection::open_with_flags(file, flags)?;
-        db.busy_timeout(Duration::from_secs(2))?;
-        db.pragma_update(None, "foreign_keys", true)?;
+        let mut db = db::open(file, policy)?;
         let tx = db.transaction_with_behavior(behavior)?;
         let value = work(&tx)?;
         tx.commit()?;

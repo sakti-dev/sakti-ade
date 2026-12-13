@@ -1,11 +1,12 @@
 use super::{Code, Res, STORE, conflict};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use crate::db;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sakti_protocol::{
     AgentSelection, ApprovalResult, ApproveMissionProposal, Exploration, LeaderAttempt, Mission,
     MissionPhase, MissionProposal, ProposalConflictCode, ProposalStatus,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 use uuid::Uuid;
 
 pub(super) fn uuid() -> String {
@@ -13,10 +14,7 @@ pub(super) fn uuid() -> String {
 }
 
 pub(super) fn connect(path: &Path) -> Res<Connection> {
-    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    c.busy_timeout(Duration::from_secs(5))?;
-    c.pragma_update(None, "foreign_keys", true)?;
-    Ok(c)
+    db::open(path, db::Policy::ApprovalOrLifecycle).map_err(Into::into)
 }
 
 fn json<T: Serialize + ?Sized>(v: &T) -> Res<String> {

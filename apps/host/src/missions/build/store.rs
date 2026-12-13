@@ -1,17 +1,17 @@
 use super::{Builds, DB, Error, Res};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+#[cfg(test)]
+use crate::builds::db;
+#[cfg(not(test))]
+use crate::db;
+use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::{
     BuildPreparation, BuildPreparationError as E, BuildWorktree, WorktreePreparationStatus as S,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 pub(super) fn connect(data: &Path) -> Res<Connection> {
-    let c =
-        Connection::open_with_flags(data.join("host.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    c.busy_timeout(Duration::from_secs(3))?;
-    c.pragma_update(None, "foreign_keys", true)?;
-    Ok(c)
+    db::open(data.join("host.sqlite3"), db::Policy::Delivery).map_err(Into::into)
 }
 impl Builds {
     pub(super) async fn db<T, F>(&self, f: F) -> Res<T>

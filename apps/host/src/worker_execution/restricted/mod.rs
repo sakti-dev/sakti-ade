@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::{mpsc, watch};
 
-pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/011-permissions.sql");
 
 pub(crate) type RestrictedPiPort = Arc<
     dyn Fn(

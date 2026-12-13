@@ -1,13 +1,17 @@
 //! SQLite authority. Evidence is produced between read and write snapshots.
 //! Every writer compares the entire observed ledger, not just the last phase.
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::{AgentSelection, ProposalProject, SpecificationOrigin, SpecificationRevision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Action, DB, Fault, Res, STALE, git, id, review, uuid};
+#[cfg(test)]
+use crate::builds::db;
+#[cfg(not(test))]
+use crate::db;
 use crate::{
     builds::git::{branch, oid},
     lifecycle_contract::{
@@ -15,14 +19,10 @@ use crate::{
     },
 };
 
-pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/010d-verify.sql");
 
 pub(super) fn connect(root: &Path) -> Res<Connection> {
-    let c =
-        Connection::open_with_flags(root.join("host.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    c.busy_timeout(Duration::from_secs(3))?;
-    c.pragma_update(None, "foreign_keys", true)?;
-    Ok(c)
+    db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(Into::into)
 }
 
 #[derive(Clone, PartialEq, Eq)]

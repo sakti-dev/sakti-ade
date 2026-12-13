@@ -1,4 +1,5 @@
 use super::store::{self, ReadError};
+use crate::db;
 use axum::{
     Json, Router,
     extract::{Path, RawQuery, State, rejection::PathRejection},
@@ -6,10 +7,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::json;
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 pub(crate) fn router(data_root: PathBuf) -> Router {
     Router::new()
@@ -67,8 +67,7 @@ async fn recovery(
         if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
             return Err(ReadError::Store);
         }
-        let mut db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(Duration::from_secs(2))?;
+        let mut db = db::open(file, db::Policy::Observation)?;
         let tx = db.transaction()?;
         let result = store::read(&tx, &mid, &sid, aid)?;
         tx.commit()?;

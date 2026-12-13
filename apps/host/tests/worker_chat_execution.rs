@@ -25,6 +25,7 @@ mod worker_execution_fixtures;
 mod worker_runtime_contract;
 
 mod worker_restricted_fixtures;
+use builds::db;
 use harnesses::catalog_view;
 use mission_diff_fixtures::{MISSION, git};
 use rusqlite::{TransactionBehavior, params};
@@ -35,7 +36,7 @@ use tokio::sync::{mpsc, oneshot};
 use worker_execution::{Service, WorkerEvent, WorkerPort, WorkerRun};
 use worker_execution_fixtures::*;
 
-const CHAT: &str = include_str!("../src/workers/chat/worker_chat_v13.sql");
+const CHAT: &str = include_str!("../sql/migrations/013-chat.sql");
 const WIRE: &str = include_str!("../src/workers/chat/fixtures/message.json");
 
 fn install(f: &Case, port: WorkerPort) -> Service {
@@ -43,10 +44,8 @@ fn install(f: &Case, port: WorkerPort) -> Service {
     let db = f.db();
     db.execute_batch(worker_execution::restricted::SCHEMA)
         .unwrap();
-    db.execute_batch(include_str!(
-        "../src/worker_execution/worker_selection_v12.sql"
-    ))
-    .unwrap();
+    db.execute_batch(include_str!("../sql/migrations/012-selection.sql"))
+        .unwrap();
     db.execute_batch(CHAT).unwrap();
     s
 }
@@ -644,10 +643,8 @@ async fn populated_v12_legacy_run_survives_migration_without_opening_a_chat() {
     let db = f.db();
     db.execute_batch(worker_execution::restricted::SCHEMA)
         .unwrap();
-    db.execute_batch(include_str!(
-        "../src/worker_execution/worker_selection_v12.sql"
-    ))
-    .unwrap();
+    db.execute_batch(include_str!("../sql/migrations/012-selection.sql"))
+        .unwrap();
     let pump = start(&s);
     f.wait(&a, "completed").await;
     stop(pump).await;

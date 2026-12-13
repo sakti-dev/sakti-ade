@@ -28,9 +28,7 @@ pub fn setup(names: &[&str]) -> Case {
 pub fn service(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>) {
     let result = v11(f, case);
     f.db()
-        .execute_batch(include_str!(
-            "../../src/worker_execution/worker_selection_v12.sql"
-        ))
+        .execute_batch(include_str!("../../sql/migrations/012-selection.sql"))
         .unwrap();
     result
 }

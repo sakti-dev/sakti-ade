@@ -31,6 +31,7 @@ mod worker_integration;
 #[path = "../src/worker_runtime_contract.rs"]
 mod worker_runtime_contract;
 
+use builds::db;
 use harnesses::catalog_view;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};

@@ -4,7 +4,7 @@ mod store;
 mod wire;
 
 pub(crate) use http::router;
-pub(crate) const SCHEMA: &str = include_str!("worker_chat_v13.sql");
+pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/013-chat.sql");
 
 enum Error {
     Invalid,

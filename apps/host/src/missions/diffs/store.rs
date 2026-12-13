@@ -1,7 +1,8 @@
 //! No SQLite transaction spans filesystem or Git operations.
-use std::{path::Path, time::Duration};
+use crate::db;
+use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use sakti_mission_diff::DiffError;
 use uuid::Uuid;
 
@@ -14,11 +15,7 @@ impl From<rusqlite::Error> for Error {
 }
 
 pub(super) fn connect(data: &Path) -> Result<Connection> {
-    let db =
-        Connection::open_with_flags(data.join("host.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    db.busy_timeout(Duration::from_secs(3))?;
-    db.pragma_update(None, "foreign_keys", true)?;
-    Ok(db)
+    db::open(data.join("host.sqlite3"), db::Policy::Delivery).map_err(Into::into)
 }
 
 // Compare the exact strings, including the *whole* serialized Location and

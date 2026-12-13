@@ -21,11 +21,12 @@ Paths are relative to `apps/host/src/`.
 | `workers/`, `worker_execution/` | `workers/` owns attempt views, chat persistence, and advisory recovery. `worker_execution/` owns the run and dispatch journal and gates dispatch and native resume; its provider adapters execute the authorized turn, not Mission transitions. |
 | `harnesses/`, `worker_credentials/` | Provider catalog, installation, session transport, and Worker-only settings. `harnesses/process/` supervises owned process scopes independently of Mission decisions. |
 | `projects/git.rs`, Mission `git.rs` modules | Git operations and checks, from Project lookup to Mission worktrees, integration, Verify, and merge. The owning workflow decides when to call them. |
-| `main.rs`, `services.rs` | Start and stop the locked Host, apply existing migrations, assemble ports, enforce the recovery/audit barriers, and mount the routers. |
+| `db/` | Apply the two startup migration phases, embed the ordered SQL in `apps/host/sql/migrations/`, and configure each SQLite handle. Stores retain their runtime queries. |
+| `main.rs`, `services.rs` | Start and stop the locked Host, assemble ports, enforce the recovery/audit barriers, and mount the routers. |
 
 Internal contract suites and their fixtures live with their owners; the existing Cargo test targets load them from `apps/host/tests/`. Tests that launch the real `sakti-host` binary, including `single_project_mission_lifecycle`, remain integration targets.
 
-The layout does not change database versions or the order of migration and recovery. The v4 approval schema stays at `missions/schema.sql` for the shared integration fixture.
+See [Host data](data.md#sqlite-startup) for the migration order, compatibility rules, and historical fixtures.
 
 ## Planned runtime
 

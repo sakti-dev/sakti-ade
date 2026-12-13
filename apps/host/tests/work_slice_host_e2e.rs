@@ -64,9 +64,9 @@ fn case(answer: &str) -> Case {
     )
     .unwrap();
     db.execute_batch(concat!(
-        include_str!("../../../contracts/delivery-gate.sql"),
-        include_str!("../src/missions/specify/schema.sql"),
-        include_str!("../src/missions/build/schema.sql"),
+        include_str!("../sql/migrations/005-delivery-gate.sql"),
+        include_str!("../sql/migrations/006-specify.sql"),
+        include_str!("../sql/migrations/007-build.sql"),
         "PRAGMA user_version=7;"
     ))
     .unwrap();

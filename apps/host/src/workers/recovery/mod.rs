@@ -22,7 +22,7 @@ pub(crate) use store::inspect;
 )]
 pub(crate) use store::{claim, scan};
 
-pub(crate) const SCHEMA: &str = include_str!("worker_recovery_v14.sql");
+pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/014-recovery.sql");
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct FailureEvidence {

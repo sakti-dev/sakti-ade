@@ -464,7 +464,7 @@ stop_host TERM
 data="$scratch/v1-data"
 export SAKTI_HOST_DATA_DIR="$data"
 mkdir "$data"
-v1_schema="$repo/apps/host/src/plan/schema-v1.sql"
+v1_schema="$repo/apps/host/sql/migrations/001b-plan.sql"
 python3 - "$data/host.sqlite3" "$v1_schema" "$wide" "$unavailable" "$plain" "$narrow" "$api_id" "$desktop_id" "$api_v1" <<'PY'
 import pathlib, sqlite3, sys
 path, schema, done, failed, plain, running, api, desktop, pin = sys.argv[1:]

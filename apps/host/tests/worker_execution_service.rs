@@ -24,6 +24,7 @@ mod worker_execution_fixtures;
 #[path = "../src/worker_runtime_contract.rs"]
 mod worker_runtime_contract;
 
+use builds::db;
 use harnesses::catalog_view;
 use mission_diff_fixtures::{BUILD, MISSION, PROJECT, git};
 use rusqlite::params;
@@ -513,7 +514,7 @@ async fn populated_v11_upgrade_is_atomic_and_keeps_old_graph_history() {
         .unwrap()
     };
     let before = snapshot(&db);
-    let sql = include_str!("../src/worker_execution/worker_selection_v12.sql");
+    let sql = include_str!("../sql/migrations/012-selection.sql");
     for rollback in [true, false] {
         let tx = db.transaction().unwrap();
         tx.execute_batch(sql).unwrap();

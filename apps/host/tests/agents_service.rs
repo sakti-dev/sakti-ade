@@ -3,6 +3,12 @@
 mod agents;
 #[path = "../src/harnesses/catalog_view.rs"]
 mod catalog_view;
+#[allow(
+    dead_code,
+    reason = "Standalone service uses one Host connection policy"
+)]
+#[path = "../src/db/shared.rs"]
+mod db;
 
 use std::{
     fs,
@@ -25,7 +31,7 @@ const CATALOG: &str = "/v1/agents";
 const PROFILES: &str = "/v1/agent-profiles";
 const PREFS: &str = "/v1/agent-preferences";
 const PICKS: &str = "/v1/agent-preferences/selections";
-const SCHEMA: &str = include_str!("../src/agents/schema.sql");
+const SCHEMA: &str = include_str!("../sql/migrations/003-agents.sql");
 const EMPTY: &str = include_str!("../../../tests/fixtures/protocol/agent/preferences.json");
 const CREATE: &str = include_str!("../../../tests/fixtures/protocol/agent/create-profile.json");
 const PICK: &str = include_str!("../../../tests/fixtures/protocol/agent/explicit-selection.json");

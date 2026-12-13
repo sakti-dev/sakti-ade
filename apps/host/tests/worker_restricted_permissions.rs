@@ -26,6 +26,7 @@ mod worker_runtime_contract;
 
 mod worker_restricted_fixtures;
 
+use builds::db;
 use harnesses::catalog_view;
 use mission_diff_fixtures::MISSION;
 use serde_json::json;
@@ -446,10 +447,8 @@ async fn v11_default_action_keeps_its_exact_decision_and_cannot_replay_after_upg
     assert_eq!(seen.try_recv().unwrap(), "deny");
     let mut db = f.db();
     let tx = db.transaction().unwrap();
-    tx.execute_batch(include_str!(
-        "../src/worker_execution/worker_selection_v12.sql"
-    ))
-    .unwrap();
+    tx.execute_batch(include_str!("../sql/migrations/012-selection.sql"))
+        .unwrap();
     tx.commit().unwrap();
     let reopened = f.service(Arc::new(|_, _, _| panic!("prior decision replayed")));
     let after = f.http(&reopened).await;

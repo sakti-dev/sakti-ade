@@ -13,13 +13,14 @@ mod store;
 
 use crate::{
     builds::git,
+    db,
     lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration},
     work_slices::store as slices,
     worker_runtime_contract::PermissionProof,
 };
 pub(crate) use http::router;
 pub(crate) use runtime::managed_port;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use sakti_protocol::{AgentSelection, SpecificationRevision};
 use sakti_runtime_contract::RunFailure;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
@@ -28,7 +29,7 @@ use tokio::{
     task::JoinSet,
 };
 
-pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+pub(crate) const SCHEMA: &str = include_str!("../../sql/migrations/010b-workers.sql");
 
 #[derive(Clone)]
 pub(crate) struct WorkerRun {
@@ -123,12 +124,7 @@ pub(crate) fn open(root: PathBuf, port: WorkerPort) -> Result<Service, String> {
         return Err("invalid_configuration".into());
     }
     let recover = || -> rusqlite::Result<()> {
-        let mut c = Connection::open_with_flags(
-            root.join("host.sqlite3"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
-        c.busy_timeout(Duration::from_secs(2))?;
-        c.pragma_update(None, "foreign_keys", true)?;
+        let mut c = db::open(root.join("host.sqlite3"), db::Policy::Worker)?;
         // Read any live proof outside the transaction. The Host lock and
         // startup order exclude launches until this recovery has completed.
         let evidence = store::scope_evidence(&c, &root)?;

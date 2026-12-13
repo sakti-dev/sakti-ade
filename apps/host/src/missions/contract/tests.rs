@@ -40,7 +40,7 @@ fn schema_links_immutable_attempt_and_integration_evidence() {
          CREATE TABLE build_members(build_id TEXT, project_id TEXT, PRIMARY KEY(build_id,project_id));",
     )
     .unwrap();
-    db.execute_batch(include_str!("../lifecycle/schema.sql"))
+    db.execute_batch(include_str!("../../../sql/migrations/010a-lifecycle.sql"))
         .unwrap();
     db.execute(
         "INSERT INTO build_authorizations VALUES(?1)",

@@ -28,6 +28,7 @@ mod worker_execution_fixtures;
 #[path = "../src/worker_runtime_contract.rs"]
 mod worker_runtime_contract;
 
+use builds::db;
 use harnesses::{Peer, catalog_view};
 use sakti_runtime_contract::{DispatchState as D, RunErrorCode as E};
 use worker_runtime_contract::Enforcement;

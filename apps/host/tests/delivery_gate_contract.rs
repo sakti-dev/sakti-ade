@@ -9,7 +9,7 @@ fn outdated_approval_cannot_authorize_build_and_authorized_build_blocks_edits() 
         INSERT INTO mission_approvals VALUES('mission');",
     )
     .unwrap();
-    db.execute_batch(include_str!("../../../contracts/delivery-gate.sql"))
+    db.execute_batch(include_str!("../sql/migrations/005-delivery-gate.sql"))
         .unwrap();
     db.execute("INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision) VALUES(?1,1,1)", ["mission"]).unwrap();
     // A later draft preserves approval of revision 1, making it insufficient.

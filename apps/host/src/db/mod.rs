@@ -1,0 +1,110 @@
+//! The Host's two startup transactions are intentionally separate. The locked
+//! Plan store migrates and recovers first. Only after preflight does Services
+//! apply the remaining versions and park work, before opening any dispatchers.
+
+use std::path::Path;
+
+use rusqlite::{Transaction, TransactionBehavior};
+
+use crate::{
+    missions::{integration, lifecycle, merge, verify},
+    worker_execution,
+    workers::{chat, recovery},
+};
+
+// The standalone Verify and Merge crates mount Build, not the Host root.
+// In test builds this is the same source mounted by that shared dependency.
+#[cfg(not(test))]
+mod shared;
+#[cfg(test)]
+use crate::builds::db as shared;
+pub(crate) use shared::{Policy, open, plan};
+
+/// Within a version, preserve the individual execute_batch calls. A failure
+/// at any step rolls back every step (including earlier version writes).
+const STEPS: &[(u32, &[&str])] = &[
+    (3, &[include_str!("../../sql/migrations/003-agents.sql")]),
+    (4, &[include_str!("../../sql/migrations/004-missions.sql")]),
+    (
+        5,
+        &[include_str!("../../sql/migrations/005-delivery-gate.sql")],
+    ),
+    (6, &[include_str!("../../sql/migrations/006-specify.sql")]),
+    (7, &[include_str!("../../sql/migrations/007-build.sql")]),
+    (
+        8,
+        &[include_str!("../../sql/migrations/008-work-slices.sql")],
+    ),
+    (9, &[include_str!("../../sql/migrations/009-diffs.sql")]),
+    (
+        10,
+        &[
+            include_str!("../../sql/migrations/010a-lifecycle.sql"),
+            worker_execution::SCHEMA,
+            integration::SCHEMA,
+            verify::SCHEMA,
+            merge::SCHEMA,
+            lifecycle::SCHEMA,
+        ],
+    ),
+    (11, &[worker_execution::restricted::SCHEMA]),
+    (
+        12,
+        &[include_str!("../../sql/migrations/012-selection.sql")],
+    ),
+    (13, &[chat::SCHEMA]),
+    (14, &[recovery::SCHEMA]),
+    (
+        15,
+        &[include_str!("../../sql/migrations/015-native-resume.sql")],
+    ),
+];
+
+pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
+    let apply = || -> rusqlite::Result<()> {
+        let mut db = open(root.join("host.sqlite3"), Policy::ServiceStartup)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if !(2..=shared::CURRENT_VERSION).contains(&version) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        for &(next, parts) in STEPS {
+            if version < next {
+                for &sql in parts {
+                    tx.execute_batch(sql)?;
+                }
+                tx.pragma_update(None, "user_version", next)?;
+            }
+        }
+        lifecycle::park(&tx)?;
+        recover_preparations(&tx)?;
+        tx.commit()
+    };
+    apply().map_err(|_| "Could not migrate Plan services".to_owned())
+}
+
+fn recover_preparations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    // A committed Leader intent may have reached ACP. Never replay it on startup.
+    tx.execute(
+        "UPDATE slice_generations SET state='interrupted',error_code='host_interrupted'
+         WHERE state='planning'",
+        [],
+    )?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='mission_preparations' AND type='table')",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute_batch(include_str!(
+        "../../sql/migrations/startup-preparations.sql"
+    ))?;
+    if !exists {
+        // Installing this feature must not replay every historical chat through the model.
+        tx.execute(include_str!("../../sql/migrations/startup-skip.sql"), [])?;
+    }
+    tx.execute(
+        "UPDATE mission_preparations SET state='failed' WHERE state='running'",
+        [],
+    )?;
+    Ok(())
+}

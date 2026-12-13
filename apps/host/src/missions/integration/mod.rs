@@ -5,8 +5,9 @@ mod http;
 mod leader;
 mod store;
 
+use crate::db;
 use crate::lifecycle_contract::RequestId;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use sakti_runtime_contract::RunFailure;
 use std::{
     future::Future,
@@ -25,7 +26,7 @@ pub(crate) use leader::{Notice, production};
 type Delivery = Pin<Box<dyn Future<Output = Result<(), RunFailure>> + Send>>;
 pub(crate) type LeaderPort = Arc<dyn Fn(Notice, Stop) -> Delivery + Send + Sync>;
 
-pub(crate) const SCHEMA: &str = include_str!("schema.sql");
+pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/010c-integration.sql");
 
 #[derive(Debug)]
 enum Error {
@@ -67,11 +68,7 @@ pub(crate) struct Service {
 }
 
 fn connect(root: &Path) -> Res<Connection> {
-    let c =
-        Connection::open_with_flags(root.join("host.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    c.busy_timeout(Duration::from_secs(3))?;
-    c.pragma_update(None, "foreign_keys", true)?;
-    Ok(c)
+    db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(Into::into)
 }
 
 /// Once per locked Host, after marking interrupted Missions resume_required.

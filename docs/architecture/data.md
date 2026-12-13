@@ -10,6 +10,17 @@ The Host takes an exclusive process lock before opening and recovering the datab
 
 Each accepted turn and assistant chunk is committed before it is returned or observed. One running row is allowed; duplicate requests are resolved before testing for overlap. SQLite operations run off the async workers, and no transaction spans an ACP request. The complete transcript persists, including failed/interrupted partial text. Only the newest contiguous suffix of completed exchanges within 64 KiB of original text goes to a fresh ACP session, with whole pairs intact. Vibe's profile and local session history are not the source of transcript truth.
 
+## SQLite startup
+
+The Host embeds SQL from `apps/host/sql/migrations/` at compile time. The order is explicit in `apps/host/src/db/`, not inferred from a directory listing. Runtime queries and recovery decisions stay with their domain owners.
+
+1. Under the process lock, Plan starts an immediate transaction. The Plan migrator accepts versions 0 through 15. It converts a legacy transcript or initializes a new database, then backfills one Exploration per scoped turn at v2. Plan commits the upgrade and interruption recovery together before provider preflight.
+2. After preflight, Services starts a **separate** immediate transaction. It applies outstanding steps from v3 through v15. The six v10 batches share one version update. Lifecycle parking, interrupted slice planning and Mission preparation compatibility run before commit, including on a current database. A late failure rolls back this whole second transaction, not the earlier Plan commit.
+
+`db/shared.rs` preserves connection policy per caller. Most stores open an existing file with foreign keys enabled. The Merge journal requests FULL synchronous writes. Read-only views never create a database. Store code still chooses the blocking boundary and transaction mode.
+
+The Verify and Merge fixture lists in `apps/host/tests/fixtures/mission-service-schema-paths.json` are relative to `apps/host`; Verify applies its own schema last. The real-binary upgrade suite instead owns independent frozen historical SQL. Do not update those snapshots to match a new migration.
+
 ## Mission specifications
 
 The Host will keep the canonical Markdown specification under its application data directory at `missions/<mission-id>/`. On Build approval, it will project the applicable shared contract and repository-specific instructions into each Mission worktree at `.agents/missions/<slug>/`. Users and external agents can read these copies with normal editor and filesystem tools.

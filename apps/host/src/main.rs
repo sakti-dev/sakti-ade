@@ -1,5 +1,6 @@
 mod agents;
 mod config;
+mod db;
 mod harnesses;
 mod http;
 mod missions;

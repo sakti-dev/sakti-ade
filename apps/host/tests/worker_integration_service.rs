@@ -11,6 +11,7 @@ mod mission_diffs;
 mod worker_integration;
 mod worker_integration_fixtures;
 
+use builds::db;
 use lifecycle_contract::RequestId;
 use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure};
 use serde_json::json;

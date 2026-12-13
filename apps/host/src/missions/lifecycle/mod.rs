@@ -8,14 +8,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use tokio::sync::{Mutex, watch};
 use uuid::{Uuid, Variant};
 
 use crate::{
+    db,
     lifecycle_contract::{BuildKey, Phase, PhaseSnapshot, RequestId},
     mission_verify, worker_execution, worker_integration,
 };
@@ -54,12 +53,7 @@ impl Lifecycle {
     ) -> Result<T, Error> {
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
-            let mut db = Connection::open_with_flags(
-                root.join("host.sqlite3"),
-                OpenFlags::SQLITE_OPEN_READ_WRITE,
-            )?;
-            db.busy_timeout(Duration::from_secs(5))?;
-            db.pragma_update(None, "foreign_keys", true)?;
+            let mut db = db::open(root.join("host.sqlite3"), db::Policy::ApprovalOrLifecycle)?;
             action(&mut db)
         })
         .await
@@ -67,14 +61,7 @@ impl Lifecycle {
     }
 }
 
-pub(crate) const SCHEMA: &str = "
-CREATE TABLE mission_resumes (
-    mission_id TEXT NOT NULL REFERENCES mission_approvals(mission_id),
-    request_id TEXT NOT NULL,
-    build_id TEXT NOT NULL REFERENCES build_authorizations(build_id),
-    completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0,1)),
-    PRIMARY KEY(mission_id,request_id)
-);";
+pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/010f-resumes.sql");
 
 pub(crate) fn park(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("

@@ -263,12 +263,12 @@ impl Case {
         let db = rusqlite::Connection::open(self.database()).unwrap();
         db.execute_batch(concat!(
             "PRAGMA foreign_keys=ON;",
-            include_str!("../../src/plan/schema-v1.sql"),
+            include_str!("../../sql/migrations/001b-plan.sql"),
             "CREATE UNIQUE INDEX only_one_running ON plan_turns(status) WHERE status='running';",
-            include_str!("../../src/plan/explorations.sql"),
+            include_str!("../../sql/migrations/002a-explorations.sql"),
             "DROP TABLE plan_turn_projects;",
-            include_str!("../../src/agents/schema.sql"),
-            include_str!("../../src/missions/schema.sql"),
+            include_str!("../../sql/migrations/003-agents.sql"),
+            include_str!("../../sql/migrations/004-missions.sql"),
             "CREATE TABLE mission_preparations (
                 request_id TEXT PRIMARY KEY REFERENCES plan_turns(request_id),
                 state TEXT NOT NULL CHECK(state IN ('skipped','running','done','failed'))

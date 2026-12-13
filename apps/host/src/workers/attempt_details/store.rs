@@ -6,13 +6,14 @@ use super::{
     },
 };
 use crate::{
+    db,
     lifecycle_contract::WorkerState,
     work_slices::store::{Lookup, Published, Snapshot, lookup},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::AgentSelection;
 use serde::de::DeserializeOwned;
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 
 /// One deferred, read-only snapshot, including lookup of the accepted graph.
 /// No worker open/reconcile, CREATE flag, migration or filesystem inspection of trees.
@@ -25,8 +26,7 @@ pub(super) async fn read<T: Send + 'static>(
         if !file.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
             return Err(Error::Store);
         }
-        let mut db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(Duration::from_secs(2))?;
+        let mut db = db::open(file, db::Policy::Observation)?;
         let tx = db.transaction()?;
         let result = project(&tx)?;
         tx.commit()?;
