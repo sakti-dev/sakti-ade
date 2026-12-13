@@ -173,6 +173,7 @@ assert "DUMMY_OPENAI_ONLY" not in " ".join(args)"#)
             .unwrap(),
             permission_mode: PermissionMode::FullAccess,
             answer: None,
+            follow_up: None,
             checkpoint: None,
         };
         Self { f, h, base, run }
@@ -516,4 +517,25 @@ async fn managed_key_resolution_never_uses_a_fallback_or_retargets() {
     let leak = Fixture::new("echo-key");
     let failure = leak.invoke("", None).await.unwrap_err();
     assert_eq!(failure.dispatch, DispatchState::Dispatched);
+}
+
+#[tokio::test]
+async fn follow_up_is_one_untrusted_task_with_the_same_policy_and_dispatch_barriers() {
+    use crate::worker_execution::{CompletedChatTurn, FollowUp};
+    let mut t = Fixture::new("chat");
+    t.run.follow_up = Some(FollowUp {
+        message_sequence: 7,
+        text: "🦊 unique".into(),
+        prior: vec![CompletedChatTurn {
+            user: None,
+            assistant: "first".into(),
+        }],
+    });
+    t.run.permission_mode = PermissionMode::AskForApproval;
+    let blocked = t.invoke("", None).await.unwrap_err();
+    assert_eq!(blocked.dispatch, DispatchState::NotDispatched);
+    assert!(!t.base.join("pid").exists());
+    t.run.permission_mode = PermissionMode::FullAccess;
+    assert_eq!(t.invoke("", None).await.unwrap(), "visible");
+    assert_eq!(t.commands().lines().filter(|s| *s == "prompt").count(), 1);
 }

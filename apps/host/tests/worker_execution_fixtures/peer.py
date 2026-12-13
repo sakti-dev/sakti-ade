@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 base = Path(__file__).resolve().parent
 fixture = (base / "mode").read_text()
@@ -42,10 +43,21 @@ for line in sys.stdin:
     elif method == "session/prompt":
         (base / "sent").write_text(os.getcwd())
         assert selected == {"model": "large", "mode": "auto-approve"}
+        if (base / "chat-fixture").exists():
+            prompt = params["prompt"][0]["text"]
+            task = json.loads(prompt[prompt.index("{"):])
+            with (base / "tasks").open("a") as log:
+                print(json.dumps(task), file=log)
+            if "worker_chat" not in task:
+                gate = base / "hold-initial"
+                deadline = time.monotonic() + 15
+                while gate.exists() and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                assert not gate.exists()
         assert fixture == "full_access" and params["sessionId"] == "worker"
         send({"method": "session/update", "params": {"sessionId": "worker",
               "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done"}}}})
-        result = {"stopReason": "end_turn"}
+        result = {"stopReason": "unexpected" if (base / "fail-turn").exists() else "end_turn"}
     elif method == "session/cancel":
         break
     else:

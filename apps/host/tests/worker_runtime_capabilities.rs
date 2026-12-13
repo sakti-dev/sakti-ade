@@ -102,6 +102,7 @@ fn run(f: &Case, agent: &str) -> WorkerRun {
         .unwrap(),
         checkpoint: None,
         answer: None,
+        follow_up: None,
     }
 }
 

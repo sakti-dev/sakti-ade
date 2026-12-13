@@ -1,4 +1,5 @@
 //! One service per locked Host data root. No migrations, Git integration or phase writes.
+mod chat;
 mod http;
 #[allow(dead_code, reason = "Mounted by the joined Pi factory and migration")]
 pub(crate) mod restricted;
@@ -37,6 +38,20 @@ pub(crate) struct WorkerRun {
     pub specification: SpecificationRevision,
     pub checkpoint: Option<String>,
     pub answer: Option<Answer>,
+    pub(crate) follow_up: Option<FollowUp>,
+}
+
+#[derive(Clone)]
+pub(crate) struct FollowUp {
+    pub message_sequence: u64,
+    pub text: String,
+    pub prior: Vec<CompletedChatTurn>,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct CompletedChatTurn {
+    pub user: Option<String>,
+    pub assistant: String,
 }
 
 #[derive(Clone)]
@@ -154,19 +169,39 @@ impl Service {
         let (local, stopped) = watch::channel(false);
         let mut failed = false;
         while !failed && !stopping(&stop) {
-            if active.len() < 2 {
+            {
+                let slot = active.len() < 2;
                 let latched = stop.clone();
                 match self
                     .write(move |c| {
                         if stopping(&latched) {
                             return Ok(None);
                         }
-                        store::claim(c)
+                        store::claim(c, slot)
                     })
                     .await
                 {
                     Ok(Some(mut job)) => {
                         job.run.data_root = self.db.0.as_ref().clone();
+                        if job.finalize {
+                            // The sole pump owner serializes these read/check/CAS jobs.
+                            // No Worker operation, provider slot or reply is created.
+                            let observed = runtime::check(&job, false, &stop).await;
+                            if stopping(&stop) {
+                                break;
+                            }
+                            let gate = stop.clone();
+                            failed = self
+                                .write(move |c| {
+                                    if stopping(&gate) {
+                                        return Ok(());
+                                    }
+                                    store::finalize(c, &job, observed)
+                                })
+                                .await
+                                .is_err();
+                            continue;
+                        }
                         let service = self.clone();
                         let cancel = stopped.clone();
                         let host = stop.clone();

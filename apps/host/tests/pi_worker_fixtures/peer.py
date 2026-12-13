@@ -89,6 +89,11 @@ for line in sys.stdin:
         assert args[args.index("--model")+1] == model["id"]
         assert args[args.index("--thinking")+1] == "high"
         assert "operation" in cmd["message"] and len(cmd["message"].encode()) <= 262144
+        if case == "chat":
+            text = cmd["message"]
+            task = json.loads(text[text.index("{"):])
+            assert task["worker_chat"]["current"] == {"text": "🦊 unique", "sequence": 7}
+            assert task["worker_chat"]["prior"] == [{"user": None, "assistant": "first"}]
         (base / "sent").write_text(str(Path.cwd()))
         prompted = True
         if case == "eof":

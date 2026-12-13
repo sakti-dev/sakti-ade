@@ -105,7 +105,14 @@ pub struct Outcome {
 
 fn script(path: &Path) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, include_bytes!("peer.py")).unwrap();
+    let peer = include_str!("peer.py").replace(
+        "    assert payload[\"attempt\"]",
+        r#"    if case == "chat":
+        assert payload["worker_chat"]["current"] == {"text": "🦊 unique", "sequence": 7}
+        assert payload["worker_chat"]["prior"] == [{"user": None, "assistant": "first"}]
+    assert payload["attempt"]"#,
+    );
+    fs::write(path, peer).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 impl Peer {
@@ -201,6 +208,7 @@ impl Peer {
             .unwrap(),
             checkpoint: None,
             answer: None,
+            follow_up: None,
         };
         let p = Self {
             case,
@@ -482,4 +490,27 @@ async fn stop_sender_loss_and_harness_shutdown_reap_both_processes() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn follow_up_is_one_untrusted_task_with_the_same_policy_and_dispatch_barriers() {
+    use crate::worker_execution::{CompletedChatTurn, FollowUp};
+    let mut t = Peer::new("chat");
+    t.run.follow_up = Some(FollowUp {
+        message_sequence: 7,
+        text: "🦊 unique".into(),
+        prior: vec![CompletedChatTurn {
+            user: None,
+            assistant: "first".into(),
+        }],
+    });
+    let mut blocked = t.run.clone();
+    blocked.permission_mode = PermissionMode::AskForApproval;
+    let rejected = t.drive(blocked, "normal").await;
+    assert_eq!(rejected.result.unwrap_err().dispatch, D::NotDispatched);
+    assert!(!t.launched());
+    let o = t.drive(t.run.clone(), "normal").await;
+    o.result.unwrap();
+    assert_eq!(o.text, "visible");
+    assert_eq!(o.dispatches, 1);
 }

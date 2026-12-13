@@ -93,8 +93,14 @@ fn state(c: &Connection, build: &str, s: &store::Published, ready: bool) -> Resu
             )
             .optional()?;
         if let Some((status, intent, integrated, active)) = observed {
+            let idle_chat = status == "prepared"
+                && intent.is_none()
+                && !integrated
+                && !active
+                && idle_worker_chat(c, &a.attempt_id)?;
             return Ok(match (status.as_str(), intent.as_deref()) {
                 _ if active => Running,
+                _ if idle_chat => Paused,
                 ("completed", _) if integrated => Integrated,
                 ("completed", _) => AwaitingIntegration,
                 ("prepared" | "starting" | "running" | "pausing", _) => Starting,
@@ -117,6 +123,30 @@ fn state(c: &Connection, build: &str, s: &store::Published, ready: bool) -> Resu
         "needs_attention" => Failed,
         _ => return Err(Error::InvalidQuery),
     })
+}
+
+fn idle_worker_chat(c: &Connection, attempt_id: &str) -> Result<bool> {
+    let installed: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                       WHERE type='table' AND name='worker_chat_attempts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !installed {
+        return Ok(false);
+    }
+    c.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM worker_chat_attempts a JOIN worker_control k USING(attempt_id)
+             WHERE a.attempt_id=? AND a.state='open' AND a.clean_oid IS NOT NULL
+               AND k.safe=1 AND k.intent IS NULL
+               AND k.checkpoint IS NULL AND k.permission_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM worker_chat_messages m
+                               WHERE m.attempt_id=a.attempt_id AND m.status!='replied')
+         )",
+        [attempt_id],
+        |r| r.get(0),
+    )
 }
 
 pub(crate) fn candidate(c: &Connection, skip: &Skipped) -> Result<Option<Candidate>> {

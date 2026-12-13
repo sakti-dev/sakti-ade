@@ -1,5 +1,5 @@
 //! All state changes run inside BEGIN IMMEDIATE. No guard spans Git or a provider call.
-use super::{Answer, PermissionProof, WorkerRun, restricted};
+use super::{Answer, PermissionProof, WorkerRun, chat, restricted};
 use crate::{
     builds::git,
     lifecycle_contract::{AttemptKey, BuildKey, PermissionMode, SliceDeclaration, resolve_worker},
@@ -236,6 +236,9 @@ pub(super) fn resume(c: &Connection, mid: &str, request: &str) -> Result<bool> {
                WHERE r.attempt_id=worker_control.attempt_id AND r.reaped=0)",
             [&ledger.build],
         )?;
+        if chat::installed(c)? {
+            chat::release(c, &ledger.build)?;
+        }
     }
     Ok(true)
 }
@@ -314,6 +317,17 @@ pub(super) fn recover(c: &Connection) -> Result<()> {
                 id
             ],
         )?;
+        if !safe && chat::active(c, &id)? {
+            let status = if dispatch == "not_dispatched" && gone {
+                "undelivered"
+            } else {
+                "uncertain"
+            };
+            chat::retire(c, &id, status)?;
+        }
+    }
+    if chat::installed(c)? {
+        chat::park(c)?;
     }
     Ok(())
 }
@@ -325,6 +339,8 @@ pub(super) struct Job {
     pub branch: String,
     pub directory: String,
     pub pin: String,
+    pub boundary: Option<String>,
+    pub finalize: bool,
     generation: u64,
     phase: (u32, u64),
 }
@@ -355,21 +371,29 @@ fn dependencies(c: &Connection, build: &str, slice: &SliceDeclaration) -> Result
     Ok(true)
 }
 
-pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
+pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
+    let chats = chat::installed(c)?;
+    // A sealed, empty boundary owns no process. Two live Workers (or lost
+    // reap evidence) must still block every *launch*, not this Git-only CAS.
+    let launch = slot
+        && c.query_row("SELECT count(*) FROM worker_runs WHERE reaped=0", [], |r| {
+            r.get::<_, usize>(0)
+        })? < 2;
+    if chats {
+        chat::sweep(c)?;
+    }
+    if !launch && (!chats || !chat::closing(c)?) {
+        return Ok(None);
+    }
     let mut ledgers = Vec::new();
     for mid in all(c)? {
         if let Some(ledger) = reconcile(c, &mid)? {
             ledgers.push(ledger);
         }
     }
-    if c.query_row("SELECT count(*) FROM worker_runs WHERE reaped=0", [], |r| {
-        r.get::<_, usize>(0)
-    })? >= 2
-    {
-        return Ok(None);
-    }
     // Racing with the v8 pump is safe: the same schedule and immediate writer lock guard both.
-    if let Some(target) = claims::candidate(c, &BTreeSet::new())?
+    if launch
+        && let Some(target) = claims::candidate(c, &BTreeSet::new())?
         && target.resume
     {
         claims::promote(c, &target)?;
@@ -400,6 +424,10 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
                  JOIN worker_control k USING(attempt_id)
                  WHERE x.attempt_id=? AND x.build_id=? AND x.slice_id=? AND x.project_id=?
                    AND w.state='prepared' AND k.safe=1 AND k.intent IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM lifecycle_completed_attempts d
+                   WHERE d.attempt_id=w.attempt_id)
+                 AND NOT EXISTS (SELECT 1 FROM worker_runs r
+                   WHERE r.attempt_id=w.attempt_id AND r.reaped=0)
                  AND NOT EXISTS (SELECT 1 FROM lifecycle_integrations i
                    WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id)",
                     params![a.attempt_id, build, slice.id, slice.project_id],
@@ -416,6 +444,17 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
             else {
                 continue;
             };
+            let next = if chats {
+                let Some(next) = chat::next(c, &a.attempt_id)? else {
+                    continue;
+                };
+                next
+            } else {
+                chat::Next::default()
+            };
+            if !launch && !next.finalize() {
+                continue;
+            }
             let selection: AgentSelection = parse(selection)?;
             if selection != resolve_worker(slice.worker.as_ref(), &approved) {
                 c.execute(
@@ -427,7 +466,9 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
                 continue;
             }
             // The v10 fake continuation is not authorization for a real tool.
-            if permission.is_some() && (action_schema(c)? || mode(c, build)? != "full_access") {
+            if (permission.is_some() && (action_schema(c)? || mode(c, build)? != "full_access"))
+                || (next.boundary.is_some() && (checkpoint.is_some() || permission.is_some()))
+            {
                 c.execute(
                     "UPDATE worker_control SET safe=0,intent=NULL WHERE attempt_id=?",
                     [&a.attempt_id],
@@ -445,8 +486,16 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
                     params![permission_id,a.attempt_id], |r| r.get(0))?;
                 Ok::<_,Error>(Answer { permission_id, allow })
             }).transpose()?;
-            let generation = version.checked_add(1).ok_or(Error::InvalidQuery)?;
-            let operation = Uuid::new_v4().to_string();
+            let finalize = next.finalize();
+            let (generation, operation) = if finalize {
+                // Read-only snapshot until the final Git check and publication CAS.
+                (version, String::new())
+            } else {
+                (
+                    version.checked_add(1).ok_or(Error::InvalidQuery)?,
+                    Uuid::new_v4().to_string(),
+                )
+            };
             let selected = mode(c, build)?;
             let run = WorkerRun {
                 build: BuildKey {
@@ -464,31 +513,44 @@ pub(super) fn claim(c: &Connection) -> Result<Option<Job>> {
                 cwd: PathBuf::from(&a.path),
                 selection,
                 specification: parse(ledger.specification.clone())?,
-                operation_id: operation.clone(),
+                operation_id: operation,
                 permission_mode: parse(format!("\"{selected}\""))?,
                 checkpoint,
                 answer,
                 slice,
+                follow_up: next.follow_up,
             };
-            if c.execute("UPDATE lifecycle_worker_attempts SET state='starting',version=?,
-                          permission_mode=?,error_code=NULL WHERE attempt_id=? AND version=? AND state='prepared'",
-                          params![generation,selected,a.attempt_id,version])? != 1 {
-                return Err(Error::InvalidQuery);
+            if !finalize {
+                if c.execute(
+                    "UPDATE lifecycle_worker_attempts SET state='starting',version=?,
+                     permission_mode=?,error_code=NULL WHERE attempt_id=? AND version=? AND state='prepared'",
+                    params![generation, selected, a.attempt_id, version],
+                )? != 1
+                {
+                    return Err(Error::InvalidQuery);
+                }
+                c.execute(
+                    "INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch)
+                     VALUES(?,?,?,'not_dispatched')",
+                    params![run.operation_id, a.attempt_id, generation],
+                )?;
+                chat::bind(c, &run)?;
             }
-            c.execute(
-                "INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch)
-                       VALUES(?,?,?,'not_dispatched')",
-                params![operation, a.attempt_id, generation],
-            )?;
-            return Ok(Some(Job {
+            let job = Job {
                 run,
-                ledger,
+                ledger: ledger.clone(),
                 branch: a.branch,
                 pin: a.base_commit,
+                boundary: next.boundary,
+                finalize,
                 directory: a.directory_id.ok_or(Error::InvalidQuery)?,
                 generation,
                 phase,
-            }));
+            };
+            if finalize && !valid(c, &job, "prepared")? {
+                continue;
+            }
+            return Ok(Some(job));
         }
     }
     Ok(None)
@@ -541,6 +603,8 @@ pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
     if authorized(c, &job.ledger.mission)?.as_ref() != Some(&job.ledger)
         || phase(c, &key.build_id)? != Some(job.phase)
         || !dependencies(c, &key.build_id, &job.run.slice)?
+        || mode(c, &key.build_id)? != mode_name(job.run.permission_mode)
+        || !chat::valid(c, job)?
     {
         return Ok(false);
     }
@@ -552,31 +616,47 @@ pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
     if declaration != job.run.slice || selection != job.run.selection {
         return Ok(false);
     }
+    // Never turn an orphaned live approval into a fresh prompt or result.
+    // During a running turn the action protocol itself owns the pending CAS.
+    if job.boundary.is_some()
+        && expected != "running"
+        && action_schema(c)?
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM worker_action_requests
+             WHERE attempt_id=? AND disposition='open')",
+            [&key.attempt_id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM lifecycle_worker_attempts w
          JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
          JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id)
          JOIN worker_control k USING(attempt_id)
-         JOIN worker_runs r USING(attempt_id)
          JOIN build_authorizations b USING(build_id)
          JOIN mission_approvals m USING(mission_id)
          WHERE w.attempt_id=? AND w.build_id=? AND w.slice_id=? AND w.project_id=?
            AND w.version=? AND w.state=? AND w.base_commit=? AND w.branch=? AND w.path=?
            AND w.directory_id=? AND w.permission_mode=? AND k.intent IS NULL
            AND m.mission_id=? AND a.state='prepared'
-           AND r.operation_id=? AND r.generation=w.version AND r.reaped=0
+           AND (? OR EXISTS (SELECT 1 FROM worker_runs r WHERE r.attempt_id=w.attempt_id
+             AND r.operation_id=? AND r.generation=w.version AND r.reaped=0))
+           AND NOT EXISTS (SELECT 1 FROM lifecycle_completed_attempts d
+             WHERE d.attempt_id=w.attempt_id)
            AND NOT EXISTS (SELECT 1 FROM lifecycle_integrations i
              WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id))",
         params![key.attempt_id,key.build_id,key.slice_id,key.project_id,job.generation,expected,
                 job.pin,job.branch,job.run.cwd.to_str(),job.directory,mode_name(job.run.permission_mode),
-                job.ledger.mission,job.run.operation_id],
+                job.ledger.mission,job.finalize,job.run.operation_id],
         |r| r.get(0),
     )
 }
 
 pub(super) fn begin(c: &Connection, job: &Job) -> Result<bool> {
     let id = &job.run.attempt.attempt_id;
-    if !valid(c, job, "starting")? {
+    if job.finalize || !valid(c, job, "starting")? {
         return Ok(false);
     }
     // Unknown *before* handing anything to the port. A crash cannot imply non-dispatch.
@@ -612,8 +692,57 @@ pub(super) struct Exit {
     pub pending: Option<(PermissionProof, tokio::sync::oneshot::Sender<bool>)>,
 }
 
-// This is the only producer of completions. Pause, cancel, loss of authority and
-// shutdown all outrank even a successfully observed Git result.
+// Both completion paths use this one immutable receipt. The caller holds
+// the writer lock and has just revalidated the observed Git result.
+fn publish(c: &Connection, id: &str, oid: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
+        params![id, oid],
+    )?;
+    Ok(())
+}
+
+pub(super) fn finalize(
+    c: &Connection,
+    job: &Job,
+    observed: std::result::Result<String, &'static str>,
+) -> Result<()> {
+    let id = &job.run.attempt.attempt_id;
+    if !job.finalize || !valid(c, job, "prepared")? {
+        // A pause, mode switch, restart gate, replacement or another winner
+        // invalidates this snapshot. Do not mutate the newer generation.
+        return Ok(());
+    }
+    let error = match observed {
+        Ok(oid) if job.boundary.as_ref() == Some(&oid) => {
+            publish(c, id, &oid)?;
+            None
+        }
+        Ok(_) => Some("worktree_changed"),
+        Err(code) => Some(code),
+    };
+    if c.execute(
+        "UPDATE lifecycle_worker_attempts SET state=?,error_code=?,version=version+1
+         WHERE attempt_id=? AND version=? AND state='prepared'",
+        params![
+            if error.is_some() {
+                "needs_attention"
+            } else {
+                "completed"
+            },
+            error,
+            id,
+            job.generation
+        ],
+    )? != 1
+    {
+        return Err(Error::InvalidQuery);
+    }
+    c.execute("UPDATE worker_control SET safe=0 WHERE attempt_id=?", [id])?;
+    chat::close(c, id)
+}
+
+// Pause, cancel, lost authority and shutdown outrank an observed Git result.
 pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
     let id = &job.run.attempt.attempt_id;
     let op = &job.run.operation_id;
@@ -634,7 +763,11 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
     } else {
         (false, false)
     };
-    let safe = !unanswered && !granted && (!out.sent || out.parked.is_some());
+    let chatting = chat::active(c, id)?;
+    // A legacy checkpoint is not proof that a dispatched chat can be resent.
+    let safe = !unanswered
+        && !granted
+        && (!out.sent || (out.parked.is_some() && job.run.follow_up.is_none()));
     let prompt = out.permission.as_deref();
     let (state, error) = if out.reap_failed {
         ("needs_attention", Some("reap_unconfirmed"))
@@ -670,6 +803,8 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
         (state, Some(code))
     } else if !valid(c, job, "running")? {
         ("needs_attention", Some("stale_state"))
+    } else if out.parked.is_some() && job.run.follow_up.is_some() {
+        ("needs_attention", Some("unproven_pause"))
     } else if out.parked.is_some() {
         (
             if prompt.is_some() {
@@ -682,19 +817,25 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
     } else if prompt.is_some() {
         ("needs_attention", Some("unproven_pause"))
     } else if let Some(oid) = &out.result {
-        c.execute(
-            "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
-            params![id, oid],
-        )?;
-        ("completed", None)
+        if chatting {
+            if chat::advance(c, job, oid)? {
+                ("prepared", None)
+            } else {
+                ("needs_attention", Some("protocol_error"))
+            }
+        } else {
+            publish(c, id, oid)?;
+            ("completed", None)
+        }
     } else {
         ("needs_attention", Some("worktree_changed"))
     };
     if c.execute(
-        "UPDATE worker_runs SET reaped=?,dispatch=?,error_code=?
+        "UPDATE worker_runs SET reaped=?,dispatch=CASE WHEN ? THEN dispatch ELSE ? END,error_code=?
          WHERE operation_id=? AND attempt_id=? AND generation=? AND reaped=0",
         params![
             !out.reap_failed,
+            chatting && out.sent,
             if out.sent {
                 "dispatched"
             } else {
@@ -709,6 +850,23 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
     {
         return Err(Error::InvalidQuery);
     }
+    let resumable = safe && !out.reap_failed;
+    if chatting
+        && state != "prepared"
+        && !(resumable && matches!(state, "paused" | "interrupted" | "waiting_permission"))
+    {
+        let claimed = if out.reap_failed
+            || out.error == Some("dispatch_uncertain")
+            || (out.sent && (out.interrupted || control.is_some()))
+        {
+            "uncertain"
+        } else if !out.sent {
+            "undelivered"
+        } else {
+            "failed"
+        };
+        chat::retire(c, id, claimed)?;
+    }
     // A provider dispatch is not an action-use receipt. Legacy rows remain
     // historical only; the new per-action CAS below is the sole claim path.
     let mut checkpoint = out.parked.as_deref();
@@ -720,7 +878,7 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
     c.execute(
         "UPDATE worker_control SET intent=NULL,checkpoint=?,permission_id=?,safe=?
                WHERE attempt_id=?",
-        params![checkpoint, waiting, safe && !out.reap_failed, id],
+        params![checkpoint, waiting, state == "prepared" || resumable, id],
     )?;
     // Never alter a newer version. Preserve dispatch and reap evidence even if it moved.
     c.execute(

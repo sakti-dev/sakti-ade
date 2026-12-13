@@ -4,6 +4,7 @@ mod support;
 
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -14,6 +15,34 @@ use std::{
 use support::{Case, MISSION, fixture, git, id, until};
 
 const API: &str = "33333333-3333-4333-8333-333333333333";
+
+fn provision_worker(c: &Case) -> std::path::PathBuf {
+    let root = c.0.join("data/harnesses");
+    let agent = root.join("mistral-vibe");
+    let op = id();
+    let bin = agent.join("versions").join(&op).join(".venv/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let peer = include_str!("worker_execution_fixtures/peer.py");
+    let path = bin.join("vibe-acp");
+    fs::write(&path, peer).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let active = json!({"op":op,"relative":".venv/bin/vibe-acp","version":"3.2.1",
+        "integrity":"fixture","sha256":format!("{:x}",Sha256::digest(peer)),"npm_tree":null});
+    fs::write(agent.join("active.json"), active.to_string()).unwrap();
+    fs::write(
+        root.join("operations.json"),
+        json!({
+            "latest":{"mistral-vibe":op},
+            "by_id":{(op.as_str()):{"agent_id":"mistral-vibe","requested_version":"3.2.1","request_id":op,
+                "active_version":"3.2.1","state":"installed","error_code":null}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(bin.join("mode"), "full_access").unwrap();
+    fs::write(bin.join("chat-fixture"), "").unwrap();
+    bin
+}
 
 fn graph() -> Value {
     json!({"slices":[
@@ -113,7 +142,7 @@ impl Host {
             "Host startup",
         )
         .await;
-        assert_eq!(c.version(), 13);
+        assert_eq!(c.version(), 14);
         host
     }
 
@@ -182,9 +211,13 @@ impl Host {
     }
 
     async fn poll(&self, ready: impl Fn(&Value) -> bool) -> Value {
+        self.poll_route("work-slices", ready).await
+    }
+
+    async fn poll_route(&self, route: &str, ready: impl Fn(&Value) -> bool) -> Value {
         let end = tokio::time::Instant::now() + Duration::from_secs(40);
         loop {
-            let v = self.get("work-slices").await;
+            let v = self.get(route).await;
             if ready(&v) {
                 return v;
             }
@@ -642,4 +675,101 @@ async fn sanitized_errors_and_no_public_writer() {
     );
     // The schema fault can also stop a background service before shutdown.
     host.exit(true).await;
+}
+
+fn one_project_case() -> Case {
+    let graph = json!({"slices":[{"id":"api","project_id":API,"title":"API",
+        "objective":"Check the result","depends_on":[]}]});
+    let c = case(&graph.to_string());
+    let db = rusqlite::Connection::open(c.database()).unwrap();
+    db.execute("DELETE FROM mission_members WHERE project_id<>?", [API])
+        .unwrap();
+    db.execute(
+        "DELETE FROM exploration_projects WHERE project_id<>?",
+        [API],
+    )
+    .unwrap();
+    db.execute("DELETE FROM projects WHERE project_id<>?", [API])
+        .unwrap();
+    c
+}
+
+#[tokio::test]
+async fn worker_chat_restarts_on_the_same_attempt_then_finishes_into_verify() {
+    let c = one_project_case();
+    let bin = provision_worker(&c);
+    fs::write(bin.join("hold-initial"), "").unwrap();
+    let host = Host::start(&c).await;
+    host.build().await;
+    until(|| bin.join("sent").exists(), "initial Worker prompt").await;
+
+    let part = "work-slices/api/chat";
+    let route = format!("{MISSION}/{part}");
+    let original = host.get(part).await;
+    let attempt = original["attempt_id"].clone();
+    assert_eq!(original["can_send"], true);
+    let message = json!({"request_id":id(),"attempt_id":attempt,"text":"Run a focused check."});
+    let queued = host
+        .request(
+            Method::POST,
+            &format!("{route}/messages"),
+            message.clone(),
+            202,
+        )
+        .await;
+    assert_eq!(queued["status"], "queued");
+    fs::remove_file(bin.join("hold-initial")).unwrap();
+
+    let first = host
+        .poll_route(part, |chat| chat["messages"][0]["status"] == "replied")
+        .await;
+    assert_eq!(first["attempt_id"], attempt);
+    assert_eq!(first["replies"].as_array().unwrap().len(), 2);
+    assert_eq!(first["replies"][1]["message_sequence"], queued["sequence"]);
+    assert_eq!(host.get("lifecycle").await["phase"], "build");
+
+    host.exit(true).await;
+    let host = Host::start(&c).await;
+    let reopened = host.get(part).await;
+    assert_eq!(reopened["attempt_id"], attempt);
+    assert_eq!(reopened["replies"], first["replies"]);
+    assert_eq!(reopened["can_send"], false);
+    let replay = host
+        .request(Method::POST, &format!("{route}/messages"), message, 200)
+        .await;
+    assert_eq!(replay["sequence"], queued["sequence"]);
+    host.request(
+        Method::POST,
+        &format!("{MISSION}/resume-all"),
+        json!({"request_id":id()}),
+        202,
+    )
+    .await;
+    host.poll_route(part, |chat| chat["can_send"] == true).await;
+    fs::write(
+        c.0.join("answer"),
+        r#"{"verdict":"passed","summary":"The API result is consistent."}"#,
+    )
+    .unwrap();
+    host.request(
+        Method::POST,
+        &format!("{route}/finish"),
+        json!({"request_id":id(),"attempt_id":attempt}),
+        202,
+    )
+    .await;
+    host.poll_route("lifecycle", |state| state["phase"] == "in_review")
+        .await;
+    let finished = host.get(part).await;
+    assert_eq!(finished["chat_state"], "closed");
+    assert_eq!(finished["replies"], first["replies"]);
+    let tasks = fs::read_to_string(bin.join("tasks")).unwrap();
+    let calls = tasks
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2, "finish must not launch the Worker");
+    assert_eq!(calls[0]["attempt"], calls[1]["attempt"]);
+    assert_eq!(calls[1]["worker_chat"]["current"]["text"], queued["text"]);
+    host.exit(false).await;
 }
