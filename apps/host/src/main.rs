@@ -17,6 +17,7 @@ use harnesses::catalog_view;
 mod specify;
 mod work_slices;
 mod worker_attempt_details;
+mod worker_chat;
 mod worker_credentials;
 mod worker_execution;
 mod worker_integration;
@@ -99,6 +100,7 @@ async fn run() -> Result<(), String> {
         .merge(work_slices::router(services.slices.clone()))
         .merge(worker_credentials::router(data_dir.clone(), bound_address))
         .merge(worker_attempt_details::router(data_dir.clone()))
+        .merge(worker_chat::router(data_dir.clone()))
         .merge(mission_diffs::router(data_dir))
         .merge(mission_lifecycle::router(services.lifecycle.clone()))
         .merge(worker_execution::router(services.workers.clone()))
