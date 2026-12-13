@@ -3,9 +3,12 @@
 use crate::{
     harnesses::{
         Harnesses,
-        worker_rpc::{self as rpc, Rpc, Spec, manifest, token},
+        worker_rpc::{self as rpc, NativeSpec, Rpc, Spec, manifest, token},
     },
-    worker_execution::{WorkerPort, WorkerRun},
+    worker_execution::{
+        WorkerPort, WorkerRun,
+        native_resume::{Verified, codex as resume, evidence},
+    },
     worker_runtime_contract::{Enforcement, ProviderCapability},
 };
 use sakti_runtime_contract::RunErrorCode as E;
@@ -42,8 +45,28 @@ const SPEC: Spec = Spec {
             .map_err(|_| E::AuthRequired)?;
         Ok(())
     },
-    exchange: |wire, run, prompt| Box::pin(turn(wire, run, prompt)),
+    exchange: |wire, run, prompt| Box::pin(turn(wire, run, prompt, None)),
 };
+
+const NATIVE: NativeSpec = NativeSpec {
+    base: &SPEC,
+    configure: |cmd, home, key, store| {
+        (SPEC.configure)(cmd, home, key)?;
+        // Only the rollout tree survives. Auth, state DB, history, caches
+        // and config belong to this disposable CODEX_HOME, never the store.
+        std::os::unix::fs::symlink(store, home.join(".codex/sessions"))
+            .map_err(|_| E::PolicyUnsupported)
+    },
+    exchange: |wire, run, prompt, store| Box::pin(turn(wire, run, prompt, Some(store))),
+};
+
+pub(crate) fn native_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
+    rpc::native_port(harnesses, &NATIVE, store)
+}
+
+pub(crate) fn native_verified(harnesses: &Harnesses, run: &WorkerRun) -> Option<Verified> {
+    rpc::native_verified(harnesses, run, &SPEC)
+}
 
 pub(crate) fn capabilities(harnesses: &Harnesses) -> ProviderCapability {
     rpc::describe(harnesses, &SPEC)
@@ -116,8 +139,14 @@ async fn call(wire: &mut Rpc<'_>, number: u64, method: &str, params: Value) -> R
             return Ok(result.clone());
         }
         match frame["method"].as_str() {
-            Some("account/updated" | "account/rateLimits/updated" | "configWarning") => {}
-            Some("thread/started") if method == "thread/start" && started.is_none() => {
+            Some("account/rateLimits/updated") => {}
+            Some("account/updated" | "configWarning") if !wire.is_native() => {}
+            Some("thread/started")
+                if matches!(method, "thread/start" | "thread/resume") && started.is_none() =>
+            {
+                if wire.is_native() && frame["params"]["thread"]["status"]["type"] != "idle" {
+                    return Err(E::PolicyUnsupported);
+                }
                 started = Some(id(&frame["params"]["thread"]["id"])?.to_owned());
             }
             _ => return Err(E::Protocol),
@@ -125,7 +154,16 @@ async fn call(wire: &mut Rpc<'_>, number: u64, method: &str, params: Value) -> R
     }
 }
 
-async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, prompt: String) -> Result<(), E> {
+async fn turn(
+    wire: &mut Rpc<'_>,
+    run: &WorkerRun,
+    mut prompt: String,
+    store: Option<&Path>,
+) -> Result<(), E> {
+    let mut restore = match store {
+        Some(dir) => wire.native_open(run, dir).await?,
+        None => None,
+    };
     let c = &run.selection.configuration;
     let effort = c.options.get(OPTION);
     let init = call(
@@ -147,7 +185,10 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, prompt: String) -> Result<(),
     wire.send(&json!({"method":"initialized","params":{}}))
         .await?;
     let account = call(wire, 2, "account/read", json!({"refreshToken":false})).await?;
-    if account["account"]["type"] != "apiKey" || account["requiresOpenaiAuth"] != true {
+    if account["account"]["type"] != "apiKey"
+        || account["requiresOpenaiAuth"] != true
+        || (store.is_some() && !account["workspaceRouting"].is_null())
+    {
         return Err(E::AuthRequired);
     }
     // A thread/start echo alone is not proof that the selected model is offered.
@@ -169,17 +210,25 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, prompt: String) -> Result<(),
     if let Some(value) = effort {
         config["model_reasoning_effort"] = json!(value);
     }
-    let opened = call(
-        wire,
-        3,
-        "thread/start",
-        json!({
-            "cwd":run.cwd,"model":c.model,"modelProvider":"openai","ephemeral":true,
-            "approvalPolicy":"never","approvalsReviewer":"user","sandbox":"danger-full-access",
-            "config":config
-        }),
-    )
-    .await?;
+    if let Some(dir) = store {
+        restore = wire.resolve(run, dir, restore).await?;
+    }
+    let opened = if let Some(id) = restore.as_deref() {
+        let mut frame = resume::restore(run, id).ok_or(E::PolicyUnsupported)?;
+        call(wire, 3, "thread/resume", frame["params"].take()).await?
+    } else {
+        call(
+            wire,
+            3,
+            "thread/start",
+            json!({
+                "cwd":run.cwd,"model":c.model,"modelProvider":"openai","ephemeral":store.is_none(),
+                "approvalPolicy":"never","approvalsReviewer":"user","sandbox":"danger-full-access",
+                "config":config
+            }),
+        )
+        .await?
+    };
     let tid = id(&opened["thread"]["id"])?;
     if opened["approvalPolicy"] != "never"
         || opened["approvalsReviewer"] != "user"
@@ -187,9 +236,10 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, prompt: String) -> Result<(),
         || opened["modelProvider"] != "openai"
         || opened["cwd"] != json!(run.cwd)
         || opened["thread"]["cwd"] != json!(run.cwd)
-        || opened["thread"]["turns"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty())
+        || (restore.is_none()
+            && opened["thread"]["turns"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty()))
     {
         return Err(E::PolicyUnsupported);
     }
@@ -213,13 +263,28 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, prompt: String) -> Result<(),
     {
         return Err(E::UnsupportedConfiguration);
     }
+    if let Some(dir) = store {
+        let thread = &opened["thread"];
+        if !resume::idle(thread, run, restore.as_deref().unwrap_or(tid))
+            || thread["ephemeral"] != false
+            || thread["modelProvider"] != "openai"
+            || !evidence::codex_path(run, dir, wire.home, tid, &thread["path"])
+            || (restore.is_some() && !thread["turns"].as_array().is_some_and(|v| !v.is_empty()))
+        {
+            return Err(E::PolicyUnsupported);
+        }
+        let policy = evidence::policy(run, selected, opened["reasoningEffort"].as_str());
+        prompt = wire.prompt(run, dir, tid, policy, prompt).await?;
+    }
     wire.dispatch(&json!({"id":4,"method":"turn/start","params":{
         "threadId":tid,"cwd":run.cwd,"model":selected,"effort":opened["reasoningEffort"],
         "approvalPolicy":"never","approvalsReviewer":"user","sandboxPolicy":{"type":"dangerFullAccess"},
         "input":[{"type":"text","text":prompt,"text_elements":[]}]
     }}), |frame| match frame["method"].as_str() {
-        Some("thread/started") => frame["params"]["thread"]["id"] == tid,
-        Some("thread/status/changed") => frame["params"]["threadId"] == tid,
+        Some("thread/started") => frame["params"]["thread"]["id"] == tid
+            && (store.is_none() || resume::idle(&frame["params"]["thread"], run, tid)),
+        Some("thread/status/changed") => frame["params"]["threadId"] == tid
+            && (store.is_none() || frame["params"]["status"]["type"] == "idle"),
         Some("account/rateLimits/updated") => true,
         _ => false,
     }).await?;

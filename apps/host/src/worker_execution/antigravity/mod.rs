@@ -5,14 +5,14 @@ mod acp;
 use crate::{
     harnesses::{
         Harnesses,
-        worker_rpc::{self as rpc, Spec},
+        worker_rpc::{self as rpc, NativeSpec, Spec},
     },
-    worker_execution::WorkerPort,
+    worker_execution::{WorkerPort, WorkerRun, native_resume::Verified},
     worker_runtime_contract::{Enforcement, ProviderCapability},
 };
 use sakti_runtime_contract::RunErrorCode as E;
 use serde_json::json;
-use std::fs;
+use std::{fs, path::PathBuf};
 
 const VERSION: &str = "1.5.29";
 const OPTION: &str = "thought_level";
@@ -39,8 +39,26 @@ const SPEC: Spec = Spec {
         fs::write(dir.join("settings.json"), settings.to_string()).map_err(|_| E::Unavailable)?;
         Ok(())
     },
-    exchange: |wire, run, prompt| Box::pin(acp::turn(wire, run, prompt)),
+    exchange: |wire, run, prompt| Box::pin(acp::turn(wire, run, prompt, None)),
 };
+
+const NATIVE: NativeSpec = NativeSpec {
+    base: &SPEC,
+    configure: |cmd, home, key, store| {
+        (SPEC.configure)(cmd, home, key)?;
+        let sessions = home.join(".gemini/antigravity-cli/conversations");
+        std::os::unix::fs::symlink(store, sessions).map_err(|_| E::PolicyUnsupported)
+    },
+    exchange: |wire, run, prompt, store| Box::pin(acp::turn(wire, run, prompt, Some(store))),
+};
+
+pub(crate) fn native_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
+    rpc::native_port(harnesses, &NATIVE, store)
+}
+
+pub(crate) fn native_verified(harnesses: &Harnesses, run: &WorkerRun) -> Option<Verified> {
+    rpc::native_verified(harnesses, run, &SPEC)
+}
 
 pub(crate) fn capabilities(harnesses: &Harnesses) -> ProviderCapability {
     rpc::describe(harnesses, &SPEC)

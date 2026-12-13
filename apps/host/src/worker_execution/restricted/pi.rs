@@ -44,7 +44,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         if git::exact(&self.dir).is_ok() && git::stamp(&self.dir).ok().as_ref() == Some(&self.stamp)
         {
-            for name in ["s", "hook.mjs", "context", "ready"] {
+            for name in ["s", "hook.mjs", "context", "ready", "switched"] {
                 let _ = fs::remove_file(self.dir.join(name));
             }
             let _ = fs::remove_dir(&self.dir);

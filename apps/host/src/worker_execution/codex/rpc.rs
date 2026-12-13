@@ -7,7 +7,11 @@ use crate::{
     work_slices::{store::uuid, trees},
     worker_execution::{
         WorkerEvent, WorkerPort, WorkerRun,
-        native_resume::{Negotiation, Request, Response, matches_store},
+        native_resume::{
+            Negotiation, Request, Response, Verified,
+            evidence::{self, Unique, require_scope},
+            matches_store,
+        },
     },
     worker_runtime_contract::{Enforcement, Mode, ModeCapability, ProviderCapability, Resume},
 };
@@ -28,6 +32,9 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, timeout, timeout_at},
 };
+
+#[path = "../acp_native.rs"]
+pub(crate) mod acp;
 
 pub(crate) type Exchange<'a> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>;
 
@@ -58,6 +65,10 @@ pub(crate) fn manifest(path: &Path) -> Option<Value> {
 }
 
 fn installed(h: &Harnesses, spec: &Spec) -> Option<PathBuf> {
+    Some(checked_install(h, spec)?.0)
+}
+
+fn checked_install(h: &Harnesses, spec: &Spec) -> Option<(PathBuf, Value)> {
     if !cfg!(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -83,7 +94,11 @@ fn installed(h: &Harnesses, spec: &Spec) -> Option<PathBuf> {
     {
         return None;
     }
-    if let Some(binary) = record.binary()
+    // installation.rs deliberately uses uv + requirements hashes for
+    // managed Vibe, not the standalone registry tarball. Its locator checks
+    // the exact lock digest; all binary installs keep the registry check.
+    if spec.id != "mistral-vibe"
+        && let Some(binary) = record.binary()
         && receipt["integrity"] != format!("sha256:{}", binary.sha256)
     {
         return None;
@@ -95,7 +110,14 @@ fn installed(h: &Harnesses, spec: &Spec) -> Option<PathBuf> {
         && launch::executable(&exe)
         && m.is_file()
         && m.mode() & 0o6022 == 0)
-        .then_some(exe)
+        .then_some((exe, receipt))
+}
+
+pub(crate) fn native_verified(h: &Harnesses, run: &WorkerRun, spec: &Spec) -> Option<Verified> {
+    validate(h, run, spec).ok()?;
+    let (exe, receipt) = checked_install(h, spec)?;
+    let base = h.0.root.join("harnesses").join(spec.id);
+    evidence::verified(run, json!([receipt, exe]), &base.join("worker-auth.json"))
 }
 
 pub(crate) fn describe(h: &Harnesses, spec: &Spec) -> ProviderCapability {
@@ -184,6 +206,15 @@ fn validate(h: &Harnesses, run: &WorkerRun, spec: &Spec) -> Result<String, E> {
                 return Err(E::PolicyUnsupported);
             }
         }
+    }
+    if spec.id == "mistral-vibe"
+        && run.cwd.ancestors().any(|p| {
+            [".vibe", ".env"].iter().any(|file| {
+                !matches!(p.join(file).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            })
+        })
+    {
+        return Err(E::PolicyUnsupported);
     }
     let input = json!({"operation":run.operation_id,"build":b,"attempt":a,
                        "slice":run.slice,"specification":run.specification});
@@ -291,36 +322,6 @@ fn command(
         }
     }
     Ok((c, home, prompt))
-}
-
-// Tree::managed reserves a fresh immutable marker before spawning a scoped
-// child, and rejects an existing marker even in fallback mode. Refuse exec
-// without that reservation. This is NOT proof of membership: the normal
-// admission gate still runs next, and the live Tree is checked at each fence.
-fn require_scope(cmd: &mut Command, run: &WorkerRun) -> Result<(), E> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let marker = run
-        .data_root
-        .join("acp-scopes")
-        .join(format!("worker-{}.launch", run.operation_id));
-    let path = CString::new(marker.as_os_str().as_bytes()).map_err(|_| E::PolicyUnsupported)?;
-    // SAFETY: the owned C string lives in the closure. Only async-signal-safe
-    // metadata inspection and stack values are used between fork and exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            let mut stat: libc::stat = std::mem::zeroed();
-            if libc::lstat(path.as_ptr(), &mut stat) != 0
-                || stat.st_mode & libc::S_IFMT != libc::S_IFREG
-                || stat.st_mode & 0o077 != 0
-                || stat.st_nlink != 1
-                || stat.st_uid != libc::geteuid()
-            {
-                return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
-            }
-            Ok(())
-        });
-    }
-    Ok(())
 }
 
 fn failure(code: E, sent: bool) -> RunFailure {
@@ -593,6 +594,80 @@ impl Rpc<'_> {
         Ok(response)
     }
 
+    pub(crate) fn is_native(&self) -> bool {
+        self.native.is_some()
+    }
+
+    // The factory path is launch configuration, not permission to open a
+    // session. Even a prior binding is revealed only after Launched and Open.
+    pub(crate) async fn native_open(
+        &mut self,
+        run: &WorkerRun,
+        store: &Path,
+    ) -> Result<Option<String>, E> {
+        let Response::Open {
+            store: actual,
+            restore,
+        } = self.native_request(run, Request::Open).await?
+        else {
+            return Err(E::Protocol);
+        };
+        if actual.as_os_str() != store.as_os_str() {
+            return Err(E::PolicyUnsupported);
+        }
+        Ok(restore)
+    }
+
+    // No error from a provider is a Missing signal. A wholly empty, intact
+    // one-session store is independently checked here and by the Host. Do
+    // this only after verifying the provider can perform the requested RPC.
+    pub(crate) async fn resolve(
+        &mut self,
+        run: &WorkerRun,
+        store: &Path,
+        restore: Option<String>,
+    ) -> Result<Option<String>, E> {
+        self.membership()?;
+        if let Some(id) = restore {
+            if evidence::session(run, store, &id) {
+                return Ok(Some(id));
+            }
+            if !evidence::missing(run, store, &id)
+                || !matches!(
+                    self.native_request(run, Request::Missing { id }).await?,
+                    Response::Replacement
+                )
+            {
+                return Err(E::PolicyUnsupported);
+            }
+        }
+        evidence::empty(run, store)
+            .then_some(None)
+            .ok_or(E::PolicyUnsupported)
+    }
+
+    pub(crate) async fn prompt(
+        &mut self,
+        run: &WorkerRun,
+        store: &Path,
+        id: &str,
+        policy: Option<[u8; 32]>,
+        base: String,
+    ) -> Result<String, E> {
+        if !evidence::session(run, store, id) {
+            return Err(E::PolicyUnsupported);
+        }
+        let ready = Request::Ready {
+            id: id.to_owned(),
+            policy: policy.ok_or(E::PolicyUnsupported)?,
+            bridge_context: None,
+        };
+        let Response::Prompt { history } = self.native_request(run, ready).await? else {
+            return Err(E::Protocol);
+        };
+        run.prompt_with_native(base, history)
+    }
+
     pub fn active(&self) -> Result<(), E> {
         if self.events.is_closed()
             || *self.stop.borrow()
@@ -764,56 +839,10 @@ fn worker_key(home: &Path, field: &str) -> Result<String, E> {
     Ok(value.into())
 }
 
-// Value's usual last-key-wins semantics are unsafe for permission choices,
-// session identity and mode evidence. Reject ambiguous fields at every depth.
-struct Unique(Value);
-
-impl<'de> serde::Deserialize<'de> for Unique {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
-        struct Strict;
-        impl<'input> Visitor<'input> for Strict {
-            type Value = Unique;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("unambiguous JSON")
-            }
-            fn visit_unit<A>(self) -> Result<Unique, A> {
-                Ok(Unique(Value::Null))
-            }
-            fn visit_bool<A>(self, b: bool) -> Result<Unique, A> {
-                Ok(Unique(b.into()))
-            }
-            fn visit_i64<A>(self, n: i64) -> Result<Unique, A> {
-                Ok(Unique(n.into()))
-            }
-            fn visit_u64<A>(self, n: u64) -> Result<Unique, A> {
-                Ok(Unique(n.into()))
-            }
-            fn visit_f64<A: Error>(self, n: f64) -> Result<Unique, A> {
-                serde_json::Number::from_f64(n)
-                    .map(|v| Unique(v.into()))
-                    .ok_or_else(|| A::custom("invalid number"))
-            }
-            fn visit_str<A>(self, s: &str) -> Result<Unique, A> {
-                Ok(Unique(s.into()))
-            }
-            fn visit_seq<A: SeqAccess<'input>>(self, mut a: A) -> Result<Unique, A::Error> {
-                let mut items = vec![];
-                while let Some(Unique(v)) = a.next_element()? {
-                    items.push(v);
-                }
-                Ok(Unique(Value::Array(items)))
-            }
-            fn visit_map<A: MapAccess<'input>>(self, mut a: A) -> Result<Unique, A::Error> {
-                let mut fields = serde_json::Map::new();
-                while let Some((k, Unique(v))) = a.next_entry::<String, Unique>()? {
-                    if fields.insert(k, v).is_some() {
-                        return Err(A::Error::custom("duplicate field"));
-                    }
-                }
-                Ok(Unique(Value::Object(fields)))
-            }
-        }
-        d.deserialize_any(Strict)
-    }
-}
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "Only the joined Worker tests provision pinned peers"
+)]
+#[path = "../native_install_fixture.rs"]
+pub(crate) mod fixture;

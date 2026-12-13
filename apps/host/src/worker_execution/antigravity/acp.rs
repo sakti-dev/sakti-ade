@@ -1,74 +1,19 @@
 use super::{OPTION, VERSION};
 use crate::{
-    harnesses::worker_rpc::{Rpc, token},
-    worker_execution::WorkerRun,
+    harnesses::worker_rpc::{
+        Rpc,
+        acp::{bound, field, listed, result, setting},
+        token,
+    },
+    worker_execution::{
+        WorkerRun,
+        native_resume::{antigravity as resume, evidence},
+    },
 };
 use sakti_runtime_contract::RunErrorCode as E;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
-
-fn field(v: &Value) -> Result<&str, E> {
-    v.as_str().filter(|s| token(s)).ok_or(E::Protocol)
-}
-
-fn result(frame: &Value, request: u64) -> Result<&Value, E> {
-    if frame["jsonrpc"] != "2.0"
-        || frame["id"].as_u64() != Some(request)
-        || frame.get("method").is_some()
-    {
-        return Err(E::Protocol);
-    }
-    match (frame.get("result"), frame.get("error")) {
-        (Some(v), None) if v.is_object() => Ok(v),
-        (None, Some(e)) if e["code"].as_i64() == Some(-32000) => Err(E::AuthRequired),
-        _ => Err(E::Protocol),
-    }
-}
-
-fn setting<'a>(options: &'a Value, key: &str, target: Option<&str>) -> Result<&'a str, E> {
-    let invalid = if key == "mode" {
-        E::PolicyUnsupported
-    } else {
-        E::UnsupportedConfiguration
-    };
-    let list = options
-        .as_array()
-        .filter(|v| v.len() <= 128)
-        .ok_or(invalid)?;
-    let mut matches = list
-        .iter()
-        .filter(|v| v["id"] == key || v["category"] == key);
-    let row = matches.next().ok_or(invalid)?;
-    if matches.next().is_some()
-        || row["type"] != "select"
-        || row["id"] != key
-        || (key == "mode" && row["category"] != "mode")
-    {
-        return Err(invalid);
-    }
-    let current = field(&row["currentValue"]).map_err(|_| invalid)?;
-    let mut values = BTreeSet::new();
-    for group in row["options"]
-        .as_array()
-        .filter(|v| v.len() <= 128)
-        .ok_or(invalid)?
-    {
-        let items = match group.get("options") {
-            Some(inner) => inner.as_array().ok_or(invalid)?.as_slice(),
-            None => std::slice::from_ref(group),
-        };
-        for item in items {
-            if values.len() >= 128 || !values.insert(field(&item["value"]).map_err(|_| invalid)?) {
-                return Err(invalid);
-            }
-        }
-    }
-    if !values.contains(current) || target.is_some_and(|value| !values.contains(value)) {
-        return Err(invalid);
-    }
-    Ok(current)
-}
+use std::{collections::BTreeSet, path::Path};
 
 fn policy(options: &Value) -> Result<(), E> {
     if setting(options, "mode", Some("default"))? != "default" {
@@ -87,6 +32,9 @@ async fn call(wire: &mut Rpc<'_>, id: u64, method: &str, params: Value) -> Resul
         }
         // No incoming permission request (or other action) during negotiation.
         if frame.get("id").is_some()
+            || frame.get("result").is_some()
+            || frame.get("error").is_some()
+            || frame["params"].get("turnId").is_some()
             || frame["jsonrpc"] != "2.0"
             || frame["method"] != "session/update"
             || !params["sessionId"].is_string()
@@ -188,7 +136,16 @@ fn one_shot(
     selected
 }
 
-pub(super) async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, prompt: String) -> Result<(), E> {
+pub(super) async fn turn(
+    wire: &mut Rpc<'_>,
+    run: &WorkerRun,
+    mut prompt: String,
+    store: Option<&Path>,
+) -> Result<(), E> {
+    let mut restore = match store {
+        Some(dir) => wire.native_open(run, dir).await?,
+        None => None,
+    };
     let init = call(
         wire,
         1,
@@ -206,14 +163,42 @@ pub(super) async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, prompt: String) ->
     {
         return Err(E::PolicyUnsupported);
     }
-    let new = call(
-        wire,
-        2,
-        "session/new",
-        json!({"cwd":run.cwd,"mcpServers":[]}),
-    )
-    .await?;
-    let sid = field(&new["sessionId"])?;
+    if let Some(dir) = store {
+        let caps = &init["agentCapabilities"]["sessionCapabilities"];
+        if !caps["resume"].is_object() || !caps["list"].is_object() {
+            return Err(E::PolicyUnsupported);
+        }
+        let inventory = call(wire, 10, "session/list", json!({"cwd":run.cwd})).await?;
+        let expected = if evidence::empty(run, dir) {
+            None
+        } else {
+            restore.clone()
+        };
+        if !listed(&inventory, &run.cwd, expected.as_deref()) {
+            return Err(E::PolicyUnsupported);
+        }
+        restore = wire.resolve(run, dir, restore).await?;
+        if restore != expected {
+            return Err(E::PolicyUnsupported);
+        }
+    }
+    let new = if let Some(id) = restore.as_deref() {
+        let mut frame = resume::restore(run, &init, id).ok_or(E::PolicyUnsupported)?;
+        call(wire, 2, "session/resume", frame["params"].take()).await?
+    } else {
+        call(
+            wire,
+            2,
+            "session/new",
+            json!({"cwd":run.cwd,"mcpServers":[]}),
+        )
+        .await?
+    };
+    let sid = if store.is_some() {
+        bound(&new, &run.cwd, restore.as_deref())?
+    } else {
+        field(&new["sessionId"])?
+    };
     if new.get("cwd").is_some_and(|p| p != &json!(run.cwd))
         || new
             .get("modes")
@@ -257,8 +242,25 @@ pub(super) async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, prompt: String) ->
         Ok(())
     };
     verified(&options)?;
-    // ACP 1 has no portable turn identifier: one fresh process, one new session,
-    // one outstanding prompt. Never resume, steer, or reuse authorization IDs.
+    if let Some(dir) = store {
+        // Resume need not echo a session ID. A single exact worktree listing,
+        // then the scoped options response, anchor that request. No startup
+        // permission request or user/tool work is served by call().
+        let inventory = call(wire, 11, "session/list", json!({"cwd":run.cwd})).await?;
+        let link = wire.home.join(".gemini/antigravity-cli/conversations");
+        if !listed(&inventory, &run.cwd, Some(sid))
+            || !std::fs::read_link(link).is_ok_and(|p| p.as_os_str() == dir.as_os_str())
+        {
+            return Err(E::PolicyUnsupported);
+        }
+        let observed = evidence::policy(
+            run,
+            setting(&options, "model", None)?,
+            Some(setting(&options, OPTION, None)?),
+        );
+        prompt = wire.prompt(run, dir, sid, observed, prompt).await?;
+    }
+    // One fresh process and one outstanding prompt. Never reuse permission IDs.
     let mut requests = BTreeSet::new();
     let mut tools = BTreeSet::new();
     wire.dispatch(
@@ -267,6 +269,9 @@ pub(super) async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, prompt: String) ->
         |frame| {
             let update = &frame["params"]["update"];
             frame["jsonrpc"] == "2.0"
+                && frame.get("error").is_none()
+                && frame.get("result").is_none()
+                && frame["params"].get("turnId").is_none()
                 && frame["method"] == "session/update"
                 && frame["params"]["sessionId"] == sid
                 && match update["sessionUpdate"].as_str() {

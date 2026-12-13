@@ -1,10 +1,17 @@
 //! Pinned Pi 0.99 JSONL: a prompt response is preflight, not completion.
-//! Only one command outstanding; no steering, retry, session or bash RPC.
+//! One outstanding command; no steering, retry, implicit restore or bash RPC.
 use super::launch::{self, Launch};
-use crate::worker_execution::{WorkerEvent, WorkerRun};
+use crate::worker_execution::{
+    WorkerEvent, WorkerRun,
+    native_resume::{Negotiation, Request, Response, evidence, pi as resume},
+};
 use sakti_runtime_contract::RunErrorCode as E;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
@@ -23,14 +30,24 @@ pub(super) struct Rpc {
     frames: usize,
     bytes: usize,
     pub uncertain: bool,
+    native: bool,
+    store: Option<PathBuf>,
+    prior: usize,
 }
 
 #[derive(PartialEq)]
 pub(super) struct State {
-    session: String,
+    pub session: String,
     provider: String,
     id: String,
     thinking: String,
+}
+
+impl State {
+    pub(super) fn policy(&self, run: &WorkerRun) -> Result<[u8; 32], E> {
+        let model = format!("{}/{}", self.provider, self.id);
+        evidence::policy(run, &model, Some(&self.thinking)).ok_or(CONFIG)
+    }
 }
 
 fn string(v: &Value) -> Result<&str, E> {
@@ -57,13 +74,16 @@ fn reason(error: &Value) -> E {
 }
 
 impl Rpc {
-    pub fn new(input: ChildStdin, output: ChildStdout) -> Self {
+    pub fn new(input: ChildStdin, output: ChildStdout, native: bool) -> Self {
         Self {
             input: Some(input),
             output: BufReader::new(output),
             frames: 0,
             bytes: 0,
             uncertain: false,
+            native,
+            store: None,
+            prior: 0,
         }
     }
 
@@ -87,7 +107,13 @@ impl Rpc {
                 break;
             }
         }
-        let v: Value = serde_json::from_slice(&line).map_err(|_| BAD)?;
+        let v = if self.native {
+            serde_json::from_slice::<evidence::Unique>(&line)
+                .map_err(|_| BAD)?
+                .0
+        } else {
+            serde_json::from_slice(&line).map_err(|_| BAD)?
+        };
         if !v.is_object() || !v["type"].is_string() {
             return Err(BAD);
         }
@@ -131,7 +157,10 @@ impl Rpc {
             || s["isCompacting"] != false
             || s["pendingMessageCount"] != 0
             || s["messageCount"] != count
-            || !s["sessionFile"].is_null()
+            || match &self.store {
+                Some(dir) => !resume::idle(&s, dir, string(&s["sessionId"])?),
+                None => !s["sessionFile"].is_null(),
+            }
         {
             self.uncertain = true;
             return Err(BAD);
@@ -160,7 +189,7 @@ impl Rpc {
         if models.is_empty() {
             return Err(E::AuthRequired);
         }
-        let state = self.state(0).await?;
+        let state = self.state(self.prior).await?;
         let config = &run.selection.configuration;
         let effective = (state.provider.as_str(), state.id.as_str());
         if launch::model(&format!("{}/{}", state.provider, state.id)) != Some(effective)
@@ -193,6 +222,30 @@ impl Rpc {
             Some(pid) => WorkerEvent::Launched(pid, tx),
             None => WorkerEvent::Dispatch(tx),
         };
+        self.ack(events, event, rx).await
+    }
+
+    pub(super) async fn negotiate(
+        &mut self,
+        events: &mpsc::Sender<WorkerEvent>,
+        run: &WorkerRun,
+        request: Request,
+    ) -> Result<Response, E> {
+        let (ack, response) = oneshot::channel();
+        let event = WorkerEvent::Native(Negotiation {
+            operation: run.operation_id.clone(),
+            request,
+            ack,
+        });
+        self.ack(events, event, response).await
+    }
+
+    async fn ack<T>(
+        &mut self,
+        events: &mpsc::Sender<WorkerEvent>,
+        event: WorkerEvent,
+        rx: oneshot::Receiver<T>,
+    ) -> Result<T, E> {
         // Any bytes between commands (including while a durable ack is
         // outstanding) are not attributable to our future prompt.
         tokio::select! {
@@ -206,6 +259,48 @@ impl Rpc {
                 rx.await.map_err(|_| E::Cancelled)
             } => result,
         }
+    }
+
+    pub(super) async fn switch(
+        &mut self,
+        run: &WorkerRun,
+        dir: &Path,
+        restore: Option<&str>,
+    ) -> Result<State, E> {
+        use std::{fs, os::unix::fs::OpenOptionsExt};
+        // 0.99.0 _setSessionFile initializes a zero-length file in place.
+        // Never point it at an absent old session: doing so silently creates
+        // an unrelated session. O_EXCL is permitted only after Open (first)
+        // or a durable Replacement grant. Pi owns the ID/header format.
+        self.prior = if let Some(id) = restore {
+            evidence::pi_messages(run, dir, id)
+                .filter(|count| *count > 0)
+                .ok_or(BAD)?
+        } else {
+            if !evidence::empty(run, dir) {
+                return Err(BAD);
+            }
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(dir.join("session"))
+                .map_err(|_| BAD)?;
+            0
+        };
+        let frame = resume::restore(run, dir).ok_or(BAD)?;
+        let result = self.call("switch_session", frame).await?;
+        if result["cancelled"] != false {
+            return Err(BAD);
+        }
+        self.store = Some(dir.to_owned());
+        let state = self.configure(run).await?;
+        if restore.is_some_and(|id| id != state.session)
+            || evidence::pi_messages(run, dir, &state.session) != Some(self.prior)
+        {
+            return Err(BAD);
+        }
+        Ok(state)
     }
 
     async fn event(&mut self, expected: &str) -> Result<Value, E> {
@@ -338,13 +433,11 @@ impl Rpc {
         Ok(results)
     }
 
-    pub async fn turn(&mut self, launch: &Launch, state: State) -> Result<String, E> {
+    pub async fn turn(&mut self, launch: &Launch, state: State, prompt: &str) -> Result<String, E> {
         // Set before starting a potentially partial write. A failed preflight
         // response after this point is not evidence that replay is safe.
         self.uncertain = true;
-        let reply = self
-            .call("prompt", json!({"message":launch.prompt}))
-            .await?;
+        let reply = self.call("prompt", json!({"message":prompt})).await?;
         if reply["disposition"] != "started" {
             return Err(BAD);
         }
@@ -355,7 +448,7 @@ impl Rpc {
         loop {
             self.event("turn_start").await?;
             if count == 2 {
-                self.input_messages(&launch.prompt).await?;
+                self.input_messages(prompt).await?;
             }
             let msg = self.assistant(&state).await?;
             let mut calls = BTreeMap::new();
@@ -406,7 +499,10 @@ impl Rpc {
             }
         }
         self.event("agent_settled").await?;
-        if self.state(count).await? != state || !launch.public(&text) {
+        if self.state(self.prior + count).await? != state
+            || (self.store.is_some() && text.contains(&state.session))
+            || !launch.public(&text)
+        {
             return Err(BAD);
         }
         Ok(text)

@@ -22,6 +22,8 @@ use tokio::sync::oneshot;
 pub(crate) mod antigravity;
 #[path = "codex/resume.rs"]
 pub(crate) mod codex;
+#[path = "native_evidence.rs"]
+pub(crate) mod evidence;
 #[path = "pi/resume.rs"]
 pub(crate) mod pi;
 

@@ -7,17 +7,58 @@ mod codex;
 pub(super) mod dispatch;
 #[path = "pi/mod.rs"]
 mod pi;
+#[path = "vibe.rs"]
+mod vibe;
 
 use crate::{
     harnesses::Harnesses,
+    lifecycle_contract::PermissionMode,
     worker_execution::{native_resume::Registration, restricted},
 };
 use std::sync::Arc;
 
-// Integration owner only: register one verifier/factory pair per reviewed
-// provider and mode, after pinned managed-binary crash/restart conformance.
+// Candidate pairs stay compile-checked together. Enrollment is a separate,
+// deliberately empty allowlist: fixture peers and local credential generations
+// do not prove managed restart, account continuity or approval parity.
+fn candidates() -> [Registration; 6] {
+    use PermissionMode::{AcceptEdits, AskForApproval, FullAccess};
+    let pi = |mode| Registration {
+        agent: "pi",
+        mode,
+        verified: pi::native_verified,
+        port: pi::native_port,
+    };
+    [
+        Registration {
+            agent: "codex",
+            mode: FullAccess,
+            verified: codex::native_verified,
+            port: codex::native_port,
+        },
+        Registration {
+            agent: "antigravity",
+            mode: FullAccess,
+            verified: antigravity::native_verified,
+            port: antigravity::native_port,
+        },
+        Registration {
+            agent: "mistral-vibe",
+            mode: FullAccess,
+            verified: vibe::native_verified,
+            port: vibe::native_port,
+        },
+        pi(FullAccess),
+        pi(AskForApproval),
+        pi(AcceptEdits),
+    ]
+}
+
 pub(super) fn native_registrations() -> Vec<Registration> {
-    Vec::new()
+    const APPROVED: &[(&str, PermissionMode)] = &[];
+    candidates()
+        .into_iter()
+        .filter(|entry| APPROVED.contains(&(entry.agent, entry.mode)))
+        .collect()
 }
 
 pub(super) fn backends(runtime: &Harnesses) -> Vec<dispatch::Backend> {
@@ -49,3 +90,7 @@ pub(super) fn backends(runtime: &Harnesses) -> Vec<dispatch::Backend> {
         },
     ]
 }
+
+#[cfg(test)]
+#[path = "native_tests.rs"]
+mod native_tests;

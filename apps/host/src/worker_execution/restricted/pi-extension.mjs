@@ -6,6 +6,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { basename, dirname, join } from "node:path";
 
+const native = process.env.SAKTI_PI_NATIVE === "1";
+delete process.env.SAKTI_PI_NATIVE;
 const socket = process.env.SAKTI_PI_SOCKET;
 const secret = process.env.SAKTI_PI_SECRET;
 delete process.env.SAKTI_PI_SOCKET;
@@ -74,13 +76,33 @@ function ask(line, id) {
 
 export default function install(pi) {
     const block = {block: true, reason: "Worker policy did not authorize this action"};
-    let active;
+    let active, bound;
+    // Native restricted sessions start in memory. Only a successful
+    // switch may arm this operation's freshly installed action hook.
+    const binding = ctx => {
+        const id = ctx.sessionManager.getSessionId();
+        const file = ctx.sessionManager.getSessionFile();
+        if (!id || !file || ctx.cwd !== cwd || process.cwd() !== cwd) return;
+        return createHash("sha256").update([operation, context, id, file].join("\0")).digest("hex");
+    };
+    if (native) {
+        pi.on("session_start", (event, ctx) => {
+            bound = undefined;
+            if (event.reason !== "resume" || active) return;
+            const proof = binding(ctx);
+            if (!proof) return;
+            writeFileSync(join(root, "switched"), proof, {mode: 0o600, flag: "wx"});
+            bound = proof;
+        });
+        pi.on("session_shutdown", () => { bound = undefined; });
+    }
     pi.on("tool_result", event => {
         if (active === event.toolCallId) active = undefined;
     });
     pi.on("tool_call", async (event, ctx) => {
         // Pi can preflight siblings before execution. Do not overlap an
         // approved command with an automatically checked path.
+        if (native && (!bound || binding(ctx) !== bound)) return block;
         if (active || !event.toolCallId || ctx.cwd !== cwd || process.cwd() !== cwd) return block;
         active = event.toolCallId;
         let allowed = false;
@@ -96,6 +118,7 @@ export default function install(pi) {
             };
             const line = canonical(request) + "\n";
             if (Buffer.byteLength(line) > 65536 || !await ask(line, id)) return block;
+            if (native && (!bound || binding(ctx) !== bound)) return block;
             if (active !== event.toolCallId || process.cwd() !== cwd || ctx.cwd !== cwd ||
                 canonical([identify(pi, event), event.input]) !== action) return block;
             allowed = true;

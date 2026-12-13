@@ -5,16 +5,24 @@ mod rpc;
 
 use crate::{
     builds::git,
-    harnesses::{Harnesses, ProcessTree as Tree},
-    worker_execution::{WorkerEvent, WorkerPort, WorkerRun},
+    harnesses::{Harnesses, ProcessTree as Tree, worker_scope_proven_empty},
+    worker_execution::{
+        WorkerEvent, WorkerPort, WorkerRun,
+        native_resume::{Request, Response, Verified, evidence, matches_store},
+        restricted,
+    },
     worker_runtime_contract::{
         Enforcement, Mode, ModeCapability, PiRestriction, ProviderCapability, Resume,
     },
 };
 use launch::Launch;
-use rpc::Rpc;
+use rpc::{Rpc, State};
 use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunFailure};
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, watch},
     task::spawn_blocking,
@@ -42,6 +50,37 @@ pub(crate) fn managed(harnesses: Harnesses) -> WorkerPort {
     })
 }
 
+pub(crate) fn native_verified(harnesses: &Harnesses, run: &WorkerRun) -> Option<Verified> {
+    launch::verified(harnesses, run)
+}
+
+pub(crate) fn native_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
+    let full = harnesses.clone();
+    let dir = store.clone();
+    let unrestricted: WorkerPort = Arc::new(move |run, events, stop| {
+        Box::pin(execute(
+            full.clone(),
+            run,
+            events,
+            stop,
+            None,
+            Some(dir.clone()),
+        ))
+    });
+    // wrap creates a new operation-bound socket/hook and rejects prior answers.
+    let bridge: restricted::RestrictedPiPort = Arc::new(move |run, events, stop, policy| {
+        Box::pin(execute(
+            harnesses.clone(),
+            run,
+            events,
+            stop,
+            Some(policy),
+            Some(store.clone()),
+        ))
+    });
+    restricted::wrap(unrestricted, bridge)
+}
+
 fn failure(code: E, uncertain: bool) -> RunFailure {
     RunFailure {
         code,
@@ -57,23 +96,120 @@ struct Session<'a> {
     harnesses: Harnesses,
     run: WorkerRun,
     launch: Arc<Launch>,
+    store: Option<PathBuf>,
     restriction: Option<PiRestriction>,
     events: &'a mpsc::Sender<WorkerEvent>,
     stop: &'a watch::Receiver<bool>,
 }
 
 impl Session<'_> {
+    fn membership(&self, tree: &Tree) -> Result<(), E> {
+        tree.verify()?;
+        if let Some(dir) = self.store.as_deref()
+            && (!matches_store(&self.run, dir)
+                || !matches!(
+                    worker_scope_proven_empty(&self.run.data_root, &self.run.operation_id),
+                    Ok(Some(false))
+                ))
+        {
+            return Err(E::PolicyUnsupported);
+        }
+        Ok(())
+    }
+
+    async fn request(&self, tree: &Tree, rpc: &mut Rpc, call: Request) -> Result<Response, E> {
+        self.membership(tree)?;
+        let response = rpc.negotiate(self.events, &self.run, call).await?;
+        self.membership(tree)?;
+        Ok(response)
+    }
+
+    fn confirm(&self, dir: &Path, id: &str) -> Result<Option<String>, E> {
+        if !evidence::session(&self.run, dir, id) {
+            return Err(E::PolicyUnsupported);
+        }
+        self.restriction
+            .as_ref()
+            .map(|_| launch::switched(&self.run, dir, id))
+            .transpose()
+    }
+
+    async fn native(
+        &self,
+        tree: &Tree,
+        rpc: &mut Rpc,
+        pid: u32,
+        dir: &Path,
+    ) -> Result<(State, String), E> {
+        let Response::Open { store, restore } = self.request(tree, rpc, Request::Open).await?
+        else {
+            return Err(E::Protocol);
+        };
+        if store.as_os_str() != dir.as_os_str() || restore.is_some() != self.run.follow_up.is_some()
+        {
+            return Err(E::Protocol);
+        }
+        let bootstrap = rpc.configure(&self.run).await?;
+        let policy = bootstrap.policy(&self.run)?;
+        self.launch
+            .verify(&self.run, self.restriction.as_ref(), pid)?;
+        let replacing = restore
+            .as_deref()
+            .is_some_and(|id| evidence::missing(&self.run, dir, id));
+        if replacing {
+            let request = Request::Missing {
+                id: restore.clone().ok_or(E::Protocol)?,
+            };
+            if !matches!(
+                self.request(tree, rpc, request).await?,
+                Response::Replacement
+            ) {
+                return Err(E::Protocol);
+            }
+        }
+        let prior = restore.as_deref().filter(|_| !replacing);
+        self.membership(tree)?;
+        let state = rpc.switch(&self.run, dir, prior).await?;
+        self.launch
+            .verify(&self.run, self.restriction.as_ref(), pid)?;
+        if state.policy(&self.run)? != policy
+            || restore
+                .as_deref()
+                .is_some_and(|id| (id == state.session) == replacing)
+        {
+            return Err(E::PolicyUnsupported);
+        }
+        let ready = Request::Ready {
+            id: state.session.clone(),
+            policy,
+            bridge_context: self.confirm(dir, &state.session)?,
+        };
+        let Response::Prompt { history } = self.request(tree, rpc, ready).await? else {
+            return Err(E::Protocol);
+        };
+        if history.is_some() != replacing {
+            return Err(E::Protocol);
+        }
+        let prompt = self
+            .run
+            .prompt_with_native(self.launch.prompt.clone(), history)?;
+        Ok((state, prompt))
+    }
+
     async fn drive(&self, tree: &mut Tree, rpc: &mut Rpc) -> Result<String, E> {
         let pid = tree.child.id().ok_or(E::Protocol)?;
         if pid <= 1 || unsafe { libc::getpgid(pid as i32) } != pid as i32 {
             return Err(E::PolicyUnsupported);
         }
         let policy = self.restriction.as_ref();
-        let state = timeout(Duration::from_secs(12), async {
-            tree.verify()?;
+        let (state, prompt) = timeout(Duration::from_secs(12), async {
+            self.membership(tree)?;
             rpc.gate(self.events, Some(pid)).await?;
-            tree.verify()?;
-            let state = rpc.configure(&self.run).await?;
+            self.membership(tree)?;
+            let (state, prompt) = match self.store.as_deref() {
+                Some(dir) => self.native(tree, rpc, pid, dir).await?,
+                None => (rpc.configure(&self.run).await?, self.launch.prompt.clone()),
+            };
             // The installation may have changed while Pi initialized. Check
             // again off the async executor, using the same Host-owned locator.
             let h = self.harnesses.clone();
@@ -85,18 +221,24 @@ impl Session<'_> {
                 return Err(E::Unavailable);
             }
             self.launch.verify(&self.run, policy, pid)?;
-            tree.verify()?;
+            if let Some(dir) = self.store.as_deref() {
+                self.confirm(dir, &state.session)?;
+            }
+            self.membership(tree)?;
             rpc.gate(self.events, None).await?;
-            tree.verify()?;
             self.launch.verify(&self.run, policy, pid)?;
+            if let Some(dir) = self.store.as_deref() {
+                self.confirm(dir, &state.session)?;
+            }
+            self.membership(tree)?;
             if *self.stop.borrow() || self.stop.has_changed().is_err() {
                 return Err(E::Cancelled);
             }
-            Ok(state)
+            Ok((state, prompt))
         })
         .await
         .map_err(|_| E::Timeout)??;
-        let text = rpc.turn(&self.launch, state).await?;
+        let text = rpc.turn(&self.launch, state, &prompt).await?;
         // After agent_settled and fresh idle-state evidence, require clean
         // EOF and process exit. A late frame is not a second, implicit turn.
         timeout(Duration::from_secs(2), async {
@@ -116,7 +258,7 @@ impl Session<'_> {
         else {
             return Err(failure(E::Protocol, true));
         };
-        let mut rpc = Rpc::new(input, output);
+        let mut rpc = Rpc::new(input, output, self.store.is_some());
         let result = tokio::select! {
             biased;
             () = git::stopped(self.stop.clone()) => Err(E::Cancelled),
@@ -140,9 +282,22 @@ pub(crate) async fn run_managed(
     stop: watch::Receiver<bool>,
     restriction: Option<PiRestriction>,
 ) -> Result<(), RunFailure> {
+    execute(harnesses, run, events, stop, restriction, None).await
+}
+
+async fn execute(
+    harnesses: Harnesses,
+    run: WorkerRun,
+    events: mpsc::Sender<WorkerEvent>,
+    stop: watch::Receiver<bool>,
+    restriction: Option<PiRestriction>,
+    store: Option<PathBuf>,
+) -> Result<(), RunFailure> {
     let pre = |code| failure(code, false);
+    let dir = store.clone();
     let prepare = move || {
-        let (launch, command) = Launch::prepare(&harnesses, &run, restriction.as_ref())?;
+        let (launch, command) =
+            Launch::prepare(&harnesses, &run, restriction.as_ref(), dir.as_deref())?;
         Ok::<_, E>((launch, command, harnesses, run, restriction))
     };
     let (launch, command, harnesses, run, restriction) = tokio::select! {
@@ -161,6 +316,7 @@ pub(crate) async fn run_managed(
         harnesses,
         run,
         launch: Arc::new(launch),
+        store,
         restriction,
         events: &events,
         stop: &stop,
@@ -202,4 +358,29 @@ fn group_gone(pid: u32) -> bool {
     pid > 1
         && unsafe { libc::kill(-(pid as i32), 0) } < 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(test)]
+pub(super) fn controlled_proof(run: &WorkerRun, dir: &Path, id: &str) -> bool {
+    launch::switched(run, dir, id).is_ok()
+}
+
+#[cfg(test)]
+pub(super) async fn controlled_switch(
+    run: &WorkerRun,
+    dir: &Path,
+    restore: Option<&str>,
+    child: &mut tokio::process::Child,
+) -> Result<[u8; 32], E> {
+    let mut rpc = Rpc::new(
+        child.stdin.take().unwrap(),
+        child.stdout.take().unwrap(),
+        true,
+    );
+    let bootstrap = rpc.configure(run).await?;
+    let switched = rpc.switch(run, dir, restore).await?;
+    rpc.close().await?;
+    let policy = switched.policy(run)?;
+    assert_eq!(policy, bootstrap.policy(run)?);
+    Ok(policy)
 }
