@@ -79,6 +79,7 @@ impl Host {
                 .env("SAKTI_PLAN_PI_MODEL", model);
             for key in [
                 "PATH",
+                "PI_CODING_AGENT_DIR",
                 "OPENAI_API_KEY",
                 "ANTHROPIC_API_KEY",
                 "GEMINI_API_KEY",

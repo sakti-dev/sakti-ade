@@ -1,7 +1,7 @@
 //! Audited native Pi v0.99.0 + managed pi-acp v0.0.36 only. The bridge
 //! explicitly passes PI_ACP_PI_COMMAND when spawning the native RPC process.
 //! Do not authorize unverified global bridges or bare native launchers.
-use super::super::{disk, installation::Active, launch, registry::Record};
+use super::super::{disk, installation::Active, launch, pi_configured, registry::Record};
 use sakti_runtime_contract::RunErrorCode as E;
 use serde_json::Value;
 use std::{
@@ -74,6 +74,7 @@ pub(in super::super) fn guard(
     rec: &Record,
     exe: &Path,
     staged: Option<&Active>,
+    model: Option<&str>,
 ) -> Result<Option<Guard>, E> {
     if rec.key() != "pi" || rec.version != "0.0.36" {
         return Ok(None);
@@ -150,9 +151,8 @@ pub(in super::super) fn guard(
         .env("SAKTI_PI_NODE", node)
         .env("SAKTI_PI_ENTRY", entry)
         .env("SAKTI_PI_RECEIPT", g.dir.join("invoked"));
-    // Do not copy credentials, read a keyring, inherit Node preload paths, run auth,
-    // or admit shell-backed credential settings. Only pass provider env values already
-    // available to this Host to the same local provider invocation.
+    // Forward known provider keys and TLS settings. An explicitly selected
+    // declarative model can supply its own key through the shared Pi importer.
     for k in [
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -166,6 +166,11 @@ pub(in super::super) fn guard(
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }
+    }
+    if let Some((provider, model)) = model.and_then(pi_configured::model)
+        && let Some(configured) = pi_configured::configured(provider, model)?
+    {
+        configured.configure(&agent, cmd)?;
     }
     Ok(Some(g))
 }

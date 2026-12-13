@@ -1,5 +1,5 @@
 //! Import declarative model definitions from the Host user's Pi profile.
-//! The Worker receives only the selected model in its private agent directory.
+//! The child receives only the selected model in its private agent directory.
 use reqwest::Url;
 use sakti_protocol::AgentModel;
 use sakti_runtime_contract::RunErrorCode as E;
@@ -14,9 +14,20 @@ use std::{
 const LIMIT: u64 = 1024 * 1024;
 const KEY_ENV: &str = "SAKTI_PI_CONFIGURED_API_KEY";
 
-pub(super) struct Model {
+pub(crate) struct Model {
     definition: Value,
     key: String,
+}
+
+pub(crate) fn model(value: &str) -> Option<(&str, &str)> {
+    let (provider, id) = value.split_once('/')?;
+    let valid = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_./:".contains(&c))
+    };
+    (value.len() <= 256 && valid(provider) && valid(id)).then_some((provider, id))
 }
 
 fn source() -> Option<PathBuf> {
@@ -141,7 +152,7 @@ impl Model {
         })
     }
 
-    pub(super) fn configure(
+    pub(crate) fn configure(
         self,
         agent: &Path,
         command: &mut tokio::process::Command,
@@ -177,14 +188,14 @@ fn select(config: &Value, provider_id: &str, id: &str) -> Result<Option<Model>, 
         .ok_or(E::UnsupportedConfiguration)
 }
 
-pub(super) fn configured(provider: &str, id: &str) -> Result<Option<Model>, E> {
+pub(crate) fn configured(provider: &str, id: &str) -> Result<Option<Model>, E> {
     let Some(config) = source().and_then(|path| read(&path)) else {
         return Ok(None);
     };
     select(&config, provider, id)
 }
 
-pub(super) fn inventory() -> Vec<AgentModel> {
+pub(crate) fn inventory() -> Vec<AgentModel> {
     let Some(config) = source().and_then(|path| read(&path)) else {
         return vec![];
     };
@@ -198,7 +209,7 @@ pub(super) fn inventory() -> Vec<AgentModel> {
         .filter_map(|(provider, value)| {
             let id = value["id"].as_str()?;
             let model_id = format!("{provider}/{id}");
-            if super::launch::model(&model_id) != Some((provider, id))
+            if model(&model_id) != Some((provider, id))
                 || !matches!(select(&config, provider, id), Ok(Some(_)))
             {
                 return None;

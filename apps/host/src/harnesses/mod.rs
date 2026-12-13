@@ -12,6 +12,7 @@ mod disk;
 mod http;
 mod installation;
 mod launch;
+pub(crate) mod pi_configured;
 mod preflight;
 pub(crate) mod process;
 mod providers;

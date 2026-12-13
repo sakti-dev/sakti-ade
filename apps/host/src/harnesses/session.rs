@@ -389,7 +389,9 @@ pub(super) async fn exchange_inner(
         return Err(pre(E::Cancelled));
     }
     let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
-    let pi_guard = providers::pi::guard(&mut command, root, cwd, rec, path, staged).map_err(pre)?;
+    let model = input.and_then(|input| input.config.model.as_deref());
+    let pi_guard =
+        providers::pi::guard(&mut command, root, cwd, rec, path, staged, model).map_err(pre)?;
     let worker_tools = if let (Some((_, op)), Some(input)) = (worker, input) {
         toolkits::worker(root, cwd, op)
             .await
@@ -420,6 +422,7 @@ pub(super) async fn exchange_inner(
             .join("harnesses/worker-homes")
             .join(uuid::Uuid::new_v4().to_string());
         super::disk::directory(&home).map_err(|_| pre(E::Unavailable))?;
+        providers::vibe::worker_profile(&home).map_err(pre)?;
         command
             .env("VIBE_HOME", &home)
             .env_remove("VIBE_DISABLED_TOOLS")
@@ -431,6 +434,9 @@ pub(super) async fn exchange_inner(
             command_grant =
                 super::vibe_codedb_command::prepare(&mut command, &home, root, cwd, operation)
                     .await;
+            if command_grant.is_some() {
+                providers::vibe::codedb_launcher(&mut command, &home).map_err(pre)?;
+            }
         }
         #[cfg(target_os = "linux")]
         {

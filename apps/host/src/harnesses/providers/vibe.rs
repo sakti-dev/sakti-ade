@@ -1,6 +1,12 @@
 use super::super::disk;
 use sakti_runtime_contract::RunErrorCode as Code;
-use std::{fs, path::Path, sync::Mutex};
+use std::{
+    env, fs,
+    io::{ErrorKind, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use tokio::process::Command;
 
 pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
@@ -111,4 +117,163 @@ pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
 
 fn present(path: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+// Keep the managed Worker home and its tool policy. Only import declarative
+// model settings and let the pinned Vibe process open its own OS login.
+pub(in super::super) fn worker_profile(home: &Path) -> Result<(), Code> {
+    let source = env::var_os("VIBE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".vibe")));
+    let Some(source) = source.filter(|path| path.is_absolute()) else {
+        return Ok(());
+    };
+    import_worker_profile(&source, home)
+}
+
+pub(in super::super) fn codedb_launcher(command: &mut Command, home: &Path) -> Result<(), Code> {
+    let module = home.join("sakti-vibe-python");
+    disk::write(
+        &module.join("sitecustomize.py"),
+        include_bytes!("vibe-codedb-site.py"),
+    )
+    .map_err(|_| Code::Unavailable)?;
+    command
+        .env("PYTHONPATH", module)
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONSAFEPATH", "1");
+    Ok(())
+}
+
+fn import_worker_profile(source: &Path, home: &Path) -> Result<(), Code> {
+    if let Some(value) = read_profile(&source.join("config.toml"), 1024 * 1024)? {
+        let config = value
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| Code::UnsupportedConfiguration)?;
+        let mut imported = toml_edit::DocumentMut::new();
+        for name in ["active_model", "models", "providers"] {
+            if let Some(value) = config.get(name) {
+                imported[name] = value.clone();
+            }
+        }
+        if let Some(providers) = imported.get("providers")
+            && !providers.as_array().is_some_and(toml_edit::Array::is_empty)
+        {
+            let providers = providers
+                .clone()
+                .into_array_of_tables()
+                .map_err(|_| Code::UnsupportedConfiguration)?;
+            // A command may supply the provider's credential in the CLI.
+            // Refuse it here instead of silently switching authentication.
+            if providers.iter().any(|provider| {
+                provider
+                    .get("credential_command")
+                    .is_some_and(|item| !item.as_array().is_some_and(toml_edit::Array::is_empty))
+            }) {
+                return Err(Code::UnsupportedConfiguration);
+            }
+        }
+        if !imported.is_empty() {
+            disk::write(&home.join("config.toml"), imported.to_string().as_bytes())
+                .map_err(|_| Code::Unavailable)?;
+        }
+    }
+    if let Some(value) = read_profile(&source.join("auth_mechanism.json"), 4096)? {
+        let state: serde_json::Value =
+            serde_json::from_str(&value).map_err(|_| Code::UnsupportedConfiguration)?;
+        let mechanism = state["mechanism"]
+            .as_str()
+            .filter(|value| matches!(*value, "api_key" | "oidc"))
+            .ok_or(Code::UnsupportedConfiguration)?;
+        disk::json(
+            &home.join("auth_mechanism.json"),
+            &serde_json::json!({"mechanism": mechanism, "source": "explicit"}),
+        )
+        .map_err(|_| Code::Unavailable)?;
+    }
+    Ok(())
+}
+
+fn read_profile(path: &Path, limit: u64) -> Result<Option<String>, Code> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Code::UnsupportedConfiguration),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|_| Code::UnsupportedConfiguration)?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o022 != 0
+        || metadata.len() > limit
+    {
+        return Err(Code::UnsupportedConfiguration);
+    }
+    let mut text = String::new();
+    file.take(limit + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| Code::UnsupportedConfiguration)?;
+    (text.len() as u64 <= limit)
+        .then_some(Some(text))
+        .ok_or(Code::UnsupportedConfiguration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_models_and_keyring_selection_without_cli_tools() {
+        let root =
+            std::env::temp_dir().join(format!("sakti-vibe-profile-{}", uuid::Uuid::new_v4()));
+        let source = root.join("source");
+        let home = root.join("worker");
+        disk::write(
+            &source.join("config.toml"),
+            br#"
+active_model = "custom"
+enable_mcp = true
+[[hooks]]
+command = "irrelevant"
+[[models]]
+alias = "custom"
+provider = "local"
+[[providers]]
+name = "local"
+api_base = "https://example.test"
+"#,
+        )
+        .unwrap();
+        disk::write(
+            &source.join("auth_mechanism.json"),
+            br#"{"mechanism":"oidc","source":"explicit"}"#,
+        )
+        .unwrap();
+
+        import_worker_profile(&source, &home).unwrap();
+        let config = fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(config.contains("active_model = \"custom\""));
+        assert!(config.contains("name = \"local\""));
+        for excluded in ["enable_mcp", "hooks"] {
+            assert!(!config.contains(excluded));
+        }
+        let auth: serde_json::Value = disk::read(&home.join("auth_mechanism.json"), 4096).unwrap();
+        assert_eq!(auth["mechanism"], "oidc");
+
+        disk::write(
+            &source.join("config.toml"),
+            br#"providers = [{ name = "shell", credential_command = ["some-helper"] }]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            import_worker_profile(&source, &home),
+            Err(Code::UnsupportedConfiguration),
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

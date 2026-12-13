@@ -49,7 +49,7 @@ use worker_runtime_contract::{Mode, PiRestriction};
 
 mod harnesses {
     pub(crate) use crate::base_harnesses::{
-        ProcessTree, WorkerSignal, catalog_view, recover_owned_scopes, toolkits,
+        ProcessTree, WorkerSignal, catalog_view, pi_configured, recover_owned_scopes, toolkits,
         worker_scope_proven_empty,
     };
     use std::path::{Path, PathBuf};

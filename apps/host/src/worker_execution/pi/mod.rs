@@ -1,10 +1,10 @@
 //! Separate action-capable Pi boundary. The Plan/Specify/Verify no-tools
 //! wrapper and the Host's before/after Git ledger checks remain unchanged.
 mod codedb;
-mod configured;
 mod launch;
 mod rpc;
 
+use crate::harnesses::pi_configured as configured;
 use crate::{
     builds::git,
     harnesses::{

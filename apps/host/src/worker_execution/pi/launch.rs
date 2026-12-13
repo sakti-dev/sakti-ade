@@ -12,6 +12,7 @@ use crate::{
     },
     worker_runtime_contract::PiRestriction,
 };
+pub(super) use configured::model;
 use sakti_runtime_contract::RunErrorCode as E;
 use serde_json::{Value, json};
 use std::{
@@ -232,17 +233,6 @@ pub(super) fn level(value: &str) -> bool {
         value,
         "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
     )
-}
-
-pub(super) fn model(value: &str) -> Option<(&str, &str)> {
-    let (provider, id) = value.split_once('/')?;
-    let valid = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('-')
-            && s.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-_./:".contains(&c))
-    };
-    (value.len() <= 256 && valid(provider) && valid(id)).then_some((provider, id))
 }
 
 fn prompt(run: &WorkerRun, native: bool) -> Result<String, E> {

@@ -171,22 +171,30 @@ checks proposal preparation, two-Project approval, first Leader execution,
 idempotent replay, preference counters and Host restart. It needs no provider
 credentials. This validates the assembled protocol, not a live provider response.
 
-## Use a configured Pi model in a Work Slice
+## Use a configured Pi model in Plan or a Work Slice
 
 The Host reads `models.json` from its `PI_CODING_AGENT_DIR`, or from
 `~/.pi/agent` when that variable is unset. List eligible configured models with
 `GET /v1/worker-runtime-capabilities/pi/models` and select the returned
-`provider/model` ID for the Pi Worker. This list reports configured definitions.
-The Worker verifies the actual model against Pi's runtime inventory at launch.
+`provider/model` ID for the Pi Worker. Set `SAKTI_PLAN_PI_MODEL` to the same
+ID to use it for Plan answers. Both launchers verify the selected model against
+Pi's runtime inventory.
 
 Sakti imports only the selected declarative model. It supports API keys set as
 literals or exact environment references, HTTPS endpoints, and local loopback HTTP.
-The Worker receives the resolved key in its private process environment rather
-than in the generated `models.json`. Extension-defined models, command-backed
+Pi receives the resolved key in its private process environment. The generated
+`models.json` references that variable. Extension-defined models, command-backed
 keys, and custom headers are outside this import. A selection with the runtime
 default still uses the managed Worker credential path. Imported models can run
 through the current Worker adapter. Native resume enrollment still requires a
 managed credential generation.
+
+## Use a configured Vibe profile in a Work Slice
+
+Full Access Vibe Workers read model settings and the authentication mechanism
+from `VIBE_HOME` or `~/.vibe`. Vibe resolves an existing OS-keyring login and
+can also use API keys available in the Host environment. Each Worker keeps a
+private runtime directory and uses Sakti's tool and worktree policy.
 
 ## Provision local CodeDB for Full Access Workers (Linux)
 

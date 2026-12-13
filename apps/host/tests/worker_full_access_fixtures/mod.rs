@@ -14,6 +14,8 @@ mod disk;
 mod installation;
 #[path = "../../src/harnesses/launch.rs"]
 mod launch;
+#[path = "../../src/harnesses/pi_configured.rs"]
+mod pi_configured;
 #[path = "../../src/harnesses/process.rs"]
 mod process;
 pub(crate) use process::{recover_owned_scopes, worker_scope_proven_empty};
