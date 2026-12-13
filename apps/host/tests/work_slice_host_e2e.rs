@@ -773,3 +773,60 @@ async fn worker_chat_restarts_on_the_same_attempt_then_finishes_into_verify() {
     assert_eq!(calls[1]["worker_chat"]["current"]["text"], queued["text"]);
     host.exit(false).await;
 }
+
+#[tokio::test]
+async fn worker_failure_gets_one_read_only_leader_recommendation() {
+    let c = one_project_case();
+    let bin = provision_worker(&c);
+    fs::write(bin.join("hold-initial"), "").unwrap();
+    fs::write(bin.join("fail-turn"), "").unwrap();
+    let host = Host::start(&c).await;
+    host.build().await;
+    until(|| bin.join("sent").exists(), "Worker prompt before failure").await;
+    let snapshot = host.get("work-slices").await;
+    let attempt = snapshot["slices"][0]["attempt"]["attempt_id"]
+        .as_str()
+        .unwrap();
+    let part = format!("work-slices/api/attempts/{attempt}/recovery");
+    assert_eq!(host.get(&part).await["state"], "none");
+    let advice = json!({"action":"retry","reason":"The worker protocol ended unexpectedly.",
+        "suggested_direction":"Run the focused API checks again."});
+    fs::write(c.0.join("answer"), advice.to_string()).unwrap();
+    fs::remove_file(bin.join("hold-initial")).unwrap();
+
+    let notice = host
+        .poll_route(&part, |value| value["state"] == "ready")
+        .await;
+    assert_eq!(notice["advice"], advice);
+    assert_eq!(
+        host.get("work-slices").await["slices"][0]["worker_blocker"],
+        "protocol_error"
+    );
+    assert_eq!(
+        fs::read_to_string(bin.join("tasks"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let prompts = c.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        prompts[1]["params"]["prompt"]
+            .to_string()
+            .contains("protocol_error")
+    );
+
+    host.exit(true).await;
+    let host = Host::start(&c).await;
+    let reopened = host.get(&part).await;
+    // A startup audit can invalidate the frozen phase. Neither outcome
+    // may dispatch the recommendation a second time.
+    assert!(
+        reopened == notice
+            || reopened == json!({"attempt_id":attempt,"state":"stale","advice":null}),
+        "{reopened}"
+    );
+    assert_eq!(c.prompts().len(), 2);
+    host.exit(false).await;
+}

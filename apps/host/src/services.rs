@@ -25,6 +25,7 @@ use crate::{
     missions::{self, Missions, Ports},
     plan::Plan,
     projects, specify, work_slices, worker_chat, worker_execution, worker_integration,
+    worker_recovery,
 };
 
 pub(crate) struct Services {
@@ -40,7 +41,7 @@ pub(crate) struct Services {
     pub(crate) verify: mission_verify::Service,
     pub(crate) merge: mission_merge::Service,
     preparation: JoinHandle<()>,
-    dispatchers: [JoinHandle<Result<(), String>>; 8],
+    dispatchers: [JoinHandle<Result<(), String>>; 9],
 }
 
 impl Services {
@@ -94,6 +95,8 @@ impl Services {
         .map_err(|_| "Delivery startup failed")??;
         let data = root.clone();
         let run = plan.harness.run.clone();
+        let recovery_run = run.clone();
+        let recovery_root = root.clone();
         let repair = merge_repair(plan.clone());
         let backends = worker_production::backends(&runtime);
         let worker_capabilities = worker_production::dispatch::router(
@@ -166,6 +169,9 @@ impl Services {
                     merge.run_pending(stop).await
                 })
             },
+            after_audit(&builds, &stop, move |stop| async move {
+                worker_recovery::run_pending(recovery_root, recovery_run, stop).await
+            }),
         ];
         let preparation = tokio::spawn(prepare_completed(root, plan, missions.clone(), stop));
         Ok(Self {
@@ -319,7 +325,7 @@ fn migrate(root: &Path) -> Result<(), String> {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if !(2..=13).contains(&version) {
+        if !(2..=14).contains(&version) {
             return Err(rusqlite::Error::InvalidQuery);
         }
         if version < 3 {
@@ -366,6 +372,10 @@ fn migrate(root: &Path) -> Result<(), String> {
         if version < 13 {
             tx.execute_batch(worker_chat::SCHEMA)?;
             tx.pragma_update(None, "user_version", 13)?;
+        }
+        if version < 14 {
+            tx.execute_batch(worker_recovery::SCHEMA)?;
+            tx.pragma_update(None, "user_version", 14)?;
         }
         crate::mission_lifecycle::park(&tx)?;
         // A committed Leader intent may have reached ACP. Never replay it on startup.
