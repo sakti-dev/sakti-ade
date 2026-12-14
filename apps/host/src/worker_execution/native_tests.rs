@@ -266,7 +266,12 @@ async fn exchange(
 
 #[tokio::test]
 async fn managed_candidates_do_not_enroll_or_replay() {
-    assert!(native_registrations().is_empty());
+    let enrolled = native_registrations();
+    assert_eq!(enrolled.len(), 1);
+    assert_eq!(
+        (enrolled[0].agent, enrolled[0].mode),
+        ("pi", PermissionMode::FullAccess)
+    );
     for entry in candidates().into_iter().filter(|r| r.agent != "pi") {
         let c = case(entry.agent);
         let root = &c.run.data_root;

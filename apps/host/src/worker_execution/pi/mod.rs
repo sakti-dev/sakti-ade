@@ -73,7 +73,14 @@ pub(crate) fn managed(harnesses: Harnesses) -> WorkerPort {
 }
 
 pub(crate) fn native_verified(harnesses: &Harnesses, run: &WorkerRun) -> Option<Verified> {
-    launch::verified(harnesses, run)
+    launch::verified(harnesses, run, false)
+}
+
+pub(super) fn configured_native_verified(
+    harnesses: &Harnesses,
+    run: &WorkerRun,
+) -> Option<Verified> {
+    launch::verified(harnesses, run, true)
 }
 
 pub(crate) fn native_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
@@ -204,7 +211,7 @@ impl Session<'_> {
         }
         let ready = Request::Ready {
             id: state.session.clone(),
-            policy,
+            policy: self.launch.bind_policy(policy),
             bridge_context: self.confirm(dir, &state.session)?,
         };
         let Response::Prompt { history } = self.request(tree, rpc, ready).await? else {

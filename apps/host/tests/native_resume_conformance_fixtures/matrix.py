@@ -24,9 +24,11 @@ KNOWN = {"runtime_unavailable", "auth_required", "policy_unsupported", "protocol
 
 
 class Case:
-    def __init__(self, row, cut):
+    def __init__(self, row, cut, profile=None, mismatch=None):
         self.agent, self.mode, self.acp, _ = row
         self.cut = cut
+        self.profile = profile
+        self.mismatch = mismatch
         self.dispatch = "unknown" if cut == "unknown" else "dispatched"
         self.evidence = dict(checks=[])
         self.nonce, self.mid, self.aid = new_id(), new_id(), new_id()
@@ -74,7 +76,8 @@ class Case:
                 and git(tree, "symbolic-ref", "--short", "HEAD") == branch
                 and not git(tree, "status", "--porcelain", "--untracked-files=all"),
                 "worktree_not_same_clean_pin")
-        require(generation(self.slot) == self.generation, "credential_generation_changed")
+        credential_source = self.profile / "models.json" if self.profile else self.slot
+        require(generation(credential_source) == self.generation, "credential_generation_changed")
 
     def scope(self, operation, empty):
         directory = self.data / "acp-scopes"
@@ -126,7 +129,9 @@ class Case:
         require(public["attempt_id"] == aid and len(public["replies"]) == count
                 and public["replies"][-1]["text"] == reply, "chat_projection_mismatch")
         if count == 1:
-            require((origin, previous) == (None, None) and reply.strip() == "ACK"
+            ack = re.search(r"\bACK\b", reply) if self.profile else reply.strip() == "ACK"
+            require(ack and self.marker not in reply, "first_turn_ack_missing")
+            require((origin, previous) == (None, None)
                     and not self.rows("SELECT 1 FROM worker_chat_messages")
                     and self.permissions() == [[], [], []], "first_turn_not_clean_ack")
             self.first = rows[0]
@@ -140,9 +145,11 @@ class Case:
                 and public["replies"][1]["message_sequence"] == 1
                 and self.rows("SELECT operation_id,status FROM worker_chat_messages")
                 == [(operation, "replied")], "public_provenance_missing")
-        require(reply.strip() == self.marker, "marker_not_recalled")
+        recalled = re.findall(r"\b[0-9a-f]{32}\b", reply) if self.profile else [reply.strip()]
+        require(recalled == [self.marker], "marker_not_recalled")
+        credential = "same_configured_profile" if self.profile else "same_verified_worker_slot_generation"
         self.evidence["checks"] += ["same_session", "same_worktree", "same_effective_policy",
-                                    "same_verified_worker_slot_generation", "one_new_prompt",
+                                    credential, "one_new_prompt",
                                     "marker_recalled", "native_resume_provenance"]
         self.before = self.permissions()
         if self.restricted:
@@ -193,6 +200,33 @@ class Case:
         self.scope(self.interrupted, True)
         self.check_authority()
 
+    def rejects_mismatch(self):
+        profile_override = None
+        if self.mismatch == "credential":
+            profile_override = self.parent / "different-pi-profile"
+            profile_override.mkdir()
+            _, model = self.config["model"].split("/", 1)
+            (profile_override / "models.json").write_text(json.dumps({"providers": {self.provider: {
+                "api": "openai-completions", "baseUrl": "http://127.0.0.1:1/v1",
+                "apiKey": "different-test-credential", "models": [{"id": model}],
+            }}}))
+            expected = "policy_unsupported"
+        else:
+            tree = self.pin[0]
+            tree.rename(tree.with_name(tree.name + "-original"))
+            tree.mkdir()
+            expected = "worktree_changed"
+        with running(self, "resume", profile_override=profile_override) as host:
+            if profile_override:
+                host.credential()
+            host.resume()
+            errors = wait(lambda: self.rows("SELECT error_code FROM worker_runs "
+                                          "WHERE error_code IS NOT NULL"), "mismatch_not_rejected")
+            require(errors == [(expected,)] and self.boundaries() == [self.first]
+                    and len(self.dispatches()) == 1 and WRITTEN not in host.poll(),
+                    "mismatch_reached_provider")
+        self.evidence["checks"].append(self.mismatch + "_mismatch_rejected_without_dispatch")
+
     def exercise(self):
         self.evidence["phase"] = "setup"
         self.data.mkdir()
@@ -200,20 +234,26 @@ class Case:
         if self.agent != "mistral-vibe":
             self.configure()
         with running(self, "setup") as host:
-            slots = host.request("worker-credentials")["credentials"]
-            [slot] = [s for s in slots if s["agent_id"] == self.agent
-                      and s["provider_id"] == self.provider]
-            if self.agent == "mistral-vibe":
-                require(slot["storage"] == "managed", "vibe_worker_credential_path_external")
-                self.configure()
-            require(slot["storage"] == "managed", "worker_slot_unmanaged")
             self.evidence["phase"] = "settings_preflight"
-            read_slot(self, preflight=True)
+            if self.profile:
+                host.credential()
+            else:
+                slots = host.request("worker-credentials")["credentials"]
+                [slot] = [s for s in slots if s["agent_id"] == self.agent
+                          and s["provider_id"] == self.provider]
+                if self.agent == "mistral-vibe":
+                    require(slot["storage"] == "managed", "vibe_worker_credential_path_external")
+                    self.configure()
+                require(slot["storage"] == "managed", "worker_slot_unmanaged")
+                read_slot(self, preflight=True)
             self.evidence["phase"] = "install"
             host.install()
             self.evidence["checks"].append("systemd_and_pinned_managed_inventory")
         self.evidence["phase"] = "worker_settings"
-        self.slot, self.generation = provision(self)
+        if self.profile:
+            self.generation = generation(self.profile / "models.json")
+        else:
+            self.slot, self.generation = provision(self)
         self.evidence["phase"] = "local_seed"
         self.pin = seed(self, self.config)
         self.marker = uuid.uuid4().hex
@@ -235,6 +275,10 @@ class Case:
             host.process.kill()
             require(host.process.wait(timeout=10) == -signal.SIGKILL, "first_host_not_killed")
 
+        if self.mismatch:
+            self.evidence["phase"] = self.mismatch + "_mismatch"
+            self.rejects_mismatch()
+            return
         self.evidence["phase"] = "resume"
         with running(self, "resume") as host:
             self.parked()
@@ -336,25 +380,40 @@ class Case:
         return evidence
 
 
-def run_mode(row):
+def run_mode(row, profile=None):
     agent, mode, acp, native = row
-    first = Case(row, "unknown").run()
-    second = (Case(row, "written").run() if "unknown_cut_confirmed" in first["checks"]
+    first = Case(row, "unknown", profile).run()
+    second = (Case(row, "written", profile).run() if "unknown_cut_confirmed" in first["checks"]
               and "cleanup" not in first else {"blocker": "restart_prerequisites_not_met"})
     passed = all(cut.get("restart") == "passed" and "cleanup" not in cut for cut in (first, second))
-    return dict(agent=agent, mode=mode, acp_pin=acp, native_pin=native,
+    result = dict(agent=agent, mode=mode, acp_pin=acp, native_pin=native,
                 before_dispatch_ack=first, after_prompt_write=second, restart_passed=passed,
                 remote_principal="unproven",
-                settings_contract=("external_no_managed_worker_slot"
+                settings_contract=("configured_pi_profile" if profile else "external_no_managed_worker_slot"
                                    if agent == "mistral-vibe" else "managed"))
+    if profile and passed:
+        result["mismatch_checks"] = {
+            mismatch: Case(row, "unknown", profile, mismatch).run()
+            for mismatch in ("credential", "worktree")
+        }
+        result["restart_passed"] = all(
+            case.get("restart") == "passed" and "cleanup" not in case
+            for case in result["mismatch_checks"].values()
+        )
+    return result
 
 
 if __name__ == "__main__":
     if os.getenv("SAKTI_NATIVE_LIVE") != "1" or not os.getenv("SAKTI_NATIVE_TEST_HOST"):
         raise SystemExit("Use the opted-in live.sh entry point")
     os.umask(0o077)
-    matrix = [run_mode(row) for row in json.loads((HERE / "matrix.json").read_bytes())]
-    passed = len(matrix) == 6 and all(r["restart_passed"] for r in matrix)
+    rows = json.loads((HERE / "matrix.json").read_bytes())
+    configured = os.getenv("SAKTI_NATIVE_CONFIGURED_PI_DIR")
+    profile = Path(configured).resolve(strict=True) if configured else None
+    if profile:
+        rows = [row for row in rows if row[:2] == ["pi", "full_access"]]
+    matrix = [run_mode(row, profile) for row in rows]
+    passed = len(matrix) == (1 if profile else 6) and all(r["restart_passed"] for r in matrix)
     print(json.dumps(dict(worker_native_resume=matrix, restart_matrix_passed=passed,
                           production_activation=False), indent=2), flush=True)
     raise SystemExit(0 if passed else 1)

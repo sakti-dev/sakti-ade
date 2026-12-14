@@ -112,7 +112,20 @@ pub(super) fn installed(h: &Harnesses) -> Option<Runtime> {
     })
 }
 
-pub(super) fn verified(h: &Harnesses, run: &WorkerRun) -> Option<Verified> {
+fn profile_identity(run: &WorkerRun, profile: &configured::Model) -> Result<String, E> {
+    profile.identity(&format!("worker:{}", run.attempt.attempt_id))
+}
+
+fn bind_profile(policy: [u8; 32], identity: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"sakti.worker.pi.profile.v1");
+    hash.update(policy);
+    hash.update(identity.as_bytes());
+    hash.finalize().into()
+}
+
+pub(super) fn verified(h: &Harnesses, run: &WorkerRun, configured_only: bool) -> Option<Verified> {
     let runtime = installed(h)?;
     let c = &run.selection.configuration;
     if run.data_root != runtime.root
@@ -124,20 +137,6 @@ pub(super) fn verified(h: &Harnesses, run: &WorkerRun) -> Option<Verified> {
     }
     prompt(run, true).ok()?;
     let (provider, id) = model(c.model.as_deref()?)?;
-    // Imported definitions lack the managed credential-generation proof.
-    if configured::configured(provider, id).ok()?.is_some() {
-        return None;
-    }
-    if !matches!(
-        provider,
-        "anthropic" | "google" | "mistral" | "openai" | "openrouter"
-    ) {
-        return None;
-    }
-    let key = runtime
-        .root
-        .join("harnesses/pi/worker-auth")
-        .join(format!("{provider}.json"));
     let package = json!([
         "0.0.36",
         "0.99.0",
@@ -146,6 +145,29 @@ pub(super) fn verified(h: &Harnesses, run: &WorkerRun) -> Option<Verified> {
         runtime.entry,
         runtime.fingerprints
     ]);
+    let profile = configured::configured(provider, id).ok()?;
+    if let Some(profile) = profile {
+        if run.permission_mode != PermissionMode::FullAccess {
+            return None;
+        }
+        let identity = profile_identity(run, &profile).ok()?;
+        let install = serde_json::to_vec(&("sakti.worker.pi.configured.v1", package)).ok()?;
+        let mut proof = evidence::verified_identity(run, &install)?;
+        proof.policy = bind_profile(codedb::policy(run, proof.policy), &identity);
+        return Some(proof);
+    }
+    if configured_only
+        || !matches!(
+            provider,
+            "anthropic" | "google" | "mistral" | "openai" | "openrouter"
+        )
+    {
+        return None;
+    }
+    let key = runtime
+        .root
+        .join("harnesses/pi/worker-auth")
+        .join(format!("{provider}.json"));
     let mut proof = evidence::verified(run, package, &key)?;
     proof.policy = codedb::policy(run, proof.policy);
     Some(proof)
@@ -300,6 +322,7 @@ pub(super) struct Launch {
     home: Home,
     cwd_stamp: String,
     codedb: Option<codedb::Profile>,
+    profile_identity: Option<String>,
     pub prompt: String,
     sensitive: Vec<String>,
 }
@@ -417,9 +440,13 @@ impl Launch {
             Some((provider, id)) => configured::configured(provider, id)?,
             None => None,
         };
+        let mut identity = None;
         if let (Some(profile), Some((provider, _))) = (imported, selected) {
             if store.is_some() {
-                return Err(POLICY);
+                if run.permission_mode != PermissionMode::FullAccess {
+                    return Err(POLICY);
+                }
+                identity = Some(profile_identity(run, &profile)?);
             }
             sensitive.push(profile.configure(&agent, &mut cmd)?);
             cmd.args(["--provider", provider]);
@@ -457,10 +484,17 @@ impl Launch {
             home,
             cwd_stamp,
             codedb,
+            profile_identity: identity,
             prompt,
             sensitive,
         };
         Ok((launch, cmd))
+    }
+
+    pub(super) fn bind_policy(&self, policy: [u8; 32]) -> [u8; 32] {
+        self.profile_identity
+            .as_deref()
+            .map_or(policy, |identity| bind_profile(policy, identity))
     }
 
     pub(super) fn verify(

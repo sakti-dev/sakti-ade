@@ -163,6 +163,11 @@ pub(crate) fn verified(run: &WorkerRun, package: Value, slot: &Path) -> Option<V
         generation(&m),
     ))
     .ok()?;
+    verified_identity(run, &identity)
+}
+
+pub(crate) fn verified_identity(run: &WorkerRun, identity: &[u8]) -> Option<Verified> {
+    let config = &run.selection.configuration;
     Some(Verified {
         install: Sha256::digest(identity).into(),
         policy: policy(

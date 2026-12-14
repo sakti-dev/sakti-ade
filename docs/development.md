@@ -205,9 +205,12 @@ literals or exact environment references, HTTPS endpoints, and local loopback HT
 Pi receives the resolved key in its private process environment. The generated
 `models.json` references that variable. Extension-defined models, command-backed
 keys, and custom headers are outside this import. A selection with the runtime
-default still uses the managed Worker credential path. Imported models can run
-through the current Worker adapter. Native resume enrollment still requires a
-managed credential generation.
+default still uses the managed Worker credential path. On Linux, a Full Access
+Worker with a configured model and an explicit `thought_level` can resume its
+saved Pi session after a clean turn and a Host restart. The Host checks the
+owned process scope, worktree, selected model and credential before dispatch.
+Changing those bindings blocks dispatch. If a restart leaves dispatch
+uncertain, Resume All does not send the interrupted message again.
 
 ## Use a configured Vibe profile in a Work Slice
 

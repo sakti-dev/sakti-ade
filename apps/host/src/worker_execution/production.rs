@@ -63,10 +63,13 @@ pub(super) fn native_registrations() -> Vec<Registration> {
             .filter(|entry| entry.agent == case.agent.as_str() && entry.mode == case.mode)
             .collect();
     }
-    const APPROVED: &[(&str, PermissionMode)] = &[];
     candidates()
         .into_iter()
-        .filter(|entry| APPROVED.contains(&(entry.agent, entry.mode)))
+        .filter(|entry| entry.agent == "pi" && entry.mode == PermissionMode::FullAccess)
+        .map(|entry| Registration {
+            verified: pi::configured_native_verified,
+            ..entry
+        })
         .collect()
 }
 

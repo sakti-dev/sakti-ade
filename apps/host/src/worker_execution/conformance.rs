@@ -142,7 +142,8 @@ pub(super) fn frame(run: &WorkerRun, text: String, history: bool) -> Result<Stri
     }
     match (&case.marker, &run.follow_up) {
         (Some(marker), None) => Ok(format!(
-            "Your one-time non-secret marker is {marker}. {text}"
+            "{text}\nThis is a no-op memory check. Do not use tools or edit anything. \
+             Remember the one-time marker {marker} within this session. Reply exactly ACK."
         )),
         (None, Some(turn)) if turn.prior.is_empty() => Ok(text),
         _ => Err(RunErrorCode::PolicyUnsupported),

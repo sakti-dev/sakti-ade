@@ -100,10 +100,14 @@ fn headers_absent(value: &Value) -> bool {
 }
 
 impl Model {
-    pub(super) fn identity(&self, salt: &str) -> Result<String, E> {
+    pub(crate) fn identity(&self, salt: &str) -> Result<String, E> {
         let source = source()
             .and_then(|p| p.canonicalize().ok())
             .ok_or(E::AuthRequired)?;
+        self.identity_at(&source, salt)
+    }
+
+    fn identity_at(&self, source: &Path, salt: &str) -> Result<String, E> {
         let mut hash = Sha256::new();
         hash.update(b"sakti.pi.plan.profile.v1");
         hash.update(salt.as_bytes());
@@ -288,5 +292,19 @@ mod tests {
                 Err(E::UnsupportedConfiguration)
             ));
         }
+    }
+
+    #[test]
+    fn profile_identity_changes_when_only_the_key_changes() {
+        let mut config = config();
+        let original = select(&config, "kei", "glm-5.3-flash").unwrap().unwrap();
+        config["providers"]["kei"]["apiKey"] = json!("rotated_example_key");
+        let rotated = select(&config, "kei", "glm-5.3-flash").unwrap().unwrap();
+        assert_eq!(original.definition, rotated.definition);
+        let path = Path::new("/example/pi/models.json");
+        assert_ne!(
+            original.identity_at(path, "worker:attempt").unwrap(),
+            rotated.identity_at(path, "worker:attempt").unwrap()
+        );
     }
 }

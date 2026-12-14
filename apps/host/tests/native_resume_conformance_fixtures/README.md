@@ -34,12 +34,26 @@ nix develop .#cargo -c env -u CARGO SAKTI_NATIVE_LIVE=1 \
   bash apps/host/tests/native_resume_conformance_fixtures/live.sh
 ```
 
+For a configured Pi model, run the Full Access case against a dedicated Pi
+profile with a declarative model and its credential available to Host. The
+fixture reads that profile in place and checks credential and worktree
+mismatches as well as both interruption cuts. Specify the exact model and
+thinking level supported by the profile.
+
+```bash
+nix develop .#cargo -c env SAKTI_NATIVE_LIVE=1 \
+  SAKTI_NATIVE_CONFIGURED_PI_DIR="${PI_CODING_AGENT_DIR:?}" \
+  SAKTI_NATIVE_PI_MODEL="${PI_MODEL:?}" SAKTI_NATIVE_PI_LEVEL=off \
+  bash apps/host/tests/native_resume_conformance_fixtures/live.sh
+```
+
 The launcher resolves Cargo's fresh **unit-test** executable. Its ignored child
 runs unchanged `crate::run()` with the normal migrations, exclusive data lock,
 startup audit, scoped process owner, HTTP routes and dispatcher. An exact
 owner-only fixture sentinel, inode, single local repository/attempt and
-private child input guard the test-only join. The normal Host has neither
-this switch nor any new registration. Never substitute CARGO_BIN_EXE_sakti-host.
+private child input guard the test-only join. The production Host independently
+enrolls configured Pi models in Full Access. Use the unit-test binary for the
+controlled crash cuts.
 Only setup seeds SQLite (one approved local Build and open prepared chat);
 no dispatch, permission, receipt, resume, or boundary is synthesized.
 
@@ -75,11 +89,10 @@ reaping, no resend, no previous-boundary reuse, and unchanged grants/receipts.
 Restricted Pi must reject a stale decision against the earlier exact read.
 This is not blanket proof of every provider action or permission behavior.
 
-The same verified Worker slot generation and policy are **not** a stable remote
-principal. The existing adapters and Settings check do not attest that identity.
+The credential checks bind a local slot generation or a configured Pi profile.
+They provide local continuity evidence for the same selection across restarts.
 Vibe Settings advertises external storage; joining that candidate needs a
 reviewed managed Mistral Worker slot and check, not an ambient credential.
-No result here enrolls any provider. Controlled peers remain regression only.
 
 Report only the sanitized matrix. Never share raw roots, logs or transcripts.
 Normal cleanup removes the temporary credential and root. If owned cleanup

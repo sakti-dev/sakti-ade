@@ -150,6 +150,11 @@ class Host:
 
     def credential(self):
         case = self.case
+        if case.profile:
+            models = self.request("worker-runtime-capabilities/pi/models")
+            require(any(item["model_id"] == case.config["model"] for item in models),
+                    "configured_pi_model_unavailable")
+            return
         rows = self.request("worker-credentials")["credentials"]
         [slot] = [s for s in rows if s["agent_id"] == case.agent and s["provider_id"] == case.provider]
         require(slot["storage"] == "managed", "worker_settings_slot_external")
@@ -210,13 +215,15 @@ class Host:
 
 
 @contextmanager
-def running(case, phase, marker=None):
+def running(case, phase, marker=None, profile_override=None):
     home = case.data.parent / "home"
     home.mkdir(exist_ok=True)
     env = {name: os.environ[name] for name in ("PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "LANG")
            if name in os.environ}
     env.update(HOME=str(home), SAKTI_HOST_ADDR="127.0.0.1:0", SAKTI_HOST_DATA_DIR=str(case.data),
                SAKTI_NATIVE_CHILD="live-v1")
+    if case.profile:
+        env["PI_CODING_AGENT_DIR"] = str(profile_override or case.profile)
     control = dict(nonce=case.nonce, phase=phase, cut=case.cut, agent=case.agent, mode=case.mode,
                    attempt=case.aid, marker=marker)
     args = [os.environ["SAKTI_NATIVE_TEST_HOST"], "--exact", ENTRY, "--ignored",
