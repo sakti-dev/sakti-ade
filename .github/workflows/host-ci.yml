@@ -1,0 +1,157 @@
+name: Host CI
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    name: Linux x86_64 Host checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          enable_kvm: false
+          set_as_trusted_user: false
+      - name: Format, lint, test and smoke the Host
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$RUNNER_TEMP/host-home" "$RUNNER_TEMP/host-logs"
+          env -i HOME="$RUNNER_TEMP/host-home" USER="$USER" PATH="$PATH" \
+            NIX_SSL_CERT_FILE="${NIX_SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" \
+            nix develop .#cargo --no-update-lock-file -c bash -euo pipefail -s -- "$RUNNER_TEMP" <<'CHECKS'
+          # Keep Unix socket paths short and the integration binaries within runner disk limits.
+          export TMPDIR=/tmp CARGO_TARGET_DIR="$1/host-target" CARGO_INCREMENTAL=0
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 RUST_TEST_THREADS=2
+          logs="$1/host-logs"
+          check() {
+            local label=$1
+            shift
+            echo "::group::$label"
+            "$@" 2>&1 | tee "$logs/$label.log"
+            echo "::endgroup::"
+          }
+          check tools bash -ec "rustc -Vv; cargo -V; python3 --version; git --version; node --version; df -h /tmp"
+          check fmt cargo-fmt fmt --all -- --check
+          check clippy cargo-clippy clippy --locked --workspace --all-targets -- -D warnings
+          check workspace cargo test --locked --workspace
+          check host scripts/smoke-host.sh
+          check plan scripts/smoke-plan.sh
+          check services scripts/smoke-services.sh
+          CHECKS
+          git diff --exit-code -- Cargo.lock flake.lock
+      - name: Upload only command logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-checks-logs-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/host-logs/tools.log
+            ${{ runner.temp }}/host-logs/fmt.log
+            ${{ runner.temp }}/host-logs/clippy.log
+            ${{ runner.temp }}/host-logs/workspace.log
+            ${{ runner.temp }}/host-logs/host.log
+            ${{ runner.temp }}/host-logs/plan.log
+            ${{ runner.temp }}/host-logs/services.log
+
+  release:
+    name: Package and smoke the Linux x86_64 release
+    needs: checks
+    outputs:
+      artifact_id: ${{ steps.bundle.outputs.artifact-id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          enable_kvm: false
+          set_as_trusted_user: false
+      - name: Build locked release, verify archive and smoke the extracted Host
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$RUNNER_TEMP/host-home"
+          env -i HOME="$RUNNER_TEMP/host-home" USER="$USER" PATH="$PATH" \
+            NIX_SSL_CERT_FILE="${NIX_SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" \
+            nix develop .#cargo --no-update-lock-file -c bash -euo pipefail -s -- "$RUNNER_TEMP" <<'RELEASE'
+          export TMPDIR=/tmp CARGO_TARGET_DIR="$1/host-target"
+          scripts/check-host-release.sh build "$1/package" 2>&1 | tee "$1/host-release.log"
+          RELEASE
+          git diff --exit-code -- Cargo.lock flake.lock
+      - name: Upload verified package and checksum
+        id: bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sakti-host-x86_64-linux-${{ github.sha }}-${{ github.run_attempt }}
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/package/sakti-host-x86_64-unknown-linux-gnu.tar.gz
+            ${{ runner.temp }}/package/sakti-host-x86_64-unknown-linux-gnu.tar.gz.sha256
+      - name: Upload release diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-release-logs-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/host-release.log
+
+  downloaded:
+    name: Smoke the downloaded artifact without a build shell
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          enable_kvm: false
+          set_as_trusted_user: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/download
+      - name: Check checksum, import Nix runtime offline and smoke the downloaded Host
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 "$RUNNER_TEMP/host-home"
+          env -i HOME="$RUNNER_TEMP/host-home" USER="$USER" PATH="$PATH" \
+            scripts/check-host-release.sh verify "$RUNNER_TEMP/download" 2>&1 |
+            tee "$RUNNER_TEMP/host-download.log"
+      - name: Upload download diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-download-logs-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/host-download.log

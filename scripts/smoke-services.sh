@@ -3,17 +3,23 @@ set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 cargo build --locked -p sakti-host
+target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.target_directory')
+host="$target/debug/sakti-host"
 scratch=$(mktemp -d)
 pid=
 cleanup() {
+  local status=$?
   if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+  if (( status != 0 )) && [[ -s "$scratch/host.ndjson" ]]; then
+    tail -c 65536 "$scratch/host.ndjson" >&2
+  fi
   rm -rf "$scratch"
 }
 trap cleanup EXIT
 export SAKTI_HOST_DATA_DIR="$scratch/data" SAKTI_HOST_ADDR=127.0.0.1:0
 export SAKTI_VIBE_ACP_BIN="$repo/apps/host/tests/fixtures/services-vibe-acp.py"
 start() {
- target/debug/sakti-host >"$scratch/stdout" 2>"$scratch/host.ndjson" &
+ "$host" >"$scratch/stdout" 2>"$scratch/host.ndjson" &
  pid=$!
  for ((i=0;i<100;i++)); do
    if address=$(jq -er 'select(.fields.event=="host_started")|.fields.address' "$scratch/host.ndjson"); then

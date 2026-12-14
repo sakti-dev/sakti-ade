@@ -1,10 +1,27 @@
 #!/bin/sh
 set -eu
 
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
 CDPATH='' cd "$(dirname "$0")/.."
-cargo build --locked -p sakti-host
-cargo_metadata=$(cargo metadata --locked --no-deps --format-version 1)
-target_directory=$(printf '%s\n' "$cargo_metadata" | jq -er '.target_directory')
+# An explicitly set override (even an empty one) must never fall back to Cargo.
+if [ "${SAKTI_SMOKE_HOST_BIN+x}" = x ]; then
+    host_binary=$SAKTI_SMOKE_HOST_BIN
+    case "$host_binary" in
+        /*) ;;
+        *) fail "SAKTI_SMOKE_HOST_BIN must be an absolute path" ;;
+    esac
+    [ -f "$host_binary" ] && [ -x "$host_binary" ] ||
+        fail "SAKTI_SMOKE_HOST_BIN is not an executable file: $host_binary"
+else
+    cargo build --locked -p sakti-host
+    cargo_metadata=$(cargo metadata --locked --no-deps --format-version 1)
+    target_directory=$(printf '%s\n' "$cargo_metadata" | jq -er '.target_directory')
+    host_binary="$target_directory/debug/sakti-host"
+fi
 
 smoke_directory=$(mktemp -d)
 host_log="$smoke_directory/host.ndjson"
@@ -22,7 +39,7 @@ cleanup() {
     if [ "$status" -ne 0 ]; then
         for output in "$host_log" "$host_stdout"; do
             if [ -s "$output" ]; then
-                cat "$output" >&2
+                tail -c 65536 "$output" >&2
             fi
         done
     fi
@@ -30,27 +47,24 @@ cleanup() {
     exit "$status"
 }
 
-fail() {
-    printf '%s\n' "$1" >&2
-    exit 1
-}
-
 trap cleanup 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 SAKTI_HOST_ADDR=127.0.0.1:0 SAKTI_HOST_DATA_DIR="$smoke_directory/data" RUST_LOG=info \
-    "$target_directory/debug/sakti-host" >"$host_stdout" 2>"$host_log" &
+    "$host_binary" >"$host_stdout" 2>"$host_log" &
 host_pid=$!
 
 remaining=10
 while :; do
     kill -0 "$host_pid" 2>/dev/null || fail "Host exited before reporting its listen address"
-    if bound_address=$(jq -er '
-        select(.fields.event == "host_started")
-        | .fields.address
-        | select(type == "string" and test("^127[.]0[.]0[.]1:[1-9][0-9]{0,4}$"))
-    ' "$host_log" 2>/dev/null); then
+    if bound_address=$(head -c 65536 "$host_log" 2>/dev/null | jq -ner '
+        first(inputs
+            | select(.fields.event == "host_started")
+            | .fields.address
+            | select(type == "string" and test("^127[.]0[.]0[.]1:[1-9][0-9]{0,4}\\z"))
+            | select((split(":")[1] | tonumber) <= 65535)) // false
+    ' 2>/dev/null); then
         break
     fi
     [ "$remaining" -gt 0 ] || fail "Timed out waiting for Host startup"
