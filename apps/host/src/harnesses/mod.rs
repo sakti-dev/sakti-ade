@@ -127,7 +127,7 @@ impl Harnesses {
                     let rec = registry::get(&req.selection.configuration.agent_id)
                         .ok_or_else(|| pre(E::Unavailable))?;
                     let prompt = session::text_input(&req, &h.0.root).map_err(pre)?;
-                    let role = roles::Route::admit(&req, rec, tools.is_some()).map_err(pre)?;
+                    let role = roles::Route::admit(&req, rec, tools.as_deref()).map_err(pre)?;
                     let input = session::Input {
                         config: &req.selection.configuration,
                         role,

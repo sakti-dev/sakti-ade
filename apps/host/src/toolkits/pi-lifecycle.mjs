@@ -3,6 +3,8 @@
 import {createConnection} from "node:net";
 
 const address = process.env.SAKTI_LIFECYCLE_SOCKET;
+const review = process.env.SAKTI_PI_REVIEW_SCHEMA;
+delete process.env.SAKTI_PI_REVIEW_SCHEMA;
 delete process.env.SAKTI_LIFECYCLE_SOCKET;
 delete process.env.SAKTI_PI_LIFECYCLE_EXTENSION;
 
@@ -54,7 +56,11 @@ export default function install(pi) {
         ready = false;
         try {
             pi.setActiveTools([]);
-            const {tools} = await rpc("tools/list", {});
+            // A Verify session has no discovery route, even via this private
+            // socket. Its one descriptor comes from the managed Host launch.
+            const tools = review === undefined
+                ? (await rpc("tools/list", {})).tools : [JSON.parse(review)];
+            if (review !== undefined && tools[0]?.name !== "read_review_file") throw new Error();
             for (const tool of tools) {
                 if (pi.getAllTools().some(t => t.name === tool.name)) throw new Error();
                 allowed.add(tool.name);
@@ -63,6 +69,10 @@ export default function install(pi) {
                     parameters: tool.inputSchema, exposure: "direct",
                     async execute(_id, args) {
                         if (!ready) throw new Error("Sakti tools not active");
+                        if (review !== undefined) {
+                            const active = pi.getActiveTools();
+                            if (active.length !== 1 || active[0] !== tool.name) throw new Error("Invalid review grant");
+                        }
                         const reply = await rpc("tools/call", {name:tool.name, arguments:args});
                         return {content:reply.content, details:reply.structuredContent};
                     }

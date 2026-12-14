@@ -26,13 +26,18 @@ use builds::db;
 use harnesses::catalog_view;
 use sakti_protocol::{AgentAvailability, AgentConfiguration, AgentSelection};
 use sakti_runtime_contract::{
-    ContextExchange, DispatchState as D, RunErrorCode as E, RunEvent, RunPurpose, RunRequest,
+    ContextExchange, DispatchState as D, RunErrorCode as E, RunEvent, RunPort, RunPurpose,
+    RunRequest,
 };
 use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -94,9 +99,18 @@ impl Host {
         String,
         Result<sakti_runtime_contract::RunCompletion, sakti_runtime_contract::RunFailure>,
     ) {
+        Self::through(&self.h.run_port(), r).await
+    }
+    async fn through(
+        port: &RunPort,
+        r: RunRequest,
+    ) -> (
+        String,
+        Result<sakti_runtime_contract::RunCompletion, sakti_runtime_contract::RunFailure>,
+    ) {
         let (_stop, rx) = watch::channel(false);
         let (tx, mut events) = mpsc::channel(1);
-        let run = self.h.run_port()(r, tx, rx);
+        let run = port(r, tx, rx);
         let (result, msg) = tokio::join!(run, async {
             let mut s = String::new();
             while let Some(RunEvent::TextDelta(text)) = events.recv().await {
@@ -290,6 +304,163 @@ async fn role_ports_reject_unproven_tools_private_cwd_drift_and_stale_probe() {
         }
     }
     host.h.shutdown().await.unwrap();
+}
+
+// Exercise the real role SQL, private cwd checks, ACP loop and callback.
+// A test port cannot bypass the extension/claim checks by guessing a UUID.
+fn review_request(host: &Host, agent: &str) -> RunRequest {
+    let mut request = host.request();
+    request.purpose = RunPurpose::Verify;
+    request.selection.configuration.agent_id = agent.into();
+    request.history.clear();
+    request.cwd = host.root.join(format!("verify-{}", request.attempt_id));
+    fs::create_dir(&request.cwd).unwrap();
+    fs::set_permissions(&request.cwd, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = rusqlite::Connection::open(host.root.join("host.sqlite3")).unwrap();
+    db.execute_batch(concat!(
+        "PRAGMA foreign_keys=ON;",
+        include_str!("../sql/migrations/004-missions.sql"),
+        include_str!("../sql/migrations/005-delivery-gate.sql"),
+        include_str!("../sql/migrations/006-specify.sql"),
+        include_str!("../sql/migrations/007-build.sql"),
+        include_str!("../sql/migrations/010a-lifecycle.sql"),
+        include_str!("../sql/migrations/010d-verify.sql"),
+        include_str!("../sql/migrations/startup-agent-roles.sql"),
+        "INSERT INTO mission_proposals VALUES(1,'p','o',1);
+         INSERT INTO mission_revisions VALUES('p',1,'{}','[]');
+         INSERT INTO mission_approvals VALUES(1,'m','p',1,'c','{}','{}');
+         INSERT INTO mission_delivery_gate VALUES('m',1,1,'b');
+         INSERT INTO specify_revisions VALUES('m',1,'user',NULL,'{}');
+         INSERT INTO specify_approvals VALUES('m',1);
+         INSERT INTO build_authorizations VALUES('b','m',1,'{}','ready',NULL);
+         INSERT INTO lifecycle_state VALUES('b','verify',1,1,'r',0,NULL);
+         INSERT INTO lifecycle_reviews VALUES('r','b',1,'{}',NULL);
+         INSERT INTO verify_inputs VALUES('r',lower(hex(zeroblob(32))));"
+    ))
+    .unwrap();
+    db.execute(
+        "INSERT INTO verify_runs(run_id,review_id,kind,state) VALUES(?,'r','review','running')",
+        [&request.attempt_id],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO verify_reviewer_bindings VALUES(?,?)",
+        rusqlite::params![
+            request.attempt_id,
+            serde_json::to_string(&request.selection).unwrap()
+        ],
+    )
+    .unwrap();
+    request
+}
+
+async fn exercise_review(host: &Host, agent: &str, mode: &str, calls: usize) {
+    let request = review_request(host, agent);
+    let observed = Arc::new(AtomicUsize::new(0));
+    let counter = observed.clone();
+    let db = host.root.join("host.sqlite3");
+    let park = mode == "stale";
+    let port = harnesses::toolkits::verify_snapshot(
+        &host.h,
+        &request.attempt_id,
+        &request.selection,
+        Arc::new(move |project, path| {
+            let db = db.clone();
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(project, "33333333-3333-4333-8333-333333333333");
+                if path == "missing.txt" {
+                    return Err("file_unavailable");
+                }
+                assert_eq!(path, "docs/check.txt");
+                if park {
+                    rusqlite::Connection::open(db)
+                        .unwrap()
+                        .execute("UPDATE lifecycle_state SET resume_required=1", [])
+                        .unwrap();
+                }
+                Ok(format!("{project}/{path}: frozen"))
+            })
+        }),
+    );
+
+    for field in ["attempt", "selection", "purpose"] {
+        let mut wrong = request.clone();
+        match field {
+            "attempt" => wrong.attempt_id = Uuid::new_v4().to_string(),
+            "selection" => wrong.selection.configuration.model = Some("wrong".into()),
+            _ => wrong.purpose = RunPurpose::Specify,
+        }
+        let error = Host::through(&port, wrong).await.1.unwrap_err();
+        assert_eq!(
+            (error.code, error.dispatch),
+            (E::PolicyUnsupported, D::NotDispatched)
+        );
+    }
+    let (text, result) = Host::through(&port, request.clone()).await;
+    assert_eq!(text, "peer-checked", "{mode}: {result:?}");
+    if matches!(mode, "malformed" | "stale") {
+        let error = result.unwrap_err();
+        assert_eq!((error.code, error.dispatch), (E::Protocol, D::Dispatched));
+    } else {
+        result.unwrap();
+    }
+    let replay = Host::through(&port, request).await.1.unwrap_err();
+    assert_eq!(
+        (replay.code, replay.dispatch),
+        (E::PolicyUnsupported, D::NotDispatched)
+    );
+    assert_eq!(observed.load(Ordering::SeqCst), calls, "{mode}");
+    host.h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn verify_requires_explicit_snapshot_negotiation_and_denies_every_other_tool() {
+    for (mode, calls) in [
+        ("scoped", 2),
+        ("legacy", 0),
+        ("malformed", 0),
+        ("stale", 1),
+    ] {
+        let host = Host::new();
+        host.fake(mode);
+        fs::write(
+            host.peer.join("vibe-acp"),
+            include_bytes!("harnesses_service_fixtures/snapshot.py"),
+        )
+        .unwrap();
+        exercise_review(&host, "mistral-vibe", mode, calls).await;
+    }
+}
+
+#[test]
+fn managed_pi_verifies_exact_activation_without_discovery() {
+    let status = std::process::Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/harnesses_service_fixtures/snapshot.py"
+        ))
+        .arg("launch")
+        .arg(std::env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test]
+#[ignore = "parent supplies an isolated PATH with a synthetic Pi installation"]
+async fn snapshot_pi_child() {
+    let bin = PathBuf::from(std::env::var_os("SAKTI_SNAPSHOT_PEER").unwrap());
+    let peer = include_bytes!("harnesses_service_fixtures/snapshot.py");
+    assert_eq!(fs::read(bin.join("node")).unwrap().as_slice(), peer);
+    for (mode, calls) in [("scoped", 1), ("unconfirmed", 0)] {
+        let host = Host::new();
+        harnesses::worker_rpc::fixture::install_review_pi(&host.root, peer);
+        fs::write(bin.join("mode"), mode).unwrap();
+        exercise_review(&host, "pi", mode, calls).await;
+    }
+    fs::write(bin.join("verified"), "ok").unwrap();
 }
 
 #[tokio::test]

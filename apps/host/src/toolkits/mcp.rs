@@ -1,7 +1,7 @@
 //! A private MCP JSON-RPC stream. Bind a fresh socket for every launch, not a
 //! reusable TCP bearer. Linux SO_PEERCRED + the supervised, non-detachable
 //! process group identify the client; the socket pathname is not a credential.
-use super::{Grant, Role, Session, exact, strict};
+use super::{Grant, READ_REVIEW, Role, Session, exact, schema, strict};
 use serde_json::json;
 use std::{
     fs,
@@ -78,6 +78,14 @@ impl Bridge {
                 .open(&file)?;
             out.write_all(include_bytes!("pi-lifecycle.mjs"))?;
             out.sync_all()?;
+            if grant.is_snapshot() {
+                // Fixed Host descriptor, not an MCP discovery capability.
+                let tools = schema::catalog(&grant.role);
+                if tools.len() != 1 || tools[0]["name"] != READ_REVIEW {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                command.env("SAKTI_PI_REVIEW_SCHEMA", tools[0].to_string());
+            }
             command.env("SAKTI_PI_LIFECYCLE_EXTENSION", file);
         }
         command.env(SOCKET, socket);
@@ -181,6 +189,9 @@ impl Endpoint {
                 "tools/list" if confirmed && (params.is_null() || exact(params, &[])) => {
                     let mut access = self.access.lock().await;
                     let session = access.as_mut()?;
+                    if session.grant.is_snapshot() {
+                        return None;
+                    }
                     if matches!(session.grant.role, Role::Worker { .. })
                         && !self.armed.load(Ordering::Acquire)
                     {
@@ -194,7 +205,15 @@ impl Endpoint {
                 // checking the exact active names. Listing alone is not proof.
                 "_sakti/ready" if confirmed && !self.armed.load(Ordering::Acquire) => {
                     let access = self.access.lock().await;
-                    let tools = access.as_ref()?.discovery();
+                    let session = access.as_ref()?;
+                    if session.grant.is_snapshot()
+                        && (!exact(params, &["names"])
+                            || self.ready.load(Ordering::Acquire)
+                            || !session.grant.active().await)
+                    {
+                        return None;
+                    }
+                    let tools = session.discovery();
                     let names: Vec<_> = tools["tools"]
                         .as_array()?
                         .iter()
@@ -206,13 +225,15 @@ impl Endpoint {
                     self.ready.store(true, Ordering::Release);
                     Some(json!({}))
                 }
-                "tools/call"
-                    if confirmed
-                        && self.armed.load(Ordering::Acquire)
-                        && exact(params, &["name", "arguments"]) =>
-                {
+                "tools/call" if confirmed && self.armed.load(Ordering::Acquire) => {
                     let mut access = self.access.lock().await;
                     let session = access.as_mut()?;
+                    if !exact(params, &["name", "arguments"]) {
+                        if params["name"] == READ_REVIEW {
+                            session.grant.reject_snapshot_read();
+                        }
+                        return None;
+                    }
                     if !matches!(session.grant.role, Role::Worker { .. })
                         && !self.ready.load(Ordering::Acquire)
                     {

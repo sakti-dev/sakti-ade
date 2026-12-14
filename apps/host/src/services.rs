@@ -111,15 +111,19 @@ impl Services {
             // breaks ownership, and approved_revision never calls the hint.
             let (ports, ledger) = ports;
             let specify = specify::open(&data, ports)?;
-            specify.install_tools(Arc::new(move |mission, request, revision| {
-                toolkits::leader(
-                    &specify_runtime,
-                    mission,
-                    request,
-                    revision,
-                    crate::plan::toolkit_explore,
-                )
-            }))?;
+            specify.install_tools(Arc::new(
+                move |mission, request, revision, pending, validate| {
+                    toolkits::leader(
+                        &specify_runtime,
+                        mission,
+                        request,
+                        revision,
+                        crate::plan::toolkit_explore,
+                        pending,
+                        validate,
+                    )
+                },
+            ))?;
             let builds = Arc::new(builds::open(
                 &data,
                 build_ports(data.clone(), specify.clone(), build_missions),
@@ -147,9 +151,14 @@ impl Services {
         let leader_runtime = runtime.clone();
         let leader_root = root.clone();
         let verify_runtime = runtime.clone();
-        // Independent reviewer gets a fresh, unscoped port. Only rework
-        // below gets the frozen Leader and its proposal-only grant.
+        // Retain the unscoped fallback. Never share a rework grant or session.
         let independent_review = runtime.run_port();
+        let snapshot_runtime = runtime.clone();
+        let snapshot: mission_verify::SnapshotGrant = Arc::new(
+            move |attempt, selection, read: mission_verify::SnapshotRead| {
+                toolkits::verify_snapshot(&snapshot_runtime, attempt, selection, read)
+            },
+        );
         let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
             let (legacy, native) = worker_production::dispatch::ports(
                 runtime,
@@ -177,7 +186,8 @@ impl Services {
                             validate,
                         )
                     })),
-                ),
+                )
+                .with_snapshot_read(snapshot),
             )?;
             let merge = mission_merge::open(data, repair)?;
             Ok::<_, String>((workers, integration, verify, merge))

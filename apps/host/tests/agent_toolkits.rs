@@ -257,6 +257,153 @@ async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     host.stop().await;
 }
 
+async fn reference_turn(host: &Host, turn: &Value, status: &str) -> Value {
+    let page = host
+        .poll(&format!("{MISSION}/conversation"), |page| {
+            page["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["turn_id"] == turn["turn_id"] && item["status"] == status)
+        })
+        .await;
+    page["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["turn_id"] == turn["turn_id"])
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn first_specify_proposal_is_frozen_once_and_never_approves() {
+    let case = Case::new();
+    case.repositories();
+    let mission = case.schema4();
+    let host = Host::start(&case).await;
+    let spec = format!("{MISSION}/specification");
+    let turns = format!("{MISSION}/turns");
+    let source = case.0.join("API/source.txt");
+    case.hold("refs-first");
+    let request = turn("refs-first");
+    let first = host.post(&turns, &request, 202).await;
+    case.reached("refs-first").await;
+    assert!(host.get(&spec).await["current"].is_null());
+    assert_eq!(count(&case, "specify_revision_references"), 0);
+    // The ack is not authority to read the file. Resolve after end_turn.
+    std::fs::write(&source, "Frozen exactly.\n").unwrap();
+    case.release("refs-first");
+    let result = reference_turn(&host, &first, "completed").await;
+    let reply = result["assistant_text"].as_str().unwrap();
+    assert!(reply.contains("Draft revision 1") && reply.contains("source.txt"));
+    assert!(!reply.contains("Frozen exactly.") && !reply.contains(case.0.to_str().unwrap()));
+    let state = host.get(&spec).await;
+    assert!(state["approved_revision"].is_null());
+    assert_eq!(state["current"]["origin"], "leader");
+    assert_eq!(state["current"]["source_turn_id"], first["turn_id"]);
+    assert_eq!(
+        state["current"]["content"]["markdown"],
+        mission["brief"]["objective"]
+    );
+    let preview = format!("{spec}/revisions/1/references");
+    let frozen = host.get(&preview).await;
+    assert_eq!(frozen["references"][0]["text"], "Frozen exactly.\n");
+    std::fs::remove_file(&source).unwrap();
+    assert_eq!(host.post(&turns, &request, 200).await, result);
+    assert_eq!(count(&case, "specify_revisions"), 1);
+    assert_eq!(count(&case, "specify_approvals"), 0);
+    let approve = format!("{spec}/approval");
+    host.post(&approve, &json!({"request_id":id(),"revision":1}), 200)
+        .await;
+
+    let next = host.post(&turns, &turn("refs-replace"), 202).await;
+    let reply = reference_turn(&host, &next, "completed").await;
+    let reply = reply["assistant_text"].as_str().unwrap();
+    assert!(reply.contains("Draft revision 2") && reply.contains("plan.md"));
+    assert!(!reply.contains("Only in preview."));
+    let after = host.get(&spec).await;
+    assert_eq!(after["approved_revision"], 1);
+    assert_eq!(after["current"]["revision"], 2);
+    assert_eq!(after["current"]["content"], state["current"]["content"]);
+    assert_eq!(host.get(&preview).await, frozen);
+    let replacement = host.get(&format!("{spec}/revisions/2/references")).await;
+    assert_eq!(replacement["references"][0]["text"], "Only in preview.");
+    assert_eq!(count(&case, "specify_revision_references"), 2);
+    assert_eq!(count(&case, "specify_approvals"), 1);
+    assert_eq!(count(&case, "toolkit_build_requests"), 0);
+    assert_eq!(count(&case, "build_authorizations"), 0);
+    assert!(!case.0.join("draft-pass").exists());
+    assert!(!case.0.join("API/SPEC.md").exists());
+    host.post(&approve, &json!({"request_id":id(),"revision":2}), 200)
+        .await;
+    host.stop().await;
+    let reopened = Host::start(&case).await;
+    assert_eq!(reopened.get(&spec).await["approved_revision"], 2);
+    assert_eq!(reopened.get(&preview).await, frozen);
+    reopened.stop().await;
+}
+
+#[tokio::test]
+async fn rejected_cancelled_and_racing_references_cannot_publish_or_retarget() {
+    let case = Case::new();
+    case.repositories();
+    case.schema4();
+    let host = Host::start(&case).await;
+    let turns = format!("{MISSION}/turns");
+    let spec = format!("{MISSION}/specification");
+    for (label, state) in [
+        ("refs-invalid", "completed"),
+        ("refs-missing", "completed"),
+        ("refs-fail", "failed"),
+    ] {
+        let submitted = host.post(&turns, &turn(label), 202).await;
+        reference_turn(&host, &submitted, state).await;
+        assert!(host.get(&spec).await["current"].is_null());
+    }
+    case.hold("refs-cancel");
+    let submitted = host.post(&turns, &turn("refs-cancel"), 202).await;
+    case.reached("refs-cancel").await;
+    let cancel = json!({"request_id":id(),"expected_turn_id":submitted["turn_id"]});
+    let result = host.post(&format!("{turns}/cancel"), &cancel, 200).await;
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(count(&case, "specify_revisions"), 0);
+
+    case.hold("refs-stale");
+    let submitted = host.post(&turns, &turn("refs-stale"), 202).await;
+    case.reached("refs-stale").await;
+    let human = save(&host, &spec, 0).await;
+    case.release("refs-stale");
+    reference_turn(&host, &submitted, "completed").await;
+    assert_eq!(host.get(&spec).await["current"], human);
+    assert_eq!(count(&case, "specify_revisions"), 1);
+    assert_eq!(count(&case, "specify_revision_references"), 0);
+    assert_eq!(count(&case, "toolkit_build_requests"), 0);
+    assert!(!case.0.join("draft-pass").exists());
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn unadvertised_specify_transport_retains_the_structured_draft_pass() {
+    let case = Case::new();
+    case.schema4();
+    std::fs::write(case.0.join("legacy-specify"), "").unwrap();
+    let host = Host::start(&case).await;
+    let submitted = host
+        .post(&format!("{MISSION}/turns"), &turn("discussion"), 202)
+        .await;
+    let spec = host
+        .poll(&format!("{MISSION}/specification"), |v| {
+            v["current"]["revision"] == 1
+        })
+        .await;
+    assert_eq!(spec["current"]["source_turn_id"], submitted["turn_id"]);
+    assert_eq!(spec["current"]["content"]["markdown"], "Structured draft.");
+    assert!(case.0.join("draft-pass").exists());
+    assert_eq!(count(&case, "specify_revision_references"), 0);
+    host.stop().await;
+}
+
 #[tokio::test]
 async fn unadvertised_transport_uses_existing_structured_proposal_pass() {
     let case = Case::new();

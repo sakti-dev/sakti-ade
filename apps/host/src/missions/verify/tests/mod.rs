@@ -5,6 +5,7 @@ mod fixtures;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod pi;
+mod snapshot;
 
 use std::{fs, sync::Arc, time::Duration};
 

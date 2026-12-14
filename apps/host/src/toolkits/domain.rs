@@ -127,7 +127,7 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
             round,
             ..
         } => json!(["build", mission, build, round]),
-        Role::Rework { .. } => return Err(Error::InvalidQuery),
+        Role::Verify(_) | Role::Rework { .. } => return Err(Error::InvalidQuery),
     };
     let key = json!({"scope":scope,"arguments":args}).to_string();
     // Git evidence is resolved from the original Project pins, without

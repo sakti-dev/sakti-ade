@@ -434,11 +434,18 @@ pub(super) async fn exchange_inner(
     }
     let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
     let role = input.and_then(|input| input.role);
+    let reviewing = matches!(role, Some(super::roles::Route::Verify));
     if role.is_some() && (worker.is_some() || staged.is_some())
-        || matches!(role, Some(super::roles::Route::Verify)) && tools.is_some()
+        || tools.is_some_and(|grant| grant.is_snapshot() != reviewing)
     {
         return Err(pre(E::PolicyUnsupported));
     }
+    // A legacy review without an exact live reviewer binding gets the
+    // original tool-free route. Never install a process capability for it.
+    let tools = match tools {
+        Some(grant) if reviewing && !grant.active().await => None,
+        other => other,
+    };
     // Discovery uses a single eligible private definition to bootstrap a
     // configured-only Pi installation. The actual launch loads only the
     // explicitly requested model and validates its own inventory again.
@@ -497,7 +504,8 @@ pub(super) async fn exchange_inner(
     command
         .env_remove("SAKTI_LIFECYCLE")
         .env_remove("SAKTI_LIFECYCLE_SOCKET")
-        .env_remove("SAKTI_PI_LIFECYCLE_EXTENSION");
+        .env_remove("SAKTI_PI_LIFECYCLE_EXTENSION")
+        .env_remove("SAKTI_PI_REVIEW_SCHEMA");
     let mut lifecycle = None;
     if (pi_guard.is_some() || worker.is_some())
         && let Some(grant) = tools
@@ -709,8 +717,13 @@ pub(super) async fn exchange_inner(
                 selection.configuration.model = Some(model.to_owned());
                 vibe_binding = Some((selection, account));
             }
+            // A generic lifecycle peer is not evidence that an independent
+            // review can isolate this one operation. Legacy/stock peers stay
+            // tool-free. Pi separately attests its exact direct activation.
+            let capability = &init["agentCapabilities"]["_meta"];
             let negotiated = profile == providers::Profile::RestrictedVibe
-                && init["agentCapabilities"]["_meta"]["saktiTools"] == 1;
+                && capability["saktiTools"] == 1
+                && (!reviewing || capability["saktiVerifySnapshot"] == 1);
             Ok::<_, E>((id, d, negotiated))
         })
         .await
@@ -762,18 +775,16 @@ pub(super) async fn exchange_inner(
             rpc.tools = Some(toolkits::Session::start(grant, &session, &mut params));
         } else if let Some(bridge) = &lifecycle
             && (worker.is_some() || bridge.ready())
+            && let Some(grant) = tools
         {
-            bridge.arm();
-            if let Some(grant) = tools {
-                let hints = grant.guidance();
-                if hints.len() > 32768 {
-                    return Err(E::Protocol);
-                }
-                params["prompt"]
-                    .as_array_mut()
-                    .ok_or(E::Protocol)?
-                    .push(json!({"type":"text","text":hints}));
+            let hints = grant.guidance();
+            if hints.len() > 32768 {
+                return Err(E::Protocol);
             }
+            params["prompt"]
+                .as_array_mut()
+                .ok_or(E::Protocol)?
+                .push(json!({"type":"text","text":hints}));
         } else if tools.is_some() {
             tracing::debug!(
                 event = "lifecycle_tools_unavailable",
@@ -789,6 +800,9 @@ pub(super) async fn exchange_inner(
         }
         // Set BEFORE the first prompt byte can reach the process.
         sent.store(true, Ordering::Release);
+        if let Some(bridge) = &lifecycle {
+            bridge.arm();
+        }
         let id = rpc.start("session/prompt", params).await?;
         let mut total = 0;
         let mut nonblank = false;
@@ -826,6 +840,11 @@ pub(super) async fn exchange_inner(
                     } else {
                         None
                     };
+                    if tools.is_some_and(|grant| grant.snapshot_rejected()) {
+                        // Malformed or stale read attempts never reach the
+                        // reader; do not let a textual pass conceal them.
+                        return Err(E::Protocol);
+                    }
                     if let (Some(tx), Some(report)) = (worker, report) {
                         if total.saturating_add(report.len()) > 32768 {
                             return Err(E::ReplyTooLarge);

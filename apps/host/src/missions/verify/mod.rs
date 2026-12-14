@@ -3,6 +3,7 @@
 mod git;
 mod http;
 mod review;
+mod snapshot_read;
 mod store;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -15,6 +16,7 @@ use uuid::Uuid;
 use crate::lifecycle_contract::RequestId;
 pub(crate) use http::router;
 pub(crate) use review::{Ports, ReviewPort, ReviewRequest, ReworkPort, ReworkRequest};
+pub(crate) use snapshot_read::{SnapshotGrant, SnapshotRead};
 pub(crate) use store::SCHEMA;
 use store::{Snapshot, connect};
 

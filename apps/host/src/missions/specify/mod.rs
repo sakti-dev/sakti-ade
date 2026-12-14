@@ -34,8 +34,21 @@ pub(crate) struct Ports {
 #[derive(Clone)]
 pub(crate) struct Specify(Arc<Inner>);
 type PendingReview = Arc<OnceLock<u32>>;
-type LeaderTools =
-    Arc<dyn Fn(&Mission, &RunRequest, u32) -> (RunPort, PendingReview) + Send + Sync>;
+// Unset = no proposal, Some(None) = rejected/stale. Never turn a denied
+// proposal into an unrelated automatic save via the structured fallback.
+type PendingReferences = Arc<OnceLock<Option<serde_json::Value>>>;
+type CheckReferences = Arc<dyn Fn(&serde_json::Value) -> bool + Send + Sync>;
+type LeaderTools = Arc<
+    dyn Fn(
+            &Mission,
+            &RunRequest,
+            u32,
+            PendingReferences,
+            CheckReferences,
+        ) -> (RunPort, PendingReview)
+        + Send
+        + Sync,
+>;
 
 struct Inner {
     root: PathBuf,

@@ -65,6 +65,10 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
+        Self::with_base(|_, _| {})
+    }
+
+    pub fn with_base(stage: impl Fn(&str, &Path)) -> Self {
         let base = std::env::temp_dir().canonicalize().unwrap().join(id());
         let root = base.join("host");
         let f = Self { base, root };
@@ -130,6 +134,7 @@ impl Fixture {
             git(&root, &["init", "-qb", "main"]);
             fs::write(root.join("tracked"), "base\n").unwrap();
             git(&root, &["add", "."]);
+            stage(pid, &root);
             git(&root, &["commit", "-qm", "base"]);
             let base = git(&root, &["rev-parse", "HEAD"]);
             let tree = f.tree(pid);
@@ -248,6 +253,7 @@ impl Drop for Fixture {
 
 pub fn scripted(review: Value, graph: Value) -> Ports {
     Ports {
+        snapshot: None,
         review: Arc::new(move |_, tx, _| {
             let v = review.clone();
             Box::pin(async move {

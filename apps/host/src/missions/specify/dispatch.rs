@@ -1,4 +1,7 @@
-use super::{Fault, PendingReview, ResultOf, STORE, Specify, artifacts, context, store};
+use super::{
+    Fault, INVALID, PendingReferences, PendingReview, ResultOf, STORE, Specify, artifacts, context,
+    references, store,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::{Mission, MissionPhase, MissionTurn, SpecificationContent};
 use sakti_runtime_contract::{
@@ -138,17 +141,30 @@ impl Specify {
         let context = self.prepare(&job).await;
         let mut draft = None;
         let mut review = None;
+        let mut proposed = None;
         let stopped = *stop.borrow();
         let result = if stopped {
             End::HostStop
         } else if self.cancelled(&job.id).await? {
             End::Cancelled
-        } else if let Ok((mission, req)) = context {
-            // The initial discussion and private draft pass have no saved
-            // revision to present or no interactive authority, respectively.
+        } else if let Ok((mission, mut req)) = context {
+            // Revision zero has no delivery gate yet. It can propose files,
+            // but never request Build approval. No private draft pass gets tools.
+            let selections = PendingReferences::default();
             let (run, pending) = match self.0.tools.get() {
-                Some(tools) if job.revision > 0 && mission.phase == MissionPhase::Specify => {
-                    tools(&mission, &req, job.revision)
+                Some(tools) if mission.phase == MissionPhase::Specify => {
+                    req.instructions.push_str(
+                        "\nA Host-offered review request can include propose_mission_references: \
+                         stage one complete replacement list for human review. This never approves. \
+                         Without the tool, discuss the draft normally.",
+                    );
+                    tools(
+                        &mission,
+                        &req,
+                        job.revision,
+                        selections.clone(),
+                        references::validator(&mission),
+                    )
                 }
                 _ => (self.0.ports.run.clone(), PendingReview::default()),
             };
@@ -157,7 +173,26 @@ impl Specify {
                 .await?;
             if matches!(outcome, End::Success) {
                 review = pending.get().copied();
-                if review.is_none() {
+                if let Some(proposal) = selections.get() {
+                    // The peer has exited successfully. No checkout read was
+                    // authorized by the acknowledgement alone.
+                    let stopped = *stop.borrow();
+                    proposed = Some(match proposal {
+                        Some(args) if !stopped => tokio::time::timeout(
+                            Duration::from_secs(30),
+                            references::capture_leader(
+                                self,
+                                mission,
+                                &job.turn,
+                                job.revision,
+                                args,
+                            ),
+                        )
+                        .await
+                        .unwrap_or(Err(STORE)),
+                        _ => Err(INVALID),
+                    });
+                } else if review.is_none() {
                     draft = Some((mission, req, reply));
                 }
             }
@@ -168,7 +203,8 @@ impl Specify {
         let id = job.id.clone();
         let mission = job.mission.clone();
         let stopping = stop.clone();
-        let completed = self
+        let selection = job.turn.selection.clone();
+        let (completed, saved) = self
             .write(move |c| {
                 let user: bool = c.query_row(
                     "SELECT cancel_requested FROM specify_turns WHERE turn_id=? AND mission_id=?",
@@ -183,6 +219,12 @@ impl Specify {
                     result
                 }
                 .fields();
+                let saved = match proposed {
+                    Some(candidate) if state == "completed" && review.is_none() => {
+                        store::publish_references(c, &mission, &id, &selection, candidate)?
+                    }
+                    _ => None,
+                };
                 if c.execute(
                     "UPDATE specify_turns SET state=?,error=?,dispatch_evidence=?
                      WHERE turn_id=? AND state='running'",
@@ -207,9 +249,12 @@ impl Specify {
                         params![id, mission, revision],
                     )?;
                 }
-                Ok(state == "completed")
+                Ok((state == "completed", saved))
             })
             .await?;
+        if let Some(revision) = saved {
+            self.materialize(revision).await;
+        }
         let stopped = *stop.borrow();
         if completed
             && let Some((mission, req, reply)) = draft

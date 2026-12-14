@@ -1,6 +1,6 @@
 //! Explicit, revision-scoped evidence. Only capture touches a checkout. Replays,
 //! previews, approvals and subsequent drafts read the same immutable SQLite rows.
-use super::{INVALID, LARGE, ResultOf, STORE, Specify, context, store};
+use super::{CheckReferences, INVALID, LARGE, ResultOf, STORE, Specify, context, store};
 use crate::{builds::git, projects};
 use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::{Mission, SpecificationContent, SpecificationRevision};
@@ -30,6 +30,31 @@ pub(super) struct Draft {
     expected_revision: u32,
     pub content: SpecificationContent,
     references: Vec<Selection>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Proposal {
+    references: Vec<Selection>,
+}
+
+fn proposal(args: &serde_json::Value) -> ResultOf<Proposal> {
+    let parsed: Proposal = serde_json::from_value(args.clone()).map_err(|_| INVALID)?;
+    if serde_json::to_value(&parsed)? != *args {
+        return Err(INVALID);
+    }
+    Ok(parsed)
+}
+
+// The transport never needs a checkout or a second copy of the reference
+// policy. Validate the wire input here and re-check SQLite at capture time.
+pub(super) fn validator(m: &Mission) -> CheckReferences {
+    let approved = m.projects.iter().map(|p| p.project_id.clone()).collect();
+    std::sync::Arc::new(move |args| {
+        proposal(args)
+            .and_then(|p| validate_items(&p.references, &approved))
+            .is_ok()
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -272,9 +297,22 @@ fn preflight(c: &Connection, m: &Mission, q: &Draft) -> ResultOf<BTreeMap<String
     {
         return Err(STORE);
     }
+    validate_items(&q.references, &approved)?;
     let mut locations = BTreeMap::new();
-    let mut ids = BTreeSet::new();
     for item in &q.references {
+        if let Source::Project { project_id, .. } = &item.source {
+            locations.insert(project_id.clone(), registration(c, project_id)?);
+        }
+    }
+    Ok(locations)
+}
+
+fn validate_items(items: &[Selection], approved: &BTreeSet<String>) -> ResultOf<()> {
+    if items.len() > COUNT {
+        return Err(LARGE);
+    }
+    let mut ids = BTreeSet::new();
+    for item in items {
         if !ids.insert(&item.id) {
             return Err(INVALID);
         }
@@ -283,22 +321,56 @@ fn preflight(c: &Connection, m: &Mission, q: &Draft) -> ResultOf<BTreeMap<String
             &item.source,
             item.purpose,
             &item.audience_project_ids,
-            &approved,
+            approved,
         )?;
         match (&item.source, &item.input) {
             (Source::Mission { .. }, Input::Text { text }) => check_text(text)?,
-            (Source::Project { project_id, .. }, Input::Git { .. } | Input::Worktree) => {
-                if let Input::Git { commit } = &item.input
-                    && !valid_commit(commit)
-                {
-                    return Err(INVALID);
-                }
-                locations.insert(project_id.clone(), registration(c, project_id)?);
-            }
+            (Source::Project { .. }, Input::Git { commit }) if valid_commit(commit) => {}
+            (Source::Project { .. }, Input::Worktree) => {}
             _ => return Err(INVALID),
         }
     }
-    Ok(locations)
+    Ok(())
+}
+
+// A proposal replaces references, not the human's Markdown. On the first
+// eligible turn the approved objective is the short summary; the model
+// cannot supply a new Mission, revision, request id or specification body.
+pub(super) async fn capture_leader(
+    service: &Specify,
+    mission: Mission,
+    turn: &sakti_protocol::MissionTurn,
+    expected: u32,
+    args: &serde_json::Value,
+) -> ResultOf<Captured> {
+    service.writable_hint(&mission).await?;
+    let references = proposal(args)?.references;
+    let id = mission.mission_id.clone();
+    let turn_id = turn.turn_id.clone();
+    let selection = turn.selection.clone();
+    let prior = service
+        .read(move |c| {
+            store::check_leader(c, &id, &turn_id, &selection, expected)?;
+            store::check_expected(c, &id, expected)?;
+            if expected == 0 {
+                return Ok(None);
+            }
+            Ok(Some(store::revision(c, &id, expected)?.content))
+        })
+        .await?;
+    let mut content = prior.unwrap_or_else(|| SpecificationContent {
+        markdown: mission.brief.objective.clone(),
+        projects: Vec::new(),
+    });
+    context::validate_content(&mut content)?;
+    context::scope(&content, &mission)?;
+    let draft = Draft {
+        request_id: turn.turn_id.clone(),
+        expected_revision: expected,
+        content,
+        references,
+    };
+    capture(service, mission, draft).await
 }
 
 pub(super) struct Captured {
@@ -382,8 +454,40 @@ pub(super) async fn capture(s: &Specify, m: Mission, q: Draft) -> ResultOf<Captu
 
 impl Captured {
     pub(super) fn save(self, c: &Connection, op: &store::Op) -> ResultOf<(bool, Preview)> {
+        self.insert(c, &op.mission, Some(op), None)
+    }
+
+    pub(super) fn save_leader(
+        self,
+        c: &Connection,
+        mission: &str,
+        turn: &str,
+        selection: &sakti_protocol::AgentSelection,
+    ) -> ResultOf<(SpecificationRevision, String)> {
+        store::check_leader(c, mission, turn, selection, self.expected)?;
+        let (_, preview) = self.insert(c, mission, None, Some(turn))?;
+        let sources: Vec<_> = preview
+            .references
+            .iter()
+            .map(|item| &item.metadata.source)
+            .collect();
+        let notice = format!(
+            "\n\nHost: Draft revision {} saved for human review (not approved). Sources (JSON): {}",
+            preview.specification.revision,
+            serde_json::to_string(&sources)?
+        );
+        Ok((preview.specification, notice))
+    }
+
+    fn insert(
+        self,
+        c: &Connection,
+        mission: &str,
+        op: Option<&store::Op>,
+        source: Option<&str>,
+    ) -> ResultOf<(bool, Preview)> {
         let (created, specification) =
-            store::insert_revision(c, &op.mission, self.expected, &self.content, Some(op), None)?;
+            store::insert_revision(c, mission, self.expected, &self.content, op, source)?;
         if created {
             for (id, location) in self.locations {
                 if registration(c, &id)? != location {
@@ -396,7 +500,7 @@ impl Captured {
                      (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
                      VALUES(?,?,?,?,?,?,?)",
                     params![
-                        op.mission,
+                        mission,
                         specification.revision,
                         ordinal,
                         item.metadata.id,
@@ -410,7 +514,7 @@ impl Captured {
                 }
             }
         }
-        let references = load(c, &op.mission, specification.revision)?;
+        let references = load(c, mission, specification.revision)?;
         if created && self.references != references {
             return Err(STORE);
         }

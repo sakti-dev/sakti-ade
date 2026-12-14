@@ -50,6 +50,62 @@ def probe():
         rpc(method, {"sessionId": session}, -32601)
 
 
+def propose(current, tools, invoke):
+    name = "propose_mission_references"
+    names = {tool["name"] for tool in tools}
+    expected = {name, "tool_search", "tool_call"}
+    if current == "refs-replace":
+        expected.update({"request_build_approval", "explore"})
+    assert names == expected
+    schema = next(t["inputSchema"] for t in tools if t["name"] == name)
+    assert schema["required"] == ["references"] and not schema["additionalProperties"]
+    assert schema["properties"]["references"]["maxItems"] == 8
+    item = {
+        "id": "workflow", "purpose": "acceptance_criteria", "audience_project_ids": [],
+        "source": {"kind": "project", "project_id": "33333333-3333-4333-8333-333333333333",
+                   "path": "source.txt"},
+        "input": {"kind": "worktree"},
+    }
+    if current == "refs-missing":
+        item["source"]["path"] = "missing.txt"
+    for invalid in [
+        dict(item, source=dict(item["source"], project_id=other)),
+        dict(item, source=dict(item["source"], path="../escape")),
+        dict(item, audience_project_ids=[other]),
+        dict(item, input={"kind": "git", "commit": "main"}),
+        dict(item, input={"kind": "text", "text": "wrong source"}),
+        dict(item, input={"kind": "worktree", "root": "/not-allowed"}),
+        dict(item, approved=True),
+    ]:
+        invoke({"references": [invalid]}, -32602, name=name)
+    for invalid in [{"references": [item, item]}, {"references": [item] * 9},
+                    {"mission_id": other, "references": [item]},
+                    {"expected_revision": 0, "references": [item]}]:
+        invoke(invalid, -32602, name=name)
+    if current == "refs-invalid":
+        return
+    args = {"references": [item]}
+    if current == "refs-replace":
+        args = {"references": [dict(item, source={"kind": "mission", "name": "plan.md"},
+                                    input={"kind": "text", "text": "Only in preview."})]}
+    ack = invoke(args, name=name)
+    assert ack == {"pendingTurnCompletion": True, "requiresHumanApproval": True}
+    assert invoke({"name": name, "arguments": args}, name="tool_call") == ack
+    invoke({"references": []}, -32602, name=name)
+    invoke({"revision": 1}, -32602, name="request_build_approval")
+    invoke(args, -32602, name=name, binding="wrong")
+    if current == "refs-fail":
+        sys.exit(7)
+    if current in ("refs-first", "refs-stale", "refs-cancel"):
+        (root / f"reached-{current}").touch()
+        end = time.monotonic() + 18
+        while (root / f"hold-{current}").exists():
+            assert time.monotonic() < end
+            time.sleep(0.02)
+        if current == "refs-stale":
+            invoke(args, -32602, name=name)
+
+
 def staged(meta, current):
     auth = {"sessionId": session, "binding": meta["binding"]}
     rpc(meta["list"], dict(auth, sessionId="other"), -32602)
@@ -60,20 +116,24 @@ def staged(meta, current):
     last.write_text(meta["binding"])
     listing = rpc(meta["list"], auth)
     tool = listing["tools"][0]
-    expected = {"explore","tool_search","tool_call"}
-    expected.update({"create_mission","list_missions","get_mission"} if current.startswith("plan-") else {"request_build_approval"})
-    assert {t["name"] for t in listing["tools"]} == expected
     name = tool["name"]
     assert tool["inputSchema"]["additionalProperties"] is False
 
     def invoke(arguments, error=None, **extra):
         return rpc(meta["call"], {**auth, "name": name, "arguments": arguments, **extra}, error)
 
+    if current.startswith("refs-"):
+        return propose(current, listing["tools"], invoke)
+    expected = {"explore", "tool_search", "tool_call"}
+    expected.update({"create_mission", "list_missions", "get_mission"} if current.startswith("plan-")
+                    else {"request_build_approval", "propose_mission_references"})
+    assert {t["name"] for t in listing["tools"]} == expected
     assert invoke({"query":"repair"},name="tool_search") == {"tools":[]}
     invoke({"name":"complete_task","arguments":{"report":"x"}},-32602,name="tool_call")
     invoke({"name":"tool_call","arguments":{}},-32602,name="tool_call")
     if current.startswith("plan-"):
         assert name == "create_mission"
+        invoke({"references": []}, -32602, name="propose_mission_references")
         assert invoke({},name="list_missions")["missions"] == []
         invoke({"mission_id":other},-32602,name="get_mission")
         assert "root_path" not in json.dumps(listing)
@@ -140,7 +200,8 @@ for line in sys.stdin:
                   "agentCapabilities": {"_meta": {"saktiTools": 1}}}
         # Only the Plan adapter lacks the transport. The subsequent Proposal
         # adapter advertises it, but must not receive any role grant.
-        if (root / "legacy").exists() and Path.cwd().name == "plan-cwd":
+        if ((root / "legacy").exists() and Path.cwd().name == "plan-cwd"
+                or (root / "legacy-specify").exists() and Path.cwd().name == "specify-runtime"):
             result.pop("agentCapabilities")
     elif method == "_auth/status":
         result = {"authenticated": True, "configError": None}
@@ -175,7 +236,7 @@ for line in sys.stdin:
             text = settings["model"] + ":" + settings["thinking"]
         elif "saktiTools" in p.get("_meta", {}):
             staged(p["_meta"]["saktiTools"], current)
-            text = "Review requested."
+            text = "Pending." if current.startswith("refs-") else "Review requested."
         else:
             rpc("_sakti/tools/list", {"sessionId": session}, -32601)
             text = "null"
@@ -191,6 +252,8 @@ for line in sys.stdin:
                 })
             if "Produce the updated SpecificationContent" in current:
                 (root / "draft-pass").touch()
+                if (root / "legacy-specify").exists():
+                    text = json.dumps({"markdown": "Structured draft.", "projects": []})
             if "Project inventory (JSON): " in instructions:
                 project, = json.loads(instructions.split("Project inventory (JSON): ", 1)[1])
                 assert "source.txt" in project["paths"]

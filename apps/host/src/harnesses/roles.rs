@@ -21,12 +21,12 @@ impl Route {
     pub(super) fn admit(
         request: &RunRequest,
         record: &Record,
-        grant: bool,
+        grant: Option<&super::toolkits::Grant>,
     ) -> Result<Option<Self>, E> {
         let role = match request.purpose {
             RunPurpose::Plan if request.cwd == request.data_dir.join("plan-cwd") => Self::Plan,
             RunPurpose::Verify
-                if !grant
+                if grant.is_none_or(super::toolkits::Grant::is_snapshot)
                     && request.history.is_empty()
                     && request.cwd
                         == request

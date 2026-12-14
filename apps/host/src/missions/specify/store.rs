@@ -236,6 +236,57 @@ pub(super) fn cancel(c: &Connection, op: &Op, id: &str, legacy: &str) -> ResultO
     turn(c, &op.mission, id)
 }
 
+pub(super) fn check_leader(
+    c: &Connection,
+    mission: &str,
+    turn: &str,
+    selection: &AgentSelection,
+    expected: u32,
+) -> ResultOf<()> {
+    let active: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM specify_turns
+         WHERE mission_id=? AND turn_id=? AND selection=? AND revision_at_submit=?
+           AND state='running' AND cancel_requested=0)",
+        params![mission, turn, serde_json::to_string(selection)?, expected],
+        |r| r.get(0),
+    )?;
+    active.then_some(()).ok_or(Fault::Code("turn_conflict"))
+}
+
+// Called only inside the turn's IMMEDIATE completion transaction. A rejected
+// or stale proposal must neither erase the reply nor leave a partial revision.
+pub(super) fn publish_references(
+    c: &Connection,
+    mission: &str,
+    turn: &str,
+    selection: &AgentSelection,
+    candidate: ResultOf<references::Captured>,
+) -> ResultOf<Option<SpecificationRevision>> {
+    c.execute_batch("SAVEPOINT leader_references")?;
+    let saved = candidate.and_then(|p| p.save_leader(c, mission, turn, selection));
+    let (revision, notice) = match saved {
+        Ok((revision, notice)) => (Some(revision), notice),
+        Err(e) => {
+            c.execute_batch("ROLLBACK TO leader_references")?;
+            tracing::info!(reason = e.code(), "Specify references not saved");
+            (
+                None,
+                "\n\nHost: Reference proposal not saved. Check the current revision and selections."
+                    .into(),
+            )
+        }
+    };
+    c.execute_batch("RELEASE leader_references")?;
+    // Never truncate a reply or a path. If the transcript is already full,
+    // the exact revision and sources remain available via the preview API.
+    c.execute(
+        "UPDATE specify_turns SET reply=reply || ?1 WHERE mission_id=?2 AND turn_id=?3
+         AND state='running' AND length(CAST(reply || ?1 AS BLOB)) <= 32768",
+        params![notice, mission, turn],
+    )?;
+    Ok(revision)
+}
+
 pub(super) fn revision(c: &Connection, m: &str, n: u32) -> ResultOf<SpecificationRevision> {
     c.query_row("SELECT origin,source_turn_id,content FROM specify_revisions WHERE mission_id=? AND revision=?",params![m,n],|r| {
         Ok(SpecificationRevision{mission_id:m.to_owned(),revision:n,origin:decode(0,&r.get::<_,String>(0)?,true)?,source_turn_id:r.get(1)?,content:decode(2,&r.get::<_,String>(2)?,false)?})
@@ -277,7 +328,7 @@ pub(super) fn check_expected(c: &Connection, m: &str, expected: u32) -> ResultOf
 }
 
 // Both save paths hold the immediate transaction through reference insertion.
-// Ordinary and Leader saves inherit; the dedicated route supplies a replacement.
+// Markdown-only saves inherit; explicit human and Leader selections replace.
 pub(super) fn insert_revision(
     c: &Connection,
     m: &str,
