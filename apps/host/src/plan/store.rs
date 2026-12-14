@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sakti_protocol::{
-    Exploration, PlanProject, PlanSnapshot, PlanTurn, PlanTurnErrorCode, PlanTurnStatus, Project,
-    ProjectSnapshot, ProposalInput, SubmitPlanTurn,
+    AgentConfiguration, AgentSelection, Exploration, PlanProject, PlanSnapshot, PlanTurn,
+    PlanTurnErrorCode, PlanTurnStatus, Project, ProjectSnapshot, ProposalInput, SubmitPlanTurn,
 };
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -196,6 +196,16 @@ impl Store {
                 "INSERT INTO plan_turns(request_id,status,user_text) VALUES (?1,'running',?2)",
                 params![submission.request_id, submission.text],
             )?;
+            // Resolve under the same IMMEDIATE transaction as the idempotency
+            // check. Replays, restarts and later preference edits cannot reselect.
+            let (answer, configured) = selected_answer(&tx, project_scope.is_empty())?;
+            let encoded =
+                serde_json::to_string(&answer).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            tx.execute(
+                "INSERT INTO plan_answer_selections(request_id,selection_json,configured)
+                 VALUES(?,?,?)",
+                params![submission.request_id, encoded, configured],
+            )?;
             let exploration_id = if project_scope.is_empty() {
                 None
             } else {
@@ -366,23 +376,53 @@ impl Store {
         .await
     }
 
-    pub(super) async fn checkpoint(&self) -> rusqlite::Result<Option<Checkpoint>> {
-        self.run(|connection| {
-            let body = connection
-                .query_row(
-                    "SELECT checkpoint FROM plan_native_checkpoints
-                 WHERE request_id = (
-                   SELECT request_id FROM plan_turns
-                   WHERE status='completed' AND NOT EXISTS (
-                     SELECT 1 FROM explorations WHERE request_id=plan_turns.request_id)
-                   ORDER BY sequence DESC LIMIT 1
-                 )",
-                    [],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            body.map(|body| serde_json::from_str(&body).map_err(|_| rusqlite::Error::InvalidQuery))
-                .transpose()
+    pub(super) async fn answer(
+        &self,
+        request_id: String,
+        unscoped: bool,
+    ) -> rusqlite::Result<Option<(AgentSelection, Option<Checkpoint>)>> {
+        self.run(move |db| {
+            let tx = db.transaction()?;
+            let raw = tx.query_row(
+                "SELECT selection_json FROM plan_answer_selections WHERE request_id=?",
+                [&request_id],
+                |row| row.get::<_, String>(0),
+            )?;
+            let selected: AgentSelection = decode_json(&raw)?;
+            if let Some(id) = &selected.profile_id {
+                let stored = tx
+                    .query_row(
+                        "SELECT configuration FROM agents_profiles WHERE profile_id=?",
+                        [id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                let profile = stored
+                    .as_deref()
+                    .map(decode_json::<AgentConfiguration>)
+                    .transpose()?;
+                if profile.as_ref() != Some(&selected.configuration) {
+                    return Ok(None);
+                }
+            }
+            let previous = if unscoped
+                && let Some((saved, requested, _)) = last_checkpoint(&tx)?
+                && (selected == requested || selected == saved.selection)
+            {
+                // Vibe records the effective model even when the selected
+                // default had model=null. Only that one refinement is legal.
+                let mut effective = requested;
+                if effective.configuration.model.is_none() {
+                    effective.configuration.model = saved.selection.configuration.model.clone();
+                }
+                if effective != saved.selection {
+                    return Ok(None);
+                }
+                Some(saved)
+            } else {
+                None
+            };
+            Ok(Some((selected, previous)))
         })
         .await
     }
@@ -431,6 +471,67 @@ impl Store {
             .await
             .map_err(|_| rusqlite::Error::ExecuteReturnedResults)?
     }
+}
+
+fn decode_json<T: DeserializeOwned>(raw: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(raw).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+// A clean checkpoint must belong to the latest completed global exchange,
+// not merely the last turn on some earlier provider with the same name.
+fn last_checkpoint(
+    db: &Connection,
+) -> rusqlite::Result<Option<(Checkpoint, AgentSelection, bool)>> {
+    db.query_row(
+        "SELECT n.checkpoint,s.selection_json,coalesce(s.configured,0)
+         FROM plan_native_checkpoints n LEFT JOIN plan_answer_selections s USING(request_id)
+         WHERE n.request_id = (
+           SELECT request_id FROM plan_turns
+           WHERE status='completed' AND NOT EXISTS (
+             SELECT 1 FROM explorations WHERE request_id=plan_turns.request_id)
+           ORDER BY sequence DESC LIMIT 1
+         )",
+        [],
+        |row| {
+            let saved: Checkpoint = decode_json(&row.get::<_, String>(0)?)?;
+            let requested = row
+                .get::<_, Option<String>>(1)?
+                .as_deref()
+                .map(decode_json)
+                .transpose()?
+                .unwrap_or_else(|| saved.selection.clone());
+            Ok((saved, requested, row.get(2)?))
+        },
+    )
+    .optional()
+}
+
+fn selected_answer(db: &Connection, unscoped: bool) -> rusqlite::Result<(AgentSelection, bool)> {
+    // A Plan-only Host can run before the Services tables are installed.
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                       WHERE type='table' AND name='agent_role_preferences')",
+        [],
+        |row| row.get(0),
+    )?;
+    if installed
+        && let Some(raw) = db
+            .query_row(
+                "SELECT selection_json FROM agent_role_preferences WHERE role='plan'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+    {
+        return Ok((decode_json(&raw)?, true));
+    }
+    // Keep the old env-var behavior even if the Host was restarted with
+    // different environment defaults. Clearing an explicit override, however,
+    // must return to the operator default, not inherit the cleared selection.
+    if unscoped && let Some((saved, _, false)) = last_checkpoint(db)? {
+        return Ok((saved.selection, false));
+    }
+    Ok((super::vibe::answer_selection(), false))
 }
 
 fn canonical_scope(ids: &[String]) -> Option<Vec<String>> {
@@ -554,6 +655,98 @@ mod tests {
             })
             .await?;
         Ok(project.project_id)
+    }
+
+    #[tokio::test]
+    async fn plan_freezes_selection_and_restarts_only_matching_sessions() -> rusqlite::Result<()> {
+        let (file, store) = Database::create()?;
+        let db = open_existing(&file.0)?;
+        db.execute_batch(include_str!("../../sql/migrations/003-agents.sql"))?;
+        db.execute_batch(include_str!("../../sql/migrations/startup-agent-roles.sql"))?;
+        let profile = Uuid::new_v4().to_string();
+        let choice = serde_json::json!({"profile_id":profile,"configuration":{
+            "agent_id":"pi","model":"example/one","options":{"thought_level":"high"}
+        }});
+        db.execute(
+            "INSERT INTO agents_profiles(profile_id,name,configuration) VALUES(?,'fixture',?)",
+            params![profile, choice["configuration"].to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO agent_role_preferences VALUES('plan',?)",
+            [choice.to_string()],
+        )?;
+        let submit = || SubmitPlanTurn {
+            request_id: Uuid::new_v4().to_string(),
+            text: "remember".into(),
+            project_ids: vec![],
+        };
+        let first = submit();
+        assert!(matches!(
+            store.accept(first.clone()).await?,
+            Acceptance::New(_)
+        ));
+        let other = serde_json::json!({"profile_id":null,"configuration":{
+            "agent_id":"mistral-vibe","model":"small","options":{}
+        }});
+        db.execute(
+            "UPDATE agent_role_preferences SET selection_json=?",
+            [other.to_string()],
+        )?;
+        let (accepted, prior) = store.answer(first.request_id.clone(), true).await?.unwrap();
+        assert_eq!(serde_json::to_value(&accepted).unwrap(), choice);
+        assert!(prior.is_none());
+        db.execute(
+            "UPDATE agents_profiles SET configuration=?",
+            [other["configuration"].to_string()],
+        )?;
+        assert!(
+            store
+                .answer(first.request_id.clone(), true)
+                .await?
+                .is_none()
+        );
+        db.execute(
+            "UPDATE agents_profiles SET configuration=?",
+            [choice["configuration"].to_string()],
+        )?;
+        db.execute(
+            "UPDATE plan_turns SET status='completed',assistant_text='ACK' WHERE request_id=?",
+            [&first.request_id],
+        )?;
+        let legacy = serde_json::json!({"selection":choice,"profile":"digest",
+            "binding_salt":"salt","session_id":"opaque","history":"legacy"});
+        db.execute(
+            "INSERT INTO plan_native_checkpoints VALUES(?,?)",
+            params![first.request_id, legacy.to_string()],
+        )?;
+        let store = Store::initialize(file.0.clone())?;
+        assert!(matches!(
+            store.accept(first.clone()).await?,
+            Acceptance::Replay(_)
+        ));
+        let changed = submit();
+        store.accept(changed.clone()).await?;
+        let (selected, resume) = store
+            .answer(changed.request_id.clone(), true)
+            .await?
+            .unwrap();
+        assert_eq!(serde_json::to_value(selected).unwrap(), other);
+        assert!(resume.is_none());
+        assert_eq!(
+            store.context(changed.request_id).await?,
+            [("remember".to_owned(), "ACK".to_owned())]
+        );
+        // A failed/interrupted attempt cannot advance the clean checkpoint.
+        let store = Store::initialize(file.0.clone())?;
+        db.execute(
+            "UPDATE agent_role_preferences SET selection_json=?",
+            [choice.to_string()],
+        )?;
+        let matching = submit();
+        store.accept(matching.clone()).await?;
+        let (_, resume) = store.answer(matching.request_id, true).await?.unwrap();
+        assert_eq!(resume.unwrap().session_id, "opaque");
+        Ok(())
     }
 
     #[tokio::test]

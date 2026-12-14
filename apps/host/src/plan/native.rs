@@ -8,6 +8,10 @@ pub(crate) struct Checkpoint {
     pub session_id: String,
     pub profile: String,
     pub binding_salt: String,
+    // Legacy checkpoints checked the pinned adapter but did not stamp its
+    // executable. Upgrade only after the next successful, authenticated load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     pub history: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vibe_session: Option<VibeSession>,

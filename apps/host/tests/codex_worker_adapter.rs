@@ -74,3 +74,20 @@ async fn never_infer_full_access_from_the_requested_sandbox() {
         Peer::new(case).reject(E::Protocol, D::Dispatched).await;
     }
 }
+
+#[tokio::test]
+async fn sparse_account_metadata_can_race_turn_reply_but_never_retries() {
+    let peer = Peer::new("rates_notice");
+    peer.success(Enforcement::Native).await;
+    assert_eq!(peer.calls("turn/start"), 1);
+    for case in [
+        "rates_request",
+        "rates_error",
+        "rates_thread",
+        "rates_malformed",
+    ] {
+        let peer = Peer::new(case);
+        peer.reject(E::Protocol, D::Dispatched).await;
+        assert_eq!(peer.calls("turn/start"), 1);
+    }
+}

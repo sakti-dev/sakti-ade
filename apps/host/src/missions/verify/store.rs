@@ -372,6 +372,7 @@ pub(super) struct Run {
     pub leader: bool,
     pub state: String,
     pub direction: Option<String>,
+    pub reviewer: Option<AgentSelection>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -471,10 +472,24 @@ pub(super) fn load(db: &Connection, mission: &str) -> Res<Option<Snapshot>> {
                         leader: r.get(1)?,
                         state: r.get(2)?,
                         direction: r.get(3)?,
+                        reviewer: None,
                     })
                 },
             )
             .optional()?;
+        if let Some(run) = &mut run
+            && !run.leader
+            && reviewer_schema(db)?
+        {
+            let binding: Option<String> = db
+                .query_row(
+                    "SELECT selection_json FROM verify_reviewer_bindings WHERE run_id=?",
+                    [&run.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            run.reviewer = binding.as_deref().map(serde_json::from_str).transpose()?;
+        }
     }
     Ok(Some(Snapshot {
         mission: mission.into(),
@@ -500,16 +515,40 @@ pub(super) fn pending(db: &Connection) -> Res<Vec<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn enqueue(db: &Connection, rid: &str, leader: bool, direction: Option<&str>) -> Res<()> {
+fn reviewer_schema(db: &Connection) -> Res<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='verify_reviewer_bindings')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn enqueue(
+    db: &Connection,
+    rid: &str,
+    leader: bool,
+    direction: Option<&str>,
+    reviewer: Option<&AgentSelection>,
+) -> Res<()> {
+    let run = uuid();
     db.execute(
         "INSERT INTO verify_runs(run_id,review_id,kind,direction,state) VALUES(?,?,?,?,'queued')",
         params![
-            uuid(),
+            run,
             rid,
             if leader { "leader" } else { "review" },
             direction
         ],
     )?;
+    if let Some(selection) = reviewer
+        && !leader
+        && reviewer_schema(db)?
+    {
+        db.execute(
+            "INSERT INTO verify_reviewer_bindings(run_id,selection_json) VALUES(?,?)",
+            params![run, serde_json::to_string(selection)?],
+        )?;
+    }
     Ok(())
 }
 
@@ -558,7 +597,15 @@ pub(super) fn queue(
         )?;
     }
     g.change(db, "verify", g.round, Some(&p.input.review_id), None)?;
-    enqueue(db, &p.input.review_id, false, None)
+    let ledger = s.ledger.as_ref().ok_or(STALE)?;
+    let selected = crate::agents::role_selection(db, "verify")?;
+    enqueue(
+        db,
+        &p.input.review_id,
+        false,
+        None,
+        Some(selected.as_ref().unwrap_or(&ledger.leader)),
+    )
 }
 
 pub(super) fn claim(db: &Connection, s: &Snapshot) -> Res<()> {
@@ -763,7 +810,7 @@ pub(super) fn finish(
                         return g.change(db, "build", g.round, Some(rid), Some("verify_budget"));
                     }
                     g.change(db, "build", g.round, Some(rid), Some("verify_rework"))?;
-                    enqueue(db, rid, true, direction.as_deref())
+                    enqueue(db, rid, true, direction.as_deref(), None)
                 }
             }
         }
@@ -887,9 +934,20 @@ impl Intent {
                     params![g.build, g.round, direction, self.request.request_id],
                 )?;
                 g.change(db, "build", g.round, Some(rid), Some("verify_rework"))?;
-                enqueue(db, rid, true, Some(direction))?;
+                enqueue(db, rid, true, Some(direction), None)?;
             } else {
-                enqueue(db, rid, run.leader, run.direction.as_deref())?;
+                // Retry and Resume All continue this review, never a new
+                // preference. Pre-upgrade runs used the frozen Leader.
+                let reviewer = if run.leader {
+                    None
+                } else {
+                    Some(
+                        run.reviewer
+                            .as_ref()
+                            .unwrap_or(&s.ledger.as_ref().ok_or(STALE)?.leader),
+                    )
+                };
+                enqueue(db, rid, run.leader, run.direction.as_deref(), reviewer)?;
             }
         }
         db.execute(

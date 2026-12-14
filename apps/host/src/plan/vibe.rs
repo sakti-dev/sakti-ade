@@ -143,7 +143,13 @@ async fn execute(
     stop: &mut watch::Receiver<bool>,
     native: &mut NativePlan,
 ) -> Result<Decision, TurnFailure> {
-    let deadline = (!turn.project_scope.is_empty()).then(|| Instant::now() + PROMPT_TIME);
+    let unscoped = turn.project_scope.is_empty();
+    let (answer, previous) = store
+        .answer(turn.request_id.clone(), unscoped)
+        .await
+        .map_err(|_| Code::HarnessFailed)?
+        .ok_or(Code::HarnessAuthRequired)?;
+    let deadline = (!unscoped).then(|| Instant::now() + PROMPT_TIME);
     let history = store
         .context(turn.request_id.clone())
         .await
@@ -204,25 +210,18 @@ async fn execute(
     }
     // Only the final, visible answer gets a one-turn grant. The inventory
     // selector uses the same RunPurpose, but never this port.
+    request.selection = answer;
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
-        if turn.project_scope.is_empty() {
-            native.previous = store
-                .checkpoint()
-                .await
-                .map_err(|_| Code::HarnessFailed)?
-                .map(Arc::new);
-        }
-        request.selection = native
-            .previous
-            .as_ref()
-            .map_or_else(answer_selection, |prior| prior.selection.clone());
-        let resume = (turn.project_scope.is_empty()
+        native.previous = previous.map(Arc::new);
+        let resume = (unscoped
             && matches!(
                 request.selection.configuration.agent_id.as_str(),
                 "pi" | "mistral-vibe"
             ))
         .then(|| native.clone());
-        if native.previous.is_some() {
+        if let (Some(_), Some(prior)) = (&resume, &native.previous) {
+            // An accepted null default can resume the concrete negotiated model.
+            request.selection = prior.selection.clone();
             request.history.clear();
         }
         let registry = store.projects().await.map_err(|_| Code::HarnessFailed)?;

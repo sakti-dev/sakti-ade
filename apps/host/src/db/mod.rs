@@ -95,6 +95,9 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         tx.prepare("SELECT operation_id,attempt_id,report FROM toolkit_worker_reports")?;
         tx.prepare("SELECT operation_id,attempt_id,items FROM toolkit_worker_todos")?;
         tx.prepare("SELECT exploration_id,operation_id,mission_id,arguments,findings FROM toolkit_explorations")?;
+        tx.execute_batch(include_str!("../../sql/migrations/startup-agent-roles.sql"))?;
+        tx.prepare("SELECT role,selection_json FROM agent_role_preferences")?;
+        tx.prepare("SELECT run_id,selection_json FROM verify_reviewer_bindings")?;
         // IF NOT EXISTS must not hide a table-name collision on upgrade.
         tx.prepare("SELECT request_id,proposal FROM toolkit_plan_decisions")?;
         tx.prepare("SELECT mission_id,revision,turn_id FROM toolkit_build_requests")?;

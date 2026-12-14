@@ -41,6 +41,10 @@ def options():
         ("thought_level", effort, ["low", "high"])]]
     if case == "missing_policy":
         return data[1:]
+    if case == "unoffered":
+        data[1]["options"] = [dict(value="initial", name="initial")]
+    if case == "unoffered_level":
+        data[2]["options"] = [dict(value="low", name="low")]
     return data + [data[0]] if case == "duplicate_mode" else data
 
 
@@ -164,6 +168,17 @@ for line in sys.stdin:
         assert p["sandboxPolicy"] == {"type": "dangerFullAccess"} and p["approvalPolicy"] == "never"
         assert p["model"] == "selected" and p["effort"] == "high"
         dispatched(p["input"][0]["text"])
+        if case.startswith("rates_"):
+            notice = dict(method="account/rateLimits/updated", params=dict(rateLimits={}))
+            if case == "rates_request":
+                notice["id"] = 99
+            if case == "rates_error":
+                notice["error"] = dict(code=-32000)
+            if case == "rates_thread":
+                notice["params"]["threadId"] = "other"
+            if case == "rates_malformed":
+                notice["params"]["rateLimits"] = None
+            send(**notice)
         send(id=-1 if case == "wrong_response" else req["id"], result=dict(turn=dict(id="turn", status="inProgress")))
         if case == "approval":
             send(id=99, method="item/commandExecution/requestApproval", params={})

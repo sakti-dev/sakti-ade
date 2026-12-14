@@ -23,9 +23,9 @@ The Verify and Merge fixture lists in `apps/host/tests/fixtures/mission-service-
 
 ## Mission specifications
 
-The Host will keep the canonical Markdown specification under its application data directory at `missions/<mission-id>/`. On Build approval, it will project the applicable shared contract and repository-specific instructions into each Mission worktree at `.agents/missions/<slug>/`. Users and external agents can read these copies with normal editor and filesystem tools.
+The Host keeps the canonical specification in SQLite and mirrors its revisions under `missions/<mission-id>/` in its application data directory. On Build approval it copies `SPEC.md` and the repository-specific `PROJECT.md` into each Mission worktree at `.agents/missions/<mission-id>/`. After Verify saves a verdict, the Host adds `verify.md` with the reviewed Mission commit, target commit, and relevant findings. Users and external agents can read these files in a normal editor.
 
-Edits to the canonical specification go through the Mission. A newly approved revision refreshes the worktree copies. The generated Markdown is local context by default, excluded from normal repository changes. Users can explicitly include documentation they intend to publish with the code.
+Edits to the canonical specification go through the Mission. The Host can regenerate a missing Verify report from the latest saved verdict on startup. The generated Markdown is local context, excluded from normal repository changes. Users can copy documentation they intend to publish into the repository.
 
 ## Electron archive
 

@@ -99,6 +99,15 @@ def provision(case):
     return path, generation(path)
 
 
+def antigravity_policy(entry):
+    modes = [mode for mode in entry["modes"] if mode["mode"] == "full_access"]
+    require(entry["blocker"] != "policy_unsupported" and len(modes) == 1
+            and modes[0]["enforcement"] == "native_with_host_bridge"
+            and modes[0]["restart_on_change"] is True
+            and modes[0]["pending_action_resume"] == "no_pending_action",
+            "antigravity_policy_unsupported")
+
+
 class Host:
     def __init__(self, case, process, log):
         self.case, self.process, self.log = case, process, log
@@ -137,12 +146,13 @@ class Host:
         require(self.process.poll() is None, "host_start_or_owned_scope_recovery_failed")
         return self.port and "worker_containment_enabled" in events and "conformance_armed" in events
 
-    def request(self, path, body=None, status=200):
+    def request(self, path, body=None, status=200, *, put=False):
         require(self.process.poll() is None, "host_exited")
         # No redirects, hostnames, proxy discovery, or externally supplied URLs.
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=35)
         try:
-            connection.request("GET" if body is None else "POST", "/v1/" + path,
+            method = "PUT" if put else "GET" if body is None else "POST"
+            connection.request(method, "/v1/" + path,
                                body if body is None or body == b"" else json.dumps(body),
                                {"Content-Type": "application/json", "X-Sakti-Settings": "1"})
             response = connection.getresponse()
@@ -164,7 +174,8 @@ class Host:
         rows = self.request("worker-credentials")["credentials"]
         [slot] = [s for s in rows if s["agent_id"] == case.agent and s["provider_id"] == case.provider]
         require(slot["storage"] == "managed", "worker_settings_slot_external")
-        require(slot["configured"] is True, "worker_slot_missing")
+        require(slot["configured"] is True, "antigravity_google_slot_missing"
+                if case.agent == "antigravity" else "worker_slot_missing")
         result = self.request(f"worker-credentials/{case.agent}/{case.provider}/check", b"")
         if result["auth_status"] == "rejected":
             raise Blocked("worker_credential_rejected")
@@ -199,6 +210,8 @@ class Host:
                     "managed_pin_changed")
         rows = self.request("worker-runtime-capabilities")["providers"]
         [entry] = [s for s in rows if s["agent_id"] == case.agent]
+        if case.agent == "antigravity":
+            antigravity_policy(entry)
         require(entry["ready"] and not entry["blocker"], "pinned_native_runtime_unavailable")
         [mode] = [item for item in entry["modes"] if item["mode"] == case.mode]
         require(mode["restart_on_change"], "effective_policy_unavailable")

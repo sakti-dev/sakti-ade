@@ -22,6 +22,18 @@ fn policy(options: &Value) -> Result<(), E> {
     Ok(())
 }
 
+// Only during the pre-prompt ACP negotiation. A successful Google /models
+// authentication check is not evidence that this adapter offers a selection.
+// Keep provider data, account IDs and untrusted option values out of logs.
+fn unavailable(key: &str) -> E {
+    if key == "model" {
+        tracing::info!(event = "antigravity_model_unavailable");
+    } else {
+        tracing::info!(event = "antigravity_thought_level_unavailable");
+    }
+    E::UnsupportedConfiguration
+}
+
 async fn call(wire: &mut Rpc<'_>, id: u64, method: &str, params: Value) -> Result<Value, E> {
     wire.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
         .await?;
@@ -209,15 +221,12 @@ pub(super) async fn turn(
     let mut options = new["configOptions"].clone();
     policy(&options)?;
     let c = &run.selection.configuration;
-    let model = c
-        .model
-        .as_deref()
-        .unwrap_or(setting(&options, "model", None)?)
-        .to_owned();
+    let current = setting(&options, "model", None).map_err(|_| unavailable("model"))?;
+    let model = c.model.as_deref().unwrap_or(current).to_owned();
     let effort = c.options.get(OPTION).map(String::as_str);
     for (number, key, value) in [(3, "model", Some(model.as_str())), (4, OPTION, effort)] {
         let Some(value) = value else { continue };
-        if setting(&options, key, Some(value))? != value {
+        if setting(&options, key, Some(value)).map_err(|_| unavailable(key))? != value {
             let changed = call(
                 wire,
                 number,
@@ -227,8 +236,8 @@ pub(super) async fn turn(
             .await?;
             options = changed["configOptions"].clone();
             policy(&options)?;
-            if setting(&options, key, Some(value))? != value {
-                return Err(E::UnsupportedConfiguration);
+            if setting(&options, key, Some(value)).map_err(|_| unavailable(key))? != value {
+                return Err(unavailable(key));
             }
         }
     }

@@ -156,9 +156,9 @@ The Client is a mixed NSH 0.9.0 app: NSH builds the custom host with the local `
 
 The Host serves Exploration lookup, Agents settings, and Mission proposal and
 approval routes. Agent selection starts with discovered runtimes and defaults;
-profiles are optional. Only managed Mistral Vibe currently has an execution adapter.
-Detected Codex/Claude installations are marked unsupported rather than launched
-through another runtime. Discovery proves executable availability, not sign-in.
+profiles are optional. The [agent-role matrix](#agent-role-matrix) separates
+provider discovery from actual role authority. A positive probe is not a
+successful prompt or proof of native continuation.
 
 Completed Plan turns can prepare a structured draft proposal. Missing requirements
 or ambiguous base branches can produce no proposal. The separate model pass has
@@ -170,7 +170,7 @@ Leader response is committed when its ACP attempt returns; this is not yet an
 interactive follow-up Specify chat or crash-durable streamed Leader output.
 
 The existing data-directory lock covers all service startup, migrations and
-shutdown. Current schema version is 4. Startup interrupts running Leader attempts
+shutdown. The role tables are additive at v15. Startup interrupts running Leader attempts
 and leaves queued attempts available for dispatch. Existing completed Plan history
 is not retroactively sent through proposal preparation when installing the feature.
 
@@ -185,13 +185,122 @@ checks proposal preparation, two-Project approval, first Leader execution,
 idempotent replay, preference counters and Host restart. It needs no provider
 credentials. This validates the assembled protocol, not a live provider response.
 
+## Agent-role matrix
+
+Use the same local Host and agent-preferences revision as for the
+existing settings screen. On a supported Linux x86_64/aarch64 Host:
+
+1. Install the pinned adapter and POST an empty body to
+   `/v1/agents/{id}/probe`. Check `GET /v1/agents` for exact model/option IDs
+   and `GET /v1/agent-role-capabilities` for each provider's `plan` and
+   `verify` statuses. A stale/missing probe is `runtime_unavailable`;
+   `authentication_required` means sign in and probe again;
+   `adapter_incompatible` or `policy_unsupported` is not a login failure.
+   `selection_unavailable` means recheck the saved profile/model/options.
+   `authentication_unverified` still requires a fresh handshake at launch.
+2. GET then PUT `/v1/agent-preferences`. Keep the existing default and pins,
+   send a new request UUID and current revision, and include either or both
+   role fields. Omission leaves a role unchanged; explicit null clears it.
+   Each non-null field is a complete `AgentSelection`, not a profile pointer.
+   For example, on a fresh unpinned Host with this configured model advertised:
+
+   ```json
+   {
+     "request_id": "6e83bac4-e83e-41f8-bade-a008804efc0c",
+     "expected_revision": 0, "default_selection": null, "pinned_agent_ids": [],
+     "plan_selection": {
+       "profile_id": null,
+       "configuration": {"agent_id":"pi","model":"example/model","options":{}}
+     },
+     "verify_selection": null
+   }
+   ```
+
+3. `POST /v1/plan/turns` snapshots the answer selection transactionally,
+   including for zero Projects. The inventory pass is still separate Vibe
+   without a grant. A changed selection starts a new conversation with bounded
+   eligible exchanges only. Clean unscoped checkpoints keep their model,
+   identity and runtime binding; mismatches stop dispatch. A missing override
+   retains legacy Vibe/Pi behavior, not a previously cleared explicit choice.
+4. New independent review runs freeze the effective choice at queue time.
+   The fallback is a fresh reviewer with the Mission's frozen Leader selection.
+   Retries use their own queued binding. Rework stays with the original Leader;
+   a reviewer cannot assign slices, approve a Build, or merge. Worker selection
+   remains the Work Slice declaration or inherited Mission snapshot; neither
+   role preference changes its permission mode.
+
+**Production routing.** P = Plan final answer via `plan::vibe::execute` →
+`toolkits::plan` → scoped RunPort. V = independent `missions::verify` scheduler →
+fresh `RunPurpose::Verify` RunPort with pinned evidence and no grant.
+Both pass `harnesses::roles::Route::admit` before launch and require an empty
+private cwd at dispatch. W = Work Slice pump → WorkerRun → registered native
+gate or the existing WorkerPort. Worker assertions require exact Git and process
+scope, durable dispatch and reaping. **Live** below means the operator's supplied
+baseline, not a new run. Test names are offline filters or test targets; the
+paired live commands are [in the acceptance guide](../apps/host/tests/native_resume_conformance_fixtures/README.md#production-agent-role-checks).
+
+| Provider and pins | Plan | Work Slice Worker | Independent Verify |
+|---|---|---|---|
+| Codex: ACP 2.14.0; installed CLI 0.174.0 tested, managed 0.176.0 | P: no proven tool allowlist. `available_probe_cannot_grant_`. Live: Host rejected. | W: Full Access app-server, trusted installed first; managed fallback only at resolution. File-backed ChatGPT identity, process binding and explicit reasoning effort for native continuation. `codex_worker_adapter`, `managed_candidates_do_not_enroll_or_replay`. Live: both fresh turns passed on rerun; first managed `protocol_error` unexplained. Installed passed both cuts and identity, credential, runtime and worktree mismatches; managed restart in conformance Host only. | V: blocked before launch even for a frozen selection. `role_ports_reject_`. Live: Host rejected. |
+| Antigravity: managed ACP/CLI 1.5.29 | P: local tool policy unproven. `available_probe_cannot_grant_`. Live: Host rejected. | W: Full Access only, Google Worker Settings slot, pinned ACP and scoped Host responder. `antigravity_worker_adapter` passed in supplied baseline; `offline_role_preflight_` added. Live: missing configured slot. No production continuation without positive principal and resume proof. | V: blocked, no Worker route. `role_ports_reject_`. Live: Host rejected. |
+| Pi: managed pi-acp 0.0.36, native 0.99.0 | P: isolated RPC, no built-ins/discovery; optional scoped proposals only. Declarative profile, bound private history. `plan_freezes_selection_`, `agent_toolkits`. Live: `kei/gpt-6-luna` retained context after restart. | W: configured Full Access, native `switch_session` with thought level. Managed slots and restricted Ask/Accept Edits remain separate. `pi_worker_adapter`, `worker_restricted_permissions`. Live: `kei/glm-5.3-flash` dispatched, reaped and saved a clean boundary. | V: private fresh RPC `--no-session --no-tools --no-extensions`, no grant. `isolated_pi_verify`, `non_json_partial_timeout_`, `queued_independent_reviewer_`. Live: `kei/glm-5.3-flash` returned `invalid_response` before the exact footer fix. Other trials timed out with non-JSON partials. Post-fix live Verify passed with the same model in the local Host. |
+| Mistral Vibe: managed 3.2.1; live model `mistral-large-4-0` | P: restricted ACP, scoped proposals only if negotiated, bound keyring `session/load`. `role_plan_uses_`, `agent_toolkits`. Live: context survived restart. | W: managed Full Access ACP, keyring and thinking option for native continuation; other supported external credentials fresh only. `composed_vibe_preserves_`. Live: dispatched with clean boundary. | V: restricted fresh ACP with deny filters, no connectors, MCP or grant. `role_ports_reject_`, `restart_gap_cleanliness_`. Live: dedicated provider fixture accepted `findings`. |
+
+**Why four gates remain.** A positive probe, existing Worker receipt, empty
+cwd or denied permission request is not proof that no built-in can run.
+For both roles require a pin-bound, fail-closed effective allowlist **before**
+any prompt: no native read/search, process, edit, external connectors, extension
+tools, delegation or Worker mutation. Verify has no grants. Plan may add only
+the Host's session-bound proposal surface, never approval, execution or Merge.
+
+* [Codex ACP 2.14.0 launcher](https://raw.githubusercontent.com/agentclientprotocol/codex-acp/v2.14.0/src/CodexCli.ts)
+  can use the bundled CLI. The tool registries in
+  [0.174.0](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/core/src/tools/spec_plan.rs)
+  and [0.176.0](https://raw.githubusercontent.com/openai/codex/rust-v0.176.0/codex-rs/core/src/tools/spec_plan.rs)
+  combine core, MCP and extension sources with dynamic tools. Empty dynamic
+  tools do not replace those sources. `read-only` sandboxing is not a no-read
+  or no-process contract. The thread/start schemas for
+  [0.174.0](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ThreadStartParams.json)
+  and [0.176.0](https://raw.githubusercontent.com/openai/codex/rust-v0.176.0/codex-rs/app-server-protocol/schema/json/v2/ThreadStartParams.json)
+  lack the required effective-policy proof. Require an authoritative
+  deny-all registry profile and pre-turn confirmation including deferred and
+  nested tools, not the Full Access Worker command or a sandbox flag.
+* [AGY ACP](https://antigravity.google/docs/ide/extensions/acp/) documents
+  `--agent`. A [private main agent](https://antigravity.google/docs/build-plugins/)
+  with `subagent: false`, only `send_message` and both inheritance flags off
+  is worth testing, but this is not a pinned effective tool inventory or
+  proof of no implicit tools in 1.5.29 ACP. Ordinary hooks may
+  [fail open](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.25);
+  [1.5.30](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.30)
+  fixed ACP ignoring saved permission rules. Do not infer that saved denies
+  protected 1.5.29 or that this later fix alone suffices. Require an enforced,
+  identifiable ACP primary profile with no fallback and an exact capability
+  echo. Test missing/malformed profiles and a forbidden action before enrollment.
+
+Until then select the restricted Vibe path explicitly; there is no automatic
+provider fallback. Do not give a reviewer a Worker home, credential slot,
+approval responder or native resume checkpoint.
+
+On installed Codex 0.174.0, a read-only `codex exec` loopback capture with
+`gpt-6-luna` included tool declarations in an `additional_tools` input item.
+A second capture had zero declarations after disabling the model's built-ins
+in a local catalog and applying CLI feature overrides. That configuration
+also completed live text and structured JSON probes using the installed
+login. Codex managed requirements can replace the local catalog before
+dispatch, so the captured configuration alone does not qualify the CLI for
+Plan or Verify. [Catalog precedence in Codex 0.174.0](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/config/src/config_requirements.rs#L1980).
+
+Verify retains Kei's attribution footer in the transcript. When a Pi reviewer
+uses a `kei/` model, verdict parsing strips the exact footer before validating
+the JSON and its evidence against the pinned review input.
+
 ## Use a configured Pi model in Plan or a Work Slice
 
 The Host reads `models.json` from its `PI_CODING_AGENT_DIR`, or from
 `~/.pi/agent` when that variable is unset. List eligible configured models with
 `GET /v1/worker-runtime-capabilities/pi/models` and select the returned
-`provider/model` ID for the Pi Worker. Set `SAKTI_PLAN_PI_MODEL` to the same
-ID to use it for Plan answers. Both launchers verify the selected model against
+`provider/model` ID for the Pi Worker. The legacy `SAKTI_PLAN_PI_MODEL` applies when no Plan
+override or retained legacy session has priority. Both launchers verify the selected model against
 Pi's runtime inventory.
 
 After a completed unscoped Pi Plan turn, the Host saves its native conversation

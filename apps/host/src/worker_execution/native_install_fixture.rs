@@ -1,4 +1,4 @@
-//! Synthetic distributions for Worker-only tests; no network, credentials,
+//! Synthetic distributions for offline tests; no network, credentials,
 //! real package or change to the production launch resolver.
 use super::super::{archive, disk, registry};
 use serde_json::json;
@@ -97,4 +97,25 @@ pub(crate) fn install_with_peer(root: &Path, agent: &str, peer: &[u8]) {
         &json!({(field):"DUMMY_ONLY"}),
     )
     .unwrap();
+}
+
+// Only the managed bridge is staged here. Unlike Worker fixtures there is
+// no Worker credential, session, PATH fallback or alternate launch switch.
+pub(crate) fn install_review_pi(root: &Path, peer: &[u8]) {
+    let record = registry::get("pi").unwrap();
+    let op = uuid::Uuid::new_v4().to_string();
+    let base = root.join("harnesses/pi");
+    let dir = base.join("versions").join(&op);
+    let relative = "node_modules/.bin/pi-acp";
+    let entry = dir.join(relative);
+    disk::write(&entry, peer).unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+    let active = json!({
+        "op":op, "relative":relative, "version":record.version,
+        "sha256":archive::file_sha(&entry).unwrap(),
+        "npm_tree":archive::npm_tree_sha(&dir.join("node_modules")).unwrap(),
+        "integrity":"offline-fixture"
+    });
+    disk::json(&dir.join("receipt.json"), &active).unwrap();
+    disk::json(&base.join("active.json"), &active).unwrap();
 }

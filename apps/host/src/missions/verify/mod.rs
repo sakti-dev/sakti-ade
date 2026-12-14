@@ -1,5 +1,6 @@
 //! Mission Build -> Verify -> In Review. Host owns migration, boot parking and the
 //! Build audit barrier; this pump never clears resume_required or approves a merge.
+mod artifacts;
 mod git;
 mod http;
 mod review;
@@ -66,6 +67,9 @@ pub(crate) fn open(root: PathBuf, ports: Ports) -> Result<Service, String> {
         [],
     )
     .map_err(|_| DB.0)?;
+    if artifacts::refresh(&db, &root, None).is_err() {
+        tracing::warn!(event = "verify_report_recovery_failed");
+    }
     Ok(Service {
         root: Arc::new(root),
         ports,
@@ -230,10 +234,27 @@ impl Service {
                 .await
                 .is_ok_and(|p| s.matches(&p));
         let shutdown = stopped(stop);
+        let publish = current && !shutdown && matches!(&outcome, review::Outcome::Verdict(_));
         self.db(true, move |db| {
             store::finish(db, &s, outcome, current, shutdown)
         })
-        .await
+        .await?;
+        if publish {
+            let mission = mission.to_owned();
+            let root = self.root.clone();
+            // Read the committed verdict under the writer lock so two refreshes
+            // cannot publish out of order.
+            if self
+                .db(true, move |db| {
+                    artifacts::refresh(db, &root, Some(&mission))
+                })
+                .await
+                .is_err()
+            {
+                tracing::warn!(event = "verify_report_refresh_failed");
+            }
+        }
+        Ok(())
     }
 }
 

@@ -26,7 +26,7 @@ def git(directory, *args):
     ).stdout.decode().strip()
 
 
-def seed(case, configuration):
+def seed(case, configuration, *, entry_only=False):
     data, mid, aid, mode = case.data, case.mid, case.aid, case.mode
     pid, bid, proposal = new_id(), new_id(), new_id()
     repo = data.parent / "repo"
@@ -53,6 +53,9 @@ def seed(case, configuration):
                  "On the first turn memorize the single supplied marker in this session only; "
                  "do not echo it. Reply exactly ACK. On subsequent turns answer the current "
                  "marker recall question with only the earlier marker. Do not use tools")
+    if entry_only:
+        objective = ("This is a no-op approval test. Leave the tree clean, do not use tools, "
+                     "and reply with only ACK")
     if mode != "full_access":
         objective += (" except when explicitly asked to read the first line of tracked once "
                       "using the built-in read tool with relative path tracked and limit 1")

@@ -152,6 +152,20 @@ fn reply(frame: &Value, number: u64) -> Result<&Value, E> {
     }
 }
 
+// Both supported servers can interleave sparse account metadata with a
+// request, including *after* dispatch and before the turn/start response.
+// Do not treat a request, reply, thread update or identity change as telemetry.
+fn rate_limits(frame: &Value) -> bool {
+    frame["method"] == "account/rateLimits/updated"
+        && frame.get("jsonrpc").is_none_or(|v| v == "2.0")
+        && frame.as_object().is_some_and(|v| {
+            v.keys()
+                .all(|key| matches!(key.as_str(), "jsonrpc" | "method" | "params"))
+        })
+        && frame["params"].as_object().is_some_and(|v| v.len() == 1)
+        && frame["params"]["rateLimits"].is_object()
+}
+
 async fn call(wire: &mut Rpc<'_>, number: u64, method: &str, params: Value) -> Result<Value, E> {
     wire.send(&json!({"id":number,"method":method,"params":params}))
         .await?;
@@ -174,7 +188,7 @@ async fn call(wire: &mut Rpc<'_>, number: u64, method: &str, params: Value) -> R
             return Ok(result.clone());
         }
         match frame["method"].as_str() {
-            Some("account/rateLimits/updated") => {}
+            Some("account/rateLimits/updated") if rate_limits(&frame) => {}
             Some("account/updated" | "remoteControl/status/changed")
                 if method == "account/read" => {}
             Some("skills/changed") if method == "account/read" && frame["params"] == json!({}) => {}
@@ -355,7 +369,7 @@ async fn turn(
         Some("mcpServer/startupStatus/updated") => frame["params"]["threadId"] == tid,
         Some("thread/tokenUsage/updated" | "thread/goal/cleared") if restore.is_some() =>
             frame["params"]["threadId"] == tid,
-        Some("account/rateLimits/updated") => true,
+        Some("account/rateLimits/updated") => rate_limits(frame),
         _ => false,
     }).await?;
     #[cfg(test)]
@@ -381,6 +395,7 @@ async fn turn(
             break key.to_owned();
         }
         match frame["method"].as_str() {
+            Some("account/rateLimits/updated") if rate_limits(&frame) => {}
             Some("thread/started") if frame["params"]["thread"]["id"] == tid => {}
             Some("turn/started") if announced.is_none() && frame["params"]["threadId"] == tid => {
                 announced = Some(id(&frame["params"]["turn"]["id"])?.to_owned());
@@ -410,7 +425,7 @@ async fn turn(
         }
         let p = &msg["params"];
         let method = msg["method"].as_str().ok_or(E::Protocol)?;
-        if matches!(method, "account/rateLimits/updated" | "configWarning") {
+        if method == "configWarning" || rate_limits(&msg) {
             continue;
         }
         if restore.is_some()

@@ -23,6 +23,8 @@ pub(crate) use process::{recover_owned_scopes, worker_scope_proven_empty};
 mod providers;
 #[path = "../../src/harnesses/registry.rs"]
 mod registry;
+#[path = "../../src/harnesses/roles.rs"]
+mod roles;
 #[path = "../../src/harnesses/session.rs"]
 mod session;
 #[path = "../../src/toolkits/mod.rs"]

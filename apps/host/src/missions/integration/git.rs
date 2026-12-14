@@ -7,7 +7,7 @@ use super::{
 use crate::builds::{
     git::{self, G, Location, Stop, run, text},
     prepare::{registration, verify, verify_identity},
-    projection::Dir,
+    projection::{Dir, REVIEW_REPORT},
 };
 use sakti_protocol::{BuildPreparationError as E, BuildWorktree, WorktreePreparationStatus};
 use std::{
@@ -347,7 +347,8 @@ async fn protect_projection(tree: &Path, mission: &str, candidate: &str, stop: &
         stop,
     )
     .await?;
-    let allowed = ["SPEC.md", "PROJECT.md", "manifest.json"].map(|n| format!("{prefix}{n}"));
+    let allowed =
+        ["SPEC.md", "PROJECT.md", "manifest.json", REVIEW_REPORT].map(|n| format!("{prefix}{n}"));
     for path in ignored.split(|b| *b == 0).filter(|p| !p.is_empty()) {
         ensure(allowed.iter().any(|s| s.as_bytes() == path))?;
     }

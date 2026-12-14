@@ -136,6 +136,9 @@ async fn verify_boot(case: &Case, original: &History) {
     let objects = schema(&db);
     for key in [
         "table:worker_recovery_notices",
+        "table:plan_answer_selections",
+        "table:agent_role_preferences",
+        "table:verify_reviewer_bindings",
         "index:worker_native_run_key",
         "index:worker_native_owner",
         "trigger:worker_native_dispatch_guard",
@@ -194,9 +197,29 @@ async fn late_native_ddl_failure_rolls_back_recovery_schema_and_version() {
 
     let db = case.db();
     assert_eq!(version(&db), 13);
-    let after = schema(&db);
+    let mut after = schema(&db);
+    // Plan owns these two tables in the earlier startup transaction.
+    // A late Services failure still rolls back *all* of Services, not Plan.
+    for table in ["plan_answer_selections", "plan_native_checkpoints"] {
+        let key = format!("table:{table}");
+        if !before.contains_key(&key) {
+            assert!(after.remove(&key).is_some());
+            assert!(
+                after
+                    .remove(&format!("index:sqlite_autoindex_{table}_1"))
+                    .is_some()
+            );
+            let rows: u64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0);
+        }
+    }
     for key in before.keys().chain(after.keys()) {
-        assert!(before.get(key) == after.get(key), "partial DDL: {key}");
+        assert!(
+            before.get(key) == after.get(key),
+            "partial Services DDL: {key}"
+        );
     }
     unchanged(&db, &original);
     let sentinel = "SELECT sentinel FROM worker_native_missing";

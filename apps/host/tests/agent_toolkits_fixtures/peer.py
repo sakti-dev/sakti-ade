@@ -15,6 +15,15 @@ assert os.environ["VIBE_ENABLE_MCP"] == os.environ["VIBE_ENABLE_CONNECTORS"] == 
 assert json.loads(os.environ["VIBE_DISABLED_TOOLS"]) == ["*"]
 assert "worktrees" not in Path.cwd().parts
 session = "same-session"
+role_case = (root / "role-proof").is_file()
+settings = {"model": "small", "thinking": "low"}
+
+
+def options():
+    return [{"id": key, "name": key, "type": "select", "currentValue": settings[key],
+             "options": [{"name": v, "value": v} for v in allowed]}
+            for key, allowed in (("model", ["small", "large"]), ("thinking", ["low", "high"]))]
+
 seq = 0
 other = "e17a5389-54db-437b-aebf-72435fd42f44"
 
@@ -139,12 +148,32 @@ for line in sys.stdin:
         assert p == {"cwd": os.getcwd(), "mcpServers": []}
         rpc("_sakti/tools/list", {"sessionId": session}, -32601)
         result = {"sessionId": session}
+        if role_case:
+            assert not any(Path.cwd().iterdir())
+            result["configOptions"] = options()
+    elif method == "session/set_config_option" and role_case:
+        assert p["sessionId"] == session and p["configId"] in settings
+        settings[p["configId"]] = p["value"]
+        result = {"configOptions": options()}
     elif method == "session/prompt":
         assert p["sessionId"] == session
         probe()
         current = json.loads(p["prompt"][-1]["text"].split(": ", 1)[1])
         instructions = p["prompt"][0]["text"]
-        if "saktiTools" in p.get("_meta", {}):
+        if role_case and Path.cwd().name == "plan-cwd":
+            assert "saktiTools" in p["_meta"] and "Plan" in instructions
+            meta = p["_meta"]["saktiTools"]
+            listing = rpc(meta["list"], {"sessionId": session, "binding": meta["binding"]})
+            assert listing["projects"] == []
+            assert "complete_task" not in {tool["name"] for tool in listing["tools"]}
+            history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
+            if current == "first":
+                assert history == [] and settings == {"model": "large", "thinking": "high"}
+            else:
+                assert current == "next" and settings == {"model": "small", "thinking": "low"}
+                assert history == [{"user": "first", "assistant": "large:high"}]
+            text = settings["model"] + ":" + settings["thinking"]
+        elif "saktiTools" in p.get("_meta", {}):
             staged(p["_meta"]["saktiTools"], current)
             text = "Review requested."
         else:

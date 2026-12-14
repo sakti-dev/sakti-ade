@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use rusqlite::{Connection, Error, OptionalExtension, Result, params};
-use sakti_protocol::{AgentSelection, ProposalProject, SpecificationRevision};
+use sakti_protocol::{AgentConfiguration, AgentSelection, ProposalProject, SpecificationRevision};
 use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -486,7 +486,9 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
                 continue;
             }
             let selection: AgentSelection = parse(selection)?;
-            if selection != resolve_worker(slice.worker.as_ref(), &approved) {
+            if selection != resolve_worker(slice.worker.as_ref(), &approved)
+                || !profile_matches(c, &selection)?
+            {
                 c.execute(
                     "UPDATE lifecycle_worker_attempts SET state='needs_attention',
                        version=version+1,error_code='stale_state'
@@ -587,6 +589,27 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
     Ok(None)
 }
 
+// The inherited Mission snapshot is immutable. A profile is provenance,
+// never permission to use its current configuration instead. Check again
+// inside the dispatch CAS as well as at claim time.
+fn profile_matches(c: &Connection, selection: &AgentSelection) -> Result<bool> {
+    let Some(profile) = &selection.profile_id else {
+        return Ok(true);
+    };
+    let stored: Option<String> = c
+        .query_row(
+            "SELECT configuration FROM agents_profiles WHERE profile_id=?",
+            [profile],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .map(parse::<AgentConfiguration>)
+        .transpose()?
+        .as_ref()
+        == Some(&selection.configuration))
+}
+
 // In the caller's transaction, bind the graph and its exact reservation to
 // the current attempt. Both decision and send/claim paths must re-prove this.
 pub(super) fn current_selection(
@@ -627,7 +650,10 @@ pub(super) fn current_selection(
     };
     let (_, approved) = slices::approved_selection(c, mid)?;
     let expected = resolve_worker(slice.worker.as_ref(), &approved);
-    Ok((parse::<AgentSelection>(frozen)? == expected).then_some((slice, expected)))
+    Ok(
+        (parse::<AgentSelection>(frozen)? == expected && profile_matches(c, &expected)?)
+            .then_some((slice, expected)),
+    )
 }
 
 pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {

@@ -1,5 +1,7 @@
 {
   "revision": 0,
   "default_selection": null,
+  "plan_selection": null,
+  "verify_selection": null,
   "agents": []
 }

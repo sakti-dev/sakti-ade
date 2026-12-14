@@ -133,6 +133,41 @@ async fn findings_rebuild_then_conflict_and_separately_approved_repair() {
     m.host.stop().await;
 }
 
+#[tokio::test]
+async fn configured_verify_model_is_independent_of_frozen_rework_leader() {
+    let mission = Mission::build_mode("independent").await;
+    let preferences = mission.host.get("/v1/agent-preferences").await;
+    let selected = json!({"configuration":{"agent_id":"mistral-vibe","model":"small","options":{}},
+                          "profile_id":null});
+    let response = mission
+        .host
+        .request(
+            Method::PUT,
+            "/v1/agent-preferences",
+            &json!({"request_id":id(),"expected_revision":preferences["revision"],
+                "default_selection":preferences["default_selection"],"pinned_agent_ids":[],
+                "verify_selection":selected}),
+            200,
+        )
+        .await;
+    assert_eq!(response["verify_selection"], selected);
+    assert!(response["plan_selection"].is_null());
+
+    let worker = mission.worker(1, "items", &mission.base, INITIAL).await;
+    let target = commit(&mission.repo, TARGET, "Independent target tip");
+    mission.finish(&worker, &mission.base).await;
+    let review = mission.review(1, &worker.commit, &target).await;
+    let events = mission.host.case.events();
+    let reviewer = events.iter().find(|e| e["label"] == "verify-1").unwrap();
+    assert_eq!(reviewer["model"], "small");
+    mission.host.case.release("verify-1");
+    let leader = mission.gate("rework", "verify").await;
+    assert_eq!(leader["model"], "large");
+    assert_eq!(leader["input"], review);
+    mission.host.case.release("rework");
+    mission.host.stop().await;
+}
+
 struct Mission {
     host: Host,
     repo: PathBuf,

@@ -24,6 +24,8 @@ pub enum RunPurpose {
     Specify,
     /// Structured technical specification draft.
     SpecificationDraft,
+    /// Independent Verify reviewer; no tools, separate from Leader rework.
+    Verify,
 }
 
 /// Invocation data owned by the Host, never accepted as executable user-supplied paths.

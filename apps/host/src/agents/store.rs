@@ -1,6 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sakti_protocol::{
-    AgentPreference, AgentPreferences, AgentProfile, AgentProfiles, CreateAgentProfile,
+    AgentAvailability, AgentPreference, AgentPreferences, AgentProfile, AgentProfiles,
+    AgentRoleCapabilities, AgentRoleCapability, AgentRoleReadiness, CreateAgentProfile,
     RecordAgentSelection, UpdateAgentPreferences,
 };
 use serde::Serialize;
@@ -58,8 +59,49 @@ pub(super) fn preferences(db: &Connection) -> Outcome<AgentPreferences> {
     Ok(AgentPreferences {
         revision,
         default_selection,
+        plan_selection: super::role_selection(db, "plan")?,
+        verify_selection: super::role_selection(db, "verify")?,
         agents,
     })
+}
+
+pub(super) fn role_capabilities(
+    db: &Connection,
+    discovery: &Discovery,
+) -> Outcome<AgentRoleCapabilities> {
+    let plan = super::role_selection(db, "plan")?;
+    let verify = super::role_selection(db, "verify")?;
+    let catalog = discovery.catalog();
+    let mut agents = Vec::with_capacity(catalog.agents.len());
+    for agent in &catalog.agents {
+        let readiness = |selected: Option<&sakti_protocol::AgentSelection>| {
+            use AgentRoleReadiness::*;
+            if !super::read_only_policy(&agent.agent_id) {
+                PolicyUnsupported
+            } else if agent.availability == AgentAvailability::Unsupported {
+                AdapterIncompatible
+            } else if agent.availability != AgentAvailability::Available {
+                if crate::catalog_view::requires_auth(&discovery.0, &agent.agent_id) {
+                    AuthenticationRequired
+                } else {
+                    RuntimeUnavailable
+                }
+            } else if selected
+                .filter(|s| s.configuration.agent_id == agent.agent_id)
+                .is_some_and(|s| validation::selection(db, &catalog, s, true).is_err())
+            {
+                SelectionUnavailable
+            } else {
+                AuthenticationUnverified
+            }
+        };
+        agents.push(AgentRoleCapability {
+            agent_id: agent.agent_id.clone(),
+            plan: readiness(plan.as_ref()),
+            verify: readiness(verify.as_ref()),
+        });
+    }
+    Ok(AgentRoleCapabilities { agents })
 }
 
 // Identity covers all mutation routes in this service. A prior preference write
@@ -181,6 +223,14 @@ pub(super) fn update(
     {
         validation::uuid(id)?;
     }
+    for selection in [&mut input.plan_selection, &mut input.verify_selection]
+        .into_iter()
+        .filter_map(|update| update.as_mut().and_then(Option::as_mut))
+    {
+        if let Some(id) = selection.profile_id.as_mut() {
+            validation::uuid(id)?;
+        }
+    }
     input.pinned_agent_ids.sort_unstable();
     let body = encode(&input)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -201,6 +251,15 @@ pub(super) fn update(
     let catalog = discovery.catalog();
     if let Some(selection) = &input.default_selection {
         validation::selection(&tx, &catalog, selection, false)?;
+    }
+    for selection in [&input.plan_selection, &input.verify_selection]
+        .into_iter()
+        .filter_map(|update| update.as_ref().and_then(Option::as_ref))
+    {
+        validation::selection(&tx, &catalog, selection, false)?;
+        if !super::read_only_policy(&selection.configuration.agent_id) {
+            return Err(Fault::Unsupported);
+        }
     }
     if input.pinned_agent_ids.len() > 128 || input.pinned_agent_ids.windows(2).any(|w| w[0] == w[1])
     {
@@ -226,6 +285,24 @@ pub(super) fn update(
         "UPDATE agents_preferences SET default_selection=? WHERE singleton=1",
         [default],
     )?;
+    for (role, update) in [
+        ("plan", &input.plan_selection),
+        ("verify", &input.verify_selection),
+    ] {
+        match update {
+            Some(Some(selection)) => {
+                tx.execute(
+                    "INSERT INTO agent_role_preferences(role,selection_json) VALUES(?,?)
+                     ON CONFLICT(role) DO UPDATE SET selection_json=excluded.selection_json",
+                    params![role, encode(selection)?],
+                )?;
+            }
+            Some(None) => {
+                tx.execute("DELETE FROM agent_role_preferences WHERE role=?", [role])?;
+            }
+            None => {}
+        }
+    }
     tx.execute("UPDATE agents_ranking SET pinned=0 WHERE pinned=1", [])?;
     for id in &input.pinned_agent_ids {
         tx.execute(

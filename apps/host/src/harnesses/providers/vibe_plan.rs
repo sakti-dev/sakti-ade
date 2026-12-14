@@ -147,6 +147,7 @@ impl Guard {
             session_id: session_id.to_owned(),
             profile,
             binding_salt: String::new(),
+            runtime: None,
             history: String::new(),
             vibe_session: Some(VibeSession { files }),
         })

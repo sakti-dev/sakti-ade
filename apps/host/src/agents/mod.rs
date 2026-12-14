@@ -16,6 +16,44 @@ use sakti_protocol::{AgentCatalog, AgentPreferences, AgentSelection};
 
 pub(crate) use http::router;
 
+// Keep readiness and preference validation on the same policy allowlist.
+// Detection is not a login or model prompt. Every adapter still proves role
+// policy, executable, configuration and authentication before dispatch.
+fn read_only_policy(agent: &str) -> bool {
+    cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) && matches!(agent, "mistral-vibe" | "pi")
+}
+
+pub(crate) fn role_selection(
+    db: &Connection,
+    role: &str,
+) -> rusqlite::Result<Option<AgentSelection>> {
+    use rusqlite::{Error, OptionalExtension};
+
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                       WHERE type='table' AND name='agent_role_preferences')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !installed {
+        return Ok(None);
+    }
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT selection_json FROM agent_role_preferences WHERE role=?",
+            [role],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| Error::InvalidQuery)
+}
+
 use discovery::Discovery;
 
 #[derive(Clone)]

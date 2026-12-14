@@ -147,6 +147,9 @@ impl Services {
         let leader_runtime = runtime.clone();
         let leader_root = root.clone();
         let verify_runtime = runtime.clone();
+        // Independent reviewer gets a fresh, unscoped port. Only rework
+        // below gets the frozen Leader and its proposal-only grant.
+        let independent_review = runtime.run_port();
         let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
             let (legacy, native) = worker_production::dispatch::ports(
                 runtime,
@@ -162,7 +165,7 @@ impl Services {
                 data.clone(),
                 mission_verify::Ports::scoped(
                     data.clone(),
-                    run,
+                    independent_review,
                     Some(Arc::new(move |request, validate| {
                         toolkits::rework(
                             &verify_runtime,

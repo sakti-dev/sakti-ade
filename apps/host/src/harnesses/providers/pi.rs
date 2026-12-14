@@ -21,6 +21,7 @@ pub(super) fn prepare(c: &mut Command) {
 const WRAPPER: &[u8] = include_bytes!("pi-rpc.sh");
 pub(in super::super) struct Guard {
     dir: PathBuf,
+    pub(in super::super) runtime: String,
     profile: Option<(String, String)>,
 }
 impl Drop for Guard {
@@ -68,6 +69,7 @@ impl Guard {
             session_id: session_id.to_owned(),
             profile: profile.clone(),
             binding_salt: salt.clone(),
+            runtime: Some(self.runtime.clone()),
             history,
             vibe_session: None,
         }))
@@ -161,6 +163,7 @@ pub(in super::super) fn guard(
     }) {
         return Ok(None);
     }
+    let runtime = super::super::roles::runtime(rec, &[exe, &node, &entry])?;
     let parent = base.join("private-sessions");
     disk::directory(&parent).map_err(|_| E::PolicyUnsupported)?;
     let dir = parent.join(Uuid::new_v4().to_string());
@@ -168,7 +171,11 @@ pub(in super::super) fn guard(
         .mode(0o700)
         .create(&dir)
         .map_err(|_| E::PolicyUnsupported)?;
-    let mut g = Guard { dir, profile: None };
+    let mut g = Guard {
+        dir,
+        profile: None,
+        runtime,
+    };
     let home = g.dir.join("home");
     disk::directory(&home).map_err(|_| E::PolicyUnsupported)?;
     let agent = g.dir.join("agent");
@@ -242,6 +249,17 @@ pub(in super::super) fn guard(
             if let Some(prior) = previous {
                 if prior.profile != profile {
                     return Err(E::AuthRequired);
+                }
+                let header: Value =
+                    serde_json::from_str(prior.history.lines().next().ok_or(E::Protocol)?)
+                        .map_err(|_| E::Protocol)?;
+                if prior.history.len() > 8 * 1024 * 1024
+                    || !prior.history.ends_with('\n')
+                    || header["type"] != "session"
+                    || header["id"] != prior.session_id
+                    || header["cwd"].as_str() != cwd.to_str()
+                {
+                    return Err(E::PolicyUnsupported);
                 }
                 disk::write(&session, prior.history.as_bytes()).map_err(|_| E::Unavailable)?;
             }

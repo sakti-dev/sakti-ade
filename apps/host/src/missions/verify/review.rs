@@ -43,7 +43,7 @@ pub(crate) struct ReviewRequest {
     pub specification: SpecificationRevision,
     pub evidence: Vec<Attachment>,
     #[serde(skip)]
-    pub leader: AgentSelection,
+    pub reviewer: AgentSelection,
 }
 
 #[derive(Serialize)]
@@ -87,6 +87,18 @@ pub(super) fn parse<T: DeserializeOwned + Serialize>(text: &str) -> Option<T> {
         .then_some(typed)
 }
 
+fn verdict_footer(selection: &AgentSelection) -> Option<&'static str> {
+    let config = &selection.configuration;
+    // Kei appends attribution outside the model's JSON. Keep it in the
+    // transcript and recognize only the exact footer for this provider.
+    (config.agent_id == "pi"
+        && config
+            .model
+            .as_deref()
+            .is_some_and(|model| model.starts_with("kei/")))
+    .then_some("\n\n— Kei Inference · @KeiInferenceBot")
+}
+
 impl Ports {
     #[cfg_attr(
         not(test),
@@ -112,7 +124,15 @@ impl Ports {
                 Box::pin(async move {
                     let prompt = serde_json::to_string(&request);
                     adapter
-                        .invoke(request.run_id, request.leader, REVIEW, prompt, output, stop)
+                        .invoke(
+                            request.run_id,
+                            request.reviewer,
+                            RunPurpose::Verify,
+                            REVIEW,
+                            prompt,
+                            output,
+                            stop,
+                        )
                         .await
                 })
             }),
@@ -146,6 +166,7 @@ impl Ports {
                         .invoke(
                             request.run_id,
                             request.leader,
+                            RunPurpose::Proposal,
                             &purpose,
                             prompt,
                             output,
@@ -166,10 +187,15 @@ struct Adapter {
 }
 
 impl Adapter {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Verify and rework carry separate role and input constraints"
+    )]
     async fn invoke<T: DeserializeOwned + Serialize>(
         self,
         attempt_id: String,
         selection: AgentSelection,
+        role: RunPurpose,
         purpose: &str,
         data: serde_json::Result<String>,
         output: Events,
@@ -188,12 +214,17 @@ impl Adapter {
             .mode(0o700)
             .create(&cwd)
             .map_err(|_| invalid())?;
+        let footer = if role == RunPurpose::Verify {
+            verdict_footer(&selection)
+        } else {
+            None
+        };
         let request = RunRequest {
             attempt_id,
             selection,
             data_dir: self.root,
             cwd: cwd.clone(),
-            purpose: RunPurpose::Proposal,
+            purpose: role,
             instructions,
             history: Vec::new(),
             prompt: if self.pending.is_some() {
@@ -261,7 +292,10 @@ impl Adapter {
                 DispatchState::Dispatched,
             ));
         }
-        parse(&text).ok_or_else(|| failure(RunErrorCode::Protocol, DispatchState::Dispatched))
+        let payload = footer
+            .and_then(|footer| text.strip_suffix(footer))
+            .unwrap_or(&text);
+        parse(payload).ok_or_else(|| failure(RunErrorCode::Protocol, DispatchState::Dispatched))
     }
 }
 
@@ -429,6 +463,7 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
     }
     let (tx, mut rx) = mpsc::channel(16);
     let (cancel, token) = watch::channel(false);
+    let reviewer = run.reviewer.as_ref().unwrap_or(&l.leader);
     let producer = async {
         if run.leader {
             let request = super::ReworkRequest {
@@ -448,7 +483,7 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
             let request = super::ReviewRequest {
                 run_id: run.id.clone(),
                 input: pins.input.clone(),
-                leader: l.leader.clone(),
+                reviewer: reviewer.clone(),
                 specification: l.spec.clone(),
                 evidence: pins.evidence,
             };
@@ -499,7 +534,9 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
                     && parse::<Value>(&text)==Some(serde_json::json!({"hold":"scope_change_required"}))
                     => Outcome::Failure("scope_change_required",true),
                 Err(e) => failed(e),
-                Ok(Outcome::Verdict(v)) if parse::<ReviewVerdict>(&text).as_ref() == Some(&v)
+                Ok(Outcome::Verdict(v)) if parse::<ReviewVerdict>(
+                    verdict_footer(reviewer).and_then(|footer| text.strip_suffix(footer)).unwrap_or(&text)
+                ).as_ref() == Some(&v)
                     && valid(&v, &pins.input) => Outcome::Verdict(v),
                 Ok(Outcome::Graph(g)) if safe(&text) && parse::<Vec<SliceDeclaration>>(&text).as_ref() == Some(&g)
                     => Outcome::Graph(g),

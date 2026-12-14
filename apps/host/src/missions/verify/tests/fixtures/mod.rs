@@ -148,6 +148,11 @@ impl Fixture {
             let dir = tree.join(".agents/missions").join(M);
             fs::create_dir_all(&dir).unwrap();
             let common = root.join(".git");
+            fs::write(
+                common.join("info/exclude"),
+                format!("/.agents/missions/{M}/\n"),
+            )
+            .unwrap();
             let location = json!({"root":root,"common":common,"root_id":stamp(&root),"common_id":stamp(&common)});
             let project = json!({"project_id":pid,"name":slice,"base_branch":"refs/heads/main","base_commit":base});
             db.execute(
@@ -285,7 +290,7 @@ pub async fn tick(service: &Service) {
 pub fn peer() -> RunPort {
     Arc::new(|req, tx, _| {
         Box::pin(async move {
-            assert_eq!(req.purpose, RunPurpose::Proposal);
+            assert_eq!(req.purpose, RunPurpose::Verify);
             assert!(req.history.is_empty());
             assert_eq!(req.cwd.parent(), Some(req.data_dir.as_path()));
             let mut child = tokio::process::Command::new("python3")

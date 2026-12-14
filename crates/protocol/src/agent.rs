@@ -12,6 +12,9 @@ pub const AGENT_PROFILES_PATH: &str = "/v1/agent-profiles";
 /// Base route for AGENT_PREFERENCES_PATH.
 pub const AGENT_PREFERENCES_PATH: &str = "/v1/agent-preferences";
 
+/// Read-only, credential-free role readiness discovery.
+pub const AGENT_ROLE_CAPABILITIES_PATH: &str = "/v1/agent-role-capabilities";
+
 /// Wire states for AgentAvailability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -133,6 +136,12 @@ pub struct AgentPreferences {
     pub revision: u32,
     /// Explicit default or null; rankings never set this.
     pub default_selection: Option<AgentSelection>,
+    /// Independent default for the next new Plan answer.
+    #[serde(default)]
+    pub plan_selection: Option<AgentSelection>,
+    /// Independent default for newly queued Verify reviewers.
+    #[serde(default)]
+    pub verify_selection: Option<AgentSelection>,
     /// Saved ranking inputs, not execution permissions.
     pub agents: Vec<AgentPreference>,
 }
@@ -148,6 +157,66 @@ pub struct UpdateAgentPreferences {
     pub default_selection: Option<AgentSelection>,
     /// Replacement set of explicit favorite IDs.
     pub pinned_agent_ids: Vec<String>,
+    /// Missing preserves the role default; present null clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "role_update"
+    )]
+    pub plan_selection: Option<Option<AgentSelection>>,
+    /// Missing preserves the role default; present null clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "role_update"
+    )]
+    pub verify_selection: Option<Option<AgentSelection>>,
+}
+
+#[allow(
+    clippy::option_option,
+    reason = "Wire distinguishes omitted and explicit null"
+)]
+fn role_update<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<AgentSelection>>, D::Error> {
+    Option::<AgentSelection>::deserialize(input).map(Some)
+}
+
+/// Static role readiness; a configured session still checks authentication at dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRoleReadiness {
+    /// Read-only policy can be enforced; login still needs preflight.
+    AuthenticationUnverified,
+    /// The latest executable-bound preflight reported a missing login.
+    AuthenticationRequired,
+    /// No matching executable or verified managed installation was observed.
+    RuntimeUnavailable,
+    /// A runtime was observed, but the adapter or API shape is incompatible.
+    AdapterIncompatible,
+    /// No enforced policy for this provider and role.
+    PolicyUnsupported,
+    /// The saved override's model or options no longer match discovery.
+    SelectionUnavailable,
+}
+
+/// The Plan and Verify observations for one provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRoleCapability {
+    /// Stable catalog agent ID.
+    pub agent_id: String,
+    /// Plan role readiness.
+    pub plan: AgentRoleReadiness,
+    /// Independent reviewer readiness.
+    pub verify: AgentRoleReadiness,
+}
+
+/// Credential-free read-only role capabilities, additive to the Agent catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRoleCapabilities {
+    /// Observations in catalog order.
+    pub agents: Vec<AgentRoleCapability>,
 }
 
 /// Wire representation of RecordAgentSelection.

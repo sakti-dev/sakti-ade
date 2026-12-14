@@ -173,6 +173,8 @@ for line in sys.stdin:
         if case == "uncertain":
             sys.exit(1)
         if codex:
+            if case == "restore":
+                emit(method="account/rateLimits/updated", params=dict(rateLimits={}))
             emit(id=req["id"], result=dict(turn=dict(id="turn", status="inProgress")))
             emit(method="turn/completed", params=dict(threadId=sid,
                  turn=dict(id="turn", status="completed", error=None)))

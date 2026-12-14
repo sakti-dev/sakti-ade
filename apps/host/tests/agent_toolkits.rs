@@ -38,6 +38,70 @@ async fn completed(host: &Host, path: &str, turn: &Value) {
 }
 
 #[tokio::test]
+async fn role_plan_uses_real_preferences_without_projects_and_retains_history() {
+    let case = Case::new();
+    std::fs::write(case.0.join("role-proof"), "").unwrap();
+    let host = Host::start(&case).await;
+    let prefs = "/v1/agent-preferences";
+    let chosen = json!({"agent_id":"mistral-vibe","model":"large","options":{"thinking":"high"}});
+    let created = host
+        .post(
+            "/v1/agent-profiles",
+            &json!({"request_id":id(),"name":"plan","selection":chosen}),
+            201,
+        )
+        .await;
+    let selection = json!({"profile_id":created["profile_id"],"configuration":chosen});
+    let update = |revision, plan: Value| {
+        json!({
+            "request_id":id(),"expected_revision":revision,
+            "default_selection":null,"pinned_agent_ids":[],"plan_selection":plan
+        })
+    };
+    let revision = host.get(prefs).await["revision"].as_u64().unwrap();
+    let saved = host
+        .request(
+            Method::PUT,
+            prefs,
+            &update(revision, selection.clone()),
+            200,
+        )
+        .await;
+    assert_eq!(saved["plan_selection"], selection);
+    assert!(saved["verify_selection"].is_null());
+    let first = send_plan(&host, "first").await;
+    assert_eq!(first["status"], "completed");
+    assert_eq!(first["assistant_text"], "large:high");
+    let changed = json!({"profile_id":null,"configuration":{
+        "agent_id":"mistral-vibe","model":"small","options":{"thinking":"low"}
+    }});
+    host.request(
+        Method::PUT,
+        prefs,
+        &update(revision + 1, changed.clone()),
+        200,
+    )
+    .await;
+    host.stop().await;
+    let reopened = Host::start(&case).await;
+    let next = send_plan(&reopened, "next").await;
+    assert_eq!(next["status"], "completed");
+    assert_eq!(next["assistant_text"], "small:low");
+    let db =
+        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    for (turn, selected) in [(first, selection), (next, changed)] {
+        let raw: String = db.query_row(
+            "SELECT selection_json FROM plan_answer_selections WHERE request_id=? AND configured=1",
+            [turn["request_id"].as_str().unwrap()],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), selected);
+    }
+    assert_eq!(count(&case, "mission_approvals"), 0);
+    reopened.stop().await;
+}
+
+#[tokio::test]
 async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approval() {
     let case = Case::new();
     case.repositories();

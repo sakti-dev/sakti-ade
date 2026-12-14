@@ -22,6 +22,30 @@ impl Observation {
             .then(|| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
     }
 }
+fn observation(root: &Path, key: &str) -> Option<Observation> {
+    // The callers supply a built-in registry key, never a request path.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(root.join("harnesses").join(key).join("probe.json"))
+        .ok()?;
+    let m = file.metadata().ok()?;
+    if !m.is_file() || m.len() > 128 * 1024 {
+        return None;
+    }
+    let o: Observation = serde_json::from_reader(file.take(128 * 1024)).ok()?;
+    (o.descriptor.agent_id == key && Some(o.fingerprint) == Observation::fingerprint(&o.executable))
+        .then_some(o)
+}
+
+/// Preflight writes a verified, unavailable observation only for AuthRequired.
+/// A missing/stale observation is not evidence that an account logged out.
+pub(crate) fn requires_auth(root: &Path, key: &str) -> bool {
+    matches!(key, "pi" | "mistral-vibe")
+        && observation(root, key)
+            .is_some_and(|o| o.descriptor.availability == AgentAvailability::Unavailable)
+}
+
 pub(crate) fn catalog(root: &Path) -> AgentCatalog {
     #[derive(Deserialize)]
     struct Row {
@@ -41,21 +65,7 @@ pub(crate) fn catalog(root: &Path) -> AgentCatalog {
         .into_iter()
         .map(|r| {
             let key = r.id.trim_end_matches("-acp");
-            let obs = (|| {
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(root.join("harnesses").join(key).join("probe.json"))
-                    .ok()?;
-                let m = file.metadata().ok()?;
-                if !m.is_file() || m.len() > 128 * 1024 {
-                    return None;
-                }
-                let o: Observation = serde_json::from_reader(file.take(128 * 1024)).ok()?;
-                (o.descriptor.agent_id == key
-                    && Some(o.fingerprint) == Observation::fingerprint(&o.executable))
-                .then_some(o.descriptor)
-            })();
+            let obs = observation(root, key).map(|o| o.descriptor);
             obs.unwrap_or_else(|| AgentDescriptor {
                 agent_id: key.into(),
                 name: r.name,

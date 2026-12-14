@@ -16,7 +16,12 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         1 => migrate_v1_to_v2(tx),
         2..=super::CURRENT_VERSION => Ok(()),
         _ => Err(rusqlite::Error::InvalidQuery),
-    }
+    }?;
+    tx.execute_batch(include_str!(
+        "../../sql/migrations/startup-plan-answer-selections.sql"
+    ))?;
+    tx.prepare("SELECT request_id,selection_json,configured FROM plan_answer_selections")?;
+    Ok(())
 }
 
 fn migrate_v0_to_v1(tx: &Transaction<'_>) -> rusqlite::Result<()> {

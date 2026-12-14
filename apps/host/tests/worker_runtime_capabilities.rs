@@ -517,6 +517,44 @@ async fn sorted_modes_and_providers_and_no_untrusted_failure_text() {
     );
 }
 
+fn profile_fixture(f: &Case, profile: &str, model: &str) {
+    let db = f.db();
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agents_profiles(
+             sequence INTEGER PRIMARY KEY, profile_id TEXT UNIQUE, name TEXT, configuration TEXT)",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO agents_profiles(profile_id,name,configuration) VALUES(?,'test',?)",
+        [
+            profile,
+            &json!({"agent_id":"mistral-vibe","model":model,"options":{}}).to_string(),
+        ],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn changed_inherited_profile_does_not_authorize_a_worker() {
+    let f = Case::new(&["api"]);
+    let profile = id();
+    profile_fixture(&f, &profile, "different");
+    f.db()
+        .execute(
+            "UPDATE mission_approvals SET selection_json=json_set(selection_json,'$.profile_id',?)",
+            [&profile],
+        )
+        .unwrap();
+    let attempt = f.reserve("api");
+    let h = harnesses::open(&f.data).unwrap();
+    install(&f, "full_access");
+    let s = f.service(managed_port_with_backends(h, vec![]));
+    let pump = start(&s);
+    f.wait(&attempt, "needs_attention").await;
+    stop(pump).await;
+    assert_eq!(f.count("worker_runs"), 0);
+}
+
 #[tokio::test]
 async fn same_project_two_assignments_and_unchanged_default_use_distinct_managed_ports() {
     let pi = json!({"agent_id":"pi","model":"p","options":{"thought_level":"low"}});
@@ -527,6 +565,7 @@ async fn same_project_two_assignments_and_unchanged_default_use_distinct_managed
         false,
     );
     let profile = id();
+    profile_fixture(&f, &profile, "large");
     f.db()
         .execute(
             "UPDATE mission_approvals SET selection_json=json_set(selection_json,'$.profile_id',?)",

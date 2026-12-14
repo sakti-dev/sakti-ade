@@ -181,7 +181,8 @@ def readonly(text, p):
             "projects": [{"project_id": project["project_id"], "base_branch": project["base_branch"]}],
             "leader_selection": None,
         })
-    assert STATE["model"] == "large"
+    independent = text.startswith("You are an independent read-only Mission reviewer")
+    assert STATE["model"] == ("small" if MODE == "independent" and independent else "large")
     if text.startswith("You are this Mission's Leader in Specify"):
         record("specify")
         return "Specify the empty result shape."
@@ -203,7 +204,9 @@ def readonly(text, p):
     assert CWD == ROOT / "data" / ("verify-" + context["run_id"])
     review = context["input"]
     project, = review["projects"]
-    if text.startswith("You are an independent read-only Mission reviewer"):
+    if independent:
+        assert "saktiTools" not in p.get("_meta", {})
+        assert not list(CWD.iterdir())
         n = review["round"]
         assert n in (1, 2)
         base, target = context["evidence"]
@@ -216,7 +219,8 @@ def readonly(text, p):
             assert change["path"] == "response.json"
             expected = '{"items": []}' if n == 1 else '{"items": [], "total": 0}'
             assert "+" + expected in change["patch"].splitlines()
-        record(f"verify-{n}", input=review, specification=context["specification"])
+        record(f"verify-{n}", input=review, specification=context["specification"],
+               model=STATE["model"])
         if n == 1:
             return json.dumps({"verdict": "findings", "findings": [{
                 "project_id": project["project_id"], "summary": "Missing total",
@@ -231,7 +235,8 @@ def readonly(text, p):
     candidate = [{"id":"total", "project_id":project["project_id"], "title":"Count",
                   "objective":"Add the missing zero total.", "depends_on":["items"]}]
     result = propose(p, context, candidate) if MODE else json.dumps(candidate)
-    record("rework", input=review, findings=context["findings"], specification=context["specification"], mode=MODE)
+    record("rework", input=review, findings=context["findings"], specification=context["specification"],
+           mode=MODE, model=STATE["model"])
     # A fully valid textual answer must not rescue a negotiated failed turn.
     return json.dumps(candidate) if MODE in ("cancel","conflict","missing") else result
 

@@ -94,3 +94,20 @@ async fn no_launch_flag_or_missing_mode_echo_is_authority() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn unoffered_model_or_level_is_not_a_policy_or_login_failure() {
+    for case in [
+        "unoffered",
+        "unoffered_level",
+        "wrong_model",
+        "wrong_option",
+    ] {
+        Peer::new(case)
+            .reject(E::UnsupportedConfiguration, D::NotDispatched)
+            .await;
+    }
+    Peer::new("auth")
+        .reject(E::AuthRequired, D::NotDispatched)
+        .await;
+}

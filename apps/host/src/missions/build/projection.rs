@@ -16,6 +16,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 const MAX: usize = 256 * 1024;
+pub(crate) const REVIEW_REPORT: &str = "verify.md";
 fn fail(_: io::Error) -> E {
     E::ProjectionFailed
 }
@@ -70,7 +71,7 @@ impl Dir {
     fn contents(&self) -> G<Vec<String>> {
         fs::read_dir(self.at("."))
             .map_err(fail)?
-            .take(4)
+            .take(5)
             .map(|r| {
                 r.map_err(fail)?
                     .file_name()
@@ -79,7 +80,7 @@ impl Dir {
             })
             .collect()
     }
-    fn read(&self, n: &str) -> G<Option<Vec<u8>>> {
+    pub(crate) fn read(&self, n: &str) -> G<Option<Vec<u8>>> {
         let f = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -108,7 +109,11 @@ impl Dir {
                 Err(E::WorktreeChanged)
             };
         }
-        // Publish without replacement. A racing foreign destination is never overwritten.
+        self.publish_file(n, bytes, false)
+    }
+
+    pub(crate) fn publish_file(&self, n: &str, bytes: &[u8], replace: bool) -> G<()> {
+        // Install a new file without replacement. Refresh an existing report by rename.
         let tmp = self.at(&format!(".sakti-{}", uuid::Uuid::new_v4()));
         let mut f = OpenOptions::new()
             .write(true)
@@ -119,9 +124,17 @@ impl Dir {
         let result = (|| {
             f.write_all(bytes)?;
             f.sync_all()?;
-            fs::hard_link(&tmp, self.at(n))
+            if replace {
+                fs::rename(&tmp, self.at(n))
+            } else {
+                fs::hard_link(&tmp, self.at(n))
+            }
         })();
-        let cleanup = fs::remove_file(&tmp);
+        let cleanup = if replace && result.is_ok() {
+            Ok(())
+        } else {
+            fs::remove_file(&tmp)
+        };
         result.map_err(fail)?;
         cleanup.map_err(fail)?;
         self.0.sync_all().map_err(fail)
@@ -250,7 +263,11 @@ pub(super) async fn apply(
         Err(_) => return Err(E::WorktreeChanged),
     };
     let names = ["SPEC.md", "PROJECT.md", "manifest.json"];
-    if dir.contents()?.iter().any(|s| !names.contains(&s.as_str())) {
+    if dir
+        .contents()?
+        .iter()
+        .any(|s| s != REVIEW_REPORT && !names.contains(&s.as_str()))
+    {
         return Err(E::WorktreeChanged);
     }
     let appendix = spec

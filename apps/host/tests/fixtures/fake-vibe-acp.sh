@@ -29,7 +29,7 @@ def chunk(text, session="fixture-session"):
     })
 
 # Inspect the actual ACP content blocks, never a reconstruction from the HTTP
-# transcript. Test-only rendezvous files live in the isolated fixture cwd.
+# transcript. Test-only rendezvous files live outside the empty model cwd.
 compare = "Compare the registered pair."
 narrow = "Which field is in the API now?"
 no_evidence = "Try a missing evidence path."
@@ -44,7 +44,7 @@ def json_block(prefix):
 
 def await_marker(name):
     deadline = time.monotonic() + 20
-    while not (cwd / name).exists():
+    while not (signals / name).exists():
         assert time.monotonic() < deadline, f"smoke did not create {name}"
         time.sleep(.05)
 
@@ -97,7 +97,7 @@ def project_turn():
             # A response proves the preceding intermediate chunk was consumed.
             emit(id="sync", method="session/request_permission", params={"sessionId": "fixture-session"})
             assert receive()["result"]["outcome"]["outcome"] == "cancelled"
-            (cwd / "selection-ready").touch()
+            (signals / "selection-ready").touch()
             await_marker("continue-selection")
             selection = selection[10:]
         chunk(selection)
@@ -119,6 +119,9 @@ def project_turn():
     chunk(("WIDE-ANSWER " if text == compare else "NARROW-ANSWER ") + "; ".join(sorted(cites)))
 
 cwd = pathlib.Path.cwd()
+signals = pathlib.Path(os.environ["SAKTI_HOST_DATA_DIR"])
+if cwd.name == "plan-cwd":
+    assert not any(cwd.iterdir())
 home = pathlib.Path(os.environ["VIBE_HOME"])
 assert cwd.name in ("plan-cwd", "probe-cwd") or "proposal-cwd" in cwd.parts
 assert home == pathlib.Path(os.environ["SAKTI_HOST_DATA_DIR"]).resolve() / "vibe-home"
@@ -176,7 +179,7 @@ if text == "  Remember Cedar.  ":
     chunk("WRONG SESSION", "other")
     chunk("Stored ")
     deadline = time.monotonic() + 15
-    while not (cwd / "continue-first").exists():
+    while not (signals / "continue-first").exists():
         assert time.monotonic() < deadline, "smoke did not release the held reply"
         time.sleep(0.1)
     chunk("Cedar.")
@@ -187,7 +190,7 @@ elif text == "Unauthenticated":
     emit(id=i, error={"code": -32000, "message": "PRIVATE PROVIDER DETAIL"})
     sys.exit(0)
 elif text in ("Interrupt this turn", "Graceful interruption"):
-    (cwd / "active.pid").write_text(str(os.getpid()))
+    (signals / "active.pid").write_text(str(os.getpid()))
     chunk("unfinished partial" if text == "Interrupt this turn" else "graceful partial")
     # Exit on pipe closure if the OS abruptly kills the Host.
     sys.stdin.read()

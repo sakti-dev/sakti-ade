@@ -17,6 +17,7 @@ mod preflight;
 pub(crate) mod process;
 mod providers;
 mod registry;
+mod roles;
 mod session;
 #[path = "../toolkits/mod.rs"]
 pub(crate) mod toolkits;
@@ -126,13 +127,19 @@ impl Harnesses {
                     let rec = registry::get(&req.selection.configuration.agent_id)
                         .ok_or_else(|| pre(E::Unavailable))?;
                     let prompt = session::text_input(&req, &h.0.root).map_err(pre)?;
+                    let role = roles::Route::admit(&req, rec, tools.is_some()).map_err(pre)?;
                     let input = session::Input {
                         config: &req.selection.configuration,
+                        role,
                         prompt,
                         tx: &tx,
                     };
                     let mut last = pre(E::Unavailable);
-                    for path in launch::candidates(&h.0.root, rec).into_iter().take(5) {
+                    for path in roles::candidates(&h.0.root, rec, role)
+                        .map_err(pre)?
+                        .into_iter()
+                        .take(5)
+                    {
                         match session::exchange_inner(
                             &h.0.root,
                             &req.cwd,
@@ -154,6 +161,7 @@ impl Harnesses {
                             }
                             Err(e)
                                 if e.dispatch == DispatchState::NotDispatched
+                                    && role.is_none()
                                     && matches!(
                                         e.code,
                                         E::Protocol
@@ -242,6 +250,7 @@ impl Harnesses {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let input = session::Input {
             config,
+            role: None,
             prompt: serde_json::json!([{"type":"text","text":prompt}]),
             tx: &tx,
         };

@@ -7,8 +7,8 @@ use axum::{
     routing::{get, post},
 };
 use sakti_protocol::{
-    AGENT_PREFERENCES_PATH, AGENT_PROFILES_PATH, AGENTS_PATH, CreateAgentProfile,
-    RecordAgentSelection, UpdateAgentPreferences,
+    AGENT_PREFERENCES_PATH, AGENT_PROFILES_PATH, AGENT_ROLE_CAPABILITIES_PATH, AGENTS_PATH,
+    CreateAgentProfile, RecordAgentSelection, UpdateAgentPreferences,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -20,6 +20,10 @@ const BODY_LIMIT: usize = 64 * 1024;
 pub(crate) fn router(service: Agents) -> Router {
     Router::new()
         .route(AGENTS_PATH, get(catalog).fallback(wrong_method))
+        .route(
+            AGENT_ROLE_CAPABILITIES_PATH,
+            get(roles).fallback(wrong_method),
+        )
         .route(
             AGENT_PROFILES_PATH,
             get(profiles).post(create).fallback(wrong_method),
@@ -103,6 +107,16 @@ async fn body<T: Serialize + DeserializeOwned>(request: Request) -> Outcome<T> {
 async fn catalog(State(service): State<Agents>) -> Outcome<Response> {
     let catalog = service.catalog().await.map_err(|_| Fault::Store)?;
     Ok(response(StatusCode::OK, catalog))
+}
+
+async fn roles(State(service): State<Agents>) -> Outcome<Response> {
+    let capabilities = service
+        .run(|db, discover| {
+            let tx = db.transaction()?;
+            store::role_capabilities(&tx, discover)
+        })
+        .await?;
+    Ok(response(StatusCode::OK, capabilities))
 }
 
 async fn profiles(State(service): State<Agents>) -> Outcome<Response> {

@@ -53,3 +53,35 @@ fn real_host_restart_matrix() {
         .expect("python3 is required");
     assert!(result.success(), "native conformance is incomplete");
 }
+
+#[test]
+#[ignore = "real shipping Host and selected provider account; local opt-in only"]
+fn real_host_agent_role() {
+    assert!(env::var("SAKTI_ROLE_LIVE").is_ok_and(|v| v == "1"));
+    let status = Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native_resume_conformance_fixtures/roles.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_sakti-host"))
+        .status()
+        .expect("python3 required");
+    assert!(
+        status.success(),
+        "agent-role check incomplete; see typed blocker"
+    );
+}
+
+#[test]
+fn offline_role_preflight_distinguishes_slot_policy_and_selection() {
+    let status = Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native_resume_conformance_fixtures/preflight.py"
+        ))
+        .status()
+        .expect("python3 required");
+    assert!(status.success());
+}

@@ -4,7 +4,7 @@ Local Linux acceptance only. This run downloads the managed adapters, performs
 real authentication checks, and may incur provider charges. Use a dedicated
 test user, disposable provider credentials, a trusted toolchain and network,
 and an isolated machine with no other sensitive work. Full Access is real.
-Do not run this on ordinary CI. A normal test run only checks the six pins.
+Do not run this on ordinary CI. Normal tests check the six pins and offline preflight labels.
 
 ## Run from the repository root
 
@@ -128,3 +128,176 @@ Normal cleanup removes the temporary credential and root. If owned cleanup
 cannot be confirmed, the result flags a retained private `/tmp/snr-*` fixture.
 Reconcile that root through the Host's owned-scope recovery before removing it;
 never kill a guessed process group or discard unresolved receipts.
+
+## Production agent-role checks
+
+See the [4 × 3 route and blocker matrix](../../../../docs/development.md#agent-role-matrix).
+Run only individual approved rows locally, with dedicated accounts. Paid calls,
+managed installation downloads, and Full Access are real. Use a clean Linux
+x86_64/aarch64 login as above, no unrelated API keys or ACP executable
+overrides, and no project customization in the fixture's ancestors. Use one
+non-production profile with owner-private files (0600), trusted absolute paths
+and the exact advertised model/option IDs. Set shell variables locally; do not
+put credential values on the command line. The Pi role fixture uses an isolated
+environment: choose a declarative profile that can authenticate without
+inheriting extra environment variables, hooks or shell commands.
+
+From the repository root in Bash, define these two launchers. Each invocation
+creates a fresh root. The entry probe runs **the normal Host binary**, not the
+native matrix's test registration. It calls the preferences endpoint with a
+saved profile, sends two zero-Project Plan turns across restart and checks the
+bound session, or seeds a prepared linked Work Slice after Host migrations,
+uses HTTP Resume All, checks one dispatch, ACK, clean Git pin, effective
+selection, native boundary where enrolled and a positively empty owned scope.
+The independent Verify command runs the actual queue, Git pin inspection,
+review adapter and verdict validation in a disposable test fixture. It does
+not substitute a test model port. Never infer production enrollment from the
+separate crash-cut candidate matrix.
+
+```bash
+role() {
+  local role_name=$1 agent=$2
+  shift 2
+  nix develop .#cargo -c env -u CARGO SAKTI_ROLE_LIVE=1 SAKTI_ROLE="$role_name" \
+    SAKTI_ROLE_AGENT="$agent" "$@" cargo test --locked -p sakti-host \
+    --test native_resume_conformance real_host_agent_role -- --ignored --exact --nocapture
+}
+review() {
+  nix develop .#cargo -c env -u CARGO -u SAKTI_VIBE_ACP_BIN -u SAKTI_PI_ACP_BIN \
+    SAKTI_LIVE_VERIFY_AGENT="$1" SAKTI_LIVE_VERIFY_MODEL="$2" \
+    SAKTI_LIVE_VERIFY_INSTALL="${INSTALL_ROOT:?}/harnesses/$1" \
+    cargo test --locked -p sakti-host --bin sakti-host \
+    missions::verify::tests::live_independent_verify -- --ignored --exact --nocapture
+}
+```
+
+Use INSTALL_ROOT for the stopped test Host with pinned managed adapters,
+PI_CODING_AGENT_DIR for the authorized Pi profile and VIBE_HOME for the Vibe
+keyring profile. Export PI_CODING_AGENT_DIR before invoking review. Use
+the desktop login that owns the Vibe keyring. An optional SAKTI_ROLE_OPTION
+uses the exact ACP key=value pair (not necessarily the Worker spelling).
+
+```bash
+role plan pi SAKTI_NATIVE_CONFIGURED_PI_DIR="${PI_CODING_AGENT_DIR:?}" SAKTI_ROLE_MODEL="${PI_MODEL:?}"
+role plan mistral-vibe SAKTI_NATIVE_CONFIGURED_VIBE_DIR="${VIBE_HOME:?}" SAKTI_ROLE_MODEL="${VIBE_MODEL:?}"
+review pi "${PI_MODEL:?}"
+review mistral-vibe "${VIBE_MODEL:?}"
+
+# Negative controls only; require typed rejection without a provider prompt.
+role plan codex
+role verify codex
+role plan antigravity
+role verify antigravity
+
+# Explicit worker selections; SETTINGS is the stopped Worker Settings root.
+role worker pi SAKTI_NATIVE_CONFIGURED_PI_DIR="${PI_CODING_AGENT_DIR:?}" SAKTI_NATIVE_PI_MODEL="${PI_MODEL:?}" SAKTI_NATIVE_PI_LEVEL="${PI_LEVEL:?}"
+role worker mistral-vibe SAKTI_NATIVE_CONFIGURED_VIBE_DIR="${VIBE_HOME:?}" SAKTI_NATIVE_VIBE_MODEL="${VIBE_MODEL:?}" SAKTI_NATIVE_VIBE_LEVEL="${VIBE_LEVEL:?}"
+role worker antigravity SAKTI_NATIVE_SETTINGS_ROOT="${SETTINGS:?}" SAKTI_NATIVE_ANTIGRAVITY_MODEL="${ANTIGRAVITY_MODEL:?}" SAKTI_NATIVE_ANTIGRAVITY_LEVEL="${AGY_LEVEL:?}"
+role worker codex SAKTI_ROLE_CODEX_SOURCE=installed SAKTI_NATIVE_CONFIGURED_CODEX_DIR="${CODEX_HOME:?}" SAKTI_NATIVE_CODEX_MODEL="${CODEX_MODEL:?}" SAKTI_NATIVE_CODEX_LEVEL="${CODEX_LEVEL:?}"
+# Rerun without codex anywhere on trusted PATH to exercise managed fallback:
+role worker codex SAKTI_ROLE_CODEX_SOURCE=managed SAKTI_NATIVE_CONFIGURED_CODEX_DIR="${CODEX_HOME:?}" SAKTI_NATIVE_CODEX_MODEL="${CODEX_MODEL:?}" SAKTI_NATIVE_CODEX_LEVEL="${CODEX_LEVEL:?}"
+```
+
+For clean continuation, worktree/credential changes and both interruption
+cuts, also use the corresponding configured-provider matrix commands above.
+The AGY managed slot can authorize a fresh Full Access operation, not production
+native resume. Report only role, provider, installed/managed source, exact
+runtime versions (record the installed CLI version separately), typed outcome
+and blocker. Never publish paths, logs, prompts, replies, keys or native IDs.
+The four policy rejections are **not** successful model executions. If cleanup
+reports an unresolved scope, use only the original locked Host's recovery on
+that private fixture; preserve receipts until the owned process is reaped.
+
+### Pi reviewer: exact Kei case
+
+Use a dedicated declarative Pi profile with access to `kei/glm-5.3-flash`,
+managed pi-acp 0.0.36 in the stopped test Host, and trusted Pi 0.99.0 and
+Node on PATH. This is an explicit, potentially billable check. Do not run
+with unrelated API keys, custom hooks or ambient overrides.
+
+```bash
+nix develop .#cargo -c env -u CARGO -u SAKTI_VIBE_ACP_BIN -u SAKTI_PI_ACP_BIN \
+  -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u MISTRAL_API_KEY -u GEMINI_API_KEY -u OPENROUTER_API_KEY \
+  PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:?}" SAKTI_LIVE_VERIFY_AGENT=pi \
+  SAKTI_LIVE_VERIFY_MODEL=kei/glm-5.3-flash SAKTI_LIVE_VERIFY_INSTALL="${INSTALL_ROOT:?}/harnesses/pi" \
+  cargo test --locked -p sakti-host --bin sakti-host \
+  missions::verify::tests::live_independent_verify -- --ignored --exact --nocapture
+```
+
+The queued reviewer gets an empty cwd, no history, no tools or MCP, and a
+fresh `session/new`. [pi-acp 0.0.36](https://raw.githubusercontent.com/svkozak/pi-acp/v0.0.36/src/acp/session.ts)
+streams text and thought separately; normal completion waits for
+`agent_settled`, not a low-level `turn_end` or `agent_end`. Only matching
+assistant text enters the 32 KiB transcript. The Host requires nonblank
+output and the prompt's own `end_turn`. A 45 s frame wait or 180 s overall
+deadline is a timeout, not an invitation to parse a partial answer or retry.
+
+The synthetic `isolated_pi_verify` case splits one exact attribution
+(`\n\n— Kei Inference · @KeiInferenceBot`) across ACP frames after a valid
+object. Before normalization this is trailing non-JSON at both the adapter
+and independent transcript checks, even on clean completion. Only a queued
+Pi `kei/` selection can remove that one literal suffix for these two parses.
+The raw byte limit and transcript, exact typed object, Project membership and
+safe evidence checks stand. Extra prose, wrong provider, unexpected fields,
+unsafe evidence, model drift, oversized output and `max_tokens` never pass.
+The timeout fixture injects an explicit deadline result without waiting.
+
+This reproduces a failure shape, not an authenticated replay of a past
+response. Success requires exactly one dispatched review, `selection_matches`,
+`verdict_json` or `verdict_with_kei_attribution`, and a persisted `passed` or
+`findings` verdict. Keep only the emitted summary; a `non_json` shape with
+`harness_timeout` is distinct from a completed `invalid_response`. Never
+export the disposable database, partial answer, prompt or provider logs.
+
+### Antigravity: fresh Worker only
+
+Use a dedicated Google account with Gemini API access. Configure the managed
+**Antigravity / Google** key in Sakti Worker Settings, stop that Host and set
+`SETTINGS` to its canonical data root. A desktop login, ambient key or Pi
+Google slot does not qualify. Choose the exact model and `thought_level`
+offered to that account in AGY ACP 1.5.29. On the isolated Linux login above:
+
+```bash
+nix develop .#cargo -c env -u CARGO SAKTI_ROLE_LIVE=1 SAKTI_ROLE=worker \
+  SAKTI_ROLE_AGENT=antigravity SAKTI_NATIVE_SETTINGS_ROOT="${SETTINGS:?}" \
+  SAKTI_NATIVE_ANTIGRAVITY_MODEL="${ANTIGRAVITY_MODEL:?}" SAKTI_NATIVE_ANTIGRAVITY_LEVEL="${AGY_LEVEL:?}" \
+  cargo test --locked -p sakti-host --test native_resume_conformance \
+  real_host_agent_role -- --ignored --exact --nocapture
+```
+
+* `antigravity_google_slot_missing`: the approved slot is absent. Check metadata
+  before download; reopen safely when provisioning. Unsafe paths, failed
+  authentication and unavailable auth checks are separate failures.
+* `antigravity_policy_unsupported`: the exact Full Access native-with-Host-bridge
+  mode, restart/permission contract or ACP policy did not hold.
+* `antigravity_model_unavailable` and `antigravity_thought_level_unavailable`:
+  selected value absent, invalid or not acknowledged in the real pre-prompt
+  ACP configuration. A Google credential check does not enumerate ACP models.
+  The fixture uses only closed event names from this single operation and
+  only for `not_dispatched` failures. Ambiguous outcomes keep their actual code.
+
+Resume All releases a parked fixture operation, not a saved AGY session.
+A clean fresh ACK requires reaping, identical selection and checkout, and
+**no** native dispatch/boundary. Production enrollment still requires verified
+remote identity and clean, same-session restart evidence.
+
+### Codex: two separate claims
+
+The normal Host entry check requires one fresh operation, one clean native
+boundary matching operation/attempt/provider/Git pin, and a reaped scope.
+Use `SAKTI_ROLE_CODEX_SOURCE=installed` with no managed install, or `managed`
+with no `codex` on PATH. The registry ACP pin is not an installed CLI version.
+The ignored crash-cut Host additionally uses test-only hold/cut seams and
+provider-stage observations to prove continuity and interruption behavior;
+it cannot substitute for a shipping-binary run.
+
+The first managed `protocol_error` was not reproduced live. Static inspection
+found a separate timing gap: a sparse rate-limit notification could arrive
+after prompt write but before the `turn/start` response. The
+[0.174.0](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/AccountRateLimitsUpdatedNotification.json)
+and [0.176.0](https://raw.githubusercontent.com/openai/codex/rust-v0.176.0/codex-rs/app-server-protocol/schema/json/v2/AccountRateLimitsUpdatedNotification.json)
+schemas define this notification. `sparse_account_metadata_can_race_` covers
+that window and rejects requests, errors, foreign scope and malformed envelopes.
+It does not establish causality for the historical failure. For a new failure
+record source, typed code, dispatch/reaped status and presence of output only.
+Never automatically resubmit a possible dispatch.

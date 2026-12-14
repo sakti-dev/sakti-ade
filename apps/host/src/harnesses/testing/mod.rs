@@ -118,6 +118,7 @@ async fn controlled_dialects_apply_config_auth_and_emit_only_assistant_text() {
         let (tx, mut rx) = mpsc::channel(2);
         let input = session::Input {
             config: &cfg,
+            role: None,
             prompt: json!([{"type":"text","text":"hello"}]),
             tx: &tx,
         };

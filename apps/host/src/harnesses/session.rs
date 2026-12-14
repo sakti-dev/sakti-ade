@@ -259,6 +259,9 @@ async fn apply(
             {
                 return Err(E::UnsupportedConfiguration);
             }
+            if rpc.model.is_none() {
+                rpc.model = Some(m.clone());
+            }
         }
     }
     for (k, v) in &c.options {
@@ -308,12 +311,53 @@ async fn apply(
     }
     Ok(())
 }
+// A subsequent option response can undo an earlier model change. Reject
+// ambiguous/dropped values and mode escalation on a newly created or restored
+// read-only session. The launcher's deny policy remains mandatory either way.
+fn read_only_settings(rpc: &Rpc, config: &AgentConfiguration) -> Result<(), E> {
+    let fields = options(rpc.options.as_ref().unwrap_or(&Value::Null))?;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut models = 0;
+    for field in fields {
+        let key = short(&field["id"], 64).ok_or(E::Protocol)?;
+        if !ids.insert(key) {
+            return Err(E::Protocol);
+        }
+        if (key == "mode" || field["category"] == "mode")
+            && matches!(
+                field["currentValue"].as_str(),
+                Some("auto-approve" | "full-access" | "full_access")
+            )
+        {
+            return Err(E::PolicyUnsupported);
+        }
+        if model_opt(field) {
+            models += 1;
+            if models > 1
+                || config
+                    .model
+                    .as_deref()
+                    .is_some_and(|v| field["currentValue"] != v)
+            {
+                return Err(E::UnsupportedConfiguration);
+            }
+        }
+    }
+    if let (Some(want), Some(actual)) = (&config.model, &rpc.model)
+        && want != actual
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    Ok(())
+}
+
 pub(super) struct Ready {
     pub descriptor: AgentDescriptor,
     pub completion: Option<RunCompletion>,
 }
 pub(super) struct Input<'a> {
     pub config: &'a AgentConfiguration,
+    pub role: Option<super::roles::Route>,
     pub prompt: Value,
     pub tx: &'a mpsc::Sender<RunEvent>,
 }
@@ -389,7 +433,21 @@ pub(super) async fn exchange_inner(
         return Err(pre(E::Cancelled));
     }
     let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
-    let model = input.and_then(|input| input.config.model.as_deref());
+    let role = input.and_then(|input| input.role);
+    if role.is_some() && (worker.is_some() || staged.is_some())
+        || matches!(role, Some(super::roles::Route::Verify)) && tools.is_some()
+    {
+        return Err(pre(E::PolicyUnsupported));
+    }
+    // Discovery uses a single eligible private definition to bootstrap a
+    // configured-only Pi installation. The actual launch loads only the
+    // explicitly requested model and validates its own inventory again.
+    let probe_model = (input.is_none() && rec.key() == "pi")
+        .then(|| super::pi_configured::inventory().into_iter().next())
+        .flatten();
+    let model = input
+        .and_then(|input| input.config.model.as_deref())
+        .or_else(|| probe_model.as_ref().map(|m| m.model_id.as_str()));
     let native = tools.and_then(|grant| grant.native_plan());
     let pi_guard = providers::pi::guard(
         &mut command,
@@ -401,6 +459,9 @@ pub(super) async fn exchange_inner(
         (model, native.map(|(_, plan)| plan)),
     )
     .map_err(pre)?;
+    if role.is_some() && rec.key() == "pi" && pi_guard.is_none() {
+        return Err(pre(E::PolicyUnsupported));
+    }
     let resume = native.and_then(|(_, plan)| plan.previous.as_deref());
     let vibe_guard = if native.is_some() {
         providers::vibe_plan::prepare(&mut command, root, rec, path).map_err(pre)?
@@ -411,6 +472,18 @@ pub(super) async fn exchange_inner(
         return Err(pre(E::AuthRequired));
     }
     if resume.is_some_and(|saved| saved.vibe_session.is_none()) && pi_guard.is_none() {
+        return Err(pre(E::PolicyUnsupported));
+    }
+    let runtime = if let Some(guard) = &pi_guard {
+        Some(guard.runtime.clone())
+    } else if vibe_guard.is_some() {
+        Some(super::roles::runtime(rec, &[path]).map_err(pre)?)
+    } else {
+        None
+    };
+    if let Some(pinned) = resume.and_then(|prior| prior.runtime.as_ref())
+        && runtime.as_ref() != Some(pinned)
+    {
         return Err(pre(E::PolicyUnsupported));
     }
     let worker_tools = if let (Some((_, op)), Some(input)) = (worker, input) {
@@ -574,6 +647,15 @@ pub(super) async fn exchange_inner(
                         }),
                     )
                     .await?;
+                if loaded
+                    .get("sessionId")
+                    .is_some_and(|value| value.as_str() != Some(id.as_str()))
+                    || loaded
+                        .get("cwd")
+                        .is_some_and(|value| value.as_str() != cwd.to_str())
+                {
+                    return Err(E::PolicyUnsupported);
+                }
                 (loaded, id)
             } else if let Some(opened) = vibe_opened {
                 opened
@@ -598,6 +680,9 @@ pub(super) async fn exchange_inner(
             let d = descriptor(rec, &new, &new["configOptions"])?;
             if let Some(i) = input {
                 apply(&mut rpc, &new, &id, i.config, &d).await?;
+                if role.is_some() {
+                    read_only_settings(&rpc, i.config)?;
+                }
                 if worker.is_some()
                     && !rpc
                         .options
@@ -699,6 +784,9 @@ pub(super) async fn exchange_inner(
         if serde_json::to_vec(&params).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
             return Err(E::ReplyTooLarge);
         }
+        if role.is_some() {
+            super::roles::private_empty(cwd)?;
+        }
         // Set BEFORE the first prompt byte can reach the process.
         sent.store(true, Ordering::Release);
         let id = rpc.start("session/prompt", params).await?;
@@ -748,7 +836,13 @@ pub(super) async fn exchange_inner(
                     }
                     break;
                 }
-                Frame::Other => {}
+                Frame::Other => {
+                    // Do not attribute an answer to the queued Kei model if
+                    // the bridge announces a different model mid-review.
+                    if matches!(role, Some(super::roles::Route::Verify)) && rec.key() == "pi" {
+                        read_only_settings(&rpc, input.config)?;
+                    }
+                }
             }
         }
         if vibe_binding.is_some() {
@@ -799,9 +893,10 @@ pub(super) async fn exchange_inner(
             .as_ref()
             .and_then(|value| value.provider_session_id.as_deref()),
     ) {
-        let checkpoint = guard
+        let mut checkpoint = guard
             .checkpoint(cwd, id, selection, account)
             .map_err(|e| fail(e, was_sent))?;
+        checkpoint.runtime = runtime;
         plan.completed
             .set(checkpoint)
             .map_err(|_| fail(E::Protocol, was_sent))?;

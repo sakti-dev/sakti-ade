@@ -80,6 +80,25 @@ async fn restart_gap_cleanliness_complete_receipts_concurrent_claim_and_real_acp
     assert_eq!(response["review"]["projects"][1]["project_id"], Q);
     assert_eq!(f.get("SELECT CAST(count(*) AS TEXT) FROM verify_runs"), "1");
     assert!(!response.to_string().contains(f.root.to_str().unwrap()));
+    for project in [P, Q] {
+        let tree = f.tree(project);
+        let path = tree.join(".agents/missions").join(M).join("verify.md");
+        let contents = fs::read_to_string(&path).unwrap();
+        let head = git(&tree, &["rev-parse", "HEAD"]);
+        assert!(contents.contains(&format!("Mission commit: `{head}`")));
+        assert!(contents.contains("Verdict: Passed"));
+        assert!(git(&tree, &["status", "--porcelain"]).is_empty());
+        fs::remove_file(&path).unwrap();
+        let _reopened = f.open(pass());
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        fs::remove_file(&path).unwrap();
+        let sentinel = f.root.join("report-sentinel");
+        fs::write(&sentinel, "keep").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &path).unwrap();
+        let _reopened = f.open(pass());
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep");
+        assert_eq!(fs::read_link(&path).unwrap(), sentinel);
+    }
 }
 
 #[tokio::test]
@@ -116,6 +135,13 @@ async fn moved_target_changed_spec_or_manual_commit_cannot_pass() {
             "unset"
         );
         assert!(
+            !f.tree(P)
+                .join(".agents/missions")
+                .join(M)
+                .join("verify.md")
+                .exists()
+        );
+        assert!(
             !http(&s, "", Value::Null, 200).await["partial_text"]
                 .as_str()
                 .unwrap()
@@ -131,6 +157,19 @@ async fn findings_graph_loop_repeat_block_and_exact_human_direction() {
     let s = f.open(scripted(cases["fail"].clone(), cases["rework"].clone()));
     tick(&s).await;
     assert_eq!(f.phase(), "build");
+    let report = |project| {
+        fs::read_to_string(
+            f.tree(project)
+                .join(".agents/missions")
+                .join(M)
+                .join("verify.md"),
+        )
+        .unwrap()
+    };
+    let finding = cases["fail"]["findings"][0]["summary"].as_str().unwrap();
+    assert!(report(P).contains(finding));
+    assert!(report(Q).contains("findings in other Projects"));
+    assert!(!report(Q).contains(finding));
     tick(&s).await;
     assert_eq!(
         f.get("SELECT CAST(round AS TEXT) FROM lifecycle_state"),
@@ -170,6 +209,8 @@ async fn findings_graph_loop_repeat_block_and_exact_human_direction() {
     f.integrate(P, "different-id");
     tick(&s).await;
     assert_eq!(f.phase(), "in_review");
+    assert!(report(P).contains("Verdict: Passed"));
+    assert!(!report(P).contains(finding));
 }
 
 #[tokio::test]
@@ -535,4 +576,214 @@ async fn supplemental_worker_is_exact_or_the_entire_response_is_discarded() {
     f.integrate(P, "api-empty-response-fix");
     tick(&f.open(pass())).await;
     assert_eq!(f.phase(), "in_review");
+}
+
+#[tokio::test]
+async fn queued_independent_reviewer_survives_preference_change_and_reopen() {
+    use sakti_protocol::AgentSelection;
+    use sakti_runtime_contract::{RunPort, RunPurpose};
+
+    let f = Fixture::new();
+    f.sql(include_str!(
+        "../../../../sql/migrations/startup-agent-roles.sql"
+    ));
+    let selected = json!({"configuration":{"agent_id":"pi","model":"example/model",
+                          "options":{"thinking":"low"}},"profile_id":null});
+    f.db()
+        .execute(
+            "INSERT INTO agent_role_preferences VALUES('verify',?)",
+            [selected.to_string()],
+        )
+        .unwrap();
+    let snapshot = super::store::load(&f.db(), M).unwrap().unwrap();
+    let (_sender, stop) = watch::channel(false);
+    let pins = super::git::inspect(&f.root, &snapshot, &stop)
+        .await
+        .unwrap();
+    let mut db = f.db();
+    {
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        super::store::queue(&tx, &snapshot, Ok(pins)).unwrap();
+        tx.commit().unwrap();
+    }
+    let expected: AgentSelection = serde_json::from_value(selected).unwrap();
+    f.sql("DELETE FROM agent_role_preferences WHERE role='verify'");
+    drop(db);
+    let port: RunPort = Arc::new(move |req, output, _| {
+        assert_eq!(req.purpose, RunPurpose::Verify);
+        assert_eq!(req.selection, expected);
+        assert!(req.history.is_empty());
+        assert!(std::fs::read_dir(&req.cwd).unwrap().next().is_none());
+        assert!(
+            req.instructions
+                .contains("independent read-only Mission reviewer")
+        );
+        assert!(!req.instructions.contains("propose_repair_slices"));
+        Box::pin(async move {
+            output
+                .send(RunEvent::TextDelta(
+                    json!({"verdict":"passed","summary":"Evidence inspected"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            Ok(sakti_runtime_contract::RunCompletion {
+                provider_session_id: None,
+            })
+        })
+    });
+    let service = f.open(Ports::managed(f.root.clone(), port));
+    assert_eq!(f.get("SELECT state FROM verify_runs"), "interrupted");
+    service.resume(M, &id()).await.unwrap();
+    tick(&service).await;
+    assert_eq!(f.phase(), "in_review");
+    assert_eq!(
+        f.get(
+            "SELECT json_extract(b.selection_json,'$.configuration.agent_id')
+             FROM verify_reviewer_bindings b JOIN verify_runs r USING(run_id)
+             WHERE r.state='passed'"
+        ),
+        "pi"
+    );
+}
+
+#[tokio::test]
+async fn kei_pi_review_accepts_only_the_exact_attribution() {
+    let valid = cases()["pass"].to_string();
+    for (model, suffix, expected) in [
+        (
+            "kei/glm-5.3-flash",
+            "\n\n— Kei Inference · @KeiInferenceBot",
+            "in_review",
+        ),
+        (
+            "kei/glm-5.3-flash",
+            "\n\n— Kei Inference · @KeiInferenceBot\nextra",
+            "verify",
+        ),
+        (
+            "other/model",
+            "\n\n— Kei Inference · @KeiInferenceBot",
+            "verify",
+        ),
+    ] {
+        let f = Fixture::new();
+        f.sql(include_str!(
+            "../../../../sql/migrations/startup-agent-roles.sql"
+        ));
+        let selection = json!({"configuration":{"agent_id":"pi","model":model,"options":{}},
+                               "profile_id":null});
+        f.db()
+            .execute(
+                "INSERT INTO agent_role_preferences VALUES('verify',?)",
+                [selection.to_string()],
+            )
+            .unwrap();
+        let verdict = valid.clone();
+        let service = f.open(Ports::managed(
+            f.root.clone(),
+            Arc::new(move |_, tx, _| {
+                let verdict = verdict.clone();
+                Box::pin(async move {
+                    tx.send(RunEvent::TextDelta(verdict)).await.unwrap();
+                    tx.send(RunEvent::TextDelta(suffix.into())).await.unwrap();
+                    Ok(sakti_runtime_contract::RunCompletion {
+                        provider_session_id: None,
+                    })
+                })
+            }),
+        ));
+        tick(&service).await;
+        assert_eq!(f.phase(), expected, "reviewer {model}");
+        assert!(
+            f.get("SELECT partial_text FROM verify_runs")
+                .ends_with(suffix)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "opt-in real provider; uses the locally configured account and can incur charges"]
+async fn live_independent_verify() {
+    use std::{path::PathBuf, process::Command};
+
+    let agent = std::env::var("SAKTI_LIVE_VERIFY_AGENT")
+        .expect("set SAKTI_LIVE_VERIFY_AGENT to pi or mistral-vibe");
+    assert!(matches!(agent.as_str(), "pi" | "mistral-vibe"));
+    let model = std::env::var("SAKTI_LIVE_VERIFY_MODEL").expect("set the exact model");
+    assert!(!model.trim().is_empty());
+    let source = PathBuf::from(
+        std::env::var_os("SAKTI_LIVE_VERIFY_INSTALL")
+            .expect("point SAKTI_LIVE_VERIFY_INSTALL at that provider's managed harness directory"),
+    );
+    assert!(source.is_absolute());
+    let active: Value =
+        serde_json::from_slice(&fs::read(source.join("active.json")).unwrap()).unwrap();
+    let version = if agent == "pi" { "0.0.36" } else { "3.2.1" };
+    assert_eq!(active["version"], version);
+    let operation = active["op"].as_str().unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(operation).unwrap().to_string(),
+        operation
+    );
+
+    let f = Fixture::new();
+    let install = f.root.join("harnesses").join(&agent);
+    fs::create_dir_all(install.join("versions")).unwrap();
+    fs::copy(source.join("active.json"), install.join("active.json")).unwrap();
+    // Copy executables and package data only. Neither a provider home nor
+    // stored credentials belong in this fixture. Ambient approved credentials
+    // are consumed by the normal managed adapter and never printed here.
+    assert!(
+        Command::new("cp")
+            .args(["-a", "--"])
+            .arg(source.join("versions").join(operation))
+            .arg(install.join("versions"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    f.sql(include_str!(
+        "../../../../sql/migrations/startup-agent-roles.sql"
+    ));
+    let selection = json!({"configuration":{"agent_id":agent,"model":model,"options":{}},
+                           "profile_id":null});
+    f.db()
+        .execute(
+            "INSERT INTO agent_role_preferences VALUES('verify',?)",
+            [selection.to_string()],
+        )
+        .unwrap();
+    let runtime = crate::harnesses::open(&f.root).unwrap();
+    let service = f.open(Ports::managed(f.root.clone(), runtime.run_port()));
+    tick(&service).await;
+    let (state, dispatch, code, text): (String, Option<String>, Option<String>, String) = f
+        .db()
+        .query_row(
+            "SELECT state,dispatch,error_code,partial_text FROM verify_runs WHERE kind='review'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    let shape = if text.is_empty() {
+        "empty"
+    } else if text.trim_start().starts_with("```") {
+        "markdown-fenced"
+    } else if serde_json::from_str::<Value>(&text).is_err() {
+        "non-JSON"
+    } else if super::review::parse::<lifecycle_contract::ReviewVerdict>(&text).is_none() {
+        "unexpected JSON shape"
+    } else {
+        "structured verdict"
+    };
+    assert!(
+        matches!(state.as_str(), "passed" | "findings"),
+        "review failed: state={state}, typed blocker={code:?}, response={shape}"
+    );
+    assert_eq!(dispatch.as_deref(), Some("dispatched"));
+    let saved = f.get("SELECT selection_json FROM verify_reviewer_bindings");
+    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), selection);
+    runtime.shutdown().await.unwrap();
+    eprintln!("Verify pin={version} verdict={state}; inspect provider runtime version separately");
 }

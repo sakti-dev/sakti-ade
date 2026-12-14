@@ -67,7 +67,25 @@ impl Harnesses {
                 )
                 .await;
                 match result {
-                    Ok(v) => {
+                    Ok(mut v) => {
+                        if r.key() == "pi" {
+                            // Imported models are selectable candidates, not
+                            // proof of authentication. Re-check against the
+                            // exact guarded subprocess before session/prompt.
+                            for model in super::pi_configured::inventory() {
+                                if v.descriptor.models.len() >= 128 {
+                                    break;
+                                }
+                                if !v
+                                    .descriptor
+                                    .models
+                                    .iter()
+                                    .any(|m| m.model_id == model.model_id)
+                                {
+                                    v.descriptor.models.push(model);
+                                }
+                            }
+                        }
                         h.record(r, &path, v.descriptor.clone())?;
                         return Ok(AgentProbe {
                             agent_id: r.key().into(),

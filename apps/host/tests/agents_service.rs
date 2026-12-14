@@ -94,6 +94,7 @@ impl Host {
         let (key, display, availability) = match name {
             "vibe-acp" => (VIBE, "Mistral Vibe", "available"),
             "codex" => ("codex", "Codex", "unsupported"),
+            "antigravity" => ("antigravity", "Antigravity", "available"),
             _ => return,
         };
         let m = fs::metadata(&path).unwrap();
@@ -422,4 +423,139 @@ async fn rejects_malformed_budget_overflow_and_exhaustion_atomically() {
         server.check("POST", PICKS, Some(&pick), 503).await,
         json!({"code":"store_unavailable"})
     );
+}
+
+#[tokio::test]
+async fn role_settings_distinguish_omission_clear_and_replay() {
+    let host = Host::new();
+    host.executable("vibe-acp");
+    host.db()
+        .execute_batch(include_str!("../sql/migrations/startup-agent-roles.sql"))
+        .unwrap();
+    let server = Server::start(host.service()).await;
+    let profile = server
+        .check("POST", PROFILES, Some(&fixture(CREATE)), 201)
+        .await;
+    let selected = json!({"configuration":profile["selection"],"profile_id":profile["profile_id"]});
+    let mut update = fixture(UPDATE);
+    update["request_id"] = json!(id());
+    update["expected_revision"] = json!(0);
+    update["plan_selection"] = selected.clone();
+    update["verify_selection"] = fixture(PICK)["selection"].clone();
+    let saved = server.check("PUT", PREFS, Some(&update), 200).await;
+    assert_eq!(saved["plan_selection"], selected);
+    assert_eq!(saved["verify_selection"], update["verify_selection"]);
+    assert_eq!(saved["default_selection"], update["default_selection"]);
+    assert_eq!(saved["agents"][0]["explicit_selections"], 0);
+
+    let observation = server
+        .check("GET", "/v1/agent-role-capabilities", None, 200)
+        .await;
+    let observed = observation["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["agent_id"] == VIBE)
+        .unwrap();
+    assert_eq!(observed["verify"], "authentication_unverified");
+
+    let probe = host.0.join("harnesses/mistral-vibe/probe.json");
+    let mut recorded: Value = serde_json::from_slice(&fs::read(&probe).unwrap()).unwrap();
+    recorded["descriptor"]["availability"] = json!("unavailable");
+    fs::write(&probe, recorded.to_string()).unwrap();
+    let observation = server
+        .check("GET", "/v1/agent-role-capabilities", None, 200)
+        .await;
+    assert_eq!(
+        observation["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["agent_id"] == VIBE)
+            .unwrap()["verify"],
+        "authentication_required"
+    );
+    fs::remove_file(&probe).unwrap();
+    let observation = server
+        .check("GET", "/v1/agent-role-capabilities", None, 200)
+        .await;
+    assert_eq!(
+        observation["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["agent_id"] == VIBE)
+            .unwrap()["verify"],
+        "runtime_unavailable"
+    );
+
+    let mut old_client = fixture(UPDATE);
+    old_client["request_id"] = json!(id());
+    old_client["expected_revision"] = saved["revision"].clone();
+    let preserved = server.check("PUT", PREFS, Some(&old_client), 200).await;
+    assert_eq!(preserved["plan_selection"], saved["plan_selection"]);
+    assert_eq!(preserved["verify_selection"], saved["verify_selection"]);
+    let mut clear = old_client.clone();
+    clear["plan_selection"] = Value::Null;
+    assert_eq!(
+        server.check("PUT", PREFS, Some(&clear), 409).await["code"],
+        "request_id_conflict"
+    );
+    clear["request_id"] = json!(id());
+    clear["expected_revision"] = preserved["revision"].clone();
+    let cleared = server.check("PUT", PREFS, Some(&clear), 200).await;
+    assert!(cleared["plan_selection"].is_null());
+    assert_eq!(cleared["verify_selection"], saved["verify_selection"]);
+    assert_eq!(server.check("PUT", PREFS, Some(&clear), 200).await, cleared);
+
+    let mut mismatched = old_client;
+    mismatched["request_id"] = json!(id());
+    mismatched["expected_revision"] = cleared["revision"].clone();
+    mismatched["plan_selection"] = selected;
+    mismatched["plan_selection"]["profile_id"] = json!(id());
+    assert_eq!(
+        server.check("PUT", PREFS, Some(&mismatched), 422).await["code"],
+        "profile_mismatch"
+    );
+    drop(server);
+    let reopened = Server::start(host.service()).await;
+    assert_eq!(reopened.check("GET", PREFS, None, 200).await, cleared);
+}
+
+#[tokio::test]
+async fn available_probe_cannot_grant_plan_or_verify_policy() {
+    let host = Host::new();
+    host.db()
+        .execute_batch(include_str!("../sql/migrations/startup-agent-roles.sql"))
+        .unwrap();
+    let server = Server::start(host.service()).await;
+    for agent in ["codex", "antigravity"] {
+        host.executable(agent);
+        let probe = host.0.join("harnesses").join(agent).join("probe.json");
+        let mut recorded: Value = serde_json::from_slice(&fs::read(&probe).unwrap()).unwrap();
+        recorded["descriptor"]["availability"] = json!("available");
+        fs::write(&probe, recorded.to_string()).unwrap();
+        let roles = server
+            .check("GET", "/v1/agent-role-capabilities", None, 200)
+            .await;
+        let row = roles["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["agent_id"] == agent)
+            .unwrap();
+        let before = server.check("GET", PREFS, None, 200).await;
+        for role in ["plan", "verify"] {
+            assert_eq!(row[role], "policy_unsupported");
+            let mut update = json!({"request_id":id(),"expected_revision":before["revision"],
+                                    "default_selection":null,"pinned_agent_ids":[]});
+            update[format!("{role}_selection")] = json!({"profile_id":null,
+                "configuration":{"agent_id":agent,"model":null,"options":{}}});
+            assert_eq!(
+                server.check("PUT", PREFS, Some(&update), 422).await["code"],
+                "unsupported_configuration"
+            );
+            assert_eq!(server.check("GET", PREFS, None, 200).await, before);
+        }
+    }
 }

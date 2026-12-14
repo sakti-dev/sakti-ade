@@ -200,6 +200,99 @@ async fn explicit_probe_discovers_real_session_and_no_catalog_side_effect() {
     host.h.shutdown().await.unwrap();
 }
 #[tokio::test]
+async fn role_ports_reject_unproven_tools_private_cwd_drift_and_stale_probe() {
+    let host = Host::new();
+    host.fake("config");
+    host.h.preflight_default().await.unwrap();
+    // Receipt-valid synthetic Worker packages plus the controlled ACP peer
+    // still cannot start either role. The descriptor/version is not policy.
+    let mut calls = Vec::new();
+    for agent in ["codex", "antigravity"] {
+        harnesses::worker_rpc::fixture::install_with_peer(
+            &host.root,
+            agent,
+            include_bytes!("../src/harnesses/testing/peer.py"),
+        );
+        let base = host.root.join("harnesses").join(agent);
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(base.join("active.json")).unwrap()).unwrap();
+        let executable = base
+            .join("versions")
+            .join(receipt["op"].as_str().unwrap())
+            .join(receipt["relative"].as_str().unwrap())
+            .canonicalize()
+            .unwrap();
+        calls.push(executable.parent().unwrap().join("calls"));
+    }
+    let prompted = || {
+        fs::read_to_string(host.peer.join("calls"))
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "session/prompt")
+            .count()
+    };
+    for purpose in [RunPurpose::Plan, RunPurpose::Verify] {
+        let mut run = host.request();
+        run.purpose = purpose;
+        run.history.clear();
+        run.cwd = if purpose == RunPurpose::Verify {
+            host.root.join(format!("verify-{}", run.attempt_id))
+        } else {
+            host.root.join("plan-cwd")
+        };
+        fs::create_dir(&run.cwd).unwrap();
+        fs::set_permissions(&run.cwd, fs::Permissions::from_mode(0o700)).unwrap();
+        run.selection.configuration.model = Some("b".into());
+        run.selection.configuration.options = [("reasoning_effort".into(), "high".into())]
+            .into_iter()
+            .collect();
+        let before = prompted();
+        for agent in ["codex", "antigravity"] {
+            let mut unsupported = run.clone();
+            unsupported.selection.configuration.agent_id = agent.into();
+            let failure = host.invoke(unsupported).await.1.unwrap_err();
+            assert_eq!(
+                (failure.code, failure.dispatch),
+                (E::PolicyUnsupported, D::NotDispatched)
+            );
+        }
+        assert!(calls.iter().all(|file| !file.exists()));
+        let foreign = run.cwd.join("untrusted");
+        fs::write(&foreign, "never include this file").unwrap();
+        let failure = host.invoke(run.clone()).await.1.unwrap_err();
+        assert_eq!(
+            (failure.code, failure.dispatch),
+            (E::PolicyUnsupported, D::NotDispatched)
+        );
+        fs::remove_file(&foreign).unwrap();
+        let mut unavailable = run.clone();
+        unavailable.selection.configuration.model = Some("not-in-catalog".into());
+        let failure = host.invoke(unavailable).await.1.unwrap_err();
+        assert_eq!(
+            (failure.code, failure.dispatch),
+            (E::UnsupportedConfiguration, D::NotDispatched)
+        );
+        assert_eq!(prompted(), before);
+        let (text, result) = host.invoke(run.clone()).await;
+        assert_eq!(text, "hello");
+        result.unwrap();
+        assert_eq!(prompted(), before + 1);
+        if purpose == RunPurpose::Verify {
+            // Replace the executable without reprobe; no alternate candidate.
+            fs::remove_file(host.peer.join("vibe-acp")).unwrap();
+            host.fake("normal");
+            let failure = host.invoke(run).await.1.unwrap_err();
+            assert_eq!(
+                (failure.code, failure.dispatch),
+                (E::Unavailable, D::NotDispatched)
+            );
+            assert_eq!(prompted(), before + 1);
+        }
+    }
+    host.h.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn exact_configuration_context_frames_and_conservative_dispatch() {
     let host = Host::new();
     host.fake("config");

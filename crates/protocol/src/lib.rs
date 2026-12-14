@@ -46,9 +46,10 @@ pub use project::{
 
 mod agent;
 pub use agent::{
-    AGENT_PREFERENCES_PATH, AGENT_PROFILES_PATH, AGENTS_PATH, AgentAvailability, AgentCatalog,
-    AgentConfiguration, AgentDescriptor, AgentModel, AgentOption, AgentPreference,
-    AgentPreferences, AgentProfile, AgentProfiles, AgentSelection, CreateAgentProfile,
+    AGENT_PREFERENCES_PATH, AGENT_PROFILES_PATH, AGENT_ROLE_CAPABILITIES_PATH, AGENTS_PATH,
+    AgentAvailability, AgentCatalog, AgentConfiguration, AgentDescriptor, AgentModel, AgentOption,
+    AgentPreference, AgentPreferences, AgentProfile, AgentProfiles, AgentRoleCapabilities,
+    AgentRoleCapability, AgentRoleReadiness, AgentSelection, CreateAgentProfile,
     RecordAgentSelection, UpdateAgentPreferences,
 };
 

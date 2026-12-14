@@ -133,7 +133,7 @@ assert_json '. == {"code":"request_id_conflict"}'
 post 409 "$two" 'Overlap'
 assert_json '. == {"code":"turn_in_progress"}'
 poll_turn '.turns[0] | .status == "running" and .assistant_text == "Stored "'
-: >"$data/plan-cwd/continue-first"
+: >"$data/continue-first"
 poll_turn '.turns[0] | .status == "completed" and .assistant_text == "Stored Cedar."'
 
 post 202 "$two" 'Crash this child'
@@ -157,7 +157,7 @@ if grep -q host_started "$scratch/competing.ndjson"; then fail "Competing Host a
 
 post 202 "$four" 'Graceful interruption'
 poll_turn '.turns[3] | .status == "running" and .assistant_text == "graceful partial"'
-child=$(cat "$data/plan-cwd/active.pid")
+child=$(cat "$data/active.pid")
 stop_host TERM
 if kill -0 "$child" 2>/dev/null; then fail "ACP child survived graceful shutdown"; fi
 start_host
@@ -351,7 +351,7 @@ scoped 409 "$legacy" 'Legacy greeting' "$api_scope"
 assert_json '. == {"code":"request_id_conflict"}'
 
 tries=200
-while [ ! -f "$data/plan-cwd/selection-ready" ]; do
+while [ ! -f "$data/selection-ready" ]; do
     [ "$tries" -gt 0 ] || fail 'Scoped path-selection pass did not reach rendezvous'
     tries=$((tries - 1))
     sleep .1
@@ -377,7 +377,7 @@ fixture_git -C "$api" commit -qm 'New HEAD after path selection'
 api_v2=$(fixture_git -C "$api" rev-parse HEAD)
 printf '%s\n' 'DIRTY-WORKTREE' >"$api/src/route impl.rs"
 prior_api_status=$(fixture_git -C "$api" status --porcelain)
-: >"$data/plan-cwd/continue-selection"
+: >"$data/continue-selection"
 poll_turn '.turns[-1].status == "completed"'
 wide_answer="WIDE-ANSWER api:src/route impl.rs@$api_v1; desktop:ui/render view.ts@$desktop_commit"
 expect_body --arg answer "$wide_answer" --argjson scope "$scope_v1" '
@@ -390,13 +390,13 @@ cat >"$scratch/gated-acp" <<'GATE'
 #!/bin/sh
 set -eu
 original="$(dirname "$0")/original-acp"
-[ -f hold-answer ] || exec "$original"
+[ -f "$SAKTI_HOST_DATA_DIR/hold-answer" ] || exec "$original"
 "$original" | while IFS= read -r frame; do
     printf '%s\n' "$frame"
     case "$frame" in
         *NARROW-ANSWER*)
             remaining=150
-            while [ -f hold-answer ] && [ "$remaining" -gt 0 ]; do
+            while [ -f "$SAKTI_HOST_DATA_DIR/hold-answer" ] && [ "$remaining" -gt 0 ]; do
                 remaining=$((remaining - 1)); sleep .1
             done ;;
     esac
@@ -413,7 +413,7 @@ expect_body --arg answer "$wide_answer" --argjson scope "$scope_v1" '
 expect_body --arg link "$wide_link" '.exploration_id == $link'
 check_detail
 crash=16ecbd21-4b83-41a1-81ac-000000000008
-: >"$data/plan-cwd/hold-answer"
+: >"$data/hold-answer"
 scoped 202 "$crash" "$narrow_text" "$api_scope"
 crash_link=$(jq -er .exploration_id "$body")
 poll_turn '.turns[-1] | .status == "running" and (.assistant_text | startswith("NARROW-ANSWER"))'
@@ -421,7 +421,7 @@ scoped 200 "$crash" "$narrow_text" "$api_scope"
 check_detail
 partial=$(jq -er .findings_text "$body")
 stop_host KILL
-rm "$data/plan-cwd/hold-answer"
+rm "$data/hold-answer"
 start_host
 scoped 200 "$crash" "$narrow_text" "$api_scope"
 expect_body --arg link "$crash_link" --arg text "$partial" --arg pin "$api_v2" '
