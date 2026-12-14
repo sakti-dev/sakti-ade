@@ -268,13 +268,14 @@ async fn exchange(
 #[tokio::test]
 async fn managed_candidates_do_not_enroll_or_replay() {
     let enrolled = native_registrations();
-    assert_eq!(enrolled.len(), 2);
+    assert_eq!(enrolled.len(), 3);
     assert_eq!(
         enrolled
             .iter()
             .map(|row| (row.agent, row.mode))
             .collect::<Vec<_>>(),
         [
+            ("codex", PermissionMode::FullAccess),
             ("mistral-vibe", PermissionMode::FullAccess),
             ("pi", PermissionMode::FullAccess)
         ]

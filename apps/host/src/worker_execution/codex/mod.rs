@@ -1,9 +1,9 @@
-//! Only the signed-off managed npm tree may supply the native app-server.
-//! Never fall back to an ACP alias, a PATH lookup, or a system CLI.
+//! Codex Workers speak app-server directly. Workers using a configured login
+//! prefer the installed CLI and can use the verified managed runtime.
 use crate::{
     harnesses::{
         Harnesses,
-        worker_rpc::{self as rpc, NativeSpec, Rpc, Spec, manifest, token},
+        worker_rpc::{self as rpc, CodexLogin, NativeSpec, Rpc, Spec, manifest, token},
     },
     worker_execution::{
         WorkerPort, WorkerRun,
@@ -66,6 +66,33 @@ pub(crate) fn native_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
 
 pub(crate) fn native_verified(harnesses: &Harnesses, run: &WorkerRun) -> Option<Verified> {
     rpc::native_verified(harnesses, run, &SPEC)
+}
+
+const LOGIN: NativeSpec = NativeSpec {
+    base: &SPEC,
+    configure: |cmd, home, _, store| {
+        let private = home.join(".codex");
+        CodexLogin::configured()?.install(&private.join("auth.json"))?;
+        cmd.arg("app-server")
+            .args([
+                "-c",
+                "cli_auth_credentials_store=\"file\"",
+                "-c",
+                "features.goals=false",
+            ])
+            .env("CODEX_HOME", &private);
+        std::os::unix::fs::symlink(store, private.join("sessions"))
+            .map_err(|_| E::PolicyUnsupported)
+    },
+    exchange: |wire, run, prompt, store| Box::pin(turn(wire, run, prompt, Some(store))),
+};
+
+pub(crate) fn login_verified(harnesses: &Harnesses, run: &WorkerRun) -> Option<Verified> {
+    rpc::codex_login_verified(harnesses, run, &SPEC)
+}
+
+pub(crate) fn login_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
+    rpc::codex_login_port(harnesses, &LOGIN, store)
 }
 
 pub(crate) fn capabilities(harnesses: &Harnesses) -> ProviderCapability {
@@ -132,6 +159,14 @@ async fn call(wire: &mut Rpc<'_>, number: u64, method: &str, params: Value) -> R
     loop {
         let frame = wire.next().await?;
         if frame.get("id").is_some() {
+            #[cfg(test)]
+            if reply(&frame, number).is_err() {
+                tracing::info!(
+                    event = "conformance_provider_rpc",
+                    stage = "codex_setup_reply",
+                    method
+                );
+            }
             let result = reply(&frame, number)?;
             if started.is_some_and(|tid: String| result["thread"]["id"] != tid) {
                 return Err(E::Protocol);
@@ -140,7 +175,14 @@ async fn call(wire: &mut Rpc<'_>, number: u64, method: &str, params: Value) -> R
         }
         match frame["method"].as_str() {
             Some("account/rateLimits/updated") => {}
+            Some("account/updated" | "remoteControl/status/changed")
+                if method == "account/read" => {}
+            Some("skills/changed") if method == "account/read" && frame["params"] == json!({}) => {}
             Some("account/updated" | "configWarning") if !wire.is_native() => {}
+            Some("deprecationNotice") if method == "thread/resume" => {}
+            Some("mcpServer/startupStatus/updated" | "thread/status/changed")
+                if method == "thread/resume"
+                    && frame["params"]["threadId"] == params["threadId"] => {}
             Some("thread/started")
                 if matches!(method, "thread/start" | "thread/resume") && started.is_none() =>
             {
@@ -149,7 +191,16 @@ async fn call(wire: &mut Rpc<'_>, number: u64, method: &str, params: Value) -> R
                 }
                 started = Some(id(&frame["params"]["thread"]["id"])?.to_owned());
             }
-            _ => return Err(E::Protocol),
+            _ => {
+                #[cfg(test)]
+                tracing::info!(
+                    event = "conformance_provider_rpc",
+                    stage = "codex_setup",
+                    method,
+                    update = frame["method"].as_str().unwrap_or("unknown")
+                );
+                return Err(E::Protocol);
+            }
         }
     }
 }
@@ -185,12 +236,22 @@ async fn turn(
     wire.send(&json!({"method":"initialized","params":{}}))
         .await?;
     let account = call(wire, 2, "account/read", json!({"refreshToken":false})).await?;
-    if account["account"]["type"] != "apiKey"
-        || account["requiresOpenaiAuth"] != true
-        || (store.is_some() && !account["workspaceRouting"].is_null())
-    {
-        return Err(E::AuthRequired);
-    }
+    let login = if account["account"]["type"] == "chatgpt" && store.is_some() {
+        let login = CodexLogin::read(&wire.home.join(".codex/auth.json"))?;
+        if !login.account_matches(&account) {
+            return Err(E::AuthRequired);
+        }
+        wire.confirm_codex_runtime(run, &init["userAgent"]).await?;
+        Some(login)
+    } else {
+        if account["account"]["type"] != "apiKey"
+            || account["requiresOpenaiAuth"] != true
+            || (store.is_some() && !account["workspaceRouting"].is_null())
+        {
+            return Err(E::AuthRequired);
+        }
+        None
+    };
     // A thread/start echo alone is not proof that the selected model is offered.
     let catalog = call(
         wire,
@@ -265,15 +326,21 @@ async fn turn(
     }
     if let Some(dir) = store {
         let thread = &opened["thread"];
+        let awaiting_rollout = login.is_some()
+            && restore.is_none()
+            && evidence::missing(run, dir, tid)
+            && std::fs::read_link(wire.home.join(".codex/sessions")).is_ok_and(|path| path == dir);
         if !resume::idle(thread, run, restore.as_deref().unwrap_or(tid))
             || thread["ephemeral"] != false
             || thread["modelProvider"] != "openai"
-            || !evidence::codex_path(run, dir, wire.home, tid, &thread["path"])
+            || !(awaiting_rollout
+                || evidence::codex_path(run, dir, wire.home, tid, &thread["path"]))
             || (restore.is_some() && !thread["turns"].as_array().is_some_and(|v| !v.is_empty()))
         {
             return Err(E::PolicyUnsupported);
         }
-        let policy = evidence::policy(run, selected, opened["reasoningEffort"].as_str());
+        let policy = evidence::policy(run, selected, opened["reasoningEffort"].as_str())
+            .map(|policy| login.as_ref().map_or(policy, |auth| auth.bind(policy)));
         prompt = wire.prompt(run, dir, tid, policy, prompt).await?;
     }
     wire.dispatch(&json!({"id":4,"method":"turn/start","params":{
@@ -285,6 +352,9 @@ async fn turn(
             && (store.is_none() || resume::idle(&frame["params"]["thread"], run, tid)),
         Some("thread/status/changed") => frame["params"]["threadId"] == tid
             && (store.is_none() || frame["params"]["status"]["type"] == "idle"),
+        Some("mcpServer/startupStatus/updated") => frame["params"]["threadId"] == tid,
+        Some("thread/tokenUsage/updated" | "thread/goal/cleared") if restore.is_some() =>
+            frame["params"]["threadId"] == tid,
         Some("account/rateLimits/updated") => true,
         _ => false,
     }).await?;
@@ -294,6 +364,13 @@ async fn turn(
     let turn_id = loop {
         let frame = wire.next().await?;
         if frame.get("id").is_some() {
+            #[cfg(test)]
+            if reply(&frame, 4).is_err() {
+                tracing::info!(
+                    event = "conformance_provider_rpc",
+                    stage = "codex_turn_reply"
+                );
+            }
             let result = reply(&frame, 4)?;
             let key = id(&result["turn"]["id"])?;
             if result["turn"]["status"] != "inProgress"
@@ -309,7 +386,18 @@ async fn turn(
                 announced = Some(id(&frame["params"]["turn"]["id"])?.to_owned());
             }
             Some("thread/status/changed") if frame["params"]["threadId"] == tid => {}
-            _ => return Err(E::Protocol),
+            Some("mcpServer/startupStatus/updated") if frame["params"]["threadId"] == tid => {}
+            Some("thread/tokenUsage/updated" | "thread/goal/cleared")
+                if restore.is_some() && frame["params"]["threadId"] == tid => {}
+            _ => {
+                #[cfg(test)]
+                tracing::info!(
+                    event = "conformance_provider_rpc",
+                    stage = "codex_turn_start",
+                    method = frame["method"].as_str().unwrap_or("unknown")
+                );
+                return Err(E::Protocol);
+            }
         }
     };
     wire.cancel =
@@ -325,7 +413,19 @@ async fn turn(
         if matches!(method, "account/rateLimits/updated" | "configWarning") {
             continue;
         }
+        if restore.is_some()
+            && p["threadId"] == tid
+            && matches!(method, "thread/tokenUsage/updated" | "thread/goal/cleared")
+        {
+            continue;
+        }
         if p["threadId"] != tid || p.get("turnId").is_some_and(|v| v != &json!(turn_id)) {
+            #[cfg(test)]
+            tracing::info!(
+                event = "conformance_provider_rpc",
+                stage = "codex_turn_mismatch",
+                method
+            );
             return Err(E::Protocol);
         }
         match method {
@@ -343,7 +443,10 @@ async fn turn(
                 id(&p["itemId"])?;
                 wire.visible(&p["delta"])?;
             }
-            "thread/status/changed" | "thread/tokenUsage/updated" | "thread/name/updated" => {}
+            "thread/status/changed"
+            | "thread/tokenUsage/updated"
+            | "thread/name/updated"
+            | "mcpServer/startupStatus/updated" => {}
             "item/started"
             | "item/completed"
             | "item/reasoning/textDelta"
@@ -354,7 +457,15 @@ async fn turn(
             | "turn/diff/updated"
             | "turn/plan/updated"
                 if p["turnId"] == turn_id => {}
-            _ => return Err(E::Protocol),
+            _ => {
+                #[cfg(test)]
+                tracing::info!(
+                    event = "conformance_provider_rpc",
+                    stage = "codex_turn_notification",
+                    method
+                );
+                return Err(E::Protocol);
+            }
         }
     }
 }

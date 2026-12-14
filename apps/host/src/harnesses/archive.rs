@@ -121,7 +121,7 @@ pub(super) fn extract(bytes: &[u8], format: &str, base: &Path) -> Result<(), E> 
     Ok(())
 }
 
-pub(super) fn validate_package(bytes: &[u8]) -> Result<(), E> {
+pub(super) fn validate_package(bytes: &[u8], entry_limit: u64) -> Result<(), E> {
     let gzip = flate2::read::GzDecoder::new(bytes);
     let mut a = tar::Archive::new(gzip.take(EXPANDED + 8 * 1024 * 1024));
     let mut sum = 0u64;
@@ -141,7 +141,7 @@ pub(super) fn validate_package(bytes: &[u8]) -> Result<(), E> {
             return Err(E::UnsafeArchive);
         }
         sum = sum.checked_add(entry.size()).ok_or(E::UnsafeArchive)?;
-        if entry.size() > LIMIT || sum > EXPANDED {
+        if entry.size() > entry_limit || sum > EXPANDED {
             return Err(E::UnsafeArchive);
         }
         let copied = io::copy(&mut entry, &mut io::sink()).map_err(|_| E::ExtractionFailed)?;

@@ -104,7 +104,7 @@ class Host:
         self.case, self.process, self.log = case, process, log
         self.port = None
         self.events = []
-        self.vibe_stages = []
+        self.provider_stages = []
         self.cursor = 0
 
     def poll(self):
@@ -125,8 +125,8 @@ class Host:
                 self.port = int(match[1])
             if event == "worker_containment_enabled":
                 require(fields["backend"] == "systemd", "systemd_unavailable")
-            if event == "conformance_vibe_rpc":
-                self.vibe_stages.append({key: fields[key] for key in ("stage", "method", "update", "key")
+            if event == "conformance_provider_rpc":
+                self.provider_stages.append({key: fields[key] for key in ("stage", "method", "update", "key")
                                          if key in fields})
             self.events.append(event)
         return self.events
@@ -155,8 +155,8 @@ class Host:
     def credential(self):
         case = self.case
         if case.profile:
-            if case.agent == "mistral-vibe":
-                return  # The pinned ACP child checks the keyring account before each dispatch.
+            if case.agent in ("mistral-vibe", "codex"):
+                return  # The pinned provider process checks the account before dispatch.
             models = self.request("worker-runtime-capabilities/pi/models")
             require(any(item["model_id"] == case.config["model"] for item in models),
                     "configured_pi_model_unavailable")
@@ -193,9 +193,10 @@ class Host:
 
     def inventory(self):
         case = self.case
-        active = self.request(f"agents/{case.agent}/installation")
-        require(active["active_version"] == case.acp and active["state"] == "installed",
-                "managed_pin_changed")
+        if not (case.agent == "codex" and case.profile):
+            active = self.request(f"agents/{case.agent}/installation")
+            require(active["active_version"] == case.acp and active["state"] == "installed",
+                    "managed_pin_changed")
         rows = self.request("worker-runtime-capabilities")["providers"]
         [entry] = [s for s in rows if s["agent_id"] == case.agent]
         require(entry["ready"] and not entry["blocker"], "pinned_native_runtime_unavailable")
@@ -221,22 +222,25 @@ class Host:
 
 
 @contextmanager
-def running(case, phase, marker=None, profile_override=None):
+def running(case, phase, marker=None, profile_override=None, path_prefix=None):
     home = case.data.parent / "home"
     home.mkdir(exist_ok=True)
     env = {name: os.environ[name] for name in ("PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "LANG")
            if name in os.environ}
     env.update(HOME=str(home), SAKTI_HOST_ADDR="127.0.0.1:0", SAKTI_HOST_DATA_DIR=str(case.data),
                SAKTI_NATIVE_CHILD="live-v1")
+    if path_prefix:
+        env["PATH"] = str(path_prefix) + os.pathsep + env["PATH"]
     if case.profile:
-        variable = "VIBE_HOME" if case.agent == "mistral-vibe" else "PI_CODING_AGENT_DIR"
+        variable = {"mistral-vibe": "VIBE_HOME", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}[case.agent]
         env[variable] = str(profile_override or case.profile)
         if case.agent == "mistral-vibe":
             env.update({key: os.environ[key] for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
                         if key in os.environ})
     control = dict(nonce=case.nonce, phase=phase, cut=case.cut, agent=case.agent, mode=case.mode,
                    attempt=case.aid, marker=marker,
-                   vibe_keyring=bool(case.profile and case.agent == "mistral-vibe"))
+                   vibe_keyring=bool(case.profile and case.agent == "mistral-vibe"),
+                   codex_login=bool(case.profile and case.agent == "codex"))
     args = [os.environ["SAKTI_NATIVE_TEST_HOST"], "--exact", ENTRY, "--ignored",
             "--nocapture", "--test-threads=1"]
     with tempfile.TemporaryFile(dir=home) as log:

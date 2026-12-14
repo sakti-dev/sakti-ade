@@ -42,6 +42,7 @@ pub(crate) struct Verified {
     pub install: [u8; 32],
     pub policy: [u8; 32],
     pub requires_principal: bool,
+    pub first_session_pending: bool,
     pub session: fn(&WorkerRun, &Path, &str) -> bool,
     pub missing: fn(&WorkerRun, &Path, &str) -> bool,
 }
@@ -398,7 +399,7 @@ impl Gate {
         } else {
             false
         };
-        if missing && trusted.requires_principal {
+        if missing && trusted.first_session_pending {
             return Err(POLICY);
         }
         #[cfg(test)]
@@ -477,11 +478,10 @@ impl Gate {
         // Do not reinterpret replaced, ambiguous or newly missing content as
         // the absence verified at prepare. Replacement creates a different ID.
         if let Some(id) = &turn.ready {
-            // Vibe opens an in-memory session and writes the first checkpoint
-            // during dispatch. A clean boundary still requires the durable
-            // session after the process has been reaped.
+            // Some providers persist a new session during its first turn.
+            // A clean boundary still requires the durable session after reap.
             if absent(run, &turn.dir, id, trusted)?
-                && (reaped || !trusted.requires_principal || job.binding.is_some())
+                && (reaped || !trusted.first_session_pending || job.binding.is_some())
             {
                 return Err(POLICY);
             }
@@ -597,7 +597,7 @@ impl Service {
                     || old.is_some_and(|previous| (id == previous) == turn.replacing)
                     || turn.missing != turn.replacing
                     || (absent(run, &turn.dir, &id, trusted)?
-                        && (!trusted.requires_principal || job.binding.is_some()))
+                        && (!trusted.first_session_pending || job.binding.is_some()))
                 {
                     return Err(POLICY);
                 }

@@ -57,6 +57,9 @@ fn candidates() -> [Registration; 6] {
 pub(super) fn native_registrations() -> Vec<Registration> {
     #[cfg(test)]
     if let Some(case) = crate::worker_execution::conformance::LIVE.get() {
+        if case.agent == "codex" && case.codex_login && case.mode == PermissionMode::FullAccess {
+            return vec![codex_login()];
+        }
         if case.agent == "mistral-vibe"
             && case.vibe_keyring
             && case.mode == PermissionMode::FullAccess
@@ -71,6 +74,7 @@ pub(super) fn native_registrations() -> Vec<Registration> {
     candidates()
         .into_iter()
         .filter_map(|entry| match (entry.agent, entry.mode) {
+            ("codex", PermissionMode::FullAccess) => Some(codex_login()),
             ("mistral-vibe", PermissionMode::FullAccess) => Some(vibe_keyring()),
             ("pi", PermissionMode::FullAccess) => Some(Registration {
                 verified: pi::configured_native_verified,
@@ -79,6 +83,15 @@ pub(super) fn native_registrations() -> Vec<Registration> {
             _ => None,
         })
         .collect()
+}
+
+fn codex_login() -> Registration {
+    Registration {
+        agent: "codex",
+        mode: PermissionMode::FullAccess,
+        verified: codex::login_verified,
+        port: codex::login_port,
+    }
 }
 
 fn vibe_keyring() -> Registration {

@@ -50,6 +50,19 @@ The Vibe profile case checks both interruption cuts and rejects an
 incompatible login configuration, a simulated different saved account binding,
 and a replaced worktree. The test leaves the real keyring login in place.
 
+For Codex, a file-backed ChatGPT login can be used in the Full Access case.
+Pass the Codex home that contains the existing `auth.json` and choose a model
+and reasoning level offered to that account. The fixture checks both
+interruption cuts, a missing login, a simulated changed account binding, and
+a replaced worktree.
+
+```bash
+nix develop .#cargo -c env SAKTI_NATIVE_LIVE=1 \
+  SAKTI_NATIVE_CONFIGURED_CODEX_DIR="${CODEX_HOME:-$HOME/.codex}" \
+  SAKTI_NATIVE_CODEX_MODEL="${CODEX_MODEL:?}" SAKTI_NATIVE_CODEX_LEVEL=low \
+  bash apps/host/tests/native_resume_conformance_fixtures/live.sh
+```
+
 For a configured Pi model, run the Full Access case against a dedicated Pi
 profile with a declarative model and its credential available to Host. The
 fixture reads that profile in place and checks credential and worktree

@@ -30,7 +30,7 @@ pub(crate) use http::router;
     unused_imports,
     reason = "Standalone harness tests omit Pi Worker production wiring"
 )]
-pub(crate) use process::{Tree as ProcessTree, recover_owned_scopes, worker_scope_proven_empty};
+pub(crate) use process::{Tree as ProcessTree, worker_scope_proven_empty};
 pub(crate) use providers::pi::worker_pi_runtime;
 use sakti_protocol::AgentCatalog;
 use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunPort};
@@ -39,6 +39,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
+
+pub(crate) fn recover_owned_scopes(root: &Path) -> std::io::Result<()> {
+    process::recover_owned_scopes(root)?;
+    providers::codex::clean_login_homes(root)
+}
 
 #[derive(Clone)]
 pub(crate) struct Harnesses(Arc<Inner>);

@@ -425,9 +425,21 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
             return Err(E::InvalidManifest);
         }
         disk::write(&f, &bytes).map_err(|_| E::StoreUnavailable)?;
-        disk::json(&dir.join("package.json"),&serde_json::json!({"name":"sakti-managed","version":"0.0.0","private":true,"dependencies":{(name):version}})).map_err(|_|E::StoreUnavailable)?;
+        let mut package = serde_json::json!({
+            "name": "sakti-managed", "version": "0.0.0", "private": true,
+            "dependencies": {(name):version}
+        });
+        let lock_name = if r.key() == "codex" {
+            // The ACP package allows later patch releases, but the Worker
+            // verifies the native app-server protocol for this exact release.
+            package["overrides"] = serde_json::json!({"@openai/codex":"0.176.0"});
+            format!("{version}-codex-0.176.0.lock.json")
+        } else {
+            format!("{version}.lock.json")
+        };
+        disk::json(&dir.join("package.json"), &package).map_err(|_| E::StoreUnavailable)?;
         let cache_dir = cache.join("npm");
-        let lockfile = cache.join(format!("{}.lock.json", version));
+        let lockfile = cache.join(lock_name);
         if let Some(bytes) = cached(&lockfile, 8 * 1024 * 1024)? {
             disk::write(&dir.join("package-lock.json"), &bytes).map_err(|_| E::StoreUnavailable)?;
         } else {
@@ -455,6 +467,13 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
             .ok_or(E::InvalidManifest)?;
         if top["version"] != version || top["integrity"] != sri {
             return Err(E::ChecksumMismatch);
+        }
+        if r.key() == "codex"
+            && packages
+                .get("node_modules/@openai/codex")
+                .is_none_or(|row| row["version"] != "0.176.0")
+        {
+            return Err(E::InvalidManifest);
         }
         for (key, p) in packages {
             if key.is_empty() {
@@ -517,7 +536,18 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
             }
             // Reject links, devices and escaping names before giving an external
             // package manager the verified tarball, including for offline cache hits.
-            archive::validate_package(&bytes)?;
+            // The pinned Codex native CLI itself is about 285 MiB expanded.
+            // Keep the existing download, aggregate and path limits.
+            let entry_limit = if r.key() == "codex"
+                && cfg!(target_os = "linux")
+                && key == &format!("node_modules/@openai/codex-linux-{arch}")
+                && p["version"] == format!("0.176.0-linux-{arch}")
+            {
+                384 * 1024 * 1024
+            } else {
+                archive::LIMIT
+            };
+            archive::validate_package(&bytes, entry_limit)?;
             disk::write(&dst, &bytes).map_err(|_| E::StoreUnavailable)?;
             p["resolved"] = Value::String(
                 reqwest::Url::from_file_path(dst)

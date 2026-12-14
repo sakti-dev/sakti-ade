@@ -41,6 +41,8 @@ pub(crate) struct Case {
     pub mode: PermissionMode,
     #[serde(default)]
     pub vibe_keyring: bool,
+    #[serde(default)]
+    pub codex_login: bool,
     pub attempt: String,
     marker: Option<String>,
 }
@@ -147,7 +149,14 @@ pub(super) fn frame(run: &WorkerRun, text: String, history: bool) -> Result<Stri
             "{text}\nThis is a no-op memory check. Do not use tools or edit anything. \
              Remember the one-time marker {marker} within this session. Reply exactly ACK."
         )),
-        (None, Some(turn)) if turn.prior.is_empty() => Ok(text),
+        (None, Some(turn)) if turn.prior.is_empty() => {
+            // The test challenge is the current user message, not the
+            // repeated slice objective inside the normal Worker prompt.
+            Ok(format!(
+                "{text}\nFor this no-op test, follow the current message: {}",
+                turn.text
+            ))
+        }
         _ => Err(RunErrorCode::PolicyUnsupported),
     }
 }

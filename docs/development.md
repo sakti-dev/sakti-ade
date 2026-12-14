@@ -212,6 +212,18 @@ owned process scope, worktree, selected model and credential before dispatch.
 Changing those bindings blocks dispatch. If a restart leaves dispatch
 uncertain, Resume All does not send the interrupted message again.
 
+## Use a configured Codex login in a Work Slice
+
+On Linux with systemd containment, Full Access Workers with an explicit Codex
+model and `reasoning_effort` prefer the Codex CLI on the Host's PATH. If the
+Host cannot find a trusted local executable, it uses Sakti's verified managed
+installation when available.
+
+The Host reads the file-backed ChatGPT login from `CODEX_HOME` or `~/.codex`.
+Each Worker receives a private copy without the refresh token. Codex manages
+the original login. The Host checks the account, worktree and executable
+identity before dispatching a follow-up in the saved thread.
+
 ## Use a configured Vibe profile in a Work Slice
 
 Full Access Vibe Workers read model settings and the authentication mechanism

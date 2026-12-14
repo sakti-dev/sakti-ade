@@ -171,6 +171,7 @@ pub(crate) fn verified_identity(run: &WorkerRun, identity: &[u8]) -> Option<Veri
     Some(Verified {
         install: Sha256::digest(identity).into(),
         requires_principal: false,
+        first_session_pending: false,
         policy: policy(
             run,
             config.model.as_deref()?,
@@ -280,7 +281,14 @@ fn rollout(dir: &Path, cwd: &Path, id: &str) -> Option<PathBuf> {
         payload.is_object()
             && matches!(
                 line["type"].as_str(),
-                Some("response_item" | "compacted" | "turn_context" | "event_msg")
+                Some(
+                    "response_item"
+                        | "compacted"
+                        | "turn_context"
+                        | "event_msg"
+                        | "world_state"
+                        | "token_usage_record"
+                )
             )
             && (line["type"] != "turn_context" || payload["cwd"] == json!(cwd))
     })?;

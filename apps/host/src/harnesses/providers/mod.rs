@@ -1,5 +1,5 @@
 mod antigravity;
-mod codex;
+pub(super) mod codex;
 pub(super) mod pi;
 pub(super) mod vibe;
 pub(super) mod vibe_plan;

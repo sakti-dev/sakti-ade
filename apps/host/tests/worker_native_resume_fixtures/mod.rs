@@ -76,6 +76,7 @@ fn verified(_: &Harnesses, run: &WorkerRun) -> Option<Verified> {
     let case = scenario(&run.data_root);
     (case != "no verifier").then_some(Verified {
         requires_principal: false,
+        first_session_pending: false,
         install: if run.data_root.join("changed").exists() {
             [3; 32]
         } else {

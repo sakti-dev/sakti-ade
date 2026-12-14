@@ -223,7 +223,7 @@ async fn call(
                 return Err(E::Protocol);
             }
             #[cfg(test)]
-            tracing::info!(event = "conformance_vibe_rpc", stage = method);
+            tracing::info!(event = "conformance_provider_rpc", stage = method);
             return Ok(reply.clone());
         }
         let sid = if method == "session/new" {
@@ -242,7 +242,7 @@ async fn call(
         let u = update(&frame, sid).inspect_err(|_| {
             #[cfg(test)]
             tracing::info!(
-                event = "conformance_vibe_rpc",
+                event = "conformance_provider_rpc",
                 stage = "invalid_update_envelope",
                 method = frame["method"].as_str().unwrap_or("unknown"),
                 update = frame["params"]["update"]["sessionUpdate"]
@@ -268,7 +268,7 @@ async fn call(
             _ => {
                 #[cfg(test)]
                 tracing::info!(
-                    event = "conformance_vibe_rpc",
+                    event = "conformance_provider_rpc",
                     stage = "unexpected_setup_notification",
                     method,
                     update = u["sessionUpdate"].as_str().unwrap_or("unknown")
@@ -413,7 +413,7 @@ async fn turn(
             if setting(&options, key, None)? != value || setting(&options, "mode", None)? != MODE {
                 #[cfg(test)]
                 tracing::info!(
-                    event = "conformance_vibe_rpc",
+                    event = "conformance_provider_rpc",
                     stage = "effective_option_mismatch",
                     key,
                     mode = setting(&options, "mode", None).ok(),
@@ -426,12 +426,15 @@ async fn turn(
     if keyring {
         let identity = call(wire, run, 9, "_identity/read", json!({"sessionId":sid})).await?;
         let principal = rpc::vibe_principal(run, &identity, &status["customDomain"])?;
-        wire.authenticate_vibe(run, principal).await?;
+        wire.confirm_principal(run, principal).await?;
     }
     let policy = effective(observed(run, &options)?, server.as_ref());
     let mut prompt = wire.prompt(run, store, sid, Some(policy), base).await?;
     #[cfg(test)]
-    tracing::info!(event = "conformance_vibe_rpc", stage = "host_prompt_grant");
+    tracing::info!(
+        event = "conformance_provider_rpc",
+        stage = "host_prompt_grant"
+    );
     if server.is_some() {
         prompt = codedb_vibe::guided(&prompt);
     }
@@ -445,7 +448,7 @@ async fn turn(
     )
     .await?;
     #[cfg(test)]
-    tracing::info!(event = "conformance_vibe_rpc", stage = "prompt_written");
+    tracing::info!(event = "conformance_provider_rpc", stage = "prompt_written");
     #[cfg(test)]
     crate::worker_execution::conformance::sent();
     wire.cancel =
@@ -454,7 +457,10 @@ async fn turn(
         let frame = wire.next().await?;
         if frame.get("method").is_none() {
             #[cfg(test)]
-            tracing::info!(event = "conformance_vibe_rpc", stage = "prompt_terminal");
+            tracing::info!(
+                event = "conformance_provider_rpc",
+                stage = "prompt_terminal"
+            );
             if result(&frame, 8)?["stopReason"] != "end_turn" {
                 return Err(E::Protocol);
             }
@@ -468,7 +474,7 @@ async fn turn(
         let u = update(&frame, sid).inspect_err(|_| {
             #[cfg(test)]
             tracing::info!(
-                event = "conformance_vibe_rpc",
+                event = "conformance_provider_rpc",
                 stage = "invalid_turn_envelope",
                 method = frame["method"].as_str().unwrap_or("unknown"),
                 update = frame["params"]["update"]["sessionUpdate"]
@@ -489,7 +495,7 @@ async fn turn(
             _ => {
                 #[cfg(test)]
                 tracing::info!(
-                    event = "conformance_vibe_rpc",
+                    event = "conformance_provider_rpc",
                     stage = "unexpected_turn_notification",
                     update = u["sessionUpdate"].as_str().unwrap_or("unknown")
                 );

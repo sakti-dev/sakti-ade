@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -28,7 +29,7 @@ class Case:
         self.agent, self.mode, self.acp, _ = row
         self.cut = cut
         self.profile = profile
-        self.profile_file = "config.toml" if self.agent == "mistral-vibe" else "models.json"
+        self.profile_file = {"mistral-vibe": "config.toml", "pi": "models.json", "codex": "auth.json"}.get(self.agent)
         self.mismatch = mismatch
         self.dispatch = "unknown" if cut == "unknown" else "dispatched"
         self.evidence = dict(checks=[])
@@ -78,7 +79,8 @@ class Case:
                 and not git(tree, "status", "--porcelain", "--untracked-files=all"),
                 "worktree_not_same_clean_pin")
         credential_source = self.profile / self.profile_file if self.profile else self.slot
-        require(generation(credential_source) == self.generation, "credential_generation_changed")
+        if self.agent != "codex" or not self.profile:
+            require(generation(credential_source) == self.generation, "credential_generation_changed")
 
     def scope(self, operation, empty):
         directory = self.data / "acp-scopes"
@@ -109,9 +111,9 @@ class Case:
             require(host.process.poll() is None, "host_exited_during_turn")
             errors = self.rows("SELECT error_code FROM worker_runs WHERE error_code IS NOT NULL")
             if errors:
-                if self.agent == "mistral-vibe":
+                if self.agent in ("mistral-vibe", "codex"):
                     host.poll()
-                    self.evidence["last_vibe_stage"] = next(iter(reversed(host.vibe_stages)), None)
+                    self.evidence["last_provider_stage"] = next(iter(reversed(host.provider_stages)), None)
                 error = errors[0][0]
                 raise Blocked(error if error in KNOWN else "worker_failed")
             require(not self.rows("SELECT 1 FROM worker_live_actions WHERE automatic=0"),
@@ -206,12 +208,13 @@ class Case:
 
     def rejects_mismatch(self):
         profile_override = None
+        path_prefix = None
         if self.mismatch == "credential":
             profile_override = self.parent / "different-profile"
             profile_override.mkdir()
             if self.agent == "mistral-vibe":
                 (profile_override / "auth_mechanism.json").write_text('{"mechanism":"api_key"}')
-            else:
+            elif self.agent == "pi":
                 _, model = self.config["model"].split("/", 1)
                 (profile_override / "models.json").write_text(json.dumps({"providers": {self.provider: {
                     "api": "openai-completions", "baseUrl": "http://127.0.0.1:1/v1",
@@ -226,12 +229,22 @@ class Case:
                            "WHERE operation_id=?", ("0" * 64, self.first[0]))
             self.first = self.boundaries()[0]
             expected = "auth_required"
+        elif self.mismatch == "runtime":
+            path_prefix = self.parent / "different-runtime"
+            path_prefix.mkdir()
+            command = shutil.which("codex")
+            shell = shutil.which("sh")
+            require(command and shell, "installed_codex_required")
+            wrapper = path_prefix / "codex"
+            wrapper.write_text(f"#!{shell}\nexec {shlex.quote(command)} \"$@\"\n")
+            wrapper.chmod(0o700)
+            expected = "auth_required"
         else:
             tree = self.pin[0]
             tree.rename(tree.with_name(tree.name + "-original"))
             tree.mkdir()
             expected = "worktree_changed"
-        with running(self, "resume", profile_override=profile_override) as host:
+        with running(self, "resume", profile_override=profile_override, path_prefix=path_prefix) as host:
             if profile_override:
                 host.credential()
             host.resume()
@@ -262,13 +275,17 @@ class Case:
                 require(slot["storage"] == "managed", "worker_slot_unmanaged")
                 read_slot(self, preflight=True)
             self.evidence["phase"] = "install"
-            try:
-                host.install()
-            except Blocked as error:
-                if self.agent != "mistral-vibe" or not self.profile or str(error) != "install_preflight_failed":
-                    raise
-                host.install()
-            self.evidence["checks"].append("systemd_and_pinned_managed_inventory")
+            if self.agent == "codex" and self.profile:
+                host.inventory()
+                self.evidence["checks"].append("systemd_and_local_codex_without_managed_install")
+            else:
+                try:
+                    host.install()
+                except Blocked as error:
+                    if self.agent != "mistral-vibe" or not self.profile or str(error) != "install_preflight_failed":
+                        raise
+                    host.install()
+                self.evidence["checks"].append("systemd_and_pinned_managed_inventory")
         self.evidence["phase"] = "worker_settings"
         if self.profile:
             self.generation = generation(self.profile / self.profile_file)
@@ -414,16 +431,21 @@ def run_mode(row, profile=None):
     result = dict(agent=agent, mode=mode, acp_pin=acp, native_pin=native,
                 before_dispatch_ack=first, after_prompt_write=second, restart_passed=passed,
                 remote_principal=("provider_reported_account" if passed and profile
-                                  and agent == "mistral-vibe" else "unproven"),
+                                  and agent in ("mistral-vibe", "codex") else "unproven"),
                 settings_contract=("configured_pi_profile" if profile and agent == "pi"
-                                   else "configured_vibe_keyring" if profile
+                                   else "configured_vibe_keyring" if profile and agent == "mistral-vibe"
+                                   else "configured_codex_login" if profile
                                    else "external_no_managed_worker_slot"
                                    if agent == "mistral-vibe" else "managed"))
     if profile and passed:
+        mismatches = ["credential", "worktree"]
+        if agent in ("mistral-vibe", "codex"):
+            mismatches.append("principal")
+        if agent == "codex":
+            mismatches.append("runtime")
         result["mismatch_checks"] = {
             mismatch: Case(row, "unknown", profile, mismatch).run()
-            for mismatch in (("credential", "principal", "worktree") if agent == "mistral-vibe"
-                             else ("credential", "worktree"))
+            for mismatch in mismatches
         }
         result["restart_passed"] = all(
             case.get("restart") == "passed" and "cleanup" not in case
@@ -439,11 +461,13 @@ if __name__ == "__main__":
     rows = json.loads((HERE / "matrix.json").read_bytes())
     pi_dir = os.getenv("SAKTI_NATIVE_CONFIGURED_PI_DIR")
     vibe_dir = os.getenv("SAKTI_NATIVE_CONFIGURED_VIBE_DIR")
-    require(not (pi_dir and vibe_dir), "select_one_configured_profile")
-    configured = pi_dir or vibe_dir
+    codex_dir = os.getenv("SAKTI_NATIVE_CONFIGURED_CODEX_DIR")
+    require(sum(bool(value) for value in (pi_dir, vibe_dir, codex_dir)) <= 1,
+            "select_one_configured_profile")
+    configured = pi_dir or vibe_dir or codex_dir
     profile = Path(configured).resolve(strict=True) if configured else None
     if profile:
-        agent = "mistral-vibe" if vibe_dir else "pi"
+        agent = "mistral-vibe" if vibe_dir else "codex" if codex_dir else "pi"
         rows = [row for row in rows if row[:2] == [agent, "full_access"]]
     matrix = [run_mode(row, profile) for row in rows]
     passed = len(matrix) == (1 if profile else 6) and all(r["restart_passed"] for r in matrix)

@@ -5,7 +5,7 @@ use super::{
     installation::Active,
     launch,
     process::Tree,
-    providers::{vibe, vibe_plan},
+    providers::{codex::Login, vibe, vibe_plan},
     registry, toolkits, vibe_codedb_command,
 };
 use crate::{
@@ -70,7 +70,13 @@ pub(crate) struct NativeSpec {
 // Optional adapter-owned launch hook. The existing NativeSpec ABI (also
 // constructed by standalone test crates) and all other providers stay intact.
 type PrepareMcp = fn(&mut Command, &WorkerRun, &Path) -> Option<Value>;
-type Native = (&'static NativeSpec, PathBuf, PrepareMcp, bool);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerAuth {
+    Slot,
+    VibeKeyring,
+    CodexLogin,
+}
+type Native = (&'static NativeSpec, PathBuf, PrepareMcp, WorkerAuth);
 
 pub(crate) fn manifest(path: &Path) -> Option<Value> {
     disk::read(path, 256 * 1024).ok()
@@ -132,6 +138,60 @@ pub(crate) fn native_verified(h: &Harnesses, run: &WorkerRun, spec: &Spec) -> Op
     evidence::verified(run, json!([receipt, exe]), &base.join("worker-auth.json"))
 }
 
+pub(crate) fn codex_login_verified(
+    h: &Harnesses,
+    run: &WorkerRun,
+    spec: &Spec,
+) -> Option<Verified> {
+    if !super::process::worker_scope_available(&run.data_root) {
+        return None;
+    }
+    validate(h, run, spec).ok()?;
+    let (exe, receipt) = codex_install(h, spec)?;
+    let identity =
+        serde_json::to_vec(&json!(["sakti.worker.codex.login.v1", receipt, exe])).ok()?;
+    let mut verified = evidence::verified_identity(run, &identity)?;
+    verified.policy = Login::configured().ok()?.bind(verified.policy);
+    // A new app-server thread does not create its rollout until turn/start.
+    // The Host still requires the persisted thread before marking it clean.
+    verified.first_session_pending = true;
+    verified.requires_principal = true;
+    Some(verified)
+}
+
+fn local_codex(h: &Harnesses) -> Option<(PathBuf, Value)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    for candidate in launch::trusted("codex") {
+        let Ok(path) = candidate.canonicalize() else {
+            continue;
+        };
+        if path.starts_with(&h.0.root) || !launch::executable(&path) {
+            continue;
+        }
+        if let Some(stamp) = executable_stamp(&path) {
+            return Some((path, stamp));
+        }
+    }
+    None
+}
+
+fn executable_stamp(path: &Path) -> Option<Value> {
+    let m = fs::metadata(path).ok()?;
+    // SAFETY: geteuid reads the current process identity.
+    (m.is_file()
+        && m.mode() & 0o6022 == 0
+        && (m.uid() == 0 || m.uid() == unsafe { libc::geteuid() }))
+    .then(|| json!([path, m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()]))
+}
+
+fn codex_install(h: &Harnesses, spec: &Spec) -> Option<(PathBuf, Value)> {
+    local_codex(h).or_else(|| checked_install(h, spec))
+}
+
+pub(crate) use super::providers::codex::Login as CodexLogin;
+
 pub(crate) fn vibe_keyring_verified(
     h: &Harnesses,
     run: &WorkerRun,
@@ -152,6 +212,7 @@ pub(crate) fn vibe_keyring_verified(
     .ok()?;
     Some(Verified {
         requires_principal: true,
+        first_session_pending: true,
         session: vibe_keyring_session,
         missing: vibe_keyring_pending,
         ..evidence::verified_identity(run, &identity)?
@@ -188,7 +249,7 @@ pub(crate) fn vibe_principal(
 }
 
 pub(crate) fn describe(h: &Harnesses, spec: &Spec) -> ProviderCapability {
-    let ready = installed(h, spec).is_some();
+    let ready = (spec.id == "codex" && local_codex(h).is_some()) || installed(h, spec).is_some();
     ProviderCapability {
         agent_id: spec.id.into(),
         ready,
@@ -326,13 +387,19 @@ fn command(
     if prompt.len() > 256 * 1024 {
         return Err(E::UnsupportedConfiguration);
     }
-    let exe = installed(h, spec).ok_or(E::Unavailable)?;
-    let keyring = native.is_some_and(|(_, _, _, keyring)| *keyring);
-    let harnesses = h.0.root.join("harnesses");
-    let base = if keyring {
-        harnesses.join("worker-homes")
+    let auth = native.map_or(WorkerAuth::Slot, |config| config.3);
+    let exe = if auth == WorkerAuth::CodexLogin {
+        codex_install(h, spec).map(|(path, _)| path)
     } else {
-        harnesses.join(spec.id).join("worker-homes")
+        installed(h, spec)
+    }
+    .ok_or(E::Unavailable)?;
+    let keyring = auth == WorkerAuth::VibeKeyring;
+    let harnesses = h.0.root.join("harnesses");
+    let base = match auth {
+        WorkerAuth::VibeKeyring => harnesses.join("worker-homes"),
+        WorkerAuth::CodexLogin => super::providers::codex::login_homes(&h.0.root),
+        WorkerAuth::Slot => harnesses.join(spec.id).join("worker-homes"),
     };
     disk::directory(&base).map_err(|_| E::Unavailable)?;
     git::exact(&base).map_err(|_| E::Unavailable)?;
@@ -342,7 +409,7 @@ fn command(
         .create(&path)
         .map_err(|_| E::Unavailable)?;
     let mut home = Home(path, String::new());
-    if !keyring {
+    if auth == WorkerAuth::Slot {
         home.1 = worker_key(&home.0, spec.credential)?;
     }
     let mut c = Command::new(exe);
@@ -434,7 +501,7 @@ pub(crate) fn native_port_with_mcp(
     store: PathBuf,
     prepare: PrepareMcp,
 ) -> WorkerPort {
-    launcher(h, spec.base, Some((spec, store, prepare, false)))
+    launcher(h, spec.base, Some((spec, store, prepare, WorkerAuth::Slot)))
 }
 
 pub(crate) fn vibe_keyring_port(
@@ -442,7 +509,23 @@ pub(crate) fn vibe_keyring_port(
     spec: &'static NativeSpec,
     store: PathBuf,
 ) -> WorkerPort {
-    launcher(h, spec.base, Some((spec, store, |_, _, _| None, true)))
+    launcher(
+        h,
+        spec.base,
+        Some((spec, store, |_, _, _| None, WorkerAuth::VibeKeyring)),
+    )
+}
+
+pub(crate) fn codex_login_port(
+    h: Harnesses,
+    spec: &'static NativeSpec,
+    store: PathBuf,
+) -> WorkerPort {
+    launcher(
+        h,
+        spec.base,
+        Some((spec, store, |_, _, _| None, WorkerAuth::CodexLogin)),
+    )
 }
 
 fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> WorkerPort {
@@ -470,7 +553,9 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                     result.map_err(|_| pre(E::Timeout))?.map_err(|_| pre(E::Unavailable))?.map_err(pre)?
                 }
             };
-            let keyring = native.as_ref().is_some_and(|(_, _, _, keyring)| *keyring);
+            let keyring = native
+                .as_ref()
+                .is_some_and(|config| config.3 == WorkerAuth::VibeKeyring);
             let mut command_grant = None;
             let mut lifecycle = None;
             let mut worker_hints = String::new();
@@ -523,6 +608,9 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                     phase: Phase::New,
                 }),
                 keyring,
+                codex_login: native
+                    .as_ref()
+                    .is_some_and(|config| config.3 == WorkerAuth::CodexLogin),
                 command_grant: command_grant.as_ref(),
                 lifecycle: lifecycle.as_ref(),
                 worker_hints,
@@ -657,6 +745,7 @@ struct NativeState<'a> {
 pub(crate) struct Rpc<'a> {
     tree: &'a Tree,
     keyring: bool,
+    codex_login: bool,
     command_grant: Option<&'a vibe_codedb_command::CommandGrant>,
     lifecycle: Option<&'a toolkits::mcp::Bridge>,
     worker_hints: String,
@@ -718,7 +807,7 @@ impl Rpc<'_> {
         let expected = match (phase, &request) {
             (Phase::New, Request::Open) => Phase::Open,
             (Phase::Open, Request::Missing { .. }) => Phase::Replacing,
-            (Phase::Open, Request::Principal(_)) if self.keyring => Phase::Open,
+            (Phase::Open, Request::Principal(_)) if self.keyring || self.codex_login => Phase::Open,
             (Phase::Open | Phase::Replacing, Request::Ready { .. }) => Phase::Granted,
             _ => return Err(E::Protocol),
         };
@@ -747,7 +836,7 @@ impl Rpc<'_> {
                 if store.as_os_str() == native.store.as_os_str()
                     && restore.is_some() == run.follow_up.is_some() => {}
             (Phase::Replacing, Response::Replacement) => {}
-            (Phase::Open, Response::PrincipalAccepted) if self.keyring => {}
+            (Phase::Open, Response::PrincipalAccepted) if self.keyring || self.codex_login => {}
             (Phase::Granted, Response::Prompt { history })
                 if history.is_some() == (phase == Phase::Replacing) => {}
             _ => return Err(E::Protocol),
@@ -760,7 +849,7 @@ impl Rpc<'_> {
         self.native.is_some()
     }
 
-    pub(crate) async fn authenticate_vibe(
+    pub(crate) async fn confirm_principal(
         &mut self,
         run: &WorkerRun,
         principal: [u8; 32],
@@ -772,6 +861,27 @@ impl Rpc<'_> {
             Response::PrincipalAccepted => Ok(()),
             _ => Err(E::AuthRequired),
         }
+    }
+
+    pub(crate) async fn confirm_codex_runtime(
+        &mut self,
+        run: &WorkerRun,
+        agent: &Value,
+    ) -> Result<(), E> {
+        use sha2::{Digest, Sha256};
+        let version = agent
+            .as_str()
+            .and_then(|s| s.split_once(" ("))
+            .map(|(prefix, _)| prefix)
+            .filter(|s| token(s))
+            .ok_or(E::Protocol)?;
+        let pid = self.tree.child.id().ok_or(E::Protocol)?;
+        let path = fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| E::Unavailable)?;
+        let stamp = executable_stamp(&path).ok_or(E::Unavailable)?;
+        let bytes = serde_json::to_vec(&("sakti.worker.codex.process.v1", stamp, version))
+            .map_err(|_| E::Protocol)?;
+        self.confirm_principal(run, Sha256::digest(bytes).into())
+            .await
     }
 
     // The factory path is launch configuration, not permission to open a
@@ -836,7 +946,9 @@ impl Rpc<'_> {
             evidence::session
         };
         if !(session(run, store, id)
-            || self.keyring && run.follow_up.is_none() && vibe_keyring_pending(run, store, id))
+            || run.follow_up.is_none()
+                && (self.keyring && vibe_keyring_pending(run, store, id)
+                    || self.codex_login && evidence::missing(run, store, id)))
         {
             return Err(E::PolicyUnsupported);
         }
@@ -910,8 +1022,8 @@ impl Rpc<'_> {
                     let frame = self.next().await?;
                     if frame.get("id").is_some() || !idle(&frame) {
                         #[cfg(test)]
-                        if self.keyring {
-                            tracing::info!(event = "conformance_vibe_rpc", stage = "unexpected_pre_dispatch_frame",
+                        if self.keyring || self.codex_login {
+                            tracing::info!(event = "conformance_provider_rpc", stage = "unexpected_pre_dispatch_frame",
                                 method = frame["method"].as_str().unwrap_or("response"),
                                 update = frame["params"]["update"]["sessionUpdate"].as_str().unwrap_or("unknown"));
                         }
@@ -958,7 +1070,7 @@ impl Rpc<'_> {
                 #[cfg(test)]
                 if self.keyring {
                     tracing::info!(
-                        event = "conformance_vibe_rpc",
+                        event = "conformance_provider_rpc",
                         stage = "provider_stdout_closed"
                     );
                 }
@@ -980,7 +1092,7 @@ impl Rpc<'_> {
             #[cfg(test)]
             if self.keyring {
                 tracing::info!(
-                    event = "conformance_vibe_rpc",
+                    event = "conformance_provider_rpc",
                     stage = "provider_invalid_json"
                 );
             }
