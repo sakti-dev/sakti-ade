@@ -1,5 +1,7 @@
 //! Execution side of the v13 ledger. All writes use the existing IMMEDIATE
 //! transaction. A queued message is data, never an approval or a resume token.
+use crate::builds::reference_delivery;
+
 use super::{CompletedChatTurn, FollowUp, WorkerRun, store::Job};
 use rusqlite::{Connection, Error, OptionalExtension, Result, params};
 use sakti_runtime_contract::RunErrorCode;
@@ -8,6 +10,66 @@ use serde_json::json;
 const HISTORY: usize = 24 * 1024;
 
 impl WorkerRun {
+    // Called only by the blocking launch preparations, never by capability
+    // probes or inside the dispatch transaction. Do not hold the read snapshot
+    // over a process launch, native negotiation or provider call.
+    fn references(&self) -> Result<Vec<reference_delivery::ResolvedReference>> {
+        if self.build.mission_id != self.specification.mission_id
+            || self.build.spec_revision != self.specification.revision
+        {
+            return Err(Error::InvalidQuery);
+        }
+        let path = self.data_root.join("host.sqlite3");
+        // The isolated native adapter fixtures have no Host database at all.
+        #[cfg(test)]
+        if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(Vec::new());
+        }
+        let mut db = crate::db::open(path, crate::db::Policy::Observation)?;
+        let tx = db.transaction()?;
+        let references = reference_delivery::approved(
+            &tx,
+            &self.build.build_id,
+            &self.specification,
+            Some(&self.slice.project_id),
+        )?;
+        tx.commit()?;
+        Ok(references)
+    }
+
+    /// The adapter supplies a fixed prefix followed by the existing JSON
+    /// task. Like worker_chat, references are a data field, never instructions.
+    /// Native Ready alone may later append the current turn and granted prior.
+    pub(crate) fn task_prompt(
+        &self,
+        mut base: String,
+        native: bool,
+    ) -> Result<String, RunErrorCode> {
+        let invalid = RunErrorCode::UnsupportedConfiguration;
+        if self.attempt.build_id != self.build.build_id
+            || self.attempt.project_id != self.slice.project_id
+            || self.attempt.slice_id != self.slice.id
+        {
+            return Err(invalid);
+        }
+        let references = self.references().map_err(|_| invalid)?;
+        if !references.is_empty() {
+            if base.pop() != Some('}') {
+                return Err(invalid);
+            }
+            if !base.ends_with('{') {
+                base.push(',');
+            }
+            base.push_str("\"references\":");
+            base.push_str(&serde_json::to_string(&references).map_err(|_| invalid)?);
+            base.push('}');
+        }
+        if !native {
+            base = self.prompt_with_chat(base)?;
+        }
+        (base.len() <= 256 * 1024).then_some(base).ok_or(invalid)
+    }
+
     pub(crate) fn prompt_with_chat(&self, base: String) -> Result<String, RunErrorCode> {
         self.chat_prompt(base, true)
     }

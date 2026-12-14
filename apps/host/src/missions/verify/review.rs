@@ -1,5 +1,7 @@
 //! A read-only reviewer and a scoped, proposal-only Leader. Both use an empty cwd,
 //! purpose-specific instructions. Typed results alone are never a verdict.
+use crate::builds::reference_delivery;
+
 use std::{
     future::Future,
     os::unix::fs::DirBuilderExt,
@@ -42,6 +44,8 @@ pub(crate) struct ReviewRequest {
     pub input: ReviewInput,
     pub specification: SpecificationRevision,
     pub evidence: Vec<Attachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<reference_delivery::ResolvedReference>,
     #[serde(skip)]
     pub reviewer: AgentSelection,
 }
@@ -433,6 +437,28 @@ fn valid(v: &ReviewVerdict, input: &ReviewInput) -> bool {
     }
 }
 
+// The live fixture reports only closed labels, never the transcript.
+#[cfg(test)]
+pub(super) fn verdict_shape(selection: &AgentSelection, text: &str) -> &'static str {
+    let body = verdict_footer(selection).and_then(|footer| text.strip_suffix(footer));
+    let payload = body.unwrap_or(text);
+    if text.is_empty() {
+        "empty"
+    } else if text.len() > LIMIT {
+        "over_limit"
+    } else if payload.trim_start().starts_with("```") {
+        "markdown_fenced"
+    } else if serde_json::from_str::<Value>(payload).is_err() {
+        "non_json"
+    } else if parse::<ReviewVerdict>(payload).is_none() {
+        "unexpected_json"
+    } else if body.is_some() {
+        "verdict_with_kei_attribution"
+    } else {
+        "verdict_json"
+    }
+}
+
 pub(super) enum Outcome {
     Verdict(ReviewVerdict),
     Graph(Vec<SliceDeclaration>),
@@ -464,8 +490,61 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
     let (tx, mut rx) = mpsc::channel(16);
     let (cancel, token) = watch::channel(false);
     let reviewer = run.reviewer.as_ref().unwrap_or(&l.leader);
+    let review = if run.leader {
+        None
+    } else {
+        if pins.input.build != l.key {
+            return Outcome::Failure("stale_state", false);
+        }
+        // Resolve on the blocking DB boundary, after claim and before even
+        // invoking a custom ReviewPort. The proposal-only Leader has no use
+        // for this evidence. Never copy it into the public ReviewInput.
+        let mut request = super::ReviewRequest {
+            run_id: run.id.clone(),
+            input: pins.input.clone(),
+            reviewer: reviewer.clone(),
+            specification: l.spec.clone(),
+            evidence: pins.evidence,
+            references: Vec::new(),
+        };
+        let prepared = service
+            .db(false, move |db| {
+                request.references = reference_delivery::approved(
+                    db,
+                    &request.input.build.build_id,
+                    &request.specification,
+                    None,
+                )?;
+                // Preserve git::inspect's combined evidence budget as well as
+                // the adapter's final 128 KiB framed instructions check.
+                if !request.references.is_empty() {
+                    let evidence = (
+                        &request.input,
+                        &request.specification,
+                        &request.evidence,
+                        &request.references,
+                    );
+                    if serde_json::to_vec(&evidence)?.len() > 124 * 1024 {
+                        return Err(super::Fault("evidence_incomplete"));
+                    }
+                }
+                Ok(request)
+            })
+            .await;
+        if stopped(stop) {
+            return Outcome::Failure("host_interrupted", false);
+        }
+        let Ok(request) = prepared else {
+            return Outcome::Failure("evidence_incomplete", false);
+        };
+        Some(request)
+    };
     let producer = async {
-        if run.leader {
+        if let Some(request) = review {
+            (service.ports.review)(request, tx, token)
+                .await
+                .map(Outcome::Verdict)
+        } else {
             let request = super::ReworkRequest {
                 run_id: run.id.clone(),
                 build: l.key.clone(),
@@ -479,17 +558,6 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
             (service.ports.rework)(request, tx, token)
                 .await
                 .map(Outcome::Graph)
-        } else {
-            let request = super::ReviewRequest {
-                run_id: run.id.clone(),
-                input: pins.input.clone(),
-                reviewer: reviewer.clone(),
-                specification: l.spec.clone(),
-                evidence: pins.evidence,
-            };
-            (service.ports.review)(request, tx, token)
-                .await
-                .map(Outcome::Verdict)
         }
     };
     let persist = async {

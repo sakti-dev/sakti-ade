@@ -14,6 +14,12 @@ pub(crate) mod git;
 mod http;
 pub(crate) mod prepare;
 pub(crate) mod projection;
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Standalone tests mount subsets of the Host")
+)]
+#[path = "../reference_delivery.rs"]
+pub(crate) mod reference_delivery;
 mod store;
 
 use std::{

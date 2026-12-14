@@ -371,22 +371,16 @@ fn command(
     native: Option<&Native>,
 ) -> Result<(Command, Home, String, Option<Value>), E> {
     let base = validate(h, run, spec)?;
-    let prompt = if let Some((_, store, _, _)) = native {
-        if !matches_store(run, store)
+    if let Some((_, store, _, _)) = native
+        && (!matches_store(run, store)
             || run
                 .follow_up
                 .as_ref()
-                .is_some_and(|chat| !chat.prior.is_empty())
-        {
-            return Err(E::PolicyUnsupported);
-        }
-        base
-    } else {
-        run.prompt_with_chat(base)?
-    };
-    if prompt.len() > 256 * 1024 {
-        return Err(E::UnsupportedConfiguration);
+                .is_some_and(|chat| !chat.prior.is_empty()))
+    {
+        return Err(E::PolicyUnsupported);
     }
+    let prompt = run.task_prompt(base, native.is_some())?;
     let auth = native.map_or(WorkerAuth::Slot, |config| config.3);
     let exe = if auth == WorkerAuth::CodexLogin {
         codex_install(h, spec).map(|(path, _)| path)
@@ -962,6 +956,9 @@ impl Rpc<'_> {
         };
         let mut prompt = run.prompt_with_native(base, history)?;
         prompt.push_str(&self.worker_hints);
+        if prompt.len() > 256 * 1024 {
+            return Err(E::UnsupportedConfiguration);
+        }
         Ok(prompt)
     }
 
