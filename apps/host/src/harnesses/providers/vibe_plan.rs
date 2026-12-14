@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
@@ -141,46 +141,7 @@ impl Guard {
         profile: String,
     ) -> Result<Checkpoint, E> {
         let directory = self.session_directory(session_id)?;
-        let mut files = BTreeMap::new();
-        let mut remaining = SNAPSHOT_LIMIT;
-        let mut take = |name: &str| {
-            if files.len() >= MAX_FILES
-                || !allowed_file(name)
-                || !directory.join(name).parent().is_some_and(|parent| {
-                    parent
-                        .ancestors()
-                        .take_while(|path| *path != self.sessions)
-                        .all(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
-                })
-            {
-                return Err(E::Protocol);
-            }
-            let content = read(&directory.join(name), remaining)?;
-            remaining -= content.len() as u64;
-            files.insert(name.to_owned(), content.clone());
-            Ok(content)
-        };
-        let current: Value = serde_json::from_str(&take("CURRENT")?).map_err(|_| E::Protocol)?;
-        let generation = generation_prefix(&current)?;
-        let manifest: Value = serde_json::from_str(&take(&format!("{generation}/manifest.json"))?)
-            .map_err(|_| E::Protocol)?;
-        for kind in ["checkpoint", "projection_state", "runtime_state"] {
-            let descriptor = &manifest[kind];
-            let record = descriptor["path"].as_str().ok_or(E::Protocol)?;
-            take(&format!("{generation}/{record}"))?;
-            if let Some(chunks) = descriptor["chunks"].as_array() {
-                for chunk in chunks {
-                    let digest = chunk.as_str().ok_or(E::Protocol)?;
-                    take(&format!("chunks/{digest}.json"))?;
-                }
-            }
-        }
-        take(
-            manifest["recovery_journal_segment"]["path"]
-                .as_str()
-                .ok_or(E::Protocol)?,
-        )?;
-        validate(&files, cwd, session_id)?;
+        let files = snapshot(&self.sessions, &directory, cwd, session_id)?;
         Ok(Checkpoint {
             selection,
             session_id: session_id.to_owned(),
@@ -197,6 +158,105 @@ impl Guard {
         }
         Ok(self.sessions.join("unified").join(id))
     }
+}
+
+pub(in super::super) fn worker_session(store: &Path, cwd: &Path, id: &str) -> bool {
+    if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+        return false;
+    }
+    worker_inventory(store, Some(id))
+        && snapshot(store, &store.join("unified").join(id), cwd, id).is_ok()
+}
+
+pub(in super::super) fn worker_inventory(store: &Path, expected: Option<&str>) -> bool {
+    let unified = store.join("unified");
+    match unified.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return expected.is_none(),
+        _ => return false,
+    }
+    let Ok(entries) = fs::read_dir(unified) else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        if name.to_str() == expected
+            && expected.is_some()
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            found = true;
+            continue;
+        }
+        // Vibe's flat store also writes empty shard locks beside sessions.
+        let lock = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".vibe-meta-"))
+            .and_then(|suffix| suffix.strip_suffix(".lock"))
+            .is_some_and(|shard| shard.len() == 2 && shard.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !lock
+            || !entry.path().symlink_metadata().is_ok_and(|meta| {
+                meta.is_file()
+                    && meta.len() == 0
+                    && meta.nlink() == 1
+                    && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.mode() & 0o777 == 0o600
+            })
+        {
+            return false;
+        }
+    }
+    found == expected.is_some()
+}
+
+fn snapshot(
+    sessions: &Path,
+    directory: &Path,
+    cwd: &Path,
+    session_id: &str,
+) -> Result<BTreeMap<String, String>, E> {
+    let mut files = BTreeMap::new();
+    let mut remaining = SNAPSHOT_LIMIT;
+    let mut take = |name: &str| {
+        if files.len() >= MAX_FILES
+            || !allowed_file(name)
+            || !directory.join(name).parent().is_some_and(|parent| {
+                parent
+                    .ancestors()
+                    .take_while(|path| *path != sessions)
+                    .all(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+            })
+        {
+            return Err(E::Protocol);
+        }
+        let content = read(&directory.join(name), remaining)?;
+        remaining -= content.len() as u64;
+        files.insert(name.to_owned(), content.clone());
+        Ok(content)
+    };
+    let current: Value = serde_json::from_str(&take("CURRENT")?).map_err(|_| E::Protocol)?;
+    let generation = generation_prefix(&current)?;
+    let manifest: Value = serde_json::from_str(&take(&format!("{generation}/manifest.json"))?)
+        .map_err(|_| E::Protocol)?;
+    for kind in ["checkpoint", "projection_state", "runtime_state"] {
+        let descriptor = &manifest[kind];
+        let record = descriptor["path"].as_str().ok_or(E::Protocol)?;
+        take(&format!("{generation}/{record}"))?;
+        if let Some(chunks) = descriptor["chunks"].as_array() {
+            for chunk in chunks {
+                let digest = chunk.as_str().ok_or(E::Protocol)?;
+                take(&format!("chunks/{digest}.json"))?;
+            }
+        }
+    }
+    take(
+        manifest["recovery_journal_segment"]["path"]
+            .as_str()
+            .ok_or(E::Protocol)?,
+    )?;
+    validate(&files, cwd, session_id)?;
+    Ok(files)
 }
 
 fn read(path: &Path, limit: u64) -> Result<String, E> {

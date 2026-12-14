@@ -9,7 +9,7 @@ Do not run this on ordinary CI. A normal test run only checks the six pins.
 ## Run from the repository root
 
 1. Use a Linux login session with a functioning user systemd manager and cgroup
-   v2, Git, Python 3.10+ with sqlite3, Node/npm, uv and the pinned native Pi
+   v2, Git, Python 3.10+ with sqlite3, Node/npm, uv, Python 3.12 for Vibe and the pinned native Pi
    0.99.0 installation discoverable on trusted PATH. The Host checks the real
    managed payloads and versions, not a global agent executable or mock peer.
 2. In **Worker Settings** of a dedicated test Host, configure the Codex/OpenAI,
@@ -33,6 +33,22 @@ nix develop .#cargo -c env -u CARGO SAKTI_NATIVE_LIVE=1 \
   SAKTI_NATIVE_ANTIGRAVITY_MODEL="${ANTIGRAVITY_MODEL:?}" SAKTI_NATIVE_PI_MODEL="${PI_MODEL:?}" \
   bash apps/host/tests/native_resume_conformance_fixtures/live.sh
 ```
+
+For Vibe, select a profile with an active OS keyring login and a model and
+thinking level advertised by the pinned ACP runtime. Run under the same
+desktop login so the fixture can reach the keyring. Keep uv and Python 3.12 on
+PATH in the Cargo shell.
+
+```bash
+nix develop .#cargo -c env SAKTI_NATIVE_LIVE=1 \
+  SAKTI_NATIVE_CONFIGURED_VIBE_DIR="${VIBE_HOME:-$HOME/.vibe}" \
+  SAKTI_NATIVE_VIBE_MODEL="${VIBE_MODEL:?}" SAKTI_NATIVE_VIBE_LEVEL="${VIBE_LEVEL:?}" \
+  bash apps/host/tests/native_resume_conformance_fixtures/live.sh
+```
+
+The Vibe profile case checks both interruption cuts and rejects an
+incompatible login configuration, a simulated different saved account binding,
+and a replaced worktree. The test leaves the real keyring login in place.
 
 For a configured Pi model, run the Full Access case against a dedicated Pi
 profile with a declarative model and its credential available to Host. The

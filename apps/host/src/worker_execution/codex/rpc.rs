@@ -1,6 +1,13 @@
 //! Mount as harnesses::worker_rpc so neither adapter needs public access to
 //! private installation internals. Framing and lifecycle only; no shared policy.
-use super::{Harnesses, disk, installation::Active, launch, process::Tree, registry};
+use super::{
+    Harnesses, disk,
+    installation::Active,
+    launch,
+    process::Tree,
+    providers::{vibe, vibe_plan},
+    registry, toolkits, vibe_codedb_command,
+};
 use crate::{
     builds::git,
     lifecycle_contract::PermissionMode,
@@ -63,7 +70,7 @@ pub(crate) struct NativeSpec {
 // Optional adapter-owned launch hook. The existing NativeSpec ABI (also
 // constructed by standalone test crates) and all other providers stay intact.
 type PrepareMcp = fn(&mut Command, &WorkerRun, &Path) -> Option<Value>;
-type Native = (&'static NativeSpec, PathBuf, PrepareMcp);
+type Native = (&'static NativeSpec, PathBuf, PrepareMcp, bool);
 
 pub(crate) fn manifest(path: &Path) -> Option<Value> {
     disk::read(path, 256 * 1024).ok()
@@ -123,6 +130,61 @@ pub(crate) fn native_verified(h: &Harnesses, run: &WorkerRun, spec: &Spec) -> Op
     let (exe, receipt) = checked_install(h, spec)?;
     let base = h.0.root.join("harnesses").join(spec.id);
     evidence::verified(run, json!([receipt, exe]), &base.join("worker-auth.json"))
+}
+
+pub(crate) fn vibe_keyring_verified(
+    h: &Harnesses,
+    run: &WorkerRun,
+    spec: &Spec,
+) -> Option<Verified> {
+    if !super::process::worker_scope_available(&run.data_root) {
+        return None;
+    }
+    validate(h, run, spec).ok()?;
+    let (exe, receipt) = checked_install(h, spec)?;
+    let profile = vibe::keyring_config().ok()?;
+    let identity = serde_json::to_vec(&json!([
+        "sakti.worker.vibe.keyring.v1",
+        receipt,
+        exe,
+        profile.to_string()
+    ]))
+    .ok()?;
+    Some(Verified {
+        requires_principal: true,
+        session: vibe_keyring_session,
+        missing: vibe_keyring_pending,
+        ..evidence::verified_identity(run, &identity)?
+    })
+}
+
+pub(crate) fn vibe_keyring_session(run: &WorkerRun, store: &Path, id: &str) -> bool {
+    matches_store(run, store) && vibe_plan::worker_session(store, &run.cwd, id)
+}
+
+fn vibe_keyring_pending(run: &WorkerRun, store: &Path, id: &str) -> bool {
+    if !matches_store(run, store)
+        || !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+    {
+        return false;
+    }
+    vibe_plan::worker_inventory(store, None)
+}
+
+pub(crate) use vibe::keyring_config as vibe_keyring_config;
+
+pub(crate) fn vibe_principal(
+    run: &WorkerRun,
+    identity: &Value,
+    domain: &Value,
+) -> Result<[u8; 32], E> {
+    use sha2::{Digest, Sha256};
+    let account = vibe_plan::identity(identity, domain)?;
+    let mut digest = Sha256::new();
+    digest.update(b"sakti.worker.vibe.principal.v1");
+    digest.update(run.attempt.attempt_id.as_bytes());
+    digest.update(account.as_bytes());
+    Ok(digest.finalize().into())
 }
 
 pub(crate) fn describe(h: &Harnesses, spec: &Spec) -> ProviderCapability {
@@ -248,7 +310,7 @@ fn command(
     native: Option<&Native>,
 ) -> Result<(Command, Home, String, Option<Value>), E> {
     let base = validate(h, run, spec)?;
-    let prompt = if let Some((_, store, _)) = native {
+    let prompt = if let Some((_, store, _, _)) = native {
         if !matches_store(run, store)
             || run
                 .follow_up
@@ -265,11 +327,13 @@ fn command(
         return Err(E::UnsupportedConfiguration);
     }
     let exe = installed(h, spec).ok_or(E::Unavailable)?;
-    let base =
-        h.0.root
-            .join("harnesses")
-            .join(spec.id)
-            .join("worker-homes");
+    let keyring = native.is_some_and(|(_, _, _, keyring)| *keyring);
+    let harnesses = h.0.root.join("harnesses");
+    let base = if keyring {
+        harnesses.join("worker-homes")
+    } else {
+        harnesses.join(spec.id).join("worker-homes")
+    };
     disk::directory(&base).map_err(|_| E::Unavailable)?;
     git::exact(&base).map_err(|_| E::Unavailable)?;
     let path = base.join(uuid::Uuid::new_v4().to_string());
@@ -278,7 +342,9 @@ fn command(
         .create(&path)
         .map_err(|_| E::Unavailable)?;
     let mut home = Home(path, String::new());
-    home.1 = worker_key(&home.0, spec.credential)?;
+    if !keyring {
+        home.1 = worker_key(&home.0, spec.credential)?;
+    }
     let mut c = Command::new(exe);
     let path = std::env::var_os("PATH").ok_or(E::Unavailable)?;
     let trusted = std::env::split_paths(&path).filter(|p| {
@@ -305,8 +371,15 @@ fn command(
             c.env(k, v);
         }
     }
-    let mcp_server = if let Some((provider, store, prepare)) = native {
+    let mcp_server = if let Some((provider, store, prepare, _)) = native {
         (provider.configure)(&mut c, &home.0, &home.1, store)?;
+        if keyring {
+            for key in ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] {
+                if let Some(value) = std::env::var_os(key) {
+                    c.env(key, value);
+                }
+            }
+        }
         let server = prepare(&mut c, run, &home.0);
         require_scope(&mut c, run)?;
         server
@@ -361,7 +434,15 @@ pub(crate) fn native_port_with_mcp(
     store: PathBuf,
     prepare: PrepareMcp,
 ) -> WorkerPort {
-    launcher(h, spec.base, Some((spec, store, prepare)))
+    launcher(h, spec.base, Some((spec, store, prepare, false)))
+}
+
+pub(crate) fn vibe_keyring_port(
+    h: Harnesses,
+    spec: &'static NativeSpec,
+    store: PathBuf,
+) -> WorkerPort {
+    launcher(h, spec.base, Some((spec, store, |_, _, _| None, true)))
 }
 
 fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> WorkerPort {
@@ -381,7 +462,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             let config = native.clone();
             let setup =
                 tokio::task::spawn_blocking(move || command(&h, spec, &input, config.as_ref()));
-            let (cmd, home, prompt, mcp_server) = tokio::select! {
+            let (mut cmd, home, prompt, mcp_server) = tokio::select! {
                 biased;
                 _ = stop.wait_for(|v| *v) => return Err(pre(E::Cancelled)),
                 _ = shutdown.wait_for(|v| *v) => return Err(pre(E::Cancelled)),
@@ -389,6 +470,35 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                     result.map_err(|_| pre(E::Timeout))?.map_err(|_| pre(E::Unavailable))?.map_err(pre)?
                 }
             };
+            let keyring = native.as_ref().is_some_and(|(_, _, _, keyring)| *keyring);
+            let mut command_grant = None;
+            let mut lifecycle = None;
+            let mut worker_hints = String::new();
+            if keyring {
+                command_grant = vibe_codedb_command::prepare(
+                    &mut cmd,
+                    &home.0,
+                    &run.data_root,
+                    &run.cwd,
+                    &run.operation_id,
+                )
+                .await;
+                if let Some(grant) = &command_grant {
+                    vibe::codedb_launcher(&mut cmd, &home.0).map_err(pre)?;
+                    worker_hints.push('\n');
+                    worker_hints.push_str(grant.guidance());
+                }
+                if let Some(grant) = toolkits::worker(&run.data_root, &run.cwd, &run.operation_id)
+                    .await
+                    .filter(|grant| grant.worker_matches(&run.selection.configuration))
+                {
+                    lifecycle = toolkits::mcp::Bridge::prepare(&mut cmd, &grant).ok();
+                    if lifecycle.is_some() {
+                        worker_hints.push_str("\nOptional Sakti tools: pipe one JSON object to \"$SAKTI_LIFECYCLE\". Send {} to list tools. Never print your environment.\n");
+                        worker_hints.push_str(&grant.guidance());
+                    }
+                }
+            }
             if events.is_closed()
                 || *stop.borrow()
                 || stop.has_changed().is_err()
@@ -399,16 +509,23 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             let mut tree =
                 Tree::managed(cmd, &run.data_root, Some(&run.operation_id)).map_err(pre)?;
             let group = tree.child.id().unwrap_or(0);
+            if let Some(bridge) = &lifecycle {
+                bridge.bind(group);
+            }
             let mut rpc = Rpc {
                 input: tree.child.stdin.take().expect("Tree uses piped stdin"),
                 output: BufReader::new(tree.child.stdout.take().expect("Tree uses piped stdout")),
                 tree: &tree,
                 mcp_server,
-                native: native.as_ref().map(|(_, store, _)| NativeState {
+                native: native.as_ref().map(|(_, store, _, _)| NativeState {
                     operation: &run.operation_id,
                     store,
                     phase: Phase::New,
                 }),
+                keyring,
+                command_grant: command_grant.as_ref(),
+                lifecycle: lifecycle.as_ref(),
+                worker_hints,
                 events: &events,
                 stop: stop.clone(),
                 shutdown: shutdown.clone(),
@@ -439,7 +556,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 .await
                 .map_err(|_| E::Timeout)??;
                 rpc.membership()?;
-                if let Some((provider, store, _)) = &native {
+                if let Some((provider, store, _, _)) = &native {
                     (provider.exchange)(&mut rpc, &run, prompt, store).await?;
                     if !rpc.sent {
                         return Err(E::Protocol);
@@ -464,6 +581,12 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             // A terminal frame by itself cannot prove that the runner stopped.
             // Close stdin and never serve a late request. Require clean EOF and
             // exit; Tree then reaps any remaining descendants even on failure.
+            if result.is_ok()
+                && let Some(bridge) = &lifecycle
+                && let Some(report) = bridge.finish().await
+            {
+                result = rpc.visible(&Value::String(report));
+            }
             let Rpc {
                 input,
                 mut output,
@@ -471,6 +594,10 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 sent,
                 ..
             } = rpc;
+            if let Some(grant) = command_grant {
+                grant.close().await;
+            }
+            drop(lifecycle);
             drop(input);
             if result.is_ok() {
                 let exit = async {
@@ -488,6 +615,12 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                     _ = shutdown.wait_for(|v| *v) => Err(E::Cancelled),
                     r = timeout(Duration::from_secs(2), exit) => r.unwrap_or(Err(E::Timeout)),
                 };
+                // Vibe can finish the turn and persist its checkpoint while
+                // its background client keeps stdout open. Stop the owned
+                // scope below and require the checkpoint at the Host fence.
+                if keyring && result == Err(E::Timeout) {
+                    result = Ok(());
+                }
             }
             let reaped = matches!(timeout(Duration::from_secs(4), tree.reap()).await, Ok(Ok(())))
                 && group > 1
@@ -523,6 +656,10 @@ struct NativeState<'a> {
 
 pub(crate) struct Rpc<'a> {
     tree: &'a Tree,
+    keyring: bool,
+    command_grant: Option<&'a vibe_codedb_command::CommandGrant>,
+    lifecycle: Option<&'a toolkits::mcp::Bridge>,
+    worker_hints: String,
     native: Option<NativeState<'a>>,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -581,6 +718,7 @@ impl Rpc<'_> {
         let expected = match (phase, &request) {
             (Phase::New, Request::Open) => Phase::Open,
             (Phase::Open, Request::Missing { .. }) => Phase::Replacing,
+            (Phase::Open, Request::Principal(_)) if self.keyring => Phase::Open,
             (Phase::Open | Phase::Replacing, Request::Ready { .. }) => Phase::Granted,
             _ => return Err(E::Protocol),
         };
@@ -609,6 +747,7 @@ impl Rpc<'_> {
                 if store.as_os_str() == native.store.as_os_str()
                     && restore.is_some() == run.follow_up.is_some() => {}
             (Phase::Replacing, Response::Replacement) => {}
+            (Phase::Open, Response::PrincipalAccepted) if self.keyring => {}
             (Phase::Granted, Response::Prompt { history })
                 if history.is_some() == (phase == Phase::Replacing) => {}
             _ => return Err(E::Protocol),
@@ -619,6 +758,20 @@ impl Rpc<'_> {
 
     pub(crate) fn is_native(&self) -> bool {
         self.native.is_some()
+    }
+
+    pub(crate) async fn authenticate_vibe(
+        &mut self,
+        run: &WorkerRun,
+        principal: [u8; 32],
+    ) -> Result<(), E> {
+        match self
+            .native_request(run, Request::Principal(principal))
+            .await?
+        {
+            Response::PrincipalAccepted => Ok(()),
+            _ => Err(E::AuthRequired),
+        }
     }
 
     // The factory path is launch configuration, not permission to open a
@@ -677,7 +830,14 @@ impl Rpc<'_> {
         policy: Option<[u8; 32]>,
         base: String,
     ) -> Result<String, E> {
-        if !evidence::session(run, store, id) {
+        let session = if self.keyring {
+            vibe_keyring_session
+        } else {
+            evidence::session
+        };
+        if !(session(run, store, id)
+            || self.keyring && run.follow_up.is_none() && vibe_keyring_pending(run, store, id))
+        {
             return Err(E::PolicyUnsupported);
         }
         let ready = Request::Ready {
@@ -688,7 +848,9 @@ impl Rpc<'_> {
         let Response::Prompt { history } = self.native_request(run, ready).await? else {
             return Err(E::Protocol);
         };
-        run.prompt_with_native(base, history)
+        let mut prompt = run.prompt_with_native(base, history)?;
+        prompt.push_str(&self.worker_hints);
+        Ok(prompt)
     }
 
     pub fn active(&self) -> Result<(), E> {
@@ -747,6 +909,12 @@ impl Rpc<'_> {
                 _ = self.output.fill_buf() => {
                     let frame = self.next().await?;
                     if frame.get("id").is_some() || !idle(&frame) {
+                        #[cfg(test)]
+                        if self.keyring {
+                            tracing::info!(event = "conformance_vibe_rpc", stage = "unexpected_pre_dispatch_frame",
+                                method = frame["method"].as_str().unwrap_or("response"),
+                                update = frame["params"]["update"]["sessionUpdate"].as_str().unwrap_or("unknown"));
+                        }
                         return Err(E::Protocol);
                     }
                 }
@@ -759,6 +927,12 @@ impl Rpc<'_> {
         self.membership()?;
         // Even a partial write is an ambiguous dispatch. Never retry in this port.
         self.active()?;
+        if let Some(grant) = self.command_grant {
+            grant.arm();
+        }
+        if let Some(bridge) = self.lifecycle {
+            bridge.arm();
+        }
         self.sent = true;
         self.send(request).await
     }
@@ -781,6 +955,13 @@ impl Rpc<'_> {
                 .map_err(|_| E::Timeout)?
                 .map_err(|_| E::Protocol)?;
             if buf.is_empty() {
+                #[cfg(test)]
+                if self.keyring {
+                    tracing::info!(
+                        event = "conformance_vibe_rpc",
+                        stage = "provider_stdout_closed"
+                    );
+                }
                 return Err(E::Protocol);
             }
             let end = buf.iter().position(|b| *b == b'\n');
@@ -795,7 +976,16 @@ impl Rpc<'_> {
                 break;
             }
         }
-        let Unique(frame) = serde_json::from_slice(&data).map_err(|_| E::Protocol)?;
+        let Unique(frame) = serde_json::from_slice(&data).map_err(|_| {
+            #[cfg(test)]
+            if self.keyring {
+                tracing::info!(
+                    event = "conformance_vibe_rpc",
+                    stage = "provider_invalid_json"
+                );
+            }
+            E::Protocol
+        })?;
         if !frame.is_object() {
             return Err(E::Protocol);
         }
@@ -816,7 +1006,7 @@ impl Rpc<'_> {
             .root
             .to_str()
             .is_some_and(|root| self.text.contains(root))
-            || self.text.contains(self.credential)
+            || (!self.credential.is_empty() && self.text.contains(self.credential))
             || self.text.contains("SAKTI_")
         {
             self.text.clear();

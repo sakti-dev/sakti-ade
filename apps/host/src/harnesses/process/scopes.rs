@@ -217,6 +217,17 @@ pub(crate) fn recover_owned_scopes(data_root: &Path) -> io::Result<()> {
     recover(data_root, Arc::new(Systemd))
 }
 
+pub(crate) fn worker_scope_available(root: &Path) -> bool {
+    ROOTS.lock().is_ok_and(|roots| {
+        roots
+            .get(root)
+            .and_then(Option::as_deref)
+            .is_some_and(|backend| {
+                backend.manager.is_some() && !backend.blocked.load(Ordering::Acquire)
+            })
+    })
+}
+
 pub(crate) fn recover(root: &Path, manager: Arc<dyn Manager>) -> io::Result<()> {
     let mut roots = ROOTS.lock().map_err(|_| uncertain())?;
     if let Some(Some(current)) = roots.get(root)

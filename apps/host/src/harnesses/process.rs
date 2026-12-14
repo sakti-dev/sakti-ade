@@ -7,6 +7,7 @@ pub(crate) mod scopes;
 #[path = "process/systemd.rs"]
 mod systemd;
 use scopes::Scope;
+pub(crate) use scopes::worker_scope_available;
 pub(crate) use scopes::{recover_owned_scopes, worker_scope_proven_empty};
 use std::path::Path;
 

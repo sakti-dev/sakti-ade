@@ -19,9 +19,8 @@ use crate::{
 };
 use std::sync::Arc;
 
-// Candidate pairs stay compile-checked together. Enrollment is a separate,
-// deliberately empty allowlist: fixture peers and local credential generations
-// do not prove managed restart, account continuity or approval parity.
+// The conformance matrix can select a managed candidate independently of
+// production enrollment.
 fn candidates() -> [Registration; 6] {
     use PermissionMode::{AcceptEdits, AskForApproval, FullAccess};
     let pi = |mode| Registration {
@@ -58,6 +57,12 @@ fn candidates() -> [Registration; 6] {
 pub(super) fn native_registrations() -> Vec<Registration> {
     #[cfg(test)]
     if let Some(case) = crate::worker_execution::conformance::LIVE.get() {
+        if case.agent == "mistral-vibe"
+            && case.vibe_keyring
+            && case.mode == PermissionMode::FullAccess
+        {
+            return vec![vibe_keyring()];
+        }
         return candidates()
             .into_iter()
             .filter(|entry| entry.agent == case.agent.as_str() && entry.mode == case.mode)
@@ -65,12 +70,24 @@ pub(super) fn native_registrations() -> Vec<Registration> {
     }
     candidates()
         .into_iter()
-        .filter(|entry| entry.agent == "pi" && entry.mode == PermissionMode::FullAccess)
-        .map(|entry| Registration {
-            verified: pi::configured_native_verified,
-            ..entry
+        .filter_map(|entry| match (entry.agent, entry.mode) {
+            ("mistral-vibe", PermissionMode::FullAccess) => Some(vibe_keyring()),
+            ("pi", PermissionMode::FullAccess) => Some(Registration {
+                verified: pi::configured_native_verified,
+                ..entry
+            }),
+            _ => None,
         })
         .collect()
+}
+
+fn vibe_keyring() -> Registration {
+    Registration {
+        agent: "mistral-vibe",
+        mode: PermissionMode::FullAccess,
+        verified: vibe::keyring_verified,
+        port: vibe::keyring_port,
+    }
 }
 
 pub(super) fn backends(runtime: &Harnesses) -> Vec<dispatch::Backend> {

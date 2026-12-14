@@ -122,13 +122,52 @@ fn present(path: &Path) -> bool {
 // Keep the managed Worker home and its tool policy. Only import declarative
 // model settings and let the pinned Vibe process open its own OS login.
 pub(in super::super) fn worker_profile(home: &Path) -> Result<(), Code> {
-    let source = env::var_os("VIBE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".vibe")));
-    let Some(source) = source.filter(|path| path.is_absolute()) else {
+    let Some(source) = profile_source() else {
         return Ok(());
     };
     import_worker_profile(&source, home)
+}
+
+fn profile_source() -> Option<PathBuf> {
+    env::var_os("VIBE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".vibe")))
+        .filter(|path| path.is_absolute())
+}
+
+pub(crate) fn keyring_config() -> Result<toml_edit::DocumentMut, Code> {
+    let source = profile_source().ok_or(Code::AuthRequired)?;
+    if env::var_os("MISTRAL_API_KEY").is_some()
+        || [".env", "oidc_tokens.json"]
+            .iter()
+            .any(|name| present(&source.join(name)))
+    {
+        return Err(Code::AuthRequired);
+    }
+    if let Some(mechanism) = read_profile(&source.join("auth_mechanism.json"), 4096)? {
+        let value: serde_json::Value =
+            serde_json::from_str(&mechanism).map_err(|_| Code::UnsupportedConfiguration)?;
+        if value["mechanism"] != "oidc" {
+            return Err(Code::AuthRequired);
+        }
+    }
+    let config = read_profile(&source.join("config.toml"), 1024 * 1024)?
+        .unwrap_or_default()
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| Code::UnsupportedConfiguration)?;
+    if config
+        .get("providers")
+        .is_some_and(|providers| !providers.as_array().is_some_and(toml_edit::Array::is_empty))
+    {
+        return Err(Code::UnsupportedConfiguration);
+    }
+    let mut imported = toml_edit::DocumentMut::new();
+    for key in ["active_model", "models"] {
+        if let Some(value) = config.get(key) {
+            imported[key] = value.clone();
+        }
+    }
+    Ok(imported)
 }
 
 pub(in super::super) fn codedb_launcher(command: &mut Command, home: &Path) -> Result<(), Code> {

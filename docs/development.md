@@ -219,6 +219,13 @@ from `VIBE_HOME` or `~/.vibe`. Vibe resolves an existing OS-keyring login and
 can also use API keys available in the Host environment. Each Worker keeps a
 private runtime directory and uses Sakti's tool and worktree policy.
 
+On Linux with systemd process containment, a Worker using the default Mistral
+provider through the OS keyring can resume its native Vibe session after a clean
+turn. Select a model and `thinking` level advertised by the managed runtime.
+The Host checks the account, organization, workspace, and Work Slice worktree
+before dispatching a follow-up. Resume All does not resend turns whose delivery
+is uncertain.
+
 ## Provision local CodeDB for Full Access Workers (Linux)
 
 CodeDB is optional. Full Access Pi Workers use the Host's private stdio bridge.

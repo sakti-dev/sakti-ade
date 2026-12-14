@@ -104,6 +104,7 @@ class Host:
         self.case, self.process, self.log = case, process, log
         self.port = None
         self.events = []
+        self.vibe_stages = []
         self.cursor = 0
 
     def poll(self):
@@ -124,6 +125,9 @@ class Host:
                 self.port = int(match[1])
             if event == "worker_containment_enabled":
                 require(fields["backend"] == "systemd", "systemd_unavailable")
+            if event == "conformance_vibe_rpc":
+                self.vibe_stages.append({key: fields[key] for key in ("stage", "method", "update", "key")
+                                         if key in fields})
             self.events.append(event)
         return self.events
 
@@ -151,6 +155,8 @@ class Host:
     def credential(self):
         case = self.case
         if case.profile:
+            if case.agent == "mistral-vibe":
+                return  # The pinned ACP child checks the keyring account before each dispatch.
             models = self.request("worker-runtime-capabilities/pi/models")
             require(any(item["model_id"] == case.config["model"] for item in models),
                     "configured_pi_model_unavailable")
@@ -223,9 +229,14 @@ def running(case, phase, marker=None, profile_override=None):
     env.update(HOME=str(home), SAKTI_HOST_ADDR="127.0.0.1:0", SAKTI_HOST_DATA_DIR=str(case.data),
                SAKTI_NATIVE_CHILD="live-v1")
     if case.profile:
-        env["PI_CODING_AGENT_DIR"] = str(profile_override or case.profile)
+        variable = "VIBE_HOME" if case.agent == "mistral-vibe" else "PI_CODING_AGENT_DIR"
+        env[variable] = str(profile_override or case.profile)
+        if case.agent == "mistral-vibe":
+            env.update({key: os.environ[key] for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+                        if key in os.environ})
     control = dict(nonce=case.nonce, phase=phase, cut=case.cut, agent=case.agent, mode=case.mode,
-                   attempt=case.aid, marker=marker)
+                   attempt=case.aid, marker=marker,
+                   vibe_keyring=bool(case.profile and case.agent == "mistral-vibe"))
     args = [os.environ["SAKTI_NATIVE_TEST_HOST"], "--exact", ENTRY, "--ignored",
             "--nocapture", "--test-threads=1"]
     with tempfile.TemporaryFile(dir=home) as log:

@@ -41,6 +41,7 @@ const POLICY: &str = "policy_unsupported";
 pub(crate) struct Verified {
     pub install: [u8; 32],
     pub policy: [u8; 32],
+    pub requires_principal: bool,
     pub session: fn(&WorkerRun, &Path, &str) -> bool,
     pub missing: fn(&WorkerRun, &Path, &str) -> bool,
 }
@@ -259,6 +260,7 @@ fn token(id: &str) -> bool {
 
 pub(crate) enum Request {
     Open,
+    Principal([u8; 32]),
     Missing {
         id: String,
     },
@@ -276,6 +278,7 @@ pub(crate) enum Response {
         restore: Option<String>,
     },
     Replacement,
+    PrincipalAccepted,
     Prompt {
         history: Option<Vec<CompletedChatTurn>>,
     },
@@ -301,9 +304,21 @@ pub(super) struct Turn {
     opened: bool,
     replacing: bool,
     ready: Option<String>,
+    principal: Option<[u8; 32]>,
 }
 
 impl Turn {
+    fn committed_fingerprint(&self) -> String {
+        let Some(principal) = self.principal else {
+            return self.fingerprint.clone();
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"sakti.worker.remote-principal.v1");
+        digest.update(self.fingerprint.as_bytes());
+        digest.update(principal);
+        format!("{:x}", digest.finalize())
+    }
+
     // Check accumulated output too: a provider could split a private value
     // between deltas. Never expose a native handle, even on a failed reply.
     pub(super) fn public(&self, c: &Connection, job: &Job, text: &str) -> DbResult<bool> {
@@ -376,13 +391,16 @@ impl Gate {
         let dir = directory(run, job.binding.is_none())?;
         let fingerprint = fingerprint(job, trusted, &dir)?;
         let missing = if let Some(old) = &job.binding {
-            if old.fingerprint != fingerprint {
+            if !trusted.requires_principal && old.fingerprint != fingerprint {
                 return Err(POLICY);
             }
             absent(run, &dir, &old.id, trusted)?
         } else {
             false
         };
+        if missing && trusted.requires_principal {
+            return Err(POLICY);
+        }
         #[cfg(test)]
         if missing && super::conformance::LIVE.get().is_some() {
             return Err(POLICY);
@@ -395,6 +413,7 @@ impl Gate {
             opened: false,
             replacing: false,
             ready: None,
+            principal: None,
         }))
     }
 
@@ -408,7 +427,7 @@ impl Gate {
             let run = &job.run;
             let (registry, entry) = gate.registration(run).ok_or(POLICY)?;
             (registry.inventory)(run).map_err(runtime::code)?;
-            gate.evidence(&job, &turn)?;
+            gate.evidence(&job, &turn, false)?;
             Ok((entry.port)(registry.harnesses.clone(), turn.dir))
         })
         .await
@@ -438,10 +457,10 @@ impl Gate {
         ) {
             return Err(REAP);
         }
-        self.evidence(job, turn)
+        self.evidence(job, turn, reaped)
     }
 
-    fn evidence(&self, job: &Job, turn: &Turn) -> Checked<Verified> {
+    fn evidence(&self, job: &Job, turn: &Turn, reaped: bool) -> Checked<Verified> {
         let run = &job.run;
         if run.operation_id != turn.operation {
             return Err(STALE);
@@ -458,7 +477,12 @@ impl Gate {
         // Do not reinterpret replaced, ambiguous or newly missing content as
         // the absence verified at prepare. Replacement creates a different ID.
         if let Some(id) = &turn.ready {
-            if absent(run, &turn.dir, id, trusted)? {
+            // Vibe opens an in-memory session and writes the first checkpoint
+            // during dispatch. A clean boundary still requires the durable
+            // session after the process has been reaped.
+            if absent(run, &turn.dir, id, trusted)?
+                && (reaped || !trusted.requires_principal || job.binding.is_some())
+            {
                 return Err(POLICY);
             }
         } else if let Some(old) = &job.binding
@@ -530,6 +554,19 @@ impl Service {
                 store: turn.dir.clone(),
                 restore: old.map(str::to_owned),
             },
+            Request::Principal(principal)
+                if turn.opened && trusted.requires_principal && turn.principal.is_none() =>
+            {
+                turn.principal = Some(principal);
+                if job
+                    .binding
+                    .as_ref()
+                    .is_some_and(|old| old.fingerprint != turn.committed_fingerprint())
+                {
+                    return Err("auth_required");
+                }
+                Response::PrincipalAccepted
+            }
             Request::Missing { id }
                 if turn.opened
                     && turn.missing
@@ -555,10 +592,12 @@ impl Service {
                 };
                 if !token(&id)
                     || policy != trusted.policy
+                    || trusted.requires_principal != turn.principal.is_some()
                     || bridge_context != expected
                     || old.is_some_and(|previous| (id == previous) == turn.replacing)
                     || turn.missing != turn.replacing
-                    || absent(run, &turn.dir, &id, trusted)?
+                    || (absent(run, &turn.dir, &id, trusted)?
+                        && (!trusted.requires_principal || job.binding.is_some()))
                 {
                     return Err(POLICY);
                 }
@@ -658,7 +697,7 @@ pub(super) fn dispatch(c: &Connection, job: &Job, turn: Option<&Turn>) -> DbResu
                 job.generation,
                 run.selection.configuration.agent_id,
                 turn.ready.as_deref().ok_or(Error::InvalidQuery)?,
-                turn.fingerprint,
+                turn.committed_fingerprint(),
                 origin,
                 job.binding.as_ref().map(|previous| &previous.operation)
             ],
@@ -682,7 +721,7 @@ pub(super) fn advance(c: &Connection, job: &Job, turn: &Turn, oid: &str) -> DbRe
             job.run.attempt.attempt_id,
             job.run.operation_id,
             job.generation,
-            turn.fingerprint,
+            turn.committed_fingerprint(),
             turn.ready.as_deref().ok_or(Error::InvalidQuery)?
         ],
     )? != 1

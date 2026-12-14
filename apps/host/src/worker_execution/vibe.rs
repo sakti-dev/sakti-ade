@@ -66,14 +66,18 @@ const BASE: Spec = Spec {
 const NATIVE: NativeSpec = NativeSpec {
     base: &BASE,
     configure: |cmd, home, key, store| {
-        let mut config = toml_edit::DocumentMut::new();
+        let mut config = if key.is_empty() {
+            rpc::vibe_keyring_config()?
+        } else {
+            cmd.env("MISTRAL_API_KEY", key);
+            toml_edit::DocumentMut::new()
+        };
         config["session_logging"] = toml_edit::Item::Table(toml_edit::Table::new());
         config["session_logging"]["save_dir"] =
             toml_edit::value(store.to_str().ok_or(E::PolicyUnsupported)?);
         config["session_logging"]["generate_titles"] = toml_edit::value(false);
         fs::write(home.join("config.toml"), config.to_string()).map_err(|_| E::Unavailable)?;
         cmd.env("VIBE_HOME", home)
-            .env("MISTRAL_API_KEY", key)
             .env("VIBE_ENABLE_MCP", "false")
             .env("VIBE_ENABLE_CONNECTORS", "false")
             .env("VIBE_EXPERIMENTAL_ENABLE_REMOTE_PLUGINS", "false")
@@ -85,7 +89,12 @@ const NATIVE: NativeSpec = NativeSpec {
             .env("PYTHONSAFEPATH", "1");
         Ok(())
     },
-    exchange: |wire, run, base, store| Box::pin(turn(wire, run, base, store)),
+    exchange: |wire, run, base, store| Box::pin(turn(wire, run, base, store, false)),
+};
+
+const KEYRING: NativeSpec = NativeSpec {
+    exchange: |wire, run, base, store| Box::pin(turn(wire, run, base, store, true)),
+    ..NATIVE
 };
 
 // Bind the exact tool ceiling and launch descriptor in addition to (not
@@ -113,6 +122,14 @@ pub(crate) fn native_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
     })
 }
 
+pub(crate) fn keyring_verified(harnesses: &Harnesses, run: &WorkerRun) -> Option<Verified> {
+    rpc::vibe_keyring_verified(harnesses, run, &BASE)
+}
+
+pub(crate) fn keyring_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
+    rpc::vibe_keyring_port(harnesses, &KEYRING, store)
+}
+
 fn update<'a>(frame: &'a Value, sid: &str) -> Result<&'a Value, E> {
     let p = &frame["params"];
     if frame["jsonrpc"] != "2.0"
@@ -136,6 +153,21 @@ struct Replay {
     saw_answer: bool,
 }
 
+fn historical_notice(u: &Value) -> bool {
+    match u["sessionUpdate"].as_str() {
+        Some("tool_call" | "tool_call_update") => {
+            u["toolCallId"].as_str().is_some_and(rpc::token)
+                && (matches!(u["status"].as_str(), Some("completed" | "failed"))
+                    || (u["kind"] == "think"
+                        && u["_meta"]["checkpoint_kind"]
+                            .as_str()
+                            .is_some_and(rpc::token)))
+        }
+        Some("plan") => u["entries"].is_array(),
+        _ => false,
+    }
+}
+
 impl Replay {
     // No permission handling, user-visible deltas, stored text, or tool
     // calls. A live request can never be classified as historical replay.
@@ -157,19 +189,24 @@ impl Replay {
                     self.saw_answer = true;
                 }
             }
-            Some("tool_call" | "tool_call_update")
-                if u["toolCallId"].as_str().is_some_and(rpc::token)
-                    && matches!(u["status"].as_str(), Some("completed" | "failed")) => {}
             Some("usage_update" | "available_commands_update" | "session_info_update") => {}
+            _ if historical_notice(u) => {}
             _ => return Err(E::PolicyUnsupported),
         }
         Ok(())
     }
 }
 
-async fn call(wire: &mut Rpc<'_>, id: u64, method: &str, params: Value) -> Result<Value, E> {
+async fn call(
+    wire: &mut Rpc<'_>,
+    run: &WorkerRun,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value, E> {
     let loading = method == "session/load";
     let mut replay = Replay::default();
+    let mut opening = None;
     wire.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
         .await?;
     loop {
@@ -179,14 +216,48 @@ async fn call(wire: &mut Rpc<'_>, id: u64, method: &str, params: Value) -> Resul
             if loading && !replay.saw_answer {
                 return Err(E::PolicyUnsupported);
             }
+            if opening
+                .as_deref()
+                .is_some_and(|id| reply["sessionId"] != id)
+            {
+                return Err(E::Protocol);
+            }
+            #[cfg(test)]
+            tracing::info!(event = "conformance_vibe_rpc", stage = method);
             return Ok(reply.clone());
         }
-        let sid = params["sessionId"].as_str().ok_or(E::Protocol)?;
+        let sid = if method == "session/new" {
+            let value = frame["params"]["sessionId"]
+                .as_str()
+                .filter(|id| rpc::token(id))
+                .ok_or(E::Protocol)?;
+            opening.get_or_insert_with(|| value.to_owned()).as_str()
+        } else {
+            params["sessionId"].as_str().ok_or(E::Protocol)?
+        };
         if loading {
             replay.discard(&frame, sid)?;
             continue;
         }
-        let u = update(&frame, sid)?;
+        let u = update(&frame, sid).inspect_err(|_| {
+            #[cfg(test)]
+            tracing::info!(
+                event = "conformance_vibe_rpc",
+                stage = "invalid_update_envelope",
+                method = frame["method"].as_str().unwrap_or("unknown"),
+                update = frame["params"]["update"]["sessionUpdate"]
+                    .as_str()
+                    .unwrap_or("unknown"),
+                known_session = frame["params"]["sessionId"] == sid,
+                has_turn_id = frame["params"].get("turnId").is_some()
+            );
+        })?;
+        if method == "_identity/read" && metadata(run, u) {
+            continue;
+        }
+        if run.follow_up.is_some() && historical_notice(u) {
+            continue;
+        }
         match u["sessionUpdate"].as_str() {
             Some("usage_update" | "available_commands_update" | "session_info_update") => {}
             Some("current_mode_update") if u["currentModeId"] == MODE => {}
@@ -194,9 +265,30 @@ async fn call(wire: &mut Rpc<'_>, id: u64, method: &str, params: Value) -> Resul
                 if params["configId"] == "model" && u["currentModelId"] == params["value"] => {}
             Some("config_option_update")
                 if setting(&u["configOptions"], "mode", Some(MODE))? == MODE => {}
-            _ => return Err(E::PolicyUnsupported),
+            _ => {
+                #[cfg(test)]
+                tracing::info!(
+                    event = "conformance_vibe_rpc",
+                    stage = "unexpected_setup_notification",
+                    method,
+                    update = u["sessionUpdate"].as_str().unwrap_or("unknown")
+                );
+                return Err(E::PolicyUnsupported);
+            }
         }
     }
+}
+
+fn retry_notice(frame: &Value, sid: &str) -> bool {
+    let params = &frame["params"];
+    frame["jsonrpc"] == "2.0"
+        && frame["method"] == "_session/retrying"
+        && frame.get("id").is_none()
+        && frame.get("error").is_none()
+        && frame.get("result").is_none()
+        && params["sessionId"] == sid
+        && params["category"].as_str().is_some_and(rpc::token)
+        && params["detail"].is_string()
 }
 
 fn observed(run: &WorkerRun, options: &Value) -> Result<[u8; 32], E> {
@@ -223,10 +315,17 @@ fn metadata(run: &WorkerRun, u: &Value) -> bool {
     }
 }
 
-async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -> Result<(), E> {
+async fn turn(
+    wire: &mut Rpc<'_>,
+    run: &WorkerRun,
+    base: String,
+    store: &Path,
+    keyring: bool,
+) -> Result<(), E> {
     let requested = wire.native_open(run, store).await?;
     let init = call(
         wire,
+        run,
         1,
         "initialize",
         json!({"protocolVersion":1,"clientCapabilities":{},
@@ -241,23 +340,34 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -
     {
         return Err(E::PolicyUnsupported);
     }
-    let status = call(wire, 2, "_auth/status", json!({})).await?;
+    let status = call(wire, run, 2, "_auth/status", json!({})).await?;
     if status["authenticated"] != true
         || !status["configError"].is_null()
         || !status["customDomain"].is_null()
+        || (keyring && status["authState"] != "os_keyring")
     {
         return Err(E::AuthRequired);
     }
-    let expected = if evidence::empty(run, store) {
+    let expected = if !keyring && evidence::empty(run, store) {
         None
     } else {
         requested.clone()
     };
-    let inventory = call(wire, 3, "session/list", json!({"cwd":run.cwd})).await?;
+    let inventory = call(wire, run, 3, "session/list", json!({"cwd":run.cwd})).await?;
     if !listed(&inventory, &run.cwd, expected.as_deref()) {
         return Err(E::PolicyUnsupported);
     }
-    let restore = wire.resolve(run, store, requested).await?;
+    let restore = if keyring {
+        if requested
+            .as_deref()
+            .is_some_and(|id| !rpc::vibe_keyring_session(run, store, id))
+        {
+            return Err(E::PolicyUnsupported);
+        }
+        requested
+    } else {
+        wire.resolve(run, store, requested).await?
+    };
     if expected != restore {
         return Err(E::PolicyUnsupported);
     }
@@ -266,10 +376,11 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -
     let opened = if let Some(id) = restore.as_deref() {
         let mut frame = worker_load(&init, &run.cwd, id).ok_or(E::PolicyUnsupported)?;
         frame["params"]["mcpServers"] = servers;
-        call(wire, 4, "session/load", frame["params"].take()).await?
+        call(wire, run, 4, "session/load", frame["params"].take()).await?
     } else {
         call(
             wire,
+            run,
             4,
             "session/new",
             json!({"cwd":run.cwd,"mcpServers":servers}),
@@ -292,6 +403,7 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -
         if setting(&options, key, Some(value))? != value || key == "mode" {
             let changed = call(
                 wire,
+                run,
                 id,
                 "session/set_config_option",
                 json!({"sessionId":sid,"configId":key,"value":value}),
@@ -299,21 +411,41 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -
             .await?;
             options = changed["configOptions"].clone();
             if setting(&options, key, None)? != value || setting(&options, "mode", None)? != MODE {
+                #[cfg(test)]
+                tracing::info!(
+                    event = "conformance_vibe_rpc",
+                    stage = "effective_option_mismatch",
+                    key,
+                    mode = setting(&options, "mode", None).ok(),
+                    current = setting(&options, key, None).ok()
+                );
                 return Err(E::PolicyUnsupported);
             }
         }
     }
+    if keyring {
+        let identity = call(wire, run, 9, "_identity/read", json!({"sessionId":sid})).await?;
+        let principal = rpc::vibe_principal(run, &identity, &status["customDomain"])?;
+        wire.authenticate_vibe(run, principal).await?;
+    }
     let policy = effective(observed(run, &options)?, server.as_ref());
     let mut prompt = wire.prompt(run, store, sid, Some(policy), base).await?;
+    #[cfg(test)]
+    tracing::info!(event = "conformance_vibe_rpc", stage = "host_prompt_grant");
     if server.is_some() {
         prompt = codedb_vibe::guided(&prompt);
     }
     wire.dispatch(
         &json!({"jsonrpc":"2.0","id":8,"method":"session/prompt",
             "params":{"sessionId":sid,"prompt":[{"type":"text","text":prompt}]}}),
-        |frame| update(frame, sid).is_ok_and(|u| metadata(run, u)),
+        |frame| {
+            update(frame, sid)
+                .is_ok_and(|u| metadata(run, u) || (restore.is_some() && historical_notice(u)))
+        },
     )
     .await?;
+    #[cfg(test)]
+    tracing::info!(event = "conformance_vibe_rpc", stage = "prompt_written");
     #[cfg(test)]
     crate::worker_execution::conformance::sent();
     wire.cancel =
@@ -321,13 +453,31 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -
     loop {
         let frame = wire.next().await?;
         if frame.get("method").is_none() {
-            return if result(&frame, 8)?["stopReason"] == "end_turn" {
-                Ok(())
-            } else {
-                Err(E::Protocol)
-            };
+            #[cfg(test)]
+            tracing::info!(event = "conformance_vibe_rpc", stage = "prompt_terminal");
+            if result(&frame, 8)?["stopReason"] != "end_turn" {
+                return Err(E::Protocol);
+            }
+            // Closing stdin lets Vibe's ACP server own shutdown after the
+            // terminal response. The Host verifies the checkpoint after reap.
+            return Ok(());
         }
-        let u = update(&frame, sid)?;
+        if retry_notice(&frame, sid) {
+            continue;
+        }
+        let u = update(&frame, sid).inspect_err(|_| {
+            #[cfg(test)]
+            tracing::info!(
+                event = "conformance_vibe_rpc",
+                stage = "invalid_turn_envelope",
+                method = frame["method"].as_str().unwrap_or("unknown"),
+                update = frame["params"]["update"]["sessionUpdate"]
+                    .as_str()
+                    .unwrap_or("unknown"),
+                known_session = frame["params"]["sessionId"] == sid,
+                has_turn_id = frame["params"].get("turnId").is_some()
+            );
+        })?;
         if metadata(run, u) {
             continue;
         }
@@ -336,7 +486,15 @@ async fn turn(wire: &mut Rpc<'_>, run: &WorkerRun, base: String, store: &Path) -
                 wire.visible(&u["content"]["text"])?;
             }
             Some("agent_thought_chunk" | "plan" | "tool_call" | "tool_call_update") => {}
-            _ => return Err(E::Protocol),
+            _ => {
+                #[cfg(test)]
+                tracing::info!(
+                    event = "conformance_vibe_rpc",
+                    stage = "unexpected_turn_notification",
+                    update = u["sessionUpdate"].as_str().unwrap_or("unknown")
+                );
+                return Err(E::Protocol);
+            }
         }
     }
 }
@@ -374,5 +532,15 @@ mod tests {
             Replay::default().discard(&frame, &id),
             Err(E::ReplyTooLarge)
         );
+    }
+
+    #[test]
+    fn retry_notice_is_scoped_and_never_accepts_a_request() {
+        let mut frame = json!({"jsonrpc":"2.0","method":"_session/retrying",
+            "params":{"sessionId":"session","category":"provider","detail":"temporary error"}});
+        assert!(retry_notice(&frame, "session"));
+        assert!(!retry_notice(&frame, "other"));
+        frame["id"] = json!(42);
+        assert!(!retry_notice(&frame, "session"));
     }
 }

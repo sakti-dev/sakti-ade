@@ -186,6 +186,7 @@ async fn exchange(
             WorkerEvent::Native(event) => {
                 assert!(launched && !sent && event.operation == operation);
                 let response = match event.request {
+                    Request::Principal(_) => panic!("managed fixture has no keyring principal"),
                     Request::Open => {
                         assert!(!opened);
                         opened = true;
@@ -267,10 +268,16 @@ async fn exchange(
 #[tokio::test]
 async fn managed_candidates_do_not_enroll_or_replay() {
     let enrolled = native_registrations();
-    assert_eq!(enrolled.len(), 1);
+    assert_eq!(enrolled.len(), 2);
     assert_eq!(
-        (enrolled[0].agent, enrolled[0].mode),
-        ("pi", PermissionMode::FullAccess)
+        enrolled
+            .iter()
+            .map(|row| (row.agent, row.mode))
+            .collect::<Vec<_>>(),
+        [
+            ("mistral-vibe", PermissionMode::FullAccess),
+            ("pi", PermissionMode::FullAccess)
+        ]
     );
     for entry in candidates().into_iter().filter(|r| r.agent != "pi") {
         let c = case(entry.agent);

@@ -39,6 +39,8 @@ pub(crate) struct Case {
     cut: Cut,
     pub agent: String,
     pub mode: PermissionMode,
+    #[serde(default)]
+    pub vibe_keyring: bool,
     pub attempt: String,
     marker: Option<String>,
 }

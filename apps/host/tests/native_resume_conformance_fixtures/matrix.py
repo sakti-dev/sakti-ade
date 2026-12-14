@@ -28,6 +28,7 @@ class Case:
         self.agent, self.mode, self.acp, _ = row
         self.cut = cut
         self.profile = profile
+        self.profile_file = "config.toml" if self.agent == "mistral-vibe" else "models.json"
         self.mismatch = mismatch
         self.dispatch = "unknown" if cut == "unknown" else "dispatched"
         self.evidence = dict(checks=[])
@@ -76,7 +77,7 @@ class Case:
                 and git(tree, "symbolic-ref", "--short", "HEAD") == branch
                 and not git(tree, "status", "--porcelain", "--untracked-files=all"),
                 "worktree_not_same_clean_pin")
-        credential_source = self.profile / "models.json" if self.profile else self.slot
+        credential_source = self.profile / self.profile_file if self.profile else self.slot
         require(generation(credential_source) == self.generation, "credential_generation_changed")
 
     def scope(self, operation, empty):
@@ -108,6 +109,9 @@ class Case:
             require(host.process.poll() is None, "host_exited_during_turn")
             errors = self.rows("SELECT error_code FROM worker_runs WHERE error_code IS NOT NULL")
             if errors:
+                if self.agent == "mistral-vibe":
+                    host.poll()
+                    self.evidence["last_vibe_stage"] = next(iter(reversed(host.vibe_stages)), None)
                 error = errors[0][0]
                 raise Blocked(error if error in KNOWN else "worker_failed")
             require(not self.rows("SELECT 1 FROM worker_live_actions WHERE automatic=0"),
@@ -203,14 +207,25 @@ class Case:
     def rejects_mismatch(self):
         profile_override = None
         if self.mismatch == "credential":
-            profile_override = self.parent / "different-pi-profile"
+            profile_override = self.parent / "different-profile"
             profile_override.mkdir()
-            _, model = self.config["model"].split("/", 1)
-            (profile_override / "models.json").write_text(json.dumps({"providers": {self.provider: {
-                "api": "openai-completions", "baseUrl": "http://127.0.0.1:1/v1",
-                "apiKey": "different-test-credential", "models": [{"id": model}],
-            }}}))
+            if self.agent == "mistral-vibe":
+                (profile_override / "auth_mechanism.json").write_text('{"mechanism":"api_key"}')
+            else:
+                _, model = self.config["model"].split("/", 1)
+                (profile_override / "models.json").write_text(json.dumps({"providers": {self.provider: {
+                    "api": "openai-completions", "baseUrl": "http://127.0.0.1:1/v1",
+                    "apiKey": "different-test-credential", "models": [{"id": model}],
+                }}}))
             expected = "policy_unsupported"
+        elif self.mismatch == "principal":
+            # Simulate a session previously bound to a different account
+            # without signing in as another user or changing the real login.
+            with closing(sqlite3.connect(self.data / "host.sqlite3")) as db, db:
+                db.execute("UPDATE worker_native_dispatches SET fingerprint=? "
+                           "WHERE operation_id=?", ("0" * 64, self.first[0]))
+            self.first = self.boundaries()[0]
+            expected = "auth_required"
         else:
             tree = self.pin[0]
             tree.rename(tree.with_name(tree.name + "-original"))
@@ -231,7 +246,7 @@ class Case:
         self.evidence["phase"] = "setup"
         self.data.mkdir()
         (self.parent / "fixture").write_text(f"{self.nonce}:{self.aid}:{stamp(self.data)}")
-        if self.agent != "mistral-vibe":
+        if self.agent != "mistral-vibe" or self.profile:
             self.configure()
         with running(self, "setup") as host:
             self.evidence["phase"] = "settings_preflight"
@@ -247,11 +262,16 @@ class Case:
                 require(slot["storage"] == "managed", "worker_slot_unmanaged")
                 read_slot(self, preflight=True)
             self.evidence["phase"] = "install"
-            host.install()
+            try:
+                host.install()
+            except Blocked as error:
+                if self.agent != "mistral-vibe" or not self.profile or str(error) != "install_preflight_failed":
+                    raise
+                host.install()
             self.evidence["checks"].append("systemd_and_pinned_managed_inventory")
         self.evidence["phase"] = "worker_settings"
         if self.profile:
-            self.generation = generation(self.profile / "models.json")
+            self.generation = generation(self.profile / self.profile_file)
         else:
             self.slot, self.generation = provision(self)
         self.evidence["phase"] = "local_seed"
@@ -351,6 +371,11 @@ class Case:
             # the locked Host can reap; never guess at a PID or a unit name.
             with running(self, "cleanup"):
                 require(not unresolved(), "unreconciled_scope")
+        # Vibe seals its bundled plugin cache read-only, including directories.
+        if self.agent == "mistral-vibe":
+            for directory, _, _ in os.walk(self.parent, followlinks=False):
+                path = Path(directory)
+                path.chmod(path.stat().st_mode | 0o700)
         shutil.rmtree(self.parent)
 
     def run(self):
@@ -388,13 +413,17 @@ def run_mode(row, profile=None):
     passed = all(cut.get("restart") == "passed" and "cleanup" not in cut for cut in (first, second))
     result = dict(agent=agent, mode=mode, acp_pin=acp, native_pin=native,
                 before_dispatch_ack=first, after_prompt_write=second, restart_passed=passed,
-                remote_principal="unproven",
-                settings_contract=("configured_pi_profile" if profile else "external_no_managed_worker_slot"
+                remote_principal=("provider_reported_account" if passed and profile
+                                  and agent == "mistral-vibe" else "unproven"),
+                settings_contract=("configured_pi_profile" if profile and agent == "pi"
+                                   else "configured_vibe_keyring" if profile
+                                   else "external_no_managed_worker_slot"
                                    if agent == "mistral-vibe" else "managed"))
     if profile and passed:
         result["mismatch_checks"] = {
             mismatch: Case(row, "unknown", profile, mismatch).run()
-            for mismatch in ("credential", "worktree")
+            for mismatch in (("credential", "principal", "worktree") if agent == "mistral-vibe"
+                             else ("credential", "worktree"))
         }
         result["restart_passed"] = all(
             case.get("restart") == "passed" and "cleanup" not in case
@@ -408,10 +437,14 @@ if __name__ == "__main__":
         raise SystemExit("Use the opted-in live.sh entry point")
     os.umask(0o077)
     rows = json.loads((HERE / "matrix.json").read_bytes())
-    configured = os.getenv("SAKTI_NATIVE_CONFIGURED_PI_DIR")
+    pi_dir = os.getenv("SAKTI_NATIVE_CONFIGURED_PI_DIR")
+    vibe_dir = os.getenv("SAKTI_NATIVE_CONFIGURED_VIBE_DIR")
+    require(not (pi_dir and vibe_dir), "select_one_configured_profile")
+    configured = pi_dir or vibe_dir
     profile = Path(configured).resolve(strict=True) if configured else None
     if profile:
-        rows = [row for row in rows if row[:2] == ["pi", "full_access"]]
+        agent = "mistral-vibe" if vibe_dir else "pi"
+        rows = [row for row in rows if row[:2] == [agent, "full_access"]]
     matrix = [run_mode(row, profile) for row in rows]
     passed = len(matrix) == (1 if profile else 6) and all(r["restart_passed"] for r in matrix)
     print(json.dumps(dict(worker_native_resume=matrix, restart_matrix_passed=passed,

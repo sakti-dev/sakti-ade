@@ -170,6 +170,7 @@ pub(crate) fn verified_identity(run: &WorkerRun, identity: &[u8]) -> Option<Veri
     let config = &run.selection.configuration;
     Some(Verified {
         install: Sha256::digest(identity).into(),
+        requires_principal: false,
         policy: policy(
             run,
             config.model.as_deref()?,
