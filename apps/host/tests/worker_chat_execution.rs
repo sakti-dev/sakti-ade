@@ -815,6 +815,22 @@ fn note() -> Value {
            "source":{"kind":"mission","name":"shared.md"}})
 }
 
+// Capture only this synchronous preparation, never other tests' subscribers.
+fn logged_rejection(f: &Case, prepare: impl FnOnce()) -> Value {
+    let path = f.data.join("rejection.ndjson");
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::sync::Mutex::new(fs::File::create(&path).unwrap()))
+        .finish();
+    tracing::subscriber::with_default(subscriber, prepare);
+    let log = fs::read_to_string(path).unwrap();
+    for forbidden in ["NOT_FOR_LOGS", "/private/", f.project.to_str().unwrap()] {
+        assert!(!log.contains(forbidden));
+    }
+    // Exactly one event, with no raw provider, filesystem or SQL error.
+    serde_json::from_str::<Value>(&log).unwrap()["fields"].take()
+}
+
 #[tokio::test]
 async fn native_grants_only_change_chat_history_not_the_pinned_task() {
     let f = Case::new(&["api"]);
@@ -846,12 +862,38 @@ async fn native_grants_only_change_chat_history_not_the_pinned_task() {
         assert_eq!(task["worker_chat"]["current"]["text"], "continue");
     }
     let too_large = format!("{}{{}}", "x".repeat(256 * 1024 - 2));
-    assert!(run.task_prompt(too_large, true).is_err());
+    let event = logged_rejection(&f, || {
+        assert_eq!(
+            run.task_prompt(too_large, true),
+            Err(RunErrorCode::UnsupportedConfiguration)
+        );
+    });
+    assert_eq!(event["event"], "worker_context_rejected");
+    assert_eq!(event["operation_id"], run.operation_id);
+    assert_eq!(event["reason"], "worker_prompt_budget_exceeded");
+    assert!(event.get("reference_id").is_none());
+    // A valid task at the cap must also fail intact if the Ready-granted
+    // suffix pushes it over. No history or evidence may be trimmed to fit.
+    let full = format!("{}{base}", "x".repeat(256 * 1024 - base.len()));
+    let event = logged_rejection(&f, || {
+        assert_eq!(
+            run.prompt_with_native(full, None),
+            Err(RunErrorCode::UnsupportedConfiguration)
+        );
+    });
+    assert_eq!(event["reason"], "worker_prompt_budget_exceeded");
 }
 
 #[tokio::test]
 async fn corrupt_required_input_fails_before_managed_provider_dispatch() {
-    for failure in ["digest", "metadata", "aggregate"] {
+    for (failure, reason, reference_id) in [
+        ("digest", "reference_digest_mismatch", Some("note")),
+        ("metadata", "reference_metadata_invalid", Some("note")),
+        ("oversize", "reference_budget_exceeded", Some("note")),
+        ("missing", "reference_missing", None),
+        ("unsafe_id", "reference_id_invalid", None),
+        ("aggregate", "reference_batch_budget_exceeded", None),
+    ] {
         let f = Case::new(&["api"]);
         let a = f.reserve("api");
         let h = harnesses::open(&f.data).unwrap();
@@ -862,10 +904,23 @@ async fn corrupt_required_input_fails_before_managed_provider_dispatch() {
         references::insert(&db, MISSION, 0, note(), &"x".repeat(16 * 1024));
         match failure {
             "digest" => db
-                .execute_batch("UPDATE specify_revision_references SET content='changed'")
+                .execute_batch("UPDATE specify_revision_references SET content='NOT_FOR_LOGS'")
                 .unwrap(),
             "metadata" => db
-                .execute_batch("UPDATE specify_revision_references SET metadata_json='{}'")
+                .execute_batch(
+                    "UPDATE specify_revision_references SET metadata_json='/private/NOT_FOR_LOGS'",
+                )
+                .unwrap(),
+            "oversize" => db
+                .execute_batch("UPDATE specify_revision_references SET content=content||'x'")
+                .unwrap(),
+            "missing" => db
+                .execute_batch("UPDATE specify_revision_references SET ordinal=1")
+                .unwrap(),
+            "unsafe_id" => db
+                .execute_batch(
+                    "UPDATE specify_revision_references SET reference_id='/private/NOT_FOR_LOGS'",
+                )
                 .unwrap(),
             _ => {
                 let mut next = note();
@@ -873,6 +928,20 @@ async fn corrupt_required_input_fails_before_managed_provider_dispatch() {
                 references::insert(&db, MISSION, 1, next, &"\n".repeat(8192));
             }
         }
+        let raw: String = db
+            .query_row("SELECT specification FROM build_authorizations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let spec = serde_json::from_str(&raw).unwrap();
+        let event = logged_rejection(&f, || {
+            assert!(reference_delivery::approved(&db, BUILD, &spec, Some(PROJECT)).is_err());
+        });
+        assert_eq!(event["event"], "reference_delivery_rejected");
+        assert_eq!(event["consumer"], "worker");
+        assert_eq!(event["build_id"], BUILD);
+        assert_eq!(event["reason"], reason);
+        assert_eq!(event["reference_id"].as_str(), reference_id);
         let pump = start(&s);
         f.wait(&a, "failed").await;
         stop(pump).await;
@@ -880,7 +949,8 @@ async fn corrupt_required_input_fails_before_managed_provider_dispatch() {
         assert!(!bin.join("sent").exists());
         assert_eq!(
             f.count(
-                "worker_runs WHERE dispatch='not_dispatched' AND process_group IS NULL AND reaped=1"
+                "worker_runs WHERE dispatch='not_dispatched' AND process_group IS NULL AND reaped=1
+                 AND error_code='unsupported_configuration' AND output=''"
             ),
             1
         );

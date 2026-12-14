@@ -13,11 +13,11 @@ impl WorkerRun {
     // Called only by the blocking launch preparations, never by capability
     // probes or inside the dispatch transaction. Do not hold the read snapshot
     // over a process launch, native negotiation or provider call.
-    fn references(&self) -> Result<Vec<reference_delivery::ResolvedReference>> {
+    fn references(&self) -> Result<Vec<reference_delivery::ResolvedReference>, RunErrorCode> {
         if self.build.mission_id != self.specification.mission_id
             || self.build.spec_revision != self.specification.revision
         {
-            return Err(Error::InvalidQuery);
+            return Err(self.reject_context("reference_scope_mismatch"));
         }
         let path = self.data_root.join("host.sqlite3");
         // The isolated native adapter fixtures have no Host database at all.
@@ -25,16 +25,26 @@ impl WorkerRun {
         if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
             return Ok(Vec::new());
         }
-        let mut db = crate::db::open(path, crate::db::Policy::Observation)?;
-        let tx = db.transaction()?;
+        let unavailable = |_| self.reject_context("reference_store_unavailable");
+        let mut db = crate::db::open(path, crate::db::Policy::Observation).map_err(unavailable)?;
+        let tx = db.transaction().map_err(unavailable)?;
+        // The shared reader emits its own row/batch diagnostic exactly once.
         let references = reference_delivery::approved(
             &tx,
             &self.build.build_id,
             &self.specification,
             Some(&self.slice.project_id),
-        )?;
-        tx.commit()?;
+        )
+        .map_err(|_| RunErrorCode::UnsupportedConfiguration)?;
+        tx.commit().map_err(unavailable)?;
         Ok(references)
+    }
+
+    fn bounded_prompt(&self, prompt: String) -> Result<String, RunErrorCode> {
+        if prompt.len() > 256 * 1024 {
+            return Err(self.reject_context("worker_prompt_budget_exceeded"));
+        }
+        Ok(prompt)
     }
 
     /// The adapter supplies a fixed prefix followed by the existing JSON
@@ -45,29 +55,30 @@ impl WorkerRun {
         mut base: String,
         native: bool,
     ) -> Result<String, RunErrorCode> {
-        let invalid = RunErrorCode::UnsupportedConfiguration;
         if self.attempt.build_id != self.build.build_id
             || self.attempt.project_id != self.slice.project_id
             || self.attempt.slice_id != self.slice.id
         {
-            return Err(invalid);
+            return Err(self.reject_context("reference_scope_mismatch"));
         }
-        let references = self.references().map_err(|_| invalid)?;
+        let references = self.references()?;
         if !references.is_empty() {
             if base.pop() != Some('}') {
-                return Err(invalid);
+                return Err(self.reject_context("worker_prompt_invalid"));
             }
             if !base.ends_with('{') {
                 base.push(',');
             }
             base.push_str("\"references\":");
-            base.push_str(&serde_json::to_string(&references).map_err(|_| invalid)?);
+            let evidence = serde_json::to_string(&references)
+                .map_err(|_| self.reject_context("reference_encoding_failed"))?;
+            base.push_str(&evidence);
             base.push('}');
         }
         if !native {
             base = self.prompt_with_chat(base)?;
         }
-        (base.len() <= 256 * 1024).then_some(base).ok_or(invalid)
+        self.bounded_prompt(base)
     }
 
     pub(crate) fn prompt_with_chat(&self, base: String) -> Result<String, RunErrorCode> {
@@ -105,10 +116,7 @@ impl WorkerRun {
         let prompt = self.render(base, history.as_deref())?;
         #[cfg(test)]
         let prompt = super::conformance::frame(self, prompt, history.is_some())?;
-        if prompt.len() > 256 * 1024 {
-            return Err(RunErrorCode::UnsupportedConfiguration);
-        }
-        Ok(prompt)
+        self.bounded_prompt(prompt)
     }
 
     fn render(
@@ -126,12 +134,15 @@ impl WorkerRun {
             || turn.text.contains('\0')
             || self.answer.is_some()
             || self.checkpoint.is_some()
-            || serde_json::to_vec(history.unwrap_or_default())
-                .map_err(|_| invalid)?
-                .len()
-                > HISTORY
         {
             return Err(invalid);
+        }
+        if serde_json::to_vec(history.unwrap_or_default())
+            .map_err(|_| invalid)?
+            .len()
+            > HISTORY
+        {
+            return Err(self.reject_context("worker_history_budget_exceeded"));
         }
         // Preserve a single JSON task object and all provider framing. The
         // closing brace comes from the adapter, never from chat content.

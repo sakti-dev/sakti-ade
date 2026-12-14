@@ -45,10 +45,9 @@ async fn no_store(mut r: Response) -> Response {
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
-impl IntoResponse for Fault {
-    fn into_response(self) -> Response {
-        let code = self.code();
-        let status = match code {
+impl Fault {
+    fn status(&self) -> StatusCode {
+        match self.code() {
             "invalid_request" => StatusCode::BAD_REQUEST,
             "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
             "mission_not_found" | "turn_not_found" | "specification_not_found" => {
@@ -61,7 +60,29 @@ impl IntoResponse for Fault {
             | "policy_unsupported" => StatusCode::UNPROCESSABLE_ENTITY,
             "store_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::CONFLICT,
-        };
+        }
+    }
+
+    fn reference_error(self, reason: &'static str, id: Option<&str>) -> Response {
+        let mut body = json!({"code":self.code(),"reason":reason});
+        if let Some(id) = id {
+            body["reference_id"] = json!(id);
+        }
+        (self.status(), Json(body)).into_response()
+    }
+
+    fn reference_storage(self) -> Response {
+        match self.code() {
+            "store_unavailable" => self.reference_error("reference_store_unavailable", None),
+            _ => self.into_response(),
+        }
+    }
+}
+
+impl IntoResponse for Fault {
+    fn into_response(self) -> Response {
+        let code = self.code();
+        let status = self.status();
         match self {
             Fault::Stale(specification) => (
                 status,
@@ -73,6 +94,13 @@ impl IntoResponse for Fault {
     }
 }
 async fn body<T: DeserializeOwned + Serialize>(request: Request, limit: usize) -> ResultOf<T> {
+    Ok(body_and_wire::<T>(request, limit).await?.0)
+}
+
+async fn body_and_wire<T: DeserializeOwned + Serialize>(
+    request: Request,
+    limit: usize,
+) -> ResultOf<(T, Value)> {
     let data = to_bytes(request.into_body(), limit).await.map_err(|e| {
         use std::error::Error;
         if e.source()
@@ -90,7 +118,7 @@ async fn body<T: DeserializeOwned + Serialize>(request: Request, limit: usize) -
     if serde_json::to_value(&parsed)? != wire {
         return Err(INVALID);
     }
-    Ok(parsed)
+    Ok((parsed, wire))
 }
 fn op<T: Serialize>(mission: &str, id: &str, kind: &'static str, payload: &T) -> ResultOf<Op> {
     Ok(Op {
@@ -279,13 +307,51 @@ async fn preview(
     Ok(Json(json!({ "references": references })))
 }
 
+// Capture returns one Fault for the entire batch, not an index. Retain
+// only an unambiguous, printable ID from the already compared wire object.
+// Never probe a checkout again or guess which of several selections failed.
+fn sole_reference_id(wire: &Value) -> Option<String> {
+    let [item] = wire.get("references")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let id = item.get("id")?.as_str()?;
+    ((1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then(|| id.to_owned())
+}
+
+fn capture_failure(fault: Fault, id: Option<&str>) -> Response {
+    let reason = match (fault.code(), id) {
+        ("invalid_request", Some(_)) => "reference_invalid_or_unreadable",
+        ("invalid_request", None) => "reference_batch_invalid_or_unreadable",
+        ("request_too_large", Some(_)) => "reference_budget_exceeded",
+        ("request_too_large", None) => "reference_batch_budget_exceeded",
+        ("store_unavailable", _) => {
+            return fault.reference_error("reference_capture_unavailable", None);
+        }
+        // The writer owns conflicts, including the stale specification body.
+        _ => return fault.into_response(),
+    };
+    fault.reference_error(reason, id)
+}
+
 async fn save_referenced(
     State(s): State<Specify>,
     Path(id): Path<String>,
     request: Request,
-) -> ResultOf<(StatusCode, Json<references::Preview>)> {
+) -> axum::response::Result<(StatusCode, Json<references::Preview>)> {
     let id = context::uuid(&id)?;
-    let mut q: references::Draft = body(request, 128 * 1024).await?;
+    let (mut q, wire) = body_and_wire::<references::Draft>(request, 128 * 1024)
+        .await
+        .map_err(|fault| match fault.code() {
+            "request_too_large" => fault.reference_error("reference_request_too_large", None),
+            "invalid_request" => fault.reference_error("invalid_reference_request", None),
+            _ => fault.into_response(),
+        })?;
+    let reference_id = sole_reference_id(&wire);
+    drop(wire);
     q.request_id = context::uuid(&q.request_id)?;
     context::validate_content(&mut q.content)?;
     // The existing SQL kind is "save". Required references (even []) keep
@@ -293,7 +359,11 @@ async fn save_referenced(
     let identity = op(&id, &q.request_id, "save", &q)?;
     let guard = s.0.resolving.lock().await;
     let check = identity.clone();
-    if let Some(previous) = s.read(move |c| references::replay(c, &check)).await? {
+    if let Some(previous) = s
+        .read(move |c| references::replay(c, &check))
+        .await
+        .map_err(Fault::reference_storage)?
+    {
         return Ok((StatusCode::OK, Json(previous)));
     }
     let m = s.mission(&id).await?;
@@ -301,8 +371,12 @@ async fn save_referenced(
     s.writable_hint(&m).await?;
     let captured = tokio::time::timeout(Duration::from_secs(30), references::capture(&s, m, q))
         .await
-        .map_err(|_| STORE)??;
-    let (created, preview) = s.write(move |c| captured.save(c, &identity)).await?;
+        .map_err(|_| STORE.reference_error("reference_capture_timeout", None))?
+        .map_err(|fault| capture_failure(fault, reference_id.as_deref()))?;
+    let (created, preview) = s
+        .write(move |c| captured.save(c, &identity))
+        .await
+        .map_err(Fault::reference_storage)?;
     drop(guard);
     let status = if created {
         s.materialize(preview.specification.clone()).await;

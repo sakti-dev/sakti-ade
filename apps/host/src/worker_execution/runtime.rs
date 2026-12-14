@@ -1,5 +1,5 @@
 use super::{
-    PermissionProof, Service, WorkerEvent, WorkerPort, native_resume,
+    PermissionProof, Service, WorkerEvent, WorkerPort, WorkerRun, native_resume,
     store::{self, Exit, Job},
 };
 use crate::{
@@ -26,6 +26,20 @@ pub(super) fn gone(group: i32) -> bool {
     group > 1
         && unsafe { libc::kill(-group, 0) } < 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+impl WorkerRun {
+    // Operator detail belongs in the Host log, never in a provider prompt,
+    // the Worker transcript or a new public run/status error code.
+    pub(super) fn reject_context(&self, reason: &'static str) -> Code {
+        let operation = uuid(&self.operation_id);
+        tracing::warn!(
+            event = "worker_context_rejected",
+            operation_id = operation.as_deref(),
+            reason,
+        );
+        Code::UnsupportedConfiguration
+    }
 }
 
 pub(crate) fn managed_port(harnesses: Harnesses) -> WorkerPort {

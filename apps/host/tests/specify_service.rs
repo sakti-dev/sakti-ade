@@ -1064,6 +1064,80 @@ async fn rejects_wrong_scope_unsafe_paths_nonregular_bytes_and_noncommit_inputs(
 }
 
 #[tokio::test]
+async fn attachment_errors_identify_only_a_safe_singleton_and_never_consume_the_request() {
+    let f = Fixture::start().await;
+    let (api, _) = f.repo(API, "NOT_FOR_ERRORS");
+    let absolute = api.join(DOC);
+    let worktree = json!({"kind":"worktree"});
+    for path in [absolute.to_str().unwrap(), "missing.md"] {
+        let q = referenced(0, vec![file(API, path, worktree.clone())]);
+        assert_eq!(
+            f.put_refs(&q).await,
+            (
+                400,
+                json!({"code":"invalid_request","reason":"reference_invalid_or_unreadable",
+                       "reference_id":"z-api"})
+            )
+        );
+    }
+    for selections in [
+        vec![note("/private/NOT_FOR_ERRORS", "hidden")],
+        vec![note(&"a".repeat(65), "hidden")],
+        vec![note("first", "ok"), note("second", "NOT_FOR_ERRORS\0")],
+    ] {
+        assert_eq!(
+            f.put_refs(&referenced(0, selections)).await,
+            (
+                400,
+                json!({"code":"invalid_request","reason":"reference_batch_invalid_or_unreadable"})
+            )
+        );
+    }
+    let pair = vec![
+        note("left", &"x".repeat(16 * 1024)),
+        note("right", &"\n".repeat(8192)),
+    ];
+    assert_eq!(
+        f.put_refs(&referenced(0, pair)).await,
+        (
+            413,
+            json!({"code":"request_too_large","reason":"reference_batch_budget_exceeded"})
+        )
+    );
+    let mut q = referenced(0, vec![note("criteria_1", &"x".repeat(16 * 1024 + 1))]);
+    assert_eq!(
+        f.put_refs(&q).await,
+        (
+            413,
+            json!({"code":"request_too_large","reason":"reference_budget_exceeded",
+                   "reference_id":"criteria_1"})
+        )
+    );
+    assert_eq!(f.get("/specification").await["current"], Value::Null);
+    q["references"][0]["input"]["text"] = json!("fit");
+    let (status, saved) = f.put_refs(&q).await;
+    assert_eq!(status, 201);
+    assert_eq!(saved["references"][0]["text"], "fit");
+    assert!(saved.get("reason").is_none());
+    assert_eq!(f.put_refs(&q).await, (200, saved));
+    q["references"][0]["input"]["text"] = json!("changed");
+    assert_eq!(
+        f.put_refs(&q).await,
+        (409, json!({"code":"request_id_conflict"}))
+    );
+    q["request_id"] = json!(uid());
+    let (status, stale) = f.put_refs(&q).await;
+    assert_eq!(status, 409);
+    assert_eq!(stale["code"], "specification_conflict");
+    assert_eq!(stale["specification"]["current"]["revision"], 1);
+    assert!(stale.get("reason").is_none());
+    assert_eq!(
+        f.get("/specification").await["approved_revision"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
 async fn bounds_apply_to_utf8_and_the_complete_serialized_array() {
     let f = Fixture::start().await;
     let mut wrong = note("ok", "text");
@@ -1128,7 +1202,11 @@ async fn reference_failure_rolls_back_gate_rows_and_replay_and_corruption_fails_
     )
     .unwrap();
     let q = referenced(0, vec![note("first", "1"), note("second", "2")]);
-    assert_eq!(f.put_refs(&q).await.0, 503);
+    let unavailable = (
+        503,
+        json!({"code":"store_unavailable","reason":"reference_store_unavailable"}),
+    );
+    assert_eq!(f.put_refs(&q).await, unavailable);
     for table in [
         "specify_operations",
         "mission_delivery_gate",
@@ -1166,7 +1244,7 @@ async fn reference_failure_rolls_back_gate_rows_and_replay_and_corruption_fails_
         .unwrap();
         let path = "/specification/revisions/1/references";
         assert_eq!(f.http(Method::GET, path, None).await.0, 503, "{change}");
-        assert_eq!(f.put_refs(&q).await.0, 503);
+        assert_eq!(f.put_refs(&q).await, unavailable);
         assert_eq!(f.post(APPROVE, &approval(1)).await.0, 503);
         assert_eq!(f.save(&draft(1, "don't propagate")).await.0, 503);
         db.execute(
