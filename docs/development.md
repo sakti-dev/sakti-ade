@@ -241,30 +241,29 @@ paired live commands are [in the acceptance guide](../apps/host/tests/native_res
 
 | Provider and pins | Plan | Work Slice Worker | Independent Verify |
 |---|---|---|---|
-| Codex: ACP 2.14.0; installed CLI 0.174.0 tested, managed 0.176.0 | P: no proven tool allowlist. `available_probe_cannot_grant_`. Live: Host rejected. | W: Full Access app-server, trusted installed first; managed fallback only at resolution. File-backed ChatGPT identity, process binding and explicit reasoning effort for native continuation. `codex_worker_adapter`, `managed_candidates_do_not_enroll_or_replay`. Live: both fresh turns passed on rerun; first managed `protocol_error` unexplained. Installed passed both cuts and identity, credential, runtime and worktree mismatches; managed restart in conformance Host only. | V: blocked before launch even for a frozen selection. `role_ports_reject_`. Live: Host rejected. |
+| Codex: ACP 2.14.0; installed CLI 0.174.0 tested, managed 0.176.0 | P: direct stock `codex app-server` runner with stripped bundled `model_catalog_json`, disabled tool/feature flags, `sandbox: "read-only"`, `approvalPolicy: "never"`, `ephemeral: true`, private empty cwd, and Host RPC tool-frame rejection. History persists via Host SQLite. `codex_role_runner_`, `available_probe_cannot_grant_`. | W: Full Access app-server, trusted installed first; managed fallback only at resolution. File-backed ChatGPT identity, process binding and explicit reasoning effort for native continuation. `codex_worker_adapter`, `managed_candidates_do_not_enroll_or_replay`. Live: both fresh turns passed on rerun; first managed `protocol_error` unexplained. Installed passed both cuts and identity, credential, runtime and worktree mismatches; managed restart in conformance Host only. | V: direct stock `codex app-server` runner with the same stripped catalog, disabled features, read-only sandbox, empty private cwd, and strict RPC frame guard; no grant or history. `codex_role_runner_`, `live_independent_verify`. |
 | Antigravity: managed ACP/CLI 1.5.29 | P: local tool policy unproven. `available_probe_cannot_grant_`. Live: Host rejected. | W: Full Access only, Google Worker Settings slot, pinned ACP and scoped Host responder. `antigravity_worker_adapter` passed in supplied baseline; `offline_role_preflight_` added. Live: missing configured slot. No production continuation without positive principal and resume proof. | V: blocked, no Worker route. `role_ports_reject_`. Live: Host rejected. |
 | Pi: managed pi-acp 0.0.36, native 0.99.0 | P: isolated RPC, no built-ins/discovery; optional scoped proposals only. Declarative profile, bound private history. `plan_freezes_selection_`, `agent_toolkits`. Live: `kei/gpt-6-luna` retained context after restart. | W: configured Full Access, native `switch_session` with thought level. Managed slots and restricted Ask/Accept Edits remain separate. `pi_worker_adapter`, `worker_restricted_permissions`. Live: `kei/glm-5.3-flash` dispatched, reaped and saved a clean boundary. | V: private fresh RPC `--no-session --no-tools --no-extensions`, no grant. `isolated_pi_verify`, `non_json_partial_timeout_`, `queued_independent_reviewer_`. Live: `kei/glm-5.3-flash` returned `invalid_response` before the exact footer fix. Other trials timed out with non-JSON partials. Post-fix live Verify passed with the same model in the local Host. |
 | Mistral Vibe: managed 3.2.1; live model `mistral-large-4-0` | P: restricted ACP, scoped proposals only if negotiated, bound keyring `session/load`. `role_plan_uses_`, `agent_toolkits`. Live: context survived restart. | W: managed Full Access ACP, keyring and thinking option for native continuation; other supported external credentials fresh only. `composed_vibe_preserves_`. Live: dispatched with clean boundary. | V: restricted fresh ACP with deny filters, no connectors, MCP or grant. `role_ports_reject_`, `restart_gap_cleanliness_`. Live: dedicated provider fixture accepted `findings`. |
 
-**Why four gates remain.** A positive probe, existing Worker receipt, empty
-cwd or denied permission request is not proof that no built-in can run.
-For both roles require a pin-bound, fail-closed effective allowlist **before**
-any prompt: no native read/search, process, edit, external connectors, extension
-tools, delegation or Worker mutation. Verify has no grants. Plan may add only
-the Host's session-bound proposal surface, never approval, execution or Merge.
+**Read-only role isolation and remaining Antigravity gates.** A positive probe,
+existing Worker receipt, empty cwd or denied permission request alone is not
+proof that no built-in can run. Verify can read pinned implementation files
+through the Host when its transport negotiates the review grant. Plan may add
+only the Host's session-bound proposal surface, never approval, execution or
+Merge.
 
-* [Codex ACP 2.14.0 launcher](https://raw.githubusercontent.com/agentclientprotocol/codex-acp/v2.14.0/src/CodexCli.ts)
-  can use the bundled CLI. The tool registries in
-  [0.174.0](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/core/src/tools/spec_plan.rs)
-  and [0.176.0](https://raw.githubusercontent.com/openai/codex/rust-v0.176.0/codex-rs/core/src/tools/spec_plan.rs)
-  combine core, MCP and extension sources with dynamic tools. Empty dynamic
-  tools do not replace those sources. `read-only` sandboxing is not a no-read
-  or no-process contract. The thread/start schemas for
-  [0.174.0](https://raw.githubusercontent.com/openai/codex/rust-v0.174.0/codex-rs/app-server-protocol/schema/json/v2/ThreadStartParams.json)
-  and [0.176.0](https://raw.githubusercontent.com/openai/codex/rust-v0.176.0/codex-rs/app-server-protocol/schema/json/v2/ThreadStartParams.json)
-  lack the required effective-policy proof. Require an authoritative
-  deny-all registry profile and pre-turn confirmation including deferred and
-  nested tools, not the Full Access Worker command or a sandbox flag.
+* **Codex** Plan and Verify run stock `codex app-server` directly (never
+  `codex-acp`) inside an ephemeral `0700` `CODEX_HOME` with a stripped bundled
+  `model_catalog_json` (generated from `codex debug models --bundled` with
+  `shell_type="disabled"`, `tool_mode="direct"`, `apply_patch_tool_type=null`,
+  `experimental_supported_tools=[]`, `supports_search_tool=false`, and
+  `multi_agent_version="disabled"`), disabled tool/feature flags,
+  `sandbox: "read-only"`, `approvalPolicy: "never"`, `ephemeral: true`, an
+  empty `0700` cwd, and Host RPC guards that reject tool items and
+  provider-initiated requests. Codex Verify uses the supplied evidence inline.
+  The catalog and feature overrides configure stock Codex. The app-server
+  does not attest its effective tool inventory before dispatch.
 * [AGY ACP](https://antigravity.google/docs/ide/extensions/acp/) documents
   `--agent`. A [private main agent](https://antigravity.google/docs/build-plugins/)
   with `subagent: false`, only `send_message` and both inheritance flags off
@@ -276,19 +275,10 @@ the Host's session-bound proposal surface, never approval, execution or Merge.
   protected 1.5.29 or that this later fix alone suffices. Require an enforced,
   identifiable ACP primary profile with no fallback and an exact capability
   echo. Test missing/malformed profiles and a forbidden action before enrollment.
+  Antigravity therefore remains `policy_unsupported` for Plan and Verify.
 
-Until then select the restricted Vibe path explicitly; there is no automatic
-provider fallback. Do not give a reviewer a Worker home, credential slot,
-approval responder or native resume checkpoint.
-
-On installed Codex 0.174.0, a read-only `codex exec` loopback capture with
-`gpt-6-luna` included tool declarations in an `additional_tools` input item.
-A second capture had zero declarations after disabling the model's built-ins
-in a local catalog and applying CLI feature overrides. That configuration
-also completed live text and structured JSON probes using the installed
-login. Codex managed requirements can replace the local catalog before
-dispatch, so the captured configuration alone does not qualify the CLI for
-Plan or Verify. [Catalog precedence in Codex 0.174.0](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/config/src/config_requirements.rs#L1980).
+Do not give a reviewer a Worker home, credential slot, approval responder or
+native resume checkpoint.
 
 Verify retains Kei's attribution footer in the transcript. When a Pi reviewer
 uses a `kei/` model, verdict parsing strips the exact footer before validating

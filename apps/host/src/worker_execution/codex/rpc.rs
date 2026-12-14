@@ -190,7 +190,9 @@ fn codex_install(h: &Harnesses, spec: &Spec) -> Option<(PathBuf, Value)> {
     local_codex(h).or_else(|| checked_install(h, spec))
 }
 
-pub(crate) use super::providers::codex::Login as CodexLogin;
+pub(crate) use super::providers::codex::{
+    Login as CodexLogin, locate_managed as locate_codex, reply as codex_reply,
+};
 
 pub(crate) fn vibe_keyring_verified(
     h: &Harnesses,
@@ -736,6 +738,56 @@ struct NativeState<'a> {
     phase: Phase,
 }
 
+const FRAME_LIMIT: usize = 1024 * 1024;
+
+pub(crate) async fn send_frame(input: &mut ChildStdin, frame: &Value) -> Result<(), E> {
+    let mut bytes = serde_json::to_vec(frame).map_err(|_| E::Protocol)?;
+    if bytes.len() > FRAME_LIMIT {
+        return Err(E::Protocol);
+    }
+    bytes.push(b'\n');
+    timeout(Duration::from_secs(5), input.write_all(&bytes))
+        .await
+        .map_err(|_| E::Timeout)?
+        .map_err(|_| E::Protocol)
+}
+
+pub(crate) async fn read_frame(
+    output: &mut BufReader<ChildStdout>,
+    remaining: usize,
+    skip_blank_lines: bool,
+) -> Result<(Value, usize), E> {
+    let mut bytes = Vec::new();
+    let mut used = 0;
+    loop {
+        let limit = FRAME_LIMIT.min(remaining - used);
+        bytes.clear();
+        output
+            .take((limit + 2) as u64)
+            .read_until(b'\n', &mut bytes)
+            .await
+            .map_err(|_| E::Protocol)?;
+        if bytes.pop() != Some(b'\n') || bytes.len() > limit {
+            return Err(E::Protocol);
+        }
+        used += bytes.len();
+        if skip_blank_lines && bytes.iter().all(u8::is_ascii_whitespace) {
+            // Charge the newline too, so blank frames consume the budget.
+            if used == remaining {
+                return Err(E::Protocol);
+            }
+            used += 1;
+            continue;
+        }
+        let Unique(frame) = serde_json::from_slice(&bytes).map_err(|_| E::Protocol)?;
+        return if frame.is_object() {
+            Ok((frame, used))
+        } else {
+            Err(E::Protocol)
+        };
+    }
+}
+
 pub(crate) struct Rpc<'a> {
     tree: &'a Tree,
     keyring: bool,
@@ -975,15 +1027,7 @@ impl Rpc<'_> {
     }
 
     pub async fn send(&mut self, frame: &Value) -> Result<(), E> {
-        let mut bytes = serde_json::to_vec(frame).map_err(|_| E::Protocol)?;
-        if bytes.len() > 1024 * 1024 {
-            return Err(E::Protocol);
-        }
-        bytes.push(b'\n');
-        timeout(Duration::from_secs(5), self.input.write_all(&bytes))
-            .await
-            .map_err(|_| E::Timeout)?
-            .map_err(|_| E::Protocol)
+        send_frame(&mut self.input, frame).await
     }
 
     pub async fn dispatch(
@@ -1057,47 +1101,22 @@ impl Rpc<'_> {
         } else {
             self.first
         };
-        let mut data = vec![];
-        loop {
-            let buf = timeout_at(deadline, self.output.fill_buf())
-                .await
-                .map_err(|_| E::Timeout)?
-                .map_err(|_| E::Protocol)?;
-            if buf.is_empty() {
-                #[cfg(test)]
-                if self.keyring {
-                    tracing::info!(
-                        event = "conformance_provider_rpc",
-                        stage = "provider_stdout_closed"
-                    );
-                }
-                return Err(E::Protocol);
-            }
-            let end = buf.iter().position(|b| *b == b'\n');
-            let len = end.unwrap_or(buf.len());
-            self.bytes += len;
-            if len + data.len() > 1024 * 1024 || self.bytes > 8 * 1024 * 1024 {
-                return Err(E::Protocol);
-            }
-            data.extend_from_slice(&buf[..len]);
-            self.output.consume(len + usize::from(end.is_some()));
-            if end.is_some() {
-                break;
-            }
-        }
-        let Unique(frame) = serde_json::from_slice(&data).map_err(|_| {
+        let (frame, bytes) = timeout_at(
+            deadline,
+            read_frame(&mut self.output, 8 * 1024 * 1024 - self.bytes, false),
+        )
+        .await
+        .map_err(|_| E::Timeout)?
+        .inspect_err(|_| {
             #[cfg(test)]
             if self.keyring {
                 tracing::info!(
                     event = "conformance_provider_rpc",
-                    stage = "provider_invalid_json"
+                    stage = "provider_invalid_frame"
                 );
             }
-            E::Protocol
         })?;
-        if !frame.is_object() {
-            return Err(E::Protocol);
-        }
+        self.bytes += bytes;
         Ok(frame)
     }
 

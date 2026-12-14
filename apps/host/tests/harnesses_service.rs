@@ -218,8 +218,9 @@ async fn role_ports_reject_unproven_tools_private_cwd_drift_and_stale_probe() {
     let host = Host::new();
     host.fake("config");
     host.h.preflight_default().await.unwrap();
-    // Receipt-valid synthetic Worker packages plus the controlled ACP peer
+    // A receipt-valid synthetic Antigravity package plus the controlled ACP peer
     // still cannot start either role. The descriptor/version is not policy.
+    // A synthetic codex-acp peer must also never be invoked by Codex's native role runner.
     let mut calls = Vec::new();
     for agent in ["codex", "antigravity"] {
         harnesses::worker_rpc::fixture::install_with_peer(
@@ -261,15 +262,13 @@ async fn role_ports_reject_unproven_tools_private_cwd_drift_and_stale_probe() {
             .into_iter()
             .collect();
         let before = prompted();
-        for agent in ["codex", "antigravity"] {
-            let mut unsupported = run.clone();
-            unsupported.selection.configuration.agent_id = agent.into();
-            let failure = host.invoke(unsupported).await.1.unwrap_err();
-            assert_eq!(
-                (failure.code, failure.dispatch),
-                (E::PolicyUnsupported, D::NotDispatched)
-            );
-        }
+        let mut unsupported = run.clone();
+        unsupported.selection.configuration.agent_id = "antigravity".into();
+        let failure = host.invoke(unsupported).await.1.unwrap_err();
+        assert_eq!(
+            (failure.code, failure.dispatch),
+            (E::PolicyUnsupported, D::NotDispatched)
+        );
         assert!(calls.iter().all(|file| !file.exists()));
         let foreign = run.cwd.join("untrusted");
         fs::write(&foreign, "never include this file").unwrap();
@@ -416,12 +415,7 @@ async fn exercise_review(host: &Host, agent: &str, mode: &str, calls: usize) {
 
 #[tokio::test]
 async fn verify_requires_explicit_snapshot_negotiation_and_denies_every_other_tool() {
-    for (mode, calls) in [
-        ("scoped", 2),
-        ("legacy", 0),
-        ("malformed", 0),
-        ("stale", 1),
-    ] {
+    for (mode, calls) in [("scoped", 2), ("legacy", 0), ("malformed", 0), ("stale", 1)] {
         let host = Host::new();
         host.fake(mode);
         fs::write(
@@ -585,4 +579,9 @@ async fn status_is_offline_version_checked_and_interrupted_operations_survive_re
     )
     .await;
     assert_eq!(replay["error_code"], "interrupted");
+}
+
+#[tokio::test]
+async fn codex_role_runner_enforces_stripped_catalog_and_rpc_guards() {
+    harnesses::codex_role_tests::assert_role_runner_guards().await;
 }

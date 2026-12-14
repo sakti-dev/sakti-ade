@@ -140,20 +140,33 @@ impl Harnesses {
                         .into_iter()
                         .take(5)
                     {
-                        match session::exchange_inner(
-                            &h.0.root,
-                            &req.cwd,
-                            rec,
-                            &path,
-                            Some(&input),
-                            stop.clone(),
-                            h.0.stop.subscribe(),
-                            None,
-                            tools.as_ref(),
-                            None,
-                        )
-                        .await
-                        {
+                        let outcome = if rec.key() == "codex" && role.is_some() {
+                            providers::codex::exchange(
+                                &h.0.root,
+                                &req.cwd,
+                                rec,
+                                &path,
+                                Some(&input),
+                                stop.clone(),
+                                h.0.stop.subscribe(),
+                            )
+                            .await
+                        } else {
+                            session::exchange_inner(
+                                &h.0.root,
+                                &req.cwd,
+                                rec,
+                                &path,
+                                Some(&input),
+                                stop.clone(),
+                                h.0.stop.subscribe(),
+                                None,
+                                tools.as_ref(),
+                                None,
+                            )
+                            .await
+                        };
+                        match outcome {
                             Ok(v) => {
                                 return v
                                     .completion
@@ -204,6 +217,9 @@ impl Harnesses {
     }
 }
 
+#[cfg(test)]
+#[allow(unused_imports, reason = "Used by harnesses_service Codex role tests")]
+pub(crate) use providers::codex::tests as codex_role_tests;
 #[cfg(test)]
 mod testing;
 

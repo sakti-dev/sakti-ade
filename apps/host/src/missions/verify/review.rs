@@ -139,7 +139,10 @@ impl Ports {
                 let mut adapter = reviewer.clone();
                 Box::pin(async move {
                     let prompt = serde_json::to_string(&request);
-                    let policy = if let Some((grant, read)) = request.snapshot {
+                    // Codex app-server runs this role with a stripped tool catalog.
+                    let policy = if let Some((grant, read)) = request.snapshot
+                        && request.reviewer.configuration.agent_id != "codex"
+                    {
                         adapter.harness = grant(&request.run_id, &request.reviewer, read);
                         READ
                     } else {

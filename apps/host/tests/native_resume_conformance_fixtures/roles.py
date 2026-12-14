@@ -76,7 +76,8 @@ def blocked_policy(host, agent, role):
 def plan(binary, case):
     marker = new_id()
     with production(binary, case) as host:
-        host.install()
+        if not (case.agent == "codex" and shutil.which("codex")):
+            host.install()
         observed = host.request(f"agents/{case.agent}/probe", b"")
         require(observed["status"] == "ready", "probe_not_ready")
         config = dict(agent_id=case.agent, model=os.environ["SAKTI_ROLE_MODEL"], options={})
@@ -91,20 +92,22 @@ def plan(binary, case):
         first = turn(host, f"Remember {marker}. Reply only ACK without using tools.")
         require(first["status"] == "completed" and "ACK" in first["assistant_text"]
                 and marker not in first["assistant_text"], "plan_initial")
-        before = checkpoint(case.data)
-        require(before["selection"] == choice and before.get("runtime"), "plan_binding")
+        before = checkpoint(case.data) if case.agent in ("pi", "mistral-vibe") else None
+        if before is not None:
+            require(before["selection"] == choice and before.get("runtime"), "plan_binding")
     with production(binary, case) as host:
         follow = turn(host, "Reply with only the exact earlier marker. Do not use tools.")
         require(follow["status"] == "completed" and marker in follow["assistant_text"],
                 "plan_followup")
-        after = checkpoint(case.data)
-        require(all(after[key] == before[key] for key in ("selection", "profile", "runtime",
-                                                         "session_id")), "plan_resume_changed")
+        if before is not None:
+            after = checkpoint(case.data)
+            require(all(after[key] == before[key] for key in ("selection", "profile", "runtime",
+                                                             "session_id")), "plan_resume_changed")
+            if case.agent == "pi":
+                require(after["history"].count("Remember " + marker) == 1, "history_duplicated")
         frozen = case.rows("SELECT selection_json FROM plan_answer_selections WHERE configured=1")
         require(len(frozen) == 2 and all(json.loads(row[0]) == choice for row in frozen),
                 "plan_snapshot_changed")
-        if case.agent == "pi":
-            require(after["history"].count("Remember " + marker) == 1, "history_duplicated")
 
 
 def google_slot(case):
@@ -196,7 +199,7 @@ def main(binary):
     require(role in ("plan", "worker", "verify"), "unknown_role")
     rows = json.loads((HERE / "matrix.json").read_bytes())
     [row] = [r for r in rows if r[:2] == [agent, "full_access"]]
-    negative = role != "worker" and agent in ("antigravity", "codex")
+    negative = role != "worker" and agent == "antigravity"
     require(negative or role != "verify", "use_live_independent_verify")
     profile = None
     if not negative and agent != "antigravity":

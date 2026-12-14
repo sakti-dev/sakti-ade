@@ -131,6 +131,13 @@ never kill a guessed process group or discard unresolved receipts.
 
 ## Production agent-role checks
 
+To verify the Codex read-only role runner and admission gates offline:
+
+```bash
+nix develop .#cargo -c env -u CARGO cargo test --locked -p sakti-host --test harnesses_service \
+  codex_role_runner_enforces_stripped_catalog_and_rpc_guards
+```
+
 See the [4 × 3 route and blocker matrix](../../../../docs/development.md#agent-role-matrix).
 Run only individual approved rows locally, with dedicated accounts. Paid calls,
 managed installation downloads, and Full Access are real. Use a clean Linux
@@ -180,12 +187,12 @@ uses the exact ACP key=value pair (not necessarily the Worker spelling).
 ```bash
 role plan pi SAKTI_NATIVE_CONFIGURED_PI_DIR="${PI_CODING_AGENT_DIR:?}" SAKTI_ROLE_MODEL="${PI_MODEL:?}"
 role plan mistral-vibe SAKTI_NATIVE_CONFIGURED_VIBE_DIR="${VIBE_HOME:?}" SAKTI_ROLE_MODEL="${VIBE_MODEL:?}"
+role plan codex SAKTI_NATIVE_CONFIGURED_CODEX_DIR="${CODEX_HOME:-$HOME/.codex}" SAKTI_ROLE_MODEL="${CODEX_MODEL:?}" SAKTI_ROLE_OPTION="reasoning_effort=${CODEX_LEVEL:-low}"
 review pi "${PI_MODEL:?}"
 review mistral-vibe "${VIBE_MODEL:?}"
+SAKTI_LIVE_VERIFY_INSTALL=installed SAKTI_LIVE_VERIFY_OPTION="reasoning_effort=${CODEX_LEVEL:-low}" review codex "${CODEX_MODEL:?}"
 
 # Negative controls only; require typed rejection without a provider prompt.
-role plan codex
-role verify codex
 role plan antigravity
 role verify antigravity
 

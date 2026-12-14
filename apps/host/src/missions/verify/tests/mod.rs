@@ -697,45 +697,58 @@ async fn live_independent_verify() {
     use std::{path::PathBuf, process::Command};
 
     let agent = std::env::var("SAKTI_LIVE_VERIFY_AGENT")
-        .expect("set SAKTI_LIVE_VERIFY_AGENT to pi or mistral-vibe");
-    assert!(matches!(agent.as_str(), "pi" | "mistral-vibe"));
+        .expect("set SAKTI_LIVE_VERIFY_AGENT to pi, mistral-vibe, or codex");
+    assert!(matches!(agent.as_str(), "pi" | "mistral-vibe" | "codex"));
     let model = std::env::var("SAKTI_LIVE_VERIFY_MODEL").expect("set the exact model");
     assert!(!model.trim().is_empty());
-    let source = PathBuf::from(
-        std::env::var_os("SAKTI_LIVE_VERIFY_INSTALL")
-            .expect("point SAKTI_LIVE_VERIFY_INSTALL at that provider's managed harness directory"),
-    );
-    assert!(source.is_absolute());
-    let active: Value =
-        serde_json::from_slice(&fs::read(source.join("active.json")).unwrap()).unwrap();
-    let version = if agent == "pi" { "0.0.36" } else { "3.2.1" };
-    assert_eq!(active["version"], version);
-    let operation = active["op"].as_str().unwrap();
-    assert_eq!(
-        uuid::Uuid::parse_str(operation).unwrap().to_string(),
-        operation
-    );
+    let version = match agent.as_str() {
+        "pi" => "0.0.36",
+        "mistral-vibe" => "3.2.1",
+        "codex" => "2.14.0",
+        _ => unreachable!(),
+    };
 
     let f = Fixture::new();
-    let install = f.root.join("harnesses").join(&agent);
-    fs::create_dir_all(install.join("versions")).unwrap();
-    fs::copy(source.join("active.json"), install.join("active.json")).unwrap();
-    // Copy executables and package data only. Neither a provider home nor
-    // stored credentials belong in this fixture. Ambient approved credentials
-    // are consumed by the normal managed adapter and never printed here.
-    assert!(
-        Command::new("cp")
-            .args(["-a", "--"])
-            .arg(source.join("versions").join(operation))
-            .arg(install.join("versions"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    let install_env = std::env::var_os("SAKTI_LIVE_VERIFY_INSTALL");
+    if agent != "codex" || install_env.as_deref().is_some_and(|v| v != "installed") {
+        let source = PathBuf::from(install_env.expect(
+            "point SAKTI_LIVE_VERIFY_INSTALL at that provider's managed harness directory",
+        ));
+        assert!(source.is_absolute());
+        let active: Value =
+            serde_json::from_slice(&fs::read(source.join("active.json")).unwrap()).unwrap();
+        assert_eq!(active["version"], version);
+        let operation = active["op"].as_str().unwrap();
+        assert_eq!(
+            uuid::Uuid::parse_str(operation).unwrap().to_string(),
+            operation
+        );
+        let install = f.root.join("harnesses").join(&agent);
+        fs::create_dir_all(install.join("versions")).unwrap();
+        fs::copy(source.join("active.json"), install.join("active.json")).unwrap();
+        // Copy executables and package data only. Neither a provider home nor
+        // stored credentials belong in this fixture. Ambient approved credentials
+        // are consumed by the normal managed adapter and never printed here.
+        assert!(
+            Command::new("cp")
+                .args(["-a", "--"])
+                .arg(source.join("versions").join(operation))
+                .arg(install.join("versions"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     f.sql(include_str!(
         "../../../../sql/migrations/startup-agent-roles.sql"
     ));
-    let selection = json!({"configuration":{"agent_id":agent,"model":model,"options":{}},
+    let mut options = serde_json::Map::new();
+    if let Ok(option) = std::env::var("SAKTI_LIVE_VERIFY_OPTION")
+        && let Some((key, value)) = option.split_once('=')
+    {
+        options.insert(key.into(), Value::String(value.into()));
+    }
+    let selection = json!({"configuration":{"agent_id":agent,"model":model,"options":options},
                            "profile_id":null});
     f.db()
         .execute(
@@ -744,7 +757,14 @@ async fn live_independent_verify() {
         )
         .unwrap();
     let runtime = crate::harnesses::open(&f.root).unwrap();
-    let service = f.open(Ports::managed(f.root.clone(), runtime.run_port()));
+    let mut ports = Ports::managed(f.root.clone(), runtime.run_port());
+    if agent == "codex" {
+        let snapshot_runtime = runtime.clone();
+        ports = ports.with_snapshot_read(Arc::new(move |attempt, selection, read| {
+            crate::harnesses::toolkits::verify_snapshot(&snapshot_runtime, attempt, selection, read)
+        }));
+    }
+    let service = f.open(ports);
     tick(&service).await;
     let (state, dispatch, code, text): (String, Option<String>, Option<String>, String) = f
         .db()

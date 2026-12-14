@@ -41,7 +41,7 @@ fn observation(root: &Path, key: &str) -> Option<Observation> {
 /// Preflight writes a verified, unavailable observation only for AuthRequired.
 /// A missing/stale observation is not evidence that an account logged out.
 pub(crate) fn requires_auth(root: &Path, key: &str) -> bool {
-    matches!(key, "pi" | "mistral-vibe")
+    matches!(key, "pi" | "mistral-vibe" | "codex")
         && observation(root, key)
             .is_some_and(|o| o.descriptor.availability == AgentAvailability::Unavailable)
 }

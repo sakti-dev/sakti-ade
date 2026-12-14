@@ -38,15 +38,16 @@ impl Route {
             RunPurpose::Plan | RunPurpose::Verify => return Err(E::PolicyUnsupported),
             _ => return Ok(None),
         };
-        // Codex's app-server sandbox is not a tool allowlist. AGY 1.5.29
-        // cannot attest local tool suppression. Never start either as a
+        // AGY 1.5.29 cannot attest local tool suppression. Never start it as a
         // read-only model, even for a legacy frozen selection or a test peer.
+        // Codex uses its direct stock `app-server` role runner with a stripped
+        // bundled model catalog, disabled tool features, and read-only sandbox.
         if !cfg!(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
         )) || !matches!(
             (record.key(), record.version.as_str()),
-            ("pi", "0.0.36") | ("mistral-vibe", "3.2.1")
+            ("pi", "0.0.36") | ("mistral-vibe", "3.2.1") | ("codex", "2.14.0")
         ) {
             return Err(E::PolicyUnsupported);
         }
@@ -88,6 +89,8 @@ pub(super) fn candidates(
         let active = disk::read::<super::installation::Active>(&base.join("active.json"), 16384)
             .map_err(|_| E::Unavailable)?;
         vec![active.checked(&base, record).ok_or(E::Unavailable)?]
+    } else if record.key() == "codex" {
+        super::providers::codex::candidates(root, record)
     } else {
         launch::candidates(root, record)
     };

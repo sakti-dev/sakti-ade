@@ -3,7 +3,7 @@
 use crate::{
     harnesses::{
         Harnesses,
-        worker_rpc::{self as rpc, CodexLogin, NativeSpec, Rpc, Spec, manifest, token},
+        worker_rpc::{self as rpc, CodexLogin, NativeSpec, Rpc, Spec, codex_reply as reply, token},
     },
     worker_execution::{
         WorkerPort, WorkerRun,
@@ -107,49 +107,11 @@ pub(crate) fn managed(harnesses: Harnesses) -> WorkerPort {
 // @openai/codex/bin/codex.js. Resolve only that pinned launcher's Linux layout.
 // The checked Active::npm_tree covers both packages and the native payload.
 fn locate(dir: &Path, entry: &Path, receipt: &Value) -> Option<PathBuf> {
-    let platform = match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        _ => return None,
-    };
-    let modules = dir.join("node_modules");
-    let bridge = modules.join("@agentclientprotocol/codex-acp");
-    let package = manifest(&bridge.join("package.json"))?;
-    let cli = manifest(&modules.join("@openai/codex/package.json"))?;
-    let native = modules.join(format!("@openai/codex-linux-{platform}"));
-    let build = manifest(&native.join("package.json"))?;
-    let sri = receipt["integrity"].as_str()?;
-    if !sri.starts_with("sha512-")
-        || sri.len() != 95
-        || entry.canonicalize().ok()? != bridge.join("dist/index.js")
-        || package["name"] != "@agentclientprotocol/codex-acp"
-        || package["version"] != SPEC.version
-        || cli["name"] != "@openai/codex"
-        || cli["version"] != "0.176.0"
-        || build["name"] != "@openai/codex"
-        || build["version"] != format!("0.176.0-linux-{platform}")
-    {
-        return None;
-    }
-    Some(native.join(format!(
-        "vendor/{}-unknown-linux-musl/bin/codex",
-        std::env::consts::ARCH
-    )))
+    rpc::locate_codex(dir, entry, receipt, SPEC.version)
 }
 
 fn id(value: &Value) -> Result<&str, E> {
     value.as_str().filter(|s| token(s)).ok_or(E::Protocol)
-}
-
-fn reply(frame: &Value, number: u64) -> Result<&Value, E> {
-    if frame["id"].as_u64() != Some(number) || frame.get("method").is_some() {
-        return Err(E::Protocol);
-    }
-    match (frame.get("result"), frame.get("error")) {
-        (Some(v), None) if v.is_object() => Ok(v),
-        (None, Some(e)) if e["code"].as_i64() == Some(-32000) => Err(E::AuthRequired),
-        _ => Err(E::Protocol),
-    }
 }
 
 // Both supported servers can interleave sparse account metadata with a

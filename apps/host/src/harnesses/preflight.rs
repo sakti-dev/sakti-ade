@@ -48,7 +48,11 @@ impl Harnesses {
             let mut status = S::Unavailable;
             let mut negotiated = None;
             let mut restricted = None;
-            let candidates = launch::candidates(&h.0.root, r);
+            let candidates = if r.key() == "codex" {
+                providers::codex::candidates(&h.0.root, r)
+            } else {
+                launch::candidates(&h.0.root, r)
+            };
             if candidates.is_empty() {
                 let p = h.0.root.join("harnesses").join(r.key()).join("probe.json");
                 if p.exists() {
@@ -56,16 +60,29 @@ impl Harnesses {
                 }
             }
             for path in candidates.into_iter().take(5) {
-                let result = session::exchange(
-                    &h.0.root,
-                    &cwd,
-                    r,
-                    &path,
-                    None,
-                    h.0.stop.subscribe(),
-                    h.0.stop.subscribe(),
-                )
-                .await;
+                let result = if r.key() == "codex" {
+                    providers::codex::exchange(
+                        &h.0.root,
+                        &cwd,
+                        r,
+                        &path,
+                        None,
+                        h.0.stop.subscribe(),
+                        h.0.stop.subscribe(),
+                    )
+                    .await
+                } else {
+                    session::exchange(
+                        &h.0.root,
+                        &cwd,
+                        r,
+                        &path,
+                        None,
+                        h.0.stop.subscribe(),
+                        h.0.stop.subscribe(),
+                    )
+                    .await
+                };
                 match result {
                     Ok(mut v) => {
                         if r.key() == "pi" {

@@ -23,7 +23,7 @@ fn read_only_policy(agent: &str) -> bool {
     cfg!(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
-    )) && matches!(agent, "mistral-vibe" | "pi")
+    )) && matches!(agent, "mistral-vibe" | "pi" | "codex")
 }
 
 pub(crate) fn role_selection(

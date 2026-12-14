@@ -529,33 +529,73 @@ async fn available_probe_cannot_grant_plan_or_verify_policy() {
         .execute_batch(include_str!("../sql/migrations/startup-agent-roles.sql"))
         .unwrap();
     let server = Server::start(host.service()).await;
-    for agent in ["codex", "antigravity"] {
-        host.executable(agent);
-        let probe = host.0.join("harnesses").join(agent).join("probe.json");
-        let mut recorded: Value = serde_json::from_slice(&fs::read(&probe).unwrap()).unwrap();
-        recorded["descriptor"]["availability"] = json!("available");
-        fs::write(&probe, recorded.to_string()).unwrap();
-        let roles = server
-            .check("GET", "/v1/agent-role-capabilities", None, 200)
-            .await;
-        let row = roles["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["agent_id"] == agent)
-            .unwrap();
-        let before = server.check("GET", PREFS, None, 200).await;
-        for role in ["plan", "verify"] {
-            assert_eq!(row[role], "policy_unsupported");
-            let mut update = json!({"request_id":id(),"expected_revision":before["revision"],
-                                    "default_selection":null,"pinned_agent_ids":[]});
-            update[format!("{role}_selection")] = json!({"profile_id":null,
-                "configuration":{"agent_id":agent,"model":null,"options":{}}});
-            assert_eq!(
-                server.check("PUT", PREFS, Some(&update), 422).await["code"],
-                "unsupported_configuration"
-            );
-            assert_eq!(server.check("GET", PREFS, None, 200).await, before);
-        }
+    host.executable("antigravity");
+    let probe = host.0.join("harnesses/antigravity/probe.json");
+    let mut recorded: Value = serde_json::from_slice(&fs::read(&probe).unwrap()).unwrap();
+    recorded["descriptor"]["availability"] = json!("available");
+    fs::write(&probe, recorded.to_string()).unwrap();
+    let roles = server
+        .check("GET", "/v1/agent-role-capabilities", None, 200)
+        .await;
+    let row = roles["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["agent_id"] == "antigravity")
+        .unwrap();
+    let before = server.check("GET", PREFS, None, 200).await;
+    for role in ["plan", "verify"] {
+        assert_eq!(row[role], "policy_unsupported");
+        let mut update = json!({"request_id":id(),"expected_revision":before["revision"],
+                                "default_selection":null,"pinned_agent_ids":[]});
+        update[format!("{role}_selection")] = json!({"profile_id":null,
+            "configuration":{"agent_id":"antigravity","model":null,"options":{}}});
+        assert_eq!(
+            server.check("PUT", PREFS, Some(&update), 422).await["code"],
+            "unsupported_configuration"
+        );
+        assert_eq!(server.check("GET", PREFS, None, 200).await, before);
     }
+
+    // Codex is admitted for Plan and Verify via the restricted stock app-server runner.
+    host.executable("codex");
+    let codex_probe = host.0.join("harnesses/codex/probe.json");
+    let mut codex_recorded: Value =
+        serde_json::from_slice(&fs::read(&codex_probe).unwrap()).unwrap();
+    codex_recorded["descriptor"]["availability"] = json!("unavailable");
+    fs::write(&codex_probe, codex_recorded.to_string()).unwrap();
+    let roles = server
+        .check("GET", "/v1/agent-role-capabilities", None, 200)
+        .await;
+    let codex_row = roles["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["agent_id"] == "codex")
+        .unwrap();
+    assert_eq!(codex_row["plan"], "authentication_required");
+    assert_eq!(codex_row["verify"], "authentication_required");
+
+    codex_recorded["descriptor"]["availability"] = json!("available");
+    fs::write(&codex_probe, codex_recorded.to_string()).unwrap();
+    let roles = server
+        .check("GET", "/v1/agent-role-capabilities", None, 200)
+        .await;
+    let codex_row = roles["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["agent_id"] == "codex")
+        .unwrap();
+    assert_eq!(codex_row["plan"], "authentication_unverified");
+    assert_eq!(codex_row["verify"], "authentication_unverified");
+    let current = server.check("GET", PREFS, None, 200).await;
+    let choice = json!({"profile_id":null,
+        "configuration":{"agent_id":"codex","model":null,"options":{}}});
+    let update = json!({"request_id":id(),"expected_revision":current["revision"],
+        "default_selection":null,"pinned_agent_ids":[],
+        "plan_selection":choice,"verify_selection":choice});
+    let saved = server.check("PUT", PREFS, Some(&update), 200).await;
+    assert_eq!(saved["plan_selection"], choice);
+    assert_eq!(saved["verify_selection"], choice);
 }
