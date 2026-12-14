@@ -194,7 +194,7 @@ fn import_worker_profile(source: &Path, home: &Path) -> Result<(), Code> {
     Ok(())
 }
 
-fn read_profile(path: &Path, limit: u64) -> Result<Option<String>, Code> {
+pub(super) fn read_profile(path: &Path, limit: u64) -> Result<Option<String>, Code> {
     let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

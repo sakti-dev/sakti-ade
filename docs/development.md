@@ -103,6 +103,20 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 
 Run `scripts/smoke-plan.sh` for the credential-free test (requires Python 3.11+ for the fake fixture). For the real acceptance sequence, start `cargo run --locked -p sakti-host` and `nsh run apps/client --target linux` in separate terminals. Send a prompt with a distinctive label with zero Projects, close and reopen the Client mid-turn, and look for one completed exchange. Restart Host with the same data directory, ask for the label without repeating it, and check both exchanges in order. In both themes verify the composer, focus, Enter-to-send, long text, failure/reconnect feedback and the motion inventory.
 
+Managed Vibe Plan sessions with an OS-keyring login can resume after a Host
+restart. The Host saves the model and a fingerprint of the account, organization,
+and workspace with each completed unscoped turn. Before loading a session, the
+Host verifies that login again. A missing or different login produces
+`harness_auth_required` before dispatch.
+
+The opt-in test uses a disposable Host and sends two model prompts through the
+active Vibe keyring login.
+
+```sh
+nix develop -c env -u CARGO cargo test --locked -p sakti-host --test agent_toolkits \
+  stock_vibe_resumes_plan_with_keyring_after_host_restart -- --ignored --exact
+```
+
 ## Read Host logs
 
 Build first so the captured log contains process output.

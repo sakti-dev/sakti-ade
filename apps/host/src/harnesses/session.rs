@@ -402,7 +402,15 @@ pub(super) async fn exchange_inner(
     )
     .map_err(pre)?;
     let resume = native.and_then(|(_, plan)| plan.previous.as_deref());
-    if resume.is_some() && pi_guard.is_none() {
+    let vibe_guard = if native.is_some() {
+        providers::vibe_plan::prepare(&mut command, root, rec, path).map_err(pre)?
+    } else {
+        None
+    };
+    if resume.is_some_and(|saved| saved.vibe_session.is_some()) && vibe_guard.is_none() {
+        return Err(pre(E::AuthRequired));
+    }
+    if resume.is_some_and(|saved| saved.vibe_session.is_none()) && pi_guard.is_none() {
         return Err(pre(E::PolicyUnsupported));
     }
     let worker_tools = if let (Some((_, op)), Some(input)) = (worker, input) {
@@ -478,6 +486,7 @@ pub(super) async fn exchange_inner(
         bridge.bind(pid);
     }
     let sent = AtomicBool::new(false);
+    let mut vibe_binding = None;
     let task = async {
         let (session, d, negotiated) = timeout(Duration::from_secs(15), async {
             tree.verify()?;
@@ -507,6 +516,7 @@ pub(super) async fn exchange_inner(
             {
                 return Err(E::PolicyUnsupported);
             }
+            let mut vibe_domain = Value::Null;
             if profile == providers::Profile::RestrictedVibe {
                 let auth = rpc.call("_auth/status", json!({})).await?;
                 if !auth["configError"].is_null() {
@@ -517,8 +527,39 @@ pub(super) async fn exchange_inner(
                     Some(false) => return Err(E::AuthRequired),
                     None => return Err(E::Protocol),
                 }
+                vibe_domain = auth["customDomain"].clone();
             }
             let servers: Vec<_> = mcp_server.iter().collect();
+            let vibe_account = if let Some(guard) = &vibe_guard
+                && init["agentCapabilities"]["loadSession"] == true
+            {
+                let probe = rpc
+                    .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+                    .await?;
+                let id = short(&probe["sessionId"], 256)
+                    .ok_or(E::Protocol)?
+                    .to_owned();
+                rpc.session_id = Some(id.clone());
+                let account = rpc
+                    .call("_identity/read", json!({"sessionId":id}))
+                    .await
+                    .and_then(|identity| providers::vibe_plan::identity(&identity, &vibe_domain));
+                if let Some(saved) = resume {
+                    if account.as_ref().ok() != Some(&saved.profile) {
+                        return Err(E::AuthRequired);
+                    }
+                    rpc.call("session/close", json!({"sessionId":id})).await?;
+                    guard.restore(cwd, saved)?;
+                }
+                Some((probe, id, account.ok()))
+            } else {
+                None
+            };
+            let mut vibe_identity = None;
+            let vibe_opened = vibe_account.map(|(new, id, account)| {
+                vibe_identity = account;
+                (new, id)
+            });
             let (new, id) = if let Some(resume) = resume {
                 if init["agentCapabilities"]["loadSession"] != true {
                     return Err(E::PolicyUnsupported);
@@ -534,6 +575,8 @@ pub(super) async fn exchange_inner(
                     )
                     .await?;
                 (loaded, id)
+            } else if let Some(opened) = vibe_opened {
+                opened
             } else {
                 let new = rpc
                     .call("session/new", json!({"cwd":cwd,"mcpServers":servers}))
@@ -567,6 +610,19 @@ pub(super) async fn exchange_inner(
                 {
                     return Err(E::PolicyUnsupported);
                 }
+            }
+            if let Some(account) = vibe_identity
+                && let Some((selection, _)) = native
+            {
+                let model = options(rpc.options.as_ref().unwrap_or(&Value::Null))?
+                    .into_iter()
+                    .find(|option| model_opt(option))
+                    .and_then(|option| short(&option["currentValue"], 256))
+                    .or_else(|| short(&new["models"]["currentModelId"], 256))
+                    .ok_or(E::Protocol)?;
+                let mut selection = selection.clone();
+                selection.configuration.model = Some(model.to_owned());
+                vibe_binding = Some((selection, account));
             }
             let negotiated = profile == providers::Profile::RestrictedVibe
                 && init["agentCapabilities"]["_meta"]["saktiTools"] == 1;
@@ -695,6 +751,10 @@ pub(super) async fn exchange_inner(
                 Frame::Other => {}
             }
         }
+        if vibe_binding.is_some() {
+            rpc.call("session/close", json!({"sessionId":session}))
+                .await?;
+        }
         Ok(Ready {
             descriptor: d,
             completion: Some(RunCompletion {
@@ -730,6 +790,22 @@ pub(super) async fn exchange_inner(
         tree.reap().await.map_err(|e| fail(e, was_sent))?;
     }
     let ready = result.map_err(|e| fail(e, was_sent))?;
+    if let (Some((_, plan)), Some(guard), Some((selection, account)), Some(id)) = (
+        native,
+        vibe_guard.as_ref(),
+        vibe_binding,
+        ready
+            .completion
+            .as_ref()
+            .and_then(|value| value.provider_session_id.as_deref()),
+    ) {
+        let checkpoint = guard
+            .checkpoint(cwd, id, selection, account)
+            .map_err(|e| fail(e, was_sent))?;
+        plan.completed
+            .set(checkpoint)
+            .map_err(|_| fail(E::Protocol, was_sent))?;
+    }
     if let (Some((selection, plan)), Some(guard), Some(id)) = (
         native,
         pi_guard.as_ref(),

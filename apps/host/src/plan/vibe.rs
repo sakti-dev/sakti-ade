@@ -217,8 +217,11 @@ async fn execute(
             .as_ref()
             .map_or_else(answer_selection, |prior| prior.selection.clone());
         let resume = (turn.project_scope.is_empty()
-            && request.selection.configuration.agent_id == "pi")
-            .then(|| native.clone());
+            && matches!(
+                request.selection.configuration.agent_id.as_str(),
+                "pi" | "mistral-vibe"
+            ))
+        .then(|| native.clone());
         if native.previous.is_some() {
             request.history.clear();
         }

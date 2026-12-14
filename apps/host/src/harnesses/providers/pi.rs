@@ -69,6 +69,7 @@ impl Guard {
             profile: profile.clone(),
             binding_salt: salt.clone(),
             history,
+            vibe_session: None,
         }))
     }
 

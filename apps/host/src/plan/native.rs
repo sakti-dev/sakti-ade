@@ -9,6 +9,13 @@ pub(crate) struct Checkpoint {
     pub profile: String,
     pub binding_salt: String,
     pub history: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibe_session: Option<VibeSession>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct VibeSession {
+    pub files: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Default)]

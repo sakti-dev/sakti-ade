@@ -352,6 +352,21 @@ fn pi_checkpoint(case: &Case) -> Value {
     serde_json::from_str(&raw).unwrap()
 }
 
+#[test]
+#[ignore = "uses the active Vibe keyring login and sends two paid model prompts"]
+fn stock_vibe_resumes_plan_with_keyring_after_host_restart() {
+    let result = std::process::Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native_resume_conformance_fixtures/vibe_plan.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_sakti-host"))
+        .status()
+        .expect("python3 is required");
+    assert!(result.success(), "Vibe Plan restart conformance failed");
+}
+
 async fn send_plan(host: &Host, text: &str) -> Value {
     let request = id();
     host.post(PLAN, &json!({"request_id":request,"text": text}), 202)
