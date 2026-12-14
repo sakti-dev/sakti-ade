@@ -78,8 +78,9 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         }
         lifecycle::park(&tx)?;
         recover_preparations(&tx)?;
-        // Like mission_preparations, feature tables are additive even for a
-        // current v15 database. Install both before dispatch or roll back both.
+        // Feature tables are additive even on a current v15 database. Install
+        // and validate them all before dispatch, or roll back the whole step.
+        specify_references(&tx)?;
         tx.execute_batch(include_str!("../../sql/migrations/startup-toolkits.sql"))?;
         tx.execute_batch(include_str!(
             "../../sql/migrations/startup-toolkit-lifecycle.sql"
@@ -104,6 +105,37 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         tx.commit()
     };
     apply().map_err(|_| "Could not migrate Plan services".to_owned())
+}
+
+fn specify_references(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    const DDL: &str = include_str!("../../sql/migrations/startup-specify-references.sql");
+    tx.execute_batch(DDL)?;
+    tx.prepare(
+        "SELECT mission_id,revision,ordinal,reference_id,metadata_json,content,sha256
+         FROM specify_revision_references",
+    )?;
+    // This additive table has one frozen definition. Also verify its keys,
+    // CHECKs and cascading FK: a SELECT alone would accept a column-only impostor.
+    // SQLite normalizes CREATE TABLE [IF NOT EXISTS] and drops the terminator.
+    let stored: String = tx.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='specify_revision_references'",
+        [],
+        |r| r.get(0),
+    )?;
+    fn shape(sql: &str) -> rusqlite::Result<String> {
+        let (_, body) = sql.split_once('(').ok_or(rusqlite::Error::InvalidQuery)?;
+        let mut body = body
+            .trim_end_matches([';', '\n', '\r'])
+            .to_ascii_lowercase();
+        for separator in ['(', ')', ',', '='] {
+            body = body.replace(separator, &format!(" {separator} "));
+        }
+        Ok(body.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+    }
+    if shape(&stored)? != shape(DDL)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
 }
 
 fn recover_preparations(tx: &Transaction<'_>) -> rusqlite::Result<()> {

@@ -1,0 +1,695 @@
+//! Explicit, revision-scoped evidence. Only capture touches a checkout. Replays,
+//! previews, approvals and subsequent drafts read the same immutable SQLite rows.
+use super::{INVALID, LARGE, ResultOf, STORE, Specify, context, store};
+use crate::{builds::git, projects};
+use rusqlite::{Connection, OptionalExtension, params};
+use sakti_protocol::{Mission, SpecificationContent, SpecificationRevision};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::CString,
+    fs::{self, File, OpenOptions},
+    io::Read,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+};
+use tokio::task::spawn_blocking;
+
+const COUNT: usize = 8;
+const TEXT_BYTES: usize = 16 * 1024;
+const ARRAY_BYTES: usize = 32 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Draft {
+    pub request_id: String,
+    expected_revision: u32,
+    pub content: SpecificationContent,
+    references: Vec<Selection>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    id: String,
+    source: Source,
+    purpose: Purpose,
+    audience_project_ids: Vec<String>,
+    input: Input,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Input {
+    Git { commit: String },
+    Worktree,
+    Text { text: String },
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Source {
+    Project { project_id: String, path: String },
+    Mission { name: String },
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Purpose {
+    AcceptanceCriteria,
+    ImplementationPlan,
+    Context,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Version {
+    Git { commit: String },
+    Snapshot { sha256: String },
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    id: String,
+    source: Source,
+    purpose: Purpose,
+    audience_project_ids: Vec<String>,
+    version: Version,
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+pub(super) struct Resolved {
+    #[serde(flatten)]
+    metadata: Metadata,
+    text: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct Preview {
+    pub specification: SpecificationRevision,
+    references: Vec<Resolved>,
+}
+
+// Match the sensitive-name checks in projects/git.rs and Verify, without
+// applying discovery exclusions to explicitly selected docs such as .agents/.
+fn component(name: &str) -> bool {
+    if name.trim().is_empty()
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    let name = lower.as_str();
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let local = matches!(
+        ext,
+        "ini" | "cfg" | "conf" | "json" | "jsonc" | "toml" | "yaml" | "yml" | "properties"
+    ) && (name.starts_with("config.")
+        || name.starts_with("settings.")
+        || name.starts_with("appsettings.")
+        || name.contains(".local."));
+    !local
+        && !matches!(
+            name,
+            "." | ".."
+                | ".git"
+                | ".gitignore"
+                | ".gitattributes"
+                | ".gitmodules"
+                | ".sakti"
+                | ".ssh"
+                | ".aws"
+                | ".npmrc"
+                | ".netrc"
+                | ".gnupg"
+                | ".git-credentials"
+                | ".gitconfig"
+                | ".docker"
+                | ".pypirc"
+                | ".kube"
+                | ".azure"
+                | "config"
+                | "auth.json"
+        )
+        && !name.starts_with(".env")
+        && !name.starts_with("id_")
+        && !name.contains("credential")
+        && !name.contains("secret")
+        && !matches!(
+            ext,
+            "env"
+                | "tfstate"
+                | "pem"
+                | "der"
+                | "key"
+                | "p8"
+                | "p12"
+                | "pfx"
+                | "kdbx"
+                | "jks"
+                | "crt"
+                | "cer"
+        )
+}
+
+fn valid_commit(commit: &str) -> bool {
+    git::oid(commit) && commit.bytes().any(|b| b != b'0')
+}
+
+fn validate(
+    id: &str,
+    source: &Source,
+    purpose: Purpose,
+    audience: &[String],
+    members: &BTreeSet<String>,
+) -> ResultOf<()> {
+    if !(1..=64).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || (purpose == Purpose::AcceptanceCriteria && !audience.is_empty())
+        || audience.len() > members.len()
+        || audience.iter().any(|id| !members.contains(id))
+        || audience.iter().collect::<BTreeSet<_>>().len() != audience.len()
+    {
+        return Err(INVALID);
+    }
+    match source {
+        Source::Project { project_id, path }
+            if members.contains(project_id)
+                && path.len() <= 512
+                && path.split('/').all(component) =>
+        {
+            Ok(())
+        }
+        Source::Mission { name } if name.len() <= 128 && component(name) => Ok(()),
+        _ => Err(INVALID),
+    }
+}
+
+fn check_text(text: &str) -> ResultOf<()> {
+    if text.len() > TEXT_BYTES {
+        return Err(LARGE);
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        || text
+            .lines()
+            .any(|line| line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----"))
+    {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn budget(items: &[Resolved]) -> ResultOf<()> {
+    if serde_json::to_vec(items)?.len() > ARRAY_BYTES {
+        return Err(LARGE);
+    }
+    Ok(())
+}
+
+fn members(c: &Connection, mission: &str) -> ResultOf<BTreeSet<String>> {
+    let mut stmt =
+        c.prepare("SELECT project_id FROM mission_members WHERE mission_id=? LIMIT 9")?;
+    let ids = stmt
+        .query_map([mission], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    if !(1..=8).contains(&ids.len())
+        || ids
+            .iter()
+            .any(|id| context::uuid(id).ok().as_ref() != Some(id))
+    {
+        return Err(STORE);
+    }
+    Ok(ids)
+}
+
+#[derive(PartialEq, Eq)]
+struct Registration {
+    root: PathBuf,
+    common: PathBuf,
+}
+
+fn registration(c: &Connection, id: &str) -> ResultOf<Registration> {
+    c.query_row(
+        "SELECT root_path,common_dir FROM projects WHERE project_id=?",
+        [id],
+        |r| {
+            Ok(Registration {
+                root: PathBuf::from(r.get::<_, String>(0)?),
+                common: PathBuf::from(r.get::<_, String>(1)?),
+            })
+        },
+    )
+    .optional()?
+    .ok_or(INVALID)
+}
+
+// Perform the entire scope check before the first Git or filesystem read.
+fn preflight(c: &Connection, m: &Mission, q: &Draft) -> ResultOf<BTreeMap<String, Registration>> {
+    store::check_expected(c, &m.mission_id, q.expected_revision)?;
+    if q.references.len() > COUNT {
+        return Err(LARGE);
+    }
+    let approved = members(c, &m.mission_id)?;
+    if m.projects
+        .iter()
+        .map(|p| p.project_id.clone())
+        .collect::<BTreeSet<_>>()
+        != approved
+    {
+        return Err(STORE);
+    }
+    let mut locations = BTreeMap::new();
+    let mut ids = BTreeSet::new();
+    for item in &q.references {
+        if !ids.insert(&item.id) {
+            return Err(INVALID);
+        }
+        validate(
+            &item.id,
+            &item.source,
+            item.purpose,
+            &item.audience_project_ids,
+            &approved,
+        )?;
+        match (&item.source, &item.input) {
+            (Source::Mission { .. }, Input::Text { text }) => check_text(text)?,
+            (Source::Project { project_id, .. }, Input::Git { .. } | Input::Worktree) => {
+                if let Input::Git { commit } = &item.input
+                    && !valid_commit(commit)
+                {
+                    return Err(INVALID);
+                }
+                locations.insert(project_id.clone(), registration(c, project_id)?);
+            }
+            _ => return Err(INVALID),
+        }
+    }
+    Ok(locations)
+}
+
+pub(super) struct Captured {
+    expected: u32,
+    content: SpecificationContent,
+    references: Vec<Resolved>,
+    locations: BTreeMap<String, Registration>,
+}
+
+pub(super) async fn capture(s: &Specify, m: Mission, q: Draft) -> ResultOf<Captured> {
+    let (q, locations) = s
+        .read(move |c| {
+            let locations = preflight(c, &m, &q)?;
+            Ok((q, locations))
+        })
+        .await?;
+    // Both database snapshots end before checkout I/O. Pin directory handles
+    // once per Project so multiple selected paths share the same identity.
+    let pins = spawn_blocking(move || {
+        locations
+            .into_iter()
+            .map(|(id, location)| Ok((id, Checkout::open(location)?)))
+            .collect::<ResultOf<BTreeMap<_, _>>>()
+    })
+    .await
+    .map_err(|_| STORE)??;
+    let mut references = Vec::new();
+    for item in q.references {
+        let (text, commit) = match (&item.source, item.input) {
+            (Source::Mission { .. }, Input::Text { text }) => (text, None),
+            (Source::Project { project_id, path }, Input::Worktree) => {
+                let root = pins.get(project_id).ok_or(STORE)?.root.try_clone()?;
+                let path = path.clone();
+                let text = spawn_blocking(move || worktree(&root, &path))
+                    .await
+                    .map_err(|_| STORE)??;
+                (text, None)
+            }
+            (Source::Project { project_id, path }, Input::Git { commit }) => {
+                let checkout = pins.get(project_id).ok_or(STORE)?;
+                (checkout.blob(&commit, path).await?, Some(commit))
+            }
+            _ => return Err(INVALID),
+        };
+        check_text(&text)?;
+        let version = match commit {
+            Some(commit) => Version::Git { commit },
+            None => Version::Snapshot {
+                sha256: digest(&text),
+            },
+        };
+        references.push(Resolved {
+            metadata: Metadata {
+                id: item.id,
+                source: item.source,
+                purpose: item.purpose,
+                audience_project_ids: item.audience_project_ids,
+                version,
+            },
+            text,
+        });
+    }
+    budget(&references)?;
+    let locations = spawn_blocking(move || {
+        pins.into_iter()
+            .map(|(id, checkout)| {
+                checkout.verify()?;
+                Ok((id, checkout.location))
+            })
+            .collect::<ResultOf<BTreeMap<_, _>>>()
+    })
+    .await
+    .map_err(|_| STORE)??;
+    Ok(Captured {
+        expected: q.expected_revision,
+        content: q.content,
+        references,
+        locations,
+    })
+}
+
+impl Captured {
+    pub(super) fn save(self, c: &Connection, op: &store::Op) -> ResultOf<(bool, Preview)> {
+        let (created, specification) =
+            store::insert_revision(c, &op.mission, self.expected, &self.content, Some(op), None)?;
+        if created {
+            for (id, location) in self.locations {
+                if registration(c, &id)? != location {
+                    return Err(STORE);
+                }
+            }
+            for (ordinal, item) in self.references.iter().enumerate() {
+                if c.execute(
+                    "INSERT INTO specify_revision_references
+                     (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
+                     VALUES(?,?,?,?,?,?,?)",
+                    params![
+                        op.mission,
+                        specification.revision,
+                        ordinal,
+                        item.metadata.id,
+                        serde_json::to_string(&item.metadata)?,
+                        item.text,
+                        digest(&item.text)
+                    ],
+                )? != 1
+                {
+                    return Err(STORE);
+                }
+            }
+        }
+        let references = load(c, &op.mission, specification.revision)?;
+        if created && self.references != references {
+            return Err(STORE);
+        }
+        Ok((
+            created,
+            Preview {
+                specification,
+                references,
+            },
+        ))
+    }
+}
+
+pub(super) fn replay(c: &Connection, op: &store::Op) -> ResultOf<Option<Preview>> {
+    let Some(specification) = store::replay_revision(c, op)? else {
+        return Ok(None);
+    };
+    let references = load(c, &op.mission, specification.revision)?;
+    Ok(Some(Preview {
+        specification,
+        references,
+    }))
+}
+
+pub(super) fn inherit(c: &Connection, m: &str, prior: u32, next: u32) -> ResultOf<()> {
+    let rows = load(c, m, prior)?;
+    if !rows.is_empty()
+        && c.execute(
+            "INSERT INTO specify_revision_references
+         (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
+         SELECT mission_id,?3,ordinal,reference_id,metadata_json,content,sha256
+         FROM specify_revision_references WHERE mission_id=?1 AND revision=?2 ORDER BY ordinal",
+            params![m, prior, next],
+        )? != rows.len()
+    {
+        return Err(STORE);
+    }
+    Ok(())
+}
+
+pub(super) fn load(c: &Connection, m: &str, n: u32) -> ResultOf<Vec<Resolved>> {
+    let mut stmt = c.prepare(
+        "SELECT ordinal,reference_id,metadata_json,content,sha256
+         FROM specify_revision_references WHERE mission_id=? AND revision=?
+         ORDER BY ordinal LIMIT 9",
+    )?;
+    let mut rows = stmt.query(params![m, n])?;
+    let mut references = Vec::new();
+    let mut approved = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        if references.is_empty() {
+            approved = members(c, m)?;
+        }
+        let field = |i: usize| row.get_ref(i)?.as_str().map_err(|_| STORE);
+        let raw = field(2)?;
+        let text = field(3)?;
+        if references.len() >= COUNT
+            || row.get::<_, usize>(0)? != references.len()
+            || raw.len() > ARRAY_BYTES
+            || check_text(text).is_err()
+        {
+            return Err(STORE);
+        }
+        let metadata: Metadata = serde_json::from_str(raw)?;
+        let hash = digest(text);
+        if metadata.id != field(1)?
+            || hash != field(4)?
+            || !ids.insert(metadata.id.clone())
+            || serde_json::to_value(&metadata)? != serde_json::from_str::<serde_json::Value>(raw)?
+        {
+            return Err(STORE);
+        }
+        validate(
+            &metadata.id,
+            &metadata.source,
+            metadata.purpose,
+            &metadata.audience_project_ids,
+            &approved,
+        )
+        .map_err(|_| STORE)?;
+        match &metadata.version {
+            Version::Snapshot { sha256 } if sha256 == &hash => {}
+            Version::Git { commit }
+                if matches!(&metadata.source, Source::Project { .. }) && valid_commit(commit) => {}
+            _ => return Err(STORE),
+        }
+        references.push(Resolved {
+            metadata,
+            text: text.to_owned(),
+        });
+    }
+    budget(&references).map_err(|_| STORE)?;
+    Ok(references)
+}
+
+fn descriptor(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn directory(path: &Path) -> ResultOf<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| INVALID)
+}
+
+struct Checkout {
+    location: Registration,
+    root: File,
+    common: File,
+    width: usize,
+}
+
+impl Checkout {
+    fn open(location: Registration) -> ResultOf<Self> {
+        let mut checkout = Self {
+            root: directory(&location.root)?,
+            common: directory(&location.common)?,
+            location,
+            width: 0,
+        };
+        checkout.width = checkout.verify()?;
+        Ok(checkout)
+    }
+
+    // Same canonical registration check as services::project_location, plus
+    // identity checks on both directory handles across the bounded reads.
+    fn verify(&self) -> ResultOf<usize> {
+        for (file, path) in [
+            (&self.root, &self.location.root),
+            (&self.common, &self.location.common),
+        ] {
+            let live = fs::symlink_metadata(path).map_err(|_| INVALID)?;
+            let pinned = file.metadata()?;
+            if !live.is_dir()
+                || (live.dev(), live.ino()) != (pinned.dev(), pinned.ino())
+                || descriptor(file).canonicalize().map_err(|_| INVALID)? != *path
+            {
+                return Err(INVALID);
+            }
+        }
+        let actual = projects::git::checkout(&self.location.root).map_err(|_| INVALID)?;
+        if actual.root != self.location.root || actual.common_dir != self.location.common {
+            return Err(INVALID);
+        }
+        Ok(actual.commit.len())
+    }
+
+    async fn blob(&self, commit: &str, path: &str) -> ResultOf<String> {
+        // Use the pinned *common* directory as cwd, not a discoverable checkout.
+        // The Build helper scrubs Git overrides, disables replacement objects,
+        // bounds stdout and reaps the child. Never search a repo-relative PATH.
+        let search = std::env::var_os("PATH").ok_or(INVALID)?;
+        if commit.len() != self.width
+            || std::env::split_paths(&search).any(|dir| !dir.is_absolute())
+        {
+            return Err(INVALID);
+        }
+        let dir = descriptor(&self.common);
+        let (_keep, stop) = tokio::sync::watch::channel(false);
+        let kind = git::text(
+            &dir,
+            &["--git-dir=.", "--no-lazy-fetch", "cat-file", "-t", commit],
+            &stop,
+        )
+        .await
+        .map_err(|_| INVALID)?;
+        if kind != "commit" {
+            return Err(INVALID);
+        }
+        let record = git::run(
+            &dir,
+            &[
+                "--git-dir=.",
+                "--no-lazy-fetch",
+                "--literal-pathspecs",
+                "ls-tree",
+                "--full-tree",
+                "-z",
+                "-l",
+                commit,
+                "--",
+                path,
+            ],
+            &stop,
+        )
+        .await
+        .map_err(|_| INVALID)?;
+        let (header, found) = std::str::from_utf8(&record)
+            .ok()
+            .and_then(|record| record.strip_suffix('\0'))
+            .and_then(|record| record.split_once('\t'))
+            .ok_or(INVALID)?;
+        let mut fields = header.split_ascii_whitespace();
+        if found != path
+            || !matches!(fields.next(), Some("100644" | "100755"))
+            || fields.next() != Some("blob")
+        {
+            return Err(INVALID);
+        }
+        let oid = fields.next().ok_or(INVALID)?;
+        let size = fields
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or(INVALID)?;
+        if fields.next().is_some() || !git::oid(oid) || oid.len() != self.width {
+            return Err(INVALID);
+        }
+        if size > TEXT_BYTES {
+            return Err(LARGE);
+        }
+        // Raw object only. No checkout fallback, filters, textconv or rev:path.
+        let bytes = git::run(
+            &dir,
+            &["--git-dir=.", "--no-lazy-fetch", "cat-file", "blob", oid],
+            &stop,
+        )
+        .await
+        .map_err(|_| INVALID)?;
+        if bytes.len() != size {
+            return Err(INVALID);
+        }
+        String::from_utf8(bytes).map_err(|_| INVALID)
+    }
+}
+
+// As in the CodeDB projection, resolve beneath a pinned directory in a single
+// kernel walk. Pin with O_PATH first: even a device or FIFO is never read-opened.
+fn worktree(root: &File, path: &str) -> ResultOf<String> {
+    #[repr(C)]
+    struct How {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let name = CString::new(path).map_err(|_| INVALID)?;
+    let how = How {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        // RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV
+        resolve: 0x08 | 0x04 | 0x02 | 0x01,
+    };
+    // SAFETY: live directory fd, NUL-terminated path, open_how v0 layout.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            name.as_ptr(),
+            &raw const how,
+            size_of::<How>(),
+        )
+    };
+    if fd < 0 {
+        return Err(INVALID);
+    }
+    // SAFETY: openat2 returned a new descriptor, transferred exactly once.
+    let pin = unsafe { File::from_raw_fd(fd as i32) };
+    let before = pin.metadata()?;
+    if !before.is_file() || before.nlink() != 1 || before.mode() & 0o444 == 0 {
+        return Err(INVALID);
+    }
+    if before.len() > TEXT_BYTES as u64 {
+        return Err(LARGE);
+    }
+    let mut bytes = Vec::new();
+    File::open(descriptor(&pin))
+        .map_err(|_| INVALID)?
+        .take(before.len() + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| INVALID)?;
+    let after = pin.metadata()?;
+    if bytes.len() as u64 != before.len()
+        || before.len() != after.len()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(INVALID);
+    }
+    String::from_utf8(bytes).map_err(|_| INVALID)
+}

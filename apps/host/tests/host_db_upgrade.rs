@@ -38,6 +38,9 @@ fn history(db: &Connection) -> History {
         "mission_preparations",
         "mission_approvals",
         "mission_attempts",
+        "specify_revisions",
+        "specify_approvals",
+        "mission_delivery_gate",
         "slice_generations",
         "lifecycle_worker_attempts",
         "lifecycle_current_workers",
@@ -102,6 +105,8 @@ async fn verify_boot(case: &Case, original: &History) {
     assert_eq!(plan["turns"][0]["status"], "completed");
     assert_eq!(plan["turns"][0]["assistant_text"], "Check row counts.");
 
+    let references = format!("/v1/missions/{MISSION}/specification/revisions/1/references");
+    assert_eq!(get(addr, &references).await, json!({"references":[]}));
     let path = format!("/v1/missions/{MISSION}/work-slices/api/chat");
     let chat = get(addr, &path).await;
     assert_eq!(chat["attempt_id"], ATTEMPT);
@@ -136,6 +141,7 @@ async fn verify_boot(case: &Case, original: &History) {
     let objects = schema(&db);
     for key in [
         "table:worker_recovery_notices",
+        "table:specify_revision_references",
         "table:plan_answer_selections",
         "table:agent_role_preferences",
         "table:verify_reviewer_bindings",
@@ -232,4 +238,74 @@ async fn late_native_ddl_failure_rolls_back_recovery_schema_and_version() {
         .unwrap();
     drop(db);
     verify_boot(&case, &original).await;
+}
+
+#[tokio::test]
+async fn current_database_installs_references_and_preserves_snapshot_across_restart() {
+    use sha2::{Digest, Sha256};
+    let case = Case::v13();
+    let original = history(&case.db());
+    verify_boot(&case, &original).await;
+    // Simulate a pre-feature, already-v15 database. No version bump or
+    // reference backfill is needed to keep the historical approval readable.
+    case.db()
+        .execute_batch("DROP TABLE specify_revision_references")
+        .unwrap();
+    verify_boot(&case, &original).await;
+
+    let text = "Cross-project evidence.\r\n";
+    let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let mut reference = json!({
+        "id":"shared","source":{"kind":"mission","name":"shared.md"},
+        "purpose":"context","audience_project_ids":[],
+        "version":{"kind":"snapshot","sha256":hash}
+    });
+    case.db()
+        .execute(
+            "INSERT INTO specify_revision_references
+         (mission_id,revision,ordinal,reference_id,metadata_json,content,sha256)
+         VALUES(?,1,0,'shared',?,?,?)",
+            rusqlite::params![MISSION, reference.to_string(), text, hash],
+        )
+        .unwrap();
+    reference["text"] = json!(text);
+    let mut host = case.launch();
+    let addr = host.ready().await;
+    let path = format!("/v1/missions/{MISSION}/specification/revisions/1/references");
+    assert_eq!(get(addr, &path).await, json!({"references":[reference]}));
+    host.stop().await;
+    let db = case.db();
+    assert_eq!(version(&db), 15);
+    unchanged(&db, &original);
+    let stored: (String, String) = db
+        .query_row(
+            "SELECT content,sha256 FROM specify_revision_references",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, (text.to_owned(), hash));
+}
+
+#[tokio::test]
+async fn same_named_reference_columns_without_constraints_abort_services_upgrade() {
+    let case = Case::v13();
+    let db = case.db();
+    let original = history(&db);
+    db.execute_batch(
+        "CREATE TABLE specify_revision_references(
+           mission_id TEXT,revision INTEGER,ordinal INTEGER,reference_id TEXT,
+           metadata_json TEXT,content TEXT,sha256 TEXT
+         );",
+    )
+    .unwrap();
+    let key = "table:specify_revision_references";
+    let before = schema(&db)[key].clone();
+    drop(db);
+    case.launch().expect_migration_failure().await;
+    let db = case.db();
+    assert_eq!(version(&db), 13);
+    assert_eq!(schema(&db)[key], before);
+    assert!(!schema(&db).contains_key("table:worker_recovery_notices"));
+    unchanged(&db, &original);
 }

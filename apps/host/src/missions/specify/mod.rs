@@ -3,6 +3,7 @@ mod artifacts;
 mod context;
 mod dispatch;
 mod http;
+mod references;
 mod store;
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -43,6 +44,8 @@ struct Inner {
     wake: Notify,
     // Serializes default resolution across awaits. SQLite remains the gate authority.
     accepting: Mutex<()>,
+    // A concurrent duplicate must replay the winner, never sample a later checkout.
+    resolving: Mutex<()>,
     driver: Mutex<()>,
 }
 
@@ -101,6 +104,7 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
         tools: OnceLock::new(),
         wake: Notify::new(),
         accepting: Mutex::new(()),
+        resolving: Mutex::new(()),
         driver: Mutex::new(()),
     }));
     let mut c = store::connect(&service.0.root).map_err(|e| e.code())?;
@@ -181,6 +185,7 @@ impl Specify {
             if store::gate(c, &id)?.and_then(|g| g.approved) != Some(revision) {
                 return Ok(None);
             }
+            references::load(c, &id, revision)?;
             Ok(Some(store::revision(c, &id, revision)?))
         })
         .await

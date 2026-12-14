@@ -1,5 +1,5 @@
 use super::{
-    Fault, INVALID, LARGE, ResultOf, Specify, context,
+    Fault, INVALID, LARGE, ResultOf, STORE, Specify, context, references,
     store::{self, Op},
 };
 use axum::{
@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, Request, State},
     http::{HeaderValue, StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use sakti_protocol::*;
 use serde::{Serialize, de::DeserializeOwned};
@@ -27,6 +27,14 @@ pub(crate) fn router(s: Specify) -> Router {
         .route(
             "/v1/missions/{id}/specification/revisions/{n}",
             get(revision),
+        )
+        .route(
+            "/v1/missions/{id}/specification/referenced-revision",
+            put(save_referenced),
+        )
+        .route(
+            "/v1/missions/{id}/specification/revisions/{n}/references",
+            get(preview),
         )
         .route("/v1/missions/{id}/specification/approval", post(approve))
         .layer(axum::middleware::map_response(no_store))
@@ -239,19 +247,72 @@ async fn specification(
         .await?;
     Ok(Json(state))
 }
+fn revision_number(n: &str) -> ResultOf<u32> {
+    n.parse::<u32>()
+        .ok()
+        .filter(|&v| v != 0 && v.to_string() == n)
+        .ok_or(INVALID)
+}
+
 async fn revision(
     State(s): State<Specify>,
     Path((id, n)): Path<(String, String)>,
 ) -> ResultOf<Json<SpecificationRevision>> {
     let id = context::uuid(&id)?;
-    let n = n
-        .parse::<u32>()
-        .ok()
-        .filter(|&v| v != 0 && v.to_string() == n)
-        .ok_or(INVALID)?;
+    let n = revision_number(&n)?;
     s.mission(&id).await?;
     Ok(Json(s.read(move |c| store::revision(c, &id, n)).await?))
 }
+async fn preview(
+    State(s): State<Specify>,
+    Path((id, n)): Path<(String, String)>,
+) -> ResultOf<Json<Value>> {
+    let id = context::uuid(&id)?;
+    let n = revision_number(&n)?;
+    s.mission(&id).await?;
+    let references = s
+        .read(move |c| {
+            store::revision(c, &id, n)?;
+            references::load(c, &id, n)
+        })
+        .await?;
+    Ok(Json(json!({ "references": references })))
+}
+
+async fn save_referenced(
+    State(s): State<Specify>,
+    Path(id): Path<String>,
+    request: Request,
+) -> ResultOf<(StatusCode, Json<references::Preview>)> {
+    let id = context::uuid(&id)?;
+    let mut q: references::Draft = body(request, 128 * 1024).await?;
+    q.request_id = context::uuid(&q.request_id)?;
+    context::validate_content(&mut q.content)?;
+    // The existing SQL kind is "save". Required references (even []) keep
+    // the replay identity distinct from the original Markdown-only payload.
+    let identity = op(&id, &q.request_id, "save", &q)?;
+    let guard = s.0.resolving.lock().await;
+    let check = identity.clone();
+    if let Some(previous) = s.read(move |c| references::replay(c, &check)).await? {
+        return Ok((StatusCode::OK, Json(previous)));
+    }
+    let m = s.mission(&id).await?;
+    context::scope(&q.content, &m)?;
+    s.writable_hint(&m).await?;
+    let captured = tokio::time::timeout(Duration::from_secs(30), references::capture(&s, m, q))
+        .await
+        .map_err(|_| STORE)??;
+    let (created, preview) = s.write(move |c| captured.save(c, &identity)).await?;
+    drop(guard);
+    let status = if created {
+        s.materialize(preview.specification.clone()).await;
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(preview)))
+}
+
 async fn save(
     State(s): State<Specify>,
     Path(id): Path<String>,

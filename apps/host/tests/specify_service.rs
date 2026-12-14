@@ -1,10 +1,22 @@
-//! Isolated router + SQLite + actual RunPort boundary; no provider credentials or sibling modules.
+//! Isolated router + SQLite + actual RunPort boundary, with local Git plumbing only.
+#[allow(
+    dead_code,
+    reason = "Only the bounded read-only Git helpers are needed"
+)]
+#[path = "../src/missions/build/git.rs"]
+pub(crate) mod build_git;
+mod builds {
+    pub(crate) use crate::build_git as git;
+}
 #[allow(
     dead_code,
     reason = "Standalone service uses one Host connection policy"
 )]
 #[path = "../src/db/shared.rs"]
 mod db;
+#[allow(dead_code, reason = "Only registered checkout verification is needed")]
+#[path = "../src/projects/mod.rs"]
+mod projects;
 #[path = "../src/missions/specify/mod.rs"]
 mod specify;
 use reqwest::{Client, Method};
@@ -18,7 +30,7 @@ use serde_json::{Value, json};
 use specify::{Ports, Specify};
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -164,6 +176,22 @@ impl Fixture {
             .unwrap();
         conn.execute_batch(include_str!("../sql/migrations/006-specify.sql"))
             .unwrap();
+        conn.execute_batch(include_str!(
+            "../sql/migrations/startup-specify-references.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE mission_members(mission_id TEXT,project_id TEXT,PRIMARY KEY(mission_id,project_id));
+             CREATE TABLE projects(project_id TEXT PRIMARY KEY,root_path TEXT,common_dir TEXT UNIQUE);",
+        )
+        .unwrap();
+        for project in &m.projects {
+            conn.execute(
+                "INSERT INTO mission_members VALUES(?,?)",
+                params![m.mission_id, project.project_id],
+            )
+            .unwrap();
+        }
         let id = m.mission_id.clone();
         let m = Arc::new(Mutex::new(m));
         let m2 = m.clone();
@@ -192,20 +220,24 @@ impl Fixture {
             run: peer.port(),
         };
         let service = specify::open(&root, ports.clone()).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = specify::router(service.clone());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (base, server) = Self::serve(&service, &id).await;
         Self {
             root,
             mission: m,
             peer,
             ports,
             service,
-            base: format!("http://{addr}/v1/missions/{id}"),
+            base,
             server,
             client: Client::new(),
         }
+    }
+    async fn serve(service: &Specify, id: &str) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = specify::router(service.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/v1/missions/{id}"), server)
     }
     fn db(&self) -> Connection {
         Connection::open(self.root.join("host.sqlite3")).unwrap()
@@ -721,4 +753,431 @@ async fn concurrent_duplicate_keeps_one_selection_snapshot_after_profile_change(
         f.get("/conversation").await["default_selection"],
         first["selection"]
     );
+}
+
+const API: &str = "33333333-3333-4333-8333-333333333333";
+const DESKTOP: &str = "44444444-4444-4444-8444-444444444444";
+const DOC: &str = "docs/plan [v1].md";
+const PUT_REFS: &str = "/specification/referenced-revision";
+const APPROVE: &str = "/specification/approval";
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+fn sha(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn note(id: &str, text: &str) -> Value {
+    json!({
+        "id":id, "source":{"kind":"mission","name":"shared.md"},
+        "purpose":"context","audience_project_ids":[],
+        "input":{"kind":"text","text":text}
+    })
+}
+
+fn file(project: &str, path: &str, input: Value) -> Value {
+    json!({
+        "id":"z-api", "source":{"kind":"project","project_id":project,"path":path},
+        "purpose":"acceptance_criteria","audience_project_ids":[],"input":input
+    })
+}
+
+fn referenced(n: u32, items: Vec<Value>) -> Value {
+    let mut q = draft(n, "Short summary.");
+    q["references"] = Value::Array(items);
+    q
+}
+
+impl Fixture {
+    fn repo(&self, id: &str, text: &str) -> (PathBuf, String) {
+        let repo = self.root.join(id);
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join(DOC), text).unwrap();
+        std::os::unix::fs::symlink(DOC, repo.join("link.md")).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "first"]);
+        let commit = git(&repo, &["rev-parse", "HEAD"]);
+        self.db()
+            .execute(
+                "INSERT INTO projects VALUES(?,?,?)",
+                params![
+                    id,
+                    repo.to_str().unwrap(),
+                    repo.join(".git").to_str().unwrap()
+                ],
+            )
+            .unwrap();
+        (repo, commit)
+    }
+
+    async fn put_refs(&self, q: &Value) -> (u16, Value) {
+        self.http(Method::PUT, PUT_REFS, Some(q)).await
+    }
+
+    async fn preview(&self, n: u32) -> Value {
+        self.get(&format!("/specification/revisions/{n}/references"))
+            .await
+    }
+}
+
+#[tokio::test]
+async fn referenced_preview_and_approval_use_the_pinned_bytes_after_restart() {
+    let mut f = Fixture::start().await;
+    let committed = "Exact criteria.\r\nKeep tabs:\t✓\r\n";
+    let working = "Untracked desktop design.\n\n";
+    let shared = "  Shared context, no final newline";
+    let (api, pin) = f.repo(API, committed);
+    let (desktop, _) = f.repo(DESKTOP, "not selected");
+    fs::write(api.join(DOC), "later commit").unwrap();
+    git(&api, &["commit", "-qam", "second"]);
+    fs::write(api.join(DOC), "dirty checkout").unwrap();
+    fs::write(desktop.join("docs/new.md"), working).unwrap();
+    let criteria = file(API, DOC, json!({"kind":"git","commit":pin}));
+    let mut plan = file(DESKTOP, "docs/new.md", json!({"kind":"worktree"}));
+    plan["id"] = json!("a-plan");
+    plan["purpose"] = json!("implementation_plan");
+    plan["audience_project_ids"] = json!([API]);
+    let q = referenced(0, vec![criteria, plan, note("shared_1", shared)]);
+    let (status, saved) = f.put_refs(&q).await;
+    assert_eq!(status, 201, "{saved}");
+    assert_eq!(
+        saved["specification"],
+        f.get("/specification/revisions/1").await
+    );
+    assert_eq!(
+        f.get("/specification").await["approved_revision"],
+        Value::Null
+    );
+    let preview = f.preview(1).await;
+    assert_eq!(preview, json!({"references":saved["references"]}));
+    assert_eq!(saved["references"].as_array().unwrap().len(), 3);
+    assert_eq!(fs::read_to_string(api.join(DOC)).unwrap(), "dirty checkout");
+    assert_eq!(
+        fs::read_to_string(desktop.join("docs/new.md")).unwrap(),
+        working
+    );
+    let id = f.mission.lock().unwrap().mission_id.clone();
+    for (ordinal, text) in [committed, working, shared].into_iter().enumerate() {
+        let original = &q["references"][ordinal];
+        let version = if ordinal == 0 {
+            json!({"kind":"git","commit":pin})
+        } else {
+            json!({"kind":"snapshot","sha256":sha(text)})
+        };
+        let mut metadata = json!({
+            "id":original["id"],"source":original["source"],"purpose":original["purpose"],
+            "audience_project_ids":original["audience_project_ids"],"version":version
+        });
+        let (reference_id, raw, content, digest): (String, String, String, String) = f
+            .db()
+            .query_row(
+                "SELECT reference_id,metadata_json,content,sha256 FROM specify_revision_references
+                 WHERE mission_id=? AND revision=1 AND ordinal=?",
+                params![id, ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(original["id"], reference_id);
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), metadata);
+        assert_eq!(content, text);
+        assert_eq!(digest, sha(text));
+        metadata["text"] = json!(text);
+        assert_eq!(saved["references"][ordinal], metadata);
+    }
+    // Remove even the Git object stores. No replay, preview or approval may
+    // revalidate an on-disk source or use the present working copy as fallback.
+    fs::remove_dir_all(api).unwrap();
+    fs::remove_dir_all(desktop).unwrap();
+    f.server.abort();
+    f.service = specify::open(&f.root, f.ports.clone()).unwrap();
+    (f.base, f.server) = Fixture::serve(&f.service, &id).await;
+    assert_eq!(f.preview(1).await, preview);
+    assert_eq!(f.put_refs(&q).await, (200, saved.clone()));
+    let mut changed = q.clone();
+    changed["references"][0]["source"]["path"] = json!("other.md");
+    assert_eq!(f.put_refs(&changed).await.1["code"], "request_id_conflict");
+    changed = q.clone();
+    changed.as_object_mut().unwrap().remove("references");
+    assert_eq!(f.save(&changed).await.1["code"], "request_id_conflict");
+    let proof = approval(1);
+    assert_eq!(
+        f.post(APPROVE, &proof).await,
+        (200, saved["specification"].clone())
+    );
+    assert_eq!(f.save(&draft(1, "Markdown edit")).await.0, 201);
+    assert_eq!(f.preview(2).await, preview);
+    assert_eq!(
+        f.post(APPROVE, &approval(1)).await.1["code"],
+        "specification_conflict"
+    );
+    assert_eq!(f.post(APPROVE, &proof).await.1, saved["specification"]);
+    assert_eq!(f.put_refs(&q).await, (200, saved));
+    assert_eq!(f.put_refs(&referenced(1, vec![])).await.0, 409);
+    assert_eq!(f.put_refs(&referenced(2, vec![])).await.0, 201);
+    assert_eq!(f.preview(3).await, json!({"references":[]}));
+    assert_eq!(f.save(&draft(3, "Still clear")).await.0, 201);
+    assert_eq!(f.preview(4).await, json!({"references":[]}));
+    assert_eq!(f.preview(1).await, preview);
+    assert_eq!(f.get("/specification").await["approved_revision"], 1);
+}
+
+#[tokio::test]
+async fn leader_drafts_inherit_without_approval_or_new_authority() {
+    let f = Fixture::start().await;
+    let q = referenced(0, vec![note("criteria", "Only evidence.")]);
+    let (first, second) = tokio::join!(f.put_refs(&q), f.put_refs(&q));
+    assert!(matches!((first.0, second.0), (201, 200) | (200, 201)));
+    assert_eq!(first.1, second.1);
+    *f.peer.candidate.lock().unwrap() = Some(r#"{"markdown":"updated","projects":[]}"#.into());
+    let (stop, driver) = f.pump();
+    let (_, turn) = f.post("/turns", &submit("revise")).await;
+    f.wait_turn(turn["turn_id"].as_str().unwrap(), "completed", None)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = f.get("/specification").await;
+            if current["current"]["revision"] == 2 {
+                assert_eq!(current["current"]["origin"], "leader");
+                assert_eq!(current["approved_revision"], Value::Null);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.preview(2).await, f.preview(1).await);
+    stop.send_replace(true);
+    driver.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn rejects_wrong_scope_unsafe_paths_nonregular_bytes_and_noncommit_inputs() {
+    let f = Fixture::start().await;
+    let (api, commit) = f.repo(API, "in scope");
+    let other = uid();
+    let (_, foreign_commit) = f.repo(&other, "outside mission");
+    let worktree = json!({"kind":"worktree"});
+    let git_input = json!({"kind":"git","commit":commit});
+    let outside = f.root.join("outside.md");
+    fs::write(&outside, "must not be read").unwrap();
+    std::os::unix::fs::symlink(&f.root, api.join("escape")).unwrap();
+    fs::hard_link(&outside, api.join("alias.md")).unwrap();
+    for path in [
+        ".env.local",
+        "docs/credentials.json",
+        "docs/KEY.PEM",
+        "docs/config.yml",
+    ] {
+        fs::write(api.join(path), "ordinary text").unwrap();
+    }
+    fs::write(api.join("binary"), [0xff, 0xfe]).unwrap();
+    fs::write(api.join("nul"), b"valid\0utf8").unwrap();
+    fs::write(api.join("big"), "x".repeat(16 * 1024 + 1)).unwrap();
+    git(&api, &["add", "--", "binary", "nul", "big"]);
+    git(&api, &["commit", "-qm", "binary and oversized"]);
+    let bad_files = json!({"kind":"git","commit":git(&api, &["rev-parse","HEAD"])});
+    for path in [
+        "../outside.md",
+        outside.to_str().unwrap(),
+        "./docs/plan [v1].md",
+        "docs//plan [v1].md",
+        "docs/../docs/plan [v1].md",
+        ".git/HEAD",
+        "docs\\test",
+        "bad\npath",
+        ".env.local",
+        "docs/credentials.json",
+        "docs/KEY.PEM",
+        "docs/config.yml",
+        "escape/outside.md",
+        "link.md",
+        "alias.md",
+        "docs",
+        "missing",
+        "binary",
+        "nul",
+    ] {
+        let q = referenced(0, vec![file(API, path, worktree.clone())]);
+        assert_eq!(f.put_refs(&q).await.0, 400, "{path}");
+    }
+    let blob_id = git(&api, &["hash-object", DOC]);
+    for input in [
+        file(&other, DOC, worktree.clone()),
+        file(API, DOC, json!({"kind":"git","commit":foreign_commit})),
+        file(API, DOC, json!({"kind":"git","commit":blob_id})),
+        file(API, DOC, json!({"kind":"git","commit":"HEAD"})),
+        file(API, DOC, json!({"kind":"git","commit":&commit[..8]})),
+        file(API, "link.md", git_input.clone()),
+        file(API, "docs/*", git_input),
+        file(API, "binary", bad_files.clone()),
+        file(API, "nul", bad_files.clone()),
+        file(API, DOC, json!({"kind":"text","text":"spoof"})),
+    ] {
+        let q = referenced(0, vec![note("valid", "ok"), input]);
+        assert_eq!(f.put_refs(&q).await.0, 400, "{q}");
+    }
+    for input in [worktree.clone(), bad_files] {
+        let q = referenced(0, vec![file(API, "big", input)]);
+        assert_eq!(f.put_refs(&q).await.0, 413);
+    }
+    let mut wrong = file(API, DOC, worktree.clone());
+    wrong["audience_project_ids"] = json!([DESKTOP]); // criteria always global
+    assert_eq!(f.put_refs(&referenced(0, vec![wrong])).await.0, 400);
+    f.db()
+        .execute(
+            "UPDATE projects SET common_dir=? WHERE project_id=?",
+            params![f.root.to_str().unwrap(), API],
+        )
+        .unwrap();
+    let q = referenced(0, vec![file(API, DOC, worktree)]);
+    assert_eq!(f.put_refs(&q).await.0, 400);
+    assert_eq!(f.get("/specification").await["current"], Value::Null);
+}
+
+#[tokio::test]
+async fn bounds_apply_to_utf8_and_the_complete_serialized_array() {
+    let f = Fixture::start().await;
+    let mut wrong = note("ok", "text");
+    for (key, v) in [
+        ("audience_project_ids", json!([uid()])),
+        ("audience_project_ids", json!([API, API])),
+        ("input", json!({"kind":"worktree"})),
+        ("source", json!({"kind":"mission","name":"a/b"})),
+        ("source", json!({"kind":"mission","name":"é".repeat(65)})),
+        ("source", json!({"kind":"mission","name":".."})),
+        (
+            "version",
+            json!({"kind":"snapshot","sha256":"a".repeat(64)}),
+        ),
+    ] {
+        let mut item = wrong.clone();
+        item[key] = v;
+        assert_eq!(f.put_refs(&referenced(0, vec![item])).await.0, 400, "{key}");
+    }
+    for items in [
+        vec![note("no.dot", "")],
+        vec![note(&"x".repeat(65), "")],
+        vec![note("two", "1"), note("two", "2")],
+        vec![note("nul", "x\0y")],
+    ] {
+        assert_eq!(f.put_refs(&referenced(0, items)).await.0, 400);
+    }
+    for items in [
+        (0..9).map(|i| note(&i.to_string(), "x")).collect(),
+        vec![note("raw", &"é".repeat(8193))],
+        vec![note("escaped", &"\n".repeat(16 * 1024))],
+        vec![
+            note("a", &"x".repeat(16 * 1024)),
+            note("b", &"x".repeat(16 * 1024)),
+        ],
+    ] {
+        assert_eq!(f.put_refs(&referenced(0, items)).await.0, 413);
+    }
+    let missing = "/specification/revisions/1/references";
+    assert_eq!(f.http(Method::GET, missing, None).await.0, 404);
+    let bad = "/specification/revisions/01/references";
+    assert_eq!(f.http(Method::GET, bad, None).await.0, 400);
+    wrong["id"] = json!("_".repeat(64));
+    wrong["source"]["name"] = json!("é".repeat(64));
+    wrong["input"]["text"] = json!("é".repeat(8192));
+    let mut items = vec![wrong];
+    items.extend((1..8).map(|i| note(&i.to_string(), "")));
+    assert_eq!(f.put_refs(&referenced(0, items)).await.0, 201);
+    assert_eq!(
+        f.preview(1).await["references"].as_array().unwrap().len(),
+        8
+    );
+}
+
+#[tokio::test]
+async fn reference_failure_rolls_back_gate_rows_and_replay_and_corruption_fails_closed() {
+    let f = Fixture::start().await;
+    let db = f.db();
+    db.execute_batch(
+        "CREATE TRIGGER reject_reference BEFORE INSERT ON specify_revision_references
+         WHEN NEW.ordinal=1 BEGIN SELECT RAISE(ABORT,'second row'); END;",
+    )
+    .unwrap();
+    let q = referenced(0, vec![note("first", "1"), note("second", "2")]);
+    assert_eq!(f.put_refs(&q).await.0, 503);
+    for table in [
+        "specify_operations",
+        "mission_delivery_gate",
+        "specify_revisions",
+        "specify_revision_references",
+    ] {
+        let count: i64 = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "partial {table}");
+    }
+    db.execute_batch("DROP TRIGGER reject_reference").unwrap();
+    assert_eq!(f.put_refs(&q).await.0, 201);
+    let raw: String = db
+        .query_row(
+            "SELECT metadata_json FROM specify_revision_references WHERE ordinal=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for change in [
+        "metadata_json='{}'",
+        "metadata_json=json_set(metadata_json,'$.id','wrong')",
+        "metadata_json=json_set(metadata_json,'$.unknown',42)",
+        "metadata_json=json_set(metadata_json,'$.source.name','../hidden')",
+        "metadata_json=json_set(metadata_json,'$.version.sha256',lower(hex(zeroblob(32))))",
+        "sha256=lower(hex(zeroblob(32)))",
+        "content='replaced'",
+        "ordinal=3",
+    ] {
+        db.execute(
+            &format!("UPDATE specify_revision_references SET {change} WHERE reference_id='first'"),
+            [],
+        )
+        .unwrap();
+        let path = "/specification/revisions/1/references";
+        assert_eq!(f.http(Method::GET, path, None).await.0, 503, "{change}");
+        assert_eq!(f.put_refs(&q).await.0, 503);
+        assert_eq!(f.post(APPROVE, &approval(1)).await.0, 503);
+        assert_eq!(f.save(&draft(1, "don't propagate")).await.0, 503);
+        db.execute(
+            "UPDATE specify_revision_references SET metadata_json=?,sha256=?,content='1',ordinal=0
+             WHERE reference_id='first'",
+            params![raw, sha("1")],
+        )
+        .unwrap();
+    }
+    let state = f.get("/specification").await;
+    assert_eq!(state["current"]["revision"], 1);
+    assert_eq!(state["approved_revision"], Value::Null);
+    assert_eq!(f.post(APPROVE, &approval(1)).await.0, 200);
 }

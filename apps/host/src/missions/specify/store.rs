@@ -1,4 +1,4 @@
-use super::{Fault, ResultOf, STORE, context};
+use super::{Fault, ResultOf, STORE, context, references};
 use crate::db;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use sakti_protocol::*;
@@ -16,6 +16,7 @@ pub(super) fn recover(c: &mut Connection) -> ResultOf<()> {
         "mission_delivery_gate",
         "specify_turns",
         "specify_revisions",
+        "specify_revision_references",
         "specify_approvals",
         "specify_operations",
     ] {
@@ -261,15 +262,37 @@ pub(super) fn save(
     op: Option<&Op>,
     source: Option<&str>,
 ) -> ResultOf<(bool, SpecificationRevision)> {
+    let (created, revision) = insert_revision(c, m, expected, content, op, source)?;
+    if created && expected != 0 {
+        references::inherit(c, m, expected, revision.revision)?;
+    }
+    Ok((created, revision))
+}
+
+pub(super) fn check_expected(c: &Connection, m: &str, expected: u32) -> ResultOf<()> {
+    if editable(c, m)? != expected {
+        return Err(Fault::Stale(Box::new(specification(c, m)?)));
+    }
+    Ok(())
+}
+
+// Both save paths hold the immediate transaction through reference insertion.
+// Ordinary and Leader saves inherit; the dedicated route supplies a replacement.
+pub(super) fn insert_revision(
+    c: &Connection,
+    m: &str,
+    expected: u32,
+    content: &SpecificationContent,
+    op: Option<&Op>,
+    source: Option<&str>,
+) -> ResultOf<(bool, SpecificationRevision)> {
     if let Some(op) = op
         && let Some(r) = replay_revision(c, op)?
     {
         return Ok((false, r));
     }
-    let cur = editable(c, m)?;
-    if expected != cur {
-        return Err(Fault::Stale(Box::new(specification(c, m)?)));
-    }
+    check_expected(c, m, expected)?;
+    let cur = expected;
     let n = cur
         .checked_add(1)
         .ok_or(Fault::Code("revision_exhausted"))?;
@@ -292,6 +315,8 @@ pub(super) fn approve(c: &Connection, op: &Op, n: u32) -> ResultOf<Specification
         return Err(Fault::Stale(Box::new(specification(c, m)?)));
     }
     let r = revision(c, m, n)?;
+    // Approval can only seal the same, still-valid bytes the preview returned.
+    references::load(c, m, n)?;
     c.execute(
         "INSERT OR IGNORE INTO specify_approvals(mission_id,revision) VALUES(?,?)",
         params![m, n],
