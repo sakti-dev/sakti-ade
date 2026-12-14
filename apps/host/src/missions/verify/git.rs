@@ -214,12 +214,6 @@ async fn observe(
     {
         return Err(UNAVAILABLE);
     }
-    let projection = tree.join(".agents/missions").join(mission);
-    if repo::exact(&projection).is_err()
-        || repo::stamp(&projection).map_err(|_| UNAVAILABLE)? != member.projection
-    {
-        return Err(UNAVAILABLE);
-    }
     // v9's registration check compares HEAD with this field. Use the proven
     // last integration commit here, not the initial pre-Worker base.
     let work = worktree(member);
@@ -279,7 +273,6 @@ async fn observe(
             .map_err(|_| MOVED)?
             != loc
         || repo::stamp(&tree).map_err(|_| MOVED)? != member.directory
-        || repo::stamp(&projection).map_err(|_| MOVED)? != member.projection
     {
         return Err(MOVED);
     }

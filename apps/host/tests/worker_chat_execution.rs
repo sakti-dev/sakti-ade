@@ -726,7 +726,7 @@ fn second_reference_project(f: &Case, other: &Case) {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,?,?,?,'ready',NULL)",
+        "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,?,?,'ready',NULL)",
         params![
             BUILD,
             OTHER,
@@ -734,7 +734,6 @@ fn second_reference_project(f: &Case, other: &Case) {
             branch,
             location,
             builds::git::stamp(&tree).unwrap(),
-            builds::git::stamp(&f.data).unwrap(),
             tree.to_str(),
         ],
     )

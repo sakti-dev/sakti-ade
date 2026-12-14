@@ -19,7 +19,7 @@ pub(super) fn connect(data: &Path) -> Result<Connection> {
 }
 
 // Compare the exact strings, including the *whole* serialized Location and
-// projection identity. Never refresh a pin, inode or path from the filesystem.
+// worktree identity. Never refresh a pin, inode or path from the filesystem.
 #[derive(PartialEq, Eq)]
 pub(super) struct Record {
     build: String,
@@ -29,7 +29,6 @@ pub(super) struct Record {
     pub(super) branch: String,
     pub(super) location: String,
     pub(super) directory: String,
-    projection: String,
     pub(super) path: String,
 }
 
@@ -46,7 +45,7 @@ pub(super) fn observe(db: &Connection, key: &Key) -> Result<Observation> {
     let mut query = db.prepare(
         "SELECT b.build_id,b.revision,b.state AS build_state,m.project_id,
                 m.state AS member_state,m.base_branch,m.base_commit,m.branch,
-                m.location,m.directory_id,m.projection_id,m.path,i.sequence,i.active
+                m.location,m.directory_id,m.path,i.sequence,i.active
            FROM mission_approvals a
            LEFT JOIN mission_delivery_gate g ON g.mission_id=a.mission_id
            LEFT JOIN build_authorizations b
@@ -79,7 +78,6 @@ pub(super) fn observe(db: &Connection, key: &Key) -> Result<Observation> {
         branch: row.get("branch")?,
         location: row.get("location")?,
         directory: row.get("directory_id")?,
-        projection: row.get("projection_id")?,
         path: row.get("path")?,
     };
     let latest = row

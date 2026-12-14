@@ -5,7 +5,7 @@ use super::{
     store::{self, Build},
     valid,
 };
-use crate::{builds::projection::Dir, lifecycle_contract::BuildKey};
+use crate::{builds::directory::Dir, lifecycle_contract::BuildKey};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::{

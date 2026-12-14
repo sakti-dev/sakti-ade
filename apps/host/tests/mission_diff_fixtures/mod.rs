@@ -133,8 +133,8 @@ impl Fixture {
         db.execute(
             "INSERT INTO build_members
              (build_id,project_id,base_branch,base_commit,branch,location,
-              directory_id,projection_id,path,state)
-             VALUES(?,?,'refs/heads/main',?,?,?,?,?,?,'ready')",
+              directory_id,path,state)
+             VALUES(?,?,'refs/heads/main',?,?,?,?,?,'ready')",
             params![
                 BUILD,
                 PROJECT,
@@ -142,7 +142,6 @@ impl Fixture {
                 branch,
                 location.to_string(),
                 stamp(&tree),
-                stamp(&data),
                 tree.to_str().unwrap(),
             ],
         )

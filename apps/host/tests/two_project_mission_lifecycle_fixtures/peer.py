@@ -54,6 +54,7 @@ def implement(text):
     assert STATE == {"model": "large", "mode": "auto-approve"}
     task = json.loads(text[text.index("{"):])
     assert "worker_chat" not in task
+    assert_references(task)
     build, attempt = task["build"], task["attempt"]
     mid, aid, sid = build["mission_id"], attempt["attempt_id"], attempt["slice_id"]
     assert CWD == ROOT / "data" / "missions" / mid / "workers" / aid
@@ -69,6 +70,19 @@ def implement(text):
     assert git("status", "--porcelain") == ""
     record(sid, attempt=attempt, build=build, specification=task["specification"])
     return f"Committed {sid}"
+
+
+def assert_references(context):
+    refs = context["references"]
+    assert [ref["id"] for ref in refs] == ["response-0", "response-1"]
+    assert {ref["source"]["path"] for ref in refs} == {
+        "specs/search/response-contract.md", "docs/response-contract.md"
+    }
+    assert refs[0]["source"]["project_id"] != refs[1]["source"]["project_id"]
+    for ref in refs:
+        assert ref["purpose"] == "acceptance_criteria"
+        assert ref["version"]["kind"] == "git"
+        assert ref["text"] == "The empty search response has items [] and total 0.\n"
 
 
 def readonly(text):
@@ -116,6 +130,7 @@ def readonly(text):
     assert text.startswith("You are an independent read-only Mission reviewer")
     context = json.loads(text.split("\nHost context (JSON): ", 1)[1])
     assert CWD == ROOT / "data" / ("verify-" + context["run_id"])
+    assert_references(context)
     review = context["input"]
     a, b = review["projects"]
     assert review["round"] == 1

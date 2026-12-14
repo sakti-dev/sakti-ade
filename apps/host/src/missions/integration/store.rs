@@ -19,7 +19,6 @@ pub(super) struct Member {
     pub location: String,
     pub path: String,
     pub directory: String,
-    pub projection: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -75,7 +74,7 @@ pub(super) fn audit(c: &Connection, bid: &str) -> Res<Option<Build>> {
     }
     let mut q = c.prepare(
         "SELECT m.project_id,m.base_branch,m.base_commit,m.branch,m.location,m.path,
-                m.directory_id,m.projection_id,a.project_id IS NOT NULL,a.project_json
+                m.directory_id,a.project_id IS NOT NULL,a.project_json
            FROM build_members m LEFT JOIN mission_members a
              ON a.project_id=m.project_id AND a.mission_id=?1
           WHERE m.build_id=?2 ORDER BY m.project_id LIMIT 9",
@@ -91,9 +90,8 @@ pub(super) fn audit(c: &Connection, bid: &str) -> Res<Option<Build>> {
             location: r.get(4)?,
             path: r.get(5)?,
             directory: r.get(6)?,
-            projection: r.get(7)?,
         };
-        if !r.get::<_, bool>(8)?
+        if !r.get::<_, bool>(7)?
             || !valid(&member.id)
             || !branch(&member.base_branch)
             || !oid(&member.base)
@@ -101,7 +99,7 @@ pub(super) fn audit(c: &Connection, bid: &str) -> Res<Option<Build>> {
         {
             return Ok(None);
         }
-        let project: serde_json::Value = decode(&r.get::<_, String>(9)?)?;
+        let project: serde_json::Value = decode(&r.get::<_, String>(8)?)?;
         if project["project_id"].as_str() != Some(member.id.as_str())
             || project["base_branch"].as_str() != Some(member.base_branch.as_str())
         {

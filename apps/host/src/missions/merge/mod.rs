@@ -76,7 +76,6 @@ struct Member {
     branch: String,
     tree: PathBuf,
     directory: String,
-    projection: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

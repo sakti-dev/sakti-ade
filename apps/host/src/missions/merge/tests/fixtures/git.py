@@ -80,8 +80,8 @@ def seed(tmp, variant):
                "root_id": stamp(repo), "common_id": stamp(repo / ".git")}
         db.execute("INSERT INTO mission_members VALUES(?,?,?,'{}')", (mid, n, pid))
         db.execute("""INSERT INTO build_members VALUES
-                   (?,?,'refs/heads/main',?,?,?,?,?,?,'ready',NULL)""",
-                   (bid, pid, base, branch, json.dumps(loc), stamp(tree), stamp(tmp), str(tree)))
+                   (?,?,'refs/heads/main',?,?,?,?,?,'ready',NULL)""",
+                   (bid, pid, base, branch, json.dumps(loc), stamp(tree), str(tree)))
     cases["merged_api_result"] = review["projects"][0]["mission_commit"]
     db.execute("INSERT INTO lifecycle_state VALUES(?,'in_review',1,1,?,0,NULL)",
                (bid, review["review_id"]))

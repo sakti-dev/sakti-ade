@@ -505,10 +505,10 @@ async fn specification_and_authorization_race_new_revision_wins_during_real_git_
 }
 
 #[tokio::test]
-async fn two_project_build_recovery_conflict_single_authorization_pinned_retry_and_projection() {
+async fn two_project_build_recovery_conflict_single_authorization_and_pinned_retry() {
     let case = Case::new();
     case.repositories();
-    let mission = case.seed(true);
+    case.seed(true);
     let host = case.start().await;
     let (saved, revision, mut authorize) = approved(&host).await;
     let path = format!("{MISSION}/build");
@@ -620,22 +620,7 @@ async fn two_project_build_recovery_conflict_single_authorization_pinned_retry_a
         for section in ["integrated", "staged", "unstaged", "untracked"] {
             assert_eq!(diff[section], json!({"entries": [], "incomplete": false}));
         }
-        let context = worktree
-            .join(".agents/missions")
-            .join(mission["mission_id"].as_str().unwrap());
-        let shared = fs::read_to_string(context.join("SPEC.md")).unwrap();
-        let specific = fs::read_to_string(context.join("PROJECT.md")).unwrap();
-        assert_eq!(shared, revision["content"]["markdown"].as_str().unwrap());
-        assert_eq!(
-            specific,
-            format!("{} only\n", pin["name"].as_str().unwrap())
-        );
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(context.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(manifest["project_id"], pin["project_id"]);
-        assert_eq!(manifest["build_id"], *bid);
-        assert_eq!(manifest["base_commit"], pin["base_commit"]);
-        assert_eq!(manifest["specification_revision"], 1);
+        assert!(!worktree.join(".agents/missions").exists());
         assert_eq!(git(root, &["branch", "--show-current"]), "main");
         assert_eq!(
             git(root, &["worktree", "list", "--porcelain"])

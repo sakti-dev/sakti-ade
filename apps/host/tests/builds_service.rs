@@ -300,40 +300,18 @@ async fn two_repos_exact_once_dirty_sources_and_private_appendices() {
         let tree = f.tree(pid);
         assert_eq!(git(&tree, &["rev-parse", "HEAD"]), member.base_commit);
         assert_eq!(git(&tree, &["branch", "--show-current"]), member.branch);
-        let ctx = tree.join(".agents/missions").join(&f.mid);
-        let preview: BuildPreview = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/protocol/build/preview.json"
-        ))
-        .unwrap();
-        assert_eq!(
-            fs::read_to_string(ctx.join("SPEC.md")).unwrap(),
-            preview.specification.content.markdown
-        );
-        let appendix = fs::read_to_string(ctx.join("PROJECT.md")).unwrap();
-        if n == 0 {
-            assert_eq!(appendix, preview.specification.content.projects[0].markdown)
-        } else {
-            assert_eq!(appendix, "No repository-specific appendix.\n")
-        }
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(ctx.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(manifest["build_id"], b.build_id);
-        assert_eq!(manifest["project_id"], *pid);
+        assert!(!tree.join(".agents/missions").exists());
         assert!(git(&tree, &["status", "--porcelain"]).is_empty());
         assert!(git(&tree, &["ls-files", "--", ".agents"]).is_empty());
         assert_eq!(fs::read(root.join(".git/index")).unwrap(), indices[n]);
         assert_eq!(fs::read(root.join("README")).unwrap(), b"uncommitted\n");
-        assert!(
-            fs::read(root.join(".git/info/exclude"))
-                .unwrap()
-                .starts_with(b"# retained raw\xff\n")
-        );
+        assert!(fs::read(root.join(".git/info/exclude")).unwrap() == b"# retained raw\xff");
     }
     assert_eq!(h.req("POST", &path, op, 200).await["status"], "ready");
 }
 #[tokio::test]
-async fn restart_reconciles_intent_git_and_projection_windows() {
-    for point in ["after_intent", "after_git", "after_projection"] {
+async fn restart_reconciles_intent_git_and_path_windows() {
+    for point in ["after_intent", "after_git", "after_path"] {
         let f = Fixture::new();
         let s = f.service();
         *s.inject.lock().unwrap() = Some(point);
@@ -411,7 +389,7 @@ async fn retain_foreign_path_and_edited_ready_sibling() {
     );
 }
 #[tokio::test]
-async fn symlink_parent_never_receives_worktree_and_tracked_projection_is_preserved() {
+async fn symlink_parent_never_receives_worktree_and_tracked_agent_files_are_preserved() {
     for alias in [true, false] {
         let f = Fixture::new();
         let s = f.service();
@@ -429,14 +407,15 @@ async fn symlink_parent_never_receives_worktree_and_tracked_projection_is_preser
         let op = f.review(&h).await;
         h.req("POST", &f.route("build"), op, 202).await;
         let w = Worker::start(s.clone());
-        let failed = state(&s, &f.mid, B::Failed).await;
+        let expected = if alias { B::Failed } else { B::Ready };
+        let build = state(&s, &f.mid, expected).await;
         w.stop().await;
         if alias {
             assert!(!f.base.join(&f.mid).exists())
         } else {
             assert_eq!(
-                failed.projects[0].status,
-                sakti_protocol::WorktreePreparationStatus::NeedsAttention
+                build.projects[0].status,
+                sakti_protocol::WorktreePreparationStatus::Ready
             );
             assert_eq!(
                 fs::read_to_string(
@@ -516,7 +495,7 @@ async fn collisions_and_changed_registered_identity_require_intervention() {
 }
 
 #[tokio::test]
-async fn startup_repairs_projection_and_preserves_clean_advance_and_dirty_worktree() {
+async fn startup_audit_preserves_clean_advance_and_dirty_worktree() {
     let f = Fixture::new();
     let s = f.service();
     let h = Http::new(s.clone()).await;
@@ -526,21 +505,7 @@ async fn startup_repairs_projection_and_preserves_clean_advance_and_dirty_worktr
     state(&s, &f.mid, B::Ready).await;
     w.stop().await;
     let first = f.tree(f.roots.keys().next().unwrap());
-    let spec = first.join(".agents/missions").join(&f.mid).join("SPEC.md");
-    let expected = fs::read(&spec).unwrap();
-    fs::remove_file(&spec).unwrap();
-    let restarted = f.service();
-    let w = Worker::start(restarted.clone());
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while !spec.exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await
-        }
-    })
-    .await
-    .unwrap();
-    state(&restarted, &f.mid, B::Ready).await;
-    w.stop().await;
-    assert_eq!(fs::read(&spec).unwrap(), expected);
+    assert!(!first.join(".agents/missions").exists());
     let base = git(&first, &["rev-parse", "HEAD"]);
     git(
         &first,
@@ -571,7 +536,7 @@ async fn startup_repairs_projection_and_preserves_clean_advance_and_dirty_worktr
     w.stop().await;
     assert_eq!(b.projects[0].base_commit, base);
     assert_eq!(commit, git(&first, &["rev-parse", "HEAD"]));
-    assert_eq!(fs::read(&spec).unwrap(), expected);
+    assert!(!first.join(".agents/missions").exists());
 
     let dirty = first.join("local-notes.txt");
     fs::write(&dirty, "keep this work").unwrap();

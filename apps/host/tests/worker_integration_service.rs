@@ -140,14 +140,11 @@ async fn conflict_preserves_both_refs_and_requires_real_repair() {
     assert_eq!(git(&f.tree, &["status", "--porcelain"]), "");
     let id = Uuid::new_v4().to_string();
     let aid = &f.completed.key.attempt_id;
-    let spec = f
-        .tree
-        .join(".agents/missions")
-        .join(&f.build.mission_id)
-        .join("SPEC.md");
-    fs::write(&spec, "changed").unwrap();
+    let local = f.tree.join("local-notes");
+    fs::write(&local, "keep").unwrap();
     h.retry(aid, &id, 409).await;
-    fs::write(&spec, "frozen\n").unwrap();
+    assert_eq!(fs::read_to_string(&local).unwrap(), "keep");
+    fs::remove_file(local).unwrap();
     fs::write(f.tree.join("tracked"), "base\n").unwrap();
     git(&f.tree, &["commit", "-qam", "repair"]);
     assert_eq!(h.retry(aid, &id, 202).await, json!({ "request_id": id }));

@@ -114,7 +114,7 @@ pub fn graph(db: &Connection, mid: &str, bid: &str) {
     .unwrap();
     let location = json!({"root":"/repo","common":"/repo/.git","root_id":"a","common_id":"b"});
     db.execute(
-        "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,'dir','proj','/tree','ready',NULL)",
+        "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,'dir','/tree','ready',NULL)",
         params![
             bid,
             P,

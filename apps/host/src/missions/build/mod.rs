@@ -10,10 +10,10 @@ mod approval;
 )]
 #[path = "../../db/shared.rs"]
 pub(crate) mod db;
+pub(crate) mod directory;
 pub(crate) mod git;
 mod http;
 pub(crate) mod prepare;
-pub(crate) mod projection;
 #[cfg_attr(
     test,
     allow(dead_code, reason = "Standalone tests mount subsets of the Host")

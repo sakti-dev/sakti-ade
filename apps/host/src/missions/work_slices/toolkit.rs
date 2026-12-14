@@ -598,7 +598,7 @@ mod tests {
             .unwrap();
             db.execute(
                 "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,'m','{}',
-                'directory','projection','/unused','ready',NULL)",
+                'directory','/unused','ready',NULL)",
                 params![build, project, "a".repeat(40)],
             )
             .unwrap();

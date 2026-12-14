@@ -98,7 +98,7 @@ pub fn graph(db: &Connection, mid: &str, bid: &str) {
         [bid, mid],
     )
     .unwrap();
-    db.execute("INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,'{}','dir','proj','/tree','ready',NULL)",
+    db.execute("INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,'{}','dir','/tree','ready',NULL)",
                params![bid, P, "a".repeat(40), format!("sakti/m/{mid}/{P}")]).unwrap();
     let slices = ["desktop", "api", "pending"].map(|key| {
         let title = if key == "desktop" {

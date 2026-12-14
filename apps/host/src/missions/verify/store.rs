@@ -78,7 +78,6 @@ pub(super) struct Member {
     pub branch: String,
     pub location: String,
     pub directory: String,
-    pub projection: String,
     pub path: String,
     pub head: String,
     pub merged: Option<String>,
@@ -158,7 +157,7 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
     let mut members = Vec::new();
     let mut stmt = db.prepare(
         "SELECT t.project_id,t.base_branch,t.base_commit,t.branch,t.location,t.directory_id,
-                t.projection_id,t.path,a.project_json,x.review_id,x.target_branch,
+                t.path,a.project_json,x.review_id,x.target_branch,
                 x.reviewed_mission_commit,x.merged_commit,v.input_json,v.verdict_json
          FROM build_members t JOIN mission_members a ON a.mission_id=? AND a.project_id=t.project_id
          LEFT JOIN lifecycle_merged_projects x USING(build_id,project_id)
@@ -179,13 +178,12 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
             branch: r.get(3)?,
             location: r.get(4)?,
             directory: r.get(5)?,
-            projection: r.get(6)?,
-            path: r.get(7)?,
+            path: r.get(6)?,
             head: r.get(2)?,
-            merged: r.get(12)?,
+            merged: r.get(11)?,
             proof: None,
         };
-        let project: ProposalProject = serde_json::from_str(&r.get::<_, String>(8)?)?;
+        let project: ProposalProject = serde_json::from_str(&r.get::<_, String>(7)?)?;
         if !id(&member.id)
             || project.project_id != member.id
             || project.base_branch != member.target
@@ -197,16 +195,16 @@ fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
             return Ok(None);
         }
         if let Some(merged) = &member.merged {
-            let rid: String = r.get(9)?;
-            let input: ReviewInput = serde_json::from_str(&r.get::<_, String>(13)?)?;
-            let verdict: ReviewVerdict = serde_json::from_str(&r.get::<_, String>(14)?)?;
-            let reviewed: String = r.get(11)?;
+            let rid: String = r.get(8)?;
+            let input: ReviewInput = serde_json::from_str(&r.get::<_, String>(12)?)?;
+            let verdict: ReviewVerdict = serde_json::from_str(&r.get::<_, String>(13)?)?;
+            let reviewed: String = r.get(10)?;
             if !id(&rid)
                 || !oid(merged)
                 || input.review_id != rid
                 || input.build != key
                 || input.round > g.round
-                || member.target != r.get::<_, String>(10)?
+                || member.target != r.get::<_, String>(9)?
                 || !matches!(&verdict, ReviewVerdict::Passed { summary } if !summary.trim().is_empty())
                 || !input.projects.iter().any(|p| {
                     p.project_id == member.id

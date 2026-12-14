@@ -4,8 +4,8 @@ use super::{
     wire,
 };
 use crate::builds::{
+    directory::Dir,
     git::{self, Stop},
-    projection::Dir,
 };
 use crate::work_slices::store::Store;
 use sakti_runtime_contract::{DispatchState, RunEvent, RunPort, RunPurpose, RunRequest};

@@ -5,6 +5,9 @@ This adds contracts, not runtime functionality. Current behavior is the committe
 first-Leader-turn implementation at ee9fa24. No Worker scheduler, code execution
 in worktrees, Verify, merge, remote Runner, or Android belongs in this batch.
 
+The current Host no longer generates checkout-local specification files. See
+[Mission specifications](data.md#mission-specifications) for the current layout.
+
 ## Outcome and ownership
 
 1. **Specify**: follow-up conversation with durable streamed replies, safe cancel,

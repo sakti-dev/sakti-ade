@@ -128,7 +128,7 @@ fn authority(db: &Connection, mid: &str, review: &str, active: bool) -> Res<(Aut
     let mut members: Vec<Member> = Vec::new();
     let mut stmt = db.prepare(
         "SELECT m.project_id,m.location,m.base_commit,m.branch,m.path,m.directory_id,
-                m.projection_id,m.base_branch
+                m.base_branch
            FROM build_members m JOIN mission_members mm ON mm.project_id=m.project_id
           WHERE mm.mission_id=? AND m.build_id=? AND m.state='ready' ORDER BY m.project_id",
     )?;
@@ -142,13 +142,12 @@ fn authority(db: &Connection, mid: &str, review: &str, active: bool) -> Res<(Aut
             branch: row.get(3)?,
             tree: row.get::<_, String>(4)?.into(),
             directory: row.get(5)?,
-            projection: row.get(6)?,
         };
         if m.project != p.project_id
             || id(&m.project).ok().as_ref() != Some(&m.project)
             || m.branch != format!("sakti/m/{mid}/{}", m.project)
             || !git::branch(&p.target_branch)
-            || p.target_branch != row.get::<_, String>(7)?
+            || p.target_branch != row.get::<_, String>(6)?
             || p.target_branch.starts_with("refs/heads/sakti/")
             || !git::oid(&m.base)
             || !git::oid(&p.mission_commit)

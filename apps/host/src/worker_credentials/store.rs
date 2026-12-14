@@ -1,4 +1,4 @@
-//! Linux descriptor-relative traversal mirrors builds::projection::Dir. Parent
+//! Linux descriptor-relative traversal mirrors builds::directory::Dir. Parent
 //! descriptors stay open through lookup and publication. Only constant slot
 //! components and private UUID temporary names are ever appended.
 use super::{Slot, wire};

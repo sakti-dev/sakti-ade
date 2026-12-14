@@ -43,8 +43,6 @@ def seed(case, configuration, *, entry_only=False):
     for directory, ref in ((tree, branch), (worker, wbranch)):
         directory.parent.mkdir(parents=True)
         git(repo, "worktree", "add", "-qb", ref, str(directory), base)
-    projection = tree / ".agents" / "missions" / mid
-    projection.mkdir(parents=True)
     common = repo / ".git"
     location = dict(root=str(repo), common=str(common), root_id=stamp(repo), common_id=stamp(common))
     member = dict(project_id=pid, name="local", base_branch="refs/heads/main", base_commit=base)
@@ -80,7 +78,7 @@ def seed(case, configuration, *, entry_only=False):
         put("specify_approvals", mid, 1)
         put("build_authorizations", bid, mid, 1, json.dumps(revision), "ready", None)
         put("build_members", bid, pid, "refs/heads/main", base, branch, json.dumps(location),
-            stamp(tree), stamp(projection), str(tree), "ready", None)
+            stamp(tree), str(tree), "ready", None)
         put("slice_generations", bid, new_id(), "ready", None, json.dumps(graph))
         put("slice_attempts", bid, "api", pid, aid, base, wbranch, str(worker), stamp(worker),
             "prepared", None)

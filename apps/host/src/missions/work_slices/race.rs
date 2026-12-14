@@ -36,7 +36,7 @@ fn seed(db: &mut Connection) -> String {
     )
     .unwrap();
     db.execute(
-        "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,'{}','dir','proj','/owned','ready',NULL)",
+        "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,'{}','dir','/owned','ready',NULL)",
         params![bid, pid, "a".repeat(40), format!("sakti/m/{mid}/{pid}")],
     ).unwrap();
     let intent = store::begin(db).unwrap().unwrap();

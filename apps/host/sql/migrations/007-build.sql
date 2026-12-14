@@ -17,12 +17,11 @@ CREATE TABLE build_members (
     branch TEXT NOT NULL,
     location TEXT NOT NULL,
     directory_id TEXT,
-    projection_id TEXT,
     path TEXT,
     state TEXT NOT NULL CHECK (state IN ('pending','creating','ready','failed','needs_attention')),
     error TEXT,
     CHECK ((state IN ('failed','needs_attention')) = (error IS NOT NULL)),
-    CHECK (state != 'ready' OR (directory_id IS NOT NULL AND projection_id IS NOT NULL AND path IS NOT NULL)),
+    CHECK (state != 'ready' OR (directory_id IS NOT NULL AND path IS NOT NULL)),
     PRIMARY KEY (build_id,project_id)
 );
 CREATE TABLE build_operations (

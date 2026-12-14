@@ -23,9 +23,11 @@ The Verify and Merge fixture lists in `apps/host/tests/fixtures/mission-service-
 
 ## Mission specifications
 
-The Host keeps the canonical specification in SQLite and mirrors its revisions under `missions/<mission-id>/` in its application data directory. On Build approval it copies `SPEC.md` and the repository-specific `PROJECT.md` into each Mission worktree at `.agents/missions/<mission-id>/`. After Verify saves a verdict, the Host adds `verify.md` with the reviewed Mission commit, target commit, and relevant findings. Users and external agents can read these files in a normal editor.
+The Host stores the specification, approved reference contents, and Verify verdicts in SQLite. It mirrors specification revisions under `missions/<mission-id>/` in its application data directory. The Host passes pinned references directly to Build and Verify. Workflow-owned files stay at their normal paths in Git.
 
-Edits to the canonical specification go through the Mission. The Host can regenerate a missing Verify report from the latest saved verdict on startup. The generated Markdown is local context, excluded from normal repository changes. Users can copy documentation they intend to publish into the repository.
+Build, integration, Verify, and merge use the registered Git worktree identity, commits, and saved approvals. They require no generated files in the checkout and do not create `.agents/missions/` or modify the repository's Git excludes. Edits to the approved specification go through the Mission.
+
+The current Build schema is for fresh Host data. It omits the old projection field without migrating pre-release Build records or deleting files from old worktrees.
 
 ## Electron archive
 

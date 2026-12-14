@@ -172,19 +172,22 @@ Host tool support can expose a read operation such as
 
 ## Implementation order
 
-1. Add references to Specify revisions and approval. Keep existing
-   Markdown-only Missions readable and their current Build authorization
-   intact. Test committed files, snapshots, approval races, and Project scope.
+The worktree layout change targets fresh Missions on a current Host.
+Migrating pre-release Mission records and worktrees is outside its acceptance
+criteria. Restart and recovery tests use Missions created by the current code.
+
+1. Add references to Specify revisions and approval. Test committed files,
+   snapshots, approval races, and Project scope.
 2. Resolve approved references through Build and Verify. Test a changed or
    deleted live file, a repo-external symlink, and a multi-Project Mission.
    Confirm that Build can edit its working copy while Verify uses the
    original approved criteria.
-3. Make checkout-local artifacts opt-in for new Missions. Update the Build,
+3. Make checkout-local artifacts opt-in. Update the Build,
    integration, and Verify checks that currently rely on fixed projections
-   before relaxing that layout. Existing projections and reports remain
-   readable. Test reopening a two-Project Mission using workflow-owned paths
-   with no export or local artifact directory. Add the revision-scoped JSON
-   export when external tooling needs it.
+   as part of the same change. Run a fresh two-Project Mission through Build,
+   Verify, Host restart and merge using workflow-owned paths with no export
+   or local artifact directory. Add the revision-scoped JSON export when
+   external tooling needs it.
 4. Add organization sync for Projects and Mission status. Follow with
    approved revision and snapshot sync when cross-Host execution is needed.
 

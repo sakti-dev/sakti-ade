@@ -4,9 +4,9 @@ use super::{
     stopping, store,
 };
 use crate::builds::{
+    directory::Dir,
     git::{self, G, Location, Stop},
     prepare::{registration, verify, verify_identity},
-    projection::Dir,
 };
 use rusqlite::{Error, TransactionBehavior, params};
 use sakti_protocol::{BuildPreparationError as E, BuildWorktree, WorktreePreparationStatus};
@@ -108,9 +108,7 @@ impl Scheduler {
             Ok(()) if job.prepared => return Ok(()),
             Ok(()) => ("prepared", None),
             Err(E::ProjectUnavailable) => ("needs_attention", Some("project_unavailable")),
-            Err(E::GitFailed | E::ProjectionFailed) => {
-                ("needs_attention", Some("preparation_failed"))
-            }
+            Err(E::GitFailed) => ("needs_attention", Some("preparation_failed")),
             Err(_) => ("needs_attention", Some("needs_attention")),
         };
         self.store

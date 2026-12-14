@@ -229,7 +229,7 @@ impl Case {
         .unwrap();
         db.execute(
             "INSERT INTO build_members SELECT ?,project_id,base_branch,base_commit,?,location,
-                    ?,projection_id,?,'ready',NULL FROM build_members WHERE build_id=?",
+                    ?,?,'ready',NULL FROM build_members WHERE build_id=?",
             params![
                 bid,
                 branch,

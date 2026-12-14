@@ -84,20 +84,12 @@ def seed(root, mode):
         tree = mission / "worktrees" / pid
         branch = f"sakti/m/{MID}/{pid}"
         git(repo, "worktree", "add", "-qb", branch, str(tree), base)
-        projection = tree / ".agents" / "missions" / MID
-        projection.mkdir(parents=True)
-        (common / "info" / "exclude").write_text(f"/.agents/missions/{MID}/\n")
-        (projection / "SPEC.md").write_text(content["markdown"])
-        (projection / "PROJECT.md").write_text("No repository-specific appendix.\n")
-        (projection / "manifest.json").write_text(json.dumps(dict(
-            mission_id=MID, project_id=pid, build_id=BID, specification_revision=1,
-            base_branch="refs/heads/main", base_commit=base)))
         db.execute("INSERT INTO mission_members VALUES(?,?,?,?)",
                    [MID, n, pid, json.dumps({"project_id": pid, "base_branch": "refs/heads/main"})])
         db.execute("""INSERT INTO build_members VALUES(?,?,'refs/heads/main',
-                   ?,?,?,?,?,?,'ready',NULL)""",
+                   ?,?,?,?,?,'ready',NULL)""",
                    [BID, pid, base, branch, json.dumps(location),
-                    stamp(tree), stamp(projection), str(tree)])
+                    stamp(tree), str(tree)])
         if mode == "conflict":
             commit(tree, "tracked", "mission\n")
         if mode == "diff":

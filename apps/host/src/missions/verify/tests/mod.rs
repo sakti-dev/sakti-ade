@@ -86,24 +86,14 @@ async fn restart_gap_cleanliness_complete_receipts_concurrent_claim_and_real_acp
     assert_eq!(response["review"]["projects"][1]["project_id"], Q);
     assert_eq!(f.get("SELECT CAST(count(*) AS TEXT) FROM verify_runs"), "1");
     assert!(!response.to_string().contains(f.root.to_str().unwrap()));
-    for project in [P, Q] {
+    for (i, project) in [P, Q].into_iter().enumerate() {
         let tree = f.tree(project);
-        let path = tree.join(".agents/missions").join(M).join("verify.md");
-        let contents = fs::read_to_string(&path).unwrap();
-        let head = git(&tree, &["rev-parse", "HEAD"]);
-        assert!(contents.contains(&format!("Mission commit: `{head}`")));
-        assert!(contents.contains("Verdict: Passed"));
+        assert!(!tree.join(".agents/missions").exists());
+        assert_eq!(
+            response["review"]["projects"][i]["mission_commit"],
+            git(&tree, &["rev-parse", "HEAD"])
+        );
         assert!(git(&tree, &["status", "--porcelain"]).is_empty());
-        fs::remove_file(&path).unwrap();
-        let _reopened = f.open(pass());
-        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
-        fs::remove_file(&path).unwrap();
-        let sentinel = f.root.join("report-sentinel");
-        fs::write(&sentinel, "keep").unwrap();
-        std::os::unix::fs::symlink(&sentinel, &path).unwrap();
-        let _reopened = f.open(pass());
-        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep");
-        assert_eq!(fs::read_link(&path).unwrap(), sentinel);
     }
 }
 
@@ -141,13 +131,6 @@ async fn moved_target_changed_spec_or_manual_commit_cannot_pass() {
             "unset"
         );
         assert!(
-            !f.tree(P)
-                .join(".agents/missions")
-                .join(M)
-                .join("verify.md")
-                .exists()
-        );
-        assert!(
             !http(&s, "", Value::Null, 200).await["partial_text"]
                 .as_str()
                 .unwrap()
@@ -163,19 +146,11 @@ async fn findings_graph_loop_repeat_block_and_exact_human_direction() {
     let s = f.open(scripted(cases["fail"].clone(), cases["rework"].clone()));
     tick(&s).await;
     assert_eq!(f.phase(), "build");
-    let report = |project| {
-        fs::read_to_string(
-            f.tree(project)
-                .join(".agents/missions")
-                .join(M)
-                .join("verify.md"),
-        )
-        .unwrap()
-    };
-    let finding = cases["fail"]["findings"][0]["summary"].as_str().unwrap();
-    assert!(report(P).contains(finding));
-    assert!(report(Q).contains("findings in other Projects"));
-    assert!(!report(Q).contains(finding));
+    assert_eq!(
+        serde_json::from_str::<Value>(&f.get("SELECT verdict_json FROM lifecycle_reviews"))
+            .unwrap(),
+        cases["fail"]
+    );
     tick(&s).await;
     assert_eq!(
         f.get("SELECT CAST(round AS TEXT) FROM lifecycle_state"),
@@ -215,8 +190,7 @@ async fn findings_graph_loop_repeat_block_and_exact_human_direction() {
     f.integrate(P, "different-id");
     tick(&s).await;
     assert_eq!(f.phase(), "in_review");
-    assert!(report(P).contains("Verdict: Passed"));
-    assert!(!report(P).contains(finding));
+    assert_eq!(http(&s, "", Value::Null, 200).await["state"], "passed");
 }
 
 #[tokio::test]

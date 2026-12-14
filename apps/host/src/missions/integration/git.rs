@@ -5,9 +5,9 @@ use super::{
     store::{self, Evidence, Job, Member, Plan, Retry},
 };
 use crate::builds::{
+    directory::Dir,
     git::{self, G, Location, Stop, run, text},
     prepare::{registration, verify, verify_identity},
-    projection::{Dir, REVIEW_REPORT},
 };
 use sakti_protocol::{BuildPreparationError as E, BuildWorktree, WorktreePreparationStatus};
 use std::{
@@ -46,37 +46,6 @@ fn read_file(path: &Path) -> G<Vec<u8>> {
         .map_err(|_| E::WorktreeChanged)?;
     ensure(data.len() <= 65536)?;
     Ok(data)
-}
-
-fn projection(e: &Evidence, m: &Member) -> G<()> {
-    let key = &e.build.key;
-    let path = Path::new(&m.path)
-        .join(".agents/missions")
-        .join(&key.mission_id);
-    let dir = Dir::walk(&path, false)?;
-    ensure(dir.identity()? == m.projection)?;
-    let spec = &e.build.spec.content;
-    let appendix = spec
-        .projects
-        .iter()
-        .find(|p| p.project_id == m.id)
-        .map_or("No repository-specific appendix.\n", |p| {
-            p.markdown.as_str()
-        });
-    ensure(read_file(&path.join("SPEC.md"))? == spec.markdown.as_bytes())?;
-    ensure(read_file(&path.join("PROJECT.md"))? == appendix.as_bytes())?;
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&read_file(&path.join("manifest.json"))?)
-            .map_err(|_| E::WorktreeChanged)?;
-    ensure(
-        manifest
-            == serde_json::json!({
-                "mission_id": key.mission_id, "project_id": m.id, "build_id": key.build_id,
-                "specification_revision": key.spec_revision, "base_branch": m.base_branch,
-                "base_commit": m.base,
-            }),
-    )?;
-    ensure(git::stamp(&path)? == m.projection)
 }
 
 async fn safe_config(path: &Path, stop: &Stop) -> G<()> {
@@ -215,7 +184,6 @@ async fn inspect(root: &Path, e: &Evidence, stop: &Stop) -> G<Observed> {
     if let Some(last) = &e.last_receipt {
         ancestor(&loc.root, last, &tip, stop).await?;
     }
-    projection(e, m)?;
     Ok(Observed { loc, tip })
 }
 
@@ -315,44 +283,24 @@ async fn merge(
     Ok(candidate)
 }
 
-async fn protect_projection(tree: &Path, mission: &str, candidate: &str, stop: &Stop) -> G<()> {
-    // Reject both tracked copies and a blob/symlink replacing a parent.
-    let rel = format!(".agents/missions/{mission}");
-    let files = run(
-        tree,
-        &["ls-tree", "-rz", "--name-only", candidate, "--", ".agents"],
-        stop,
+async fn guard_ignored_files(tree: &Path, stop: &Stop) -> G<()> {
+    // Git's tracked/untracked readiness checks omit ignored files. Reject
+    // them before updating the managed worktree so no local file is replaced.
+    ensure(
+        run(
+            tree,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ],
+            stop,
+        )
+        .await?
+        .is_empty(),
     )
-    .await?;
-    let prefix = format!("{rel}/");
-    for file in files.split(|b| *b == 0) {
-        ensure(
-            file != b".agents"
-                && file != b".agents/missions"
-                && file != rel.as_bytes()
-                && !file.starts_with(prefix.as_bytes()),
-        )?;
-    }
-    // Explicitly fence ignored collisions too; the Build projection is the
-    // sole private output expected in an integration target.
-    let ignored = run(
-        tree,
-        &[
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "-z",
-        ],
-        stop,
-    )
-    .await?;
-    let allowed =
-        ["SPEC.md", "PROJECT.md", "manifest.json", REVIEW_REPORT].map(|n| format!("{prefix}{n}"));
-    for path in ignored.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        ensure(allowed.iter().any(|s| s.as_bytes() == path))?;
-    }
-    Ok(())
 }
 
 pub(super) async fn prepare(root: &Path, job: &Job, stop: &Stop) -> Result<Plan, Failure> {
@@ -389,7 +337,7 @@ pub(super) async fn prepare(root: &Path, job: &Job, stop: &Stop) -> Result<Plan,
     run(&loc.root, &["worktree", "remove", "--", path], stop).await?;
     let candidate = outcome?;
     let tree = Path::new(&e.member().ok_or(E::WorktreeChanged)?.path);
-    protect_projection(tree, mid, &candidate, stop).await?;
+    guard_ignored_files(tree, stop).await?;
     ensure(inspect(root, e, stop).await?.tip == before)?;
     Ok(Plan { before, candidate })
 }
@@ -419,7 +367,7 @@ pub(super) async fn apply(service: &Service, job: &Job, stop: &Stop) -> G<()> {
         return Ok(());
     }
     let tree = Path::new(&m.path);
-    protect_projection(tree, &e.build.key.mission_id, &p.candidate, stop).await?;
+    guard_ignored_files(tree, stop).await?;
     let reference = format!("refs/heads/{}", m.branch);
     // Two-tree read-tree refuses local edits instead of overwriting them.
     // If the subsequent CAS loses, never reset/restore an uncertain index.
@@ -433,7 +381,6 @@ pub(super) async fn apply(service: &Service, job: &Job, stop: &Stop) -> G<()> {
     let identity = member_tree(m, &p.before);
     verify_identity(&now.loc, tree, &identity, &m.directory, stop).await?;
     ensure(registration(&now.loc, tree, &identity, stop).await?)?;
-    projection(e, m)?;
     run(
         tree,
         &["diff-index", "--cached", "--quiet", &p.candidate, "--"],

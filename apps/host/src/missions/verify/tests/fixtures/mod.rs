@@ -145,14 +145,7 @@ impl Fixture {
                     &base,
                 ],
             );
-            let dir = tree.join(".agents/missions").join(M);
-            fs::create_dir_all(&dir).unwrap();
             let common = root.join(".git");
-            fs::write(
-                common.join("info/exclude"),
-                format!("/.agents/missions/{M}/\n"),
-            )
-            .unwrap();
             let location = json!({"root":root,"common":common,"root_id":stamp(&root),"common_id":stamp(&common)});
             let project = json!({"project_id":pid,"name":slice,"base_branch":"refs/heads/main","base_commit":base});
             db.execute(
@@ -161,7 +154,7 @@ impl Fixture {
             )
             .unwrap();
             db.execute(
-                "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,?,?,?,'ready',NULL)",
+                "INSERT INTO build_members VALUES(?,?,'refs/heads/main',?,?,?,?,?,'ready',NULL)",
                 params![
                     B,
                     pid,
@@ -169,7 +162,6 @@ impl Fixture {
                     branch,
                     location.to_string(),
                     stamp(&tree),
-                    stamp(&dir),
                     tree.to_str().unwrap()
                 ],
             )

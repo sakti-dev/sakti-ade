@@ -254,7 +254,6 @@ async fn stale_build_or_identity_cannot_open_an_incident_or_return_a_snapshot() 
         "UPDATE build_members SET directory_id='1:2';",
         "UPDATE build_members SET branch='elsewhere';",
         "UPDATE build_members SET base_commit='bad';",
-        "UPDATE build_members SET projection_id='3:4';",
         "UPDATE build_members SET state='creating';",
         "UPDATE build_members SET location=location || ' ';",
         "UPDATE build_members SET path=path || '/gone';",

@@ -1,7 +1,7 @@
 use super::{
     Builds, DB, Res,
+    directory::Dir,
     git::{self, G, Stop},
-    projection::{self, Dir},
     store,
 };
 use rusqlite::{OptionalExtension, params};
@@ -133,7 +133,7 @@ pub(crate) async fn verify(
 impl Builds {
     pub(crate) async fn run_pending(&self, stop: Stop) -> Result<(), String> {
         let _owner = self.worker.try_lock().map_err(|_| "build_in_progress")?;
-        // One startup audit reconciles existing ready projections. Failed/interrupted authorizations
+        // One startup audit reconciles existing ready worktrees. Failed/interrupted authorizations
         // are never implicitly retried. Within one run, ready members are verified but never recreated.
         let mut audit_cursor = Some(0_i64);
         loop {
@@ -213,7 +213,7 @@ impl Builds {
                 interrupted = true;
                 break;
             }
-            match self.member(&b, p, &spec, stop).await {
+            match self.member(&b, p, stop).await {
                 Ok(()) => store::mark(self, &b.build_id, &p.project_id, S::Ready, None).await?,
                 Err(E::HostInterrupted) => {
                     interrupted = true;
@@ -231,13 +231,7 @@ impl Builds {
         }
         store::aggregate(self, mid, interrupted).await
     }
-    async fn member(
-        &self,
-        b: &BuildPreparation,
-        p: &BuildWorktree,
-        spec: &SpecificationRevision,
-        stop: &Stop,
-    ) -> G<()> {
+    async fn member(&self, b: &BuildPreparation, p: &BuildWorktree, stop: &Stop) -> G<()> {
         let bid = b.build_id.clone();
         let pid = p.project_id.clone();
         let (loc_json,mut reservation):(String,Option<String>)=self.db({let b=bid.clone();let p=pid.clone();
@@ -276,7 +270,7 @@ impl Builds {
         }
         let par = Dir::walk(&parent, true)?;
         // A ready member can advance even if the Host was interrupted during an
-        // audit. Keep the approved projection and base pinned to the original commit.
+        // audit. Keep the Build base pinned to the original commit.
         let mut observed = p.clone();
         if p.status == S::Ready {
             observed.base_commit = git::tip(&loc.root, &branch, stop).await?;
@@ -359,8 +353,7 @@ impl Builds {
         })
         .await
         .map_err(|_| E::GitFailed)?;
-        projection::apply(self, b, p, &tree, &loc.common, spec, stop).await?;
-        if self.fault("after_projection") {
+        if self.fault("after_path") {
             return Err(E::HostInterrupted);
         }
         verify(&loc, &tree, &observed, &stamp, stop).await?;

@@ -38,6 +38,7 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
     };
     m.finish(&m.b, &b).await;
     let review = m.verify(&a.commit, &b.commit, &target).await;
+    m.assert_no_artifacts();
     let rid = &review["review_id"];
     let approve = || json!({"request_id":id(), "review_id":rid});
     let repair = |p: &Project| json!({"request_id":id(), "review_id":rid, "project_id":p.id});
@@ -85,6 +86,7 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
     // No outstanding approval authorizes a new attempt after reopening. A
     // replay is an acknowledgement only. A new Merge or repair of A is stale.
     m.restart().await;
+    m.assert_no_artifacts();
     assert_eq!(m.get("merge").await, conflict);
     assert_eq!(m.phase("in_review", rid).await, partial);
     let reopened = m.get("verify").await;
@@ -136,6 +138,7 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
     let fresh = approve();
     m.command("merge", &fresh, 202).await;
     let done = m.wait("merge", "done").await;
+    m.assert_no_artifacts();
     let last_id = done["operation_id"].as_str().unwrap();
     assert_ne!(last_id, first_id);
     assert_ne!(last_id, repair_id);
@@ -195,6 +198,7 @@ struct Project {
     id: String,
     repo: PathBuf,
     base: String,
+    spec_path: String,
 }
 
 impl Project {
@@ -202,11 +206,29 @@ impl Project {
         let repo = host.case.0.join(name);
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "--initial-branch=main"]);
+        let spec_dir = if name == "North" {
+            "specs/search"
+        } else {
+            "docs"
+        };
+        let spec_path = format!("{spec_dir}/response-contract.md");
+        fs::create_dir_all(repo.join(spec_dir)).unwrap();
+        fs::write(
+            repo.join(&spec_path),
+            "The empty search response has items [] and total 0.\n",
+        )
+        .unwrap();
+        git(&repo, &["add", "--", &spec_path]);
         let base = commit(&repo, ORIGINAL, name);
         let registered = host.post("/v1/projects", &json!({"path":repo}), 201).await;
         assert_eq!(registered["root_path"], json!(repo));
         let id = registered["project_id"].as_str().unwrap().to_owned();
-        Self { id, repo, base }
+        Self {
+            id,
+            repo,
+            base,
+            spec_path,
+        }
     }
 
     fn target(&self, oid: &str, text: &str, log: &str, operation: Option<&str>) {
@@ -304,9 +326,24 @@ impl<'a> Mission<'a> {
             {"project_id":a.id, "markdown":"Publish items [] and total 0 in response.json."},
             {"project_id":b.id, "markdown":"Mirror the same empty result in response.json."}
         ]);
-        let spec = host
-            .request(Method::PUT, &format!("{path}/specification"), &save, 201)
+        save["references"] =
+            json!([&a, &b].into_iter().enumerate().map(|(index, project)| json!({
+            "id": format!("response-{index}"),
+            "source":{"kind":"project", "project_id":project.id, "path":project.spec_path},
+            "purpose":"acceptance_criteria",
+            "audience_project_ids":[],
+            "input":{"kind":"git","commit":project.base}
+        })).collect::<Vec<_>>());
+        let saved = host
+            .request(
+                Method::PUT,
+                &format!("{path}/specification/referenced-revision"),
+                &save,
+                201,
+            )
             .await;
+        assert_eq!(saved["references"].as_array().unwrap().len(), 2);
+        let spec = saved["specification"].clone();
         assert_eq!(spec["revision"], 1);
         assert_eq!(spec["mission_id"], mid);
         assert_eq!(spec["content"], save["content"]);
@@ -388,6 +425,15 @@ impl<'a> Mission<'a> {
             .join(&p.id)
     }
 
+    fn assert_no_artifacts(&self) {
+        for project in [&self.a, &self.b] {
+            let tree = self.tree(project);
+            assert!(tree.join(&project.spec_path).is_file());
+            assert!(!tree.join(".agents/missions").exists());
+            assert!(!project.repo.join(".agents/missions").exists());
+        }
+    }
+
     async fn worker(&self, project: &Project, slice: &str) -> Worker {
         let event = self.gate(slice, "work-slices").await;
         let graph = self.get("work-slices").await;
@@ -418,6 +464,8 @@ impl<'a> Mission<'a> {
         let parent = git(&dir, &["show", "-s", "--format=%P", "HEAD"]);
         assert_eq!(parent, project.base);
         assert_eq!(head(&self.tree(project)), project.base);
+        assert!(!dir.join(".agents/missions").exists());
+        self.assert_no_artifacts();
         self.phase("build", &Value::Null).await;
         Worker { attempt, commit }
     }
