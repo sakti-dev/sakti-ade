@@ -61,12 +61,17 @@ def implement(text):
     assert git("branch", "--show-current") == f"sakti/w/{mid}/{aid}"
     assert git("status", "--porcelain") == ""
     assert task["slice"]["id"] == sid
-    assert sid in {"publish", "consume"}
-    data = CWD / "response.json"
-    assert data.read_text() == '{"results": null}\n'
-    data.write_text('{"items": [], "total": 0}\n')
-    git("add", "--", "response.json")
-    git("commit", "-qm", f"{sid} empty response")
+    if sid in {"publish", "consume"}:
+        name = "response.json"
+        assert (CWD / name).read_text() == '{"results": null}\n'
+        (CWD / name).write_text('{"items": [], "total": 0}\n')
+    else:
+        assert sid in {"publish-proof", "consume-proof"}
+        name = "compatibility.txt"
+        assert not (CWD / name).exists()
+        (CWD / name).write_text("items and total\n")
+    git("add", "--", name)
+    git("commit", "-qm", f"{sid} {name}")
     assert git("status", "--porcelain") == ""
     record(sid, attempt=attempt, build=build, specification=task["specification"])
     return f"Committed {sid}"
@@ -127,25 +132,54 @@ def readonly(text):
         record("repair", **context)
         return json.dumps({"candidate_commit": (ROOT / "candidate").read_text()})
 
-    assert text.startswith("You are an independent read-only Mission reviewer")
     context = json.loads(text.split("\nHost context (JSON): ", 1)[1])
     assert CWD == ROOT / "data" / ("verify-" + context["run_id"])
-    assert_references(context)
     review = context["input"]
     a, b = review["projects"]
-    assert review["round"] == 1
+    if text.startswith("You are the frozen Mission Leader. Plan supplemental work"):
+        assert review["round"] == 1
+        assert [s["id"] for s in context["accepted"]] == ["publish", "consume"]
+        findings = context["findings"]
+        assert [f["project_id"] for f in findings] == [a["project_id"], b["project_id"]]
+        record("rework", input=review, findings=findings)
+        return json.dumps([
+            {"id": "publish-proof", "project_id": a["project_id"], "title": "Publish proof",
+             "objective": "Record the response shape in compatibility.txt.", "depends_on": ["publish"]},
+            {"id": "consume-proof", "project_id": b["project_id"], "title": "Consume proof",
+             "objective": "Record compatibility with the producer in compatibility.txt.",
+             "depends_on": ["consume", "publish-proof"]},
+        ])
+
+    assert text.startswith("You are an independent read-only Mission reviewer")
+    assert_references(context)
+    assert review["round"] in (1, 2)
+    repaired = review["round"] == 2
     first, base, target = context["evidence"]
     assert first["comparison_base"] == a["target_commit"]
     assert base["comparison_base"] != target["comparison_base"] == b["target_commit"]
     for pin, attachment in ((a, first), (b, base), (b, target)):
         for key in ("project_id", "mission_commit", "target_commit"):
             assert attachment[key] == pin[key]
-        change, = attachment["changes"]
-        assert change["path"] == "response.json"
-        assert '+{"items": [], "total": 0}' in change["patch"].splitlines()
-    assert '-{"items":[],"total":0}' in target["changes"][0]["patch"].splitlines()
-    record("verify", input=review, specification=context["specification"],
+        changes = {change["path"]: change["patch"] for change in attachment["changes"]}
+        paths = {"response.json"}
+        if repaired != (attachment is target):
+            paths.add("compatibility.txt")
+        assert set(changes) == paths
+        assert '+{"items": [], "total": 0}' in changes["response.json"].splitlines()
+        if repaired and attachment is not target:
+            assert "+items and total" in changes["compatibility.txt"].splitlines()
+        if not repaired and attachment is target:
+            assert "-items and total" in changes["compatibility.txt"].splitlines()
+    target_patch = next(c["patch"] for c in target["changes"] if c["path"] == "response.json")
+    assert '-{"items":[],"total":0}' in target_patch.splitlines()
+    record("verify-2" if repaired else "verify", input=review, specification=context["specification"],
            second_base=base["comparison_base"])
+    if not repaired:
+        return json.dumps({"verdict": "findings", "findings": [
+            {"project_id": pin["project_id"], "summary": "Missing compatibility proof",
+             "evidence": "compatibility.txt must record the shared response shape."}
+            for pin in (a, b)
+        ]})
     return json.dumps({"verdict": "passed", "summary": "Both contracts match."})
 
 

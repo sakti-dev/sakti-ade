@@ -95,6 +95,12 @@ for the precise rejection cases and
 [the runtime plan](../plans/scoped-exploration-record.md) for the storage and UI
 behavior still to be implemented.
 
+## Mission board
+
+`GET /v1/missions?view=board` returns `cards` in Mission creation order and a nullable `next_cursor`. It uses the existing Mission list pagination with `limit` (1–100, default 50) and `after`. The regular Mission list response is available without the `view` parameter.
+
+Each card contains `mission_id`, `title`, `projects` (Project IDs and names), `phase`, `column`, `status`, and `needs_attention`. Specify maps to `todo`, Build and Verify map to `in_progress`, and In Review and Done map to `in_review` and `done`. A Mission spanning multiple Projects still has one card. Status comes from the current lifecycle and approval records, so a merge conflict remains in `in_review` with status `merge_conflict`. The board is read-only and uses the existing Mission routes for actions.
+
 ## Reconnect direction
 
 The live product protocol will deliver state updates and let a reconnecting Client recover from durable Host state. It must support reopening a conversation after the Client disconnects and reading the latest Mission state while work continues on the Host. Establish the reconnect and authentication contract when the first remote Client or Runner flow is implemented.

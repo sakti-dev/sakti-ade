@@ -355,6 +355,27 @@ pub(super) fn recover(c: &Connection, evidence: &ScopeEvidence) -> Result<()> {
     if chat::installed(c)? {
         chat::park(c)?;
     }
+    if native_resume::timeout_installed(c)? {
+        // A restart between Resume All and launch must still require Resume All.
+        c.execute(
+            "UPDATE worker_control SET intent=NULL WHERE intent='resume'
+             AND attempt_id IN (SELECT d.attempt_id FROM worker_native_dispatches d
+               JOIN worker_native_timeout_recoveries t USING(operation_id))",
+            [],
+        )?;
+        c.execute(
+            "UPDATE lifecycle_worker_attempts AS w SET state='interrupted',
+             version=version+1,error_code='runtime_timeout'
+             WHERE state='prepared' AND EXISTS (
+               SELECT 1 FROM worker_native_dispatches d
+               JOIN worker_native_timeout_recoveries t USING(operation_id)
+               JOIN worker_control k USING(attempt_id)
+               WHERE d.attempt_id=w.attempt_id AND k.safe=1
+                 AND NOT EXISTS (SELECT 1 FROM worker_runs r WHERE r.attempt_id=w.attempt_id
+                   AND (r.reaped=0 OR (r.generation>d.generation AND r.dispatch!='not_dispatched'))))",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -750,6 +771,7 @@ pub(super) struct Exit {
     pub reap_failed: bool,
     pub error: Option<&'static str>,
     pub result: Option<String>,
+    pub recovery: Option<String>,
     pub parked: Option<String>,
     pub permission: Option<String>,
     pub pending: Option<(PermissionProof, tokio::sync::oneshot::Sender<bool>)>,
@@ -827,6 +849,23 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
         (false, false)
     };
     let chatting = chat::active(c, id)?;
+    let recovery = out.recovery.as_ref().zip(out.native.as_ref()).filter(|_| {
+        !chatting
+            && !out.interrupted
+            && !out.reap_failed
+            && !unanswered
+            && !granted
+            && control.is_none()
+            && out.error == Some("runtime_timeout")
+    });
+    let recovery = if recovery.is_some()
+        && native_resume::timeout_installed(c)?
+        && valid(c, job, "running")?
+    {
+        recovery
+    } else {
+        None
+    };
     // A legacy checkpoint is not proof that a dispatched chat can be resent.
     let safe = out.error != Some("reap_unconfirmed")
         && !unanswered
@@ -856,6 +895,8 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
         ("needs_attention", Some("fresh_approval_required"))
     } else if granted && (out.error.is_some() || out.parked.is_some() || out.result.is_none()) {
         ("needs_attention", Some("permission_action_uncertain"))
+    } else if recovery.is_some() {
+        ("interrupted", Some("runtime_timeout"))
     } else if let Some(code) = out.error {
         let state = match code {
             "policy_unsupported" if !out.sent => "paused",
@@ -924,7 +965,14 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
             out.result.as_deref().ok_or(Error::InvalidQuery)?,
         )?;
     }
-    let resumable = safe && !out.reap_failed;
+    if let Some((oid, turn)) = recovery {
+        c.execute(
+            "INSERT INTO worker_native_timeout_recoveries VALUES(?,?)",
+            params![op, oid],
+        )?;
+        native_resume::advance(c, job, turn, oid)?;
+    }
+    let resumable = (safe || recovery.is_some()) && !out.reap_failed;
     if chatting
         && state != "prepared"
         && !(resumable && matches!(state, "paused" | "interrupted" | "waiting_permission"))

@@ -304,6 +304,22 @@ impl Service {
                             Err(code) => exit.error = Some(code),
                         }
                     }
+                    if exit.error == Some("runtime_timeout")
+                        && exit.sent
+                        && exit.launched
+                        && exit.native.is_some()
+                        && !exit.reap_failed
+                        && job.binding.is_none()
+                        && job.run.selection.configuration.agent_id == "pi"
+                        && job.run.permission_mode
+                            == crate::lifecycle_contract::PermissionMode::FullAccess
+                        && !stopping(&host)
+                        && !stopping(&cancel)
+                        && let Ok(oid) = runtime::check(&job, true, &host).await
+                        && oid != job.pin
+                    {
+                        exit.recovery = Some(oid);
+                    }
                 }
             } else {
                 exit.error = Some("stale_state");

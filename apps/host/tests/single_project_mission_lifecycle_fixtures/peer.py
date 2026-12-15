@@ -61,6 +61,14 @@ def implement(text):
     assert git("branch", "--show-current") == f"sakti/w/{mid}/{aid}"
     assert git("status", "--porcelain") == ""
     assert task["slice"]["id"] == sid
+    if MODE == "shared":
+        assert sid in ("alpha", "beta", "gamma")
+        name = sid + ".txt"
+        (CWD / name).write_text(sid + "\n")
+        git("add", "--", name)
+        git("commit", "-qm", f"Add {name}")
+        record(sid, attempt=attempt, build=build, specification=task["specification"])
+        return f"Committed {sid}"
     before, after = {
         "items": ('{"results": null}', '{"items": []}'),
         "total": ('{"items": []}', '{"items": [], "total": 0}'),
@@ -190,6 +198,14 @@ def readonly(text, p):
         context = json.loads(text.split("\nApproved context: ", 1)[1])
         project, = context["projects"]
         record("graph")
+        if MODE == "shared":
+            lanes = {"": ["alpha"], "second": ["beta", "gamma"]}
+            # The first Mission uses the existing non-empty specification.
+            key = "second" if context["specification"]["content"]["markdown"] == "second" else ""
+            return json.dumps({"slices": [{
+                "id": lane, "project_id": project["project_id"], "title": lane,
+                "objective": f"Add {lane}.txt", "depends_on": [],
+            } for lane in lanes[key]]})
         return json.dumps({"slices": [{
             "id": "items", "project_id": project["project_id"], "title": "Results array",
             "objective": "Represent empty results with an empty items array.", "depends_on": [],
@@ -207,12 +223,27 @@ def readonly(text, p):
     if independent:
         assert "saktiTools" not in p.get("_meta", {})
         assert not list(CWD.iterdir())
+        if MODE == "shared":
+            second = context["specification"]["content"]["markdown"] == "second"
+            expected = {"beta.txt", "gamma.txt"} if second else {"alpha.txt"}
+            assert {c["path"] for c in context["evidence"][0]["changes"]} == expected
+            record("shared-review", input=review)
+            return json.dumps({"verdict": "passed", "summary": "The Mission changes are present."})
         n = review["round"]
         assert n in (1, 2)
-        base, target = context["evidence"]
+        base = context["evidence"][0]
+        if MODE == "check":
+            assert n == 2
+            assert context["check_receipt"]["exit_code"] == 0
+            assert context["check_receipt"]["checked_commit"] == project["mission_commit"]
+            attachments = [base]
+        else:
+            base, target = context["evidence"]
+            assert target["comparison_base"] != base["comparison_base"]
+            attachments = [base, target]
+        target = attachments[-1]
         assert target["comparison_base"] == project["target_commit"]
-        assert target["comparison_base"] != base["comparison_base"]
-        for attachment in (base, target):
+        for attachment in attachments:
             assert attachment["project_id"] == project["project_id"]
             assert attachment["mission_commit"] == project["mission_commit"]
             change, = attachment["changes"]
@@ -231,9 +262,26 @@ def readonly(text, p):
     assert [d["id"] for d in context["accepted"]] == ["items"]
     assert context["direction"] is None and review["round"] == 1
     finding, = context["findings"]
-    assert finding["project_id"] == project["project_id"] and finding["summary"] == "Missing total"
+    assert finding["project_id"] == project["project_id"]
+    if MODE.startswith("check"):
+        assert finding["summary"] == "Approved check verify.sh exited with status 17."
+        assert project["mission_commit"] in finding["evidence"]
+        assert "response.json is missing total" in finding["evidence"]
+    else:
+        assert finding["summary"] == "Missing total"
     candidate = [{"id":"total", "project_id":project["project_id"], "title":"Count",
                   "objective":"Add the missing zero total.", "depends_on":["items"]}]
+    if MODE == "check-live":
+        candidate[0]["worker"] = {
+            "agent_id": "pi", "model": (ROOT / "pi-model").read_text(),
+            "options": {"thought_level": "off"},
+        }
+        candidate[0]["objective"] = (
+            'Set response.json to exactly {"items": [], "total": 0} with a trailing newline. '
+            'In a single bash call, write the file using printf, stage it, and commit it on '
+            'the current branch with per-command Git identity. Then report the result in '
+            'one short final sentence.'
+        )
     result = propose(p, context, candidate) if MODE else json.dumps(candidate)
     record("rework", input=review, findings=context["findings"], specification=context["specification"],
            mode=MODE, model=STATE["model"])
@@ -272,6 +320,8 @@ def run():
             result = dict(authenticated=True, configError=None)
         elif method == "session/new":
             assert p == dict(cwd=str(CWD), mcpServers=[])
+            if MODE == "shared" and WORKER and not (ROOT / "reached-alpha-start").exists():
+                record("alpha-start")
             result = dict(sessionId=SESSION, configOptions=options())
         elif method == "session/set_config_option":
             assert p["sessionId"] == SESSION and (WORKER or p["configId"] == "model")

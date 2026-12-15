@@ -119,6 +119,19 @@ impl WorkerRun {
         self.bounded_prompt(prompt)
     }
 
+    pub(crate) fn recovery_prompt(
+        &self,
+        base: String,
+        commit: &str,
+    ) -> Result<String, RunErrorCode> {
+        if !crate::builds::git::oid(commit) || self.follow_up.is_some() {
+            return Err(RunErrorCode::UnsupportedConfiguration);
+        }
+        self.bounded_prompt(format!(
+            "Resume this Work Slice from the existing clean commit {commit}. The Host timed out +             before receiving your completion reply. Confirm the committed result and report it. +             Leave the worktree and commit unchanged.\n{base}"
+        ))
+    }
+
     fn render(
         &self,
         mut base: String,

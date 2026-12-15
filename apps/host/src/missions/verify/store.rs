@@ -696,6 +696,77 @@ fn normalize(text: &str) -> String {
         .join(" ")
 }
 
+fn finding_signature(db: &Connection, s: &Snapshot) -> Res<Option<String>> {
+    if let Some(review_id) = &s.gate.review {
+        let receipt: Option<String> = db.query_row(
+            "SELECT c.receipt_json FROM verify_check_receipts c JOIN verify_runs r USING(run_id)
+             WHERE r.review_id=? AND r.kind='review' AND r.state='findings'
+               AND r.dispatch='not_dispatched' ORDER BY r.seq DESC LIMIT 1",
+            [review_id], |r| r.get(0),
+        ).optional()?;
+        if let Some(receipt) = receipt {
+            let receipt: super::check::Receipt = serde_json::from_str(&receipt)?;
+            let identity = receipt.failure_identity().ok_or(DB)?;
+            // An updated candidate or diagnostic excerpt does not change the
+            // outcome of the same approved baseline check.
+            return Ok(Some(serde_json::to_string(
+                &json!({"approved_check_failure":identity}),
+            )?));
+        }
+    }
+    let mut findings = s
+        .findings()
+        .iter()
+        .map(|f| {
+            (
+                f.project_id.clone(),
+                normalize(&f.summary),
+                normalize(&f.evidence),
+            )
+        })
+        .collect::<Vec<_>>();
+    findings.sort();
+    findings.dedup();
+    if findings.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(&findings)?))
+}
+
+type Objectives = std::collections::BTreeSet<(String, String)>;
+
+fn prior_objectives(db: &Connection, s: &Snapshot, start: u32, signature: &str) -> Res<Objectives> {
+    let mut prior = Objectives::new();
+    let mut q = db.prepare(
+        "SELECT objectives FROM verify_rounds WHERE build_id=? AND round>? AND findings=?",
+    )?;
+    let mut rows = q.query(params![s.gate.build, start, signature])?;
+    while let Some(row) = rows.next()? {
+        prior.extend(serde_json::from_str::<Objectives>(
+            &row.get::<_, String>(0)?,
+        )?);
+    }
+    Ok(prior)
+}
+
+pub(super) fn repair_history(db: &Connection, s: &Snapshot) -> Res<Vec<(String, String)>> {
+    let Some(signature) = finding_signature(db, s)? else {
+        return Ok(Vec::new());
+    };
+    let start = window(db, &s.gate.build)?.0;
+    let mut remaining = 4096usize;
+    let mut history = Vec::new();
+    for objective in prior_objectives(db, s, start, &signature)? {
+        let cost = serde_json::to_vec(&objective)?.len() + 1;
+        let Some(next) = remaining.checked_sub(cost) else {
+            break;
+        };
+        remaining = next;
+        history.push(objective);
+    }
+    Ok(history)
+}
+
 fn accept_graph(db: &Connection, s: &Snapshot, run: &Run, graph: Vec<SliceDeclaration>) -> Res<()> {
     let l = s.ledger.as_ref().ok_or(STALE)?;
     let g = &s.gate;
@@ -714,35 +785,14 @@ fn accept_graph(db: &Connection, s: &Snapshot, run: &Run, graph: Vec<SliceDeclar
     {
         return reject("verify_invalid_graph");
     }
-    let mut findings = s
-        .findings()
-        .iter()
-        .map(|f| {
-            (
-                f.project_id.clone(),
-                normalize(&f.summary),
-                normalize(&f.evidence),
-            )
-        })
-        .collect::<Vec<_>>();
-    findings.sort();
-    findings.dedup();
-    let signature = serde_json::to_string(&findings)?;
+    let signature = finding_signature(db, s)?;
     let objectives: std::collections::BTreeSet<_> = graph
         .iter()
         .map(|d| (d.project_id.clone(), normalize(&d.objective)))
         .collect();
-    let mut prior = std::collections::BTreeSet::<(String, String)>::new();
-    let mut q = db.prepare(
-        "SELECT objectives FROM verify_rounds WHERE build_id=? AND round>? AND findings=?",
-    )?;
-    let mut rows = q.query(params![g.build, start, signature])?;
-    while let Some(row) = rows.next()? {
-        prior.extend(serde_json::from_str::<Vec<(String, String)>>(
-            &row.get::<_, String>(0)?,
-        )?);
-    }
-    if !findings.is_empty() && objectives.is_subset(&prior) {
+    if let Some(signature) = &signature
+        && objectives.is_subset(&prior_objectives(db, s, start, signature)?)
+    {
         return reject("verify_no_progress");
     }
     let next = g.round.checked_add(1).ok_or(DB)?;
@@ -756,7 +806,7 @@ fn accept_graph(db: &Connection, s: &Snapshot, run: &Run, graph: Vec<SliceDeclar
             g.build,
             next,
             run.id,
-            signature,
+            signature.as_deref().unwrap_or("[]"),
             serde_json::to_string(&objectives)?
         ],
     )?;
@@ -787,7 +837,14 @@ pub(super) fn finish(
     match outcome {
         review::Outcome::Failure(code, sent) => terminal(db, run, "failed", Some(code), sent),
         review::Outcome::Graph(graph) if run.leader => accept_graph(db, s, run, graph),
-        review::Outcome::Verdict(v) if !run.leader => {
+        review::Outcome::Verdict(v, receipt) if !run.leader => {
+            let reviewer_dispatched = receipt.as_ref().is_none_or(super::check::Receipt::passed);
+            if let Some(receipt) = receipt {
+                db.execute(
+                    "INSERT INTO verify_check_receipts VALUES(?,?)",
+                    params![run.id, serde_json::to_string(&receipt)?],
+                )?;
+            }
             if db.execute(
                 "UPDATE lifecycle_reviews SET verdict_json=? WHERE review_id=? AND build_id=?
                  AND round=? AND verdict_json IS NULL",
@@ -802,7 +859,7 @@ pub(super) fn finish(
                     g.change(db, "in_review", g.round, Some(rid), None)
                 }
                 ReviewVerdict::Findings { .. } => {
-                    terminal(db, run, "findings", None, true)?;
+                    terminal(db, run, "findings", None, reviewer_dispatched)?;
                     let (start, budget, direction) = window(db, &g.build)?;
                     if g.round.checked_sub(start).is_none_or(|n| n >= budget) {
                         return g.change(db, "build", g.round, Some(rid), Some("verify_budget"));
@@ -979,11 +1036,12 @@ pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
     });
     let mut q = db.prepare(
         "SELECT v.input_json,v.verdict_json,r.state,r.partial_text,r.error_code,w.error_code,
-                w.project_id,s.blocker,s.review_id,v.review_id,l.error_code
+                w.project_id,s.blocker,s.review_id,v.review_id,l.error_code,c.receipt_json
          FROM build_authorizations b JOIN lifecycle_state s USING(build_id)
          LEFT JOIN verify_waiting w USING(build_id)
          LEFT JOIN lifecycle_reviews v ON v.build_id=b.build_id
          LEFT JOIN verify_runs r ON r.review_id=v.review_id AND r.kind='review'
+         LEFT JOIN verify_check_receipts c ON c.run_id=r.run_id
          LEFT JOIN verify_runs l ON l.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id)
          WHERE b.mission_id=? ORDER BY r.seq DESC LIMIT 1",
     )?;
@@ -1021,6 +1079,9 @@ pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
             });
             if !stale {
                 out["verdict"] = json!(result);
+                if let Some(receipt) = r.get::<_, Option<String>>(11)? {
+                    out["check_receipt"] = serde_json::from_str(&receipt)?;
+                }
             }
         }
         out["error_code"] = json!(error);

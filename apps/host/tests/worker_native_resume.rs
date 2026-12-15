@@ -10,6 +10,8 @@ mod builds;
 mod dispatch;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
+#[path = "../src/missions/integration/mod.rs"]
+mod integration;
 #[path = "../src/missions/contract/mod.rs"]
 mod lifecycle_contract;
 mod mission_diff_fixtures;
@@ -126,15 +128,163 @@ fn queue(f: &Case, a: &str) {
 #[ignore = "subprocess entry point, invoked only by the restart matrix"]
 async fn first_host() {
     let root = PathBuf::from(std::env::var_os("SAKTI_TEST_NATIVE_ROOT").unwrap());
+    let scenario = std::env::var("SAKTI_TEST_NATIVE_SCENARIO").unwrap_or_else(|_| "initial".into());
     let s = open(
         root.clone(),
-        "initial",
+        &scenario,
         std::env::var_os("SAKTI_TEST_LEGACY").is_none(),
     );
-    chat(&Connection::open(root.join("host.sqlite3")).unwrap());
+    if scenario == "initial" {
+        chat(&Connection::open(root.join("host.sqlite3")).unwrap());
+    }
     let (_keep, rx) = tokio::sync::watch::channel(false);
     s.run_pending(rx).await.unwrap();
     panic!("parent did not terminate the first service");
+}
+
+async fn timeout_after_commit() -> (Case, String, String) {
+    let (f, attempt) = seed("pi", "full_access", true).await;
+    f.db()
+        .execute_batch(worker_execution::native_resume::TIMEOUT_SCHEMA)
+        .unwrap();
+    let cwd = f.path(&attempt);
+    let base = git(&cwd, &["rev-parse", "HEAD"]);
+    let mut first = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "first_host", "--ignored"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("SAKTI_TEST_NATIVE_ROOT", &f.data)
+        .env("SAKTI_TEST_NATIVE_SCENARIO", "committed timeout")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait(|| {
+        assert!(
+            first.try_wait().unwrap().is_none(),
+            "initial Worker Host exited"
+        );
+        f.count("worker_runs WHERE reaped=1") == 1
+    })
+    .await;
+    assert_eq!(
+        f.count("worker_runs WHERE error_code='runtime_timeout' AND reaped=1"),
+        1
+    );
+    let commit = git(&cwd, &["rev-parse", "HEAD"]);
+    assert_ne!(commit, base);
+    first.kill().await.unwrap();
+    assert_eq!(f.count("lifecycle_completed_attempts"), 0);
+    assert_eq!(f.count("worker_native_timeout_recoveries"), 1);
+    f.db()
+        .execute(
+            "UPDATE lifecycle_state SET resume_required=1,version=version+1",
+            [],
+        )
+        .unwrap();
+    fs::write(f.data.join("trace"), "").unwrap();
+    (f, attempt, commit)
+}
+
+#[tokio::test]
+async fn resume_all_keeps_a_timed_out_pi_commit_on_the_same_session() {
+    let (f, attempt, commit) = timeout_after_commit().await;
+    let cwd = f.path(&attempt);
+    f.db().execute_batch(integration::SCHEMA).unwrap();
+    let second = open(f.data.clone(), "recover timeout", true);
+    let pump = start(&second);
+    assert_eq!(f.count("worker_runs"), 1);
+    resume(&second, &f).await;
+    wait(|| {
+        assert!(!pump.1.is_finished(), "resumed Worker pump exited");
+        f.count("worker_runs WHERE reaped=1") == 2
+    })
+    .await;
+    assert_eq!(
+        f.count("worker_runs WHERE error_code IS NOT NULL AND reaped=1"),
+        1
+    );
+    assert_eq!(f.count("lifecycle_completed_attempts"), 1);
+    stop(pump).await;
+    assert_eq!(git(&cwd, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(
+        fs::read_to_string(f.data.join("trace")).unwrap(),
+        "switch_session\nprompt\n"
+    );
+    assert_eq!(f.count("worker_native_dispatches"), 2);
+    assert_eq!(
+        f.count("worker_native_dispatches WHERE origin='native_resume'"),
+        1
+    );
+    let oid: String = f
+        .db()
+        .query_row(
+            "SELECT result_commit FROM lifecycle_completed_attempts WHERE attempt_id=?",
+            [&attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(oid, commit);
+    let integration =
+        integration::open(f.data.clone(), Arc::new(|_, _| Box::pin(async { Ok(()) }))).unwrap();
+    let (stop, signal) = tokio::sync::watch::channel(false);
+    let integration = tokio::spawn(async move { integration.run_pending(signal).await });
+    wait(|| {
+        assert!(!integration.is_finished(), "integration pump exited");
+        f.count("lifecycle_integrations") == 1
+    })
+    .await;
+    stop.send_replace(true);
+    integration.await.unwrap().unwrap();
+    assert_eq!(f.count("lifecycle_integrations"), 1);
+    assert_eq!(git(&f.tree, &["rev-parse", "HEAD"]), commit);
+}
+
+#[tokio::test]
+async fn timed_out_pi_resume_rejects_changed_commit_dirty_tree_and_missing_session() {
+    for (change, expected) in [
+        ("advanced", "worktree_changed"),
+        ("dirty", "dirty_worktree"),
+        ("missing", "policy_unsupported"),
+        ("scope", "reap_unconfirmed"),
+    ] {
+        let (f, attempt, _) = timeout_after_commit().await;
+        let cwd = f.path(&attempt);
+        match change {
+            "advanced" => {
+                git(&cwd, &["commit", "--allow-empty", "-qm", "External change"]);
+            }
+            "dirty" => fs::write(cwd.join("untracked"), "uncommitted").unwrap(),
+            "missing" => {
+                fs::remove_file(f.data.join("worker-native").join(&attempt).join("session"))
+                    .unwrap()
+            }
+            "scope" => {
+                let operation: String = f
+                    .db()
+                    .query_row(
+                        "SELECT operation_id FROM worker_native_timeout_recoveries",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                fs::write(f.data.join(operation), "live").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let second = open(f.data.clone(), "recover timeout", true);
+        let pump = start(&second);
+        resume(&second, &f).await;
+        wait(|| {
+            f.count(&format!(
+                "worker_runs WHERE reaped=1 AND error_code='{expected}'"
+            )) == 1
+        })
+        .await;
+        stop(pump).await;
+        assert_eq!(f.count("lifecycle_completed_attempts"), 0);
+        assert_eq!(f.count("worker_native_dispatches"), 1);
+        assert!(fs::read(f.data.join("trace")).unwrap().is_empty());
+    }
 }
 
 async fn crash(f: &Case, native: bool) {

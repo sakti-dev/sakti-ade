@@ -57,7 +57,8 @@ mod mission;
 pub use mission::{
     ApprovalResult, ApproveMissionProposal, ChangedProposalProject, CreateMissionProposal,
     LeaderAttempt, LeaderAttemptStatus, MISSION_PROPOSALS_PATH, MISSIONS_PATH, Mission,
-    MissionBrief, MissionPhase, MissionProposal, MissionProposals, Missions, ProposalConflict,
+    MissionBoard, MissionBrief, MissionCard, MissionCardProject, MissionCardStatus, MissionColumn,
+    MissionPhase, MissionProposal, MissionProposals, Missions, ProposalConflict,
     ProposalConflictCode, ProposalInput, ProposalProject, ProposalProjectInput, ProposalStatus,
     RetryMissionLeader, ReviseMissionProposal,
 };
@@ -69,7 +70,7 @@ pub use specify::{
     ApproveSpecification, CancelMissionTurn, MissionConversation, MissionSpecification,
     MissionTurn, MissionTurnError, MissionTurnOrigin, MissionTurnStatus, ProjectSpecification,
     SaveSpecification, SpecificationConflict, SpecificationContent, SpecificationOrigin,
-    SpecificationRevision, SubmitMissionTurn,
+    SpecificationRevision, SubmitMissionTurn, VerificationCheck,
 };
 
 mod build;

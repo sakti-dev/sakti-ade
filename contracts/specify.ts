@@ -37,6 +37,7 @@ export interface ProjectSpecification {
 export interface SpecificationContent {
   markdown: string;
   projects: (ProjectSpecification)[];
+  verification_check?: { script: string };
 }
 export interface SpecificationRevision {
   mission_id: string;

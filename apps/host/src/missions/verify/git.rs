@@ -1,7 +1,7 @@
 //! A seal includes Host ownership, current receipts, accepted graphs, specification,
 //! target and Mission tips, prior merge proof and the exact bounded attachments.
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -377,59 +377,87 @@ struct ObjectStore {
     common_id: String,
 }
 
+pub(super) struct ReviewObjects {
+    pub dir: PathBuf,
+    location: repo::Location,
+    _handle: File,
+}
+
+impl ReviewObjects {
+    pub(super) async fn open(
+        member: &Member,
+        pin: &ReviewedProject,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<Self, &'static str> {
+        let commit = &pin.mission_commit;
+        let search = std::env::var_os("PATH").ok_or(FILE_UNAVAILABLE)?;
+        if member.id != pin.project_id
+            || member.head != *commit
+            || !repo::oid(commit)
+            || commit.len() != pin.target_commit.len()
+            || std::env::split_paths(&search).any(|dir| !dir.is_absolute())
+        {
+            return Err(FILE_UNAVAILABLE);
+        }
+        let loc: repo::Location =
+            serde_json::from_str(&member.location).map_err(|_| FILE_UNAVAILABLE)?;
+        let store: ObjectStore =
+            serde_json::from_str(&member.location).map_err(|_| FILE_UNAVAILABLE)?;
+        let common = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&loc.common)
+            .map_err(|_| FILE_UNAVAILABLE)?;
+        let meta = common.metadata().map_err(|_| FILE_UNAVAILABLE)?;
+        let dir = PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            common.as_raw_fd()
+        ));
+        if store.common_id != format!("{}:{}", meta.dev(), meta.ino())
+            || repo::location(loc.root.clone(), stop)
+                .await
+                .map_err(|_| FILE_UNAVAILABLE)?
+                != loc
+            || repo::exact(&loc.common.join("objects")).is_err()
+            || !std::fs::symlink_metadata(dir.join("objects/info/alternates"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(FILE_UNAVAILABLE);
+        }
+        Ok(Self {
+            dir,
+            location: loc,
+            _handle: common,
+        })
+    }
+
+    pub(super) async fn confirm(&self, stop: &watch::Receiver<bool>) -> Result<(), &'static str> {
+        if self.dir.canonicalize().map_err(|_| FILE_UNAVAILABLE)? != self.location.common
+            || repo::location(self.location.root.clone(), stop)
+                .await
+                .map_err(|_| FILE_UNAVAILABLE)?
+                != self.location
+        {
+            return Err(FILE_UNAVAILABLE);
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn review_file(
     member: &Member,
     pin: &ReviewedProject,
     path: &str,
     stop: &watch::Receiver<bool>,
 ) -> Result<String, &'static str> {
-    let commit = &pin.mission_commit;
-    let search = std::env::var_os("PATH").ok_or(FILE_UNAVAILABLE)?;
-    if member.id != pin.project_id
-        || member.head != *commit
-        || !repo::oid(commit)
-        || commit.len() != pin.target_commit.len()
-        || std::env::split_paths(&search).any(|dir| !dir.is_absolute())
-    {
-        return Err(FILE_UNAVAILABLE);
-    }
-    let loc: repo::Location =
-        serde_json::from_str(&member.location).map_err(|_| FILE_UNAVAILABLE)?;
-    let store: ObjectStore =
-        serde_json::from_str(&member.location).map_err(|_| FILE_UNAVAILABLE)?;
-    let common = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(&loc.common)
-        .map_err(|_| FILE_UNAVAILABLE)?;
-    let meta = common.metadata().map_err(|_| FILE_UNAVAILABLE)?;
-    let dir = PathBuf::from(format!("/proc/self/fd/{}", common.as_raw_fd()));
-    if store.common_id != format!("{}:{}", meta.dev(), meta.ino())
-        || repo::location(loc.root.clone(), stop)
-            .await
-            .map_err(|_| FILE_UNAVAILABLE)?
-            != loc
-        || repo::exact(&loc.common.join("objects")).is_err()
-        || !std::fs::symlink_metadata(dir.join("objects/info/alternates"))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Err(FILE_UNAVAILABLE);
-    }
-    // Only the verified common directory is the Git cwd. Never inspect a
-    // checkout file, follow a worktree root, or pass model input as a revision.
-    let text = literal_blob(&dir, commit, path, stop).await?;
-    if dir.canonicalize().map_err(|_| FILE_UNAVAILABLE)? != loc.common
-        || repo::location(loc.root.clone(), stop)
-            .await
-            .map_err(|_| FILE_UNAVAILABLE)?
-            != loc
-    {
-        return Err(FILE_UNAVAILABLE);
-    }
+    let source = ReviewObjects::open(member, pin, stop).await?;
+    let text = literal_blob(&source.dir, &pin.mission_commit, path, stop).await?;
+    source.confirm(stop).await?;
     Ok(text)
 }
 
-async fn literal_blob(
+pub(super) async fn literal_blob(
     dir: &Path,
     commit: &str,
     path: &str,

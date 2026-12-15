@@ -361,6 +361,7 @@ pub(super) async fn capture_leader(
     let mut content = prior.unwrap_or_else(|| SpecificationContent {
         markdown: mission.brief.objective.clone(),
         projects: Vec::new(),
+        verification_check: None,
     });
     context::validate_content(&mut content)?;
     context::scope(&content, &mission)?;

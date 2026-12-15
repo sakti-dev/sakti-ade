@@ -69,6 +69,10 @@ impl Fixture {
     }
 
     pub fn with_base(stage: impl Fn(&str, &Path)) -> Self {
+        Self::with_projects(true, stage)
+    }
+
+    pub fn with_projects(two_projects: bool, stage: impl Fn(&str, &Path)) -> Self {
         let base = std::env::temp_dir().canonicalize().unwrap().join(id());
         let root = base.join("host");
         let f = Self { base, root };
@@ -86,6 +90,7 @@ impl Fixture {
             db.execute_batch(&sql).unwrap();
         }
         db.execute_batch(verify::SCHEMA).unwrap();
+        db.execute_batch(verify::CHECK_SCHEMA).unwrap();
         assert_eq!(cases()["build"]["mission_id"], M);
         db.execute_batch(
             "INSERT INTO mission_proposals VALUES(1,'p','o',1);
@@ -114,10 +119,18 @@ impl Fixture {
             params![B, M, spec.to_string()],
         )
         .unwrap();
-        let graph = json!({"slices":[
-            {"id":"api","project_id":P,"title":"API","objective":"List","depends_on":[]},
-            {"id":"app","project_id":Q,"title":"Client","objective":"Read","depends_on":["api"]}
-        ]});
+        let projects = if two_projects {
+            &[(P, "api"), (Q, "app")][..]
+        } else {
+            &[(P, "api")][..]
+        };
+        let mut slices = vec![
+            json!({"id":"api","project_id":P,"title":"API","objective":"List","depends_on":[]}),
+        ];
+        if two_projects {
+            slices.push(json!({"id":"app","project_id":Q,"title":"Client","objective":"Read","depends_on":["api"]}));
+        }
+        let graph = json!({"slices":slices});
         db.execute(
             "INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)",
             params![B, id(), graph.to_string()],
@@ -128,7 +141,7 @@ impl Fixture {
             [B],
         )
         .unwrap();
-        for (i, (pid, slice)) in [(P, "api"), (Q, "app")].into_iter().enumerate() {
+        for (i, &(pid, slice)) in projects.iter().enumerate() {
             let root = f.repo(pid);
             fs::create_dir(&root).unwrap();
             git(&root, &["init", "-qb", "main"]);

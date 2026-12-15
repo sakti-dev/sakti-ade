@@ -121,6 +121,7 @@ fn bind(path: &Path) -> io::Result<OwnedFd> {
 }
 
 struct Pending {
+    scoped: bool,
     pid: UnixDatagram,
     socket: OwnedFd,
     bin: Arc<Directory>,
@@ -150,6 +151,7 @@ pub(super) async fn prepare(
     data_root: &Path,
     worktree: &Path,
     operation_id: &str,
+    scoped: bool,
 ) -> Option<CommandGrant> {
     let valid_id = |id: &str| {
         uuid::Uuid::try_parse(id).is_ok_and(|u| {
@@ -228,6 +230,7 @@ pub(super) async fn prepare(
     }
     command.env("PATH", path);
     let pending = Pending {
+        scoped,
         pid,
         socket,
         bin,
@@ -291,6 +294,7 @@ impl Drop for CommandGrant {
 }
 
 struct Service {
+    scoped: bool,
     revoked: Arc<AtomicBool>,
     leader: i32,
     cgroup: Vec<u8>,
@@ -315,6 +319,7 @@ impl Pending {
         let leader = i32::from_ne_bytes(bytes);
         let revoked = Arc::new(AtomicBool::new(false));
         let service = Service {
+            scoped: self.scoped,
             revoked: Arc::clone(&revoked),
             leader,
             cgroup: fs::read(format!("/proc/{leader}/cgroup"))?,
@@ -367,7 +372,7 @@ impl Service {
         // different Worker group is enough to use this command.
         let (uid, group) = unsafe { (libc::geteuid(), libc::getpgid(pid)) };
         if cred.uid() != uid
-            || group != self.leader
+            || (!self.scoped && group != self.leader)
             || fs::read(format!("/proc/{pid}/cgroup"))? != self.cgroup
             || !fs::read_link(format!("/proc/{pid}/cwd"))?.starts_with(&self.tree)
             || (exe.dev(), exe.ino()) != (self.exe.dev(), self.exe.ino())

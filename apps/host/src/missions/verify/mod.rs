@@ -1,5 +1,6 @@
 //! Mission Build -> Verify -> In Review. Host owns migration, boot parking and the
 //! Build audit barrier; this pump never clears resume_required or approves a merge.
+mod check;
 mod git;
 mod http;
 mod review;
@@ -18,6 +19,8 @@ pub(crate) use http::router;
 pub(crate) use review::{Ports, ReviewPort, ReviewRequest, ReworkPort, ReworkRequest};
 pub(crate) use snapshot_read::{SnapshotGrant, SnapshotRead};
 pub(crate) use store::SCHEMA;
+pub(crate) const CHECK_SCHEMA: &str =
+    include_str!("../../../sql/migrations/startup-verify-checks.sql");
 use store::{Snapshot, connect};
 
 #[derive(Clone)]

@@ -1,4 +1,5 @@
 //! Durable Mission approval and first-turn dispatch. The Host owns migrations and the process lock.
+mod board;
 mod checks;
 mod http;
 mod store;

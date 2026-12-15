@@ -75,7 +75,12 @@ pub(super) fn validate_content(c: &mut SpecificationContent) -> ResultOf<()> {
     if c.markdown.len() > 48 * 1024 || c.projects.iter().any(|p| p.markdown.len() > 16 * 1024) {
         return Err(LARGE);
     }
-    if c.markdown.trim().is_empty() || c.projects.len() > 8 {
+    if c.markdown.trim().is_empty()
+        || c.projects.len() > 8
+        || c.verification_check
+            .as_ref()
+            .is_some_and(|check| !check.is_valid())
+    {
         return Err(INVALID);
     }
     for p in &mut c.projects {
@@ -94,6 +99,9 @@ pub(super) fn validate_content(c: &mut SpecificationContent) -> ResultOf<()> {
     Ok(())
 }
 pub(super) fn scope(c: &SpecificationContent, m: &Mission) -> ResultOf<()> {
+    if c.verification_check.is_some() && m.projects.len() != 1 {
+        return Err(INVALID);
+    }
     if c.projects
         .iter()
         .any(|p| !m.projects.iter().any(|q| q.project_id == p.project_id))

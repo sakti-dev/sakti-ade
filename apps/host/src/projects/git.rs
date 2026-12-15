@@ -226,6 +226,8 @@ pub(crate) fn default_branch(path: &Path) -> Result<Option<String>, GitError> {
         command()?.arg("-C").arg(path).args([
             "for-each-ref",
             "--count=2",
+            // Mission and Worker refs share the checkout's object store.
+            "--exclude=refs/heads/sakti/",
             "--format=%(refname)",
             "refs/heads/",
         ]),

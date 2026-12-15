@@ -78,6 +78,9 @@ const NATIVE: NativeSpec = NativeSpec {
         config["session_logging"]["generate_titles"] = toml_edit::value(false);
         fs::write(home.join("config.toml"), config.to_string()).map_err(|_| E::Unavailable)?;
         cmd.env("VIBE_HOME", home)
+            // Work Slice delegation belongs to the Host. Vibe's task tool
+            // creates child sessions outside this Worker's native binding.
+            .env("VIBE_DISABLED_TOOLS", r#"["task"]"#)
             .env("VIBE_ENABLE_MCP", "false")
             .env("VIBE_ENABLE_CONNECTORS", "false")
             .env("VIBE_EXPERIMENTAL_ENABLE_REMOTE_PLUGINS", "false")

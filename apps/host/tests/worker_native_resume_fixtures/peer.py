@@ -34,7 +34,7 @@ def record(identity):
     return {"adapter": adapter, "id": identity, "cwd": cwd}
 
 
-if scenario not in ("legacy", "initial"):
+if scenario not in ("legacy", "initial", "committed timeout"):
     if adapter == "mistral-vibe":
         emit(protocolVersion=1, agentInfo={"name": "@mistralai/mistral-vibe", "version": "3.2.1"},
              agentCapabilities={"loadSession": True})
@@ -109,7 +109,7 @@ if scenario == "drift after ready":
     sys.exit(0)
 request = receive()
 assert request["method"] == prompt and request["id"] == identity
-if scenario != "initial":
+if scenario not in ("initial", "committed timeout", "recover timeout"):
     chat = request["chat"]
     assert chat["current"]["text"] == "second" and chat["current"]["sequence"] == 1
     if scenario in ("definitive missing", "legacy"):

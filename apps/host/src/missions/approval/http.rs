@@ -1,4 +1,4 @@
-use super::{Code, Error, INVALID, LARGE, Missions, Res, checks, store};
+use super::{Code, Error, INVALID, LARGE, Missions, Res, board, checks, store};
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -9,8 +9,8 @@ use axum::{
 };
 use rusqlite::{Connection, params};
 use sakti_protocol::{
-    ApproveMissionProposal, CreateMissionProposal, MissionProposals, Missions as MissionList,
-    RetryMissionLeader, ReviseMissionProposal,
+    ApproveMissionProposal, CreateMissionProposal, MissionBoard, MissionProposals,
+    Missions as MissionList, RetryMissionLeader, ReviseMissionProposal,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -190,6 +190,13 @@ struct Page {
     origin_request_id: Option<String>,
     limit: Option<u32>,
     after: Option<String>,
+    view: Option<MissionView>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MissionView {
+    Board,
 }
 type Paging = Result<Query<Page>, axum::extract::rejection::QueryRejection>;
 
@@ -200,6 +207,9 @@ impl Page {
             return Err(INVALID);
         }
         let prefix = if proposals {
+            if self.view.is_some() {
+                return Err(INVALID);
+            }
             if let Some(id) = &self.origin_request_id {
                 checks::id(id)?;
             }
@@ -284,6 +294,21 @@ async fn proposals(State(s): State<Missions>, q: Paging) -> Res<Response> {
 
 async fn missions(State(s): State<Missions>, q: Paging) -> Res<Response> {
     let Query(page) = q.map_err(|_| INVALID)?;
+    if let Some(MissionView::Board) = page.view {
+        let result = s
+            .read(move |c| {
+                let (keys, next_cursor) = page.keys(c, false)?;
+                Ok(MissionBoard {
+                    cards: keys
+                        .iter()
+                        .map(|id| board::card(c, id))
+                        .collect::<Res<_>>()?,
+                    next_cursor,
+                })
+            })
+            .await?;
+        return Ok(json(StatusCode::OK, result));
+    }
     let result = s
         .read(move |c| {
             let (keys, next_cursor) = page.keys(c, false)?;

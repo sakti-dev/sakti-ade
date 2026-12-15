@@ -192,6 +192,14 @@ async fn check_tree(
     let tip = git::tip(&loc.root, &branch, stop)
         .await
         .map_err(|_| CHANGED)?;
+    if job
+        .binding
+        .as_ref()
+        .and_then(|b| b.recovery.as_ref())
+        .is_some_and(|oid| oid != &tip)
+    {
+        return Err(CHANGED);
+    }
     if let Some(boundary) = &job.boundary {
         if !git::oid(boundary) || (!mid_turn && !completed && tip != *boundary) {
             return Err(CHANGED);
@@ -204,7 +212,12 @@ async fn check_tree(
         )
         .await
         .map_err(|_| CHANGED)?;
-    } else if !mid_turn && !completed && run.checkpoint.is_none() && tip != job.pin {
+    } else if !mid_turn
+        && !completed
+        && run.checkpoint.is_none()
+        && tip != job.pin
+        && job.binding.as_ref().is_none_or(|b| b.recovery.is_none())
+    {
         return Err(CHANGED);
     }
     git::run(

@@ -59,7 +59,7 @@ impl Worker {
     async fn start(f: &Case) -> (Self, grant::CommandGrant) {
         let (mut cmd, home) = launch(f);
         let operation = Uuid::new_v4().to_string();
-        let grant = grant::prepare(&mut cmd, &home, &f.data, &f.a, &operation)
+        let grant = grant::prepare(&mut cmd, &home, &f.data, &f.a, &operation, false)
             .await
             .unwrap();
         assert!(grant.guidance().contains("sakti-tool call codedb_context"));
@@ -259,7 +259,7 @@ async fn codedb_vibe_unavailable_preserves_launch_and_cold_errors_are_not_succes
     let before = environment(&cmd);
     let op = Uuid::new_v4().to_string();
     assert!(
-        grant::prepare(&mut cmd, &home, &f.data, &f.a, &op)
+        grant::prepare(&mut cmd, &home, &f.data, &f.a, &op, false)
             .await
             .is_none()
     );

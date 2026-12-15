@@ -533,9 +533,15 @@ pub(super) async fn exchange_inner(
         if mcp_server.is_none()
             && let Some((_, operation)) = worker
         {
-            command_grant =
-                super::vibe_codedb_command::prepare(&mut command, &home, root, cwd, operation)
-                    .await;
+            command_grant = super::vibe_codedb_command::prepare(
+                &mut command,
+                &home,
+                root,
+                cwd,
+                operation,
+                false,
+            )
+            .await;
             if command_grant.is_some() {
                 providers::vibe::codedb_launcher(&mut command, &home).map_err(pre)?;
             }

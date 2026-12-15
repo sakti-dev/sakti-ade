@@ -51,6 +51,7 @@ pub struct Host {
     http: Client,
     origin: String,
     log: PathBuf,
+    wait: Duration,
     pub case: Case,
 }
 
@@ -75,7 +76,7 @@ impl Drop for Host {
 }
 
 impl Host {
-    pub async fn start(case: Case) -> Self {
+    pub async fn start(case: Case, mode: &str) -> Self {
         provision(&case);
         let log = case.0.join("host.ndjson");
         let http = Client::builder()
@@ -84,7 +85,8 @@ impl Host {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_sakti-host"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sakti-host"));
+        command
             .env_clear()
             .env("HOME", &case.0)
             .env("PATH", &case.0)
@@ -97,14 +99,51 @@ impl Host {
             .current_dir(&case.0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(fs::File::create(&log).unwrap());
+        if mode.starts_with("check") {
+            let path = std::env::var_os("PATH").unwrap();
+            command.env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(case.0.clone()).chain(std::env::split_paths(&path)),
+                )
+                .unwrap(),
+            );
+        }
+        if mode.starts_with("check-live") {
+            let source = std::env::var_os("SAKTI_LIVE_PI_INSTALL")
+                .expect("set the managed Pi harness directory");
+            let root = case.0.join("data/harnesses");
+            assert!(
+                Command::new("cp")
+                    .args(["-a", "--"])
+                    .arg(source)
+                    .arg(root.join("pi"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            command.env(
+                "PI_CODING_AGENT_DIR",
+                std::env::var_os("PI_CODING_AGENT_DIR").expect("set the configured Pi profile"),
+            );
+            for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+        }
+        let child = command.spawn().unwrap();
         let mut host = Self {
             child,
             http,
             origin: String::new(),
             log,
+            wait: if mode.starts_with("check-live") {
+                Duration::from_secs(200)
+            } else {
+                WAIT
+            },
             case,
         };
         until(
@@ -138,6 +177,17 @@ impl Host {
         assert!(self.child.wait().unwrap().success());
     }
 
+    pub fn assert_check_reaped(&self) {
+        let tasks = format!("/proc/{}/task", self.child.id());
+        for task in fs::read_dir(tasks).unwrap().flatten() {
+            let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            for pid in children.split_whitespace() {
+                let name = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                assert_ne!(name.trim(), "bwrap", "sandbox process {pid} remains");
+            }
+        }
+    }
+
     pub async fn request(&self, method: Method, path: &str, req: &Value, code: u16) -> Value {
         let mut call = self.http.request(method, format!("{}{path}", self.origin));
         if !req.is_null() {
@@ -161,7 +211,7 @@ impl Host {
     }
 
     pub async fn poll(&self, path: &str, ready: impl Fn(&Value) -> bool) -> Value {
-        let until = Instant::now() + WAIT;
+        let until = Instant::now() + self.wait;
         loop {
             let state = self.get(path).await;
             if ready(&state) {

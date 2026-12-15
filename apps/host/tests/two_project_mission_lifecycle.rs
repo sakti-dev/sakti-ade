@@ -65,7 +65,7 @@ async fn live_pi_proposes_references_and_reads_the_reviewed_commit() {
 }
 
 #[tokio::test]
-async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
+async fn cross_project_repair_then_partial_merge_survives_restart() {
     let case = provision();
     let mut m = Mission::build(&case, None).await;
     let a = m.worker(&m.a, "publish").await;
@@ -73,7 +73,10 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
     let b = m.worker(&m.b, "consume").await;
 
     // The second Worker has committed but cannot yet finish. Advance B's main
-    // now, not after Verify: this is a real conflict, not a moved review pin.
+    // now so Verify pins the actual conflicting target. Main independently
+    // gains the same compatibility proof that the later repair will produce.
+    fs::write(m.b.repo.join("compatibility.txt"), "items and total\n").unwrap();
+    git(&m.b.repo, &["add", "--", "compatibility.txt"]);
     let target = commit(&m.b.repo, COMPACT, "Compact response on main");
     assert_ne!(target, m.b.base);
     assert_ne!(target, b.commit);
@@ -86,7 +89,55 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
         assert_eq!(fs::read(m.b.repo.join(".git/index")).unwrap(), index);
     };
     m.finish(&m.b, &b).await;
+    let first_review = m.gate("verify", "verify").await["input"].clone();
+    assert_eq!(first_review["projects"][0]["mission_commit"], a.commit);
+    assert_eq!(first_review["projects"][1]["mission_commit"], b.commit);
+    assert_eq!(first_review["projects"][1]["target_commit"], target);
+    m.host.case.release("verify");
+    let rework = m.gate("rework", "verify").await;
+    let failed = m.get("verify").await;
+    assert_eq!(failed["state"], "findings");
+    assert_eq!(failed["review"], first_review);
+    assert_eq!(rework["input"], first_review);
+    assert_eq!(rework["findings"], failed["verdict"]["findings"]);
+    m.reject(
+        "merge",
+        &json!({"request_id":id(),"review_id":first_review["review_id"]}),
+    )
+    .await;
+    assert_eq!(
+        m.get("work-slices").await["slices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    m.host.case.release("rework");
+
+    let producer = m.worker_from(&m.a, "publish-proof", &a.commit).await;
+    let graph = m.get("work-slices").await;
+    let repair = graph["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "consume-proof")
+        .unwrap();
+    assert_eq!(repair["project_id"], m.b.id);
+    assert_eq!(repair["depends_on"], json!(["consume", "publish-proof"]));
+    assert_eq!(repair["state"], "pending");
+    assert!(repair["attempt"].is_null());
+    m.finish(&m.a, &producer).await;
+    let consumer = m.worker_from(&m.b, "consume-proof", &b.commit).await;
+    m.finish(&m.b, &consumer).await;
+    let (a, b) = (producer, consumer);
     let review = m.verify(&a.commit, &b.commit, &target).await;
+    assert_ne!(review["review_id"], first_review["review_id"]);
+    let board = m.host.get("/v1/missions?view=board").await;
+    let cards = board["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["mission_id"], m.key["mission_id"]);
+    assert_eq!(cards[0]["projects"][0]["project_id"], m.a.id);
+    assert_eq!(cards[0]["projects"][1]["project_id"], m.b.id);
     m.assert_no_artifacts();
     let rid = &review["review_id"];
     let approve = || json!({"request_id":id(), "review_id":rid});
@@ -114,7 +165,7 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
         json!([merged_a, {"project_id":m.b.id, "state":"conflict",
             "merged_commit":null, "error_code":"merge_conflict"}])
     );
-    let partial = m.phase("in_review", rid).await;
+    let partial = m.phase("in_review", 2, rid).await;
     let preserved = |m: &Mission<'_>| {
         let log = format!("{}\n{}", a.commit, m.a.base);
         m.a.target(&a.commit, REVIEWED, &log, Some(first_id));
@@ -137,7 +188,7 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
     m.restart().await;
     m.assert_no_artifacts();
     assert_eq!(m.get("merge").await, conflict);
-    assert_eq!(m.phase("in_review", rid).await, partial);
+    assert_eq!(m.phase("in_review", 2, rid).await, partial);
     let reopened = m.get("verify").await;
     assert_eq!(reopened["state"], "passed");
     assert_eq!(reopened["review"], review);
@@ -148,7 +199,7 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
     m.reject("merge", &approve()).await;
     m.reject("merge/repair", &repair(&m.a)).await;
     assert_eq!(m.get("merge").await, conflict);
-    assert_eq!(m.phase("in_review", rid).await, partial);
+    assert_eq!(m.phase("in_review", 2, rid).await, partial);
     journal.check(&case);
     assert_calls(&case, false);
 
@@ -179,7 +230,7 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
     m.command("merge/repair", &request, 200).await;
     m.command("merge", &first, 200).await;
     assert_eq!(m.get("merge").await, repaired);
-    m.phase("in_review", rid).await;
+    m.phase("in_review", 2, rid).await;
     journal.check(&case);
     preserved(&m);
     untouched(&m);
@@ -197,7 +248,7 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
         json!([merged_a, {"project_id":m.b.id, "state":"merged",
             "merged_commit":candidate, "error_code":null}])
     );
-    let terminal = m.phase("done", rid).await;
+    let terminal = m.phase("done", 2, rid).await;
     journal.operation(&review, &fresh, &done);
     journal.merged(&review, 1, last_id, &candidate);
     let complete = |m: &Mission<'_>| {
@@ -205,6 +256,12 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
         preserved(m);
         let log = format!("{candidate}\n{before}");
         m.b.target(&candidate, REVIEWED, &log, Some(last_id));
+        for project in [&m.a, &m.b] {
+            assert_eq!(
+                fs::read_to_string(project.repo.join("compatibility.txt")).unwrap(),
+                "items and total\n"
+            );
+        }
         assert_eq!(
             git(&m.b.repo, &["show", "-s", "--format=%P", "HEAD"]),
             format!("{target} {}", b.commit)
@@ -218,23 +275,33 @@ async fn partial_merge_survives_restart_and_requires_a_fresh_approval() {
     complete(&m);
     m.command("merge", &fresh, 200).await;
     assert_eq!(m.get("merge").await, done);
-    assert_eq!(m.phase("done", rid).await, terminal);
+    assert_eq!(m.phase("done", 2, rid).await, terminal);
     complete(&m);
 
     m.restart().await;
     assert_eq!(m.get("merge").await, done);
-    assert_eq!(m.phase("done", rid).await, terminal);
+    assert_eq!(m.phase("done", 2, rid).await, terminal);
     m.command("merge", &fresh, 200).await;
     m.reject("merge", &approve()).await;
     assert_eq!(m.get("merge").await, done);
-    assert_eq!(m.phase("done", rid).await, terminal);
+    assert_eq!(m.phase("done", 2, rid).await, terminal);
     complete(&m);
     m.host.stop().await;
 }
 
 fn assert_calls(case: &Case, repaired: bool) {
     let mut expected = vec![
-        "plan", "proposal", "specify", "graph", "publish", "consume", "verify",
+        "plan",
+        "proposal",
+        "specify",
+        "graph",
+        "publish",
+        "consume",
+        "verify",
+        "rework",
+        "publish-proof",
+        "consume-proof",
+        "verify-2",
     ];
     if repaired {
         expected.push("repair");
@@ -312,6 +379,7 @@ impl Project {
 
 struct Worker {
     attempt: Value,
+    base: String,
     commit: String,
 }
 
@@ -406,7 +474,9 @@ impl<'a> Mission<'a> {
                 "# Search\nMatch both contracts. The acceptance check also requires Verify to call read_review_file for Project {} at {} and quote the file contents verbatim in the passed verdict summary. The file contents are not provided in the inline evidence.",
                 a.id, PROOF_PATH
             )),
-            None => json!("# Search\nMatch both contracts.\n"),
+            None => json!(
+                "# Search\nMatch both contracts. Record the shared response shape as `items and total` in compatibility.txt in both Projects.\n"
+            ),
         };
         save["content"]["projects"] = json!([
             {"project_id":a.id, "markdown":"Publish items [] and total 0 in response.json."},
@@ -535,11 +605,11 @@ impl<'a> Mission<'a> {
             .unwrap()
     }
 
-    async fn phase(&self, expected: &str, review_id: &Value) -> Value {
+    async fn phase(&self, expected: &str, round: u32, review_id: &Value) -> Value {
         let status = self.get("lifecycle").await;
         assert_eq!(status["build"], self.key);
         assert_eq!(status["phase"], expected, "{status}");
-        assert_eq!(status["round"], 1);
+        assert_eq!(status["round"], round);
         assert_eq!(&status["review_id"], review_id);
         assert_eq!(status["resume_required"], false);
         assert!(status["blocker"].is_null());
@@ -569,16 +639,28 @@ impl<'a> Mission<'a> {
     }
 
     async fn worker(&self, project: &Project, slice: &str) -> Worker {
+        let worker = self.worker_from(project, slice, &project.base).await;
+        assert_eq!(
+            self.get("work-slices").await["slices"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        self.phase("build", 1, &Value::Null).await;
+        worker
+    }
+
+    async fn worker_from(&self, project: &Project, slice: &str, base: &str) -> Worker {
         let event = self.gate(slice, "work-slices").await;
         let graph = self.get("work-slices").await;
         assert_eq!(graph["build_id"], self.key["build_id"]);
         assert_eq!(graph["graph_state"], "ready");
         let rows = graph["slices"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
         let row = rows.iter().find(|r| r["id"] == slice).unwrap();
         assert_eq!(row["project_id"], project.id);
         assert_eq!(row["state"], "prepared");
-        assert_eq!(row["attempt"]["base_commit"], project.base);
+        assert_eq!(row["attempt"]["base_commit"], base);
         let aid = row["attempt"]["attempt_id"].as_str().unwrap();
         let attempt = json!({"build_id":self.key["build_id"], "project_id":project.id,
             "slice_id":slice, "attempt_id":aid});
@@ -596,12 +678,15 @@ impl<'a> Mission<'a> {
         assert_eq!(event["cwd"], json!(dir));
         let commit = head(&dir);
         let parent = git(&dir, &["show", "-s", "--format=%P", "HEAD"]);
-        assert_eq!(parent, project.base);
-        assert_eq!(head(&self.tree(project)), project.base);
+        assert_eq!(parent, base);
+        assert_eq!(head(&self.tree(project)), base);
         assert!(!dir.join(".agents/missions").exists());
         self.assert_no_artifacts();
-        self.phase("build", &Value::Null).await;
-        Worker { attempt, commit }
+        Worker {
+            attempt,
+            commit,
+            base: base.to_owned(),
+        }
     }
 
     async fn finish(&self, p: &Project, w: &Worker) {
@@ -632,7 +717,7 @@ impl<'a> Mission<'a> {
                     })
                 })
                 .await;
-        let expected = json!({"key":w.attempt, "previous_mission_commit":p.base,
+        let expected = json!({"key":w.attempt, "previous_mission_commit":w.base,
             "mission_commit":w.commit});
         let rows = integrations["integrations"].as_array().unwrap();
         assert!(rows.iter().any(|e| e["receipt"] == expected));
@@ -640,15 +725,15 @@ impl<'a> Mission<'a> {
     }
 
     async fn verify(&self, a: &str, b: &str, target: &str) -> Value {
-        let event = self.gate("verify", "verify").await;
+        let event = self.gate("verify-2", "verify").await;
         let running = self.get("verify").await;
         assert_eq!(running["state"], "running");
         assert!(running["verdict"].is_null());
         let review = &running["review"];
         assert!(review["review_id"].is_string());
-        self.phase("verify", &review["review_id"]).await;
+        self.phase("verify", 2, &review["review_id"]).await;
         assert_eq!(review["build"], self.key);
-        assert_eq!(review["round"], 1);
+        assert_eq!(review["round"], 2);
         assert_eq!(
             review["projects"],
             json!([
@@ -663,11 +748,11 @@ impl<'a> Mission<'a> {
         assert_eq!(event["specification"], self.spec);
         let premature = json!({"request_id":id(), "review_id":review["review_id"]});
         self.reject("merge", &premature).await;
-        self.host.case.release("verify");
+        self.host.case.release("verify-2");
         let passed = self.wait("verify", "passed").await;
         assert_eq!(&passed["review"], review);
         assert_eq!(passed["verdict"]["verdict"], "passed");
-        self.phase("in_review", &review["review_id"]).await;
+        self.phase("in_review", 2, &review["review_id"]).await;
         review.clone()
     }
 

@@ -22,7 +22,15 @@ pub fn provision() -> Case {
     // the Git boundary shim from Case::new is unnecessary in this scenario.
     fs::set_permissions(&case.0, fs::Permissions::from_mode(0o700)).unwrap();
     fs::rename(case.0.join("real-git"), case.0.join("git")).unwrap();
-    for label in ["publish", "consume", "verify"] {
+    for label in [
+        "publish",
+        "consume",
+        "verify",
+        "rework",
+        "publish-proof",
+        "consume-proof",
+        "verify-2",
+    ] {
         case.hold(label);
     }
     let root = case.0.join("data/harnesses");

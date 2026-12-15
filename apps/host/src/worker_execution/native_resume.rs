@@ -140,6 +140,19 @@ pub(super) struct Binding {
     id: String,
     fingerprint: String,
     clean: bool,
+    pub(super) recovery: Option<String>,
+}
+
+pub(crate) const TIMEOUT_SCHEMA: &str =
+    include_str!("../../sql/migrations/startup-worker-timeout-resume.sql");
+
+pub(super) fn timeout_installed(c: &Connection) -> DbResult<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+         WHERE type='table' AND name='worker_native_timeout_recoveries')",
+        [],
+        |r| r.get(0),
+    )
 }
 
 pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Binding>> {
@@ -157,37 +170,64 @@ pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Bindin
             Ok(None)
         };
     }
-    // Start with the latest dispatch, NOT the latest successful boundary.
-    // A dirty or interrupted newer operation must not revive an older turn.
-    c.query_row(
-        "SELECT d.operation_id,d.generation,d.native_id,d.fingerprint,
+    // Start with the latest dispatch. A dirty or interrupted newer operation
+    // must not revive an older turn.
+    let row = c
+        .query_row(
+            "SELECT d.operation_id,d.generation,d.native_id,d.fingerprint,
             coalesce(d.adapter=?1 AND r.dispatch='dispatched' AND r.reaped=1
-            AND r.error_code IS NULL AND r.process_group IS NOT NULL
-            AND b.clean_oid=a.clean_oid AND a.state IN ('open','closing')
+            AND r.process_group IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM worker_runs n WHERE n.attempt_id=d.attempt_id
               AND n.generation>d.generation AND n.operation_id!=?2
-              AND (n.reaped=0 OR n.dispatch!='not_dispatched')),0)
+              AND (n.reaped=0 OR n.dispatch!='not_dispatched')),0),
+            coalesce(r.error_code IS NULL AND b.clean_oid=a.clean_oid
+              AND a.state IN ('open','closing'),0),
+            CASE WHEN r.error_code='runtime_timeout' AND d.adapter='pi'
+              AND a.attempt_id IS NULL THEN b.clean_oid END
          FROM worker_native_dispatches d
          LEFT JOIN worker_runs r USING(attempt_id,operation_id,generation)
          LEFT JOIN worker_native_boundaries b USING(attempt_id,operation_id,generation)
          LEFT JOIN worker_chat_attempts a USING(attempt_id)
          WHERE d.attempt_id=?3 ORDER BY d.generation DESC LIMIT 1",
-        params![
-            run.selection.configuration.agent_id,
-            run.operation_id,
-            run.attempt.attempt_id
-        ],
-        |r| {
-            Ok(Binding {
-                operation: r.get(0)?,
-                generation: r.get(1)?,
-                id: r.get(2)?,
-                fingerprint: r.get(3)?,
-                clean: r.get(4)?,
-            })
-        },
-    )
-    .optional()
+            params![
+                run.selection.configuration.agent_id,
+                run.operation_id,
+                run.attempt.attempt_id
+            ],
+            |r| {
+                Ok((
+                    Binding {
+                        operation: r.get(0)?,
+                        generation: r.get(1)?,
+                        id: r.get(2)?,
+                        fingerprint: r.get(3)?,
+                        clean: r.get(5)?,
+                        recovery: None,
+                    },
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((mut binding, reaped, tip)) = row else {
+        return Ok(None);
+    };
+    if reaped
+        && let Some(tip) = tip
+        && timeout_installed(c)?
+    {
+        binding.recovery = c
+            .query_row(
+                "SELECT clean_oid FROM worker_native_timeout_recoveries
+             WHERE operation_id=? AND clean_oid=?",
+                params![binding.operation, tip],
+                |r| r.get(0),
+            )
+            .optional()?;
+    }
+    binding.clean = reaped && (binding.clean || binding.recovery.is_some());
+    Ok(Some(binding))
 }
 
 fn private(path: &Path) -> bool {
@@ -283,6 +323,9 @@ pub(crate) enum Response {
     Prompt {
         history: Option<Vec<CompletedChatTurn>>,
     },
+    Recover {
+        commit: String,
+    },
 }
 
 pub(crate) struct Negotiation {
@@ -368,7 +411,7 @@ impl Gate {
             if !old.clean
                 || old.generation >= job.generation
                 || !token(&old.id)
-                || run.follow_up.is_none()
+                || (run.follow_up.is_some() == old.recovery.is_some())
                 || run.answer.is_some()
                 || run.checkpoint.is_some()
             {
@@ -399,7 +442,13 @@ impl Gate {
         } else {
             false
         };
-        if missing && trusted.first_session_pending {
+        if missing
+            && (trusted.first_session_pending
+                || job
+                    .binding
+                    .as_ref()
+                    .is_some_and(|old| old.recovery.is_some()))
+        {
             return Err(POLICY);
         }
         #[cfg(test)]
@@ -602,12 +651,16 @@ impl Service {
                     return Err(POLICY);
                 }
                 turn.ready = Some(id);
-                Response::Prompt {
-                    history: if turn.replacing {
-                        Some(run.follow_up.as_ref().ok_or(STALE)?.prior.clone())
-                    } else {
-                        None
-                    },
+                if let Some(commit) = job.binding.as_ref().and_then(|old| old.recovery.clone()) {
+                    Response::Recover { commit }
+                } else {
+                    Response::Prompt {
+                        history: if turn.replacing {
+                            Some(run.follow_up.as_ref().ok_or(STALE)?.prior.clone())
+                        } else {
+                            None
+                        },
+                    }
                 }
             }
             _ => return Err(STALE),

@@ -351,10 +351,18 @@ impl Peer {
                     fs::read_to_string(base.join("context")).unwrap()
                 }),
             };
-            let Response::Prompt { history } = ask(tx, &run, ready).await? else {
-                return Err(Code::Protocol);
-            };
-            run.prompt_with_native(base, history)?
+            match ask(tx, &run, ready).await? {
+                Response::Prompt { history } => run.prompt_with_native(base, history)?,
+                Response::Recover { commit } => {
+                    assert_eq!(scenario(&run.data_root), "recover timeout");
+                    assert_eq!(
+                        commit,
+                        crate::mission_diff_fixtures::git(&run.cwd, &["rev-parse", "HEAD"])
+                    );
+                    run.recovery_prompt(base, &commit)?
+                }
+                _ => return Err(Code::Protocol),
+            }
         } else {
             run.prompt_with_chat(base)?
         };
@@ -406,6 +414,15 @@ impl Peer {
         let reply = self.read().await?;
         assert_eq!(reply["state"], "reply");
         match scenario(&run.data_root).as_str() {
+            "committed timeout" => {
+                fs::write(run.cwd.join("recovered.txt"), "already committed\n").unwrap();
+                crate::mission_diff_fixtures::git(&run.cwd, &["add", "recovered.txt"]);
+                crate::mission_diff_fixtures::git(
+                    &run.cwd,
+                    &["commit", "-qm", "Committed before timeout"],
+                );
+                return Err(Code::Timeout);
+            }
             "dirty worktree" => fs::write(run.cwd.join("untracked"), "not clean").unwrap(),
             "session changed" => fs::remove_file(store.unwrap().join("session")).unwrap(),
             "uncertain send" => return Err(Code::Timeout),

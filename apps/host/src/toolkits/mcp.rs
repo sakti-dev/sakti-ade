@@ -63,7 +63,15 @@ impl Bridge {
     // Caller already checked managed Pi integrity or an exact Full Access
     // Worker run. No shell fallback is installed for a read-only invocation.
     pub(in super::super) fn prepare(command: &mut Command, grant: &Arc<Grant>) -> io::Result<Self> {
-        let bridge = Self::listen(grant, false)?;
+        Self::prepare_command(command, grant, false)
+    }
+
+    pub(in super::super) fn prepare_command(
+        command: &mut Command,
+        grant: &Arc<Grant>,
+        scoped: bool,
+    ) -> io::Result<Self> {
+        let bridge = Self::listen(grant, scoped)?;
         let dir = &bridge._dir;
         let socket = dir.0.join("mcp");
         if matches!(grant.role, Role::Worker { .. }) {

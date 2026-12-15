@@ -175,7 +175,8 @@ impl Session<'_> {
         else {
             return Err(E::Protocol);
         };
-        if store.as_os_str() != dir.as_os_str() || restore.is_some() != self.run.follow_up.is_some()
+        if store.as_os_str() != dir.as_os_str()
+            || (restore.is_none() && self.run.follow_up.is_some())
         {
             return Err(E::Protocol);
         }
@@ -214,15 +215,22 @@ impl Session<'_> {
             policy: self.launch.bind_policy(policy),
             bridge_context: self.confirm(dir, &state.session)?,
         };
-        let Response::Prompt { history } = self.request(tree, rpc, ready).await? else {
-            return Err(E::Protocol);
+        let prompt = match self.request(tree, rpc, ready).await? {
+            Response::Prompt { history }
+                if history.is_some() == replacing
+                    && restore.is_some() == self.run.follow_up.is_some() =>
+            {
+                self.run
+                    .prompt_with_native(self.launch.prompt.clone(), history)?
+            }
+            Response::Recover { commit }
+                if !replacing && restore.is_some() && self.run.follow_up.is_none() =>
+            {
+                self.run
+                    .recovery_prompt(self.launch.prompt.clone(), &commit)?
+            }
+            _ => return Err(E::Protocol),
         };
-        if history.is_some() != replacing {
-            return Err(E::Protocol);
-        }
-        let prompt = self
-            .run
-            .prompt_with_native(self.launch.prompt.clone(), history)?;
         Ok((state, prompt))
     }
 

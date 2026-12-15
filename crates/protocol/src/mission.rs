@@ -196,6 +196,56 @@ pub struct Missions {
     pub next_cursor: Option<String>,
 }
 
+/// Compact projection returned by `GET /v1/missions?view=board`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionBoard {
+    pub cards: Vec<MissionCard>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionCard {
+    pub mission_id: String,
+    pub title: String,
+    pub projects: Vec<MissionCardProject>,
+    pub phase: MissionPhase,
+    pub column: MissionColumn,
+    pub status: MissionCardStatus,
+    pub needs_attention: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionCardProject {
+    pub project_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionColumn {
+    Todo,
+    InProgress,
+    InReview,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionCardStatus {
+    Specifying,
+    AwaitingSpecApproval,
+    ReadyToBuild,
+    Building,
+    Verifying,
+    AwaitingPermission,
+    ResumeRequired,
+    ReadyToMerge,
+    Merging,
+    MergeConflict,
+    Blocked,
+    Done,
+}
+
 /// Wire representation of ApproveMissionProposal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApproveMissionProposal {

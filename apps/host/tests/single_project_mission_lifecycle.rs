@@ -8,12 +8,157 @@ use reqwest::Method;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use single_project_mission_lifecycle_fixtures::{Host, commit, head, repair_candidate};
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Arc};
 use support::{Case, fixture, git, id};
 
 const INITIAL: &str = "{\"items\": []}\n";
 const FIXED: &str = "{\"items\": [], \"total\": 0}\n";
 const TARGET: &str = "{\"items\":[],\"total\":0}\n";
+
+#[tokio::test]
+async fn two_missions_share_worker_capacity_and_reverify_after_target_moves() {
+    let first = Mission::build_mode("shared").await;
+    first.gate("alpha-start", "workers").await;
+    let paused_attempt = first.get("workers").await["workers"][0]["attempt"].clone();
+    let second = Mission::approve(
+        first.host.clone(),
+        first.repo.clone(),
+        first.base.clone(),
+        first.project.clone(),
+        "shared",
+        "second",
+    )
+    .await;
+    let beta = second.shared_worker("beta").await;
+    let page = first.host.get("/v1/missions?view=board&limit=1").await;
+    assert_eq!(page["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(page["cards"][0]["mission_id"], first.key["mission_id"]);
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let page = first
+        .host
+        .get(&format!("/v1/missions?view=board&limit=1&after={cursor}"))
+        .await;
+    assert_eq!(page["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(page["cards"][0]["mission_id"], second.key["mission_id"]);
+    assert_eq!(page["cards"][0]["status"], "building");
+    assert!(page["next_cursor"].is_null());
+    let queue = second.get("work-slices").await;
+    assert_eq!(queue["slices"][1]["id"], "gamma");
+    assert!(queue["slices"][1]["attempt"].is_null(), "{queue}");
+    assert_ne!(first.tree, second.tree);
+    assert!(!first.tree.join("beta.txt").exists());
+    assert!(!second.tree.join("alpha.txt").exists());
+    assert_ne!(paused_attempt["attempt_id"], beta.attempt["attempt_id"]);
+
+    // Stop the first Worker before dispatch, then let the queued Worker
+    // use its slot. Resume All must restart only the first Mission's attempt.
+    let attempt = paused_attempt["attempt_id"].as_str().unwrap();
+    first
+        .command(
+            &format!("workers/{attempt}/pause"),
+            &json!({"request_id":id()}),
+            202,
+        )
+        .await;
+    first
+        .host
+        .poll(&format!("{}/workers", first.path), |v| {
+            v["workers"][0]["state"] == "paused"
+        })
+        .await;
+    first.host.case.release("alpha-start");
+    let gamma = second.shared_worker("gamma").await;
+    second.finish(&beta, &second.base).await;
+    let other = second.get("workers").await;
+    let resume = json!({"request_id":id()});
+    first.command("resume-all", &resume, 202).await;
+    first.command("resume-all", &resume, 200).await;
+    let alpha = first.shared_worker("alpha").await;
+    assert_eq!(alpha.attempt, paused_attempt);
+    assert_eq!(second.get("workers").await, other);
+    let chat = first.get("work-slices/alpha/chat").await;
+    assert_eq!(chat["replies"].as_array().unwrap().len(), 2);
+    assert_eq!(chat["replies"][0]["running"], false);
+    first.finish(&alpha, &first.base).await;
+    let first_review = first.wait("verify", "passed").await;
+    assert_eq!(
+        first_review["review"]["projects"][0]["mission_commit"],
+        alpha.commit
+    );
+    assert!(!first.tree.join("beta.txt").exists());
+
+    // Gamma was already dispatched when Beta integrated. Its independent
+    // change must combine with Beta on the second Mission's own branch.
+    second.host.case.release("gamma");
+    let chat = format!("{}/work-slices/gamma/chat", second.path);
+    let reply = second
+        .host
+        .poll(&chat, |v| v["replies"][0]["running"] == false)
+        .await;
+    assert_eq!(reply["replies"][0]["error_code"], Value::Null);
+    if reply["chat_state"] == "open" {
+        second
+            .host
+            .post(
+                &format!("{chat}/finish"),
+                &json!({
+                    "request_id":id(), "attempt_id":gamma.attempt["attempt_id"]
+                }),
+                202,
+            )
+            .await;
+    }
+    let old_review = second.wait("verify", "passed").await["review"].clone();
+    assert_eq!(old_review["projects"][0]["target_commit"], first.base);
+    assert!(!second.tree.join("alpha.txt").exists());
+    assert!(second.tree.join("gamma.txt").is_file());
+
+    let rid = &first_review["review"]["review_id"];
+    first
+        .command("merge", &json!({"request_id":id(),"review_id":rid}), 202)
+        .await;
+    first.wait("merge", "done").await;
+    assert_eq!(head(&first.repo), alpha.commit);
+    second
+        .command(
+            "merge",
+            &json!({"request_id":id(),"review_id":old_review["review_id"]}),
+            202,
+        )
+        .await;
+    let review_path = format!("{}/verify", second.path);
+    let refreshed = second
+        .host
+        .poll(&review_path, |v| {
+            v["state"] == "passed" && v["review"]["review_id"] != old_review["review_id"]
+        })
+        .await;
+    let review = &refreshed["review"];
+    assert_eq!(review["projects"][0]["target_commit"], alpha.commit);
+    assert_eq!(
+        review["projects"][0]["mission_commit"],
+        old_review["projects"][0]["mission_commit"]
+    );
+    assert_eq!(head(&second.repo), alpha.commit);
+    second.reject_merge(&old_review).await;
+    second
+        .command(
+            "merge",
+            &json!({"request_id":id(),"review_id":review["review_id"]}),
+            202,
+        )
+        .await;
+    second.wait("merge", "done").await;
+    second.phase("done", 1, &review["review_id"]).await;
+    for name in ["alpha", "beta", "gamma"] {
+        assert_eq!(
+            fs::read_to_string(second.repo.join(format!("{name}.txt"))).unwrap(),
+            format!("{name}\n")
+        );
+    }
+    drop(first);
+    second.stop().await;
+}
 
 #[tokio::test]
 async fn findings_rebuild_then_conflict_and_separately_approved_repair() {
@@ -59,6 +204,8 @@ async fn findings_rebuild_then_conflict_and_separately_approved_repair() {
     assert_eq!(passed["review"], review);
     assert_eq!(passed["verdict"]["verdict"], "passed");
     m.phase("in_review", 2, &review["review_id"]).await;
+    m.expect_card("in_review", "in_review", "ready_to_merge", true)
+        .await;
     m.reject_merge(&failed).await;
     let pending = m.get("merge").await;
     assert_eq!(pending["state"], "awaiting_approval");
@@ -71,6 +218,8 @@ async fn findings_rebuild_then_conflict_and_separately_approved_repair() {
     let approve = json!({"request_id":id(), "review_id":review["review_id"]});
     m.command("merge", &approve, 202).await;
     let conflict = m.wait("merge", "needs_attention").await;
+    m.expect_card("in_review", "in_review", "merge_conflict", true)
+        .await;
     assert_eq!(conflict["review_id"], review["review_id"]);
     assert_eq!(
         conflict["projects"],
@@ -114,6 +263,7 @@ async fn findings_rebuild_then_conflict_and_separately_approved_repair() {
             "merged_commit":candidate,"error_code":null}])
     );
     let terminal = m.phase("done", 2, &review["review_id"]).await;
+    m.expect_card("done", "done", "done", false).await;
     m.command("merge", &fresh, 200).await;
     assert_eq!(m.get("merge").await, done);
     assert_eq!(m.get("lifecycle").await, terminal);
@@ -130,7 +280,7 @@ async fn findings_rebuild_then_conflict_and_separately_approved_repair() {
     assert_checkout(&m.repo, "main", &candidate, FIXED);
     m.assert_receipt(&review, &candidate);
     m.host.assert_calls(&review);
-    m.host.stop().await;
+    m.stop().await;
 }
 
 #[tokio::test]
@@ -165,11 +315,11 @@ async fn configured_verify_model_is_independent_of_frozen_rework_leader() {
     assert_eq!(leader["model"], "large");
     assert_eq!(leader["input"], review);
     mission.host.case.release("rework");
-    mission.host.stop().await;
+    mission.stop().await;
 }
 
 struct Mission {
-    host: Host,
+    host: Arc<Host>,
     repo: PathBuf,
     tree: PathBuf,
     project: String,
@@ -182,6 +332,118 @@ struct Mission {
 struct Worker {
     attempt: Value,
     commit: String,
+}
+
+#[tokio::test]
+#[ignore = "requires the Linux Bubblewrap and Nix verification sandbox"]
+async fn approved_check_failure_repairs_then_merges() {
+    check_repair_loop("check").await;
+}
+
+#[tokio::test]
+#[ignore = "uses the Linux verification sandbox and a configured Pi model"]
+async fn live_pi_verifies_repaired_commit_then_merges() {
+    let mode = if std::env::var_os("SAKTI_LIVE_PI_REVIEW_ONLY").is_some() {
+        "check-live-review"
+    } else {
+        "check-live"
+    };
+    check_repair_loop(mode).await;
+}
+
+async fn check_repair_loop(mode: &str) {
+    let m = Mission::build_mode(mode).await;
+    let first = m.worker(1, "items", &m.base, INITIAL).await;
+    m.finish(&first, &m.base).await;
+    let leader = m.gate("rework", "verify").await;
+    let failure = m.get("verify").await;
+    m.host.assert_check_reaped();
+    let old_review = &failure["review"];
+    assert_eq!(failure["state"], "findings");
+    assert_eq!(failure["verdict"]["findings"], leader["findings"]);
+    assert_eq!(failure["check_receipt"]["exit_code"], 17);
+    assert_eq!(failure["check_receipt"]["script_commit"], m.base);
+    assert_eq!(failure["check_receipt"]["checked_commit"], first.commit);
+    assert_eq!(
+        failure["check_receipt"]["excerpt"],
+        "response.json is missing total"
+    );
+    assert!(
+        m.host
+            .case
+            .events()
+            .iter()
+            .all(|event| event["label"] != "verify-1")
+    );
+    m.phase("build", 1, &old_review["review_id"]).await;
+    m.reject_merge(old_review).await;
+    m.host.case.release("rework");
+
+    let fix_commit = if mode != "check-live" {
+        let fix = m.worker(2, "total", &first.commit, FIXED).await;
+        m.finish(&fix, &first.commit).await;
+        if mode == "check" {
+            m.gate("verify-2", "verify").await;
+            m.host.case.release("verify-2");
+        }
+        fix.commit
+    } else {
+        m.pi_repair(&first.commit).await
+    };
+    let passed = m
+        .host
+        .poll(&format!("{}/verify", m.path), |v| {
+            v["review"]["round"] == 2
+                && matches!(v["state"].as_str(), Some("passed" | "failed" | "findings"))
+        })
+        .await;
+    assert_eq!(passed["state"], "passed", "{passed}");
+    let review = &passed["review"];
+    assert_ne!(review["review_id"], old_review["review_id"]);
+    assert_eq!(passed["check_receipt"]["checked_commit"], fix_commit);
+    assert_eq!(passed["check_receipt"]["script_commit"], m.base);
+    assert_eq!(passed["check_receipt"]["exit_code"], 0);
+    m.phase("in_review", 2, &review["review_id"]).await;
+    assert_eq!(head(&m.repo), m.base);
+    m.command(
+        "merge",
+        &json!({"request_id":id(), "review_id":review["review_id"]}),
+        202,
+    )
+    .await;
+    m.wait("merge", "done").await;
+    m.phase("done", 2, &review["review_id"]).await;
+    assert_checkout(&m.repo, "main", &fix_commit, FIXED);
+    m.assert_receipt(review, &fix_commit);
+    m.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the Linux Bubblewrap and Nix verification sandbox"]
+async fn check_execution_failure_stays_retryable() {
+    let m = Mission::build_mode("check-unavailable").await;
+    let first = m.worker(1, "items", &m.base, INITIAL).await;
+    m.finish(&first, &m.base).await;
+    let failed = m.wait("verify", "failed").await;
+    assert_eq!(failed["error_code"], "verification_check_unavailable");
+    let review = &failed["review"];
+    assert!(failed["verdict"].is_null());
+    assert!(failed["check_receipt"].is_null());
+    m.phase("verify", 1, &review["review_id"]).await;
+    assert!(
+        m.host
+            .case
+            .events()
+            .iter()
+            .all(|event| event["label"] != "rework")
+    );
+    m.command(
+        "verify/retry",
+        &json!({"request_id":id(),"review_id":review["review_id"]}),
+        202,
+    )
+    .await;
+    m.stop().await;
 }
 
 fn assert_checkout(dir: &std::path::Path, branch: &str, oid: &str, text: &str) {
@@ -205,14 +467,56 @@ impl Mission {
         if mode == "build" {
             case.hold("leader-reply");
         }
-        let host = Host::start(case).await;
+        if mode == "shared" {
+            for label in ["alpha-start", "alpha", "beta", "gamma"] {
+                case.hold(label);
+            }
+        }
+        let host = Arc::new(Host::start(case, mode).await);
+        if mode.starts_with("check-live") {
+            host.post("/v1/agents/pi/probe", &Value::Null, 200).await;
+            let prefs = "/v1/agent-preferences";
+            let revision = host.get(prefs).await["revision"].clone();
+            let model = std::env::var("SAKTI_LIVE_PI_MODEL").expect("set a configured Pi model");
+            fs::write(host.case.0.join("pi-model"), &model).unwrap();
+            let selected = host.request(Method::PUT, prefs, &json!({
+                "request_id":id(),"expected_revision":revision,"default_selection":null,
+                "pinned_agent_ids":[],"verify_selection":{"profile_id":null,"configuration":{
+                    "agent_id":"pi","model":model,"options":{"thought_level":"off"}
+                }}
+            }), 200).await;
+            assert_eq!(
+                selected["verify_selection"]["configuration"]["model"],
+                model
+            );
+        }
         let repo = host.case.0.join("API");
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "--initial-branch=main"]);
+        if mode.starts_with("check") {
+            let script = if mode == "check-unavailable" {
+                "exec sakti-fixture-missing-command\n"
+            } else {
+                "if grep -q '\"total\": 0' response.json; then exit 0; fi\nprintf 'response.json is missing total\\n'\nexit 17\n"
+            };
+            fs::write(repo.join("verify.sh"), script).unwrap();
+            git(&repo, &["add", "--", "verify.sh"]);
+        }
         let base = commit(&repo, "{\"results\": null}\n", "Empty response");
         let registered = host.post("/v1/projects", &json!({"path":repo}), 201).await;
         assert_eq!(registered["root_path"], json!(repo));
         let project = registered["project_id"].as_str().unwrap().to_owned();
+        Self::approve(host, repo, base, project, mode, "").await
+    }
+
+    async fn approve(
+        host: Arc<Host>,
+        repo: PathBuf,
+        base: String,
+        project: String,
+        mode: &str,
+        lane: &str,
+    ) -> Self {
         let origin = id();
         host.post(
             "/v1/plan/turns",
@@ -224,9 +528,18 @@ impl Mission {
         )
         .await;
         let plan = host
-            .poll("/v1/plan", |v| v["turns"][0]["status"] == "completed")
+            .poll("/v1/plan", |v| {
+                v["turns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|turn| turn["request_id"] == origin && turn["status"] == "completed")
+            })
             .await;
-        assert_eq!(plan["turns"][0]["request_id"], origin);
+        assert_eq!(
+            plan["turns"].as_array().unwrap().last().unwrap()["request_id"],
+            origin
+        );
         let query = format!("/v1/mission-proposals?origin_request_id={origin}");
         let proposals = host.poll(&query, |v| v["proposals"][0].is_object()).await;
         let p = &proposals["proposals"][0];
@@ -256,12 +569,34 @@ impl Mission {
             "project_id":project,
             "markdown":"response.json must contain an empty items array and total zero.\n"
         });
+        if !lane.is_empty() {
+            save["content"]["markdown"] = json!(lane);
+        }
+        if mode.starts_with("check") {
+            save["content"]["verification_check"] = json!({"script":"verify.sh"});
+        }
         let spec = host
             .request(Method::PUT, &format!("{path}/specification"), &save, 201)
             .await;
         assert_eq!(spec["revision"], 1);
         assert_eq!(spec["mission_id"], mid);
         assert_eq!(spec["content"], save["content"]);
+        let board = host.get("/v1/missions?view=board").await;
+        let card = board["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|card| card["mission_id"] == mid)
+            .unwrap();
+        assert_eq!(card["column"], "todo");
+        assert_eq!(card["phase"], "specify");
+        assert_eq!(card["status"], "awaiting_spec_approval");
+        assert_eq!(card["needs_attention"], true);
+        assert_eq!(
+            card["projects"],
+            json!([{"project_id":project,"name":"API"}])
+        );
+        assert_eq!(card["title"], mission["brief"]["title"]);
         let mut approve = fixture("specify/approve-spec");
         approve["request_id"] = json!(id());
         approve["revision"] = spec["revision"].clone();
@@ -303,8 +638,73 @@ impl Mission {
         }
     }
 
+    async fn stop(self) {
+        Arc::into_inner(self.host)
+            .expect("last Mission using the Host")
+            .stop()
+            .await;
+    }
+
     async fn get(&self, suffix: &str) -> Value {
         self.host.get(&format!("{}/{suffix}", self.path)).await
+    }
+
+    async fn expect_card(&self, column: &str, phase: &str, status: &str, attention: bool) {
+        let board = self.host.get("/v1/missions?view=board").await;
+        let card = board["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|card| card["mission_id"] == self.key["mission_id"])
+            .unwrap();
+        assert_eq!(card["column"], column);
+        assert_eq!(card["phase"], phase);
+        assert_eq!(card["status"], status);
+        assert_eq!(card["needs_attention"], attention);
+    }
+
+    async fn pi_repair(&self, previous: &str) -> String {
+        let route = format!("{}/work-slices/total/chat", self.path);
+        self.host
+            .poll(&format!("{}/work-slices", self.path), |v| {
+                v["slices"][1]["attempt"]["attempt_id"].is_string()
+            })
+            .await;
+        let chat = self
+            .host
+            .poll(&route, |v| {
+                !v["replies"][0]["running"].is_null() && v["replies"][0]["running"] == false
+            })
+            .await;
+        assert!(chat["replies"][0]["error_code"].is_null(), "{chat}");
+        if chat["chat_state"] == "open" {
+            self.host
+                .post(
+                    &format!("{route}/finish"),
+                    &json!({
+                        "request_id":id(), "attempt_id":chat["attempt_id"]
+                    }),
+                    202,
+                )
+                .await;
+        }
+        let integrations = self
+            .host
+            .poll(&format!("{}/worker-integrations", self.path), |v| {
+                v["integrations"].as_array().unwrap().iter().any(|entry| {
+                    entry["attempt"]["attempt_id"] == chat["attempt_id"]
+                        && entry["state"] == "integrated"
+                })
+            })
+            .await;
+        let receipt = &integrations["integrations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["attempt"]["attempt_id"] == chat["attempt_id"])
+            .unwrap()["receipt"];
+        assert_eq!(receipt["previous_mission_commit"], previous);
+        receipt["mission_commit"].as_str().unwrap().to_owned()
     }
 
     async fn wait(&self, suffix: &str, state: &str) -> Value {
@@ -388,23 +788,61 @@ impl Mission {
         Worker { attempt, commit }
     }
 
+    async fn shared_worker(&self, slice: &str) -> Worker {
+        let event = self.gate(slice, "work-slices").await;
+        assert_eq!(event["build"], self.key);
+        let attempt = event["attempt"].clone();
+        let dir = PathBuf::from(event["cwd"].as_str().unwrap());
+        let mission = self.key["mission_id"].as_str().unwrap();
+        let id = attempt["attempt_id"].as_str().unwrap();
+        assert_eq!(
+            dir,
+            self.host
+                .case
+                .0
+                .join(format!("data/missions/{mission}/workers/{id}"))
+        );
+        assert_eq!(
+            git(&dir, &["branch", "--show-current"]),
+            format!("sakti/w/{mission}/{id}")
+        );
+        Worker {
+            attempt,
+            commit: head(&dir),
+        }
+    }
+
     async fn finish(&self, worker: &Worker, previous: &str) {
         let slice = worker.attempt["slice_id"].as_str().unwrap();
         let aid = &worker.attempt["attempt_id"];
         let path = format!("{}/work-slices/{slice}/chat", self.path);
         let running = self.host.get(&path).await;
         assert_eq!(&running["attempt_id"], aid);
-        assert_eq!(running["replies"][0]["running"], true);
+        let reply = running["replies"].as_array().unwrap().last().unwrap();
+        assert_eq!(reply["running"], true);
+        let generation = reply["generation"].clone();
         self.host.case.release(slice);
         let chat = self
             .host
-            .poll(&path, |v| v["replies"][0]["running"] == false)
+            .poll(&path, |v| {
+                v["replies"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|reply| {
+                        reply["generation"] == generation && reply["running"] == false
+                    })
+            })
             .await;
         assert_eq!(&chat["attempt_id"], aid);
         assert_eq!(chat["messages"], json!([]));
-        assert_eq!(chat["replies"].as_array().unwrap().len(), 1);
-        assert_eq!(chat["replies"][0]["error_code"], Value::Null, "{chat}");
-        assert_eq!(chat["replies"][0]["text"], format!("Committed {slice}"));
+        assert_eq!(
+            chat["replies"].as_array().unwrap().len(),
+            running["replies"].as_array().unwrap().len()
+        );
+        let reply = chat["replies"].as_array().unwrap().last().unwrap();
+        assert_eq!(reply["error_code"], Value::Null, "{chat}");
+        assert_eq!(reply["text"], format!("Committed {slice}"));
         if chat["chat_state"] == "open" {
             let op = json!({"request_id":id(),"attempt_id":aid});
             self.host.post(&format!("{path}/finish"), &op, 202).await;
@@ -430,6 +868,8 @@ impl Mission {
         let status = self.get("verify").await;
         assert_eq!(status["state"], "running");
         assert!(status["verdict"].is_null());
+        self.expect_card("in_progress", "verify", "verifying", false)
+            .await;
         let review = &status["review"];
         assert!(review["review_id"].is_string());
         self.phase("verify", round, &review["review_id"]).await;
@@ -540,7 +980,7 @@ async fn negotiated_repair_publishes_once_only_after_the_acknowledged_turn() {
         .unwrap(),
         1
     );
-    m.host.stop().await;
+    m.stop().await;
 }
 
 #[tokio::test]
@@ -568,7 +1008,7 @@ async fn negotiated_cancel_conflict_or_missing_candidate_never_falls_back_to_tex
             0
         );
         assert_eq!(m.get("lifecycle").await["round"], 1);
-        m.host.stop().await;
+        m.stop().await;
     }
 }
 
@@ -586,5 +1026,5 @@ async fn worker_mcp_message_reaches_the_frozen_build_leader_once() {
     );
     assert_eq!(chat["messages"][0]["status"], "queued");
     assert_eq!(event["status"]["build_id"], m.key["build_id"]);
-    m.host.stop().await;
+    m.stop().await;
 }

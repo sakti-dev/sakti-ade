@@ -124,6 +124,30 @@ pub struct SpecificationContent {
     pub markdown: String,
     /// Repository-specific appendices; omitted members have no appendix.
     pub projects: Vec<ProjectSpecification>,
+    /// Optional check approved with this revision for a single-Project Mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_check: Option<VerificationCheck>,
+}
+
+/// A repository-relative shell script from the Project's frozen Build base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationCheck {
+    pub script: String,
+}
+
+impl VerificationCheck {
+    /// Accept a literal, portable relative path with no traversal or shell syntax.
+    pub fn is_valid(&self) -> bool {
+        self.script.len() <= 256
+            && self.script.split('/').all(|component| {
+                !component.is_empty()
+                    && !component.starts_with('.')
+                    && component
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            })
+    }
 }
 
 /// Lifecycle values for SpecificationOrigin.

@@ -578,8 +578,9 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             let mut command_grant = None;
             let mut lifecycle = None;
             let mut worker_hints = String::new();
-            let scoped = spec.id == "codex";
-            if scoped
+            let codex = spec.id == "codex";
+            let scoped = codex || keyring;
+            if codex
                 && let Some(grant) = toolkits::worker(&run.data_root, &run.cwd, &run.operation_id)
                     .await
                     .filter(|grant| grant.worker_matches(&run.selection.configuration))
@@ -596,6 +597,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                     &run.data_root,
                     &run.cwd,
                     &run.operation_id,
+                    true,
                 )
                 .await;
                 if let Some(grant) = &command_grant {
@@ -607,7 +609,10 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                     .await
                     .filter(|grant| grant.worker_matches(&run.selection.configuration))
                 {
-                    lifecycle = toolkits::mcp::Bridge::prepare(&mut cmd, &grant).ok();
+                    lifecycle = Some(
+                        toolkits::mcp::Bridge::prepare_command(&mut cmd, &grant, true)
+                            .map_err(|_| pre(E::Unavailable))?,
+                    );
                     if lifecycle.is_some() {
                         worker_hints.push_str("\nOptional Sakti tools: pipe one JSON object to \"$SAKTI_LIFECYCLE\". Send {} to list tools. Never print your environment.\n");
                         worker_hints.push_str(&grant.guidance());
@@ -739,7 +744,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             if result.is_err()
                 && let Some(cancel) = rpc.cancel.take()
             {
-                if scoped {
+                if codex {
                     let _ = timeout(Duration::from_millis(100), rpc.codex_io().send(&cancel)).await;
                 } else {
                     let _ = timeout(Duration::from_millis(100), rpc.send(&cancel)).await;

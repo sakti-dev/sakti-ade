@@ -691,10 +691,251 @@ async fn kei_pi_review_accepts_only_the_exact_attribution() {
     }
 }
 
+#[test]
+fn review_summary_accepts_slash_as_prose_punctuation() {
+    assert!(super::review::safe("The diff shows `-v1` / `+v2`."));
+    assert!(!super::review::safe("The diff mentions /tmp/private."));
+}
+
+fn approve_check(f: &Fixture, script: &str) {
+    let db = f.db();
+    let check = json!({"script":script}).to_string();
+    db.execute(
+        "UPDATE specify_revisions SET content=json_set(content,'$.verification_check',json(?1))",
+        [&check],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE build_authorizations
+         SET specification=json_set(specification,'$.content.verification_check',json(?1))",
+        [&check],
+    )
+    .unwrap();
+}
+
+fn repeatable_failed_check() -> Fixture {
+    let f = Fixture::with_projects(false, |_, root| {
+        fs::write(
+            root.join("verify.sh"),
+            "grep -qx 'empty result includes total' tracked && exit 0\ncat tracked\nexit 17\n",
+        )
+        .unwrap();
+        git(root, &["add", "verify.sh"]);
+    });
+    approve_check(&f, "verify.sh");
+    f
+}
+
+#[tokio::test]
+#[ignore = "requires the Linux Bubblewrap and Nix verification sandbox"]
+async fn same_approved_check_failure_keeps_its_history_across_candidate_commits() {
+    let f = repeatable_failed_check();
+    let objectives = [
+        "Repair output shape",
+        "Check how output is assembled",
+        "Repair output shape",
+    ];
+    for (i, objective) in objectives.into_iter().enumerate() {
+        let slice = format!("repair-{i}");
+        let graph = json!([{
+            "id":slice, "project_id":P, "title":"Repair", "objective":objective, "depends_on":["api"]
+        }]);
+        let mut ports = scripted(cases()["pass"].clone(), graph);
+        let rework = ports.rework;
+        ports.rework = Arc::new(move |request, tx, stop| {
+            assert_eq!(request.previous_repair_objectives.len(), i);
+            if i > 0 {
+                assert!(
+                    request
+                        .previous_repair_objectives
+                        .contains(&(P.to_owned(), "repair output shape".to_owned()))
+                );
+            }
+            rework(request, tx, stop)
+        });
+        let service = f.open(ports);
+        tick(&service).await;
+        tick(&service).await;
+        if i < 2 {
+            f.integrate(P, &slice);
+        }
+    }
+    assert_eq!(
+        f.get("SELECT blocker FROM lifecycle_state"),
+        "verify_no_progress"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM lifecycle_rework"),
+        "2"
+    );
+    assert_eq!(f.get("SELECT CAST(count(DISTINCT json_extract(receipt_json,'$.checked_commit')) AS TEXT) FROM verify_check_receipts"), "3");
+    assert_eq!(f.get("SELECT CAST(count(DISTINCT json_extract(receipt_json,'$.excerpt')) AS TEXT) FROM verify_check_receipts"), "3");
+}
+
+#[tokio::test]
+#[ignore = "uses the Linux verification sandbox and a configured Pi model"]
+async fn live_pi_leader_proposes_an_eligible_repair_through_sakti_tools() {
+    use crate::{harnesses::toolkits, work_slices::claims};
+    use sakti_runtime_contract::RunPort;
+    use std::{collections::BTreeSet, path::PathBuf, sync::OnceLock};
+
+    let f = repeatable_failed_check();
+    let model = std::env::var("SAKTI_LIVE_PI_MODEL").expect("set the configured Pi model");
+    let selection: sakti_protocol::AgentSelection = serde_json::from_value(json!({
+        "configuration":{"agent_id":"pi","model":model,"options":{"thought_level":"off"}},
+        "profile_id":null
+    }))
+    .unwrap();
+    f.db()
+        .execute(
+            "UPDATE mission_approvals SET selection_json=?",
+            [serde_json::to_string(&selection).unwrap()],
+        )
+        .unwrap();
+    f.sql("UPDATE specify_revisions SET content=json_set(content,'$.markdown',
+           'The API is implemented in tracked. It must contain exactly one line: empty result includes total. If Verify fails, propose one repair Work Slice for this Project, depending on the existing api slice, and include the reported exit status in the objective. Keep the approved check unchanged.');
+           UPDATE build_authorizations SET specification=json_set(specification,'$.content',
+           json((SELECT content FROM specify_revisions WHERE revision=1)));");
+    f.sql(crate::worker_execution::SCHEMA);
+    f.db()
+        .execute(
+            "UPDATE lifecycle_worker_attempts SET branch='sakti/w/'||?||'/'||attempt_id",
+            [M],
+        )
+        .unwrap();
+    f.sql("INSERT INTO slice_attempts
+           SELECT build_id,slice_id,project_id,attempt_id,base_commit,branch,path,directory_id,'prepared',NULL
+           FROM lifecycle_worker_attempts;");
+    let source = PathBuf::from(
+        std::env::var_os("SAKTI_LIVE_PI_INSTALL").expect("set the managed Pi harness directory"),
+    );
+    install_live_harness(&f, "pi", "0.0.36", source);
+    let runtime = crate::harnesses::open(&f.root).unwrap();
+    let capture = Arc::new(OnceLock::<toolkits::Capture>::new());
+    let observed = capture.clone();
+    let leader_runtime = runtime.clone();
+    let ports = Ports::scoped(
+        f.root.clone(),
+        runtime.run_port(),
+        Some(Arc::new(move |request, validate| {
+            let (port, result) = toolkits::rework(
+                &leader_runtime,
+                &request.run_id,
+                request.leader.clone(),
+                request.input.clone(),
+                request.findings.clone(),
+                &request.accepted,
+                validate,
+            );
+            assert!(observed.set(result.clone()).is_ok());
+            // The status is available only by reading the actual tool result.
+            let through_tools: RunPort = Arc::new(move |mut run, tx, stop| {
+                let (instructions, context) = run
+                    .instructions
+                    .split_once("\nHost context (JSON): ")
+                    .unwrap();
+                let mut context: Value = serde_json::from_str(context).unwrap();
+                context.as_object_mut().unwrap().remove("findings");
+                run.instructions = format!("{instructions}\nHost context (JSON): {context}");
+                port(run, tx, stop)
+            });
+            (through_tools, result)
+        })),
+    );
+    let s = f.open(ports);
+    tick(&s).await;
+    assert_eq!(
+        f.get("SELECT blocker FROM lifecycle_state"),
+        "verify_rework"
+    );
+    tick(&s).await;
+    assert_eq!(
+        f.get("SELECT coalesce(error_code,state) FROM verify_runs WHERE kind='leader'"),
+        "accepted"
+    );
+    let submitted = capture
+        .get()
+        .and_then(|capture| capture.get())
+        .and_then(Option::as_ref)
+        .expect("Pi must submit the repair through the granted toolkit");
+    let [slice] = submitted.as_slice() else {
+        panic!("wanted one repair slice")
+    };
+    assert_eq!(slice.project_id, P);
+    assert_eq!(slice.depends_on, ["api"]);
+    assert!(slice.objective.contains("17"), "{}", slice.objective);
+    let mut db = f.db();
+    let skip = BTreeSet::new();
+    let grant = claims::candidate(&db, &skip)
+        .unwrap()
+        .expect("repair eligible for scheduling");
+    assert_eq!(grant.slice, slice.id);
+    let tip = git(&f.tree(P), &["rev-parse", "HEAD"]);
+    assert!(
+        claims::claim(&mut db, &f.root, &grant, &skip, &tip)
+            .unwrap()
+            .is_some()
+    );
+    runtime.shutdown().await.unwrap();
+    eprintln!("Pi submitted one validated repair through Sakti, and Host reserved the slice");
+}
+
+#[tokio::test]
+async fn missing_approved_check_blocks_dispatch_and_review() {
+    let f = Fixture::with_projects(false, |_, _| {});
+    approve_check(&f, "missing.sh");
+    let mut ports = pass();
+    ports.review = Arc::new(|_, _, _| panic!("review dispatched without the required check"));
+    let service = f.open(ports);
+    tick(&service).await;
+    assert_eq!(f.phase(), "verify");
+    assert_eq!(
+        f.get("SELECT error_code FROM verify_runs WHERE kind='review'"),
+        "verification_check_unavailable"
+    );
+    assert_eq!(
+        f.get("SELECT dispatch FROM verify_runs WHERE kind='review'"),
+        "not_dispatched"
+    );
+    assert_eq!(
+        f.get("SELECT CAST(count(*) AS TEXT) FROM verify_check_receipts"),
+        "0"
+    );
+}
+
+fn install_live_harness(f: &Fixture, agent: &str, version: &str, source: std::path::PathBuf) {
+    use std::process::Command;
+
+    assert!(source.is_absolute());
+    let active: Value =
+        serde_json::from_slice(&fs::read(source.join("active.json")).unwrap()).unwrap();
+    assert_eq!(active["version"], version);
+    let operation = active["op"].as_str().unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(operation).unwrap().to_string(),
+        operation
+    );
+    let install = f.root.join("harnesses").join(agent);
+    fs::create_dir_all(install.join("versions")).unwrap();
+    fs::copy(source.join("active.json"), install.join("active.json")).unwrap();
+    // Copy executables and package data only. Neither a provider home nor
+    // stored credentials belong in this fixture. Ambient approved credentials
+    // are consumed by the normal managed adapter and never printed here.
+    assert!(
+        Command::new("cp")
+            .args(["-a", "--"])
+            .arg(source.join("versions").join(operation))
+            .arg(install.join("versions"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 #[tokio::test]
 #[ignore = "opt-in real provider; uses the locally configured account and can incur charges"]
 async fn live_independent_verify() {
-    use std::{path::PathBuf, process::Command};
+    use std::path::PathBuf;
 
     let agent = std::env::var("SAKTI_LIVE_VERIFY_AGENT")
         .expect("set SAKTI_LIVE_VERIFY_AGENT to pi, mistral-vibe, or codex");
@@ -712,17 +953,28 @@ async fn live_independent_verify() {
     assert!(
         comparison
             .as_deref()
-            .is_none_or(|mode| matches!(mode, "inline" | "snapshot"))
+            .is_none_or(|mode| matches!(mode, "inline" | "snapshot" | "checkout"))
     );
     assert!(comparison.is_none() || agent == "pi");
     let marker = id();
-    let f = Fixture::with_base(|project, root| {
+    let checkout = comparison.as_deref() == Some("checkout");
+    let f = Fixture::with_projects(!checkout, |project, root| {
+        if checkout {
+            fs::write(
+                root.join("verify.sh"),
+                "set -eu\ntest \"$(cat tracked)\" = 'integrated api'\ntest ! -e .git\ntest ! -e /etc/passwd\ntest -z \"${PI_CODING_AGENT_DIR:-}\"\nprintf 'scratch' > scratch.txt\n",
+            )
+            .unwrap();
+            git(root, &["add", "verify.sh"]);
+        }
         if comparison.is_some() && project == P {
             fs::write(root.join("review-proof.txt"), &marker).unwrap();
             git(root, &["add", "review-proof.txt"]);
         }
     });
-    if comparison.is_some() {
+    if checkout {
+        approve_check(&f, "verify.sh");
+    } else if comparison.is_some() {
         let db = f.db();
         let markdown = format!(
             "Review the two integrated changes. If read_review_file is offered, use it for +             Project {P}, path review-proof.txt, and include the file contents in the verdict summary."
@@ -742,30 +994,7 @@ async fn live_independent_verify() {
         let source = PathBuf::from(install_env.expect(
             "point SAKTI_LIVE_VERIFY_INSTALL at that provider's managed harness directory",
         ));
-        assert!(source.is_absolute());
-        let active: Value =
-            serde_json::from_slice(&fs::read(source.join("active.json")).unwrap()).unwrap();
-        assert_eq!(active["version"], version);
-        let operation = active["op"].as_str().unwrap();
-        assert_eq!(
-            uuid::Uuid::parse_str(operation).unwrap().to_string(),
-            operation
-        );
-        let install = f.root.join("harnesses").join(&agent);
-        fs::create_dir_all(install.join("versions")).unwrap();
-        fs::copy(source.join("active.json"), install.join("active.json")).unwrap();
-        // Copy executables and package data only. Neither a provider home nor
-        // stored credentials belong in this fixture. Ambient approved credentials
-        // are consumed by the normal managed adapter and never printed here.
-        assert!(
-            Command::new("cp")
-                .args(["-a", "--"])
-                .arg(source.join("versions").join(operation))
-                .arg(install.join("versions"))
-                .status()
-                .unwrap()
-                .success()
-        );
+        install_live_harness(&f, &agent, version, source);
     }
     f.sql(include_str!(
         "../../../../sql/migrations/startup-agent-roles.sql"
@@ -866,6 +1095,35 @@ async fn live_independent_verify() {
         ("passed", Some(ReviewVerdict::Passed { .. }))
             | ("findings", Some(ReviewVerdict::Findings { .. }))
     ));
+    if checkout {
+        assert_eq!(state, "passed");
+        assert_eq!(f.phase(), "in_review");
+        let receipt: Value =
+            serde_json::from_str(&f.get("SELECT receipt_json FROM verify_check_receipts")).unwrap();
+        assert_eq!(
+            receipt,
+            json!({
+                "project_id": P,
+                "script": "verify.sh",
+                "script_commit": git(&f.repo(P), &["rev-parse", "main"]),
+                "checked_commit": git(&f.tree(P), &["rev-parse", "HEAD"]),
+                "exit_code": 0
+            })
+        );
+        assert_eq!(
+            http(&service, "", Value::Null, 200).await["check_receipt"],
+            receipt
+        );
+        assert!(!f.tree(P).join("scratch.txt").exists());
+        assert!(git(&f.tree(P), &["status", "--porcelain"]).is_empty());
+        assert!(fs::read_dir(&f.root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("verify-check-")
+        }));
+    }
 }
 
 #[tokio::test]

@@ -23,7 +23,19 @@ The default shell sets `CARGO` to the pinned Forge executable so NSH uses it for
 
 Without Nix, install Rust at or above the version specified in [Cargo.toml](../Cargo.toml) and a C toolchain for the Host. Install `curl` and `jq` for the Host smoke script. On Linux, the upstream NSH 0.9.0 host needs GTK 4.14 or later and WebKitGTK 6.0 runtime libraries. [Native Shell installation](https://nsh.dev/docs/installation/#linux)
 
+### Approved Independent Verify check
+
+For a single-Project Mission, set `content.verification_check` to `{"script":"scripts/verify.sh"}` when saving a specification through `PUT /v1/missions/{id}/specification`, then approve that revision. The shell script must already be committed at the Project's frozen Build base. The Host runs it against the exact reviewed candidate on Linux using Bubblewrap from the dev shell. The check has a writable temporary checkout, a 60-second deadline, and access to the read-only Nix store. Use dependencies already available in the Nix environment.
+
+A successful check supplies the reviewer with a receipt. Exit codes 1–125 report candidate failures. The Host records a finding and wakes the Leader to propose repair Work Slices. After integration, the Host runs the same approved check against the new candidate. The Verify endpoint includes `check_receipt` with the script's source commit, checked commit, and exit status. Failed checks can include a short excerpt of safe output. An unavailable sandbox, missing script, shell execution error, or timeout leaves Verify retryable.
+
+The Leader receives previous repair objectives when the same approved script revision returns the same exit status on a new candidate. Repeating only objectives already tried pauses the Mission with `verify_no_progress`. The automatic repair window permits up to three rounds, then pauses with `verify_budget`. An operator can supply new direction to open another repair window.
+
+If an automatic Pi Worker in Full Access times out after committing, **Resume All** can reopen its saved session on the same Work Slice. Host requires proof that the original process stopped and that the Worker worktree is clean at the recorded commit. The resumed turn confirms that commit before Host publishes it for integration. A missing session or a changed worktree leaves the attempt blocked for inspection.
+
 ## Build and test
+
+Host CI runs the deterministic Mission lifecycle tests before packaging a release. The workspace suite covers two Missions sharing a Host, Worker restart recovery, and merge. The lifecycle check also runs the Bubblewrap-backed repair and retry tests explicitly. Live provider tests remain opt-in.
 
 Use the Forge commands for development builds inside the dev shell.
 

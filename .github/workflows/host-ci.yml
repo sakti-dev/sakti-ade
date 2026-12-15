@@ -27,6 +27,20 @@ jobs:
         with:
           enable_kvm: false
           set_as_trusted_user: false
+      - name: Prepare the Linux verification sandbox on the hosted runner
+        run: |
+          set -euo pipefail
+          sandbox_probe() {
+            nix develop .#cargo --no-update-lock-file -c bash -ec '
+              bwrap --unshare-user --unshare-pid --disable-userns --ro-bind /nix/store /nix/store -- "$BASH" -c true
+            '
+          }
+          if ! sandbox_probe; then
+            # GitHub's disposable Ubuntu runner may restrict unprivileged user
+            # namespaces for the Nix-store Bubblewrap executable.
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            sandbox_probe
+          fi
       - name: Format, lint, test and smoke the Host
         run: |
           set -euo pipefail
@@ -50,6 +64,13 @@ jobs:
           check fmt cargo-fmt fmt --all -- --check
           check clippy cargo-clippy clippy --locked --workspace --all-targets -- -D warnings
           check workspace cargo test --locked --workspace
+          # Workspace tests cover the shared Host, restart, and merge paths.
+          # Explicitly opt in to deterministic tests that need Bubblewrap.
+          check lifecycle bash -ec '
+            cargo test --locked -p sakti-host --test single_project_mission_lifecycle -- --ignored --exact approved_check_failure_repairs_then_merges
+            cargo test --locked -p sakti-host --test single_project_mission_lifecycle -- --ignored --exact check_execution_failure_stays_retryable
+            cargo test --locked -p sakti-host --bin sakti-host -- --ignored --exact missions::verify::tests::same_approved_check_failure_keeps_its_history_across_candidate_commits
+          '
           check host scripts/smoke-host.sh
           check plan scripts/smoke-plan.sh
           check services scripts/smoke-services.sh
@@ -67,6 +88,7 @@ jobs:
             ${{ runner.temp }}/host-logs/fmt.log
             ${{ runner.temp }}/host-logs/clippy.log
             ${{ runner.temp }}/host-logs/workspace.log
+            ${{ runner.temp }}/host-logs/lifecycle.log
             ${{ runner.temp }}/host-logs/host.log
             ${{ runner.temp }}/host-logs/plan.log
             ${{ runner.temp }}/host-logs/services.log
