@@ -4,7 +4,7 @@ import { getMission, retryLeader, sameMission, ServiceError } from "./api";
 import { Review, selectionLabel } from "./review";
 import type { Mission } from "./wire";
 
-type Props = {missionId:string;onBack():void};
+type Props = {missionId:string;onBack():void;onMissing?(id:string):void};
 function retryable(m:Mission) { return m.leader_attempt.status === "failed" || m.leader_attempt.status === "interrupted"; }
 function Specify(props:Props) {
   const id=props.missionId, value=signal<Mission|null>(null), notice=signal("Loading Mission…"), busy=signal(false);
@@ -30,6 +30,10 @@ function Specify(props:Props) {
       notice.set(uncertain() ? "Retry not confirmed. Resend the same retry request." : "");
     } catch(e) {
       if (scope.signal.aborted) return;
+      if (e instanceof ServiceError && e.code === "mission_not_found" && props.onMissing) {
+        props.onMissing(id);
+        return;
+      }
       notice.set(e instanceof ServiceError ? "Cannot load Mission: " + e.code : "Invalid or unavailable Mission response. Reload to try again.");
       delay=Math.min(8000,delay*2);
     } finally { if (!scope.signal.aborted) { busy.set(false); schedule(); } }
@@ -75,5 +79,5 @@ function Specify(props:Props) {
   </View>;
 }
 export function MissionScreen(props:Props):JSX.Element {
-  return <Each of={[props.missionId]} key={id=>id}>{id=><Specify missionId={id()} onBack={props.onBack}/>}</Each>;
+  return <Each of={[props.missionId]} key={id=>id}>{id=><Specify missionId={id()} onBack={props.onBack} onMissing={props.onMissing}/>}</Each>;
 }

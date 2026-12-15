@@ -34,10 +34,10 @@ for (const colorScheme of ["light", "dark"] as const) {
     });
     await app.waitFor("Ready to propose the shared outcome.");
     await app.type("id:plan-message", "Keep this unsent draft");
-    await app.press("Agents");
+    await app.press("label:Settings");
     await app.waitFor("Agent settings");
     await app.waitFor("Explicit default: Not set");
-    await app.press("Back to Plan");
+    await app.press("Back to workspace");
     expect(app.value("id:plan-message")).toBe("Keep this unsent draft");
     await app.wait(510);
     await app.waitFor("Approve revision 1");

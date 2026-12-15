@@ -1,9 +1,18 @@
 {
-  "name": "Sakti Code",
+  "name": "Sakti",
   "id": "dev.sakti.code",
   "appearance": "system",
+  "theme": "theme.json",
+  "window": {
+    "title": "Sakti",
+    "defaultSize": { "width": 1120, "height": 760 },
+    "restoreBounds": true
+  },
   "entry": "App.tsx",
   "capabilities": {
+    "windows": {
+      "kinds": ["normal"]
+    },
     "network": {
       "http": [
         {

@@ -2,14 +2,14 @@
 
 Sakti is dark-first and keyboard-driven on desktop. Use hairline borders and a restrained palette. Keep labels that orient the user or help them act, and pair color with text or an icon for status.
 
-A compatible local Host opens **Plan** directly. The connection screen keeps **Check again** when it cannot connect. Plan uses one transcript with a persistent composer and a fixed connection/status area; it supports explicit per-message Project selection. The screen owns the draft and connection lifecycle. In the Linux Client, Tab reaches the composer and Send, and Enter in the composer sends. Plan uses NSH's system theme roles for both appearances; the wider product workspaces below remain planned.
+A compatible local Host opens the workspace. The connection screen keeps **Check again** when it cannot connect. **Captain** uses one transcript with a persistent composer, a fixed connection area, and explicit per-message Project selection. The Captain domain owns the draft and conversation lifecycle. In the Linux Client, Tab reaches the composer and Send, and Enter in the composer sends. The Client uses the Sakti light and dark theme tokens with the system appearance.
 
 ## Desktop
 
-- Use a 40 px header across the whole window. Put the sidebar toggle on the left, workspace tabs in the center, and Inspector and Settings controls on the right. **Chat** is the first tab, always pinned. Files, diffs, and other open tabs belong to the selected workspace.
-- In the collapsible left sidebar, pin global **Plan** above the Mission list. Place **Archived** above the centered **Projects** dock. The dock filters the Mission list and restores the last workspace and tabs for the selected Project.
-- Show a multi-repository Mission in each participating Project. A row like **Rilis SSO** with **API · Desktop** opens the same Mission and conversation from either Project. Choose the repository within the Mission to change the file and diff views.
-- In the collapsible right **Inspector**, give **Files** and **Context** separate views. Files follows the selected repository. Context follows the active Plan or Mission and can show Standard Memory or Observational Memory.
+- Use a compact header and a left rail for Inbox, Files, Git, Context, Scripts and Settings. Inbox pins global **Captain** above Mission search and keeps **Archived** at the bottom when archive data is available.
+- Put Project tabs in the header. Their selection scopes repository tools. A multi-repository Mission opens one conversation. Mission chat, Work Slices, files and diffs use the main pane’s tabs.
+- Context replaces the main pane with the active conversation’s available instructions and history. The terminal opens below the main pane. Keep a thin status bar for connection and session status.
+- Settings uses the same header height and returns to the mounted Workspace. During reconnect, retain the last available content and update status in place. [Desktop implementation plan](docs/plans/nsh-desktop-workspace.md)
 
 ## Android
 
@@ -19,17 +19,16 @@ Open global Plan or a Mission from the Project and Mission list. Give chat, prog
 
 | Role | Value |
 | --- | --- |
-| Base canvas | `#141416` |
-| Sidebar and header | `#1b1b1e` |
-| Inspector | `#18181b` |
-| Elevated or active surface | `#222226` |
-| Hover surface | `#2a2a2f` |
-| Hairline border | `#27272c` |
-| Strong border | `#34343b` |
-| Primary text | `#ececef` |
-| Secondary text | `#a1a1aa` |
-| Muted text | `#9ca3af` |
-| Focus and primary accent | `#2563eb` at full strength, 16% for soft fills |
+| Base canvas | `#000000` |
+| Sidebar and header | `#080808` |
+| Rail | `#0d0d0d` |
+| Elevated surface | `#191919` |
+| Hover surface | `#2a2a2a` |
+| Hairline border | `#24211e` |
+| Strong border | `#484848` |
+| Primary text | `#eeeeee` |
+| Secondary and muted text | `#b4b4b4` |
+| Focus and primary accent | `#ffe0c2` |
 | Working and ready to merge | `#22c55e` |
 | Observations | `#10b981` |
 | Ready to review and tool activity | `#f59e0b` |
@@ -47,8 +46,46 @@ The Electron design and full desktop prototype are available through the archive
 | Open Plan after the health probe | Native fade in and rise, 240 ms | Show immediately |
 | Send and Check again hover/press | Token color wash and press scale (0.97), 180 ms ease-out | Color change only, immediately |
 | Reply begins, grows, completes or fails | Keep the composer fixed; update transcript text in place without animating chunks | Same |
-| Connection drops or recovers | Replace status text in a fixed header; no jump or transcript transition | Same |
+| Connection drops or recovers | Replace the indicator and label in the fixed status bar without moving the transcript | Same |
 | Empty history becomes a transcript | The first accepted row replaces empty guidance; no decorative motion on recycled rows | Same |
+
+### Workspace and Settings motion
+
+The Sakti mark and wordmark sit in a shared top bar. The desktop rail begins underneath it as a 44 px pill centered in a 56 px column. Its ends use a 22 px radius. Its controls use 32 px targets, 10 px corners, 4 px gaps, and an 11 px inset. Inbox, Files, Git, Context, and Scripts sit at the top. First run and Settings sit at the bottom. The current destination uses the peach fill, and unavailable destinations have a dimmed icon and disabled state.
+
+A 23 px status bar spans the desktop workspace beneath the rail, Inbox, and main pane. The right side shows the latest observed connection state. The green dot accompanies the Local Host label when connected.
+
+The main pane starts immediately beside Inbox and below the shared header. Use an 11 px corner radius, a 1 px outline, and 7 px gaps on its right and bottom. Center the Captain transcript and composer in a column up to 890 px wide. Use 13 px side insets through a 990 px viewport and 16 px through 1200 px, then scale the inset up to 42 px. Keep the composer 15 px above the inside bottom edge.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Rail button hover and press | 120 ms color transition with selected fill remaining visible | Immediate color change |
+| Open Settings | 150 ms fade on the incoming pane | Immediate |
+| Switch conversation, return from Settings, or reconnect | Keep geometry stable and update visible content or status together | Same |
+
+### Captain composer
+
+Use the workspace mockup’s rounded composer surface with a multiline text area above a circular send control. Keep Project registration and scope in the shared workspace header’s Projects popover. Enter submits and Shift+Enter inserts a line break.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Send becomes available or is pressed | 150 ms color transition, with the existing outline for keyboard focus | Immediate color change |
+| Draft wraps or resets | Grow and shrink within the composer’s height limits | Same |
+| Projects opens or closes | Native anchored popover | Same |
+
+### Captain entry
+
+Match the workspace preview’s 48 px Captain button with a 10 px sidebar inset, 8 px corners, an 18 px compass, and a trailing keyboard hint. Alt+1 opens Captain. The current conversation uses the warm fill and peach outline. Hover and focus retain a visible outline.
+
+Inbox search shares the Captain button’s horizontal edges. Use a 30 px field, 6 px corners, a 14 px search icon, and an inset focus outline that appears without moving the field.
+
+Mission groups have a chevron and a right-aligned count. Rows use a phase icon, a single-line title, and a second line for multiple Projects or an attention label. Keep 3 px between rows, and use the warm inset fill for the selected Mission. Done and Archived start collapsed. Search expands matching groups temporarily and preserves the previous collapsed state. Archived stays at the bottom of Inbox.
+
+Hover or focus a Mission row to reveal its full title and available details in a 320 px in-window NSH overlay, with 8 px of clearance at the window edges. Open after 100 ms on hover and immediately on keyboard focus. Moving to another row replaces the open card. Allow 150 ms to cross from the row into the card. Pressing the row closes the card and opens the Mission.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Hover or return to Captain | 120 ms color transition | Immediate |
 
 ### Project selection in Plan
 

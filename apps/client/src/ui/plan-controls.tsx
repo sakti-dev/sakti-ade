@@ -13,12 +13,12 @@ export function ActionButton(props: { label: string; disabled?: boolean; onPress
   );
 }
 
-export function MessageInput(props: { value: string; onChange: (value: string) => void; onSubmit: () => void }) {
+export function MessageInput(props: { label?: string; value: string; onChange: (value: string) => void; onSubmit: () => void }) {
   return (
     <Input
       testID="plan-message"
-      accessibilityLabel="Message Plan"
-      placeholder="Message Plan"
+      accessibilityLabel={props.label ?? "Message Plan"}
+      placeholder={props.label ?? "Message Plan"}
       class="min-w-0 flex-1 rounded-(--radius) border border-input bg-background px-3 py-2 text-sm text-foreground focus-visible:ring-2 focus-visible:ring-ring"
       value={props.value}
       onChange={({ value }) => props.onChange(value)}

@@ -7,6 +7,7 @@ const healthUrl = "http://127.0.0.1:47735/v1/health";
 const planUrl = "http://127.0.0.1:47735/v1/plan";
 const turnsUrl = planUrl + "/turns";
 const projectsUrl = "http://127.0.0.1:47735/v1/projects";
+const boardUrl = "http://127.0.0.1:47735/v1/missions?view=board&limit=100";
 const emptyRegistry = { body: { projects: [] } };
 const input = "id:plan-message";
 const id = "eb03fdb1-9449-4e94-8808-21b6725767ad";
@@ -26,11 +27,14 @@ test("checks Host on open and retries after a connection failure", async () => {
 
   hostOnline = true;
   await app.press("Check again");
-  await app.waitFor("Host connected");
+  await app.waitFor("Local Host");
 
-  expect(app.requests().map(({ method, url }) => [method, url])).toEqual([
+  const startup = app.requests().filter(({ url }) => url !== boardUrl).map(({ method, url }) => [method, url]);
+  expect(startup.slice(0, 2)).toEqual([
     ["GET", healthUrl],
     ["GET", healthUrl],
+  ]);
+  expect(startup.slice(2).sort((a, b) => a[1].localeCompare(b[1]))).toEqual([
     ["GET", planUrl],
     ["GET", projectsUrl],
   ]);
@@ -84,7 +88,11 @@ test("opens empty Plan and renders incremental reply after keyboard send", async
       },
     },
   });
-  await app.waitFor("Start a conversation with Plan.");
+  await app.waitFor("Start a conversation with Captain.");
+  expect(app.shows("Add Project")).toBe(false);
+  expect(app.shows("Choose Projects")).toBe(false);
+  expect(app.shows("id:captain-header >> label:Projects")).toBe(false);
+  expect(app.shows("id:workspace-header >> label:Projects")).toBe(true);
   expect(app.enabled("Send")).toBe(false);
   await app.type(input, "Remember Cedar");
   expect(app.enabled("Send")).toBe(true);
@@ -119,7 +127,7 @@ test("a fresh launch reads an existing turn and never submits it again", async (
   const reopened = await open("./App.tsx", options);
   await reopened.waitFor("Stored Cedar.");
   expect(reopened.texts().filter((text) => text === "Remember Cedar").length).toBe(1);
-  expect(reopened.requests().filter(({ url }) => !url.includes("/mission-proposals")).map(({ method }) => method)).toEqual(["GET", "GET", "GET"]);
+  expect(reopened.requests().filter(({ url }) => url !== boardUrl && !url.includes("/mission-proposals")).map(({ method }) => method)).toEqual(["GET", "GET", "GET"]);
   expect(reopened.requests().every(({ method }) => method === "GET")).toBe(true);
 });
 
@@ -141,18 +149,18 @@ test("refreshes and reuses exactly the same ID when retrying an unconfirmed send
       },
     },
   });
-  await app.waitFor("Start a conversation with Plan.");
+  await app.waitFor("Start a conversation with Captain.");
   await app.type(input, "Remember Cedar");
   await app.press("Send");
   await app.waitFor("Couldn’t confirm delivery. Check the transcript before sending again.");
   await app.wait(510);
-  await app.waitFor("Host connected");
+  await app.waitFor("Local Host");
   expect(app.enabled("Send")).toBe(true);
   await app.press("Send");
   await app.waitFor("Waiting for Plan…");
   expect(attempts.length).toBe(2);
   expect(attempts[1]).toEqual(attempts[0]);
-  const flows = app.requests().filter(({ url }) => url !== healthUrl);
+  const flows = app.requests().filter(({ url }) => url !== healthUrl && url !== boardUrl);
   expect(flows.slice(-2).map(({ method }) => method)).toEqual(["GET", "POST"]);
 });
 
@@ -171,7 +179,7 @@ test("recognizes an accepted turn after a lost response without posting again", 
       },
     },
   });
-  await app.waitFor("Start a conversation with Plan.");
+  await app.waitFor("Start a conversation with Captain.");
   await app.type(input, "Remember Cedar");
   await app.press("Send");
   await app.waitFor("Reconnecting to Host…");
@@ -202,7 +210,7 @@ test("keeps partial text during a polling failure and recovers", async () => {
   turn = { ...turn, status: "completed", assistant_text: "Stored Cedar." };
   await app.wait(510);
   await app.waitFor("Stored Cedar.");
-  await app.waitFor("Host connected");
+  await app.waitFor("Local Host");
 });
 
 test("does not use a malformed Plan snapshot", async () => {
@@ -250,10 +258,11 @@ test("only a confirmed picker choice registers; cancel, invalid, retry and alias
       },
     },
   });
+  await app.press("label:Projects");
   await app.waitFor("No Projects selected");
-  const before = app.requests().length;
+  const before = app.requests().filter(({ url }) => url === projectsUrl).length;
   await app.press("Add Project");
-  expect(app.requests().length).toBe(before);
+  expect(app.requests().filter(({ url }) => url === projectsUrl).length).toBe(before);
   choice = { status: "selected", path: "/invalid" };
   await app.press("Add Project");
   await app.waitFor("Not a readable Git checkout with a commit. Choose another folder.");
@@ -309,11 +318,13 @@ test("explicit scope is sorted on send and provenance stays in the global transc
     },
   });
   await app.waitFor("The earlier answer.");
+  await app.press("label:Projects");
   await app.press("Choose Projects");
   await app.press("label:Include Desktop, /src/desktop");
   await app.press("label:Include API, /src/api");
   await app.waitFor("Selected: Desktop, API");
   await app.press("Hide Projects");
+  await app.keyboard.press("escape");
   await app.type(input, "What connects them?");
   await app.press("Send");
   await app.waitFor("Waiting for Plan…");
@@ -322,10 +333,12 @@ test("explicit scope is sorted on send and provenance stays in the global transc
   await app.waitFor("Two sources.");
   await app.waitFor(`API · ${alpha}`);
   await app.waitFor(`Desktop · ${beta}`);
+  await app.press("label:Projects");
   await app.press("Choose Projects");
   await app.press("label:Include Desktop, /src/desktop");
   await app.waitFor("Selected: API");
   await app.press("Hide Projects");
+  await app.keyboard.press("escape");
   expect(app.texts()).toContain("The earlier answer.");
 });
 
@@ -343,16 +356,21 @@ test("changing only the scope after an ambiguous send creates a new request ID",
       },
     },
   });
+  await app.press("label:Projects");
   await app.waitFor("No Projects selected");
   await app.press("Choose Projects");
   await app.press("label:Include API, /src/api");
+  await app.keyboard.press("escape");
   await app.type(input, "Same question");
   await app.press("Send");
   await app.waitFor("Reconnecting to Host…");
   await app.wait(510);
-  await app.waitFor("Host connected");
+  await app.waitFor("Local Host");
+  await app.press("label:Projects");
+  await app.press("Choose Projects");
   await app.press("label:Include API, /src/api");
   await app.waitFor("No Projects selected");
+  await app.keyboard.press("escape");
   await app.press("Send");
   await app.waitFor("Waiting for Plan…");
   expect(attempts.length).toBe(2);
@@ -390,15 +408,17 @@ test("only linked turns expose View exploration; detail errors and Back preserve
   expect(app.texts().filter((text) => text === "View exploration").length).toBe(1);
   expect(app.requests().filter((r) => r.url === explorationUrl).length).toBe(0);
   await app.type(input, "Keep this draft");
+  await app.press("label:Projects");
   await app.press("Choose Projects");
   await app.press("label:Include API, /src/api");
   await app.press("Hide Projects");
+  await app.keyboard.press("escape");
   await app.press("View exploration");
   await app.waitFor("Couldn’t refresh exploration.");
   await app.press("Check again");
   await app.press("Back");
   await app.waitFor("View exploration");
-  expect(app.texts()).toContain("Selected: API");
+  expect(app.texts()).toContain("Projects (1)");
   expect(app.value(input)).toBe("Keep this draft");
   expect(app.enabled("Send")).toBe(true);
   expect(app.requests().filter((r) => r.method === "POST").length).toBe(0);
