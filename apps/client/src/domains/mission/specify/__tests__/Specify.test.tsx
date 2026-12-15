@@ -1,0 +1,243 @@
+import { expect, open, test, type App } from "nsh/test";
+import accepted from "~/fixtures/protocol/mission/approval.json";
+import running from "~/fixtures/protocol/specify/conversation.json";
+import original from "~/fixtures/protocol/specify/specification.json";
+import empty from "~/fixtures/protocol/specify/spec-empty.json";
+import interrupted from "~/fixtures/protocol/specify/turn-interrupted.json";
+import stopped from "~/fixtures/protocol/specify/turn-cancelled.json";
+import { isContent, isConversation, isRevision, isScope, isSpecification, isTurn } from "../wire";
+
+const entry = "../testing/FixtureApp.tsx";
+const desktop = {
+  width: 1100,
+  height: 2600,
+  platform: "linux" as const,
+  reducedMotion: true,
+  clock: {},
+};
+const label = "label:",
+  bodyLabel = label + "Shared Markdown",
+  messageLabel = label + "Message Specify";
+function writes(app: App): string[] {
+  return JSON.parse(
+    app
+      .texts()
+      .find((t) => t.startsWith("Writes: "))!
+      .slice(8),
+  );
+}
+function payload(line: string) {
+  return JSON.parse(line.slice(line.indexOf("{")));
+}
+async function start(app: App) {
+  await app.press("Open Mission");
+  await app.waitFor("Mission conversation");
+}
+async function editor(app: App) {
+  await app.press("Specification");
+  await app.waitFor("No specification yet.");
+  await app.press("Write specification");
+  await app.waitFor("Editing from revision 0");
+}
+test("validates frozen identities, one initial turn, state, explicit nulls, scope and serialized byte bounds", () => {
+  const m = accepted.mission;
+  if (!isScope(m, running.mission_id)) throw new Error("bad scope");
+  expect(isScope({ ...m, phase: "build" }, running.mission_id)).toBe(true);
+  expect(isConversation(running, m) && isTurn(interrupted) && isTurn(stopped)).toBe(true);
+  expect(isSpecification(empty, m) && isSpecification(original, m)).toBe(true);
+  expect(isTurn({ ...stopped, error_code: null })).toBe(false);
+  expect(isTurn({ ...interrupted, assistant_text: "界".repeat(11000) })).toBe(false);
+  expect(isConversation({ ...running, turns: [running.turns[0], running.turns[0]] }, m)).toBe(
+    false,
+  );
+  expect(isConversation({ ...running, conversation_id: m.mission_id }, m)).toBe(false);
+  expect(
+    isConversation(
+      {
+        ...running,
+        default_selection: { ...running.default_selection, profile_id: running.mission_id },
+      },
+      m,
+    ),
+  ).toBe(false);
+  expect(isSpecification({ ...empty, approved_revision: 1 }, m)).toBe(false);
+  expect(isSpecification({ ...original, approved_revision: 2 }, m)).toBe(false);
+  expect(isRevision({ ...original.current, source_turn_id: undefined }, m)).toBe(false);
+  expect(
+    isContent({ markdown: "x", projects: [{ project_id: m.mission_id, markdown: "x" }] }, m),
+  ).toBe(false);
+  expect(isContent({ markdown: "界".repeat(16385), projects: [] }, m)).toBe(false);
+  expect(isContent({ markdown: "\\".repeat(32768), projects: [] }, m)).toBe(false);
+  expect(
+    isContent(
+      {
+        markdown: "x",
+        projects: m.projects.map((p) => ({
+          project_id: p.project_id,
+          markdown: "界".repeat(5462),
+        })),
+      },
+      m,
+    ),
+  ).toBe(false);
+});
+
+for (const colorScheme of ["light", "dark"] as const) {
+  test(
+    "keyboard opens Specify; editing does not approve; approval is exact (" + colorScheme + ")",
+    async () => {
+      const app = await open(entry, { ...desktop, colorScheme });
+      await app.waitFor("Open Mission");
+      await app.keyboard.press("tab");
+      await app.keyboard.press("enter");
+      await app.waitFor("Mission conversation");
+      await editor(app);
+      await app.type(bodyLabel, "# Shared scope");
+      await app.press("Add appendix: Desktop");
+      await app.type(label + "Desktop appendix", "Desktop only");
+      await app.press("Save specification");
+      await app.waitFor("Saved revision 1.");
+      expect(writes(app).length).toBe(1);
+      expect(writes(app)[0].startsWith("PUT ")).toBe(true);
+      expect(payload(writes(app)[0]).content).toEqual({
+        markdown: "# Shared scope",
+        projects: [
+          { project_id: accepted.mission.projects[1].project_id, markdown: "Desktop only" },
+        ],
+      });
+      await app.press("Approve specification revision 1");
+      await app.waitFor("Approved · revision 1");
+      expect(writes(app).length).toBe(2);
+      expect(payload(writes(app)[1]).revision).toBe(1);
+      await app.press("Edit specification");
+      await app.clear(bodyLabel);
+      await app.type(bodyLabel, "# Revised");
+      await app.press("Save specification");
+      await app.waitFor("Approval outdated · revision 1 approved; current is 2");
+      await app.press("Previous revision");
+      await app.waitFor("# Shared scope");
+      expect(app.texts().includes("Approve specification revision 2")).toBe(false);
+      await app.press("Return to current revision 2");
+      await app.waitFor("# Revised");
+      expect(writes(app).length).toBe(3);
+    },
+  );
+}
+
+test("loading, network error and retry preserve the last verified partial reply", async () => {
+  const app = await open(entry, desktop);
+  await app.press("Fixture: pause reads");
+  await app.press("Fixture: running");
+  await app.press("Open Mission");
+  await app.waitFor("Loading Specify…");
+  await app.press("Fixture: resume reads");
+  await app.waitFor("The shared contract");
+  await app.press("Fixture: invalid response");
+  await app.press("Reload Specify");
+  await app.waitFor("Could not verify the latest Host state. Reload to try again.");
+  expect(app.texts()).toContain("The shared contract");
+  await app.press("Fixture: invalid response");
+  await app.press("Fixture: fail");
+  await app.press("Reload Specify");
+  await app.waitFor("The runtime stopped before it finished. The message was not resent.");
+  expect(writes(app).length).toBe(0);
+});
+
+test("closing while streaming only stops observation; interrupted text survives Back and re-open", async () => {
+  const app = await open(entry, desktop);
+  await app.press("Fixture: running");
+  await start(app);
+  await app.waitFor("The shared contract");
+  expect(app.enabled("Send message")).toBe(false);
+  await app.press("Back to Missions");
+  await app.press("Fixture: interrupt");
+  await app.wait(1600);
+  await start(app);
+  await app.waitFor("The Host stopped before the turn finished. Partial text was kept.");
+  expect(app.texts()).toContain("The shared contract");
+  expect(app.texts().filter((t) => t === running.turns[0].user_text).length).toBe(1);
+  await app.press("Copy last message to composer");
+  expect(app.value(messageLabel)).toBe(interrupted.user_text);
+  expect(writes(app).length).toBe(0);
+});
+test("explicit cancellation targets the displayed active turn without clearing committed text", async () => {
+  const app = await open(entry, desktop);
+  await app.press("Fixture: running");
+  await start(app);
+  await app.waitFor("Cancel active turn");
+  await app.press("Cancel active turn");
+  await app.waitFor("You cancelled this turn. Partial text was kept.");
+  expect(app.texts()).toContain("The shared contract");
+  expect(writes(app).length).toBe(1);
+  expect(payload(writes(app)[0]).expected_turn_id).toBe(running.turns[1].turn_id);
+});
+test("retries an uncertain send using the exact same identity, text and null selection", async () => {
+  const app = await open(entry, desktop);
+  await start(app);
+  await app.type(messageLabel, "  Exact text  ");
+  await app.press("Fixture: lose response");
+  await app.submit(messageLabel);
+  await app.waitFor("Retry same request");
+  expect(app.enabled("Send message")).toBe(false);
+  await app.press("Retry same request");
+  await app.waitFor("Cancel active turn");
+  const ops = writes(app);
+  expect(ops.length).toBe(2);
+  expect(ops[0]).toBe(ops[1]);
+  expect(payload(ops[0]).text).toBe("  Exact text  ");
+  expect(payload(ops[0]).selection).toBe(null);
+  expect(app.texts().filter((t) => t === "  Exact text  ").length).toBe(1);
+});
+test("concurrent draft survives conflict; reload never implicitly rebases, saves or approves it", async () => {
+  const app = await open(entry, desktop);
+  await start(app);
+  await editor(app);
+  await app.type(bodyLabel, "My unsaved Markdown");
+  await app.press("Fixture: concurrent edit");
+  await app.press("Save specification");
+  await app.waitFor("Reapply edits to revision 1");
+  expect(app.value(bodyLabel)).toBe("My unsaved Markdown");
+  await app.press("Reload Specify");
+  expect(app.enabled("Save specification")).toBe(false);
+  await app.press("Reapply edits to revision 1");
+  await app.press("Save specification");
+  await app.waitFor("Saved revision 2.");
+  expect(writes(app).map((w) => payload(w).expected_revision)).toEqual([0, 1]);
+  expect(writes(app).map((w) => payload(w).content.markdown)).toEqual([
+    "My unsaved Markdown",
+    "My unsaved Markdown",
+  ]);
+  expect(app.texts()).toContain("Not approved");
+});
+test("Build phase keeps history and hides the composer and editor", async () => {
+  const app = await open(entry, desktop);
+  await app.press("Fixture: read-only");
+  await start(app);
+  await app.waitFor("Read-only · Specify changes are unavailable.");
+  expect(app.texts().includes("Send message")).toBe(false);
+  await app.press("Specification");
+  await app.waitFor("No specification yet.");
+  expect(app.texts().includes("Write specification")).toBe(false);
+  expect(writes(app).length).toBe(0);
+});
+test("an explicit picker choice is sent as an immutable snapshot rather than creating a profile", async () => {
+  const app = await open(entry, desktop);
+  await start(app);
+  await app.press("Change message agent");
+  await app.waitFor("Choose agent");
+  await app.press("Choose agent");
+  await app.press("label:Runtime");
+  await app.press("Use Host default");
+  await app.press("label:Runtime");
+  await app.press("Mistral Vibe · available");
+  await app.press("Use selection");
+  await app.waitFor("Selected: Mistral Vibe · Runtime default model");
+  await app.press("Close agent picker");
+  await app.type(messageLabel, "Use this configuration");
+  await app.submit(messageLabel);
+  await app.waitFor("Cancel active turn");
+  const ops = writes(app);
+  expect(ops.length).toBe(2);
+  expect(payload(ops[1]).selection).toEqual(accepted.mission.leader_selection);
+  expect(ops.some((w) => w.startsWith("POST /v1/agent-profiles"))).toBe(false);
+});

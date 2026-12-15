@@ -22,9 +22,9 @@ The current Host no longer generates checkout-local specification files. See
 
 | Track | Exclusive writable paths |
 | --- | --- |
-| Specify | apps/host/src/missions/specify/**; apps/host/tests/specify_service.rs; apps/client/src/specify/**; apps/client/Specify.test.tsx |
-| Worktrees | apps/host/src/missions/build/**; apps/host/tests/builds_service.rs; apps/client/src/builds/**; apps/client/Builds.test.tsx |
-| Adapters | apps/host/src/harnesses/**; apps/host/src/agents/discovery.rs; apps/host/src/agents/validation.rs; apps/host/tests/harnesses_service.rs; apps/host/tests/agents_service.rs; apps/client/src/agents/**; apps/client/Agents.test.tsx |
+| Specify | apps/host/src/missions/specify/**; apps/host/tests/specify_service.rs; apps/client/src/domains/mission/specify/**; apps/client/src/domains/mission/specify/__tests__/Specify.test.tsx |
+| Worktrees | apps/host/src/missions/build/**; apps/host/tests/builds_service.rs; apps/client/src/domains/mission/build/**; apps/client/src/domains/mission/build/__tests__/Builds.test.tsx |
+| Adapters | apps/host/src/harnesses/**; apps/host/src/agents/discovery.rs; apps/host/src/agents/validation.rs; apps/host/tests/harnesses_service.rs; apps/host/tests/agents_service.rs; apps/client/src/domains/agents/**; apps/client/src/domains/agents/__tests__/Agents.test.tsx |
 | Integrator | apps/host/src/missions/approval/** and its tests; apps/host/src/missions.rs and apps/host/sql/migrations/004-missions.sql; plan/**; services.rs/main.rs/http.rs; App.tsx, MissionScreen.tsx and other existing mission Client files; nsh.json; root manifests/locks/flake; shared contracts/fixtures/docs |
 
 Every task consumes the shared Rust types, TS declarations, fixtures and runtime
@@ -341,9 +341,9 @@ Wire existing Agents discovery through this source only after integration; avoid
 second conflicting catalogs. Its new tests compile both modules as needed.
 
 Client Specify exports `SpecifyPanel(props:{missionId:string; readOnly:boolean}):JSX.Element`
-in apps/client/src/specify/SpecifyPanel.tsx. It owns chat/editor/spec approval UI.
+in apps/client/src/domains/mission/specify/SpecifyPanel.tsx. It owns chat/editor/spec approval UI.
 Client Builds exports `BuildPanel(props:{missionId:string}):JSX.Element` in
-apps/client/src/builds/BuildPanel.tsx. It owns preview/Build approval/progress/retry UI.
+apps/client/src/domains/mission/build/BuildPanel.tsx. It owns preview/Build approval/progress/retry UI.
 Each builds against frozen fixtures, no missing-sibling imports. Adapters owns
 existing Agents UI/API for install/probe/auth presentation. The integrator inserts
 both panels into current MissionScreen, adds network capabilities, phase projection,

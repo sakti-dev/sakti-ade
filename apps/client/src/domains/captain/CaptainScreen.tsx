@@ -1,9 +1,13 @@
 import { createMotion, effect, List, signal, Text, View, windowSize } from "nsh";
-import type { PlanTurn } from "../../plan-api";
-import { ActionButton } from "../../ui/plan-controls";
-import { ExplorationCard } from "../../ExplorationCard";
-import { MissionProposalList } from "../../missions/MissionProposalList";
-import { useCaptainConversation, type CaptainScope, type ConversationLink } from "./hooks/useCaptainConversation";
+import type { PlanTurn } from "~/plan-api";
+import { ActionButton } from "~/shared/ui/plan-controls";
+import { ExplorationCard } from "~/ExplorationCard";
+import { MissionProposalList } from "../mission/proposals/MissionProposalList";
+import {
+  useCaptainConversation,
+  type CaptainScope,
+  type ConversationLink,
+} from "./hooks/useCaptainConversation";
 import { ChatComposer } from "../chat/components/ChatComposer";
 
 const turnFeedback = {
@@ -38,12 +42,20 @@ export function CaptainScreen(props: {
 }) {
   const entrance = createMotion({ enter: "fadeInUp", duration: 240 });
   const openExploration = signal<string | null>(null);
-  const { turns, draft, link, sending, notice, running, canSend, send } = useCaptainConversation(props.scope);
+  const { turns, draft, link, sending, notice, running, canSend, send } = useCaptainConversation(
+    props.scope,
+  );
   effect(() => props.onConnectionChange(link()));
 
   return (
-    <View class="flex-1 bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]" style={entrance.style}>
-      <View testID="captain-header" class="min-h-10 justify-center border-b border-border px-4 py-1">
+    <View
+      class="flex-1 bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
+      style={entrance.style}
+    >
+      <View
+        testID="captain-header"
+        class="min-h-10 justify-center border-b border-border px-4 py-1"
+      >
         <Text class="text-base font-semibold text-foreground">Captain</Text>
       </View>
       <View class="min-h-0 flex-1" style={{ paddingHorizontal: chatInset() }}>
@@ -53,8 +65,13 @@ export function CaptainScreen(props: {
           </View>
         </If>
         <If when={turns().length > 0}>
-          <List each={[...turns()].reverse()} inverted keyExtractor={(turn) => turn.request_id} estimatedItemSize={120}
-            class="min-w-0 w-full max-w-[890px] flex-1 self-center">
+          <List
+            each={[...turns()].reverse()}
+            inverted
+            keyExtractor={(turn) => turn.request_id}
+            estimatedItemSize={120}
+            class="min-w-0 w-full max-w-[890px] flex-1 self-center"
+          >
             {(turn) => (
               <View class="gap-3 border-b border-border py-4">
                 <View class="gap-1 rounded-xl bg-muted px-3 py-2">
@@ -77,14 +94,21 @@ export function CaptainScreen(props: {
                     <Text class="text-sm text-destructive">{failureText(turn())}</Text>
                   </If>
                   <If when={turn().status === "completed"}>
-                    <MissionProposalList originRequestId={turn().request_id} onOpenMission={props.onOpenMission} />
+                    <MissionProposalList
+                      originRequestId={turn().request_id}
+                      onOpenMission={props.onOpenMission}
+                    />
                   </If>
                   <If when={turn().exploration_id}>
                     {(id) => (
                       <View class="gap-2">
                         <View class="items-start">
-                          <ActionButton label={openExploration() === id() ? "Back" : "View exploration"}
-                            onPress={() => openExploration.set(openExploration() === id() ? null : id())} />
+                          <ActionButton
+                            label={openExploration() === id() ? "Back" : "View exploration"}
+                            onPress={() =>
+                              openExploration.set(openExploration() === id() ? null : id())
+                            }
+                          />
                         </View>
                         <If when={openExploration() === id()}>
                           <ExplorationCard explorationId={id()} />
@@ -101,13 +125,21 @@ export function CaptainScreen(props: {
       <View class="pb-[15px] pt-[6px]" style={{ paddingHorizontal: chatInset() }}>
         <View class="w-full max-w-[890px] gap-2 self-center">
           <If when={running() || sending()}>
-            <Text class="text-sm text-muted-foreground">{sending() ? "Sending…" : "Waiting for Plan…"}</Text>
+            <Text class="text-sm text-muted-foreground">
+              {sending() ? "Sending…" : "Waiting for Plan…"}
+            </Text>
           </If>
           <If when={!!notice()}>
             <Text class="text-sm text-muted-foreground">{notice()}</Text>
           </If>
-          <ChatComposer inputId="plan-message" label="Message Captain" value={draft()} canSend={canSend()}
-            onChange={(value) => draft.set(value)} onSend={() => void send()} />
+          <ChatComposer
+            inputId="plan-message"
+            label="Message Captain"
+            value={draft()}
+            canSend={canSend()}
+            onChange={(value) => draft.set(value)}
+            onSend={() => void send()}
+          />
         </View>
       </View>
     </View>

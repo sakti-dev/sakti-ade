@@ -1,5 +1,5 @@
 import { cleanup, keymap, signal, Storage } from "nsh";
-import { uuid } from "../../missions/wire";
+import { uuid } from "../mission/wire";
 
 const selectionKey = "sakti.workspace.conversation";
 
@@ -10,10 +10,14 @@ export function useWorkspaceNavigation() {
   let disposed = false;
   let pendingWrite = Promise.resolve();
 
-  void Storage.getItem(selectionKey).then((saved) => {
-    if (!disposed && !selectionChanged && uuid(saved)) missionId.set(saved);
-  }).catch(() => {});
-  cleanup(() => { disposed = true; });
+  void Storage.getItem(selectionKey)
+    .then((saved) => {
+      if (!disposed && !selectionChanged && uuid(saved)) missionId.set(saved);
+    })
+    .catch(() => {});
+  cleanup(() => {
+    disposed = true;
+  });
 
   function selectMission(id: string) {
     selectionChanged = true;
@@ -22,9 +26,13 @@ export function useWorkspaceNavigation() {
   }
 
   const openCaptain = () => selectMission("");
-  keymap.bind("alt+1", () => {
-    if (!settingsOpen()) openCaptain();
-  }, { when: "always" });
+  keymap.bind(
+    "alt+1",
+    () => {
+      if (!settingsOpen()) openCaptain();
+    },
+    { when: "always" },
+  );
 
   return {
     missionId,

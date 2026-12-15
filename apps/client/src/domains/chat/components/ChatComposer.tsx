@@ -13,10 +13,12 @@ export function ChatComposer(props: {
   const focused = signal(false);
 
   return (
-    <View class={
-      "gap-[6px] rounded-2xl border bg-composer px-[9px] pb-2 pt-3 " +
-      (focused() ? "border-input" : "border-border")
-    }>
+    <View
+      class={
+        "gap-[6px] rounded-2xl border bg-composer px-[9px] pb-2 pt-3 " +
+        (focused() ? "border-input" : "border-border")
+      }
+    >
       <Input
         testID={props.inputId}
         accessibilityLabel={props.label}
@@ -29,7 +31,9 @@ export function ChatComposer(props: {
         class="w-full bg-transparent px-[6px] py-0 text-sm leading-5 text-foreground placeholder:text-muted-foreground"
         onFocus={() => focused.set(true)}
         onBlur={() => focused.set(false)}
-        onContentSizeChange={({ size }) => fieldHeight.set(Math.min(116, Math.max(53, size.height)))}
+        onContentSizeChange={({ size }) =>
+          fieldHeight.set(Math.min(116, Math.max(53, size.height)))
+        }
         onChange={({ value }) => props.onChange(value)}
         onSubmit={props.onSend}
       />
@@ -40,7 +44,13 @@ export function ChatComposer(props: {
           class="size-8 items-center justify-center rounded-full bg-primary hover:bg-primary/85 active:bg-primary/75 disabled:bg-muted focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors motion-safe:duration-150"
           onPress={props.onSend}
         >
-          <Text class={props.canSend ? "text-lg text-primary-foreground" : "text-lg text-muted-foreground"}>↑</Text>
+          <Text
+            class={
+              props.canSend ? "text-lg text-primary-foreground" : "text-lg text-muted-foreground"
+            }
+          >
+            ↑
+          </Text>
         </Button>
       </View>
     </View>

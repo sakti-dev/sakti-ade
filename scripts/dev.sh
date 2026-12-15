@@ -29,7 +29,7 @@ esac
 
 case "$#:${1:-}" in
     0:) ;;
-    1:--preview-inbox) exec "$nsh_binary" run apps/client/InboxPreview.tsx --target linux ;;
+    1:--preview-inbox) exec "$nsh_binary" run apps/client/src/domains/mission/inbox/testing/InboxPreview.tsx --target linux ;;
     *) fail "Usage: ./scripts/dev.sh [--preview-inbox]" ;;
 esac
 

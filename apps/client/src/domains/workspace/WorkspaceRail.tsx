@@ -1,6 +1,6 @@
 import { colorScheme, Image, Text, View } from "nsh";
 import { Button, Tooltip } from "nsh/base";
-import theme from "../../../theme.json";
+import theme from "~/theme.json";
 
 const glyphs = {
   Inbox: "M5 4h14l3 9v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-6zm-3 9h6l2 3h4l2-3h6",
@@ -9,7 +9,8 @@ const glyphs = {
   Context: "M3 8l9-5 9 5-9 5ZM3 12l9 5 9-5M3 16l9 5 9-5",
   Scripts: "m5 6 6 6-6 6M13 18h6",
   "First run": "M12 3 4 7v10l8 4 8-4V7ZM12 8v8M8 12h8",
-  Settings: "M9.5 3h5l.7 2 2 .9 2.1-.6 2.4 4.1-1.5 1.6v2l1.5 1.6-2.4 4.1-2.1-.6-2 .9-.7 2h-5l-.7-2-2-.9-2.1.6-2.4-4.1L3.8 13v-2L2.3 9.4l2.4-4.1 2.1.6 2-.9ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z",
+  Settings:
+    "M9.5 3h5l.7 2 2 .9 2.1-.6 2.4 4.1-1.5 1.6v2l1.5 1.6-2.4 4.1-2.1-.6-2 .9-.7 2h-5l-.7-2-2-.9-2.1.6-2.4-4.1L3.8 13v-2L2.3 9.4l2.4-4.1 2.1.6 2-.9ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z",
 };
 
 type Destination = keyof typeof glyphs;
@@ -27,7 +28,7 @@ function RailButton(props: {
   selected?: boolean;
   onPress?: () => void;
 }) {
-  const label = () => props.onPress ? props.label : `${props.label} · Not available yet`;
+  const label = () => (props.onPress ? props.label : `${props.label} · Not available yet`);
   return (
     <Button
       accessibilityLabel={label()}
@@ -40,8 +41,11 @@ function RailButton(props: {
       }
       onPress={props.onPress}
     >
-      <Image src={iconSource(props.label, props.selected ?? false)} fadeDuration={0}
-        style={{ width: props.size ?? 19, height: props.size ?? 19 }} />
+      <Image
+        src={iconSource(props.label, props.selected ?? false)}
+        fadeDuration={0}
+        style={{ width: props.size ?? 19, height: props.size ?? 19 }}
+      />
       <Tooltip placement="right">
         <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">{label()}</Text>
       </Tooltip>

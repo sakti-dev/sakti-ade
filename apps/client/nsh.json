@@ -8,7 +8,15 @@
     "defaultSize": { "width": 1120, "height": 760 },
     "restoreBounds": true
   },
-  "entry": "App.tsx",
+  "entry": "src/App.tsx",
+  "resolve": {
+    "alias": {
+      "~/contracts": "../../contracts",
+      "~/fixtures": "../../tests/fixtures",
+      "~/theme.json": "./theme.json",
+      "~": "./src"
+    }
+  },
   "capabilities": {
     "windows": {
       "kinds": ["normal"]

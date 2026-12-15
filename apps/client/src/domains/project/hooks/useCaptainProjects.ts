@@ -1,6 +1,6 @@
 import { cleanup, signal } from "nsh";
-import { chooseProjectFolder } from "../../../project-picker";
-import { listProjects, registerProject, scopeLimit, type Project } from "../../../projects-api";
+import { chooseProjectFolder } from "~/project-picker";
+import { listProjects, registerProject, scopeLimit, type Project } from "~/projects-api";
 
 export function useCaptainProjects() {
   let disposed = false;
@@ -10,13 +10,19 @@ export function useCaptainProjects() {
   const registryStale = signal(false);
   const projectNotice = signal("");
   let projectRequest: AbortController | undefined;
-  const selectedIds = () => selected().map((entry) => entry.project_id).sort();
-  const isAvailable = () => selected().every((entry) =>
-    projects().some((known) => known.project_id === entry.project_id));
+  const selectedIds = () =>
+    selected()
+      .map((entry) => entry.project_id)
+      .sort();
+  const isAvailable = () =>
+    selected().every((entry) => projects().some((known) => known.project_id === entry.project_id));
   function changeScope(project: Project, checked: boolean) {
     const current = selected();
     if (!checked) selected.set(current.filter((entry) => entry.project_id !== project.project_id));
-    else if (current.length < scopeLimit && !current.some((entry) => entry.project_id === project.project_id)) {
+    else if (
+      current.length < scopeLimit &&
+      !current.some((entry) => entry.project_id === project.project_id)
+    ) {
       selected.set([...current, project]);
     }
   }
@@ -54,8 +60,13 @@ export function useCaptainProjects() {
       const choice = await chooseProjectFolder();
       if (projectRequest !== controller || choice.status === "cancelled") return;
       if (choice.status !== "selected") {
-        projectNotice.set(choice.status === "not_local" ? "Choose a local folder to add a Project." :
-          choice.status === "busy" ? "A folder chooser is already open." : "Couldn’t open the folder chooser. Try Add Project again.");
+        projectNotice.set(
+          choice.status === "not_local"
+            ? "Choose a local folder to add a Project."
+            : choice.status === "busy"
+              ? "A folder chooser is already open."
+              : "Couldn’t open the folder chooser. Try Add Project again.",
+        );
         return;
       }
       projectNotice.set("Registering Project…");
@@ -63,12 +74,21 @@ export function useCaptainProjects() {
       if (projectRequest !== controller) return;
       if ("project" in result) {
         const record = result.project;
-        projects.set([...projects().filter((entry) => entry.project_id !== record.project_id), record]);
-        projectNotice.set(result.existing ? `${record.name} is already registered.` : `Added ${record.name}.`);
+        projects.set([
+          ...projects().filter((entry) => entry.project_id !== record.project_id),
+          record,
+        ]);
+        projectNotice.set(
+          result.existing ? `${record.name} is already registered.` : `Added ${record.name}.`,
+        );
       } else {
-        projectNotice.set(result.code === "invalid_checkout" ? "Not a readable Git checkout with a commit. Choose another folder." :
-          result.code === "invalid_request" ? "The Host needs an absolute local folder. Choose another folder." :
-          "Project storage is unavailable. Try Add Project again.");
+        projectNotice.set(
+          result.code === "invalid_checkout"
+            ? "Not a readable Git checkout with a commit. Choose another folder."
+            : result.code === "invalid_request"
+              ? "The Host needs an absolute local folder. Choose another folder."
+              : "Project storage is unavailable. Try Add Project again.",
+        );
       }
     } catch {
       if (projectRequest === controller) {
@@ -91,7 +111,15 @@ export function useCaptainProjects() {
   });
   void refreshProjects();
   return {
-    projects, selected, projectBusy, registryStale, projectNotice, selectedIds, isAvailable,
-    changeScope, addProject, refreshProjects,
+    projects,
+    selected,
+    projectBusy,
+    registryStale,
+    projectNotice,
+    selectedIds,
+    isAvailable,
+    changeScope,
+    addProject,
+    refreshProjects,
   };
 }

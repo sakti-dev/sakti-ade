@@ -14,15 +14,31 @@ export interface Exploration {
 
 export function parseExploration(value: unknown): Exploration {
   const invalid = () => new Error("Invalid Exploration");
-  if (!object(value) || !isUuidV4(value.exploration_id) || !isUuidV4(value.request_id) ||
-      typeof value.findings_text !== "string" ||
-      (value.error_project_id !== null && !isUuidV4(value.error_project_id))) throw invalid();
+  if (
+    !object(value) ||
+    !isUuidV4(value.exploration_id) ||
+    !isUuidV4(value.request_id) ||
+    typeof value.findings_text !== "string" ||
+    (value.error_project_id !== null && !isUuidV4(value.error_project_id))
+  )
+    throw invalid();
   const scope = value.project_scope;
-  if (!Array.isArray(scope) || scope.length < 1 || scope.length > scopeLimit || !scope.every(isScope) ||
-      !scope.every((p, i) => isUuidV4(p.project_id) && (i === 0 || scope[i - 1].project_id < p.project_id))) throw invalid();
+  if (
+    !Array.isArray(scope) ||
+    scope.length < 1 ||
+    scope.length > scopeLimit ||
+    !scope.every(isScope) ||
+    !scope.every(
+      (p, i) => isUuidV4(p.project_id) && (i === 0 || scope[i - 1].project_id < p.project_id),
+    )
+  )
+    throw invalid();
   return {
-    exploration_id: value.exploration_id, request_id: value.request_id, findings_text: value.findings_text,
-    project_scope: scope, ...parseLifecycle(value, value.findings_text, scope),
+    exploration_id: value.exploration_id,
+    request_id: value.request_id,
+    findings_text: value.findings_text,
+    project_scope: scope,
+    ...parseLifecycle(value, value.findings_text, scope),
   };
 }
 
@@ -30,8 +46,10 @@ type Lookup = Exploration | null; // null is only a validated exploration_not_fo
 
 export function decodeLookup(id: string, status: number, body: unknown): Lookup {
   if (status === 404 && object(body) && body.code === "exploration_not_found") return null;
-  if (status === 400 && object(body) && body.code === "invalid_request") throw new Error("Invalid Exploration request");
-  if (status === 503 && object(body) && body.code === "store_unavailable") throw new Error("Exploration store unavailable");
+  if (status === 400 && object(body) && body.code === "invalid_request")
+    throw new Error("Invalid Exploration request");
+  if (status === 503 && object(body) && body.code === "store_unavailable")
+    throw new Error("Exploration store unavailable");
   if (status !== 200) throw new Error("Unexpected Exploration response");
   const record = parseExploration(body);
   if (record.exploration_id !== id) throw new Error("Unexpected Exploration");
@@ -41,7 +59,9 @@ export function decodeLookup(id: string, status: number, body: unknown): Lookup 
 export async function loadExploration(id: string, signal: AbortSignal): Promise<Lookup> {
   if (!isUuidV4(id)) throw new Error("Invalid Exploration ID");
   const response = await fetch(hostOrigin + "/v1/explorations/" + id, {
-    method: "GET", cache: "no-store", redirect: "error",
+    method: "GET",
+    cache: "no-store",
+    redirect: "error",
     signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
   });
   return decodeLookup(id, response.status, await response.json());
@@ -60,8 +80,12 @@ const after: Later = (read, delay) => {
 
 // One reader per open detail. It has no reference to the Plan submit path.
 // The injected read/clock also let tests drive a late response after disposal.
-export function explorationReader(id: string, publish: (state: DetailState) => void,
-  lookup = loadExploration, later: Later = after) {
+export function explorationReader(
+  id: string,
+  publish: (state: DetailState) => void,
+  lookup = loadExploration,
+  later: Later = after,
+) {
   const controller = new AbortController();
   let active = false;
   let cancelTimer: (() => void) | undefined;
@@ -87,9 +111,12 @@ export function explorationReader(id: string, publish: (state: DetailState) => v
     }
   }
 
-  return { refresh, dispose() {
-    controller.abort();
-    cancelTimer?.();
-    cancelTimer = undefined;
-  } };
+  return {
+    refresh,
+    dispose() {
+      controller.abort();
+      cancelTimer?.();
+      cancelTimer = undefined;
+    },
+  };
 }

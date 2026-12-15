@@ -9,11 +9,19 @@ type Choice =
 export async function chooseProjectFolder(): Promise<Choice> {
   try {
     const choice = await FolderPicker.choose();
-    if (choice.status === "selected" && typeof choice.path === "string" &&
-        choice.path.startsWith("/") && !choice.path.includes("\0")) {
+    if (
+      choice.status === "selected" &&
+      typeof choice.path === "string" &&
+      choice.path.startsWith("/") &&
+      !choice.path.includes("\0")
+    ) {
       return { status: "selected", path: choice.path };
     }
-    if (choice.status === "cancelled" || choice.status === "not_local" || choice.status === "busy") {
+    if (
+      choice.status === "cancelled" ||
+      choice.status === "not_local" ||
+      choice.status === "busy"
+    ) {
       return { status: choice.status };
     }
   } catch {

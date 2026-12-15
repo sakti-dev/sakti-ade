@@ -265,19 +265,19 @@ Do not claim streamed partial text survives Host crashes before it was committed
 - Exploration: `src/explorations-api.ts` and `src/ExplorationCard.tsx`.
   `ExplorationCard(props: { explorationId: string }): JSX.Element`.
   Own Plan API parsing plus transcript placement.
-- Agents: `src/agents/AgentPicker.tsx` exports
+- Agents: `src/domains/agents/AgentPicker.tsx` exports
   `AgentPicker(props: { value: AgentSelection | null; onChange(value: AgentSelection | null): void }): JSX.Element`.
-  Also `AgentsSettings(): JSX.Element`. Export types from `src/agents/api.ts`
+  Also `AgentsSettings(): JSX.Element`. Export types from `src/domains/agents/api.ts`
   matching frozen Rust JSON exactly. No required profile creation, default/null
   choice remains possible; availability is explicit.
-- Missions: `src/missions/MissionProposalList.tsx` exports
+- Missions: `src/domains/mission/proposals/MissionProposalList.tsx` exports
   `MissionProposalList(props: { originRequestId: string; onOpenMission(id: string): void }): JSX.Element`.
-  `src/missions/MissionScreen.tsx` exports
+  `src/domains/mission/MissionScreen.tsx` exports
   `MissionScreen(props: { missionId: string; onBack(): void }): JSX.Element`.
   Mission worker uses a local injected picker renderer with the AgentPicker props;
   no import of absent Agents task files. Export
   `setAgentPicker(renderer: (props: { value: AgentSelection | null; onChange(value: AgentSelection | null): void }) => JSX.Element): void`
-  from `src/missions/agent-picker.tsx`; tests inject a fixture-based picker.
+  from `src/domains/mission/proposals/agent-picker.tsx`; tests inject a fixture-based picker.
   The integrator installs the real renderer once during bootstrap.
 
 Client shared TS interface source for configuration/selection is the read-only
@@ -288,10 +288,10 @@ incompatible shapes. NSH imports compile this plain TS file normally.
 
 | Task | Writable implementation paths |
 | --- | --- |
-| Exploration | apps/host/src/plan/**; apps/client/src/plan-api.ts; apps/client/src/PlanScreen.tsx; apps/client/src/ExplorationCard.tsx; apps/client/src/explorations-api.ts; apps/client/Exploration.test.tsx; apps/client/App.test.tsx; scripts/smoke-plan.sh |
-| Agents | apps/host/src/agents/**; apps/host/tests/agents_service.rs; apps/client/src/agents/**; apps/client/Agents.test.tsx |
-| Missions | apps/host/src/missions/**; apps/host/tests/missions_service.rs; apps/client/src/missions/**; apps/client/Missions.test.tsx |
-| Integrator | apps/host/src/main.rs and http.rs; apps/client/App.tsx and nsh.json; DESIGN.md; root manifests/locks; shared docs/contracts/fixtures |
+| Exploration | apps/host/src/plan/**; apps/client/src/plan-api.ts; apps/client/src/PlanScreen.tsx; apps/client/src/ExplorationCard.tsx; apps/client/src/explorations-api.ts; apps/client/src/domains/captain/__tests__/Exploration.test.tsx; apps/client/src/__tests__/App.test.tsx; scripts/smoke-plan.sh |
+| Agents | apps/host/src/agents/**; apps/host/tests/agents_service.rs; apps/client/src/domains/agents/**; apps/client/src/domains/agents/__tests__/Agents.test.tsx |
+| Missions | apps/host/src/missions/**; apps/host/tests/missions_service.rs; apps/client/src/domains/mission/**; apps/client/src/domains/mission/__tests__/Missions.test.tsx |
+| Integrator | apps/host/src/main.rs and http.rs; apps/client/src/App.tsx and nsh.json; DESIGN.md; root manifests/locks; shared docs/contracts/fixtures |
 
 Exploration alone migrates legacy schema to user_version 2 per its existing plan.
 Agents writes namespaced schema SQL in `apps/host/src/agents/schema.sql`, Missions

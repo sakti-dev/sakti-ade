@@ -1,5 +1,5 @@
 import { colorScheme, Image, Text, View, windowSize, type JSX } from "nsh";
-import theme from "../../../theme.json";
+import theme from "~/theme.json";
 
 function markSource() {
   const colors = theme.cssVars[colorScheme()];
@@ -9,13 +9,21 @@ function markSource() {
 
 export function WorkspaceHeader(props: { children?: JSX.Element }) {
   return (
-    <View testID="workspace-header" class="shrink-0 flex-row items-center justify-between bg-sidebar pr-3"
-      style={{ height: windowSize().height <= 830 ? 45 : 49 }}>
+    <View
+      testID="workspace-header"
+      class="shrink-0 flex-row items-center justify-between bg-sidebar pr-3"
+      style={{ height: windowSize().height <= 830 ? 45 : 49 }}
+    >
       <View class="flex-row items-center">
         <View class="w-14 shrink-0 items-center">
           <Image src={markSource()} fadeDuration={0} class="size-5" />
         </View>
-        <Text class="text-foreground" style={{ fontSize: 15, fontWeight: 660, letterSpacing: -0.45 }}>Sakti</Text>
+        <Text
+          class="text-foreground"
+          style={{ fontSize: 15, fontWeight: 660, letterSpacing: -0.45 }}
+        >
+          Sakti
+        </Text>
       </View>
       {props.children}
     </View>

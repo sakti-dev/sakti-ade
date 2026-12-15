@@ -24,7 +24,10 @@ export function WorkspaceStatusBar(props: { connection: ConversationLink | "prev
               <View class="shrink-0 flex-row items-center gap-1">
                 <Text class="text-[10.5px] font-medium text-foreground">{provider().name}</Text>
                 <View class="h-[7px] w-[21px] justify-center overflow-hidden rounded-full border border-input">
-                  <View class="h-full rounded-full bg-primary" style={{ width: 19 * provider().fiveHour / 100 }} />
+                  <View
+                    class="h-full rounded-full bg-primary"
+                    style={{ width: (19 * provider().fiveHour) / 100 }}
+                  />
                 </View>
                 <Text class="text-[10.5px] text-muted-foreground">
                   {`${provider().fiveHour}% 5h · ${provider().weekly}% wk`}
@@ -35,7 +38,12 @@ export function WorkspaceStatusBar(props: { connection: ConversationLink | "prev
         </View>
       </Scroll>
       <View class="shrink-0 flex-row items-center gap-[5px]">
-        <View class={"size-[5px] shrink-0 rounded-full " + (props.connection === "online" ? "bg-connected" : "bg-muted-foreground")} />
+        <View
+          class={
+            "size-[5px] shrink-0 rounded-full " +
+            (props.connection === "online" ? "bg-connected" : "bg-muted-foreground")
+          }
+        />
         <Text class="text-[10.5px] text-muted-foreground" accessibilityLiveRegion="polite">
           {labels[props.connection]}
         </Text>

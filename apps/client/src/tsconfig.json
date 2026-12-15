@@ -1,0 +1,15 @@
+{
+  "extends": "../.nsh/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "~/*": ["./*"],
+      "~/contracts/*": ["../../../contracts/*"],
+      "~/fixtures/*": ["../../../tests/fixtures/*"],
+      "~/theme.json": ["../theme.json"],
+      "nsh": ["../.nsh/types/nsh/index.d.ts"],
+      "nsh/*": ["../.nsh/types/nsh/*.d.ts"],
+      "*": ["../.nsh/types/*.d.ts"]
+    }
+  },
+  "include": ["**/*.ts", "**/*.tsx"]
+}

@@ -1,14 +1,19 @@
 import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
 
 import { explorationReader, type DetailState, type Exploration } from "./explorations-api";
-import { ActionButton } from "./ui/plan-controls";
+import { ActionButton } from "./shared/ui/plan-controls";
 
 const statusLabel = {
-  running: "Exploring", completed: "Completed", failed: "Failed", interrupted: "Interrupted",
+  running: "Exploring",
+  completed: "Completed",
+  failed: "Failed",
+  interrupted: "Interrupted",
 } as const;
 const failureLabel = {
-  harness_unavailable: "Vibe is unavailable.", harness_auth_required: "Vibe needs authentication.",
-  harness_failed: "Vibe couldn’t finish.", harness_timeout: "Vibe timed out.",
+  harness_unavailable: "Vibe is unavailable.",
+  harness_auth_required: "Vibe needs authentication.",
+  harness_failed: "Vibe couldn’t finish.",
+  harness_timeout: "Vibe timed out.",
   reply_too_large: "The reply exceeded the size limit.",
   host_interrupted: "The Host stopped before the exploration finished.",
 };
@@ -31,7 +36,9 @@ export function ExplorationCard(props: { explorationId: string }): JSX.Element {
     const id = props.explorationId;
     detail.set({ phase: "loading", record: null });
     const reader = explorationReader(id, (state) => detail.set(state));
-    checkAgain = () => { void reader.refresh(); };
+    checkAgain = () => {
+      void reader.refresh();
+    };
     cleanup(reader.dispose);
     void reader.refresh();
   });
@@ -47,7 +54,9 @@ export function ExplorationCard(props: { explorationId: string }): JSX.Element {
       <If when={detail().record}>
         {(current) => (
           <View class="gap-1">
-            <Text class="text-sm font-semibold text-foreground">{statusLabel[current().status]}</Text>
+            <Text class="text-sm font-semibold text-foreground">
+              {statusLabel[current().status]}
+            </Text>
             <Each of={current().project_scope} key={(project) => project.project_id}>
               {(project) => (
                 <Text class="text-xs text-muted-foreground">

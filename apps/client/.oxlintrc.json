@@ -1,0 +1,6 @@
+{
+  "plugins": ["typescript", "oxc"],
+  "categories": { "correctness": "warn" },
+  "rules": { "eslint/no-undef": "off" },
+  "ignorePatterns": ["**/.nsh/**", "**/target/**"]
+}

@@ -1,6 +1,6 @@
 import { createMotion, Text, View } from "nsh";
-import { AgentsSettings } from "../agents/AgentPicker";
-import { ActionButton } from "../ui/plan-controls";
+import { AgentsSettings } from "../domains/agents/AgentPicker";
+import { ActionButton } from "../shared/ui/plan-controls";
 
 export function SettingsPage(props: { onBack: () => void }) {
   const entrance = createMotion({ enter: "fadeIn", duration: 150 });

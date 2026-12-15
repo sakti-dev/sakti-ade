@@ -53,9 +53,10 @@ Organize the Client around product domains, following `apps/desktop/src/domains/
 
 ```text
 apps/client/
-├── App.tsx                     # App entry, theme, Host connection and page selection
 ├── nsh.json                    # Native extensions and Host capability allowlist
 └── src/
+    ├── App.tsx                 # App entry, Host connection and page selection
+    ├── __tests__/              # Cross-domain Client tests
     ├── pages/
     │   ├── WorkspacePage.tsx   # Composes the workspace shell and its active panels
     │   └── SettingsPage.tsx    # Composes settings navigation and its active section
@@ -63,7 +64,12 @@ apps/client/
     │   ├── workspace/          # Header, rail, tabs, status bar, layout and navigation
     │   ├── captain/            # Global Plan turns, explicit Project scope and proposals
     │   ├── chat/               # Transcript, composer, activity and common chat behavior
-    │   ├── mission/            # Inbox, board, Specify, Build, Work Slices and review
+    │   ├── mission/            # Mission screen and shared client contracts
+    │   │   ├── inbox/          # Board loading, search, groups and hover preview
+    │   │   ├── proposals/      # Proposal cards, revision and approval controls
+    │   │   ├── specify/        # Specification conversation, editor and approval
+    │   │   ├── build/          # Build preview, worktree preparation and retry
+    │   │   └── testing/        # Mission navigation and proposal fixture
     │   ├── project/            # Registry, add/clone and native folder picker
     │   ├── repository/         # Files, Git, source and diff views for a worktree
     │   ├── context/            # Observable prompt snapshots, history and tool details
@@ -79,6 +85,8 @@ apps/client/
 ```
 
 Within each domain, use `components/`, `hooks/`, `stores/` and `__tests__/` where they pull their weight. Keep a small domain flat. Keep wire types and API calls with the feature that uses them, and use named subfeatures for larger workflows such as `mission/specify/` and `mission/build/`. Tests belong near the behavior they exercise, with app-level NSH tests covering cross-domain flows.
+
+The Mission domain root holds `MissionScreen.tsx` and the API, wire types, and review UI shared by several Mission workflows. Keep dedicated code beside its workflow, including the board transport in `inbox/` and the Specify and Build transports in their own folders. The workspace and Captain import the Mission UI they compose.
 
 Use `pages/` for top-level destinations. A page composes domain entry points and connects navigation callbacks. The workspace domain owns Inbox, Files, Git, Context and Scripts navigation. Settings owns its section navigation. Onboarding opens as a dialog over Workspace. Keep the workspace mounted or retain its state at the app level so opening Settings and returning preserves the active conversation, draft, tabs and scroll position.
 

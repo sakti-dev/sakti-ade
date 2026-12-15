@@ -1,5 +1,12 @@
 import { cleanup, signal } from "nsh";
-import { loadPlan, sameIds, sameTurn, submitTurn, type PlanTurn, type Submission } from "../../../plan-api";
+import {
+  loadPlan,
+  sameIds,
+  sameTurn,
+  submitTurn,
+  type PlanTurn,
+  type Submission,
+} from "~/plan-api";
 
 const pollMs = 500;
 const maxBackoffMs = 8_000;
@@ -25,8 +32,8 @@ export function useCaptainConversation(scope: CaptainScope) {
   let disposed = false;
 
   const running = () => turns().some((turn) => turn.status === "running");
-  const canSend = () => link() === "online" && !running() && !sending() && !!draft().trim() &&
-    scope.isAvailable();
+  const canSend = () =>
+    link() === "online" && !running() && !sending() && !!draft().trim() && scope.isAvailable();
 
   function clearTimer() {
     if (timer !== undefined) clearTimeout(timer);
@@ -40,7 +47,8 @@ export function useCaptainConversation(scope: CaptainScope) {
 
   function acknowledge(input: Submission) {
     uncertain = undefined;
-    if (draft() === input.text && sameIds(scope.selectedIds(), input.project_ids ?? [])) draft.set("");
+    if (draft() === input.text && sameIds(scope.selectedIds(), input.project_ids ?? []))
+      draft.set("");
     notice.set("");
   }
 
@@ -81,7 +89,8 @@ export function useCaptainConversation(scope: CaptainScope) {
     if (disposed || active || !canSend()) return;
     const text = draft();
     const ids = scope.selectedIds();
-    const retry = uncertain?.text === text && sameIds(uncertain.project_ids ?? [], ids) ? uncertain : undefined;
+    const retry =
+      uncertain?.text === text && sameIds(uncertain.project_ids ?? [], ids) ? uncertain : undefined;
     const controller = new AbortController();
     active = controller;
     sending.set(true);
@@ -99,14 +108,21 @@ export function useCaptainConversation(scope: CaptainScope) {
         // An edit during reconciliation is a different submission.
         if (draft() !== text || !sameIds(ids, scope.selectedIds())) return;
       }
-      const input = retry ?? { request_id: crypto.randomUUID(), text, ...(ids.length ? { project_ids: ids } : {}) };
+      const input = retry ?? {
+        request_id: crypto.randomUUID(),
+        text,
+        ...(ids.length ? { project_ids: ids } : {}),
+      };
       uncertain = input;
       const result = await submitTurn(input, controller.signal);
       if (active !== controller) return;
       if ("turn" in result) {
         const index = turns().findIndex((turn) => turn.request_id === result.turn.request_id);
-        turns.set(index === -1 ? [...turns(), result.turn] :
-          turns().map((turn, i) => i === index ? result.turn : turn));
+        turns.set(
+          index === -1
+            ? [...turns(), result.turn]
+            : turns().map((turn, i) => (i === index ? result.turn : turn)),
+        );
         acknowledge(input);
         if (running()) schedule(pollMs);
       } else {
@@ -117,7 +133,9 @@ export function useCaptainConversation(scope: CaptainScope) {
             break;
           case "request_id_conflict":
             uncertain = undefined;
-            notice.set("That message ID was already used. Check the transcript before sending again.");
+            notice.set(
+              "That message ID was already used. Check the transcript before sending again.",
+            );
             refreshAfter = true;
             break;
           case "request_too_large":
@@ -130,7 +148,9 @@ export function useCaptainConversation(scope: CaptainScope) {
             break;
           case "unknown_project":
             uncertain = undefined;
-            notice.set("A selected Project is no longer registered. Update your selection before sending.");
+            notice.set(
+              "A selected Project is no longer registered. Update your selection before sending.",
+            );
             void scope.refresh();
             break;
           case "store_unavailable":
