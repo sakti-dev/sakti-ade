@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     time::Duration,
@@ -20,13 +20,14 @@ use tokio::{
     net::{UnixListener, UnixStream},
     process::Command,
     sync::Mutex,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use uuid::Uuid;
 
 const SOCKET: &str = "SAKTI_LIFECYCLE_SOCKET";
 const CLI: &str = "sakti-lifecycle";
+const RELAY: &str = "sakti-mcp-stdio";
 const MAX: usize = 96 * 1024;
 
 struct Directory(PathBuf);
@@ -38,6 +39,8 @@ impl Drop for Directory {
 
 struct Endpoint {
     group: AtomicI32,
+    scoped: bool,
+    cgroup: OnceLock<String>,
     armed: AtomicBool,
     ready: AtomicBool,
     access: Mutex<Option<Session>>,
@@ -60,11 +63,9 @@ impl Bridge {
     // Caller already checked managed Pi integrity or an exact Full Access
     // Worker run. No shell fallback is installed for a read-only invocation.
     pub(in super::super) fn prepare(command: &mut Command, grant: &Arc<Grant>) -> io::Result<Self> {
-        let path = Path::new("/tmp").join(format!(".sakti-{}", Uuid::new_v4()));
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let dir = Directory(path);
+        let bridge = Self::listen(grant, false)?;
+        let dir = &bridge._dir;
         let socket = dir.0.join("mcp");
-        let listener = UnixListener::bind(&socket)?;
         if matches!(grant.role, Role::Worker { .. }) {
             let cli = dir.0.join(CLI);
             symlink(std::env::current_exe()?, &cli)?;
@@ -79,7 +80,6 @@ impl Bridge {
             out.write_all(include_bytes!("pi-lifecycle.mjs"))?;
             out.sync_all()?;
             if grant.is_snapshot() {
-                // Fixed Host descriptor, not an MCP discovery capability.
                 let tools = schema::catalog(&grant.role);
                 if tools.len() != 1 || tools[0]["name"] != READ_REVIEW {
                     return Err(io::ErrorKind::PermissionDenied.into());
@@ -89,18 +89,74 @@ impl Bridge {
             command.env("SAKTI_PI_LIFECYCLE_EXTENSION", file);
         }
         command.env(SOCKET, socket);
+        Ok(bridge)
+    }
+
+    pub(in super::super) fn stdio(grant: &Arc<Grant>) -> io::Result<Self> {
+        let bridge = Self::listen(grant, true)?;
+        symlink(std::env::current_exe()?, bridge._dir.0.join(RELAY))?;
+        Ok(bridge)
+    }
+
+    pub(crate) fn descriptor(&self) -> serde_json::Value {
+        // The Host grant authorizes each operation. Codex's default MCP
+        // prompt would otherwise block the call in a read-only turn.
+        json!({"sakti":{
+            "command":self._dir.0.join(RELAY),
+            "enabled":true,
+            "required":true,
+            "default_tools_approval_mode":"approve"
+        }})
+    }
+
+    pub(crate) fn bind_scope(&self, pid: u32, scope: &str) -> io::Result<()> {
+        if !self.endpoint.scoped
+            || i32::try_from(pid).ok().and_then(cgroup).as_deref() != Some(scope)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.endpoint
+            .cgroup
+            .set(scope.to_owned())
+            .map_err(|_| io::ErrorKind::AlreadyExists.into())
+    }
+
+    async fn serve(listener: UnixListener, server: Arc<Endpoint>) {
+        if server.scoped {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    result = listener.accept(), if connections.len() < 4 => {
+                        let Ok((stream, _)) = result else { break };
+                        let server = server.clone();
+                        connections.spawn(async move {
+                            let _ = timeout(Duration::from_secs(360), server.connection(stream)).await;
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+            return;
+        }
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = timeout(Duration::from_secs(30), server.connection(stream)).await;
+        }
+    }
+
+    fn listen(grant: &Arc<Grant>, scoped: bool) -> io::Result<Self> {
+        let path = Path::new("/tmp").join(format!(".sakti-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let dir = Directory(path);
+        let listener = UnixListener::bind(dir.0.join("mcp"))?;
         let endpoint = Arc::new(Endpoint {
             group: AtomicI32::new(-1),
+            scoped,
+            cgroup: OnceLock::new(),
             armed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             access: Mutex::new(Some(Session::new(grant, "mcp"))),
         });
-        let server = endpoint.clone();
-        let serving = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let _ = timeout(Duration::from_secs(30), server.connection(stream)).await;
-            }
-        });
+        let serving = tokio::spawn(Self::serve(listener, endpoint.clone()));
         Ok(Self {
             _dir: dir,
             endpoint,
@@ -124,8 +180,12 @@ impl Bridge {
         self.endpoint.armed.store(true, Ordering::Release);
     }
 
-    pub(crate) async fn finish(&self) -> Option<String> {
+    pub(crate) fn disarm(&self) {
         self.endpoint.armed.store(false, Ordering::Release);
+    }
+
+    pub(crate) async fn finish(&self) -> Option<String> {
+        self.disarm();
         if self.ready()
             && let Some(session) = self.endpoint.access.lock().await.take()
         {
@@ -135,24 +195,38 @@ impl Bridge {
     }
 }
 
+fn cgroup(pid: i32) -> Option<String> {
+    if pid <= 1 {
+        return None;
+    }
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = text.strip_prefix("0::")?.strip_suffix('\n')?;
+    (path.ends_with(".scope") && !path.contains('\n')).then(|| path.to_owned())
+}
+
 impl Endpoint {
-    fn owns(&self, client: &UnixStream) -> bool {
-        let Some(pid) = client.peer_cred().ok().and_then(|c| c.pid()) else {
-            return false;
-        };
+    fn owns(&self, pid: i32) -> bool {
+        if self.scoped {
+            return self
+                .cgroup
+                .get()
+                .is_some_and(|path| cgroup(pid).as_ref() == Some(path));
+        }
         let group = self.group.load(Ordering::Acquire);
         // SAFETY: gets the supervised process group without signalling a peer.
         pid > 1 && group > 1 && unsafe { libc::getpgid(pid) } == group
     }
 
     async fn connection(&self, mut stream: UnixStream) -> Option<()> {
-        if !self.owns(&stream) {
+        let pid = stream.peer_cred().ok()?.pid()?;
+        if !self.owns(pid) {
             return None;
         }
         let (input, mut output) = stream.split();
         let mut reader = BufReader::new(input);
         let mut initialized = false;
         let mut confirmed = false;
+        let mut modern = false;
         for _ in 0..36 {
             let mut line = Vec::new();
             let n = (&mut reader)
@@ -164,10 +238,26 @@ impl Endpoint {
                 return None;
             }
             let msg = strict::parse(&line)?;
+            if self.scoped && !self.owns(pid) {
+                return None;
+            }
             if msg["jsonrpc"] != "2.0" {
                 return None;
             }
             let method = msg["method"].as_str()?;
+            if self.scoped {
+                tracing::debug!(
+                    event = "sakti_mcp_frame",
+                    kind = match method {
+                        "initialize" => "initialize",
+                        "notifications/initialized" => "initialized",
+                        "tools/list" => "list",
+                        "tools/call" => "call",
+                        "server/discover" => "discover",
+                        _ => "other",
+                    }
+                );
+            }
             if method == "notifications/initialized" && initialized && msg.get("id").is_none() {
                 confirmed = true;
                 continue;
@@ -177,6 +267,27 @@ impl Endpoint {
                 return None;
             }
             let params = &msg["params"];
+            if self.scoped && method == "server/discover" && !initialized {
+                const VERSION: &str = "2026-07-28";
+                if params["_meta"]["io.modelcontextprotocol/protocolVersion"] != VERSION {
+                    tracing::debug!(event = "sakti_mcp_discovery_version_unsupported");
+                    return None;
+                }
+                modern = true;
+                initialized = true;
+                confirmed = true;
+                let reply = json!({"jsonrpc":"2.0","id":id,"result":{
+                    "resultType":"complete","supportedVersions":[VERSION],"capabilities":{"tools":{}},
+                    "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"sakti","version":"1.0.0"}},
+                    "ttlMs":0,"cacheScope":"private"
+                }});
+                output
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .ok()?;
+                tracing::debug!(event = "sakti_mcp_discovery_answered");
+                continue;
+            }
             let reference_proposal = method == "tools/call"
                 && (params["name"] == super::REFERENCES
                     || (params["name"] == "tool_call"
@@ -188,7 +299,7 @@ impl Endpoint {
                     armed = self.armed.load(Ordering::Acquire),
                 );
             }
-            let result = match method {
+            let mut result = match method {
                 "initialize" if !initialized => {
                     initialized = true;
                     Some(
@@ -197,20 +308,41 @@ impl Endpoint {
                     )
                 }
                 "ping" if initialized => Some(json!({})),
-                "tools/list" if confirmed && (params.is_null() || exact(params, &[])) => {
+                "tools/list"
+                    if confirmed
+                        && (params.is_null()
+                            || exact(params, &[])
+                            || self.scoped
+                                && params.as_object().is_some_and(|fields| {
+                                    fields.iter().all(|(key, value)| {
+                                        matches!(key.as_str(), "_meta")
+                                            || key == "cursor" && value.is_null()
+                                    })
+                                })) =>
+                {
                     let mut access = self.access.lock().await;
                     let session = access.as_mut()?;
-                    if session.grant.is_snapshot() {
-                        return None;
-                    }
-                    if matches!(session.grant.role, Role::Worker { .. })
-                        && !self.armed.load(Ordering::Acquire)
-                    {
-                        return None;
-                    }
-                    let result = session.invoke(None).await?;
-                    Some(json!({"tools":result["tools"],"_meta":{
+                    if self.scoped {
+                        // Stock MCP clients discover before the first prompt.
+                        // Worker authority becomes active at the dispatch fence.
+                        if session.grant.revoked.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        self.ready.store(true, Ordering::Release);
+                        Some(json!({"tools":session.discovery()["tools"]}))
+                    } else {
+                        if session.grant.is_snapshot() {
+                            return None;
+                        }
+                        if matches!(session.grant.role, Role::Worker { .. })
+                            && !self.armed.load(Ordering::Acquire)
+                        {
+                            return None;
+                        }
+                        let result = session.invoke(None).await?;
+                        Some(json!({"tools":result["tools"],"_meta":{
                         "projects":result["projects"],"exploration_id":result["exploration_id"]}}))
+                    }
                 }
                 // The pinned Pi bridge confirms *direct* activation only after
                 // checking the exact active names. Listing alone is not proof.
@@ -242,7 +374,20 @@ impl Endpoint {
                 "tools/call" if confirmed && self.armed.load(Ordering::Acquire) => {
                     let mut access = self.access.lock().await;
                     let session = access.as_mut()?;
-                    if !exact(params, &["name", "arguments"]) {
+                    let empty = json!({});
+                    let args = params.get("arguments").unwrap_or(&empty);
+                    let valid = if self.scoped {
+                        params.as_object().is_some_and(|fields| {
+                            fields
+                                .keys()
+                                .all(|key| matches!(key.as_str(), "name" | "arguments" | "_meta"))
+                                && params["name"].is_string()
+                                && args.is_object()
+                        })
+                    } else {
+                        exact(params, &["name", "arguments"])
+                    };
+                    if !valid {
                         if params["name"] == READ_REVIEW {
                             session.grant.reject_snapshot_read();
                         }
@@ -255,7 +400,7 @@ impl Endpoint {
                     }
                     self.ready.store(true, Ordering::Release);
                     session
-                        .invoke(Some((params["name"].as_str()?, &params["arguments"])))
+                        .invoke(Some((params["name"].as_str()?, args)))
                         .await
                         .map(|body| {
                             json!({"content":[{"type":"text","text":body.to_string()}],
@@ -264,6 +409,14 @@ impl Endpoint {
                 }
                 _ => None,
             };
+            if modern
+                && method == "tools/list"
+                && let Some(value) = result.as_mut()
+            {
+                value["resultType"] = json!("complete");
+                value["ttlMs"] = json!(0);
+                value["cacheScope"] = json!("private");
+            }
             let reply = match result {
                 Some(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
                 None => {
@@ -290,6 +443,13 @@ impl Endpoint {
 // executable. No HTTP startup, configuration, cwd or SQLite access.
 pub(crate) async fn entry() -> Option<ExitCode> {
     let exe = std::env::args_os().next()?;
+    if Path::new(&exe).file_name()? == RELAY {
+        return Some(if relay(Path::new(&exe)).is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     if Path::new(&exe).file_name()? != CLI {
         return None;
     }
@@ -304,6 +464,25 @@ pub(crate) async fn entry() -> Option<ExitCode> {
     })
 }
 
+fn relay(exe: &Path) -> io::Result<()> {
+    let socket = exe.parent().ok_or(io::ErrorKind::InvalidInput)?.join("mcp");
+    let mut read = std::os::unix::net::UnixStream::connect(socket)?;
+    let mut write = read.try_clone()?;
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut write);
+        let _ = write.shutdown(std::net::Shutdown::Write);
+    });
+    let mut output = io::stdout().lock();
+    let mut bytes = [0; 8192];
+    loop {
+        let count = read.read(&mut bytes)?;
+        if count == 0 {
+            return Ok(());
+        }
+        output.write_all(&bytes[..count])?;
+        output.flush()?;
+    }
+}
 async fn client() -> Option<()> {
     if std::env::args_os().len() != 1 {
         return None;

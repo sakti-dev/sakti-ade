@@ -67,8 +67,8 @@ impl Harnesses {
                         r,
                         &path,
                         None,
-                        h.0.stop.subscribe(),
-                        h.0.stop.subscribe(),
+                        (h.0.stop.subscribe(), h.0.stop.subscribe()),
+                        None,
                     )
                     .await
                 } else {

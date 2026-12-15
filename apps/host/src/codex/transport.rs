@@ -1,0 +1,225 @@
+//! One reader, one writer, one in-flight client request. Do not match a
+//! reply by ID until the method-vs-reply envelope has been disambiguated.
+use super::{Client, E, token};
+use crate::worker_execution::native_resume::evidence::Unique;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    time::timeout,
+};
+
+const MAX_FRAME: usize = 4 * 1024 * 1024;
+pub(crate) struct Wire<'a> {
+    pub(crate) input: &'a mut (dyn AsyncWrite + Unpin + Send),
+    pub(crate) output: &'a mut (dyn AsyncBufRead + Unpin + Send),
+}
+
+pub(super) enum Frame {
+    Reply(Value),
+    Request(Value),
+    Notice(Value),
+}
+
+fn valid_id(id: &Value) -> bool {
+    id.is_i64() || token(id).is_ok()
+}
+
+fn classify(frame: Value) -> Result<Frame, E> {
+    if !frame.is_object() || frame.get("jsonrpc").is_some_and(|v| v != "2.0") {
+        return Err(E::Protocol);
+    }
+    let result = frame.get("result").is_some();
+    let error = frame.get("error").is_some();
+    match (frame.get("method"), frame.get("id")) {
+        (Some(method), id) if !result && !error => {
+            token(method)?;
+            match id {
+                Some(id) if valid_id(id) => Ok(Frame::Request(frame)),
+                Some(_) => Err(E::Protocol),
+                None => Ok(Frame::Notice(frame)),
+            }
+        }
+        (None, Some(id)) if valid_id(id) && result != error && frame.get("params").is_none() => {
+            Ok(Frame::Reply(frame))
+        }
+        _ => Err(E::Protocol),
+    }
+}
+
+impl Wire<'_> {
+    pub(crate) async fn send(&mut self, frame: &Value) -> Result<(), E> {
+        let mut data = serde_json::to_vec(frame).map_err(|_| E::Protocol)?;
+        if data.len() > MAX_FRAME {
+            return Err(E::Protocol);
+        }
+        data.push(b'\n');
+        timeout(Duration::from_secs(5), async {
+            self.input.write_all(&data).await?;
+            self.input.flush().await
+        })
+        .await
+        .map_err(|_| E::Timeout)?
+        .map_err(|_| E::Protocol)
+    }
+
+    // Bound resident memory, not the number of inexpensive progress events.
+    // Only an orderly post-terminal drain may accept EOF. Truncation and
+    // oversized lines are fatal; never skip a possible lifecycle event.
+    async fn frame(&mut self) -> Result<Option<Frame>, E> {
+        let mut bytes = Vec::new();
+        for _ in 0..=64 {
+            bytes.clear();
+            let n = (&mut *self.output)
+                .take((MAX_FRAME + 2) as u64)
+                .read_until(b'\n', &mut bytes)
+                .await
+                .map_err(|_| E::Protocol)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if bytes.pop() != Some(b'\n') || bytes.len() > MAX_FRAME {
+                return Err(E::Protocol);
+            }
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Unique(frame) = serde_json::from_slice(&bytes).map_err(|_| E::Protocol)?;
+            return classify(frame).map(Some);
+        }
+        Err(E::Protocol)
+    }
+
+    // The disposition is derived only from the method. Never examine,
+    // execute or echo the proposed action, paths, credentials or command.
+    async fn deny(&mut self, request: &Value) -> Result<(), E> {
+        let id = &request["id"];
+        let method = token(&request["method"])?;
+        let result = match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                json!({"decision":"decline"})
+            }
+            "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
+            "item/tool/call" => json!({"contentItems":[],"success":false}),
+            "mcpServer/elicitation/request" => {
+                json!({"action":"decline","content":null,"_meta":null})
+            }
+            "execCommandApproval" | "applyPatchApproval" => json!({"decision":"abort"}),
+            _ => {
+                return self
+                    .send(&json!({
+                        "id": id, "error":{"code":-32601,"message":"Unsupported request"}
+                    }))
+                    .await;
+            }
+        };
+        self.send(&json!({"id":id,"result":result})).await
+    }
+}
+
+impl Client {
+    pub(super) async fn next(&mut self, io: &mut Wire<'_>) -> Result<Frame, E> {
+        let frame = timeout(Duration::from_secs(50), io.frame())
+            .await
+            .map_err(|_| E::Timeout)??
+            .ok_or(E::Protocol)?;
+        if let Frame::Request(ref request) = frame {
+            io.deny(request).await?;
+            return Err(
+                if request["method"] == "account/chatgptAuthTokens/refresh" {
+                    E::AuthRequired
+                } else {
+                    E::PolicyUnsupported
+                },
+            );
+        }
+        Ok(frame)
+    }
+
+    pub(super) async fn issue(
+        &mut self,
+        io: &mut Wire<'_>,
+        method: &str,
+        params: Value,
+    ) -> Result<u64, E> {
+        // A dropped/expired call leaves its slot occupied. The only permitted
+        // further write is an exact interrupt at shutdown, never another RPC.
+        if self.pending.is_some() {
+            return Err(E::Protocol);
+        }
+        self.serial = self.serial.checked_add(1).ok_or(E::Protocol)?;
+        self.pending = Some(self.serial);
+        io.send(&json!({"id":self.serial,"method":method,"params":params}))
+            .await?;
+        Ok(self.serial)
+    }
+
+    pub(super) fn reply(&mut self, mut frame: Value, resume: Option<&str>) -> Result<Value, E> {
+        let expected = self.pending.take().ok_or(E::Protocol)?;
+        if frame["id"].as_u64() != Some(expected) {
+            return Err(E::Protocol);
+        }
+        if let Some(error) = frame.get("error") {
+            let code = error["code"].as_i64().ok_or(E::Protocol)?;
+            let message = error["message"].as_str().ok_or(E::Protocol)?;
+            if let Some(thread) = resume {
+                return Err(resume_error(thread, message));
+            }
+            return Err(match code {
+                401 | 403 | -32000 => E::AuthRequired,
+                -32601 | -32602 => E::UnsupportedConfiguration,
+                _ => E::Protocol,
+            });
+        }
+        if !frame["result"].is_object() {
+            return Err(E::Protocol);
+        }
+        Ok(frame["result"].take())
+    }
+
+    // Drain only buffered/arriving data for a bounded interval after a
+    // terminal result. No late replies or actions are accepted as success.
+    pub(crate) async fn finish(&mut self, io: &mut Wire<'_>) -> Result<(), E> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            match tokio::time::timeout_at(deadline, io.output.fill_buf()).await {
+                Err(_) | Ok(Ok([])) => return Ok(()),
+                Ok(Err(_)) => return Err(E::Protocol),
+                Ok(Ok(_)) => {}
+            }
+            // Finish a started record even if the quiet period expires.
+            match timeout(Duration::from_secs(1), io.frame())
+                .await
+                .map_err(|_| E::Timeout)??
+            {
+                None => return Ok(()),
+                Some(Frame::Notice(n)) => self.idle(&n)?,
+                Some(Frame::Reply(_) | Frame::Request(_)) => return Err(E::Protocol),
+            }
+        }
+    }
+}
+
+// Provider text can only refine a conservative diagnostic for a *failed*
+// resume. In particular it can never authorize a new thread or unarchive.
+fn resume_error(thread: &str, message: &str) -> E {
+    let text = message.to_ascii_lowercase();
+    let reason = if !text.contains(&thread.to_ascii_lowercase()) {
+        "resume_unconfirmed"
+    } else if text.contains("archived") {
+        "resume_archived"
+    } else if text.contains("closing") {
+        "resume_closing"
+    } else if text.contains("writer") || text.contains("already in use") {
+        "resume_active_writer"
+    } else if text.contains("not found") || text.contains("no rollout") {
+        "resume_history_missing"
+    } else {
+        "resume_unconfirmed"
+    };
+    tracing::info!(event = "codex_resume_blocked", reason);
+    E::PolicyUnsupported
+}

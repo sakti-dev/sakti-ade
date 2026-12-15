@@ -1,3 +1,6 @@
+#[path = "../codex/release.rs"]
+pub(super) mod codex_release;
+
 use super::{
     Harnesses, archive, disk, launch,
     process::Tree,
@@ -47,6 +50,13 @@ impl Active {
             return None;
         }
         let dir = base.join("versions").join(op.to_string());
+        if r.key() == "codex" {
+            return if self.version == r.version {
+                codex_release::checked(&dir, self)
+            } else {
+                None
+            };
+        }
         let path = dir.join(&self.relative);
         // npm creates a relative .bin symlink; verify the real file never escapes the immutable prefix.
         let real = path.canonicalize().ok()?;
@@ -70,7 +80,9 @@ impl Active {
     }
 }
 fn relative(r: &Record) -> String {
-    if r.key() == "mistral-vibe" {
+    if r.key() == "codex" {
+        codex_release::ENTRY.into()
+    } else if r.key() == "mistral-vibe" {
         ".venv/bin/vibe-acp".into()
     } else if r.distribution.npx.is_some() {
         format!("node_modules/.bin/{}", r.command())
@@ -134,7 +146,9 @@ fn blank(r: &Record) -> Status {
         requested_version: r.version.clone(),
         request_id: None,
         active_version: None,
-        state: if !cfg!(target_os = "linux") || r.binary().is_none() && r.distribution.npx.is_none()
+        state: if !cfg!(target_os = "linux")
+            || r.key() == "codex" && codex_release::asset().is_none()
+            || r.binary().is_none() && r.distribution.npx.is_none()
         {
             State::UnsupportedPlatform
         } else {
@@ -369,13 +383,18 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
     let cache = base.join("cache");
     disk::directory(&cache).map_err(|_| E::StoreUnavailable)?;
     let stop = h.0.stop.subscribe();
+    let codex = r.key() == "codex";
     let client = reqwest::Client::builder()
         .https_only(true)
-        .timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(if codex { 300 } else { 90 }))
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|_| E::DownloadFailed)?;
-    let integrity = if let Some(pkg) = &r.distribution.npx {
+    let integrity = if codex {
+        codex_release::install(&client, &dir, &cache, stop.clone()).await?
+    } else if let Some(pkg) = &r.distribution.npx {
         if r.key() == "pi" {
             let mut c = tool_cmd("pi", &dir).map_err(|_| E::PrerequisiteMissing)?;
             c.arg("--version");
@@ -425,18 +444,11 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
             return Err(E::InvalidManifest);
         }
         disk::write(&f, &bytes).map_err(|_| E::StoreUnavailable)?;
-        let mut package = serde_json::json!({
+        let package = serde_json::json!({
             "name": "sakti-managed", "version": "0.0.0", "private": true,
             "dependencies": {(name):version}
         });
-        let lock_name = if r.key() == "codex" {
-            // The ACP package allows later patch releases, but the Worker
-            // verifies the native app-server protocol for this exact release.
-            package["overrides"] = serde_json::json!({"@openai/codex":"0.176.0"});
-            format!("{version}-codex-0.176.0.lock.json")
-        } else {
-            format!("{version}.lock.json")
-        };
+        let lock_name = format!("{version}.lock.json");
         disk::json(&dir.join("package.json"), &package).map_err(|_| E::StoreUnavailable)?;
         let cache_dir = cache.join("npm");
         let lockfile = cache.join(lock_name);
@@ -467,13 +479,6 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
             .ok_or(E::InvalidManifest)?;
         if top["version"] != version || top["integrity"] != sri {
             return Err(E::ChecksumMismatch);
-        }
-        if r.key() == "codex"
-            && packages
-                .get("node_modules/@openai/codex")
-                .is_none_or(|row| row["version"] != "0.176.0")
-        {
-            return Err(E::InvalidManifest);
         }
         for (key, p) in packages {
             if key.is_empty() {
@@ -536,18 +541,7 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
             }
             // Reject links, devices and escaping names before giving an external
             // package manager the verified tarball, including for offline cache hits.
-            // The pinned Codex native CLI itself is about 285 MiB expanded.
-            // Keep the existing download, aggregate and path limits.
-            let entry_limit = if r.key() == "codex"
-                && cfg!(target_os = "linux")
-                && key == &format!("node_modules/@openai/codex-linux-{arch}")
-                && p["version"] == format!("0.176.0-linux-{arch}")
-            {
-                384 * 1024 * 1024
-            } else {
-                archive::LIMIT
-            };
-            archive::validate_package(&bytes, entry_limit)?;
+            archive::validate_package(&bytes, archive::LIMIT)?;
             disk::write(&dst, &bytes).map_err(|_| E::StoreUnavailable)?;
             p["resolved"] = Value::String(
                 reqwest::Url::from_file_path(dst)
@@ -655,9 +649,13 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
         op: id.to_owned(),
         version: r.version.clone(),
         relative: rel,
-        sha256: archive::file_sha(&exe)?,
+        sha256: if codex {
+            archive::npm_tree_sha(&dir.join("runtime"))?
+        } else {
+            archive::file_sha(&exe)?
+        },
         integrity,
-        npm_tree: if r.distribution.npx.is_some() {
+        npm_tree: if !codex && r.distribution.npx.is_some() {
             Some(archive::npm_tree_sha(&dir.join("node_modules"))?)
         } else {
             None
@@ -667,6 +665,11 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
         return Err(E::InvalidManifest);
     }
     let cwd = h.workspace().map_err(|_| E::PreflightFailed)?;
+    if codex {
+        codex_release::preflight(&h.0.root, &cwd, &exe, stop).await?;
+        disk::json(&dir.join("receipt.json"), &active).map_err(|_| E::StoreUnavailable)?;
+        return Ok(active);
+    }
     // The staged install was just checked. Pi needs its no-tools wrapper
     // during preflight, before there is an active receipt to read.
     match session::exchange_inner(

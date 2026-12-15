@@ -10,6 +10,15 @@ use std::{
 use tokio::process::{Child, Command};
 
 pub(super) fn owned(pid: u32) -> io::Result<()> {
+    alive(pid)?;
+    // SAFETY: query only. This is a launch-event invariant, not cleanup authority.
+    if unsafe { libc::getpgid(pid as i32) } != pid as i32 {
+        return Err(uncertain());
+    }
+    Ok(())
+}
+
+pub(super) fn alive(pid: u32) -> io::Result<()> {
     if !(2..=i32::MAX as u32).contains(&pid) {
         return Err(uncertain());
     }
@@ -23,7 +32,6 @@ pub(super) fn owned(pid: u32) -> io::Result<()> {
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         ) != 0
             || state.si_pid() != 0
-            || libc::getpgid(pid as i32) != pid as i32
         {
             return Err(uncertain());
         }

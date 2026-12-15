@@ -2,11 +2,7 @@
 //! real package or change to the production launch resolver.
 use super::super::{archive, disk, registry};
 use serde_json::json;
-use std::{
-    fs,
-    os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
-};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 pub(crate) fn install(root: &Path, agent: &str) {
     install_with_peer(root, agent, include_bytes!("native_peer.py"));
@@ -23,46 +19,10 @@ pub(crate) fn install_with_peer(root: &Path, agent: &str, peer: &[u8]) {
     let dir = base.join("versions").join(&op);
     let (rel, field, integrity, tree) = match agent {
         "codex" => {
-            let modules = dir.join("node_modules");
-            let bridge = modules.join("@agentclientprotocol/codex-acp");
-            executable(&bridge.join("dist/index.js"));
-            disk::directory(&modules.join(".bin")).unwrap();
-            symlink(
-                "../@agentclientprotocol/codex-acp/dist/index.js",
-                modules.join(".bin/codex-acp"),
-            )
-            .unwrap();
-            let arch = if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "x64"
-            };
-            let native = modules.join(format!("@openai/codex-linux-{arch}"));
-            executable(&native.join(format!(
-                "vendor/{}-unknown-linux-musl/bin/codex",
-                std::env::consts::ARCH
-            )));
-            disk::json(
-                &bridge.join("package.json"),
-                &json!({"name":"@agentclientprotocol/codex-acp","version":"2.14.0"}),
-            )
-            .unwrap();
-            disk::json(
-                &modules.join("@openai/codex/package.json"),
-                &json!({"name":"@openai/codex","version":"0.176.0"}),
-            )
-            .unwrap();
-            disk::json(
-                &native.join("package.json"),
-                &json!({"name":"@openai/codex","version":format!("0.176.0-linux-{arch}")}),
-            )
-            .unwrap();
-            (
-                "node_modules/.bin/codex-acp",
-                "OPENAI_API_KEY",
-                format!("sha512-{}", "a".repeat(88)),
-                Some(archive::npm_tree_sha(&modules).unwrap()),
-            )
+            let rel = "runtime/bin/codex";
+            executable(&dir.join(rel));
+            let pin = super::super::installation::codex_release::fixture(&dir);
+            (rel, "OPENAI_API_KEY", pin, None::<String>)
         }
         "antigravity" => {
             let rel = "antigravity";
@@ -88,8 +48,13 @@ pub(crate) fn install_with_peer(root: &Path, agent: &str, peer: &[u8]) {
         }
         _ => unreachable!(),
     };
+    let sha = if agent == "codex" {
+        archive::npm_tree_sha(&dir.join("runtime")).unwrap()
+    } else {
+        archive::file_sha(&dir.join(rel)).unwrap()
+    };
     let active = json!({"op":op,"relative":rel,"version":rec.version,
-        "sha256":archive::file_sha(&dir.join(rel)).unwrap(),"npm_tree":tree,"integrity":integrity});
+        "sha256":sha,"npm_tree":tree,"integrity":integrity});
     disk::json(&dir.join("receipt.json"), &active).unwrap();
     disk::json(&base.join("active.json"), &active).unwrap();
     disk::json(

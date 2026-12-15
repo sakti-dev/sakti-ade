@@ -89,7 +89,10 @@ def dispatched(prompt):
     assert payload["attempt"]["attempt_id"] == Path.cwd().name
     (here / "cwd").write_text(str(Path.cwd()))
     (here / "op").write_text(payload["operation"])
-    if case == "child":
+    if case == "child" and native:
+        (here / "child").write_text("ready")
+        time.sleep(25)
+    elif case == "child":
         pid = os.fork()
         if not pid:
             try:
@@ -114,6 +117,8 @@ def dispatched(prompt):
 visible = "x" * 32769 if case == "large" else "visible"
 if case == "secret_echo":
     visible = "PRIVATE_FIXTURE_ONLY"
+elif case == "worktree_path":
+    visible = f"Updated {os.getcwd()}/status.txt"
 model, effort = "initial", "low"
 for line in sys.stdin:
     req = json.loads(line)
@@ -149,6 +154,10 @@ for line in sys.stdin:
         assert p["refreshToken"] is False
         result = dict(account=None if case == "auth" else dict(type="apiKey"), requiresOpenaiAuth=True)
     elif native and method == "model/list":
+        if p.get("cursor") is None:
+            send(id=req["id"], result=dict(data=[dict(id="earlier", hidden=False)], nextCursor="next"))
+            continue
+        assert p["cursor"] == "next"
         result = dict(data=[dict(id="other" if case == "unoffered" else "selected", hidden=False,
                                  supportedReasoningEfforts=[dict(reasoningEffort="high")])], nextCursor=None)
     elif native and method == "thread/start":
@@ -180,14 +189,21 @@ for line in sys.stdin:
                 notice["params"]["rateLimits"] = None
             send(**notice)
         send(id=-1 if case == "wrong_response" else req["id"], result=dict(turn=dict(id="turn", status="inProgress")))
-        if case == "approval":
-            send(id=99, method="item/commandExecution/requestApproval", params={})
+        if case in ("approval", "dynamic", "refresh", "unknown"):
+            method = {"approval": "item/commandExecution/requestApproval", "dynamic": "item/tool/call",
+                      "refresh": "account/chatgptAuthTokens/refresh", "unknown": "future/ask"}[case]
+            send(id="ask" if case == "dynamic" else 99, method=method, params={})
+            continue
+        if case in ("terminal_error", "retry"):
+            send(method="error", params=dict(threadId="t", turnId="turn",
+                 willRetry=case == "retry", error=dict(message="synthetic")))
+        send(method="account/rateLimits/updated", emittedAtMs=456, params=dict(rateLimits={}))
         link = dict(threadId="other" if case == "foreign_thread" else "t",
                     turnId="wrong" if case == "foreign_turn" else "turn", itemId="m")
         send(method="item/reasoning/textDelta", params=dict(link, delta="PRIVATE"))
         send(method="item/agentMessage/delta", params=dict(link, delta=visible))
         send(method="turn/completed", params=dict(threadId="t",
-             turn=dict(id="turn", status="failed" if case == "failed" else "completed", error=None)))
+             turn=dict(id="turn", status=case if case in ("failed", "interrupted") else "completed", error=None)))
         if case == "bad_exit":
             sys.exit(8)
         continue

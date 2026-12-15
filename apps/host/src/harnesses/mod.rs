@@ -140,15 +140,15 @@ impl Harnesses {
                         .into_iter()
                         .take(5)
                     {
-                        let outcome = if rec.key() == "codex" && role.is_some() {
+                        let outcome = if rec.key() == "codex" {
                             providers::codex::exchange(
                                 &h.0.root,
                                 &req.cwd,
                                 rec,
                                 &path,
                                 Some(&input),
-                                stop.clone(),
-                                h.0.stop.subscribe(),
+                                (stop.clone(), h.0.stop.subscribe()),
+                                tools.as_ref(),
                             )
                             .await
                         } else {

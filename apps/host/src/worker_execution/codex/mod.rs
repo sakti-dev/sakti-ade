@@ -3,7 +3,7 @@
 use crate::{
     harnesses::{
         Harnesses,
-        worker_rpc::{self as rpc, CodexLogin, NativeSpec, Rpc, Spec, codex_reply as reply, token},
+        worker_rpc::{self as rpc, CodexLogin, NativeSpec, Rpc, Spec, client, token},
     },
     worker_execution::{
         WorkerPort, WorkerRun,
@@ -103,82 +103,14 @@ pub(crate) fn managed(harnesses: Harnesses) -> WorkerPort {
     rpc::port(harnesses, &SPEC)
 }
 
-// @agentclientprotocol/codex-acp v2.14.0/src/CodexCli.ts delegates to
-// @openai/codex/bin/codex.js. Resolve only that pinned launcher's Linux layout.
-// The checked Active::npm_tree covers both packages and the native payload.
+// The registry version stays stable for existing receipt/status callers.
+// Active::checked validates the independently pinned native distribution.
 fn locate(dir: &Path, entry: &Path, receipt: &Value) -> Option<PathBuf> {
     rpc::locate_codex(dir, entry, receipt, SPEC.version)
 }
 
 fn id(value: &Value) -> Result<&str, E> {
     value.as_str().filter(|s| token(s)).ok_or(E::Protocol)
-}
-
-// Both supported servers can interleave sparse account metadata with a
-// request, including *after* dispatch and before the turn/start response.
-// Do not treat a request, reply, thread update or identity change as telemetry.
-fn rate_limits(frame: &Value) -> bool {
-    frame["method"] == "account/rateLimits/updated"
-        && frame.get("jsonrpc").is_none_or(|v| v == "2.0")
-        && frame.as_object().is_some_and(|v| {
-            v.keys()
-                .all(|key| matches!(key.as_str(), "jsonrpc" | "method" | "params"))
-        })
-        && frame["params"].as_object().is_some_and(|v| v.len() == 1)
-        && frame["params"]["rateLimits"].is_object()
-}
-
-async fn call(wire: &mut Rpc<'_>, number: u64, method: &str, params: Value) -> Result<Value, E> {
-    wire.send(&json!({"id":number,"method":method,"params":params}))
-        .await?;
-    let mut started = None;
-    loop {
-        let frame = wire.next().await?;
-        if frame.get("id").is_some() {
-            #[cfg(test)]
-            if reply(&frame, number).is_err() {
-                tracing::info!(
-                    event = "conformance_provider_rpc",
-                    stage = "codex_setup_reply",
-                    method
-                );
-            }
-            let result = reply(&frame, number)?;
-            if started.is_some_and(|tid: String| result["thread"]["id"] != tid) {
-                return Err(E::Protocol);
-            }
-            return Ok(result.clone());
-        }
-        match frame["method"].as_str() {
-            Some("account/rateLimits/updated") if rate_limits(&frame) => {}
-            Some("account/updated" | "remoteControl/status/changed")
-                if method == "account/read" => {}
-            Some("skills/changed") if method == "account/read" && frame["params"] == json!({}) => {}
-            Some("account/updated" | "configWarning") if !wire.is_native() => {}
-            Some("deprecationNotice") if method == "thread/resume" => {}
-            Some("mcpServer/startupStatus/updated" | "thread/status/changed")
-                if method == "thread/resume"
-                    && frame["params"]["threadId"] == params["threadId"] => {}
-            Some("thread/started")
-                if matches!(method, "thread/start" | "thread/resume") && started.is_none() =>
-            {
-                if wire.is_native() && frame["params"]["thread"]["status"]["type"] != "idle" {
-                    return Err(E::PolicyUnsupported);
-                }
-                started = Some(id(&frame["params"]["thread"]["id"])?.to_owned());
-            }
-            _ => {
-                #[cfg(test)]
-                tracing::info!(
-                    event = "conformance_provider_rpc",
-                    stage = "codex_setup",
-                    method,
-                    update = frame["method"].as_str().unwrap_or("unknown")
-                );
-                return Err(E::Protocol);
-            }
-        }
-    }
 }
 
 async fn turn(
@@ -193,113 +125,53 @@ async fn turn(
     };
     let c = &run.selection.configuration;
     let effort = c.options.get(OPTION);
-    let init = call(
-        wire,
-        1,
-        "initialize",
-        json!({
-            "clientInfo":{"name":"sakti-host","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"experimentalApi":false}
-        }),
-    )
-    .await?;
-    if init["platformOs"] != "linux"
-        || init["platformFamily"] != "unix"
-        || init["codexHome"] != json!(wire.home.join(".codex"))
-    {
-        return Err(E::PolicyUnsupported);
-    }
-    wire.send(&json!({"method":"initialized","params":{}}))
-        .await?;
-    let account = call(wire, 2, "account/read", json!({"refreshToken":false})).await?;
-    let login = if account["account"]["type"] == "chatgpt" && store.is_some() {
-        let login = CodexLogin::read(&wire.home.join(".codex/auth.json"))?;
-        if !login.account_matches(&account) {
-            return Err(E::AuthRequired);
-        }
-        wire.confirm_codex_runtime(run, &init["userAgent"]).await?;
-        Some(login)
+    let home = wire.home.join(".codex");
+    let login = if wire.configured_codex() {
+        Some(CodexLogin::read(&home.join("auth.json"))?)
     } else {
-        if account["account"]["type"] != "apiKey"
-            || account["requiresOpenaiAuth"] != true
-            || (store.is_some() && !account["workspaceRouting"].is_null())
-        {
-            return Err(E::AuthRequired);
-        }
         None
     };
-    // A thread/start echo alone is not proof that the selected model is offered.
-    let catalog = call(
-        wire,
-        20,
-        "model/list",
-        json!({"includeHidden":false,"limit":128}),
-    )
-    .await?;
-    let models = catalog["data"]
-        .as_array()
-        .filter(|v| v.len() <= 128)
-        .ok_or(E::Protocol)?;
-    if !catalog["nextCursor"].is_null() {
-        return Err(E::UnsupportedConfiguration);
+    let owner = login
+        .as_ref()
+        .map_or(client::Owner::Slot, CodexLogin::owner);
+    let mut client = client::Client::new(owner, false);
+    let init = client.initialize(&mut wire.codex_io(), &home).await?;
+    if login.is_some() {
+        wire.confirm_codex_runtime(run, &init["userAgent"]).await?;
     }
-    let mut config = json!({"mcp_servers":{}});
+    let mut config = json!({"mcp_servers":wire.codex_mcp()});
     if let Some(value) = effort {
         config["model_reasoning_effort"] = json!(value);
     }
     if let Some(dir) = store {
+        if login.is_some()
+            && let Some(id) = restore.as_deref()
+            && !evidence::session(run, dir, id)
+        {
+            // Never reconstruct a configured account from a missing rollout.
+            return Err(E::PolicyUnsupported);
+        }
         restore = wire.resolve(run, dir, restore).await?;
     }
-    let opened = if let Some(id) = restore.as_deref() {
-        let mut frame = resume::restore(run, id).ok_or(E::PolicyUnsupported)?;
-        call(wire, 3, "thread/resume", frame["params"].take()).await?
+    let opening = if let Some(id) = restore.as_deref() {
+        let mut params = resume::restore(run, id).ok_or(E::PolicyUnsupported)?["params"].take();
+        params["config"] = config.clone();
+        params
     } else {
-        call(
-            wire,
-            3,
-            "thread/start",
-            json!({
-                "cwd":run.cwd,"model":c.model,"modelProvider":"openai","ephemeral":store.is_none(),
-                "approvalPolicy":"never","approvalsReviewer":"user","sandbox":"danger-full-access",
-                "config":config
-            }),
-        )
-        .await?
-    };
-    let tid = id(&opened["thread"]["id"])?;
-    if opened["approvalPolicy"] != "never"
-        || opened["approvalsReviewer"] != "user"
-        || opened["sandbox"] != json!({"type":"dangerFullAccess"})
-        || opened["modelProvider"] != "openai"
-        || opened["cwd"] != json!(run.cwd)
-        || opened["thread"]["cwd"] != json!(run.cwd)
-        || (restore.is_none()
-            && opened["thread"]["turns"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty()))
-    {
-        return Err(E::PolicyUnsupported);
-    }
-    let selected = id(&opened["model"])?;
-    let mut matching = models
-        .iter()
-        .filter(|row| row["id"] == selected && row["hidden"] == false);
-    let current = matching.next().ok_or(E::UnsupportedConfiguration)?;
-    if matching.next().is_some()
-        || c.model.as_deref().is_some_and(|m| selected != m)
-        || effort.is_some_and(|e| {
-            opened["reasoningEffort"].as_str() != Some(e.as_str())
-                || !current["supportedReasoningEfforts"]
-                    .as_array()
-                    .is_some_and(|values| {
-                        values
-                            .iter()
-                            .any(|v| v["reasoningEffort"].as_str() == Some(e.as_str()))
-                    })
+        json!({
+            "cwd":run.cwd,"model":c.model,"modelProvider":"openai","ephemeral":store.is_none(),
+            "approvalPolicy":"never","approvalsReviewer":"user","sandbox":"danger-full-access",
+            "config":config.clone()
         })
-    {
-        return Err(E::UnsupportedConfiguration);
+    };
+    let opened = client
+        .open(&mut wire.codex_io(), opening, restore.is_some())
+        .await?;
+    if config["mcp_servers"].get("sakti").is_some() {
+        client.mcp_ready(&mut wire.codex_io()).await?;
     }
+    let tid = id(&opened["thread"]["id"])?;
+    let selected = id(&opened["model"])?;
     if let Some(dir) = store {
         let thread = &opened["thread"];
         let awaiting_rollout = login.is_some()
@@ -311,138 +183,363 @@ async fn turn(
             || thread["modelProvider"] != "openai"
             || !(awaiting_rollout
                 || evidence::codex_path(run, dir, wire.home, tid, &thread["path"]))
-            || (restore.is_some() && !thread["turns"].as_array().is_some_and(|v| !v.is_empty()))
         {
             return Err(E::PolicyUnsupported);
+        }
+        if restore.is_some() {
+            client.history(&mut wire.codex_io(), tid).await?;
         }
         let policy = evidence::policy(run, selected, opened["reasoningEffort"].as_str())
             .map(|policy| login.as_ref().map_or(policy, |auth| auth.bind(policy)));
         prompt = wire.prompt(run, dir, tid, policy, prompt).await?;
     }
-    wire.dispatch(&json!({"id":4,"method":"turn/start","params":{
+    wire.codex_dispatch(&mut client, &run.cwd, json!({
         "threadId":tid,"cwd":run.cwd,"model":selected,"effort":opened["reasoningEffort"],
         "approvalPolicy":"never","approvalsReviewer":"user","sandboxPolicy":{"type":"dangerFullAccess"},
         "input":[{"type":"text","text":prompt,"text_elements":[]}]
-    }}), |frame| match frame["method"].as_str() {
-        Some("thread/started") => frame["params"]["thread"]["id"] == tid
-            && (store.is_none() || resume::idle(&frame["params"]["thread"], run, tid)),
-        Some("thread/status/changed") => frame["params"]["threadId"] == tid
-            && (store.is_none() || frame["params"]["status"]["type"] == "idle"),
-        Some("mcpServer/startupStatus/updated") => frame["params"]["threadId"] == tid,
-        Some("thread/tokenUsage/updated" | "thread/goal/cleared") if restore.is_some() =>
-            frame["params"]["threadId"] == tid,
-        Some("account/rateLimits/updated") => rate_limits(frame),
-        _ => false,
-    }).await?;
-    #[cfg(test)]
-    crate::worker_execution::conformance::sent();
-    let mut announced: Option<String> = None;
-    let turn_id = loop {
-        let frame = wire.next().await?;
-        if frame.get("id").is_some() {
-            #[cfg(test)]
-            if reply(&frame, 4).is_err() {
-                tracing::info!(
-                    event = "conformance_provider_rpc",
-                    stage = "codex_turn_reply"
-                );
-            }
-            let result = reply(&frame, 4)?;
-            let key = id(&result["turn"]["id"])?;
-            if result["turn"]["status"] != "inProgress"
-                || announced.as_deref().is_some_and(|v| v != key)
-            {
-                return Err(E::Protocol);
-            }
-            break key.to_owned();
-        }
-        match frame["method"].as_str() {
-            Some("account/rateLimits/updated") if rate_limits(&frame) => {}
-            Some("thread/started") if frame["params"]["thread"]["id"] == tid => {}
-            Some("turn/started") if announced.is_none() && frame["params"]["threadId"] == tid => {
-                announced = Some(id(&frame["params"]["turn"]["id"])?.to_owned());
-            }
-            Some("thread/status/changed") if frame["params"]["threadId"] == tid => {}
-            Some("mcpServer/startupStatus/updated") if frame["params"]["threadId"] == tid => {}
-            Some("thread/tokenUsage/updated" | "thread/goal/cleared")
-                if restore.is_some() && frame["params"]["threadId"] == tid => {}
-            _ => {
-                #[cfg(test)]
-                tracing::info!(
-                    event = "conformance_provider_rpc",
-                    stage = "codex_turn_start",
-                    method = frame["method"].as_str().unwrap_or("unknown")
-                );
-                return Err(E::Protocol);
-            }
-        }
+    })).await
+}
+
+#[cfg(test)]
+mod direct_shell_probe {
+    use super::*;
+    use crate::harnesses::{ProcessTree as Tree, worker_scope_proven_empty};
+    use std::{
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        process::Command as StdCommand,
     };
-    wire.cancel =
-        Some(json!({"id":5,"method":"turn/interrupt","params":{"threadId":tid,"turnId":turn_id}}));
-    loop {
-        let msg = wire.next().await?;
-        if msg.get("id").is_some() || msg.get("result").is_some() || msg.get("error").is_some() {
-            // No approval, elicitation, auth, file or tool requests are served.
-            return Err(E::Protocol);
+    use tokio::{
+        io::{AsyncReadExt, BufReader},
+        process::Command,
+    };
+    use uuid::Uuid;
+
+    struct TempRoot(PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        let p = &msg["params"];
-        let method = msg["method"].as_str().ok_or(E::Protocol)?;
-        if method == "configWarning" || rate_limits(&msg) {
-            continue;
-        }
-        if restore.is_some()
-            && p["threadId"] == tid
-            && matches!(method, "thread/tokenUsage/updated" | "thread/goal/cleared")
-        {
-            continue;
-        }
-        if p["threadId"] != tid || p.get("turnId").is_some_and(|v| v != &json!(turn_id)) {
-            #[cfg(test)]
-            tracing::info!(
-                event = "conformance_provider_rpc",
-                stage = "codex_turn_mismatch",
-                method
-            );
-            return Err(E::Protocol);
-        }
-        match method {
-            "turn/started" if announced.is_none() && p["turn"]["id"] == turn_id => {
-                announced = Some(turn_id.clone());
-            }
-            "turn/completed"
-                if p["turn"]["id"] == turn_id
-                    && p["turn"]["status"] == "completed"
-                    && p["turn"]["error"].is_null() =>
-            {
-                return Ok(());
-            }
-            "item/agentMessage/delta" if p["turnId"] == turn_id => {
-                id(&p["itemId"])?;
-                wire.visible(&p["delta"])?;
-            }
-            "thread/status/changed"
-            | "thread/tokenUsage/updated"
-            | "thread/name/updated"
-            | "mcpServer/startupStatus/updated" => {}
-            "item/started"
-            | "item/completed"
-            | "item/reasoning/textDelta"
-            | "item/reasoning/summaryTextDelta"
-            | "item/reasoning/summaryPartAdded"
-            | "item/commandExecution/outputDelta"
-            | "item/fileChange/outputDelta"
-            | "turn/diff/updated"
-            | "turn/plan/updated"
-                if p["turnId"] == turn_id => {}
-            _ => {
-                #[cfg(test)]
-                tracing::info!(
-                    event = "conformance_provider_rpc",
-                    stage = "codex_turn_notification",
-                    method
-                );
-                return Err(E::Protocol);
+    }
+
+    fn find_codex() -> PathBuf {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .map(|dir| dir.join("codex"))
+            .find_map(|cand| {
+                let path = cand.canonicalize().ok()?;
+                let meta = fs::metadata(&path).ok()?;
+                (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
+            })
+            .expect("installed codex on PATH")
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let out = StdCommand::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned()
+    }
+
+    fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_jsonl(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                out.push(path);
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "live installed Codex direct shell/PTY probe (requires SAKTI_LIVE_CODEX_DIRECT_SHELL=1)"]
+    async fn live_direct_shell_pty_scoped_worker() {
+        assert_eq!(
+            std::env::var("SAKTI_LIVE_CODEX_DIRECT_SHELL").as_deref(),
+            Ok("1"),
+            "set SAKTI_LIVE_CODEX_DIRECT_SHELL=1 to run the live direct shell/PTY probe"
+        );
+        let exe = find_codex();
+        let version = String::from_utf8(
+            StdCommand::new(&exe)
+                .arg("--version")
+                .output()
+                .expect("codex --version")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_owned();
+        let login = CodexLogin::configured().expect("configured Codex login");
+        let model =
+            std::env::var("SAKTI_CODEX_DIRECT_MODEL").unwrap_or_else(|_| "gpt-6-luna".to_owned());
+        let effort =
+            std::env::var("SAKTI_CODEX_DIRECT_EFFORT").unwrap_or_else(|_| "low".to_owned());
+
+        let raw = std::env::temp_dir().join(format!("sakti-codex-direct-pty-{}", Uuid::new_v4()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&raw)
+            .expect("create private temp root");
+        let guard = TempRoot(raw.canonicalize().expect("canonical tempdir"));
+        let root = guard.0.clone();
+        let data_root = root.join("data");
+        let home = root.join("home");
+        let codex_home = home.join(".codex");
+        let repo = root.join("repo");
+        for dir in [&data_root, &home, &codex_home, &repo] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("create private dir");
+        }
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Sakti Probe"]);
+        git(&repo, &["config", "user.email", "probe@sakti.local"]);
+        fs::write(repo.join("README.md"), "seed\n").expect("seed file");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "Initial commit"]);
+        let base_oid = git(&repo, &["rev-parse", "HEAD"]);
+
+        login
+            .install(&codex_home.join("auth.json"))
+            .expect("install access-only auth");
+        let op = Uuid::new_v4().to_string();
+
+        let mut cmd = Command::new(&exe);
+        cmd.arg("app-server")
+            .args([
+                "--strict-config",
+                "-c",
+                "cli_auth_credentials_store=\"file\"",
+                "-c",
+                "features.goals=false",
+                "-c",
+                "features.code_mode.direct_only_tool_namespaces=[\"functions\"]",
+            ])
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("CODEX_HOME", &codex_home)
+            .env("NO_COLOR", "1");
+
+        let data_for_spawn = data_root.clone();
+        let op_for_spawn = op.clone();
+        let mut tree = tokio::task::spawn_blocking(move || {
+            Tree::required_worker_scope(cmd, &data_for_spawn, &op_for_spawn)
+        })
+        .await
+        .expect("spawn_blocking join")
+        .expect("required_worker_scope launch");
+
+        let stderr_drain = tree.child.stderr.take().map(|mut err| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = err.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            })
+        });
+        let mut input = tree.child.stdin.take().expect("piped stdin");
+        let mut output = BufReader::new(tree.child.stdout.take().expect("piped stdout"));
+
+        let mut client = client::Client::new(login.owner(), false);
+        let mut io = client::Wire {
+            input: &mut input,
+            output: &mut output,
+        };
+        let init = client
+            .initialize(&mut io, &codex_home)
+            .await
+            .expect("initialize with known-account binding");
+        assert!(
+            init["userAgent"].as_str().is_some_and(|ua| !ua.is_empty()),
+            "missing userAgent"
+        );
+        let opened = client
+            .open(
+                &mut io,
+                json!({
+                    "cwd": repo,
+                    "model": model,
+                    "modelProvider": "openai",
+                    "ephemeral": false,
+                    "approvalPolicy": "never",
+                    "approvalsReviewer": "user",
+                    "sandbox": "danger-full-access",
+                    "config": {
+                        "mcp_servers": {},
+                        "model_reasoning_effort": effort,
+                    }
+                }),
+                false,
+            )
+            .await
+            .expect("thread/start");
+        let tid = opened["thread"]["id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let selected = opened["model"].as_str().expect("selected model").to_owned();
+        let selected_effort = opened["reasoningEffort"]
+            .as_str()
+            .unwrap_or(&effort)
+            .to_owned();
+
+        let verified = tree.verify();
+        assert!(
+            verified.is_ok(),
+            "scope membership verify failed: {verified:?}"
+        );
+
+        let mut cancel = None;
+        let reply = client
+            .turn(
+                &mut io,
+                json!({
+                    "threadId": tid,
+                    "cwd": repo,
+                    "model": selected,
+                    "effort": selected_effort,
+                    "approvalPolicy": "never",
+                    "approvalsReviewer": "user",
+                    "sandboxPolicy": {"type": "dangerFullAccess"},
+                    "input": [{
+                        "type": "text",
+                        "text": "Using exec_command with tty=true, run a single shell command that writes the exact line 'direct-shell-pty-ok' to direct-pty-proof.txt, verifies `test -t 0` or PTY execution, stages direct-pty-proof.txt, and creates a git commit with message 'Direct shell PTY proof'. Then reply DIRECT_PTY_DONE.",
+                        "text_elements": []
+                    }]
+                }),
+                &mut cancel,
+                None,
+                || {},
+            )
+            .await
+            .expect("direct shell/PTY turn");
+
+        drop(input);
+        drop(output);
+        if let Some(drain) = stderr_drain {
+            let _ = drain.await;
+        }
+        tree.reap().await.expect("reap worker scope");
+
+        let data_for_check = data_root.clone();
+        let op_for_check = op.clone();
+        let empty = tokio::task::spawn_blocking(move || {
+            worker_scope_proven_empty(&data_for_check, &op_for_check)
+        })
+        .await
+        .expect("empty proof join")
+        .expect("empty proof");
+        assert_eq!(empty, Some(true), "worker scope must be proven empty");
+
+        let receipt: Value = serde_json::from_slice(
+            &fs::read(data_root.join(format!("acp-scopes/worker-{op}.json")))
+                .expect("scope receipt"),
+        )
+        .expect("receipt json");
+        assert_eq!(receipt["empty"], true);
+        assert_eq!(receipt["operation"], op);
+
+        // Verify rollout recorded direct exec_command (shell/PTY) and zero Code Mode exec calls.
+        let mut rollouts = Vec::new();
+        collect_jsonl(&codex_home.join("sessions"), &mut rollouts);
+        assert!(!rollouts.is_empty(), "expected non-ephemeral rollout");
+        let mut direct_exec_calls = 0usize;
+        let mut tty_true_calls = 0usize;
+        let mut code_mode_calls = 0usize;
+        let mut exec_exit_zero = 0usize;
+        let mut saw_eperm = false;
+        for path in &rollouts {
+            for line in fs::read_to_string(path).expect("read rollout").lines() {
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if v["type"] == "response_item" {
+                    let payload = &v["payload"];
+                    match payload["type"].as_str() {
+                        Some("function_call") => match payload["name"].as_str() {
+                            Some("exec_command") => {
+                                direct_exec_calls += 1;
+                                if payload["arguments"].as_str().is_some_and(|a| {
+                                    a.contains("\"tty\":true") || a.contains("\"tty\": true")
+                                }) {
+                                    tty_true_calls += 1;
+                                }
+                            }
+                            Some("exec") => code_mode_calls += 1,
+                            _ => {}
+                        },
+                        Some("custom_tool_call") if payload["name"] == "exec" => {
+                            code_mode_calls += 1;
+                        }
+                        Some("function_call_output") => {
+                            let out = payload["output"].as_str().unwrap_or("");
+                            if out.contains("Process exited with code 0") {
+                                exec_exit_zero += 1;
+                            }
+                            if out.contains("Operation not permitted") || out.contains("EPERM") {
+                                saw_eperm = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(
+            direct_exec_calls >= 1,
+            "expected direct exec_command call in rollout; direct={direct_exec_calls}, code_mode={code_mode_calls}"
+        );
+        assert_eq!(
+            code_mode_calls, 0,
+            "direct shell/PTY probe must not fall back to Code Mode exec"
+        );
+        assert!(
+            exec_exit_zero >= 1 && !saw_eperm,
+            "expected clean exit code 0 without EPERM; exit_zero={exec_exit_zero}, eperm={saw_eperm}"
+        );
+
+        // Git commit and clean tree proof.
+        let head_oid = git(&repo, &["rev-parse", "HEAD"]);
+        assert_ne!(head_oid, base_oid, "expected new worker commit");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD^"]), base_oid);
+        assert_eq!(
+            fs::read_to_string(repo.join("direct-pty-proof.txt")).expect("proof file"),
+            "direct-shell-pty-ok\n"
+        );
+        assert_eq!(
+            git(&repo, &["--no-optional-locks", "status", "--porcelain"]),
+            ""
+        );
+
+        println!(
+            "direct_shell_pty_verified: version={version} model={selected} effort={selected_effort} direct_exec_calls={direct_exec_calls} tty_true_calls={tty_true_calls} code_mode_calls={code_mode_calls} exec_exit_zero={exec_exit_zero} head_oid={head_oid} scope_empty=true reply_bytes={}",
+            reply.len()
+        );
     }
 }

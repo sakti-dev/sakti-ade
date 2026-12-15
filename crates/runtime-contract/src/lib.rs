@@ -13,7 +13,7 @@ pub struct ContextExchange {
     pub assistant: String,
 }
 
-/// Purpose of this read-only model invocation; Build Worker execution comes later.
+/// Role turn purpose. The Host selects the workspace, evidence and tool grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunPurpose {
     /// Global Plan answer.
@@ -24,7 +24,7 @@ pub enum RunPurpose {
     Specify,
     /// Structured technical specification draft.
     SpecificationDraft,
-    /// Independent Verify reviewer; no tools, separate from Leader rework.
+    /// Independent Verify reviewer, separate from Leader rework.
     Verify,
 }
 
@@ -37,7 +37,7 @@ pub struct RunRequest {
     pub selection: AgentSelection,
     /// Private Host data root, including managed installations.
     pub data_dir: PathBuf,
-    /// Isolated absolute working directory outside source checkouts/worktrees.
+    /// Host-selected isolated absolute working directory.
     pub cwd: PathBuf,
     /// Why this invocation runs.
     pub purpose: RunPurpose,
@@ -78,6 +78,8 @@ pub enum RunErrorCode {
     PolicyUnsupported,
     /// Setup/frame/session protocol failure.
     Protocol,
+    /// Provider reported a non-protocol runtime/turn execution failure.
+    ProviderFailed,
     /// Setup, inactivity, or absolute deadline expired.
     Timeout,
     /// Visible output exceeded 32 KiB.
@@ -107,9 +109,9 @@ pub type RunFuture = Pin<Box<dyn Future<Output = Result<RunCompletion, RunFailur
 
 /// Shared invocation seam; true cancellation means stop, not merely dropping a UI connection.
 ///
-/// Every purpose is read-only/no-tools in this batch. Enforce this before sending
-/// a prompt, or return PolicyUnsupported with NotDispatched. Never enable full
-/// access as a fallback. Bound frames to 1 MiB and visible text to 32 KiB.
+/// Enforce the selected role's access policy before dispatch. A role may offer
+/// inspection tools and grant-backed Sakti tools. Never enable full access as
+/// a fallback. Bound incoming frames and visible text (32 KiB).
 /// All sends finish and all sender clones are released before the future resolves.
 /// The consumer persists events while awaiting this future, then drains the channel
 /// before committing its terminal state. Closing a Client is not cancellation.

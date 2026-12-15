@@ -1,3 +1,13 @@
+#[cfg(not(test))]
+pub(crate) use crate::codex as client;
+// Standalone tests mount harnesses at crate root, not the Host binary.
+// Mount exactly the same source once, without changing every test crate.
+#[cfg(test)]
+#[path = "../../codex/mod.rs"]
+pub(crate) mod client;
+#[path = "codex_plan.rs"]
+mod plan;
+
 use super::super::{
     disk,
     installation::Active,
@@ -6,11 +16,11 @@ use super::super::{
     registry::Record,
     roles,
     session::{Input, Ready, fail, stopped},
-    worker_rpc::{read_frame, send_frame},
+    toolkits::{Grant, mcp::Bridge},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
-use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunEvent, RunFailure};
+use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunFailure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,21 +30,22 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, BufReader},
-    process::{ChildStdin, ChildStdout, Command},
+    process::Command,
     sync::watch,
     time::timeout,
 };
 use uuid::Uuid;
 
 const CODEX_OPTION: &str = "reasoning_effort";
-const RPC_BUDGET: usize = 8 * 1024 * 1024;
 const CATALOG_LIMIT: usize = 4 * 1024 * 1024;
-const REPLY_LIMIT: usize = 32 * 1024;
 
 // Registry bridge only for ACP; Plan and Verify use stock `codex app-server` below.
 pub(super) fn prepare(c: &mut Command) {
@@ -47,6 +58,30 @@ pub(crate) fn login_homes(root: &Path) -> PathBuf {
 
 // Called with the Host data lock, after owned process scopes are reaped.
 pub(in super::super) fn clean_login_homes(root: &Path) -> io::Result<()> {
+    // Unlike ephemeral role homes, every scoped Worker home is named
+    // by operation. Never sweep one on PID/PGID absence or unknown proof.
+    for leaf in ["scoped-homes", "worker-homes"] {
+        let base = root.join("harnesses/codex").join(leaf);
+        match base.canonicalize() {
+            Ok(path) if path == base => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            _ => return Err(io::Error::other("invalid Codex worker home")),
+        }
+        for entry in fs::read_dir(&base)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(op) = name.to_str()
+                && Uuid::parse_str(op).is_ok_and(|id| id.to_string() == op)
+                && entry.file_type()?.is_dir()
+                && matches!(
+                    super::super::worker_scope_proven_empty(root, op),
+                    Ok(Some(true))
+                )
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+    }
     let parent = login_homes(root);
     let canonical = match parent.canonicalize() {
         Ok(path) => path,
@@ -70,42 +105,21 @@ pub(in super::super) fn clean_login_homes(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Shared managed `@openai/codex` native binary locator for Worker and read-only roles.
+/// Active::checked verifies the pinned native package and all helpers.
 pub(crate) fn locate_managed(
     dir: &Path,
     entry: &Path,
     receipt: &Value,
     version: &str,
 ) -> Option<PathBuf> {
-    let platform = match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        _ => return None,
-    };
-    let modules = dir.join("node_modules");
-    let bridge = modules.join("@agentclientprotocol/codex-acp");
-    let manifest = |p: &Path| disk::read::<Value>(p, 256 * 1024).ok();
-    let package = manifest(&bridge.join("package.json"))?;
-    let cli = manifest(&modules.join("@openai/codex/package.json"))?;
-    let native = modules.join(format!("@openai/codex-linux-{platform}"));
-    let build = manifest(&native.join("package.json"))?;
-    let sri = receipt["integrity"].as_str()?;
-    if !sri.starts_with("sha512-")
-        || sri.len() != 95
-        || entry.canonicalize().ok()? != bridge.join("dist/index.js")
-        || package["name"] != "@agentclientprotocol/codex-acp"
-        || package["version"] != version
-        || cli["name"] != "@openai/codex"
-        || cli["version"] != "0.176.0"
-        || build["name"] != "@openai/codex"
-        || build["version"] != format!("0.176.0-linux-{platform}")
-    {
-        return None;
-    }
-    Some(native.join(format!(
-        "vendor/{}-unknown-linux-musl/bin/codex",
-        std::env::consts::ARCH
-    )))
+    let path = dir.join("runtime/bin/codex");
+    (receipt["version"] == version
+        && receipt["relative"] == "runtime/bin/codex"
+        && receipt["npm_tree"].is_null()
+        && entry == path
+        && path.canonicalize().ok()? == path
+        && disk::read::<Value>(&dir.join("receipt.json"), 16384).ok()? == *receipt)
+        .then_some(path)
 }
 
 fn owned_executable(path: &Path) -> bool {
@@ -197,7 +211,8 @@ impl Login {
         if bytes.len() as u64 > LIMIT {
             return Err(E::AuthRequired);
         }
-        let auth: Value = serde_json::from_slice(&bytes).map_err(|_| E::AuthRequired)?;
+        use crate::worker_execution::native_resume::evidence::Unique;
+        let Unique(auth) = serde_json::from_slice(&bytes).map_err(|_| E::AuthRequired)?;
         if auth["auth_mode"] != "chatgpt" || !auth["OPENAI_API_KEY"].is_null() {
             return Err(E::AuthRequired);
         }
@@ -208,10 +223,18 @@ impl Login {
             let bytes = URL_SAFE_NO_PAD
                 .decode(payload)
                 .map_err(|_| E::AuthRequired)?;
-            serde_json::from_slice(&bytes).map_err(|_| E::AuthRequired)
+            let Unique(payload) = serde_json::from_slice(&bytes).map_err(|_| E::AuthRequired)?;
+            Ok(payload)
         };
         let id = claim("id_token")?;
         let access = claim("access_token")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| E::AuthRequired)?
+            .as_secs();
+        if access["exp"].as_u64().is_none_or(|exp| exp <= now) {
+            return Err(E::AuthRequired);
+        }
         let identity = "https://api.openai.com/auth";
         let field = |field: &Value| {
             field
@@ -241,12 +264,11 @@ impl Login {
         disk::json(path, &self.auth).map_err(|_| E::Unavailable)
     }
 
-    pub(crate) fn account_matches(&self, response: &Value) -> bool {
-        response["account"]["type"] == "chatgpt"
-            && response["requiresOpenaiAuth"] == true
-            && response["userId"] == self.user
-            && (response["workspaceRouting"].is_null()
-                || response["workspaceRouting"]["chatgptAccountId"] == self.workspace)
+    pub(crate) fn owner(&self) -> client::Owner {
+        client::Owner::Login {
+            user: self.user.clone(),
+            workspace: self.workspace.clone(),
+        }
     }
 
     pub(crate) fn bind(&self, policy: [u8; 32]) -> [u8; 32] {
@@ -307,6 +329,8 @@ async fn prepare_stripped_catalog(exe: &Path, home: &Path) -> Result<PathBuf, E>
     let mut cmd = Command::new(exe);
     cmd.args(["debug", "models", "--bundled"])
         .current_dir(home)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
         .env("CODEX_HOME", home)
         .env("NO_COLOR", "1")
@@ -336,77 +360,6 @@ async fn prepare_stripped_catalog(exe: &Path, home: &Path) -> Result<PathBuf, E>
     let path = home.join("models.json");
     disk::json(&path, &stripped).map_err(|_| E::Unavailable)?;
     Ok(path)
-}
-
-fn is_notification(frame: &Value, method: &str) -> bool {
-    frame["method"] == method
-        && frame.get("id").is_none()
-        && frame.get("result").is_none()
-        && frame.get("error").is_none()
-        && frame.get("jsonrpc").is_none_or(|v| v == "2.0")
-}
-
-pub(crate) fn reply(frame: &Value, id: u64) -> Result<&Value, E> {
-    if frame["id"].as_u64() != Some(id) || frame.get("method").is_some() {
-        return Err(E::Protocol);
-    }
-    match (frame.get("result"), frame.get("error")) {
-        (Some(result), None) if result.is_object() => Ok(result),
-        (None, Some(error)) if error["code"].as_i64() == Some(-32000) => Err(E::AuthRequired),
-        _ => Err(E::Protocol),
-    }
-}
-
-async fn next_frame(
-    stdout: &mut BufReader<ChildStdout>,
-    remaining: &mut usize,
-) -> Result<Value, E> {
-    let (frame, bytes) = read_frame(stdout, *remaining, true).await?;
-    *remaining = remaining.checked_sub(bytes + 1).ok_or(E::Protocol)?;
-    Ok(frame)
-}
-
-async fn rpc_call(
-    stdin: &mut ChildStdin,
-    stdout: &mut BufReader<ChildStdout>,
-    remaining: &mut usize,
-    id: u64,
-    method: &str,
-    params: Value,
-) -> Result<Value, E> {
-    send_frame(
-        stdin,
-        &json!({"id": id, "method": method, "params": params}),
-    )
-    .await?;
-    let mut started: Option<String> = None;
-    loop {
-        let frame = next_frame(stdout, remaining).await?;
-        if frame.get("id").is_some() {
-            let result = reply(&frame, id)?;
-            if started
-                .as_deref()
-                .is_some_and(|tid| result["thread"]["id"] != tid)
-            {
-                return Err(E::Protocol);
-            }
-            return Ok(result.clone());
-        }
-        match frame["method"].as_str() {
-            Some("account/rateLimits/updated")
-                if is_notification(&frame, "account/rateLimits/updated") => {}
-            Some("account/updated" | "remoteControl/status/changed" | "configWarning") => {}
-            Some("skills/changed") if method == "account/read" && frame["params"] == json!({}) => {}
-            Some("thread/started") if method == "thread/start" && started.is_none() => {
-                started = Some(
-                    short_token(&frame["params"]["thread"]["id"], 256)
-                        .ok_or(E::Protocol)?
-                        .to_owned(),
-                );
-            }
-            _ => return Err(E::Protocol),
-        }
-    }
 }
 
 fn descriptor_from_models(rec: &Record, models: &[Value]) -> Result<AgentDescriptor, E> {
@@ -453,29 +406,34 @@ fn descriptor_from_models(rec: &Record, models: &[Value]) -> Result<AgentDescrip
     })
 }
 
-fn allowed_item_type(item: &Value) -> bool {
-    matches!(
-        item["type"].as_str(),
-        Some("userMessage" | "agentMessage" | "reasoning")
-    )
+#[derive(Clone, Copy)]
+enum Tools<'a> {
+    Disabled,
+    Native(Option<&'a Arc<Grant>>),
 }
 
-/// Runs a probe (`input == None`) or a restricted read-only Plan/Verify turn on stock `codex app-server`.
+/// Runs a probe or a role turn on stock `codex app-server`.
 pub(in super::super) async fn exchange(
     root: &Path,
     cwd: &Path,
     rec: &Record,
     exe: &Path,
     input: Option<&Input<'_>>,
-    stop: watch::Receiver<bool>,
-    shutdown: watch::Receiver<bool>,
+    stop: (watch::Receiver<bool>, watch::Receiver<bool>),
+    grant: Option<&Arc<Grant>>,
 ) -> Result<Ready, RunFailure> {
+    let (stop, shutdown) = stop;
     let pre = |e| fail(e, false);
     if *stop.borrow() || *shutdown.borrow() {
         return Err(pre(E::Cancelled));
     }
     let login = Login::configured().map_err(pre)?;
-    exchange_with_login(root, cwd, rec, exe, &login, input, stop, shutdown).await
+    let tools = if input.is_some() {
+        Tools::Native(grant)
+    } else {
+        Tools::Disabled
+    };
+    exchange_with_login(root, cwd, rec, exe, &login, input, stop, shutdown, tools).await
 }
 
 #[allow(
@@ -491,6 +449,7 @@ async fn exchange_with_login(
     input: Option<&Input<'_>>,
     stop: watch::Receiver<bool>,
     shutdown: watch::Receiver<bool>,
+    tools: Tools<'_>,
 ) -> Result<Ready, RunFailure> {
     let pre = |e| fail(e, false);
     if *stop.borrow() || *shutdown.borrow() {
@@ -503,7 +462,26 @@ async fn exchange_with_login(
         .create(&codex_home)
         .map_err(|_| pre(E::Unavailable))?;
     login.install(&codex_home.join("auth.json")).map_err(pre)?;
-    let catalog_path = if input.is_some() {
+    let native = matches!(tools, Tools::Native(_));
+    let bridge = match tools {
+        Tools::Native(Some(grant)) => Some(Bridge::stdio(grant).map_err(|_| pre(E::Unavailable))?),
+        _ => None,
+    };
+    let plan = match tools {
+        Tools::Native(Some(grant)) => grant
+            .native_plan()
+            .map(|(selection, native)| plan::Binding::new(native, selection, rec, exe, login))
+            .transpose()
+            .map_err(pre)?,
+        _ => None,
+    };
+    let restore = plan
+        .as_ref()
+        .map(|binding| binding.restore(&codex_home, cwd))
+        .transpose()
+        .map_err(pre)?
+        .flatten();
+    let catalog_path = if input.is_some() && !native {
         Some(
             prepare_stripped_catalog(exe, &codex_home)
                 .await
@@ -518,177 +496,147 @@ async fn exchange_with_login(
         .current_dir(cwd)
         .args([
             "app-server",
+            "--strict-config",
             "--listen",
             "stdio://",
             "-c",
             "cli_auth_credentials_store=\"file\"",
         ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("CODEX_HOME", &codex_home)
         .env("HOME", &home.0)
         .env("NO_COLOR", "1");
+    for key in ["LANG", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
 
-    let mut tree = Tree::managed(command, root, None).map_err(pre)?;
+    // Install restrictions before server startup, not just on thread/start.
+    // Do not substitute a post-launch item tripwire for unavailable controls.
+    let mut cfg = json!({
+        "approval_policy":"never", "sandbox_mode":"read-only", "web_search":"disabled",
+        "features": {
+            "shell_tool":false, "view_image":false, "multi_agent":false,
+            "multi_agent_v2":false, "hooks":false, "plugins":false,
+            "apps":false, "goals":false, "code_mode":false
+        },
+        "agents":{"enabled":false}, "mcp_servers":{},
+        "tools":{"update_plan":{"enabled":false},"experimental_request_user_input":{"enabled":false}}
+    });
+    if native {
+        // Keep verified execution controls and the Host-supplied MCP server.
+        // Built-in model tools can use the read-only sandbox.
+        cfg = json!({
+            "approval_policy":"never", "sandbox_mode":"read-only", "web_search":"disabled",
+            "features":{"hooks":false,"plugins":false,"apps":false,"goals":false,
+                "multi_agent":false,"multi_agent_v2":false,"code_mode":false},
+            "agents":{"enabled":false},
+            "mcp_servers":bridge.as_ref().map_or_else(|| json!({}), Bridge::descriptor)
+        });
+    } else if let Some(path) = catalog_path {
+        cfg["model_catalog_json"] = json!(path);
+    }
+    fn configure(cmd: &mut Command, key: &str, value: &Value) {
+        if let Some(map) = value.as_object().filter(|map| !map.is_empty()) {
+            for (name, v) in map {
+                let child = if key.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{key}.{name}")
+                };
+                configure(cmd, &child, v);
+            }
+        } else {
+            let literal = if value.as_object().is_some_and(serde_json::Map::is_empty) {
+                "{}".into()
+            } else {
+                value.to_string()
+            };
+            cmd.arg("-c").arg(format!("{key}={literal}"));
+        }
+    }
+    configure(&mut command, "", &cfg);
+    let scope_root = root.to_owned();
+    let mut tree = tokio::task::spawn_blocking(move || {
+        if native {
+            Tree::required_scope(command, &scope_root, None)
+        } else {
+            Tree::managed(command, &scope_root, None)
+        }
+    })
+    .await
+    .map_err(|_| pre(E::Cancelled))?
+    .map_err(pre)?;
+    if let Some(bridge) = &bridge {
+        let pid = tree.child.id().ok_or_else(|| pre(E::Cancelled))?;
+        let group = tree
+            .scope_cgroup()
+            .ok_or_else(|| pre(E::PolicyUnsupported))?;
+        bridge
+            .bind_scope(pid, group)
+            .map_err(|_| pre(E::PolicyUnsupported))?;
+    }
+    let diagnostics = tree.child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        })
+    });
     let mut stdin = tree.child.stdin.take().expect("piped stdin");
     let mut stdout = BufReader::new(tree.child.stdout.take().expect("piped stdout"));
     let sent = AtomicBool::new(false);
-    let mut remaining = RPC_BUDGET;
-    let mut active_turn: Option<(String, String)> = None;
-
+    let mut cancel = None;
+    let mut checkpoint = None;
     let task = async {
-        let (descriptor, models, effort) = timeout(Duration::from_secs(15), async {
-            tree.verify()?;
-            let init = rpc_call(
-                &mut stdin,
-                &mut stdout,
-                &mut remaining,
-                1,
-                "initialize",
-                json!({
-                    "clientInfo": {"name": "sakti-host", "version": env!("CARGO_PKG_VERSION")},
-                    "capabilities": {"experimentalApi": false}
-                }),
-            )
-            .await?;
-            if init["platformOs"] != "linux"
-                || init["platformFamily"] != "unix"
-                || init["codexHome"] != json!(&codex_home)
-            {
-                return Err(E::PolicyUnsupported);
-            }
-            send_frame(&mut stdin, &json!({"method": "initialized", "params": {}})).await?;
-            let account = rpc_call(
-                &mut stdin,
-                &mut stdout,
-                &mut remaining,
-                2,
-                "account/read",
-                json!({"refreshToken": false}),
-            )
-            .await?;
-            if !login.account_matches(&account) {
-                return Err(E::AuthRequired);
-            }
-            let catalog = rpc_call(
-                &mut stdin,
-                &mut stdout,
-                &mut remaining,
-                3,
-                "model/list",
-                json!({"includeHidden": false, "limit": 128}),
-            )
-            .await?;
-            let models = catalog["data"]
-                .as_array()
-                .filter(|v| v.len() <= 128)
-                .ok_or(E::Protocol)?
-                .clone();
-            if !catalog["nextCursor"].is_null() {
-                return Err(E::UnsupportedConfiguration);
-            }
-            let descriptor = descriptor_from_models(rec, &models)?;
-            let effort =
-                if let Some(input) = input {
-                    if input.config.options.keys().any(|k| k != CODEX_OPTION)
-                        || input.config.model.as_ref().is_some_and(|m| {
-                            !descriptor.models.iter().any(|row| &row.model_id == m)
-                        })
-                    {
-                        return Err(E::UnsupportedConfiguration);
-                    }
-                    input.config.options.get(CODEX_OPTION).cloned()
-                } else {
-                    None
-                };
-            Ok::<_, E>((descriptor, models, effort))
-        })
-        .await
-        .map_err(|_| E::Timeout)??;
-
+        tree.verify()?;
+        let mut io = client::Wire {
+            input: &mut stdin,
+            output: &mut stdout,
+        };
+        let mut client = client::Client::new(login.owner(), !native);
+        client.initialize(&mut io, &codex_home).await?;
+        tracing::debug!(event = "codex_role_initialized");
+        let descriptor = descriptor_from_models(rec, client.models())?;
         let Some(input) = input else {
             return Ok(Ready {
                 descriptor,
                 completion: None,
             });
         };
-
-        let mut cfg = json!({
-            "model_catalog_json": catalog_path.as_deref().ok_or(E::PolicyUnsupported)?,
-            "features": {
-                "shell_tool": false, "view_image": false, "multi_agent": false,
-                "multi_agent_v2": false, "hooks": false, "plugins": false,
-                "apps": false, "goals": false
-            },
-            "agents": {"enabled": false},
-            "mcp_servers": {},
-            "web_search": "disabled",
-            "tools": {
-                "update_plan": {"enabled": false},
-                "experimental_request_user_input": {"enabled": false}
-            }
-        });
-        if let Some(level) = effort.as_deref() {
+        if input.config.options.keys().any(|k| k != CODEX_OPTION)
+            || input
+                .config
+                .model
+                .as_ref()
+                .is_some_and(|m| !descriptor.models.iter().any(|row| &row.model_id == m))
+        {
+            return Err(E::UnsupportedConfiguration);
+        }
+        client.verify_config(&mut io, cwd, &cfg).await?;
+        tracing::debug!(event = "codex_role_config_verified");
+        if let Some(level) = input.config.options.get(CODEX_OPTION) {
             cfg["model_reasoning_effort"] = json!(level);
         }
-
-        let (tid, selected_model, selected_effort) = timeout(Duration::from_secs(15), async {
-            let opened = rpc_call(
-                &mut stdin,
-                &mut stdout,
-                &mut remaining,
-                4,
-                "thread/start",
-                json!({
-                    "cwd": cwd, "model": input.config.model, "modelProvider": "openai",
-                    "ephemeral": true, "approvalPolicy": "never", "approvalsReviewer": "user",
-                    "sandbox": "read-only", "config": cfg
-                }),
-            )
-            .await?;
-            let tid = short_token(&opened["thread"]["id"], 256)
-                .ok_or(E::Protocol)?
-                .to_owned();
-            if opened["approvalPolicy"] != "never"
-                || opened["approvalsReviewer"] != "user"
-                || opened["sandbox"]["type"] != "readOnly"
-                || opened["sandbox"]["networkAccess"] == true
-                || opened["modelProvider"] != "openai"
-                || opened["cwd"] != json!(cwd)
-                || opened["thread"]["cwd"] != json!(cwd)
-                || opened["thread"]["ephemeral"] != true
-            {
-                return Err(E::PolicyUnsupported);
-            }
-            let selected = short_token(&opened["model"], 256)
-                .ok_or(E::Protocol)?
-                .to_owned();
-            let mut matching = models
-                .iter()
-                .filter(|row| row["id"] == selected && row["hidden"] == false);
-            let current = matching.next().ok_or(E::UnsupportedConfiguration)?;
-            if matching.next().is_some()
-                || input
-                    .config
-                    .model
-                    .as_deref()
-                    .is_some_and(|want| want != selected)
-                || effort.as_deref().is_some_and(|want| {
-                    opened["reasoningEffort"].as_str() != Some(want)
-                        || !current["supportedReasoningEfforts"]
-                            .as_array()
-                            .is_some_and(|values| {
-                                values
-                                    .iter()
-                                    .any(|v| v["reasoningEffort"].as_str() == Some(want))
-                            })
-                })
-            {
-                return Err(E::UnsupportedConfiguration);
-            }
-            Ok::<_, E>((tid, selected, opened["reasoningEffort"].clone()))
-        })
-        .await
-        .map_err(|_| E::Timeout)??;
-
+        let mut opening = json!({
+                    "cwd":cwd, "model":input.config.model, "modelProvider":"openai",
+                    "ephemeral":plan.is_none(), "approvalPolicy":"never", "approvalsReviewer":"user",
+                    "sandbox":"read-only", "config":cfg
+        });
+        if let Some(thread) = restore {
+            let params = opening.as_object_mut().ok_or(E::Protocol)?;
+            params.remove("ephemeral");
+            params.insert("threadId".into(), json!(thread));
+            params.insert("excludeTurns".into(), json!(true));
+        }
+        let opened = client.open(&mut io, opening, restore.is_some()).await?;
+        tracing::debug!(
+            event = "codex_role_thread_opened",
+            resumed = restore.is_some()
+        );
+        if let Some(thread) = restore {
+            client.history(&mut io, thread).await?;
+        }
         let items = input
             .prompt
             .as_array()
@@ -705,146 +653,35 @@ async fn exchange_with_login(
             roles::private_empty(cwd)?;
         }
         tree.verify()?;
-        sent.store(true, Ordering::Release);
-        send_frame(
-            &mut stdin,
-            &json!({
-                "id": 5,
-                "method": "turn/start",
-                "params": {
-                    "threadId": tid, "cwd": cwd, "model": selected_model,
-                    "effort": selected_effort, "approvalPolicy": "never",
-                    "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"},
-                    "input": items
-                }
-            }),
-        )
-        .await?;
-
-        let mut announced: Option<String> = None;
-        let turn_id = loop {
-            let frame = timeout(
-                Duration::from_secs(15),
-                next_frame(&mut stdout, &mut remaining),
-            )
-            .await
-            .map_err(|_| E::Timeout)??;
-            if frame.get("id").is_some() {
-                if frame["id"].as_u64() != Some(5) || frame.get("method").is_some() {
-                    return Err(E::PolicyUnsupported);
-                }
-                let result = reply(&frame, 5)?;
-                let key = short_token(&result["turn"]["id"], 256)
-                    .ok_or(E::Protocol)?
-                    .to_owned();
-                if result["turn"]["status"] != "inProgress"
-                    || announced.as_deref().is_some_and(|v| v != key)
-                {
-                    return Err(E::Protocol);
-                }
-                break key;
-            }
-            match frame["method"].as_str() {
-                Some("account/rateLimits/updated")
-                    if is_notification(&frame, "account/rateLimits/updated") => {}
-                Some("configWarning") => {}
-                Some("thread/started") if frame["params"]["thread"]["id"] == tid => {}
-                Some("turn/started")
-                    if announced.is_none() && frame["params"]["threadId"] == tid =>
-                {
-                    announced = Some(
-                        short_token(&frame["params"]["turn"]["id"], 256)
-                            .ok_or(E::Protocol)?
-                            .to_owned(),
-                    );
-                }
-                Some("thread/status/changed" | "mcpServer/startupStatus/updated")
-                    if frame["params"]["threadId"] == tid => {}
-                _ => return Err(E::Protocol),
-            }
-        };
-        active_turn = Some((tid.clone(), turn_id.clone()));
-
-        let mut total = 0usize;
-        let mut nonblank = false;
-        loop {
-            let msg = timeout(
-                Duration::from_secs(45),
-                next_frame(&mut stdout, &mut remaining),
-            )
-            .await
-            .map_err(|_| E::Timeout)??;
-            if msg.get("id").is_some() || msg.get("result").is_some() || msg.get("error").is_some()
-            {
+        if let Some(bridge) = &bridge {
+            client.mcp_ready(&mut io).await?;
+            if !bridge.ready() {
                 return Err(E::PolicyUnsupported);
             }
-            let method = msg["method"].as_str().ok_or(E::Protocol)?;
-            if method == "configWarning" || is_notification(&msg, "account/rateLimits/updated") {
-                continue;
-            }
-            let p = &msg["params"];
-            if p["threadId"] != tid || p.get("turnId").is_some_and(|v| v != &json!(turn_id)) {
-                return Err(E::Protocol);
-            }
-            match method {
-                "turn/started" if announced.is_none() && p["turn"]["id"] == turn_id => {
-                    announced = Some(turn_id.clone());
-                }
-                "turn/completed"
-                    if p["turn"]["id"] == turn_id
-                        && p["turn"]["status"] == "completed"
-                        && p["turn"]["error"].is_null() =>
-                {
-                    return if nonblank {
-                        Ok(Ready {
-                            descriptor,
-                            completion: Some(RunCompletion {
-                                provider_session_id: None,
-                            }),
-                        })
-                    } else {
-                        Err(E::Protocol)
-                    };
-                }
-                "item/agentMessage/delta" if p["turnId"] == turn_id => {
-                    let _ = short_token(&p["itemId"], 256).ok_or(E::Protocol)?;
-                    let delta = p["delta"].as_str().ok_or(E::Protocol)?;
-                    total = total.saturating_add(delta.len());
-                    if total > REPLY_LIMIT {
-                        return Err(E::ReplyTooLarge);
-                    }
-                    nonblank |= !delta.trim().is_empty();
-                    if !delta.is_empty() {
-                        input
-                            .tx
-                            .send(RunEvent::TextDelta(delta.to_owned()))
-                            .await
-                            .map_err(|_| E::Protocol)?;
-                    }
-                }
-                "item/started" | "item/completed" if p["turnId"] == turn_id => {
-                    if !allowed_item_type(&p["item"]) {
-                        return Err(E::PolicyUnsupported);
-                    }
-                }
-                "item/reasoning/textDelta"
-                | "item/reasoning/summaryTextDelta"
-                | "item/reasoning/summaryPartAdded"
-                    if p["turnId"] == turn_id => {}
-                "thread/status/changed"
-                | "thread/tokenUsage/updated"
-                | "thread/name/updated"
-                | "mcpServer/startupStatus/updated" => {}
-                m if m.starts_with("item/commandExecution/")
-                    || m.starts_with("item/fileChange/")
-                    || m.starts_with("item/mcpToolCall/")
-                    || m.starts_with("item/webSearch/") =>
-                {
-                    return Err(E::PolicyUnsupported);
-                }
-                _ => return Err(E::Protocol),
-            }
+            bridge.arm();
         }
+        tracing::debug!(
+            event = "codex_role_dispatch",
+            sakti_tools = bridge.is_some()
+        );
+        sent.store(true, Ordering::Release);
+        client.turn(&mut io, json!({
+            "threadId":opened["thread"]["id"], "cwd":cwd, "model":opened["model"],
+            "effort":opened["reasoningEffort"], "approvalPolicy":"never",
+            "approvalsReviewer":"user", "sandboxPolicy":{"type":"readOnly","networkAccess":false},
+            "input":items
+        }), &mut cancel, Some(input.tx), || {}).await?;
+        if plan.is_some() {
+            let (id, path) = client.rollout_path(&mut io).await?;
+            let model = opened["model"].as_str().ok_or(E::Protocol)?.to_owned();
+            checkpoint = Some((id, path, model));
+        }
+        Ok(Ready {
+            descriptor,
+            completion: Some(RunCompletion {
+                provider_session_id: None,
+            }),
+        })
     };
 
     let result = tokio::select! {
@@ -854,21 +691,41 @@ async fn exchange_with_login(
         r = timeout(Duration::from_secs(180), task) => r.unwrap_or(Err(E::Timeout)),
     };
 
-    if matches!(result, Err(E::Cancelled) | Err(E::Timeout))
-        && let Some((tid, turn_id)) = active_turn
+    if let Some(bridge) = &bridge {
+        bridge.disarm();
+    }
+    if result.is_err()
+        && let Some(frame) = cancel
     {
-        let _ = timeout(
-            Duration::from_secs(2),
-            send_frame(
-                &mut stdin,
-                &json!({"id": 6, "method": "turn/interrupt", "params": {"threadId": tid, "turnId": turn_id}}),
-            ),
-        )
-        .await;
+        let mut io = client::Wire {
+            input: &mut stdin,
+            output: &mut stdout,
+        };
+        let _ = timeout(Duration::from_millis(250), io.send(&frame)).await;
     }
     drop((stdin, stdout));
     let was_sent = sent.load(Ordering::Acquire);
-    tree.reap().await.map_err(|e| fail(e, was_sent))?;
+    let reaped = tree.reap().await;
+    if let Some(task) = diagnostics {
+        task.abort();
+    }
+    reaped.map_err(|e| fail(e, was_sent))?;
+    if let (Some(plan), Some((id, path, model))) = (plan, checkpoint)
+        && result.is_ok()
+    {
+        plan.save(&codex_home, cwd, &id, Path::new(&path), &model)
+            .map_err(|e| fail(e, was_sent))?;
+    }
+    if result.is_ok()
+        && let Some(bridge) = bridge
+    {
+        bridge.finish().await;
+    }
+    if let Tools::Native(Some(grant)) = tools
+        && grant.snapshot_rejected()
+    {
+        return Err(fail(E::Protocol, was_sent));
+    }
     drop(home);
     result.map_err(|e| fail(e, was_sent))
 }
@@ -876,8 +733,9 @@ async fn exchange_with_login(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use client::turn::allowed_item_type;
     use sakti_protocol::AgentConfiguration;
-    use sakti_runtime_contract::DispatchState as D;
+    use sakti_runtime_contract::{DispatchState as D, RunEvent};
     use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
     use tokio::sync::mpsc;
 
@@ -891,13 +749,13 @@ pub(crate) mod tests {
         let account = json!({"account":{"type":"chatgpt"},"requiresOpenaiAuth":true,
             "userId":"user-a","workspaceRouting":{"chatgptAccountId":"workspace-a"}});
         let first = login.bind([1; 32]);
-        assert!(login.account_matches(&account));
+        assert!(login.owner().matches(&account));
         login.workspace = "workspace-b".into();
-        assert!(!login.account_matches(&account));
+        assert!(!login.owner().matches(&account));
         assert_ne!(login.bind([1; 32]), first);
         login.workspace = "workspace-a".into();
         login.user = "user-b".into();
-        assert!(!login.account_matches(&account));
+        assert!(!login.owner().matches(&account));
         assert_ne!(login.bind([1; 32]), first);
     }
 
@@ -937,7 +795,7 @@ pub(crate) mod tests {
         }
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
         let payload = URL_SAFE_NO_PAD.encode(
-            br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"ws","chatgpt_user_id":"usr"}}"#,
+            br#"{"exp":4102444800,"https://api.openai.com/auth":{"chatgpt_account_id":"ws","chatgpt_user_id":"usr"}}"#,
         );
         let jwt = format!("{header}.{payload}.sig");
         let auth = base.join("auth.json");
@@ -950,6 +808,13 @@ pub(crate) mod tests {
         .unwrap();
         fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
         let login = Login::read(&auth).unwrap();
+
+        assert_eq!(login.auth["tokens"]["refresh_token"], "");
+        let expired = URL_SAFE_NO_PAD.encode(br#"{"exp":1,"https://api.openai.com/auth":{"chatgpt_account_id":"ws","chatgpt_user_id":"usr"}}"#);
+        let mut old = login.auth.clone();
+        old["tokens"]["access_token"] = json!(format!("{header}.{expired}.sig"));
+        fs::write(&auth, old.to_string()).unwrap();
+        assert!(matches!(Login::read(&auth), Err(E::AuthRequired)));
 
         let script = base.join("fake-codex");
         fs::write(
@@ -971,8 +836,12 @@ for line in sys.stdin:
     m = json.loads(line)
     meth, mid, p = m.get("method"), m.get("id"), m.get("params") or {}
     if meth == "initialize":
+        assert "--strict-config" in sys.argv
         send({"id": mid, "result": {"codexHome": "/bad" if mode == "home" else os.environ["CODEX_HOME"],
-            "platformFamily": "unix", "platformOs": "linux"}})
+            "platformFamily": "unix", "platformOs": "linux",
+            "userAgent": "" if mode == "bad_server" else "codex/0.174.0 (fixture)"}})
+        if mode == "config_warning":
+            send({"method": "configWarning", "params": {"summary": "unrecognized setting"}})
     elif meth == "account/read":
         send({"id": mid, "result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True,
             "userId": "other" if mode == "auth" else "usr",
@@ -980,6 +849,43 @@ for line in sys.stdin:
     elif meth == "model/list":
         send({"id": mid, "result": {"data": [{"id": "gpt-6-luna", "displayName": "Luna", "hidden": False,
             "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}], "nextCursor": None}})
+    elif meth == "config/read":
+        assert p.get("includeLayers") is True
+        session_cfg = {}
+        for i, arg in enumerate(sys.argv):
+            if arg == "-c":
+                key, v = sys.argv[i + 1].split("=", 1)
+                node = session_cfg
+                parts = key.split(".")
+                for part in parts[:-1]:
+                    node = node.setdefault(part, {})
+                node[parts[-1]] = json.loads(v)
+        cfg = json.loads(json.dumps(session_cfg))
+        if mode == "hooks":
+            cfg["features"]["hooks"] = True
+        # Simulate real Codex 0.174.0/0.176.0 ToolsV2 projection omitting
+        # tools.update_plan and tools.experimental_request_user_input from config.tools.
+        cfg["tools"] = {"web_search": None}
+        origin_meta = {"name": {"type": "sessionFlags"}, "version": "sha256:fixture"}
+        origins = {
+            "tools.update_plan.enabled": origin_meta,
+            "tools.experimental_request_user_input.enabled": origin_meta,
+        }
+        layers = [{"name": {"type": "sessionFlags"}, "version": "sha256:fixture", "config": session_cfg}]
+        if mode == "tool_override":
+            layers.insert(0, {
+                "name": {"type": "legacyManagedConfigTomlFromFile", "file": "/etc/codex/managed_config.toml"},
+                "version": "sha256:managed",
+                "config": {"tools": {"update_plan": {"enabled": True}}},
+            })
+            origins["tools.update_plan.enabled"] = {
+                "name": {"type": "legacyManagedConfigTomlFromFile", "file": "/etc/codex/managed_config.toml"},
+                "version": "sha256:managed",
+            }
+        elif mode == "missing_layers":
+            layers = []
+            origins = {}
+        send({"id": mid, "result": {"config": cfg, "origins": origins, "layers": layers}})
     elif meth == "thread/start":
         cfg = p["config"]
         cat = json.loads(Path(cfg["model_catalog_json"]).read_text())
@@ -995,6 +901,12 @@ for line in sys.stdin:
             continue
         if mode == "req":
             send({"id": 9, "method": "item/commandExecution/requestApproval", "params": {"threadId": "t1"}})
+            continue
+        if mode == "turn_failed":
+            send({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "failed", "error": {"message": "upstream overloaded"}}}})
+            continue
+        if mode == "turn_interrupted":
+            send({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "interrupted", "error": None}}})
             continue
         send({"method": "account/rateLimits/updated", "params": {"rateLimits": {}, "extra": 1}})
         send({"method": "item/agentMessage/delta", "params": {"threadId": "t1", "turnId": "u1", "itemId": "m1", "delta": "ACK"}})
@@ -1022,6 +934,7 @@ for line in sys.stdin:
             None,
             stop.clone(),
             stop.clone(),
+            Tools::Disabled,
         )
         .await
         .expect("probe succeeds");
@@ -1042,6 +955,7 @@ for line in sys.stdin:
             Some(&input),
             stop.clone(),
             stop.clone(),
+            Tools::Disabled,
         )
         .await
         .expect("restricted turn succeeds");
@@ -1051,9 +965,16 @@ for line in sys.stdin:
         for (mode, expected) in [
             ("home", (E::PolicyUnsupported, D::NotDispatched)),
             ("auth", (E::AuthRequired, D::NotDispatched)),
+            ("bad_server", (E::Protocol, D::NotDispatched)),
+            ("config_warning", (E::PolicyUnsupported, D::NotDispatched)),
             ("sandbox", (E::PolicyUnsupported, D::NotDispatched)),
+            ("hooks", (E::PolicyUnsupported, D::NotDispatched)),
+            ("tool_override", (E::PolicyUnsupported, D::NotDispatched)),
+            ("missing_layers", (E::PolicyUnsupported, D::NotDispatched)),
             ("tool", (E::PolicyUnsupported, D::Dispatched)),
             ("req", (E::PolicyUnsupported, D::Dispatched)),
+            ("turn_failed", (E::ProviderFailed, D::Dispatched)),
+            ("turn_interrupted", (E::Cancelled, D::Dispatched)),
         ] {
             fs::write(&mode_file, mode).unwrap();
             let (tx, _rx) = mpsc::channel(4);
@@ -1072,6 +993,7 @@ for line in sys.stdin:
                 Some(&input),
                 stop.clone(),
                 stop.clone(),
+                Tools::Disabled,
             )
             .await
             .err()

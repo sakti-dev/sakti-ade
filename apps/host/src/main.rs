@@ -1,4 +1,6 @@
 mod agents;
+#[cfg(not(test))]
+pub(crate) mod codex;
 mod config;
 mod db;
 mod harnesses;

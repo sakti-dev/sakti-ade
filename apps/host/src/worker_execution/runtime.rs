@@ -261,6 +261,7 @@ pub(super) fn code(e: Code) -> &'static str {
         Code::PolicyUnsupported => "policy_unsupported",
         Code::UnsupportedConfiguration => "unsupported_configuration",
         Code::Protocol => "protocol_error",
+        Code::ProviderFailed => "provider_failed",
         Code::Timeout => "runtime_timeout",
         Code::ReplyTooLarge => "reply_too_large",
         Code::Cancelled => "runtime_cancelled",

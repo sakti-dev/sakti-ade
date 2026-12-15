@@ -272,9 +272,10 @@ and a fresh `session/new`. [pi-acp 0.0.36](https://raw.githubusercontent.com/svk
 streams text and thought separately; normal completion waits for
 `agent_settled`, not a low-level `turn_end` or `agent_end`. Only matching
 assistant text enters the 32 KiB transcript. The Host requires nonblank
-output and the prompt's own `end_turn`. The frame wait is 45 s by default
-and 90 s for Pi turns with a Host tool grant. The overall turn deadline is
-180 s. A timeout discards the partial answer and does not retry the turn.
+output and the prompt's own `end_turn`. The frame wait is 45 s by default.
+Pi turns with a Host tool grant can use the remaining portion of the fixed
+180 s exchange deadline. A timeout discards the partial answer and does not
+retry the turn.
 
 The synthetic `isolated_pi_verify` case splits one exact attribution
 (`\n\n— Kei Inference · @KeiInferenceBot`) across ACP frames after a valid
@@ -345,3 +346,42 @@ that window and rejects requests, errors, foreign scope and malformed envelopes.
 It does not establish causality for the historical failure. For a new failure
 record source, typed code, dispatch/reaped status and presence of output only.
 Never automatically resubmit a possible dispatch.
+
+### Codex cutover: live single-Project acceptance
+
+Use a new **private disposable root per run**, a clean throwaway single-commit
+main repository and the authorized non-production ChatGPT profile above.
+Require the systemd backend. Record the actual installed version and source
+locally. Repeat with Codex absent from trusted PATH and install the pinned
+managed runtime through Host Settings. Run the role and restart commands
+above for each supported source; unavailable controls are a blocker, not a pass.
+
+With the ordinary production Host and UI, choose explicit Codex Plan, Worker
+(Full Access) and independent Verify settings and validated model/effort.
+Create one Project, one Mission and one Work Slice. Ask for one deterministic
+file change and one commit. Confirm Codex Plan stages the proposal through
+Sakti MCP and Independent Verify reads the pinned candidate. Confirm the
+Worker tool family from rollout evidence. Compare exact Git contents with
+the approved specification. Record
+the expected Worker commit locally and finish the Worker if needed. Wait for
+independent Verify to pass, inspect its pinned review and approve Merge
+yourself. Record the approved merged OID. Never seed SQL or accept mock peers.
+
+Run this read-only check at Done, stop the Host normally, restart it with the
+same data and account and run again with the new loopback port and unchanged
+IDs. It never approves, launches or stops anything. It deliberately requires
+one straight-through native Worker dispatch and one immutable reviewer binding.
+
+~~~bash
+SAKTI_CODEX_MISSION_LIVE=1 python3 -I apps/host/tests/native_resume_conformance_fixtures/codex_mission.py "$DATA" "$REPO" "$PORT" "$MID" "$WORKER_OID" "$MERGED_OID"
+~~~
+
+Run the concurrent interrupt, real descendant test and crash cuts separately.
+This checker verifies persisted outcome and publication evidence. The
+disposable driver additionally exercises the installed CLI, approves each
+fixture transition through the Host API, and confirms native Plan resume.
+
+~~~bash
+nix develop .#cargo -c env SAKTI_CODEX_MISSION_LIVE=1 \
+  python3 -I apps/host/tests/native_resume_conformance_fixtures/codex_mission_drive.py
+~~~

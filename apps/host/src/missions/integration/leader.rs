@@ -206,6 +206,7 @@ fn reason(code: RunErrorCode) -> &'static str {
         RunErrorCode::UnsupportedConfiguration => "unsupported_configuration",
         RunErrorCode::PolicyUnsupported => "policy_unsupported",
         RunErrorCode::Protocol => "protocol",
+        RunErrorCode::ProviderFailed => "provider_failed",
         RunErrorCode::ReplyTooLarge => "reply_too_large",
         RunErrorCode::Cancelled => "cancelled",
     }

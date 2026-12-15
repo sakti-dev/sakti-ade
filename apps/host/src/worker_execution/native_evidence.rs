@@ -278,19 +278,19 @@ fn rollout(dir: &Path, cwd: &Path, id: &str) -> Option<PathBuf> {
                 && payload["model_provider"] == "openai"
                 && payload["forked_from_id"].is_null();
         }
-        payload.is_object()
-            && matches!(
-                line["type"].as_str(),
-                Some(
-                    "response_item"
-                        | "compacted"
-                        | "turn_context"
-                        | "event_msg"
-                        | "world_state"
-                        | "token_usage_record"
-                )
-            )
-            && (line["type"] != "turn_context" || payload["cwd"] == json!(cwd))
+        // Only the first record binds the session. Additive body variants
+        // cannot establish progress or history. A conflicting identity,
+        // fork or cwd is corruption even inside a future record type.
+        line["type"]
+            .as_str()
+            .is_some_and(|kind| !kind.is_empty() && kind.len() <= 256 && kind != "session_meta")
+            && payload.is_object()
+            && payload["forked_from_id"].is_null()
+            && payload.get("session_id").is_none_or(|v| v == id)
+            && payload.get("thread_id").is_none_or(|v| v == id)
+            && payload.get("model_provider").is_none_or(|v| v == "openai")
+            && (line["type"] != "turn_context" && payload.get("cwd").is_none()
+                || payload["cwd"] == json!(cwd))
     })?;
     Some(file)
 }

@@ -139,10 +139,7 @@ impl Ports {
                 let mut adapter = reviewer.clone();
                 Box::pin(async move {
                     let prompt = serde_json::to_string(&request);
-                    // Codex app-server runs this role with a stripped tool catalog.
-                    let policy = if let Some((grant, read)) = request.snapshot
-                        && request.reviewer.configuration.agent_id != "codex"
-                    {
+                    let policy = if let Some((grant, read)) = request.snapshot {
                         adapter.harness = grant(&request.run_id, &request.reviewer, read);
                         READ
                     } else {
@@ -495,6 +492,7 @@ fn failed(error: RunFailure) -> Outcome {
         E::UnsupportedConfiguration => "unsupported_configuration",
         E::PolicyUnsupported => "policy_unsupported",
         E::Protocol => "invalid_response",
+        E::ProviderFailed => "provider_failed",
         E::Timeout => "harness_timeout",
         E::ReplyTooLarge => "reply_too_large",
         E::Cancelled => "cancelled",

@@ -112,50 +112,152 @@ fn populated(dir: &Path) -> io::Result<bool> {
     }
 }
 
+fn unit_object_path(unit: &str) -> io::Result<String> {
+    if unit.is_empty()
+        || !unit
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+    {
+        return Err(uncertain());
+    }
+    Ok(format!(
+        "/org/freedesktop/systemd1/unit/{}",
+        unit.replace('-', "_2d").replace('.', "_2e")
+    ))
+}
+
+fn bus_string(line: &str) -> io::Result<&str> {
+    let value = line
+        .strip_prefix("s \"")
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(uncertain)?;
+    if value.is_empty() || value.contains(['\\', '"']) || value.chars().any(char::is_control) {
+        return Err(uncertain());
+    }
+    Ok(value)
+}
+
+fn bus_bool(line: &str) -> io::Result<bool> {
+    match line {
+        "b true" => Ok(true),
+        "b false" => Ok(false),
+        _ => Err(uncertain()),
+    }
+}
+
+fn bus_invocation(line: &str) -> io::Result<String> {
+    let mut parts = line
+        .strip_prefix("ay ")
+        .ok_or_else(uncertain)?
+        .split_ascii_whitespace();
+    if parts.next() != Some("16") {
+        return Err(uncertain());
+    }
+    let mut out = String::with_capacity(32);
+    let mut count = 0usize;
+    for part in parts {
+        let byte: u8 = part.parse().map_err(|_| uncertain())?;
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+        count += 1;
+    }
+    if count != 16 || out.bytes().all(|b| b == b'0') {
+        return Err(uncertain());
+    }
+    Ok(out)
+}
+
 fn delegated() -> io::Result<String> {
-    let manager = run(
-        "systemctl",
+    // Query only the Slice.ControlGroup property via busctl rather than
+    // `systemctl show`, which serializes ~180 properties via GetAll and
+    // saturates user systemd's single-threaded event loop under concurrency.
+    let output = run(
+        "busctl",
         &[
-            "show",
-            "--property=ControlGroup",
-            "--value",
-            "--",
-            "-.slice",
+            "--timeout=1",
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1/unit/_2d_2eslice",
+            "org.freedesktop.systemd1.Slice",
+            "ControlGroup",
         ],
     )?;
-    let path = manager.trim();
+    let mut lines = output.lines();
+    let line = lines.next().ok_or_else(uncertain)?;
+    if lines.next().is_some() {
+        return Err(uncertain());
+    }
+    let path = bus_string(line)?;
     cgroup(path)?;
     Ok(path.into())
 }
 
 fn show(r: &Receipt, pid: Option<u32>) -> io::Result<Live> {
-    let props = run(
-        "systemctl",
+    let obj = unit_object_path(&r.unit)?;
+    let unit_props = run(
+        "busctl",
         &[
-            "show",
-            "--property=Id,LoadState,ActiveState,Transient,Slice,InvocationID,ControlGroup",
-            &r.unit,
+            "--timeout=1",
+            "get-property",
+            "org.freedesktop.systemd1",
+            &obj,
+            "org.freedesktop.systemd1.Unit",
+            "Id",
+            "LoadState",
+            "ActiveState",
+            "Transient",
+            "InvocationID",
         ],
     )?;
-    let get = |key: &str| {
-        let mut values = props.lines().filter_map(|line| line.strip_prefix(key));
-        let value = values.next().ok_or_else(uncertain)?;
-        if value.is_empty() || values.next().is_some() {
-            return Err(uncertain());
-        }
-        Ok(value)
-    };
-    if get("Id=")? != r.unit
-        || get("Slice=")? != r.slice()
-        || get("Transient=")? != "yes"
-        || get("LoadState=")? != "loaded"
-        || (pid.is_some() && get("ActiveState=")? != "active")
+    let unit_lines: Vec<&str> = unit_props.lines().collect();
+    if unit_lines.len() != 5 {
+        return Err(uncertain());
+    }
+    let id = bus_string(unit_lines[0])?;
+    let load_state = bus_string(unit_lines[1])?;
+    let active_state = bus_string(unit_lines[2])?;
+    let transient = bus_bool(unit_lines[3])?;
+    if id != r.unit
+        || !transient
+        || load_state != "loaded"
+        || (pid.is_some() && active_state != "active")
     {
         return Err(uncertain());
     }
-    let group = get("ControlGroup=")?;
-    if group != format!("{}/{}/{}", delegated()?, r.slice(), r.unit) {
+    let invocation = bus_invocation(unit_lines[4])?;
+
+    let scope_props = run(
+        "busctl",
+        &[
+            "--timeout=1",
+            "get-property",
+            "org.freedesktop.systemd1",
+            &obj,
+            "org.freedesktop.systemd1.Scope",
+            "Slice",
+            "ControlGroup",
+            "Delegate",
+        ],
+    )?;
+    let scope_lines: Vec<&str> = scope_props.lines().collect();
+    if scope_lines.len() != 3 {
         return Err(uncertain());
+    }
+    let slice = bus_string(scope_lines[0])?;
+    let group = bus_string(scope_lines[1])?;
+    let delegate = bus_bool(scope_lines[2])?;
+    if slice != r.slice() || delegate {
+        return Err(uncertain());
+    }
+    if group != format!("{}/{}/{}", delegated()?, r.slice(), r.unit)
+        || r.invocation.as_deref().is_some_and(|v| v != invocation)
+        || r.group.as_deref().is_some_and(|v| v != group)
+    {
+        // A positively observed replacement is not a GC race.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "scope binding changed",
+        ));
     }
     let dir = cgroup(group)?;
     let own = fs::read_to_string("/proc/self/cgroup")?;
@@ -167,7 +269,7 @@ fn show(r: &Receipt, pid: Option<u32>) -> io::Result<Live> {
         membership(pid, group)?;
     }
     let live = Live {
-        invocation: get("InvocationID=")?.to_owned(),
+        invocation,
         group: group.into(),
         populated: populated(&dir)?,
     };
@@ -179,25 +281,46 @@ fn show(r: &Receipt, pid: Option<u32>) -> io::Result<Live> {
 
 fn absent(r: &Receipt) -> io::Result<bool> {
     // Never treat failure of show, or an empty /proc listing, as absence.
-    let output = run(
-        "systemctl",
+    // Query exact unit state directly from user systemd in O(1).
+    let obj = unit_object_path(&r.unit)?;
+    let unit_props = run(
+        "busctl",
         &[
-            "list-units",
-            "--all",
-            "--no-legend",
-            "--full",
-            "--plain",
-            &r.unit,
+            "--timeout=1",
+            "get-property",
+            "org.freedesktop.systemd1",
+            &obj,
+            "org.freedesktop.systemd1.Unit",
+            "Id",
+            "LoadState",
+            "ActiveState",
+            "Transient",
+            "InvocationID",
         ],
     )?;
-    if !output.trim().is_empty() {
+    let unit_lines: Vec<&str> = unit_props.lines().collect();
+    if unit_lines.len() != 5 {
+        return Err(uncertain());
+    }
+    if bus_string(unit_lines[0])? != r.unit {
+        return Err(uncertain());
+    }
+    if bus_string(unit_lines[1])? != "not-found"
+        || bus_string(unit_lines[2])? != "inactive"
+        || bus_bool(unit_lines[3])?
+        || unit_lines[4] != "ay 0"
+    {
         return Ok(false);
     }
-    if let Some(group) = &r.group {
-        let path = PathBuf::from(format!("/sys/fs/cgroup{group}"));
-        if path.try_exists()? && populated(&cgroup(group)?)? {
-            return Err(uncertain());
-        }
+    // Even an unbound gate may already have been migrated. Check the
+    // expected kernel path independently of the manager's unit inventory.
+    let group = format!("{}/{}/{}", delegated()?, r.slice(), r.unit);
+    if r.group.as_ref().is_some_and(|expected| expected != &group) {
+        return Err(uncertain());
+    }
+    let path = PathBuf::from(format!("/sys/fs/cgroup{group}"));
+    if path.try_exists()? && populated(&cgroup(&group)?)? {
+        return Err(uncertain());
     }
     Ok(true)
 }
@@ -232,7 +355,10 @@ impl Manager for Systemd {
                 "ssa(sv)a(sa(sv))",
                 &r.unit,
                 "fail",
-                "3",
+                "4",
+                "Delegate",
+                "b",
+                "false",
                 "PIDs",
                 "au",
                 "1",
@@ -272,7 +398,7 @@ impl Manager for Systemd {
     fn inspect(&self, r: &Receipt, pid: Option<u32>) -> io::Result<Option<Live>> {
         match show(r, pid) {
             Ok(live) => Ok(Some(live)),
-            Err(e) if pid.is_none() => {
+            Err(e) if pid.is_none() && e.kind() != io::ErrorKind::InvalidData => {
                 // A just-drained scope can be between removing its cgroup
                 // and GC. Require a successful exact-name query, not a
                 // missing file or a nonzero systemctl status.
@@ -288,7 +414,12 @@ impl Manager for Systemd {
         }
     }
 
-    fn kill(&self, r: &Receipt) -> io::Result<()> {
+    fn kill(&self, _: &Receipt) -> io::Result<()> {
+        // Never perform an unchecked transition on a production scope.
+        Err(uncertain())
+    }
+
+    fn kill_checked(&self, r: &Receipt, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
         let group = r.group.as_deref().ok_or_else(uncertain)?;
         let dir = cgroup(group)?;
         let identity = dir.metadata()?.ino();
@@ -310,6 +441,7 @@ impl Manager for Systemd {
         };
         if let Ok(mut pinned) = kill {
             if current()? {
+                check()?;
                 pinned.write_all(b"1")?;
             }
             return Ok(());
@@ -339,11 +471,20 @@ impl Manager for Systemd {
             if Instant::now() >= deadline {
                 return Err(uncertain());
             }
-            if !current()? {
-                break;
-            }
             for (pid, fd) in pinned {
-                membership(pid, group)?;
+                // No cached authorization across member signals. The pidfd
+                // pins identity even if a member exits while we revalidate.
+                if !current()? {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(uncertain());
+                }
+                check()?;
+                match membership(pid, group) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    result => result?,
+                }
                 // SAFETY: only a fresh pinned member of this exact invocation is targeted.
                 let sent = unsafe {
                     libc::syscall(

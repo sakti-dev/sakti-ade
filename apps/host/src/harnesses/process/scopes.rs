@@ -1,7 +1,8 @@
 //! Host-private receipts. No process identifier on disk is ever a signal target.
 //! The Host data lock excludes predecessors; leases also exclude recovery in
-//! the same process. A failed admission poisons this root until reconciliation.
-use super::{super::disk, systemd::Systemd};
+//! the same process. Required Worker failures hold their own receipt, not
+//! a sibling. Loss of owner or inventory integrity blocks the whole root.
+use super::{super::disk, adopted, systemd::Systemd};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
@@ -53,10 +54,17 @@ pub(crate) struct Receipt {
     boot: String,
     launch: String,
     operation: Option<String>,
+    // Old receipt shape and legacy launch policy stay unchanged.
+    #[serde(default, skip_serializing_if = "legacy")]
+    required: bool,
     pub(crate) unit: String,
     pub(super) invocation: Option<String>,
     pub(super) group: Option<String>,
     empty: bool,
+}
+
+fn legacy(required: &bool) -> bool {
+    !*required
 }
 
 impl Receipt {
@@ -195,15 +203,28 @@ pub(crate) trait Manager: Send + Sync {
     // None means successful exact-name absence. With pid, require actual membership.
     fn inspect(&self, r: &Receipt, pid: Option<u32>) -> io::Result<Option<Live>>;
     fn kill(&self, r: &Receipt) -> io::Result<()>;
+    // The real manager also revalidates immediately before each kernel
+    // action. Keep the single-transition seam for controlled peers.
+    fn kill_checked(&self, r: &Receipt, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        check()?;
+        self.kill(r)
+    }
 }
 
 struct Backend {
     owner: String,
     manager: Option<Arc<dyn Manager>>,
     blocked: AtomicBool,
+    held: Mutex<HashSet<String>>,
 }
 
-type Registry = HashMap<PathBuf, Option<Arc<Backend>>>;
+enum Slot {
+    Recovering,
+    Invalid,
+    Ready(Arc<Backend>),
+}
+
+type Registry = HashMap<PathBuf, Slot>;
 static ROOTS: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 
 fn required() {
@@ -219,26 +240,44 @@ pub(crate) fn recover_owned_scopes(data_root: &Path) -> io::Result<()> {
 
 pub(crate) fn worker_scope_available(root: &Path) -> bool {
     ROOTS.lock().is_ok_and(|roots| {
-        roots
-            .get(root)
-            .and_then(Option::as_deref)
-            .is_some_and(|backend| {
-                backend.manager.is_some() && !backend.blocked.load(Ordering::Acquire)
-            })
+        matches!(roots.get(root), Some(Slot::Ready(backend))
+            if backend.manager.is_some() && !backend.blocked.load(Ordering::Acquire))
     })
 }
 
 pub(crate) fn recover(root: &Path, manager: Arc<dyn Manager>) -> io::Result<()> {
-    let mut roots = ROOTS.lock().map_err(|_| uncertain())?;
-    if let Some(Some(current)) = roots.get(root)
-        && Arc::strong_count(current) != 1
+    select(root, manager, true)
+}
+
+// Do not hold the global registry lock over any systemd call. The per-root
+// reservation rejects concurrent admission/recovery until inventory is stable.
+fn select(root: &Path, manager: Arc<dyn Manager>, recover: bool) -> io::Result<()> {
     {
-        return Err(uncertain());
+        let mut roots = ROOTS.lock().map_err(|_| uncertain())?;
+        match roots.get(root) {
+            Some(Slot::Recovering) => return Err(uncertain()),
+            Some(Slot::Invalid) if !recover => return Err(uncertain()),
+            Some(Slot::Ready(_)) if !recover => return Ok(()),
+            Some(Slot::Ready(current)) if Arc::strong_count(current) != 1 => {
+                return Err(uncertain());
+            }
+            _ => {}
+        }
+        roots.insert(root.to_owned(), Slot::Recovering);
     }
-    roots.insert(root.to_owned(), None);
-    let selected = initialize(root, manager, true).inspect_err(|_| required())?;
-    roots.insert(root.to_owned(), Some(Arc::new(selected)));
-    Ok(())
+    let selected = initialize(root, manager, recover);
+    let mut roots = ROOTS.lock().map_err(|_| uncertain())?;
+    match selected {
+        Ok(backend) => {
+            roots.insert(root.to_owned(), Slot::Ready(Arc::new(backend)));
+            Ok(())
+        }
+        Err(e) => {
+            roots.insert(root.to_owned(), Slot::Invalid);
+            required();
+            Err(e)
+        }
+    }
 }
 
 fn initialize(root: &Path, manager: Arc<dyn Manager>, recover: bool) -> io::Result<Backend> {
@@ -271,8 +310,18 @@ fn initialize(root: &Path, manager: Arc<dyn Manager>, recover: bool) -> io::Resu
             pending.push(receipt);
         }
     }
+    let mut held = HashSet::new();
     for receipt in pending {
-        finish(root, &receipt, manager.as_ref())?;
+        if let Err(error) = finish(root, &receipt, manager.as_ref(), None) {
+            // A scoped Worker can remain held by worker_runs and its marker.
+            // Preserve the stricter startup contract for pre-existing routes.
+            if !receipt.required {
+                return Err(error);
+            }
+            unchanged(root, &receipt)?;
+            held.insert(receipt.launch);
+            required();
+        }
     }
     let manager = if manager.available() && boot().is_ok() {
         tracing::info!(event = "worker_containment_enabled", backend = "systemd");
@@ -288,6 +337,7 @@ fn initialize(root: &Path, manager: Arc<dyn Manager>, recover: bool) -> io::Resu
         owner: key,
         manager,
         blocked: AtomicBool::new(false),
+        held: Mutex::new(held),
     })
 }
 
@@ -310,6 +360,15 @@ pub(crate) fn worker_scope_proven_empty(
         }
         return Ok(None);
     };
+    {
+        let roots = ROOTS.lock().map_err(|_| uncertain())?;
+        match roots.get(data_root) {
+            Some(Slot::Ready(backend))
+                if backend.owner == key && !backend.blocked.load(Ordering::Acquire) => {}
+            Some(_) => return Err(uncertain()),
+            None => {}
+        }
+    }
     let path = data_root
         .join("acp-scopes")
         .join(format!("worker-{operation_id}.json"));
@@ -335,7 +394,19 @@ pub(crate) fn worker_scope_proven_empty(
     let manager = {
         let roots = ROOTS.lock().map_err(|_| uncertain())?;
         match roots.get(data_root) {
-            Some(Some(backend)) if backend.owner == key => {
+            Some(Slot::Ready(backend)) if backend.owner == key => {
+                // The async Worker's final gate also reads failed receipts.
+                // A held launch needs independent startup reconciliation;
+                // never poll a failing manager again on that gate's thread.
+                if r.required
+                    && backend
+                        .held
+                        .lock()
+                        .map_err(|_| uncertain())?
+                        .contains(&r.launch)
+                {
+                    return Err(uncertain());
+                }
                 backend.manager.clone().ok_or_else(uncertain)?
             }
             Some(_) => return Err(uncertain()),
@@ -352,20 +423,32 @@ pub(super) struct Scope {
     root: PathBuf,
     backend: Arc<Backend>,
     receipt: Receipt,
+    held: AtomicBool,
 }
 
 impl Scope {
-    pub(super) fn begin(root: &Path, operation: Option<&str>) -> io::Result<Option<Self>> {
-        let mut roots = ROOTS.lock().map_err(|_| uncertain())?;
-        if !roots.contains_key(root) {
-            let selected = initialize(root, Arc::new(Systemd), false)?;
-            roots.insert(root.to_owned(), Some(Arc::new(selected)));
+    pub(super) fn cgroup(&self) -> Option<&str> {
+        self.receipt.group.as_deref()
+    }
+
+    pub(super) fn begin(
+        root: &Path,
+        operation: Option<&str>,
+        required: bool,
+    ) -> io::Result<Option<Self>> {
+        if operation.is_some_and(|op| !uuid(op)) {
+            return Err(uncertain());
         }
-        let backend = roots.get(root).cloned().flatten().ok_or_else(uncertain)?;
+        select(root, Arc::new(Systemd), false)?;
+        let roots = ROOTS.lock().map_err(|_| uncertain())?;
+        let Some(Slot::Ready(backend)) = roots.get(root) else {
+            return Err(uncertain());
+        };
+        let backend = backend.clone();
         if backend.blocked.load(Ordering::Acquire)
-            || owner(root, false)?.as_ref() != Some(&backend.owner)
-            || operation.is_some_and(|op| !uuid(op))
+            || !owner(root, false).is_ok_and(|key| key.as_ref() == Some(&backend.owner))
         {
+            backend.blocked.store(true, Ordering::Release);
             return Err(uncertain());
         }
         if let Some(operation) = operation {
@@ -389,6 +472,7 @@ impl Scope {
             boot: boot()?,
             launch,
             operation: operation.map(str::to_owned),
+            required,
             invocation: None,
             group: None,
             empty: false,
@@ -406,6 +490,7 @@ impl Scope {
             root: root.to_owned(),
             backend,
             receipt,
+            held: AtomicBool::new(false),
         }))
     }
 
@@ -414,15 +499,14 @@ impl Scope {
     }
 
     fn unchanged(&self) -> io::Result<PathBuf> {
-        let path = self.receipt.file(&self.root.join("acp-scopes"));
         if self.backend.blocked.load(Ordering::Acquire)
-            || owner(&self.root, false)?.as_ref() != Some(&self.backend.owner)
-            || Receipt::load(&path, &self.backend.owner)? != self.receipt
             || self.receipt.boot != boot()?
+            || self.receipt.owner != self.backend.owner
         {
             return Err(uncertain());
         }
-        Ok(path)
+        unchanged(&self.root, &self.receipt)
+            .inspect_err(|_| self.backend.blocked.store(true, Ordering::Release))
     }
 
     pub(super) fn admit(&mut self, pid: u32) -> io::Result<()> {
@@ -450,63 +534,133 @@ impl Scope {
             .manager()?
             .inspect(&self.receipt, Some(pid))?
             .ok_or_else(uncertain)?;
-        if !live.populated || !self.receipt.matches(&live) {
+        if !live.populated || !self.receipt.matches(&live) || self.held.load(Ordering::Acquire) {
             return Err(uncertain());
         }
+        self.unchanged()?;
         Ok(())
     }
 
     pub(super) fn block(&self) {
-        self.backend.blocked.store(true, Ordering::Release);
+        self.held.store(true, Ordering::Release);
+        if self.receipt.required {
+            if let Ok(mut held) = self.backend.held.lock() {
+                held.insert(self.receipt.launch.clone());
+            } else {
+                self.backend.blocked.store(true, Ordering::Release);
+            }
+        }
+        // A failed manager call is not evidence that a different
+        // operation's receipt or binding is bad.
+        if unchanged(&self.root, &self.receipt).is_err() {
+            self.backend.blocked.store(true, Ordering::Release);
+        }
         required();
     }
 
     pub(super) fn close(self) -> io::Result<()> {
-        finish(&self.root, &self.receipt, self.manager()?).inspect_err(|_| self.block())
+        finish(&self.root, &self.receipt, self.manager()?, None).inspect_err(|_| self.block())
+    }
+
+    pub(super) fn close_worker(self, mut wait: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+        finish(
+            &self.root,
+            &self.receipt,
+            self.manager()?,
+            Some((&mut wait, &self.held)),
+        )
+        .inspect_err(|_| self.block())
     }
 }
 
-fn finish(root: &Path, r: &Receipt, manager: &dyn Manager) -> io::Result<()> {
-    let dir = root.join("acp-scopes");
-    let path = r.file(&dir);
-    let unchanged = || {
-        if owner(root, false)?.as_ref() != Some(&r.owner) || Receipt::load(&path, &r.owner)? != *r {
-            Err(uncertain())
-        } else {
-            Ok(())
+fn unchanged(root: &Path, r: &Receipt) -> io::Result<PathBuf> {
+    let path = r.file(&root.join("acp-scopes"));
+    if owner(root, false)?.as_ref() != Some(&r.owner) || Receipt::load(&path, &r.owner)? != *r {
+        return Err(uncertain());
+    }
+    Ok(path)
+}
+
+fn quiesce(root: &Path, r: &Receipt, manager: &dyn Manager) -> io::Result<()> {
+    unchanged(root, r)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut signalled = false;
+    while let Some(live) = manager.inspect(r, None)? {
+        if !r.matches(&live) {
+            // Includes a present but never-bound gate. It must expire on
+            // parent loss; neither a unit name nor a PID permits a stop.
+            return Err(uncertain());
         }
+        if !live.populated {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(uncertain());
+        }
+        if !signalled {
+            manager.kill_checked(r, &|| {
+                unchanged(root, r)?;
+                if r.boot != boot()? {
+                    return Err(uncertain());
+                }
+                Ok(())
+            })?;
+            signalled = true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+
+type DirectWait<'a> = (&'a mut dyn FnMut() -> io::Result<()>, &'a AtomicBool);
+
+fn finish(
+    root: &Path,
+    r: &Receipt,
+    manager: &dyn Manager,
+    direct: Option<DirectWait<'_>>,
+) -> io::Result<()> {
+    let recovery = direct.is_none();
+    let same_boot = boot().map(|current| current == r.boot);
+    let drained = match same_boot {
+        Ok(true) => quiesce(root, r, manager),
+        Ok(false) if recovery => Ok(()),
+        _ => Err(uncertain()),
     };
-    unchanged()?;
-    if r.boot == boot()? {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut signalled = false;
-        while let Some(live) = manager.inspect(r, None)? {
-            if !r.matches(&live) {
-                // Includes a present but never-bound gate. It must expire on
-                // parent loss; neither a unit name nor a PID permits a stop.
-                return Err(uncertain());
-            }
-            if !live.populated {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(uncertain());
-            }
-            if !signalled {
-                unchanged()?;
-                manager.kill(r)?;
-                signalled = true;
-            }
-            thread::sleep(Duration::from_millis(15));
+    // Even a failed observation cannot abandon our owned direct child.
+    let held = if let Some((wait, held)) = direct {
+        wait()?;
+        held.load(Ordering::Acquire)
+    } else {
+        false
+    };
+    drained?;
+    if r.required && r.boot == boot()? {
+        unchanged(root, r)?;
+        if let Some(group) = &r.group {
+            adopted::drain(group, recovery)?;
+        }
+        // No retry of a destructive action. A changed binding, renewed
+        // population or loss of the manager after the wait is not proof.
+        if manager
+            .inspect(r, None)?
+            .is_some_and(|live| !r.matches(&live) || live.populated)
+        {
+            return Err(uncertain());
         }
     }
-    unchanged()?;
+    if held {
+        // A failed live verification can be resolved only by independent
+        // admission-time recovery, not by this same operation's finalizer.
+        return Err(uncertain());
+    }
+    let path = unchanged(root, r)?;
     if r.operation.is_some() {
         let mut proof = r.clone();
         proof.empty = true;
         disk::json(&path, &proof)
     } else {
         fs::remove_file(&path)?;
-        fs::File::open(dir)?.sync_all()
+        fs::File::open(root.join("acp-scopes"))?.sync_all()
     }
 }

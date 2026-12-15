@@ -1,6 +1,7 @@
-// Managed native Pi 0.99.0 only. No packages, shell, server discovery or
-// caller-selected extension. See https://docs.pi.dev/latest/extensions .
+// Managed native Pi 0.99.0. Only inspection tools and the Host grant are active.
+import {realpath} from "node:fs/promises";
 import {createConnection} from "node:net";
+import {isAbsolute, relative, resolve, sep} from "node:path";
 
 const address = process.env.SAKTI_LIFECYCLE_SOCKET;
 const review = process.env.SAKTI_PI_REVIEW_SCHEMA;
@@ -47,23 +48,40 @@ function rpc(method, params) {
 
 export default function install(pi) {
     let ready = false;
+    const inspection = review === undefined ? ["read", "grep", "find", "ls"] : [];
     const allowed = new Set();
     const denied = {block:true, reason:"Only this turn's Sakti tools are available"};
     pi.on("tool_call", async event => {
         if (!ready || !allowed.has(event.toolName) || event.parentToolCallId) return denied;
+        if (inspection.includes(event.toolName)) {
+            try {
+                const cwd = await realpath(process.cwd());
+                const target = await realpath(resolve(cwd, event.input.path || "."));
+                const offset = relative(cwd, target);
+                if (offset === ".." || offset.startsWith(".." + sep) || isAbsolute(offset)) return denied;
+            } catch {
+                return denied;
+            }
+        }
     });
     pi.on("session_start", async () => {
         ready = false;
+        allowed.clear();
         try {
             pi.setActiveTools([]);
+            for (const tool of pi.getAllTools()) {
+                if (inspection.includes(tool.name)) allowed.add(tool.name);
+            }
             // A Verify session has no discovery route, even via this private
             // socket. Its one descriptor comes from the managed Host launch.
             const tools = review === undefined
                 ? (await rpc("tools/list", {})).tools : [JSON.parse(review)];
             if (review !== undefined && tools[0]?.name !== "read_review_file") throw new Error();
+            const hostNames = [];
             for (const tool of tools) {
                 if (pi.getAllTools().some(t => t.name === tool.name)) throw new Error();
                 allowed.add(tool.name);
+                hostNames.push(tool.name);
                 pi.registerTool({
                     name: tool.name, label: tool.name, description: tool.description,
                     parameters: tool.inputSchema, exposure: "direct",
@@ -71,7 +89,7 @@ export default function install(pi) {
                         if (!ready) throw new Error("Sakti tools not active");
                         if (review !== undefined) {
                             const active = pi.getActiveTools();
-                            if (active.length !== 1 || active[0] !== tool.name) throw new Error("Invalid review grant");
+                            if (!active.includes(tool.name) || active.some(name => !allowed.has(name))) throw new Error("Invalid review grant");
                         }
                         const reply = await rpc("tools/call", {name:tool.name, arguments:args});
                         return {content:reply.content, details:reply.structuredContent};
@@ -82,7 +100,7 @@ export default function install(pi) {
             pi.setActiveTools(names);
             const active = pi.getActiveTools();
             if (active.length !== names.length || active.some(name => !allowed.has(name))) throw new Error();
-            await rpc("_sakti/ready", {names});
+            await rpc("_sakti/ready", {names:hostNames});
             ready = true;
         } catch {
             pi.setActiveTools([]);

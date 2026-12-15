@@ -44,6 +44,8 @@ use tokio::{
 pub(crate) mod acp;
 #[path = "../vibe/codedb.rs"]
 pub(crate) mod codedb_vibe;
+#[path = "driver.rs"]
+mod codex_driver;
 
 pub(crate) type Exchange<'a> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>;
 
@@ -132,6 +134,9 @@ fn checked_install(h: &Harnesses, spec: &Spec) -> Option<(PathBuf, Value)> {
 }
 
 pub(crate) fn native_verified(h: &Harnesses, run: &WorkerRun, spec: &Spec) -> Option<Verified> {
+    if spec.id == "codex" && !super::process::worker_scope_available(&run.data_root) {
+        return None;
+    }
     validate(h, run, spec).ok()?;
     let (exe, receipt) = checked_install(h, spec)?;
     let base = h.0.root.join("harnesses").join(spec.id);
@@ -191,7 +196,7 @@ fn codex_install(h: &Harnesses, spec: &Spec) -> Option<(PathBuf, Value)> {
 }
 
 pub(crate) use super::providers::codex::{
-    Login as CodexLogin, locate_managed as locate_codex, reply as codex_reply,
+    Login as CodexLogin, client, locate_managed as locate_codex,
 };
 
 pub(crate) fn vibe_keyring_verified(
@@ -251,7 +256,9 @@ pub(crate) fn vibe_principal(
 }
 
 pub(crate) fn describe(h: &Harnesses, spec: &Spec) -> ProviderCapability {
-    let ready = (spec.id == "codex" && local_codex(h).is_some()) || installed(h, spec).is_some();
+    let supported = spec.id != "codex" || super::process::worker_scope_available(&h.0.root);
+    let ready = supported
+        && ((spec.id == "codex" && local_codex(h).is_some()) || installed(h, spec).is_some());
     ProviderCapability {
         agent_id: spec.id.into(),
         ready,
@@ -261,7 +268,14 @@ pub(crate) fn describe(h: &Harnesses, spec: &Spec) -> ProviderCapability {
             restart_on_change: true,
             pending_action_resume: Resume::NoPendingAction,
         }],
-        blocker: (!ready).then(|| "runtime_unavailable".into()),
+        blocker: (!ready).then(|| {
+            (if supported {
+                "runtime_unavailable"
+            } else {
+                "policy_unsupported"
+            })
+            .into()
+        }),
     }
 }
 
@@ -359,10 +373,12 @@ fn validate(h: &Harnesses, run: &WorkerRun, spec: &Spec) -> Result<String, E> {
     Ok(prompt)
 }
 
-struct Home(PathBuf, String);
+struct Home(PathBuf, String, bool);
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.2 {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -372,6 +388,9 @@ fn command(
     run: &WorkerRun,
     native: Option<&Native>,
 ) -> Result<(Command, Home, String, Option<Value>), E> {
+    if spec.id == "codex" && !super::process::worker_scope_available(&run.data_root) {
+        return Err(E::PolicyUnsupported);
+    }
     let base = validate(h, run, spec)?;
     if let Some((_, store, _, _)) = native
         && (!matches_store(run, store)
@@ -394,17 +413,21 @@ fn command(
     let harnesses = h.0.root.join("harnesses");
     let base = match auth {
         WorkerAuth::VibeKeyring => harnesses.join("worker-homes"),
-        WorkerAuth::CodexLogin => super::providers::codex::login_homes(&h.0.root),
+        WorkerAuth::CodexLogin => harnesses.join("codex/scoped-homes"),
         WorkerAuth::Slot => harnesses.join(spec.id).join("worker-homes"),
     };
     disk::directory(&base).map_err(|_| E::Unavailable)?;
     git::exact(&base).map_err(|_| E::Unavailable)?;
-    let path = base.join(uuid::Uuid::new_v4().to_string());
+    let path = if spec.id == "codex" {
+        base.join(&run.operation_id)
+    } else {
+        base.join(uuid::Uuid::new_v4().to_string())
+    };
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&path)
         .map_err(|_| E::Unavailable)?;
-    let mut home = Home(path, String::new());
+    let mut home = Home(path, String::new(), true);
     if auth == WorkerAuth::Slot {
         home.1 = worker_key(&home.0, spec.credential)?;
     }
@@ -541,7 +564,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             let config = native.clone();
             let setup =
                 tokio::task::spawn_blocking(move || command(&h, spec, &input, config.as_ref()));
-            let (mut cmd, home, prompt, mcp_server) = tokio::select! {
+            let (mut cmd, mut home, prompt, mcp_server) = tokio::select! {
                 biased;
                 _ = stop.wait_for(|v| *v) => return Err(pre(E::Cancelled)),
                 _ = shutdown.wait_for(|v| *v) => return Err(pre(E::Cancelled)),
@@ -555,6 +578,17 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             let mut command_grant = None;
             let mut lifecycle = None;
             let mut worker_hints = String::new();
+            let scoped = spec.id == "codex";
+            if scoped
+                && let Some(grant) = toolkits::worker(&run.data_root, &run.cwd, &run.operation_id)
+                    .await
+                    .filter(|grant| grant.worker_matches(&run.selection.configuration))
+            {
+                lifecycle =
+                    Some(toolkits::mcp::Bridge::stdio(&grant).map_err(|_| pre(E::Unavailable))?);
+                worker_hints.push('\n');
+                worker_hints.push_str(&grant.guidance());
+            }
             if keyring {
                 command_grant = vibe_codedb_command::prepare(
                     &mut cmd,
@@ -587,16 +621,61 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             {
                 return Err(pre(E::Cancelled));
             }
-            let mut tree =
-                Tree::managed(cmd, &run.data_root, Some(&run.operation_id)).map_err(pre)?;
+            let mut tree = if scoped {
+                // Disarm automatic removal before ownership leaves this task.
+                // Recovery retains the operation home on uncertain launch.
+                home.2 = false;
+                let root = run.data_root.clone();
+                let op = run.operation_id.clone();
+                match tokio::task::spawn_blocking(move || {
+                    Tree::required_worker_scope(cmd, &root, &op)
+                })
+                .await
+                .unwrap_or(Err(E::Cancelled))
+                {
+                    Ok(tree) => tree,
+                    Err(E::Cancelled) => {
+                        let _ = events.send(WorkerEvent::ReapFailed).await;
+                        return Err(pre(E::Cancelled));
+                    }
+                    Err(error) => {
+                        home.2 = true;
+                        return Err(pre(error));
+                    }
+                }
+            } else {
+                Tree::managed(cmd, &run.data_root, Some(&run.operation_id)).map_err(pre)?
+            };
+            let stderr = if scoped {
+                tree.child.stderr.take().map(codex_driver::drain)
+            } else {
+                None
+            };
             let group = tree.child.id().unwrap_or(0);
             if let Some(bridge) = &lifecycle {
-                bridge.bind(group);
+                if scoped {
+                    let bound = tree
+                        .scope_cgroup()
+                        .is_some_and(|scope| bridge.bind_scope(group, scope).is_ok());
+                    if !bound {
+                        home.2 = codex_driver::cleanup(tree, &run).await;
+                        if !home.2 {
+                            let _ = events.send(WorkerEvent::ReapFailed).await;
+                        }
+                        return Err(pre(E::PolicyUnsupported));
+                    }
+                } else {
+                    bridge.bind(group);
+                }
             }
+            let input = tree.child.stdin.take().expect("Tree uses piped stdin");
+            let output = BufReader::new(tree.child.stdout.take().expect("Tree uses piped stdout"));
+            let tree = Arc::new(tree);
             let mut rpc = Rpc {
-                input: tree.child.stdin.take().expect("Tree uses piped stdin"),
-                output: BufReader::new(tree.child.stdout.take().expect("Tree uses piped stdout")),
+                input,
+                output,
                 tree: &tree,
+                scoped_op: scoped.then_some(run.operation_id.as_str()),
                 mcp_server,
                 native: native.as_ref().map(|(_, store, _, _)| NativeState {
                     operation: &run.operation_id,
@@ -628,7 +707,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 if group < 2 || unsafe { libc::getpgid(group as i32) } != group as i32 {
                     return Err(E::Protocol);
                 }
-                rpc.membership()?;
+                rpc.membership().await?;
                 let (ack, accepted) = oneshot::channel();
                 timeout_at(rpc.first, async {
                     events
@@ -639,7 +718,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 })
                 .await
                 .map_err(|_| E::Timeout)??;
-                rpc.membership()?;
+                rpc.membership().await?;
                 if let Some((provider, store, _, _)) = &native {
                     (provider.exchange)(&mut rpc, &run, prompt, store).await?;
                     if !rpc.sent {
@@ -660,11 +739,15 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             if result.is_err()
                 && let Some(cancel) = rpc.cancel.take()
             {
-                let _ = timeout(Duration::from_millis(100), rpc.send(&cancel)).await;
+                if scoped {
+                    let _ = timeout(Duration::from_millis(100), rpc.codex_io().send(&cancel)).await;
+                } else {
+                    let _ = timeout(Duration::from_millis(100), rpc.send(&cancel)).await;
+                }
             }
             // A terminal frame by itself cannot prove that the runner stopped.
-            // Close stdin and never serve a late request. Require clean EOF and
-            // exit; Tree then reaps any remaining descendants even on failure.
+            // Close stdin; never serve a late request. The scoped route
+            // requires an independent durable empty proof, not stdout EOF.
             if result.is_ok()
                 && let Some(bridge) = &lifecycle
                 && let Some(report) = bridge.finish().await
@@ -683,10 +766,15 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             }
             drop(lifecycle);
             drop(input);
+            // Cancellation can race an in-flight live membership check.
+            let Some(mut tree) = codex_driver::reclaim(tree).await else {
+                let _ = events.send(WorkerEvent::ReapFailed).await;
+                return Err(failure(E::Cancelled, true));
+            };
             if result.is_ok() {
                 let exit = async {
                     let mut trailing = [0; 1];
-                    if output.read(&mut trailing).await.map_err(|_| E::Protocol)? != 0
+                    if (!scoped && output.read(&mut trailing).await.map_err(|_| E::Protocol)? != 0)
                         || !tree.child.wait().await.map_err(|_| E::Protocol)?.success()
                     {
                         return Err(E::Protocol);
@@ -702,18 +790,30 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 // Vibe can finish the turn and persist its checkpoint while
                 // its background client keeps stdout open. Stop the owned
                 // scope below and require the checkpoint at the Host fence.
-                if keyring && result == Err(E::Timeout) {
+                if (keyring || scoped) && result == Err(E::Timeout) {
                     result = Ok(());
                 }
             }
-            let reaped = matches!(timeout(Duration::from_secs(4), tree.reap()).await, Ok(Ok(())))
-                && group > 1
-                // SAFETY: signal 0 verifies group absence, never sends a signal.
-                && unsafe { libc::kill(-(group as i32), 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            let reaped = if scoped {
+                let empty = codex_driver::cleanup(tree, &run).await;
+                home.2 = empty;
+                if let Some(task) = stderr {
+                    task.abort();
+                }
+                empty
+            } else {
+                matches!(timeout(Duration::from_secs(4), tree.reap()).await, Ok(Ok(())))
+                    && group > 1
+                    // SAFETY: legacy signal 0 verifies group absence, never sends a signal.
+                    && unsafe { libc::kill(-(group as i32), 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            };
             if !reaped {
                 let _ = events.send(WorkerEvent::ReapFailed).await;
-                return Err(failure(E::Protocol, true));
+                return Err(failure(
+                    if scoped { E::Cancelled } else { E::Protocol },
+                    true,
+                ));
             }
             if !text.is_empty() && events.send(WorkerEvent::Text(text)).await.is_err() {
                 result = Err(E::Cancelled);
@@ -789,7 +889,8 @@ pub(crate) async fn read_frame(
 }
 
 pub(crate) struct Rpc<'a> {
-    tree: &'a Tree,
+    tree: &'a Arc<Tree>,
+    scoped_op: Option<&'a str>,
     keyring: bool,
     codex_login: bool,
     command_grant: Option<&'a vibe_codedb_command::CommandGrant>,
@@ -818,7 +919,22 @@ pub(crate) struct Rpc<'a> {
 }
 
 impl Rpc<'_> {
-    fn membership(&self) -> Result<(), E> {
+    async fn membership(&self) -> Result<(), E> {
+        if let Some(op) = self.scoped_op {
+            self.active()?;
+            let tree = Arc::clone(self.tree);
+            let root = self.root.to_owned();
+            let operation = op.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                tree.verify()?;
+                match super::worker_scope_proven_empty(&root, &operation) {
+                    Ok(Some(false)) => Ok(()),
+                    _ => Err(E::Cancelled),
+                }
+            })
+            .await
+            .map_err(|_| E::Cancelled)?;
+        }
         self.tree.verify()?;
         if let Some(native) = &self.native {
             self.active()?;
@@ -838,7 +954,7 @@ impl Rpc<'_> {
         run: &WorkerRun,
         request: Request,
     ) -> Result<Response, E> {
-        self.membership()?;
+        self.membership().await?;
         let native = self.native.as_mut().ok_or(E::PolicyUnsupported)?;
         // A timeout, cancelled oneshot or malformed response closes this
         // handshake. The Host independently enforces the same ordering.
@@ -872,7 +988,7 @@ impl Rpc<'_> {
         })
         .await
         .map_err(|_| E::Timeout)??;
-        self.membership()?;
+        self.membership().await?;
         let native = self.native.as_mut().ok_or(E::PolicyUnsupported)?;
         if !matches_store(run, native.store) {
             return Err(E::PolicyUnsupported);
@@ -889,10 +1005,6 @@ impl Rpc<'_> {
         }
         native.phase = expected;
         Ok(response)
-    }
-
-    pub(crate) fn is_native(&self) -> bool {
-        self.native.is_some()
     }
 
     pub(crate) async fn confirm_principal(
@@ -959,7 +1071,7 @@ impl Rpc<'_> {
         store: &Path,
         restore: Option<String>,
     ) -> Result<Option<String>, E> {
-        self.membership()?;
+        self.membership().await?;
         if let Some(id) = restore {
             if evidence::session(run, store, &id) {
                 return Ok(Some(id));
@@ -1044,7 +1156,7 @@ impl Rpc<'_> {
             return Err(E::Protocol);
         }
         let (ack, accepted) = oneshot::channel();
-        self.membership()?;
+        self.membership().await?;
         // Only setup metadata may race the durable ack. Never process a queued
         // action request as though it arrived after the prompt.
         let events = self.events;
@@ -1063,7 +1175,7 @@ impl Rpc<'_> {
                     let frame = self.next().await?;
                     if frame.get("id").is_some() || !idle(&frame) {
                         #[cfg(test)]
-                        if self.keyring || self.codex_login {
+                        if self.keyring {
                             tracing::info!(event = "conformance_provider_rpc", stage = "unexpected_pre_dispatch_frame",
                                 method = frame["method"].as_str().unwrap_or("response"),
                                 update = frame["params"]["update"]["sessionUpdate"].as_str().unwrap_or("unknown"));
@@ -1077,7 +1189,7 @@ impl Rpc<'_> {
                 }
             }
         }
-        self.membership()?;
+        self.membership().await?;
         // Even a partial write is an ambiguous dispatch. Never retry in this port.
         self.active()?;
         if let Some(grant) = self.command_grant {

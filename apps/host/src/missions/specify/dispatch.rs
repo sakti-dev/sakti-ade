@@ -56,7 +56,7 @@ impl End {
                     E::PolicyUnsupported => "policy_unsupported",
                     E::Timeout => "harness_timeout",
                     E::ReplyTooLarge => "reply_too_large",
-                    E::Protocol | E::Cancelled => "harness_failed",
+                    E::Protocol | E::ProviderFailed | E::Cancelled => "harness_failed",
                 }),
                 if d == DispatchState::NotDispatched {
                     "not_dispatched"

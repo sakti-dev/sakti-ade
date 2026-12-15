@@ -40,8 +40,8 @@ impl Route {
         };
         // AGY 1.5.29 cannot attest local tool suppression. Never start it as a
         // read-only model, even for a legacy frozen selection or a test peer.
-        // Codex uses its direct stock `app-server` role runner with a stripped
-        // bundled model catalog, disabled tool features, and read-only sandbox.
+        // Codex uses stock `app-server` with a read-only sandbox and a fresh,
+        // role-scoped tool grant.
         if !cfg!(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -79,7 +79,7 @@ pub(super) fn candidates(
     record: &Record,
     role: Option<Route>,
 ) -> Result<Vec<PathBuf>, E> {
-    if role.is_none() {
+    if role.is_none() && record.key() != "codex" {
         return Ok(launch::candidates(root, record));
     }
     let base = root.join("harnesses").join(record.key());

@@ -605,3 +605,6 @@ async fn real_user_manager_crash() {
         Some(true)
     );
 }
+
+#[path = "acp_process_scope_fixtures/required.rs"]
+mod required;

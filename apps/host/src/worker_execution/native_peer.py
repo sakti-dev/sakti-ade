@@ -86,7 +86,8 @@ def save():
         path = store / "2026/01/01" / f"rollout-fixture-{sid}.jsonl"
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(dict(type="session_meta",
-                        payload=dict(id=sid, cwd=str(cwd), model_provider="openai"))) + "\n")
+                        payload=dict(id=sid, cwd=str(cwd), model_provider="openai"))) + "\n" +
+                        json.dumps(dict(type="future_telemetry", payload={"n": 1})) + "\n")
     elif vibe:
         path = store / f"session_fixture_{sid[:8]}"
         path.mkdir()
@@ -112,7 +113,7 @@ for line in sys.stdin:
         continue
     if method == "initialize":
         if codex:
-            result = dict(platformOs="linux", platformFamily="unix", codexHome=os.environ["CODEX_HOME"])
+            result = dict(userAgent="codex/0.176.0 (fixture)", platformOs="linux", platformFamily="unix", codexHome=os.environ["CODEX_HOME"])
         else:
             info = (dict(name="@mistralai/mistral-vibe", version="3.2.1") if vibe
                     else dict(name="Antigravity ACP Server", version="1.5.29"))
@@ -123,6 +124,9 @@ for line in sys.stdin:
     elif method == "model/list":
         result = dict(data=[dict(id="selected", hidden=False,
                                  supportedReasoningEfforts=[dict(reasoningEffort="high")])])
+    elif codex and method == "thread/turns/list":
+        assert p["threadId"] == sid and p["itemsView"] == "notLoaded"
+        result = dict(data=[dict(id="accepted", status="completed", error=None)], nextCursor=None)
     elif method == "_auth/status":
         result = dict(authenticated=True, configError=None)
     elif method == "session/list":
@@ -142,12 +146,12 @@ for line in sys.stdin:
                 continue
         returned = str(uuid.uuid4()) if case == "foreign" else sid
         if codex:
-            assert (p["ephemeral"] is False) if fresh else ("ephemeral" not in p)
+            assert (p["ephemeral"] is False) if fresh else (p["excludeTurns"] and "ephemeral" not in p)
             assert p["approvalPolicy"] == "never" and p["sandbox"] == "danger-full-access"
             thread = dict(id=returned, modelProvider="openai", cwd=str(cwd), ephemeral=False,
                           path=str(next(store.rglob("*.jsonl"))),
                           status=dict(type="active" if case == "busy" else "idle"),
-                          turns=[] if fresh else [dict(status="completed")])
+                          turns=[])
             result = dict(thread=thread, cwd=str(cwd), model="selected", reasoningEffort="high",
                           modelProvider="openai", approvalPolicy="never", approvalsReviewer="user",
                           sandbox=dict(type="dangerFullAccess"))

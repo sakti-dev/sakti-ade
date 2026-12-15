@@ -163,7 +163,7 @@ async fn execute(
         data_dir: harness.root.clone(),
         cwd: harness.root.join("plan-cwd"),
         purpose: RunPurpose::Plan,
-        instructions: "Answer the current Plan message. No filesystem, shell, connectors or writes. If offered, Sakti tools can only propose decisions for user review.".into(),
+        instructions: "Answer the current Plan message. Use available inspection tools only for the assigned context. Do not modify files or change project state. Use Sakti tools to draft proposals for human review.".into(),
         history,
         prompt: turn.user_text.clone(),
     };
@@ -216,7 +216,7 @@ async fn execute(
         let resume = (unscoped
             && matches!(
                 request.selection.configuration.agent_id.as_str(),
-                "pi" | "mistral-vibe"
+                "pi" | "mistral-vibe" | "codex"
             ))
         .then(|| native.clone());
         if let (Some(_), Some(prior)) = (&resume, &native.previous) {

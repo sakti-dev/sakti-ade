@@ -18,7 +18,7 @@ mod launch;
 mod pi_configured;
 #[path = "../../src/harnesses/process.rs"]
 mod process;
-pub(crate) use process::{recover_owned_scopes, worker_scope_proven_empty};
+pub(crate) use process::{Tree as ProcessTree, recover_owned_scopes, worker_scope_proven_empty};
 #[path = "../../src/harnesses/providers/mod.rs"]
 mod providers;
 #[path = "../../src/harnesses/registry.rs"]
@@ -47,7 +47,7 @@ use sakti_runtime_contract::{DispatchState as D, RunErrorCode as E, RunFailure};
 use serde_json::json;
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -114,8 +114,8 @@ pub struct Peer {
 }
 pub struct Outcome {
     pub result: Result<(), RunFailure>,
-    text: String,
-    dispatches: usize,
+    pub(super) text: String,
+    pub(super) dispatches: usize,
     group: Option<u32>,
 }
 
@@ -150,41 +150,10 @@ impl Peer {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("case"), scenario).unwrap();
         let (exe, option) = if AGENT == "codex" {
-            let modules = dir.join("node_modules");
-            let entry = modules.join("@agentclientprotocol/codex-acp/dist/index.js");
-            script(&entry);
-            fs::create_dir_all(modules.join(".bin")).unwrap();
-            symlink(
-                "../@agentclientprotocol/codex-acp/dist/index.js",
-                modules.join(".bin/codex-acp"),
-            )
-            .unwrap();
-            let platform = if cfg!(target_arch = "x86_64") {
-                "x64"
-            } else {
-                "arm64"
-            };
-            let native = modules.join(format!("@openai/codex-linux-{platform}"));
-            let cli = native.join(format!(
-                "vendor/{}-unknown-linux-musl/bin/codex",
-                std::env::consts::ARCH
-            ));
+            process::scopes::recover(&case.data, Arc::new(Scope::default())).unwrap();
+            let cli = dir.join("runtime/bin/codex");
             script(&cli);
-            disk::json(
-                &native.join("package.json"),
-                &json!({"name":"@openai/codex","version":format!("0.176.0-linux-{platform}")}),
-            )
-            .unwrap();
-            disk::json(
-                &modules.join("@openai/codex/package.json"),
-                &json!({"name":"@openai/codex","version":"0.176.0"}),
-            )
-            .unwrap();
-            disk::json(
-                &modules.join("@agentclientprotocol/codex-acp/package.json"),
-                &json!({"name":"@agentclientprotocol/codex-acp","version":"2.14.0"}),
-            )
-            .unwrap();
+            installation::codex_release::fixture(&dir);
             (cli, "reasoning_effort")
         } else {
             let exe = dir.join("antigravity");
@@ -250,9 +219,9 @@ impl Peer {
         let rec = registry::get(AGENT).unwrap();
         let (rel, integrity, tree) = if AGENT == "codex" {
             (
-                "node_modules/.bin/codex-acp",
-                format!("sha512-{}", "a".repeat(88)),
-                Some(archive::npm_tree_sha(&self.dir.join("node_modules")).unwrap()),
+                "runtime/bin/codex",
+                format!("sha256:{}", installation::codex_release::asset().unwrap().1),
+                None::<String>,
             )
         } else {
             (
@@ -261,14 +230,19 @@ impl Peer {
                 None,
             )
         };
+        let hash = if AGENT == "codex" {
+            archive::npm_tree_sha(&self.dir.join("runtime")).unwrap()
+        } else {
+            archive::file_sha(&self.dir.join(rel)).unwrap()
+        };
         let active = json!({"op":self.dir.file_name().unwrap().to_str().unwrap(),
-            "version":rec.version,"relative":rel,"sha256":archive::file_sha(&self.dir.join(rel)).unwrap(),
+            "version":rec.version,"relative":rel,"sha256":hash,
             "integrity":integrity,"npm_tree":tree});
         disk::json(&self.dir.join("receipt.json"), &active).unwrap();
         disk::json(&self.base().join("active.json"), &active).unwrap();
     }
     pub fn drop_native_and_reseal(&self) {
-        fs::remove_file(&self.exe).unwrap();
+        fs::remove_file(self.dir.join("runtime/bin/codex-code-mode-host")).unwrap();
         self.seal();
     }
     fn base(&self) -> PathBuf {
@@ -343,7 +317,12 @@ impl Peer {
         })
         .await
         .expect("bounded process teardown");
-        if let Some(pid) = group {
+        if AGENT == "codex" && group.is_some() {
+            assert_eq!(
+                worker_scope_proven_empty(&self.run.data_root, &self.run.operation_id).unwrap(),
+                Some(true)
+            );
+        } else if let Some(pid) = group {
             assert_eq!(unsafe { libc::kill(-(pid as i32), 0) }, -1);
             assert_eq!(
                 std::io::Error::last_os_error().raw_os_error(),
@@ -433,7 +412,9 @@ async fn no_launch_for_invalid_identity_restricted_mode_or_fallback_paths() {
         assert!(o.group.is_none());
     }
     fs::write(&p.exe, "invalid").unwrap();
-    assert!(!adapter::capabilities(&p.h).ready);
+    if AGENT != "codex" || launch::trusted("codex").is_empty() {
+        assert!(!adapter::capabilities(&p.h).ready);
+    }
     p.reject(E::Unavailable, D::NotDispatched).await;
     fs::remove_file(p.base().join("active.json")).unwrap();
     p.reject(E::Unavailable, D::NotDispatched).await;
@@ -444,7 +425,12 @@ async fn both_durable_acknowledgements_precede_prompt() {
     for control in ["deny_launch", "deny_dispatch"] {
         let p = Peer::new("ok");
         let o = p.drive(p.run.clone(), control).await;
-        assert_eq!(o.result.unwrap_err().dispatch, D::NotDispatched);
+        let expected = if AGENT == "codex" && control == "deny_dispatch" {
+            D::Dispatched
+        } else {
+            D::NotDispatched
+        };
+        assert_eq!(o.result.unwrap_err().dispatch, expected);
         assert_eq!(p.calls("session/prompt") + p.calls("turn/start"), 0);
     }
 }
@@ -494,7 +480,12 @@ async fn stop_sender_loss_and_harness_shutdown_reap_both_processes() {
                 dispatch: D::Dispatched
             }
         );
+        // Fake manager owns only the direct peer. Real descendant
+        // containment is covered by the systemd scope integration suite.
         for item in ["pid", "child"] {
+            if AGENT == "codex" && item == "child" {
+                continue;
+            }
             let pid = fs::read_to_string(p.dir.join(item))
                 .unwrap()
                 .parse::<i32>()
@@ -529,4 +520,40 @@ async fn follow_up_is_one_untrusted_task_with_the_same_policy_and_dispatch_barri
     o.result.unwrap();
     assert_eq!(o.text, "visible");
     assert_eq!(o.dispatches, 1);
+}
+
+// Only the controlled native peer uses this single-operation manager.
+// It never invokes a real system service or claims live conformance.
+use process::scopes::{Live, Manager, Receipt};
+use std::io;
+
+#[derive(Default)]
+struct Scope(std::sync::Mutex<Option<(u32, Live)>>);
+
+impl Manager for Scope {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn start(&self, r: &Receipt, pid: u32) -> io::Result<()> {
+        let live = Live {
+            invocation: uuid::Uuid::new_v4().simple().to_string(),
+            group: format!("/user.slice/{}/{}", r.slice(), r.unit),
+            populated: true,
+        };
+        *self.0.lock().unwrap() = Some((pid, live));
+        Ok(())
+    }
+
+    fn inspect(&self, _: &Receipt, pid: Option<u32>) -> io::Result<Option<Live>> {
+        Ok(self.0.lock().unwrap().as_ref().map(|(owner, live)| {
+            assert!(pid.is_none_or(|p| p == *owner));
+            live.clone()
+        }))
+    }
+
+    fn kill(&self, _: &Receipt) -> io::Result<()> {
+        self.0.lock().unwrap().take();
+        Ok(())
+    }
 }

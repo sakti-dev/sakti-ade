@@ -15,7 +15,7 @@ pub(crate) fn restore(run: &WorkerRun, id: &str) -> Option<Value> {
         config["model_reasoning_effort"] = json!(effort);
     }
     Some(json!({"method":"thread/resume","params":{
-        "threadId":id,"cwd":run.cwd,"model":c.model,"modelProvider":"openai",
+        "threadId":id,"excludeTurns":true,"cwd":run.cwd,"model":c.model,"modelProvider":"openai",
         "approvalPolicy":"never","approvalsReviewer":"user","sandbox":"danger-full-access",
         "config":config
     }}))
