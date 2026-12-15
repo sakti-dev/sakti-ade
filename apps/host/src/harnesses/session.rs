@@ -804,10 +804,17 @@ pub(super) async fn exchange_inner(
             bridge.arm();
         }
         let id = rpc.start("session/prompt", params).await?;
+        // Pi can wait on the model again after a tool result. The outer
+        // turn deadline still bounds the entire exchange.
+        let frame_timeout = if rec.key() == "pi" && tools.is_some() {
+            Duration::from_secs(90)
+        } else {
+            Duration::from_secs(45)
+        };
         let mut total = 0;
         let mut nonblank = false;
         loop {
-            match timeout(Duration::from_secs(45), rpc.next(id))
+            match timeout(frame_timeout, rpc.next(id))
                 .await
                 .map_err(|_| E::Timeout)??
             {

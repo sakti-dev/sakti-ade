@@ -14,6 +14,7 @@ pub struct Host {
     child: Child,
     origin: String,
     client: Client,
+    log: std::path::PathBuf,
 }
 
 impl Drop for Host {
@@ -92,6 +93,7 @@ impl Host {
                 "OPENROUTER_API_KEY",
                 "SSL_CERT_FILE",
                 "SSL_CERT_DIR",
+                "RUST_LOG",
             ] {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
@@ -105,6 +107,7 @@ impl Host {
         let mut host = Self {
             child,
             origin: String::new(),
+            log: log.clone(),
             client: Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -154,6 +157,21 @@ impl Host {
 
     pub async fn get(&self, path: &str) -> Value {
         self.request(Method::GET, path, &Value::Null, 200).await
+    }
+
+    pub fn reference_call_events(&self) -> Vec<Value> {
+        fs::read_to_string(&self.log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|line| line["fields"].clone())
+            .filter(|fields| {
+                fields["event"].as_str().is_some_and(|event| {
+                    event.starts_with("specify_reference_call_")
+                        || event == "lifecycle_tools_unavailable"
+                })
+            })
+            .collect()
     }
 
     pub async fn post(&self, path: &str, body: &Value, code: u16) -> Value {

@@ -451,8 +451,67 @@ async fn toolkit_collision_rolls_back_the_existing_services_upgrade() {
     host.stop().await;
 }
 
-// Opt-in: one real paid Plan turn on a disposable fixture. Never use a
-// production database and never infer success just from a textual answer.
+#[tokio::test]
+#[ignore = "uses one live Pi Specify turn with a configured provider"]
+async fn stock_pi_proposes_one_specify_reference() {
+    let model = std::env::var("SAKTI_LIVE_PI_MODEL").expect("exact advertised Pi model ID");
+    let case = Case::new();
+    case.repositories();
+    let mission = case.schema4();
+    let project = &mission["projects"][0];
+    let commit = support::git(
+        &case.0.join(project["name"].as_str().unwrap()),
+        &["rev-parse", "HEAD"],
+    );
+    let args = json!({"references":[{
+        "id":"reference","source":{"kind":"project","project_id":project["project_id"],"path":"source.txt"},
+        "purpose":"acceptance_criteria","audience_project_ids":[],"input":{"kind":"git","commit":commit}
+    }]});
+    let host = Host::live_pi(&case, &model).await;
+    let probe = host.post("/v1/agents/pi/probe", &Value::Null, 200).await;
+    assert_eq!(probe["status"], "ready", "{probe}");
+    let submitted = host.post(&format!("{MISSION}/turns"), &json!({
+        "request_id":id(),"selection":{"profile_id":null,"configuration":{
+            "agent_id":"pi","model":model,"options":{"thought_level":"off"}
+        }},
+        "text":format!("Call propose_mission_references directly once with these exact arguments: {args}. Reply only after its result. Do not request Build approval.")
+    }), 202).await;
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(195), async {
+        loop {
+            let page = host.get(&format!("{MISSION}/conversation")).await;
+            let result = page["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["turn_id"] == submitted["turn_id"]);
+            if let Some(turn) = result
+                && matches!(turn["status"].as_str(), Some("completed" | "failed"))
+            {
+                break turn.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await;
+    for event in host.reference_call_events() {
+        eprintln!("{event}");
+    }
+    let result = observed.expect("Specify did not settle");
+    assert_eq!(result["status"], "completed", "{result}");
+    let spec = host.get(&format!("{MISSION}/specification")).await;
+    assert!(spec["approved_revision"].is_null());
+    assert_eq!(spec["current"]["revision"], 1, "{result}");
+    assert_eq!(spec["current"]["source_turn_id"], submitted["turn_id"]);
+    let pinned = host
+        .get(&format!("{MISSION}/specification/revisions/1/references"))
+        .await;
+    assert_eq!(pinned["references"][0]["text"], project["name"]);
+    assert_eq!(pinned["references"].as_array().unwrap().len(), 1);
+    host.stop().await;
+}
+
+// Opt-in: one real paid Plan turn on a disposable fixture. Never infer
+// success from a textual answer alone.
 #[tokio::test]
 #[ignore = "requires managed pi-acp 0.0.36, native Pi 0.99.0 and a configured provider key"]
 async fn stock_pi_stages_create_mission_through_scoped_mcp() {

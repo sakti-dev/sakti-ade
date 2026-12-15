@@ -708,7 +708,35 @@ async fn live_independent_verify() {
         _ => unreachable!(),
     };
 
-    let f = Fixture::new();
+    let comparison = std::env::var("SAKTI_LIVE_VERIFY_COMPARISON").ok();
+    assert!(
+        comparison
+            .as_deref()
+            .is_none_or(|mode| matches!(mode, "inline" | "snapshot"))
+    );
+    assert!(comparison.is_none() || agent == "pi");
+    let marker = id();
+    let f = Fixture::with_base(|project, root| {
+        if comparison.is_some() && project == P {
+            fs::write(root.join("review-proof.txt"), &marker).unwrap();
+            git(root, &["add", "review-proof.txt"]);
+        }
+    });
+    if comparison.is_some() {
+        let db = f.db();
+        let markdown = format!(
+            "Review the two integrated changes. If read_review_file is offered, use it for +             Project {P}, path review-proof.txt, and include the file contents in the verdict summary."
+        );
+        db.execute(
+            "UPDATE specify_revisions SET content=json_set(content,'$.markdown',?1)",
+            [&markdown],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE build_authorizations SET specification=json_set(specification,'$.content.markdown',?1)",
+            [&markdown],
+        ).unwrap();
+    }
     let install_env = std::env::var_os("SAKTI_LIVE_VERIFY_INSTALL");
     if agent != "codex" || install_env.as_deref().is_some_and(|v| v != "installed") {
         let source = PathBuf::from(install_env.expect(
@@ -758,11 +786,35 @@ async fn live_independent_verify() {
         .unwrap();
     let runtime = crate::harnesses::open(&f.root).unwrap();
     let mut ports = Ports::managed(f.root.clone(), runtime.run_port());
-    if agent == "codex" {
+    let started = std::time::Instant::now();
+    if agent == "codex" || comparison.as_deref() == Some("snapshot") {
         let snapshot_runtime = runtime.clone();
-        ports = ports.with_snapshot_read(Arc::new(move |attempt, selection, read| {
-            crate::harnesses::toolkits::verify_snapshot(&snapshot_runtime, attempt, selection, read)
-        }));
+        ports = ports.with_snapshot_read(Arc::new(
+            move |attempt, selection, read: super::SnapshotRead| {
+                let read: super::SnapshotRead = Arc::new(move |project, path| {
+                    eprintln!(
+                        "Pi requested pinned-file read at {:.2}s",
+                        started.elapsed().as_secs_f32()
+                    );
+                    let outcome = read(project, path);
+                    Box::pin(async move {
+                        let result = outcome.await;
+                        eprintln!(
+                            "Pinned-file read finished at {:.2}s, success={}",
+                            started.elapsed().as_secs_f32(),
+                            result.is_ok()
+                        );
+                        result
+                    })
+                });
+                crate::harnesses::toolkits::verify_snapshot(
+                    &snapshot_runtime,
+                    attempt,
+                    selection,
+                    read,
+                )
+            },
+        ));
     }
     let service = f.open(ports);
     tick(&service).await;
@@ -784,11 +836,19 @@ async fn live_independent_verify() {
     let bound = serde_json::from_str::<Value>(&saved).unwrap() == selection;
     let result = json!({
         "agent":agent, "acp_pin":version, "dispatch":dispatch, "state":state,
-        "error":code, "shape":shape, "selection_matches":bound
+        "error":code, "shape":shape, "selection_matches":bound, "comparison":comparison,
+        "elapsed_seconds":started.elapsed().as_secs_f32(), "reply_bytes":text.len(),
+        "file_marker_returned":comparison.is_some() && text.contains(&marker)
     });
     eprintln!("{result}");
     assert!(bound && dispatch.as_deref() == Some("dispatched"));
     assert!(code.is_none() && matches!(state.as_str(), "passed" | "findings"));
+    if comparison.as_deref() == Some("snapshot") {
+        assert!(
+            text.contains(&marker),
+            "Verify did not return the file marker"
+        );
+    }
     assert!(matches!(
         shape,
         "verdict_json" | "verdict_with_kei_attribution"

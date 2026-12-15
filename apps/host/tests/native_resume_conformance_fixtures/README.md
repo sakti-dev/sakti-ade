@@ -222,6 +222,37 @@ managed pi-acp 0.0.36 in the stopped test Host, and trusted Pi 0.99.0 and
 Node on PATH. This is an explicit, potentially billable check. Do not run
 with unrelated API keys, custom hooks or ambient overrides.
 
+For the full Mission workflow, put trusted Pi 0.99.0 and Node on PATH and run
+the opt-in test below. It installs managed pi-acp in a disposable Host. Pi
+proposes the references and reads a pinned implementation file during Verify.
+The test approves the draft and uses controlled workers for the Build.
+
+```bash
+nix develop .#cargo -c env -u CARGO \
+  PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:?}" \
+  SAKTI_LIVE_PI_MODEL="${PI_MODEL:?}" \
+  cargo test --locked -p sakti-host --test two_project_mission_lifecycle \
+  live_pi_proposes_references_and_reads_the_reviewed_commit -- --ignored --exact --nocapture
+```
+
+Set `SAKTI_LIVE_PI_VERIFY_MODEL` to use a different configured model for Verify.
+The full workflow passed with `kei/muse-ember` for both roles.
+
+To isolate Specify with one pinned reference, use the managed install from
+a stopped test Host. Debug logs record tool readiness, request receipt,
+validation and acknowledgment. They omit request arguments and file contents.
+
+```bash
+nix develop .#cargo -c env -u CARGO \
+  PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:?}" SAKTI_LIVE_PI_MODEL="${PI_MODEL:?}" \
+  SAKTI_LIVE_PI_INSTALL="${INSTALL_ROOT:?}/harnesses/pi" \
+  RUST_LOG=info,sakti_host::toolkits=debug,sakti_host::harnesses=debug \
+  cargo test --locked -p sakti-host --test agent_toolkits \
+  stock_pi_proposes_one_specify_reference -- --ignored --exact --nocapture
+```
+
+To run the focused reviewer check:
+
 ```bash
 nix develop .#cargo -c env -u CARGO -u SAKTI_VIBE_ACP_BIN -u SAKTI_PI_ACP_BIN \
   -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u MISTRAL_API_KEY -u GEMINI_API_KEY -u OPENROUTER_API_KEY \
@@ -231,13 +262,19 @@ nix develop .#cargo -c env -u CARGO -u SAKTI_VIBE_ACP_BIN -u SAKTI_PI_ACP_BIN \
   missions::verify::tests::live_independent_verify -- --ignored --exact --nocapture
 ```
 
-The queued reviewer gets an empty cwd, no history, no tools or MCP, and a
-fresh `session/new`. [pi-acp 0.0.36](https://raw.githubusercontent.com/svkozak/pi-acp/v0.0.36/src/acp/session.ts)
+Set `SAKTI_LIVE_VERIFY_COMPARISON=inline` or `snapshot` in the test environment
+to compare the same prepared review with inline evidence or with the single
+`read_review_file` grant. The snapshot case requires the verdict to include a
+marker that is available through the file read.
+
+The focused reviewer defaults to an empty cwd, no history, no tools or MCP,
+and a fresh `session/new`. [pi-acp 0.0.36](https://raw.githubusercontent.com/svkozak/pi-acp/v0.0.36/src/acp/session.ts)
 streams text and thought separately; normal completion waits for
 `agent_settled`, not a low-level `turn_end` or `agent_end`. Only matching
 assistant text enters the 32 KiB transcript. The Host requires nonblank
-output and the prompt's own `end_turn`. A 45 s frame wait or 180 s overall
-deadline is a timeout, not an invitation to parse a partial answer or retry.
+output and the prompt's own `end_turn`. The frame wait is 45 s by default
+and 90 s for Pi turns with a Host tool grant. The overall turn deadline is
+180 s. A timeout discards the partial answer and does not retry the turn.
 
 The synthetic `isolated_pi_verify` case splits one exact attribution
 (`\n\n— Kei Inference · @KeiInferenceBot`) across ACP frames after a valid

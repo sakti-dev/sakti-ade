@@ -177,6 +177,17 @@ impl Endpoint {
                 return None;
             }
             let params = &msg["params"];
+            let reference_proposal = method == "tools/call"
+                && (params["name"] == super::REFERENCES
+                    || (params["name"] == "tool_call"
+                        && params["arguments"]["name"] == super::REFERENCES));
+            if reference_proposal {
+                tracing::debug!(
+                    event = "specify_reference_call_received",
+                    ready = self.ready.load(Ordering::Acquire),
+                    armed = self.armed.load(Ordering::Acquire),
+                );
+            }
             let result = match method {
                 "initialize" if !initialized => {
                     initialized = true;
@@ -222,6 +233,9 @@ impl Endpoint {
                     if params["names"] != json!(names) {
                         return None;
                     }
+                    if names.iter().any(|name| *name == super::REFERENCES) {
+                        tracing::debug!(event = "specify_reference_call_tool_ready");
+                    }
                     self.ready.store(true, Ordering::Release);
                     Some(json!({}))
                 }
@@ -260,6 +274,13 @@ impl Endpoint {
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
                 .ok()?;
+            if reference_proposal {
+                tracing::debug!(
+                    event = "specify_reference_call_replied",
+                    accepted =
+                        reply["result"]["structuredContent"]["pendingTurnCompletion"] == true,
+                );
+            }
         }
         Some(())
     }

@@ -602,7 +602,9 @@ impl Session {
                 Action::Proposal(Box::new(input))
             }
             Role::Leader { validate, .. } if name == REFERENCES => {
-                if !validate(args) {
+                let valid = validate(args);
+                tracing::debug!(event = "specify_reference_call_validated", valid);
+                if !valid {
                     return None;
                 }
                 Action::References(args.clone())
