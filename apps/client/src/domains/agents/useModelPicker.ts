@@ -24,7 +24,6 @@ export function useModelPicker() {
   const selection = signal<AgentSelection | null>(null);
   const favorites = signal<string[]>([]);
   let active: AbortController | undefined;
-  let loaded = false;
   let editedFavorites = false;
   let write = Promise.resolve();
   let disposed = false;
@@ -63,7 +62,8 @@ export function useModelPicker() {
     );
   const select = (id: string) => {
     const choice = choices().find((entry) => entry.id === id);
-    if (!choice || choice.agent.availability !== "available" || selected()?.id === id) return;
+    if (loading() || !choice || choice.agent.availability !== "available" || selected()?.id === id)
+      return;
     selection.set({
       profile_id: null,
       configuration: { agent_id: choice.agent.agent_id, model: choice.model.model_id, options: {} },
@@ -81,7 +81,6 @@ export function useModelPicker() {
       if (disposed) return;
       const supported = catalog.agents.filter((agent) => agent.availability !== "unsupported");
       agents.set(supported);
-      loaded = true;
       if (!filter()) {
         const first = supported.find((agent) => agent.availability === "available") ?? supported[0];
         filter.set(first?.agent_id ?? favoriteFilter);
@@ -104,7 +103,7 @@ export function useModelPicker() {
         ),
       )
       .map((choice) => {
-        const disabled = choice.agent.availability !== "available";
+        const disabled = loading() || choice.agent.availability !== "available";
         const shortcut = !disabled && ++enabled <= 7 ? `mod+${enabled}` : undefined;
         return { ...choice, disabled, shortcut };
       });
@@ -137,7 +136,7 @@ export function useModelPicker() {
     favoriteFilter,
     setOpen(next: boolean) {
       open.set(next);
-      if (next && !loaded) void load();
+      if (next) void load();
       if (!next) query.set("");
     },
     chooseFilter(id: string) {

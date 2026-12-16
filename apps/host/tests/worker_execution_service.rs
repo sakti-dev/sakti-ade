@@ -25,7 +25,7 @@ mod worker_execution_fixtures;
 mod worker_runtime_contract;
 
 use builds::db;
-use harnesses::catalog_view;
+use harnesses::catalog;
 use mission_diff_fixtures::{BUILD, MISSION, PROJECT, git};
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -33,6 +33,33 @@ use std::{fs, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use worker_execution::{WorkerEvent, WorkerPort};
 use worker_execution_fixtures::*;
+
+#[tokio::test]
+async fn disabled_runtime_is_rejected_before_worker_dispatch() {
+    let f = Case::new(&["api"]);
+    let attempt = f.reserve("api");
+    let db = f.db();
+    db.execute_batch(include_str!(
+        "../sql/migrations/startup-agent-enablement.sql"
+    ))
+    .unwrap();
+    db.execute("INSERT INTO agents_disabled VALUES('mistral-vibe')", [])
+        .unwrap();
+    drop(db);
+    let service = f.service(Arc::new(|_, _, _| panic!("disabled runtime dispatched")));
+    let pump = start(&service);
+    f.wait(&attempt, "failed").await;
+    let code: String = f
+        .db()
+        .query_row(
+            "SELECT error_code FROM lifecycle_worker_attempts WHERE attempt_id=?",
+            [&attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(code, "runtime_unavailable");
+    stop(pump).await;
+}
 
 #[tokio::test]
 async fn siblings_do_not_prove_integration_and_rework_uses_advanced_pin() {

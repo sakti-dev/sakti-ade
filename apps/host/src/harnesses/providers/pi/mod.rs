@@ -1,7 +1,9 @@
-//! Audited native Pi v0.99.0 + managed pi-acp v0.0.36 only. The bridge
-//! explicitly passes PI_ACP_PI_COMMAND when spawning the native RPC process.
-//! Do not authorize unverified global bridges or bare native launchers.
-use super::super::{disk, installation::Active, launch, pi_configured, registry::Record};
+//! The managed ACP bridge invokes the Host's wrapper around the selected Pi RPC executable.
+use super::super::{disk, installation::Active, launch, registry::Record};
+pub(crate) mod config;
+pub(in super::super) mod session;
+pub(crate) mod wire;
+
 use crate::plan::native::{Checkpoint, NativePlan};
 use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::RunErrorCode as E;
@@ -18,7 +20,7 @@ use uuid::Uuid;
 pub(super) fn prepare(c: &mut Command) {
     c.env("PI_SKIP_VERSION_CHECK", "1");
 }
-const WRAPPER: &[u8] = include_bytes!("pi-rpc.sh");
+const WRAPPER: &[u8] = include_bytes!("legacy-acp-rpc.sh");
 pub(in super::super) struct Guard {
     dir: PathBuf,
     pub(in super::super) runtime: String,
@@ -31,6 +33,29 @@ impl Drop for Guard {
     }
 }
 impl Guard {
+    pub(in super::super) fn matches_legacy_runtime(
+        &self,
+        root: &Path,
+        record: &Record,
+        prior: &Checkpoint,
+    ) -> bool {
+        let legacy = || {
+            let base = root.join("harnesses/pi");
+            let bridge = disk::read::<Active>(&base.join("active.json"), 16384)
+                .ok()?
+                .checked(&base, record)?;
+            let program = rpc_program().ok()?;
+            let entry = legacy_entry(&program);
+            let node = launch::trusted("node").first()?.canonicalize().ok()?;
+            super::super::roles::runtime(
+                record,
+                &[&bridge, &node, entry.as_ref().unwrap_or(&program)],
+            )
+            .ok()
+        };
+        legacy().is_some_and(|runtime| prior.runtime.as_ref() == Some(&runtime))
+    }
+
     pub(in super::super) fn checkpoint(
         &self,
         cwd: &Path,
@@ -89,34 +114,57 @@ impl Guard {
             && fs::read(p).is_ok_and(|s| s == expected)
     }
 }
-fn native() -> Option<PathBuf> {
-    launch::trusted("pi").into_iter().find_map(|p| {
-        let entry = p.canonicalize().ok()?;
-        let pkg = entry.parent()?.parent()?.parent()?;
-        if entry != pkg.join("dist/bundle/cli.js") {
-            return None;
-        }
-        let m = disk::read::<Value>(&pkg.join("package.json"), 262144).ok()?;
-        (m["name"] == "@earendil-works/pi-coding-agent"
-            && m["version"] == "0.99.0"
-            && m["bin"]["pi"] == "dist/bundle/cli.js")
-            .then_some(entry)
-    })
-}
-
-pub(crate) fn worker_pi_runtime(
-    h: &super::super::Harnesses,
-) -> Option<(PathBuf, PathBuf, PathBuf, PathBuf)> {
-    let root = &h.0.root;
-    let base = root.join("harnesses/pi");
-    let record = super::super::registry::get("pi")?;
-    if *h.0.stop.borrow() || record.version != "0.0.36" {
+fn legacy_entry(program: &Path) -> Option<PathBuf> {
+    let entry = program.canonicalize().ok()?;
+    let pkg = entry.parent()?.parent()?.parent()?;
+    if entry != pkg.join("dist/bundle/cli.js") {
         return None;
     }
-    let active = disk::read::<Active>(&base.join("active.json"), 16384).ok()?;
-    let executable = active.checked(&base, record)?;
-    let node = launch::trusted("node").first()?.canonicalize().ok()?;
-    Some((root.clone(), executable, node, native()?))
+    let manifest = disk::read::<Value>(&pkg.join("package.json"), 262144).ok()?;
+    (manifest["name"] == "@earendil-works/pi-coding-agent"
+        && manifest["version"] == "0.99.0"
+        && manifest["bin"]["pi"] == "dist/bundle/cli.js")
+        .then_some(entry)
+}
+
+pub(in super::super) fn rpc_program() -> Result<PathBuf, E> {
+    if let Some(configured) = std::env::var_os("SAKTI_PI_BIN") {
+        let program = PathBuf::from(configured);
+        return launch::executable(&program)
+            .then_some(program)
+            .ok_or(E::Unavailable);
+    }
+    launch::trusted("pi")
+        .into_iter()
+        .next()
+        .ok_or(E::Unavailable)
+}
+
+pub(crate) struct WorkerRuntime {
+    pub root: PathBuf,
+    pub executable: PathBuf,
+    pub node: Option<PathBuf>,
+    pub legacy_entry: Option<PathBuf>,
+}
+
+pub(crate) fn worker_pi_runtime(h: &super::super::Harnesses) -> Option<WorkerRuntime> {
+    if *h.0.stop.borrow() {
+        return None;
+    }
+    let executable = rpc_program().ok()?.canonicalize().ok()?;
+    let legacy_entry = legacy_entry(&executable);
+    let node = launch::trusted("node")
+        .first()
+        .and_then(|path| path.canonicalize().ok());
+    if legacy_entry.is_some() && node.is_none() {
+        return None;
+    }
+    Some(WorkerRuntime {
+        root: h.0.root.clone(),
+        executable,
+        node,
+        legacy_entry,
+    })
 }
 pub(in super::super) fn guard(
     cmd: &mut Command,
@@ -144,26 +192,51 @@ pub(in super::super) fn guard(
     if active.canonicalize().ok() != exe.canonicalize().ok() {
         return Ok(None);
     }
-    let Some(entry) = native() else {
-        return Ok(None);
-    };
-    let Some(node) = launch::trusted("node")
+    prepare_role(cmd, root, cwd, rec, exe, settings, false)
+}
+
+pub(in super::super) fn prepare_role(
+    cmd: &mut Command,
+    root: &Path,
+    cwd: &Path,
+    rec: &Record,
+    exe: &Path,
+    settings: (Option<&str>, Option<&NativePlan>),
+    direct: bool,
+) -> Result<Option<Guard>, E> {
+    let base = root.join("harnesses/pi");
+    let program = rpc_program()?;
+    let entry = legacy_entry(&program);
+    let node = launch::trusted("node")
         .into_iter()
         .next()
-        .and_then(|n| n.canonicalize().ok())
-    else {
-        return Ok(None);
-    };
-    // Neither native nor ACP should see custom project settings, pre-trust extensions,
-    // or automatic package configuration, including from ancestors of the requested cwd.
+        .and_then(|path| path.canonicalize().ok());
+    if entry.is_some() && node.is_none() {
+        return Err(E::Unavailable);
+    }
+    // The wrapper disables project trust and discovery, and both processes get
+    // a private HOME. Allow the user's normal Pi and agent directories at the
+    // original home, while still rejecting project markers near the role cwd.
+    let user_home =
+        std::env::var_os("HOME").and_then(|path| PathBuf::from(path).canonicalize().ok());
     if cwd.ancestors().any(|a| {
-        [".pi", ".agents"]
-            .iter()
-            .any(|m| fs::symlink_metadata(a.join(m)).is_ok())
+        user_home.as_deref() != Some(a)
+            && [".pi", ".agents"]
+                .iter()
+                .any(|m| fs::symlink_metadata(a.join(m)).is_ok())
     }) {
         return Ok(None);
     }
-    let runtime = super::super::roles::runtime(rec, &[exe, &node, &entry])?;
+    let runtime = if direct {
+        // Native checkpoint compatibility is checked by loading the saved
+        // session and verifying its ID, cwd and profile on every launch.
+        "pi-native-rpc-v1".into()
+    } else {
+        let mut runtime_paths = vec![exe];
+        runtime_paths.extend(node.as_deref());
+        runtime_paths.push(entry.as_deref().unwrap_or(&program));
+        super::super::roles::runtime(rec, &runtime_paths)?
+    };
     let parent = base.join("private-sessions");
     disk::directory(&parent).map_err(|_| E::PolicyUnsupported)?;
     let dir = parent.join(Uuid::new_v4().to_string());
@@ -181,32 +254,43 @@ pub(in super::super) fn guard(
     let agent = g.dir.join("agent");
     disk::directory(&agent).map_err(|_| E::PolicyUnsupported)?;
     let wrapper = g.dir.join("pi-rpc");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .open(&wrapper)
-        .map_err(|_| E::PolicyUnsupported)?;
-    file.write_all(WRAPPER)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| E::PolicyUnsupported)?;
-    drop(file);
-    let Some(node_dir) = node.parent() else {
-        return Ok(None);
-    };
-    let path = std::env::join_paths([node_dir, Path::new("/usr/bin"), Path::new("/bin")])
-        .map_err(|_| E::PolicyUnsupported)?;
+    if !direct {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&wrapper)
+            .map_err(|_| E::PolicyUnsupported)?;
+        file.write_all(WRAPPER)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| E::PolicyUnsupported)?;
+        drop(file);
+    }
+    let path = std::env::join_paths(
+        node.as_deref()
+            .and_then(Path::parent)
+            .into_iter()
+            .chain([Path::new("/usr/bin"), Path::new("/bin")]),
+    )
+    .map_err(|_| E::PolicyUnsupported)?;
     cmd.env_clear()
         .env("PATH", path)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("PI_CODING_AGENT_DIR", &agent)
-        .env("PI_ACP_PI_COMMAND", &wrapper)
         .env("PI_OFFLINE", "1")
-        .env("PI_SKIP_VERSION_CHECK", "1")
-        .env("SAKTI_PI_NODE", node)
-        .env("SAKTI_PI_ENTRY", entry)
-        .env("SAKTI_PI_RECEIPT", g.dir.join("invoked"));
+        .env("PI_SKIP_VERSION_CHECK", "1");
+    if direct {
+        cmd.args(["--mode", "rpc"]);
+    } else {
+        cmd.env("PI_ACP_PI_COMMAND", &wrapper)
+            .env("SAKTI_PI_RECEIPT", g.dir.join("invoked"));
+        if let Some((entry, node)) = entry.zip(node) {
+            cmd.env("SAKTI_PI_NODE", node).env("SAKTI_PI_ENTRY", entry);
+        } else {
+            cmd.env("SAKTI_PI_RPC_BIN", program);
+        }
+    }
     // Forward known provider keys and TLS settings. An explicitly selected
     // declarative model can supply its own key through the shared Pi importer.
     for k in [
@@ -226,8 +310,8 @@ pub(in super::super) fn guard(
     let (model, native) = settings;
     let previous = native.and_then(|plan| plan.previous.as_deref());
     let configured = model
-        .and_then(pi_configured::model)
-        .map(|(provider, model)| pi_configured::configured(provider, model))
+        .and_then(config::model)
+        .map(|(provider, model)| config::configured(provider, model))
         .transpose()
         .map_err(|error| {
             if previous.is_some() {
@@ -263,12 +347,19 @@ pub(in super::super) fn guard(
                 }
                 disk::write(&session, prior.history.as_bytes()).map_err(|_| E::Unavailable)?;
             }
-            cmd.env("SAKTI_PI_PLAN_SESSION", session);
+            if direct {
+                cmd.arg("--session").arg(session);
+            } else {
+                cmd.env("SAKTI_PI_PLAN_SESSION", session);
+            }
             g.profile = Some((profile, salt));
         }
         configured.configure(&agent, cmd)?;
     } else if previous.is_some() {
         return Err(E::AuthRequired);
+    }
+    if direct && g.profile.is_none() {
+        cmd.arg("--no-session");
     }
     Ok(Some(g))
 }

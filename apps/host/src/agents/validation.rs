@@ -86,6 +86,9 @@ pub(super) fn selection(
     execution: bool,
 ) -> Outcome<()> {
     configuration(&selection.configuration, catalog, execution)?;
+    if execution && !super::runtime_enabled(db, &selection.configuration.agent_id)? {
+        return Err(Fault::Unavailable);
+    }
     if let Some(id) = &selection.profile_id {
         let stored: Option<String> = db
             .query_row(

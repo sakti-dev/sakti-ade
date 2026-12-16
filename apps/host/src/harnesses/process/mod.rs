@@ -1,14 +1,9 @@
 //! Legacy launches use a sealed process group. A required Worker instead
 //! owns a non-delegated operation scope and an independent cleanup lane.
-#[path = "process/adopted.rs"]
 mod adopted;
-#[path = "process/cleanup.rs"]
 mod cleanup;
-#[path = "process/gate.rs"]
 mod gate;
-#[path = "process/scopes.rs"]
 pub(crate) mod scopes;
-#[path = "process/systemd.rs"]
 mod systemd;
 use scopes::Scope;
 pub(crate) use scopes::worker_scope_available;

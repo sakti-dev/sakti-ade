@@ -23,7 +23,7 @@ mod worker_execution;
 #[path = "../src/worker_runtime_contract.rs"]
 mod worker_runtime_contract;
 use builds::db;
-use harnesses::catalog_view;
+use harnesses::catalog;
 use sakti_protocol::{AgentAvailability, AgentConfiguration, AgentSelection};
 use sakti_runtime_contract::{
     ContextExchange, DispatchState as D, RunErrorCode as E, RunEvent, RunPort, RunPurpose,
@@ -428,7 +428,7 @@ async fn verify_requires_explicit_snapshot_negotiation_and_denies_every_other_to
 }
 
 #[test]
-fn managed_pi_verifies_exact_activation_without_discovery() {
+fn native_pi_verifies_exact_activation_without_discovery() {
     let status = std::process::Command::new("python3")
         .args(["-I", "-B"])
         .arg(concat!(
@@ -446,14 +446,33 @@ fn managed_pi_verifies_exact_activation_without_discovery() {
 #[ignore = "parent supplies an isolated PATH with a synthetic Pi installation"]
 async fn snapshot_pi_child() {
     let bin = PathBuf::from(std::env::var_os("SAKTI_SNAPSHOT_PEER").unwrap());
-    let peer = include_bytes!("harnesses_service_fixtures/snapshot.py");
-    assert_eq!(fs::read(bin.join("node")).unwrap().as_slice(), peer);
     for (mode, calls) in [("scoped", 1), ("unconfirmed", 0)] {
         let host = Host::new();
-        harnesses::worker_rpc::fixture::install_review_pi(&host.root, peer);
         fs::write(bin.join("mode"), mode).unwrap();
         exercise_review(&host, "pi", mode, calls).await;
     }
+    let host = Host::new();
+    let request = review_request(&host, "pi");
+    fs::write(bin.join("mode"), "cancel").unwrap();
+    let (stop, rx) = watch::channel(false);
+    let (tx, _) = mpsc::channel(1);
+    let job = tokio::spawn(host.h.run_port()(request, tx, rx));
+    let pid = timeout(Duration::from_secs(12), async {
+        loop {
+            if let Ok(text) = fs::read_to_string(bin.join("child"))
+                && let Ok(pid) = text.parse::<u32>()
+            {
+                break pid;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Pi started a descendant after dispatch");
+    stop.send_replace(true);
+    let error = job.await.unwrap().unwrap_err();
+    assert_eq!((error.code, error.dispatch), (E::Cancelled, D::Dispatched));
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
     fs::write(bin.join("verified"), "ok").unwrap();
 }
 
@@ -553,6 +572,20 @@ async fn status_is_offline_version_checked_and_interrupted_operations_survive_re
     )
     .await;
     assert_eq!(err["code"], "registry_version_conflict");
+    let rejected = body(
+        c.post(&url)
+            .header("content-type", "application/json")
+            .body(
+                json!({"request_id": Uuid::new_v4().to_string(), "expected_version":"0.0.36"})
+                    .to_string(),
+            )
+            .send()
+            .await
+            .unwrap(),
+        422,
+    )
+    .await;
+    assert_eq!(rejected["code"], "unsupported_platform");
     let mut interrupted = state;
     interrupted["state"] = json!("installing");
     interrupted["request_id"] = json!(id);

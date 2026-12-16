@@ -5,7 +5,7 @@ use super::{fs, json, tick};
 use crate::harnesses;
 use std::{env, path::PathBuf, process::Command, sync::Arc, time::Duration};
 
-const PEER: &[u8] = include_bytes!("fixtures/pi.py");
+const PEER: &[u8] = include_bytes!("../../../harnesses/providers/pi/tests/verify.py");
 const FOOTER: &str = "\n\n— Kei Inference · @KeiInferenceBot";
 
 fn bind(f: &Fixture, model: &str) {
@@ -61,7 +61,7 @@ fn isolated_pi_verify() {
         .args(["-I", "-B"])
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/src/missions/verify/tests/fixtures/pi.py"
+            "/src/harnesses/providers/pi/tests/verify.py"
         ))
         .arg("launch")
         .arg(env::current_exe().unwrap())
@@ -72,7 +72,7 @@ fn isolated_pi_verify() {
 }
 
 #[tokio::test]
-#[ignore = "isolated_pi_verify supplies a private PATH and synthetic Pi package"]
+#[ignore = "isolated_pi_verify supplies a private PATH and configured Pi executable"]
 async fn pi_review_child() {
     let bin = PathBuf::from(env::var_os("SAKTI_REVIEW_PEER").unwrap());
     assert_eq!(bin, env::current_dir().unwrap());
@@ -94,8 +94,8 @@ async fn pi_review_child() {
             "kei/glm-5.3-flash"
         };
         bind(&f, model);
-        harnesses::worker_rpc::fixture::install_review_pi(&f.root, PEER);
         let base = f.root.join("harnesses/pi");
+        fs::create_dir_all(&base).unwrap();
         fs::write(base.join("case"), case).unwrap();
         let runtime = harnesses::open(&f.root).unwrap();
         let service = f.open(Ports::managed(f.root.clone(), runtime.run_port()));
@@ -115,7 +115,7 @@ async fn pi_review_child() {
         assert!(raw.len() <= 32768);
         // Reproduce invalid_response with a successful end_turn: the raw
         // text alone is not JSON. Neither a cut nor another provider qualifies.
-        if matches!(case, "exact" | "foreign" | "cut") {
+        if matches!(case, "exact" | "foreign") {
             assert!(super::super::review::parse::<ReviewVerdict>(&raw).is_none());
             assert_eq!(
                 raw.strip_suffix(FOOTER),

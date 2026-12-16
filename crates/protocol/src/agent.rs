@@ -144,6 +144,17 @@ pub struct AgentPreferences {
     pub verify_selection: Option<AgentSelection>,
     /// Saved ranking inputs, not execution permissions.
     pub agents: Vec<AgentPreference>,
+    /// Runtime IDs disabled by the user. All runtimes are enabled by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_agent_ids: Vec<String>,
+}
+
+/// A change to one runtime's availability for new runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeEnablement {
+    pub agent_id: String,
+    pub enabled: bool,
 }
 
 /// Wire representation of UpdateAgentPreferences.
@@ -157,6 +168,9 @@ pub struct UpdateAgentPreferences {
     pub default_selection: Option<AgentSelection>,
     /// Replacement set of explicit favorite IDs.
     pub pinned_agent_ids: Vec<String>,
+    /// Omission preserves runtime enablement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_enablement: Option<RuntimeEnablement>,
     /// Missing preserves the role default; present null clears it.
     #[serde(
         default,

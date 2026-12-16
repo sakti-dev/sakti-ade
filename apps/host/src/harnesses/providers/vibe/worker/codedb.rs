@@ -60,7 +60,7 @@ fn registration(server: WorkerServer) -> Option<Value> {
 //   * exclusion of additional servers from higher-priority config layers.
 // Keep the safe default until a reviewed pin passes all three. Neither the
 // project, a launch variable nor a peer assertion can change this decision.
-// Evidence and acceptance procedure: tests/codedb_vibe_fixtures/README.md.
+// Evidence and acceptance procedure: ../tests/fixtures/README.md.
 fn supported(version: &str) -> bool {
     const CONFORMANT_PINS: &[&str] = &[];
     CONFORMANT_PINS.contains(&version)

@@ -4,9 +4,9 @@
 #[path = "../src/toolkits/codedb/mod.rs"]
 mod codedb;
 mod codedb_bridge_fixtures;
-#[path = "codedb_vibe_fixtures/command.rs"]
+#[path = "../src/harnesses/providers/vibe/tests/fixtures/command.rs"]
 mod command_tests;
-#[path = "../src/worker_execution/vibe/command.rs"]
+#[path = "../src/harnesses/providers/vibe/worker/command.rs"]
 mod vibe_codedb_command;
 
 use codedb_bridge_fixtures::{Case, Client};

@@ -32,7 +32,7 @@ use uuid::Uuid;
 const MAX_LINE: usize = 65536;
 
 pub(crate) fn extension_source() -> &'static str {
-    include_str!("pi-extension.mjs")
+    include_str!("permissions.mjs")
 }
 
 struct Session {

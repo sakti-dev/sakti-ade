@@ -24,7 +24,7 @@ mod worker_execution_fixtures;
 mod worker_runtime_contract;
 
 use builds::db;
-use harnesses::catalog_view;
+use harnesses::catalog;
 use harnesses::process::{
     Tree,
     scopes::{self, Live, Manager, Receipt},

@@ -241,6 +241,12 @@ pub(super) struct Grant {
 }
 
 impl Grant {
+    pub(super) fn allows_tool(&self, name: &str) -> bool {
+        schema::catalog(&self.role)
+            .iter()
+            .any(|tool| tool["name"] == name)
+    }
+
     pub(super) fn native_plan(&self) -> Option<(&AgentSelection, &NativePlan)> {
         match &self.role {
             Role::Plan {

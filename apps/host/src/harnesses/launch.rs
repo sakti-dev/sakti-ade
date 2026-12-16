@@ -57,7 +57,7 @@ pub(super) fn command(
     r: &Record,
     exe: &Path,
 ) -> Result<(Command, providers::Profile), Code> {
-    let need_native = r.key() == "pi" && trusted("pi").is_empty();
+    let need_native = r.key() == "pi" && providers::pi::rpc_program().is_err();
     #[cfg(test)]
     let need_native = need_native && !providers::test_peer(exe);
     if need_native {

@@ -98,6 +98,10 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         tx.prepare("SELECT exploration_id,operation_id,mission_id,arguments,findings FROM toolkit_explorations")?;
         tx.execute_batch(include_str!("../../sql/migrations/startup-agent-roles.sql"))?;
         tx.prepare("SELECT role,selection_json FROM agent_role_preferences")?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-agent-enablement.sql"
+        ))?;
+        tx.prepare("SELECT agent_id FROM agents_disabled")?;
         tx.prepare("SELECT run_id,selection_json FROM verify_reviewer_bindings")?;
         tx.execute_batch(verify::CHECK_SCHEMA)?;
         tx.prepare("SELECT run_id,receipt_json FROM verify_check_receipts")?;

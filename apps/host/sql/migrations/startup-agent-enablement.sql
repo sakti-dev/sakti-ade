@@ -1,0 +1,3 @@
+CREATE TABLE IF NOT EXISTS agents_disabled (
+    agent_id TEXT NOT NULL PRIMARY KEY
+) STRICT;

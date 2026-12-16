@@ -1,5 +1,5 @@
 //! Pure boundary checks plus actual controlled peer runs for each pinned dialect.
-use super::{archive, disk, launch, registry, session};
+use super::{archive, disk, launch, registry, session, turn};
 use sakti_runtime_contract::{DispatchState, RunErrorCode as E};
 use serde_json::json;
 use std::{
@@ -116,7 +116,7 @@ async fn controlled_dialects_apply_config_auth_and_emit_only_assistant_text() {
                 .collect(),
         };
         let (tx, mut rx) = mpsc::channel(2);
-        let input = session::Input {
+        let input = turn::Input {
             config: &cfg,
             role: None,
             prompt: json!([{"type":"text","text":"hello"}]),
@@ -279,33 +279,40 @@ fn pi_wrapper_discards_injected_paths_and_enforces_the_exact_native_argv() {
     let r = Root::new();
     let wrapper = r.0.join("pi-rpc");
     let native = r.0.join("controlled native");
-    fs::write(&wrapper, include_bytes!("../providers/pi-rpc.sh")).unwrap();
+    fs::write(
+        &wrapper,
+        include_bytes!("../providers/pi/legacy-acp-rpc.sh"),
+    )
+    .unwrap();
     fs::write(&native, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$RECORD\"\n").unwrap();
     fs::set_permissions(&native, fs::Permissions::from_mode(0o700)).unwrap();
     let receipt = r.0.join("invoked");
     let record = r.0.join("argv");
-    let run = |args: &[&str]| {
-        Command::new("/bin/sh")
+    let run = |direct: bool, args: &[&str]| {
+        let mut command = Command::new("/bin/sh");
+        command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("SAKTI_PI_NODE", &native)
             .env("SAKTI_PI_ENTRY", "entry path")
             .env("SAKTI_PI_RECEIPT", &receipt)
-            .env("RECORD", &record)
-            .arg(&wrapper)
-            .args(args)
-            .status()
-            .unwrap()
-            .code()
+            .env("RECORD", &record);
+        if direct {
+            command.env("SAKTI_PI_RPC_BIN", &native);
+        }
+        command.arg(&wrapper).args(args).status().unwrap().code()
     };
     assert_eq!(
-        run(&[
-            "--mode",
-            "rpc",
-            "--no-themes",
-            "--session",
-            "--extension evil"
-        ]),
+        run(
+            false,
+            &[
+                "--mode",
+                "rpc",
+                "--no-themes",
+                "--session",
+                "--extension evil"
+            ]
+        ),
         Some(0)
     );
     assert_eq!(
@@ -330,8 +337,14 @@ fn pi_wrapper_discards_injected_paths_and_enforces_the_exact_native_argv() {
     );
     fs::remove_file(&receipt).unwrap();
     assert_eq!(
-        run(&["--extension", "/some/extension", "--no-themes"]),
+        run(false, &["--extension", "/some/extension", "--no-themes"]),
         Some(64)
     );
     assert!(!receipt.exists());
+    let legacy = fs::read_to_string(&record).unwrap();
+    assert_eq!(run(true, &["--mode", "rpc", "--no-themes"]), Some(0));
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        legacy.split_once('\n').unwrap().1
+    );
 }

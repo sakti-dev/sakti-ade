@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use super::native::{Checkpoint, NativePlan};
-use crate::{agents, catalog_view, db, projects::Registration};
+use crate::{agents, catalog, db, projects::Registration};
 
 const COLUMNS: &str = "request_id, status, user_text, assistant_text, error_code, error_project_id,
     (SELECT exploration_id FROM explorations WHERE request_id=plan_turns.request_id),
@@ -206,17 +206,17 @@ impl Store {
             }
             let explicit = submission.agent_selection.is_some();
             let (answer, configured) = if let Some(selection) = &submission.agent_selection {
-                if !agents::read_only_selection_available(
-                    &tx,
-                    &catalog_view::catalog(&root),
-                    selection,
-                )? {
+                if !agents::read_only_selection_available(&tx, &catalog::catalog(&root), selection)?
+                {
                     return Ok(Acceptance::AgentSelectionUnavailable);
                 }
                 (selection.clone(), true)
             } else {
                 selected_answer(&tx, project_scope.is_empty())?
             };
+            if !explicit && !agents::runtime_enabled(&tx, &answer.configuration.agent_id)? {
+                return Ok(Acceptance::AgentSelectionUnavailable);
+            }
             tx.execute(
                 "INSERT INTO plan_turns(request_id,status,user_text) VALUES (?1,'running',?2)",
                 params![submission.request_id, submission.text],
@@ -399,6 +399,11 @@ impl Store {
             tx.commit()
         })
         .await
+    }
+
+    pub(super) async fn inventory_uses_vibe(&self) -> rusqlite::Result<bool> {
+        self.run(|db| agents::runtime_enabled(db, "mistral-vibe"))
+            .await
     }
 
     pub(super) async fn answer(

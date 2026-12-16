@@ -1,6 +1,6 @@
 //! Complement worker_native_resume's Host/SQLite crash matrix by driving
 //! the actual private candidate functions. These tests are NOT enrollment.
-#[path = "vibe/codedb_tests.rs"]
+#[path = "../harnesses/providers/vibe/tests/codedb.rs"]
 mod codedb_vibe;
 
 use super::{PermissionMode, Registration, candidates, native_registrations, pi};

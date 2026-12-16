@@ -8,10 +8,10 @@ use std::{
 };
 pub(super) const LIMIT: u64 = 192 * 1024 * 1024;
 const EXPANDED: u64 = 512 * 1024 * 1024;
-pub(super) fn sha(data: &[u8]) -> String {
+pub(in super::super) fn sha(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
-pub(super) fn file_sha(path: &Path) -> Result<String, E> {
+pub(in super::super) fn file_sha(path: &Path) -> Result<String, E> {
     let f = fs::File::open(path).map_err(|_| E::InvalidManifest)?;
     if !f.metadata().is_ok_and(|m| m.is_file() && m.len() <= LIMIT) {
         return Err(E::InvalidManifest);
@@ -73,7 +73,7 @@ fn copy(
     }
     out.flush().map_err(|_| E::ExtractionFailed)
 }
-pub(super) fn extract(bytes: &[u8], format: &str, base: &Path) -> Result<(), E> {
+pub(in super::super) fn extract(bytes: &[u8], format: &str, base: &Path) -> Result<(), E> {
     let mut sum = 0;
     if format.ends_with(".tar.gz") || format.ends_with(".tgz") {
         let gz = flate2::read::GzDecoder::new(bytes);
@@ -158,7 +158,7 @@ pub(super) fn validate_package(bytes: &[u8], entry_limit: u64) -> Result<(), E> 
 /// Fingerprint the installed npm prefix, including files loaded *by* the CLI.
 /// A valid .bin symlink alone does not establish that its bridge still honors
 /// the audited native-command override. Never follow a package link outside it.
-pub(super) fn npm_tree_sha(dir: &Path) -> Result<String, E> {
+pub(in super::super) fn npm_tree_sha(dir: &Path) -> Result<String, E> {
     use std::os::unix::ffi::OsStrExt;
     let root = dir.canonicalize().map_err(|_| E::InvalidManifest)?;
     let mut sum = 0u64;

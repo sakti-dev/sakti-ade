@@ -1,0 +1,116 @@
+//! Shared inputs and results for Host-owned agent turns.
+use sakti_protocol::{AgentConfiguration, AgentDescriptor};
+use sakti_runtime_contract::{
+    DispatchState, RunCompletion, RunErrorCode as E, RunEvent, RunFailure, RunPurpose, RunRequest,
+};
+use serde_json::{Value, json};
+use std::path::Path;
+use tokio::sync::{mpsc, watch};
+
+pub(super) async fn stopped(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+pub(super) fn fail(code: E, sent: bool) -> RunFailure {
+    RunFailure {
+        code,
+        dispatch: if sent {
+            DispatchState::Dispatched
+        } else {
+            DispatchState::NotDispatched
+        },
+    }
+}
+pub(super) fn text_input(r: &RunRequest, root: &Path) -> Result<Value, E> {
+    if r.data_dir != root
+        || !r.cwd.is_absolute()
+        || !r.cwd.is_dir()
+        || !r.cwd.canonicalize().is_ok_and(|p| {
+            p.starts_with(root)
+                && p != root
+                && !p.components().any(|c| c.as_os_str() == "worktrees")
+        })
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    let id = uuid::Uuid::parse_str(&r.attempt_id)
+        .ok()
+        .filter(|id| id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122);
+    let c = &r.selection.configuration;
+    if id.is_none()
+        || r.attempt_id.len() != 36
+        || c.agent_id.len() > 64
+        || c.options.len() > 32
+        || c.model
+            .as_ref()
+            .is_some_and(|v| v.trim().is_empty() || v.len() > 256)
+        || c.options.iter().any(|(k, v)| {
+            k.trim().is_empty() || v.trim().is_empty() || k.len() > 64 || v.len() > 256
+        })
+        || r.selection.profile_id.as_ref().is_some_and(|s| {
+            s.len() != 36
+                || !uuid::Uuid::parse_str(s).is_ok_and(|id| {
+                    id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
+                })
+        })
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    let lim = if matches!(
+        r.purpose,
+        RunPurpose::Proposal | RunPurpose::SpecificationDraft
+    ) {
+        32768
+    } else {
+        8192
+    };
+    if r.instructions.len() > 128 * 1024
+        || r.prompt.is_empty()
+        || r.prompt.len() > lim
+        || r.history.len() > 32768
+        || r.history
+            .iter()
+            .try_fold(0usize, |n, t| {
+                n.checked_add(t.user.len())?.checked_add(t.assistant.len())
+            })
+            .is_none_or(|n| n > 65536)
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    let history = r
+        .history
+        .iter()
+        .map(|t| json!({"user":t.user,"assistant":t.assistant}))
+        .collect::<Vec<_>>();
+    // Prefix literal user input so leading slash commands cannot enter a provider's command UI.
+    let payload = json!([{"type":"text","text":r.instructions},{"type":"text","text":format!("Completed Host exchanges (JSON): {}",json!(history))},
+        {"type":"text","text":format!("Current user message (JSON string): {}",json!(r.prompt))}]);
+    if serde_json::to_vec(&payload).map_err(|_| E::Protocol)?.len()
+        + serde_json::to_vec(&r.selection)
+            .map_err(|_| E::Protocol)?
+            .len()
+        + r.attempt_id.len()
+        + r.cwd.as_os_str().len()
+        + 512
+        > 256 * 1024
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    Ok(payload)
+}
+pub(super) struct Ready {
+    pub descriptor: AgentDescriptor,
+    pub completion: Option<RunCompletion>,
+}
+pub(super) struct Input<'a> {
+    pub config: &'a AgentConfiguration,
+    pub role: Option<super::roles::Route>,
+    pub prompt: Value,
+    pub tx: &'a mpsc::Sender<RunEvent>,
+}

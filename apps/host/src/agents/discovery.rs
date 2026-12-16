@@ -3,13 +3,13 @@
 use sakti_protocol::AgentCatalog;
 use std::path::PathBuf;
 
-use crate::catalog_view;
+use crate::catalog;
 
 #[derive(Clone)]
 pub(super) struct Discovery(pub(super) PathBuf);
 
 impl Discovery {
     pub(super) fn catalog(&self) -> AgentCatalog {
-        catalog_view::catalog(&self.0)
+        catalog::catalog(&self.0)
     }
 }

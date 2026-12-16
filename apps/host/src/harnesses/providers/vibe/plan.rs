@@ -1,8 +1,6 @@
 //! Private per-invocation copy of the pinned Vibe Plan transcript.
-use super::{
-    super::{disk, installation::Active, registry::Record},
-    vibe::read_profile,
-};
+use super::super::super::{disk, installation::Active, registry::Record};
+use super::read_profile;
 use crate::plan::native::{Checkpoint, VibeSession};
 use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::RunErrorCode as E;
@@ -20,7 +18,7 @@ use uuid::Uuid;
 const SNAPSHOT_LIMIT: u64 = 8 * 1024 * 1024;
 const MAX_FILES: usize = 256;
 
-pub(in super::super) struct Guard {
+pub(in super::super::super) struct Guard {
     home: PathBuf,
     sessions: PathBuf,
 }
@@ -31,7 +29,7 @@ impl Drop for Guard {
     }
 }
 
-pub(in super::super) fn prepare(
+pub(in super::super::super) fn prepare(
     command: &mut Command,
     root: &Path,
     record: &Record,
@@ -99,7 +97,7 @@ pub(in super::super) fn prepare(
     Ok(Some(guard))
 }
 
-pub(in super::super) fn identity(response: &Value, domain: &Value) -> Result<String, E> {
+pub(in super::super::super) fn identity(response: &Value, domain: &Value) -> Result<String, E> {
     let id = |value: &Value| {
         value
             .as_str()
@@ -123,7 +121,7 @@ pub(in super::super) fn identity(response: &Value, domain: &Value) -> Result<Str
 }
 
 impl Guard {
-    pub(in super::super) fn restore(&self, cwd: &Path, saved: &Checkpoint) -> Result<(), E> {
+    pub(in super::super::super) fn restore(&self, cwd: &Path, saved: &Checkpoint) -> Result<(), E> {
         let state = saved.vibe_session.as_ref().ok_or(E::Protocol)?;
         let directory = self.session_directory(&saved.session_id)?;
         validate(&state.files, cwd, &saved.session_id)?;
@@ -133,7 +131,7 @@ impl Guard {
         Ok(())
     }
 
-    pub(in super::super) fn checkpoint(
+    pub(in super::super::super) fn checkpoint(
         &self,
         cwd: &Path,
         session_id: &str,
@@ -161,7 +159,7 @@ impl Guard {
     }
 }
 
-pub(in super::super) fn worker_session(store: &Path, cwd: &Path, id: &str) -> bool {
+pub(in super::super::super) fn worker_session(store: &Path, cwd: &Path, id: &str) -> bool {
     if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
         return false;
     }
@@ -169,7 +167,7 @@ pub(in super::super) fn worker_session(store: &Path, cwd: &Path, id: &str) -> bo
         && snapshot(store, &store.join("unified").join(id), cwd, id).is_ok()
 }
 
-pub(in super::super) fn worker_inventory(store: &Path, expected: Option<&str>) -> bool {
+pub(in super::super::super) fn worker_inventory(store: &Path, expected: Option<&str>) -> bool {
     let unified = store.join("unified");
     match unified.symlink_metadata() {
         Ok(meta) if meta.is_dir() => {}

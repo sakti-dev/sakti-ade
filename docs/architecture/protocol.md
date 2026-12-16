@@ -60,6 +60,14 @@ The transcript remains global and includes earlier exchanges of every scope. Onl
 
 The Client fetches history after a compatible health check and polls every 500 ms while a turn is running. A disconnect never cancels execution or resubmits a prompt. After a lost response, refresh history before reusing the same ID for the same text and selection.
 
+## Provider enablement
+
+`GET /v1/agent-preferences` includes `disabled_agent_ids` when one or more runtimes are disabled. To toggle a runtime, send `PUT /v1/agent-preferences` with the current revision, a fresh request ID, the existing default and pins, and `"runtime_enablement":{"agent_id":"pi","enabled":false}`. This operation changes only enablement. It uses the same revision and replay rules as other preference updates.
+
+Disabled runtimes remain visible in Providers and appear unavailable in the agent catalog. They cannot start new execution. Running attempts can finish. Setup, installation, and probes remain available. Saved defaults and profiles are retained so the user can replace the default or re-enable its runtime.
+
+Pi uses the native RPC protocol of the installed CLI. Its probe reports `protocol_version: null` because it has no ACP handshake. Existing Pi ACP installation receipts remain readable, and new Pi setup starts with the runtime probe.
+
 ## Exploration (frozen wire contract; route not yet served)
 
 Plan turn responses now serialize an additional `exploration_id` field. It is

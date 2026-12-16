@@ -63,6 +63,7 @@ The main pane starts immediately beside Inbox and below the shared header. Use a
 | Open Settings | 150 ms fade on the incoming pane | Immediate |
 | Search Settings or select a section | Apply the filter or selection in place. Keep the header and back action fixed. | Same |
 | Select a runtime | Transition the selected row's fill over 120 ms. Update its details and show status as the Host responds. | Immediate color change |
+| Turn a runtime on or off | Keep the switch Off during installation and readiness checks. Move it after Host confirmation and show progress or setup requirements in place. | Immediate after confirmation |
 | Switch conversation, return from Settings, or reconnect | Keep geometry stable and update visible content or status together | Same |
 
 ### Captain composer

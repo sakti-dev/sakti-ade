@@ -1,8 +1,8 @@
 //! Exercise the standalone service exactly where the integrator will attach it.
 #[path = "../src/agents/mod.rs"]
 mod agents;
-#[path = "../src/harnesses/catalog_view.rs"]
-mod catalog_view;
+#[path = "../src/harnesses/catalog.rs"]
+mod catalog;
 #[allow(
     dead_code,
     reason = "Standalone service uses one Host connection policy"

@@ -4,11 +4,11 @@ use super::{
     codedb::{self, Tools},
     launch::{self, Launch},
 };
-use crate::lifecycle_contract::PermissionMode;
 use crate::worker_execution::{
     WorkerEvent, WorkerRun,
     native_resume::{Negotiation, Request, Response, evidence, pi as resume},
 };
+use crate::{harnesses::pi_wire, lifecycle_contract::PermissionMode};
 use sakti_runtime_contract::RunErrorCode as E;
 use serde_json::{Value, json};
 use std::{
@@ -26,13 +26,11 @@ use tokio::{
 const BAD: E = E::Protocol;
 const LARGE: E = E::ReplyTooLarge;
 const CONFIG: E = E::UnsupportedConfiguration;
-const FRAME: usize = 1024 * 1024;
 
 pub(super) struct Rpc {
     pub input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
-    frames: usize,
-    bytes: usize,
+    budget: pi_wire::Budget,
     pub uncertain: bool,
     native: bool,
     store: Option<PathBuf>,
@@ -63,30 +61,12 @@ fn string(v: &Value) -> Result<&str, E> {
         .ok_or(BAD)
 }
 
-fn reason(error: &Value) -> E {
-    let message = error.as_str().unwrap_or_default().to_ascii_lowercase();
-    if [
-        "no api key",
-        "authentication failed",
-        "unauthorized",
-        "invalid api key",
-    ]
-    .iter()
-    .any(|hint| message.contains(hint))
-    {
-        E::AuthRequired
-    } else {
-        BAD
-    }
-}
-
 impl Rpc {
     pub fn new(input: ChildStdin, output: ChildStdout, native: bool) -> Self {
         Self {
             input: Some(input),
             output: BufReader::new(output),
-            frames: 0,
-            bytes: 0,
+            budget: pi_wire::Budget::default(),
             uncertain: false,
             native,
             store: None,
@@ -108,25 +88,7 @@ impl Rpc {
     }
 
     async fn raw_frame(&mut self) -> Result<Value, E> {
-        self.frames += 1;
-        let mut line = Vec::new();
-        loop {
-            let block = self.output.fill_buf().await.map_err(|_| BAD)?;
-            if block.is_empty() {
-                return Err(BAD);
-            }
-            let nl = block.iter().position(|b| *b == b'\n');
-            let n = nl.unwrap_or(block.len());
-            self.bytes += n + usize::from(nl.is_some());
-            if self.frames > 16384 || self.bytes > 16 * FRAME || line.len() + n > FRAME {
-                return Err(LARGE);
-            }
-            line.extend_from_slice(&block[..n]);
-            self.output.consume(n + usize::from(nl.is_some()));
-            if nl.is_some() {
-                break;
-            }
-        }
+        let line = self.budget.read(&mut self.output).await?;
         let v = if self.native || self.codedb {
             serde_json::from_slice::<evidence::Unique>(&line)
                 .map_err(|_| BAD)?
@@ -144,17 +106,7 @@ impl Rpc {
         let id = uuid::Uuid::new_v4().to_string();
         body["type"] = json!(command);
         body["id"] = json!(id);
-        let mut bytes = serde_json::to_vec(&body).map_err(|_| BAD)?;
-        if bytes.len() > FRAME {
-            return Err(CONFIG);
-        }
-        bytes.push(b'\n');
-        self.input
-            .as_mut()
-            .ok_or(BAD)?
-            .write_all(&bytes)
-            .await
-            .map_err(|_| BAD)?;
+        pi_wire::send(self.input.as_mut().ok_or(BAD)?, &body).await?;
         #[cfg(test)]
         if command == "prompt" {
             crate::worker_execution::conformance::sent();
@@ -170,7 +122,7 @@ impl Rpc {
             return Err(BAD);
         }
         if v["success"] != true || v.get("error").is_some() {
-            return Err(reason(&v["error"]));
+            return Err(pi_wire::error(&v["error"]));
         }
         Ok(v["data"].take())
     }
@@ -389,7 +341,7 @@ impl Rpc {
                 }
                 return match msg["stopReason"].as_str() {
                     Some("stop" | "toolUse") => Ok(msg),
-                    Some("error") => Err(reason(&msg["errorMessage"])),
+                    Some("error") => Err(pi_wire::error(&msg["errorMessage"])),
                     Some("aborted") => Err(E::Cancelled),
                     _ => Err(BAD),
                 };

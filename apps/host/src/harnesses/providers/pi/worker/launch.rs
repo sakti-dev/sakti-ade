@@ -1,9 +1,8 @@
-//! Fresh, managed native Pi only. No PATH lookup, raw launcher override, ACP
-//! wrapper modification, session adoption or extension choice by the caller.
+//! Native Pi Worker launch with Host-owned session and tool configuration.
 use super::{codedb, configured};
 use crate::{
     builds::git,
-    harnesses::{Harnesses, worker_pi_runtime},
+    harnesses::{Harnesses, WorkerRuntime, worker_pi_runtime},
     lifecycle_contract::PermissionMode,
     work_slices::{store::uuid, trees},
     worker_execution::{
@@ -14,7 +13,7 @@ use crate::{
 };
 pub(super) use configured::model;
 use sakti_runtime_contract::RunErrorCode as E;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     fs,
     io::{Read, Write},
@@ -72,43 +71,41 @@ fn trusted(path: &Path) -> Option<Stamp> {
 #[derive(PartialEq, Eq)]
 pub(super) struct Runtime {
     root: PathBuf,
-    acp: PathBuf,
-    node: PathBuf,
-    entry: PathBuf,
-    fingerprints: [Stamp; 3],
+    program: PathBuf,
+    node: Option<PathBuf>,
+    legacy_entry: Option<PathBuf>,
+    fingerprints: Vec<(PathBuf, Stamp)>,
 }
 
 pub(super) fn installed(h: &Harnesses) -> Option<Runtime> {
-    // Shared locator owns the active.json v0.0.36 + npm-tree integrity
-    // check and the read-only provider's pinned native()/trusted() logic.
-    let (root, acp, node, entry) = worker_pi_runtime(h)?;
-    let acp = acp.canonicalize().ok()?;
-    git::exact(&root).ok()?;
-    git::exact(&root.join("harnesses/pi")).ok()?;
-    git::exact(&node).ok()?;
-    git::exact(&entry).ok()?;
-    let pkg = entry.parent()?.parent()?.parent()?;
-    if !cfg!(target_os = "linux")
-        || !acp.starts_with(root.join("harnesses/pi"))
-        || entry != pkg.join("dist/bundle/cli.js")
-        || entry.starts_with(root.join("missions"))
-        || node.starts_with(root.join("missions"))
-    {
-        return None;
-    }
-    let metadata: Value = serde_json::from_slice(&read(&pkg.join("package.json"), 262144)?).ok()?;
-    if metadata["name"] != "@earendil-works/pi-coding-agent"
-        || metadata["version"] != "0.99.0"
-        || metadata["bin"]["pi"] != "dist/bundle/cli.js"
-    {
-        return None;
-    }
-    Some(Runtime {
-        fingerprints: [trusted(&acp)?, trusted(&node)?, trusted(&entry)?],
+    let WorkerRuntime {
         root,
-        acp,
+        executable: program,
         node,
-        entry,
+        legacy_entry,
+    } = worker_pi_runtime(h)?;
+    git::exact(&root).ok()?;
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let fingerprints = std::iter::once(program.clone())
+        .chain(node.clone())
+        .chain(legacy_entry.clone().filter(|entry| entry != &program))
+        .map(|path| {
+            git::exact(&path).ok()?;
+            if path.starts_with(root.join("missions")) {
+                return None;
+            }
+            let stamp = trusted(&path)?;
+            Some((path, stamp))
+        })
+        .collect::<Option<_>>()?;
+    Some(Runtime {
+        root,
+        program,
+        node,
+        legacy_entry,
+        fingerprints,
     })
 }
 
@@ -137,14 +134,7 @@ pub(super) fn verified(h: &Harnesses, run: &WorkerRun, configured_only: bool) ->
     }
     prompt(run).ok()?;
     let (provider, id) = model(c.model.as_deref()?)?;
-    let package = json!([
-        "0.0.36",
-        "0.99.0",
-        runtime.acp,
-        runtime.node,
-        runtime.entry,
-        runtime.fingerprints
-    ]);
+    let package = json!(["pi-native-rpc", runtime.fingerprints]);
     let profile = configured::configured(provider, id).ok()?;
     if let Some(profile) = profile {
         if run.permission_mode != PermissionMode::FullAccess {
@@ -356,10 +346,13 @@ impl Launch {
             bridge(run, r, false)?;
         }
         let cwd_stamp = git::stamp(&run.cwd).map_err(|_| INVALID)?;
-        let dir = run
-            .data_root
-            .join("harnesses/pi")
-            .join(format!("worker-{}", run.operation_id));
+        let provider_home = run.data_root.join("harnesses/pi");
+        match fs::DirBuilder::new().mode(0o700).create(&provider_home) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(POLICY),
+            _ => {}
+        }
+        git::exact(&provider_home).map_err(|_| POLICY)?;
+        let dir = provider_home.join(format!("worker-{}", run.operation_id));
         let mkdir = |p: &Path| {
             fs::DirBuilder::new()
                 .mode(0o700)
@@ -388,14 +381,21 @@ impl Launch {
                     && trusted(&dir.join("git")).is_some()
             })
             .ok_or(E::Unavailable)?;
-        let path = std::env::join_paths([
-            runtime.node.parent().ok_or(POLICY)?,
-            &git_dir,
+        let node_dir = runtime.node.as_deref().and_then(Path::parent);
+        let path = std::env::join_paths(node_dir.into_iter().chain([
+            git_dir.as_path(),
             Path::new("/usr/bin"),
             Path::new("/bin"),
-        ])
+        ]))
         .map_err(|_| POLICY)?;
-        let mut cmd = Command::new(&runtime.node);
+        let mut cmd =
+            if let Some((node, entry)) = runtime.node.as_ref().zip(runtime.legacy_entry.as_ref()) {
+                let mut command = Command::new(node);
+                command.arg("--import").arg(&preload).arg(entry);
+                command
+            } else {
+                Command::new(&runtime.program)
+            };
         cmd.current_dir(&run.cwd)
             .env_clear()
             .env("PATH", path)
@@ -405,9 +405,6 @@ impl Launch {
             .env("PI_OFFLINE", "1")
             .env("PI_SKIP_VERSION_CHECK", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .arg("--import")
-            .arg(preload)
-            .arg(&runtime.entry)
             .args([
                 "--mode",
                 "rpc",
@@ -425,7 +422,9 @@ impl Launch {
         let codedb = codedb::Profile::prepare(run, &dir, store);
         codedb::configure(&mut cmd, &dir, codedb.as_ref());
         let mut sensitive = vec!["SAKTI_".to_owned()];
-        for path in [&run.data_root, &runtime.node, &runtime.acp, &runtime.entry] {
+        for path in
+            std::iter::once(&run.data_root).chain(runtime.fingerprints.iter().map(|(path, _)| path))
+        {
             sensitive.push(path.to_str().ok_or(POLICY)?.to_owned());
         }
         if let Some(profile) = &codedb {
@@ -499,10 +498,11 @@ impl Launch {
         restriction: Option<&PiRestriction>,
         pid: u32,
     ) -> Result<(), E> {
-        if [&self.runtime.acp, &self.runtime.node, &self.runtime.entry]
-            .into_iter()
-            .zip(self.runtime.fingerprints)
-            .any(|(path, stamp)| trusted(path) != Some(stamp))
+        if self
+            .runtime
+            .fingerprints
+            .iter()
+            .any(|(path, stamp)| trusted(path) != Some(*stamp))
         {
             return Err(E::Unavailable);
         }

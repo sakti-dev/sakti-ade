@@ -396,15 +396,6 @@ impl<'a> Mission<'a> {
     async fn build(case: &'a Case, live: Option<&LivePi>) -> Self {
         let host = if let Some(live) = live {
             let host = Host::start_live_pi(case).await;
-            let install = "/v1/agents/pi/installation";
-            host.post(
-                install,
-                &json!({"request_id":id(),"expected_version":"0.0.36"}),
-                202,
-            )
-            .await;
-            let state = host.poll(install, |v| v["state"] != "installing").await;
-            assert_eq!(state["state"], "installed", "{state}");
             host.post("/v1/agents/pi/probe", &Value::Null, 200).await;
             let prefs = "/v1/agent-preferences";
             let revision = host.get(prefs).await["revision"].clone();

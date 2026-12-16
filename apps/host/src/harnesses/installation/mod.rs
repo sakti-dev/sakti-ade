@@ -1,11 +1,13 @@
-#[path = "../codex/release.rs"]
+#[path = "../providers/codex/release.rs"]
 pub(super) mod codex_release;
 
+pub(super) mod archive;
+
 use super::{
-    Harnesses, archive, disk, launch,
+    Harnesses, disk, launch,
     process::Tree,
     registry::{self, Record},
-    session,
+    session, turn,
 };
 use sakti_protocol::{
     AgentInstallError as E, AgentInstallState as State, AgentInstallation as Status,
@@ -209,6 +211,11 @@ impl Harnesses {
         if req.expected_version != r.version {
             return Err("registry_version_conflict".into());
         }
+        if r.key() == "pi" {
+            // Keep existing receipts replayable. Native Pi setup uses the
+            // user's CLI and must never download the retired ACP bridge.
+            return Err("unsupported_platform".into());
+        }
         let mut s = blank(r);
         if s.state == State::UnsupportedPlatform {
             return Err("unsupported_platform".into());
@@ -288,7 +295,7 @@ async fn tool(
         }
         Ok(bytes)
     };
-    let result = tokio::select! {biased;_=session::stopped(stop)=>Err(E::Interrupted),r=timeout(Duration::from_secs(180),run)=>r.unwrap_or(Err(E::PreflightFailed))};
+    let result = tokio::select! {biased;_=turn::stopped(stop)=>Err(E::Interrupted),r=timeout(Duration::from_secs(180),run)=>r.unwrap_or(Err(E::PreflightFailed))};
     tree.reap().await.map_err(|_| E::PreflightFailed)?;
     result
 }
@@ -350,7 +357,7 @@ async fn download(
         }
         Ok(data)
     };
-    tokio::select! {biased;_=session::stopped(stop)=>Err(E::Interrupted),v=get=>v}
+    tokio::select! {biased;_=turn::stopped(stop)=>Err(E::Interrupted),v=get=>v}
 }
 fn cached(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, E> {
     use std::os::unix::fs::OpenOptionsExt;

@@ -5,7 +5,7 @@ use super::{
     installation::Active,
     launch,
     process::Tree,
-    providers::{codex::Login, vibe, vibe_plan},
+    providers::{codex::Login, vibe, vibe::plan as vibe_plan},
     registry, toolkits, vibe_codedb_command,
 };
 use crate::{
@@ -40,11 +40,11 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
-#[path = "../acp_native.rs"]
+#[path = "acp/worker.rs"]
 pub(crate) mod acp;
-#[path = "../vibe/codedb.rs"]
+#[path = "providers/vibe/worker/codedb.rs"]
 pub(crate) mod codedb_vibe;
-#[path = "driver.rs"]
+#[path = "providers/codex/worker/driver.rs"]
 mod codex_driver;
 
 pub(crate) type Exchange<'a> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>;
@@ -1302,5 +1302,5 @@ fn worker_key(home: &Path, field: &str) -> Result<String, E> {
     dead_code,
     reason = "Only the joined Worker tests provision pinned peers"
 )]
-#[path = "../native_install_fixture.rs"]
+#[path = "../worker_execution/native_install_fixture.rs"]
 pub(crate) mod fixture;

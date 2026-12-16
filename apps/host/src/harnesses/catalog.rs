@@ -22,12 +22,20 @@ impl Observation {
             .then(|| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
     }
 }
+pub(super) fn probe_file(key: &str) -> &str {
+    if key == "pi" {
+        "native-probe.json"
+    } else {
+        "probe.json"
+    }
+}
+
 fn observation(root: &Path, key: &str) -> Option<Observation> {
     // The callers supply a built-in registry key, never a request path.
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(root.join("harnesses").join(key).join("probe.json"))
+        .open(root.join("harnesses").join(key).join(probe_file(key)))
         .ok()?;
     let m = file.metadata().ok()?;
     if !m.is_file() || m.len() > 128 * 1024 {

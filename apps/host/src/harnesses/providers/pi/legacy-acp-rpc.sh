@@ -13,13 +13,19 @@ if [ -n "${SAKTI_PI_PLAN_SESSION:-}" ]; then
 else
   set -- --no-session
 fi
+run_pi() {
+  if [ -n "${SAKTI_PI_RPC_BIN:-}" ]; then
+    exec "$SAKTI_PI_RPC_BIN" --mode rpc "$@"
+  fi
+  exec "$SAKTI_PI_NODE" "$SAKTI_PI_ENTRY" --mode rpc "$@"
+}
 # No discovered extensions. Only the pinned, Host-authored MCP client.
 if [ -n "${SAKTI_PI_LIFECYCLE_EXTENSION:-}" ]; then
   printf '%s' "pi-0.99.0:scoped-lifecycle" > "$SAKTI_PI_RECEIPT"
   if [ -n "${SAKTI_PI_REVIEW_SCHEMA:-}" ]; then
     set -- "$@" --no-builtin-tools
   fi
-  exec "$SAKTI_PI_NODE" "$SAKTI_PI_ENTRY" --mode rpc "$@" --no-extensions --extension "$SAKTI_PI_LIFECYCLE_EXTENSION" --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --offline
+  run_pi "$@" --no-extensions --extension "$SAKTI_PI_LIFECYCLE_EXTENSION" --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --offline
 fi
 printf '%s' "pi-0.99.0:no-tools:no-extensions" > "$SAKTI_PI_RECEIPT"
-exec "$SAKTI_PI_NODE" "$SAKTI_PI_ENTRY" --mode rpc "$@" --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --offline
+run_pi "$@" --no-tools --no-extensions --no-skills --no-prompt-templates --no-themes --no-context-files --no-approve --offline

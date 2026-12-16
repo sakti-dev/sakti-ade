@@ -1,7 +1,7 @@
 //! Plan answers, inventory and independent verdicts do not inherit Worker
 //! authority. Do not infer a safe adapter from an ACP version, a read-only
 //! checkout, cancelled permission requests or a prompt instruction.
-use super::{catalog_view::Observation, disk, launch, registry::Record};
+use super::{catalog::Observation, disk, launch, registry::Record};
 use sakti_protocol::AgentAvailability;
 use sakti_runtime_contract::{RunErrorCode as E, RunPurpose, RunRequest};
 use sha2::{Digest, Sha256};
@@ -45,10 +45,12 @@ impl Route {
         if !cfg!(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
-        )) || !matches!(
-            (record.key(), record.version.as_str()),
-            ("pi", "0.0.36") | ("mistral-vibe", "3.2.1") | ("codex", "2.14.0")
-        ) {
+        )) || (record.key() != "pi"
+            && !matches!(
+                (record.key(), record.version.as_str()),
+                ("mistral-vibe", "3.2.1") | ("codex", "2.14.0")
+            ))
+        {
             return Err(E::PolicyUnsupported);
         }
         private_empty(&request.cwd)?;
@@ -79,23 +81,26 @@ pub(super) fn candidates(
     record: &Record,
     role: Option<Route>,
 ) -> Result<Vec<PathBuf>, E> {
-    if role.is_none() && record.key() != "codex" {
+    if role.is_none() && !matches!(record.key(), "pi" | "codex") {
         return Ok(launch::candidates(root, record));
     }
     let base = root.join("harnesses").join(record.key());
     let mut paths = if record.key() == "pi" {
-        // Ignore alternate ACP_BIN/PATH candidates: only the checked active
-        // bridge understands the Host's exact native command wrapper.
-        let active = disk::read::<super::installation::Active>(&base.join("active.json"), 16384)
-            .map_err(|_| E::Unavailable)?;
-        vec![active.checked(&base, record).ok_or(E::Unavailable)?]
+        vec![super::providers::pi::rpc_program()?]
     } else if record.key() == "codex" {
         super::providers::codex::candidates(root, record)
     } else {
         launch::candidates(root, record)
     };
-    match disk::read::<Observation>(&base.join("probe.json"), 128 * 1024) {
+    match disk::read::<Observation>(
+        &base.join(super::catalog::probe_file(record.key())),
+        128 * 1024,
+    ) {
         Ok(probe) => {
+            if record.key() == "pi" && !paths.contains(&probe.executable) {
+                // Replacing a configured Pi path invalidates the old observation.
+                return Ok(paths);
+            }
             if probe.descriptor.agent_id != record.key()
                 || Some(probe.fingerprint) != Observation::fingerprint(&probe.executable)
                 || !paths.contains(&probe.executable)

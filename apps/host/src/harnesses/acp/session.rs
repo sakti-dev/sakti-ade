@@ -1,19 +1,17 @@
-use super::{
+use super::super::{
     acp::{Frame, Rpc},
     launch,
     process::Tree,
     providers,
     registry::Record,
     toolkits,
+    turn::{Input, Ready, fail, stopped},
     worker_rpc::codedb_vibe,
 };
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentDescriptor, AgentModel, AgentOption,
 };
-use sakti_runtime_contract::{
-    DispatchState as D, RunCompletion, RunErrorCode as E, RunEvent, RunFailure, RunPurpose,
-    RunRequest,
-};
+use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunEvent, RunFailure};
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -25,115 +23,18 @@ use tokio::{
     time::timeout,
 };
 
-pub(super) async fn stopped(mut rx: watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow_and_update() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
-}
-pub(super) fn fail(code: E, sent: bool) -> RunFailure {
-    RunFailure {
-        code,
-        dispatch: if sent {
-            D::Dispatched
-        } else {
-            D::NotDispatched
-        },
-    }
-}
-pub(super) fn text_input(r: &RunRequest, root: &Path) -> Result<Value, E> {
-    if r.data_dir != root
-        || !r.cwd.is_absolute()
-        || !r.cwd.is_dir()
-        || !r.cwd.canonicalize().is_ok_and(|p| {
-            p.starts_with(root)
-                && p != root
-                && !p.components().any(|c| c.as_os_str() == "worktrees")
-        })
-    {
-        return Err(E::UnsupportedConfiguration);
-    }
-    let id = uuid::Uuid::parse_str(&r.attempt_id)
-        .ok()
-        .filter(|id| id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122);
-    let c = &r.selection.configuration;
-    if id.is_none()
-        || r.attempt_id.len() != 36
-        || c.agent_id.len() > 64
-        || c.options.len() > 32
-        || c.model
-            .as_ref()
-            .is_some_and(|v| v.trim().is_empty() || v.len() > 256)
-        || c.options.iter().any(|(k, v)| {
-            k.trim().is_empty() || v.trim().is_empty() || k.len() > 64 || v.len() > 256
-        })
-        || r.selection.profile_id.as_ref().is_some_and(|s| {
-            s.len() != 36
-                || !uuid::Uuid::parse_str(s).is_ok_and(|id| {
-                    id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
-                })
-        })
-    {
-        return Err(E::UnsupportedConfiguration);
-    }
-    let lim = if matches!(
-        r.purpose,
-        RunPurpose::Proposal | RunPurpose::SpecificationDraft
-    ) {
-        32768
-    } else {
-        8192
-    };
-    if r.instructions.len() > 128 * 1024
-        || r.prompt.is_empty()
-        || r.prompt.len() > lim
-        || r.history.len() > 32768
-        || r.history
-            .iter()
-            .try_fold(0usize, |n, t| {
-                n.checked_add(t.user.len())?.checked_add(t.assistant.len())
-            })
-            .is_none_or(|n| n > 65536)
-    {
-        return Err(E::UnsupportedConfiguration);
-    }
-    let history = r
-        .history
-        .iter()
-        .map(|t| json!({"user":t.user,"assistant":t.assistant}))
-        .collect::<Vec<_>>();
-    // Prefix literal user input so leading slash commands cannot enter a provider's command UI.
-    let payload = json!([{"type":"text","text":r.instructions},{"type":"text","text":format!("Completed Host exchanges (JSON): {}",json!(history))},
-        {"type":"text","text":format!("Current user message (JSON string): {}",json!(r.prompt))}]);
-    if serde_json::to_vec(&payload).map_err(|_| E::Protocol)?.len()
-        + serde_json::to_vec(&r.selection)
-            .map_err(|_| E::Protocol)?
-            .len()
-        + r.attempt_id.len()
-        + r.cwd.as_os_str().len()
-        + 512
-        > 256 * 1024
-    {
-        return Err(E::UnsupportedConfiguration);
-    }
-    Ok(payload)
-}
 fn short(s: &Value, limit: usize) -> Option<&str> {
     s.as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control))
 }
-fn options(v: &Value) -> Result<Vec<&Value>, E> {
+pub(in super::super) fn options(v: &Value) -> Result<Vec<&Value>, E> {
     if v.is_null() {
         return Ok(vec![]);
     }
     let opts = v.as_array().filter(|a| a.len() <= 128).ok_or(E::Protocol)?;
     Ok(opts.iter().collect())
 }
-fn values(opt: &Value) -> Result<Vec<String>, E> {
+pub(in super::super) fn values(opt: &Value) -> Result<Vec<String>, E> {
     let vals = opt["options"]
         .as_array()
         .filter(|a| a.len() <= 128)
@@ -351,17 +252,7 @@ fn read_only_settings(rpc: &Rpc, config: &AgentConfiguration) -> Result<(), E> {
     Ok(())
 }
 
-pub(super) struct Ready {
-    pub descriptor: AgentDescriptor,
-    pub completion: Option<RunCompletion>,
-}
-pub(super) struct Input<'a> {
-    pub config: &'a AgentConfiguration,
-    pub role: Option<super::roles::Route>,
-    pub prompt: Value,
-    pub tx: &'a mpsc::Sender<RunEvent>,
-}
-pub(super) async fn exchange(
+pub(in super::super) async fn exchange(
     root: &Path,
     cwd: &Path,
     rec: &Record,
@@ -387,36 +278,11 @@ pub(crate) enum WorkerSignal {
     ReapFailed,
 }
 
-// Vibe 3.2.1: vibe/core/agents/models.py ApprovalPolicyName and
-// vibe/acp/agent.py set_config_option. An executable name is not mode evidence.
-async fn full_access(rpc: &mut Rpc, session: &str) -> Result<(), E> {
-    let result = rpc
-        .call(
-            "session/set_config_option",
-            json!({"sessionId":session,"configId":"mode","value":"auto-approve"}),
-        )
-        .await
-        .map_err(|_| E::PolicyUnsupported)?;
-    let opts = options(&result["configOptions"])?;
-    let mut modes = opts.into_iter().filter(|opt| opt["id"] == "mode");
-    let mode = modes.next().ok_or(E::PolicyUnsupported)?;
-    if modes.next().is_some()
-        || mode["type"] != "select"
-        || mode["category"] != "mode"
-        || mode["currentValue"] != "auto-approve"
-        || !values(mode)?.iter().any(|v| v == "auto-approve")
-    {
-        return Err(E::PolicyUnsupported);
-    }
-    rpc.options = Some(result["configOptions"].clone());
-    Ok(())
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "Preserve the existing read-only adapter signature"
 )]
-pub(super) async fn exchange_inner(
+pub(in super::super) async fn exchange_inner(
     root: &Path,
     cwd: &Path,
     rec: &Record,
@@ -426,7 +292,7 @@ pub(super) async fn exchange_inner(
     shutdown: watch::Receiver<bool>,
     worker: Option<(&mpsc::Sender<WorkerSignal>, &str)>,
     tools: Option<&std::sync::Arc<toolkits::Grant>>,
-    staged: Option<&super::installation::Active>,
+    staged: Option<&super::super::installation::Active>,
 ) -> Result<Ready, RunFailure> {
     let pre = |e| fail(e, false);
     if *stop.borrow() || *shutdown.borrow() {
@@ -434,7 +300,7 @@ pub(super) async fn exchange_inner(
     }
     let (mut command, profile) = launch::command(root, cwd, rec, path).map_err(pre)?;
     let role = input.and_then(|input| input.role);
-    let reviewing = matches!(role, Some(super::roles::Route::Verify));
+    let reviewing = matches!(role, Some(super::super::roles::Route::Verify));
     if role.is_some() && (worker.is_some() || staged.is_some())
         || tools.is_some_and(|grant| grant.is_snapshot() != reviewing)
     {
@@ -450,7 +316,7 @@ pub(super) async fn exchange_inner(
     // configured-only Pi installation. The actual launch loads only the
     // explicitly requested model and validates its own inventory again.
     let probe_model = (input.is_none() && rec.key() == "pi")
-        .then(|| super::pi_configured::inventory().into_iter().next())
+        .then(|| super::super::pi_configured::inventory().into_iter().next())
         .flatten();
     let model = input
         .and_then(|input| input.config.model.as_deref())
@@ -471,7 +337,7 @@ pub(super) async fn exchange_inner(
     }
     let resume = native.and_then(|(_, plan)| plan.previous.as_deref());
     let vibe_guard = if native.is_some() {
-        providers::vibe_plan::prepare(&mut command, root, rec, path).map_err(pre)?
+        providers::vibe::plan::prepare(&mut command, root, rec, path).map_err(pre)?
     } else {
         None
     };
@@ -484,7 +350,7 @@ pub(super) async fn exchange_inner(
     let runtime = if let Some(guard) = &pi_guard {
         Some(guard.runtime.clone())
     } else if vibe_guard.is_some() {
-        Some(super::roles::runtime(rec, &[path]).map_err(pre)?)
+        Some(super::super::roles::runtime(rec, &[path]).map_err(pre)?)
     } else {
         None
     };
@@ -523,7 +389,7 @@ pub(super) async fn exchange_inner(
         let home = root
             .join("harnesses/worker-homes")
             .join(uuid::Uuid::new_v4().to_string());
-        super::disk::directory(&home).map_err(|_| pre(E::Unavailable))?;
+        super::super::disk::directory(&home).map_err(|_| pre(E::Unavailable))?;
         providers::vibe::worker_profile(&home).map_err(pre)?;
         command
             .env("VIBE_HOME", &home)
@@ -533,7 +399,7 @@ pub(super) async fn exchange_inner(
         if mcp_server.is_none()
             && let Some((_, operation)) = worker
         {
-            command_grant = super::vibe_codedb_command::prepare(
+            command_grant = super::super::vibe_codedb_command::prepare(
                 &mut command,
                 &home,
                 root,
@@ -630,7 +496,7 @@ pub(super) async fn exchange_inner(
                 let account = rpc
                     .call("_identity/read", json!({"sessionId":id}))
                     .await
-                    .and_then(|identity| providers::vibe_plan::identity(&identity, &vibe_domain));
+                    .and_then(|identity| providers::vibe::plan::identity(&identity, &vibe_domain));
                 if let Some(saved) = resume {
                     if account.as_ref().ok() != Some(&saved.profile) {
                         return Err(E::AuthRequired);
@@ -689,7 +555,7 @@ pub(super) async fn exchange_inner(
                 return Err(E::PolicyUnsupported);
             }
             if worker.is_some() {
-                full_access(&mut rpc, &id).await?;
+                providers::vibe::full_access(&mut rpc, &id).await?;
             }
             let d = descriptor(rec, &new, &new["configOptions"])?;
             if let Some(i) = input {
@@ -802,7 +668,7 @@ pub(super) async fn exchange_inner(
             return Err(E::ReplyTooLarge);
         }
         if role.is_some() {
-            super::roles::private_empty(cwd)?;
+            super::super::roles::private_empty(cwd)?;
         }
         // Set BEFORE the first prompt byte can reach the process.
         sent.store(true, Ordering::Release);
@@ -872,7 +738,8 @@ pub(super) async fn exchange_inner(
                 Frame::Other => {
                     // Do not attribute an answer to the queued Kei model if
                     // the bridge announces a different model mid-review.
-                    if matches!(role, Some(super::roles::Route::Verify)) && rec.key() == "pi" {
+                    if matches!(role, Some(super::super::roles::Route::Verify)) && rec.key() == "pi"
+                    {
                         read_only_settings(&rpc, input.config)?;
                     }
                 }
@@ -950,26 +817,4 @@ pub(super) async fn exchange_inner(
             .map_err(|_| fail(E::Protocol, was_sent))?;
     }
     Ok(ready)
-}
-
-// Worker-only Vibe request builder. This capability is not proof that a
-// session is quiescent: do not feed load through the ordinary ACP call loop,
-// which intentionally does not expose all replay and pending-request events.
-#[allow(
-    dead_code,
-    reason = "Native transport requires pinned Vibe conformance"
-)]
-pub(crate) fn worker_load(init: &Value, cwd: &Path, id: &str) -> Option<Value> {
-    (!id.is_empty()
-        && id.len() <= 256
-        && !id.chars().any(char::is_control)
-        && init["protocolVersion"] == 1
-        && init["agentInfo"]["name"] == "@mistralai/mistral-vibe"
-        && init["agentInfo"]["version"] == "3.2.1"
-        && init["agentCapabilities"]["loadSession"] == true)
-        .then(|| {
-            json!({"method":"session/load","params":{
-                "sessionId":id,"cwd":cwd,"mcpServers":[]
-            }})
-        })
 }

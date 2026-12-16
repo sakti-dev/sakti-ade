@@ -285,7 +285,14 @@ impl Service {
         cancel: git::Stop,
     ) -> rusqlite::Result<()> {
         let mut exit = store::Exit::default();
-        if let Err(code) = runtime::check(&job, false, &host).await {
+        let agent_id = job.run.selection.configuration.agent_id.clone();
+        let enabled = self
+            .db
+            .db(move |db| crate::agents::runtime_enabled(db, &agent_id))
+            .await?;
+        if !enabled {
+            exit.error = Some("runtime_unavailable");
+        } else if let Err(code) = runtime::check(&job, false, &host).await {
             exit.error = Some(code);
         } else if !stopping(&host) && !stopping(&cancel) {
             let gate = self.native.clone();

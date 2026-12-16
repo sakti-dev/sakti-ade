@@ -7,6 +7,7 @@ import {
   AgentError,
   createProfile,
   issue,
+  loadAgentCatalog,
   loadAgents,
   profileName,
   ranked,
@@ -16,6 +17,7 @@ import {
   type AgentDescriptor,
   type AgentPreferences,
   type AgentSelection,
+  type RuntimeEnablement,
 } from "./api";
 
 export interface AgentPickerProps {
@@ -84,7 +86,11 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
   const agent = () =>
     data()?.catalog.agents.find((a) => a.agent_id === picked()?.configuration.agent_id);
   const choices = () => (data() ? ranked(data()!) : []);
-  const available = () => choices().filter((a) => a.availability === "available");
+  const disabledRuntimes = () => data()?.preferences.disabled_agent_ids ?? [];
+  const available = () =>
+    choices().filter(
+      (a) => a.availability === "available" && !disabledRuntimes().includes(a.agent_id),
+    );
   const pinned = () =>
     data()
       ?.preferences.agents.filter((p) => p.pinned)
@@ -103,6 +109,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
         p.catalog ?? (p.status === "ready" ? { ...a, models: [], options: [] } : a);
       return {
         ...advertised,
+        name: a.name,
         availability:
           p.status === "ready"
             ? "available"
@@ -116,6 +123,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
   function problem(requireAvailable: boolean) {
     const d = data(),
       s = picked();
+    if (s && disabledRuntimes().includes(s.configuration.agent_id)) return "agent_unavailable";
     return d && s ? issue(d, s, requireAvailable) : null;
   }
   function change(s: AgentSelection | null) {
@@ -187,19 +195,41 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
     pending = job;
     void attempt();
   }
-  function persist(selection: AgentSelection | null, pins: string[], close: boolean) {
+  function persist(
+    selection: AgentSelection | null,
+    pins: string[],
+    close: boolean,
+    enablement?: RuntimeEnablement,
+  ) {
     const d = data();
     if (!d || locked()) return;
     const revision = d.preferences.revision,
       id = crypto.randomUUID();
     start(async (signal) => {
-      const prefs = await savePreferences(id, revision, selection, pins, signal);
+      const prefs = await savePreferences(id, revision, selection, pins, signal, enablement);
       return () => {
         writePrefs(prefs);
         if (close) editing.set(false);
-        notice.set("Preferences saved.");
+        notice.set(
+          enablement
+            ? enablement.enabled
+              ? "Runtime enabled."
+              : "Runtime disabled."
+            : "Preferences saved.",
+        );
+        if (enablement) void refreshRuntimeCatalog(prefs.revision);
       };
     });
+  }
+  async function refreshRuntimeCatalog(revision: number) {
+    try {
+      const catalog = await loadAgentCatalog(life.signal);
+      const current = data();
+      if (!life.signal.aborted && current?.preferences.revision === revision)
+        data.set({ ...current, catalog });
+    } catch {
+      // The confirmed enablement remains authoritative until the catalog can refresh.
+    }
   }
   function apply() {
     const s = picked(),
@@ -299,6 +329,16 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
               </Text>
               <If
                 when={
+                  props.settings &&
+                  disabledRuntimes().includes(current()?.configuration.agent_id ?? "")
+                }
+              >
+                <Text class="text-sm text-destructive">
+                  Your default runtime is disabled. Choose a replacement or enable it again.
+                </Text>
+              </If>
+              <If
+                when={
                   !props.settings &&
                   !current() &&
                   !d().preferences.default_selection &&
@@ -341,7 +381,8 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                     ...choices().map((a) => ({
                       value: a.agent_id,
                       title: agentTitle(a, d().preferences),
-                      disabled: a.availability === "unsupported",
+                      disabled:
+                        a.availability === "unsupported" || disabledRuntimes().includes(a.agent_id),
                     })),
                   ]}
                   onChange={setAgent}
@@ -496,6 +537,13 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                 agents={choices()}
                 disabled={locked()}
                 onProbe={applyProbe}
+                disabledAgentIds={disabledRuntimes()}
+                onEnablement={
+                  props.settings && !editing()
+                    ? (agent_id, enabled) =>
+                        persist(current(), pinned(), false, { agent_id, enabled })
+                    : undefined
+                }
                 initialAgent={(editing() ? picked() : current())?.configuration.agent_id ?? null}
               />
             </If>

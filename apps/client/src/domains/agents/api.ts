@@ -38,7 +38,9 @@ export interface AgentPreferences {
   revision: number;
   default_selection: AgentSelection | null;
   agents: AgentPreference[];
+  disabled_agent_ids?: string[];
 }
+export type RuntimeEnablement = { agent_id: string; enabled: boolean };
 export interface AgentData {
   catalog: AgentCatalog;
   profiles: AgentProfiles;
@@ -104,6 +106,7 @@ export const isPreferences = (v: unknown): v is AgentPreferences =>
   object(v) &&
   u32(v.revision) &&
   (v.default_selection === null || isSelection(v.default_selection)) &&
+  (v.disabled_agent_ids === undefined || list(v.disabled_agent_ids, 128, id, (entry) => entry)) &&
   list(v.agents, 128, preference, (a) => a.agent_id);
 
 const codes = {
@@ -162,8 +165,13 @@ async function request<T>(
   }
   throw new Error("Invalid Host response");
 }
-export function loadAgentCatalog(signal: AbortSignal) {
-  return request(catalogs, "GET", [200], isCatalog, signal);
+export async function loadAgentCatalog(signal: AbortSignal) {
+  const catalog = await request(catalogs, "GET", [200], isCatalog, signal);
+  return {
+    agents: catalog.agents.map((agent) =>
+      agent.agent_id === "pi" ? { ...agent, name: "Pi" } : agent,
+    ),
+  };
 }
 
 export async function loadAgents(signal: AbortSignal): Promise<AgentData> {
@@ -194,6 +202,8 @@ export function issue(
   const c = selection.configuration;
   const agent = data.catalog.agents.find((a) => a.agent_id === c.agent_id);
   if (!agent) return "unknown_agent";
+  if (requireAvailable && data.preferences.disabled_agent_ids?.includes(c.agent_id))
+    return "agent_unavailable";
   if (
     agent.availability === "unsupported" ||
     (c.model !== null && !agent.models.some((m) => m.model_id === c.model)) ||
@@ -254,6 +264,7 @@ export function savePreferences(
   default_selection: AgentSelection | null,
   pinned_agent_ids: string[],
   signal: AbortSignal,
+  runtime_enablement?: RuntimeEnablement,
 ) {
   if (
     !uuid(request_id) ||
@@ -267,5 +278,6 @@ export function savePreferences(
     expected_revision,
     default_selection,
     pinned_agent_ids,
+    ...(runtime_enablement ? { runtime_enablement } : {}),
   });
 }

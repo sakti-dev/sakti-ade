@@ -29,12 +29,14 @@ function FixtureApp() {
   const adapterFixtures = signal(false);
   if (!isInstallation(notInstalled) || !isInstallation(installing) || !isInstallation(failed))
     throw new Error("Invalid adapter fixture");
-  const blank: AgentInstallation = notInstalled,
-    running: AgentInstallation = installing,
-    failure: AgentInstallation = failed;
+  const managedId = "managed-fixture";
+  const blank: AgentInstallation = { ...notInstalled, agent_id: managedId },
+    running: AgentInstallation = { ...installing, agent_id: managedId },
+    failure: AgentInstallation = { ...failed, agent_id: managedId };
   let installation = blank;
   let probe: unknown = auth,
     failOnRead = false,
+    installOnRead = false,
     changeVersion = false,
     wrongReceipt = false;
   function enableAdapters() {
@@ -43,10 +45,17 @@ function FixtureApp() {
       agents: [
         ...catalogFixture.agents,
         { agent_id: "pi", name: "Pi", availability: "unavailable", models: [], options: [] },
+        {
+          agent_id: managedId,
+          name: "Managed fixture",
+          availability: "unavailable",
+          models: [],
+          options: [],
+        },
       ],
     };
   }
-  const installPath = "/v1/agents/pi/installation",
+  const installPath = "/v1/agents/" + managedId + "/installation",
     probePath = "/v1/agents/pi/probe";
   const completed = new Map<string, string>();
   function response(body: unknown, status = 200) {
@@ -62,6 +71,14 @@ function FixtureApp() {
     const path = url.slice(hostOrigin.length);
     if (method === "GET") {
       if (path === installPath) {
+        if (installOnRead && installation.state === "installing") {
+          installOnRead = false;
+          installation = {
+            ...installation,
+            state: "installed",
+            active_version: installation.requested_version,
+          };
+        }
         if (failOnRead && installation.state === "installing") {
           installation = {
             ...failure,
@@ -80,6 +97,16 @@ function FixtureApp() {
       if (init?.body != null) throw new Error("Probe must not submit config or a prompt");
       writes.update((log) => [...log, { path, body: "" }]);
       return response(probe);
+    }
+    if (method === "POST" && path === "/v1/agents/mistral-vibe/probe") {
+      if (init?.body != null) throw new Error("Probe must not submit config or a prompt");
+      return response({
+        agent_id: "mistral-vibe",
+        status: "ready",
+        protocol_version: 1,
+        sign_in_hint: null,
+        catalog: catalogFixture.agents[0],
+      });
     }
     if (typeof init?.body !== "string") throw new Error("Expected JSON body");
     const body = init.body,
@@ -142,16 +169,26 @@ function FixtureApp() {
         prefs = { ...prefs, revision: prefs.revision + 1 };
         return response(staleFixture, 409);
       }
-      if (replay === undefined)
-        prefs = {
-          revision: prefs.revision + 1,
-          default_selection: payload.default_selection,
-          agents: payload.pinned_agent_ids.map((agent_id: string) => ({
-            agent_id,
-            pinned: true,
-            explicit_selections: 0,
-          })),
-        };
+      if (replay === undefined) {
+        if (payload.runtime_enablement) {
+          const { agent_id, enabled } = payload.runtime_enablement;
+          const next = new Set(prefs.disabled_agent_ids ?? []);
+          if (enabled) next.delete(agent_id);
+          else next.add(agent_id);
+          prefs = { ...prefs, revision: prefs.revision + 1, disabled_agent_ids: [...next] };
+        } else {
+          prefs = {
+            ...prefs,
+            revision: prefs.revision + 1,
+            default_selection: payload.default_selection,
+            agents: payload.pinned_agent_ids.map((agent_id: string) => ({
+              agent_id,
+              pinned: true,
+              explicit_selections: 0,
+            })),
+          };
+        }
+      }
       result = response(prefs);
     } else throw new Error("Unexpected test route");
     completed.set(payload.request_id, method + path + body);
@@ -208,6 +245,12 @@ function FixtureApp() {
           label="Fixture: fail update"
           onPress={() => {
             failOnRead = true;
+          }}
+        />
+        <ActionButton
+          label="Fixture: finish installation"
+          onPress={() => {
+            installOnRead = true;
           }}
         />
         <ActionButton

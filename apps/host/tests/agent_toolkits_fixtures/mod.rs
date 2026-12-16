@@ -30,27 +30,6 @@ impl Host {
     }
 
     pub async fn live_pi(case: &Case, model: &str) -> Self {
-        let src = std::path::PathBuf::from(
-            std::env::var_os("SAKTI_LIVE_PI_INSTALL")
-                .expect("point SAKTI_LIVE_PI_INSTALL to the managed harnesses/pi directory"),
-        );
-        let active: Value =
-            serde_json::from_slice(&fs::read(src.join("active.json")).unwrap()).unwrap();
-        assert_eq!(active["version"], "0.0.36");
-        let op = active["op"].as_str().unwrap();
-        assert_eq!(uuid::Uuid::parse_str(op).unwrap().to_string(), op);
-        let dst = case.0.join("data/harnesses/pi");
-        fs::create_dir_all(dst.join("versions")).unwrap();
-        fs::copy(src.join("active.json"), dst.join("active.json")).unwrap();
-        assert!(
-            Command::new("cp")
-                .args(["-a", "--"])
-                .arg(src.join("versions").join(op))
-                .arg(dst.join("versions"))
-                .status()
-                .unwrap()
-                .success()
-        );
         Self::launch(case, Some(model), None).await
     }
 

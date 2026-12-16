@@ -32,7 +32,7 @@ mod worker_integration;
 mod worker_runtime_contract;
 
 use builds::db;
-use harnesses::catalog_view;
+use harnesses::catalog;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use worker_chat_fixtures::*;

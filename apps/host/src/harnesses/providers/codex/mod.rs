@@ -1,11 +1,4 @@
-#[cfg(not(test))]
-pub(crate) use crate::codex as client;
-// Standalone tests mount harnesses at crate root, not the Host binary.
-// Mount exactly the same source once, without changing every test crate.
-#[cfg(test)]
-#[path = "../../codex/mod.rs"]
 pub(crate) mod client;
-#[path = "codex_plan.rs"]
 mod plan;
 
 use super::super::{
@@ -15,8 +8,8 @@ use super::super::{
     process::Tree,
     registry::Record,
     roles,
-    session::{Input, Ready, fail, stopped},
     toolkits::{Grant, mcp::Bridge},
+    turn::{Input, Ready, fail, stopped},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};

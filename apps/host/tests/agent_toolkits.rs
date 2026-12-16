@@ -513,7 +513,7 @@ async fn stock_pi_proposes_one_specify_reference() {
 // Opt-in: one real paid Plan turn on a disposable fixture. Never infer
 // success from a textual answer alone.
 #[tokio::test]
-#[ignore = "requires managed pi-acp 0.0.36, native Pi 0.99.0 and a configured provider key"]
+#[ignore = "requires installed Pi and a configured provider key"]
 async fn stock_pi_stages_create_mission_through_scoped_mcp() {
     let model = std::env::var("SAKTI_LIVE_PI_MODEL").expect("exact advertised Pi model ID");
     let case = Case::new();
@@ -560,7 +560,7 @@ async fn stock_pi_stages_create_mission_through_scoped_mcp() {
 }
 
 #[tokio::test]
-#[ignore = "requires managed pi-acp, native Pi and an authorized declarative Pi profile"]
+#[ignore = "requires installed Pi and an authorized declarative Pi profile"]
 async fn stock_pi_resumes_plan_with_saved_profile_after_host_restart() {
     let model = std::env::var("SAKTI_LIVE_PI_MODEL").expect("exact advertised Pi model ID");
     let case = Case::new();

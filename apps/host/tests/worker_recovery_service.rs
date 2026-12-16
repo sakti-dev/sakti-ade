@@ -36,7 +36,7 @@ mod worker_recovery;
 mod worker_recovery_fixtures;
 
 use builds::db;
-use harnesses::catalog_view;
+use harnesses::catalog;
 use rusqlite::{Connection, params};
 use sakti_runtime_contract::{DispatchState, RunPurpose};
 use serde_json::{Value, json};

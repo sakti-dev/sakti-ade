@@ -62,6 +62,7 @@ pub(super) fn preferences(db: &Connection) -> Outcome<AgentPreferences> {
         plan_selection: super::role_selection(db, "plan")?,
         verify_selection: super::role_selection(db, "verify")?,
         agents,
+        disabled_agent_ids: super::disabled_runtimes(db)?,
     })
 }
 
@@ -72,16 +73,19 @@ pub(super) fn role_capabilities(
     let plan = super::plan_preference(db)?;
     let verify = super::role_selection(db, "verify")?;
     let catalog = discovery.catalog();
+    let disabled = super::disabled_runtimes(db)?;
     let mut agents = Vec::with_capacity(catalog.agents.len());
     for agent in &catalog.agents {
         let readiness = |selected: Option<&sakti_protocol::AgentSelection>| {
             use AgentRoleReadiness::*;
-            if !super::read_only_policy(&agent.agent_id) {
+            if disabled.contains(&agent.agent_id) {
+                RuntimeUnavailable
+            } else if !super::read_only_policy(&agent.agent_id) {
                 PolicyUnsupported
             } else if agent.availability == AgentAvailability::Unsupported {
                 AdapterIncompatible
             } else if agent.availability != AgentAvailability::Available {
-                if crate::catalog_view::requires_auth(&discovery.0, &agent.agent_id) {
+                if crate::catalog::requires_auth(&discovery.0, &agent.agent_id) {
                     AuthenticationRequired
                 } else {
                     RuntimeUnavailable
@@ -254,6 +258,29 @@ pub(super) fn update(
         return Err(Fault::Stale);
     }
     let catalog = discovery.catalog();
+    if let Some(change) = &input.runtime_enablement {
+        validation::agent_id(&change.agent_id)?;
+        if !catalog.agents.iter().any(|a| a.agent_id == change.agent_id) {
+            return Err(Fault::Unknown);
+        }
+        if change.enabled {
+            tx.execute(
+                "DELETE FROM agents_disabled WHERE agent_id=?",
+                [&change.agent_id],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO agents_disabled VALUES(?)",
+                [&change.agent_id],
+            )?;
+        }
+        // Enablement can change even when saved profile or model metadata is stale.
+        bump(&tx)?;
+        record(&tx, &input.request_id, "preferences", &body, None)?;
+        let result = preferences(&tx)?;
+        tx.commit()?;
+        return Ok(result);
+    }
     if let Some(selection) = &input.default_selection {
         validation::selection(&tx, &catalog, selection, false)?;
     }

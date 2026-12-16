@@ -2,7 +2,6 @@ mod antigravity;
 pub(super) mod codex;
 pub(super) mod pi;
 pub(super) mod vibe;
-pub(super) mod vibe_plan;
 use sakti_runtime_contract::RunErrorCode as Code;
 use std::path::Path;
 use tokio::process::Command;
@@ -46,7 +45,7 @@ pub(super) fn enforces_no_tools(
 }
 pub(super) fn sign_in(key: &str) -> &'static str {
     match key {
-        "pi" => "Run pi-acp --terminal-login to sign in.",
+        "pi" => "Run pi and sign in with /login, then check again.",
         "mistral-vibe" => "Set up the managed Vibe profile in your terminal.",
         "codex" => "Sign in to Codex in your terminal.",
         _ => "Sign in to Antigravity in your terminal.",

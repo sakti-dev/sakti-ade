@@ -85,7 +85,7 @@ export function isProbe(v: unknown): v is AgentProbe {
   switch (v.status) {
     case "ready":
       return (
-        v.protocol_version !== null &&
+        (v.protocol_version !== null || v.agent_id === "pi") &&
         (v.catalog === null || (dict(v.catalog) && v.catalog.availability === "available"))
       );
     case "incompatible":

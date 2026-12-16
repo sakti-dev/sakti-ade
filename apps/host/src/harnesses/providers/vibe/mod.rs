@@ -1,5 +1,14 @@
-use super::super::disk;
+pub(in super::super) mod plan;
+
+use super::super::{
+    acp::{
+        Rpc,
+        session::{options, values},
+    },
+    disk,
+};
 use sakti_runtime_contract::RunErrorCode as Code;
+use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{ErrorKind, Read},
@@ -174,7 +183,7 @@ pub(in super::super) fn codedb_launcher(command: &mut Command, home: &Path) -> R
     let module = home.join("sakti-vibe-python");
     disk::write(
         &module.join("sitecustomize.py"),
-        include_bytes!("vibe-codedb-site.py"),
+        include_bytes!("codedb-site.py"),
     )
     .map_err(|_| Code::Unavailable)?;
     command
@@ -260,6 +269,53 @@ pub(super) fn read_profile(path: &Path, limit: u64) -> Result<Option<String>, Co
     (text.len() as u64 <= limit)
         .then_some(Some(text))
         .ok_or(Code::UnsupportedConfiguration)
+}
+
+// Vibe 3.2.1: vibe/core/agents/models.py ApprovalPolicyName and
+// vibe/acp/agent.py set_config_option. An executable name is not mode evidence.
+pub(in super::super) async fn full_access(rpc: &mut Rpc, session: &str) -> Result<(), Code> {
+    let result = rpc
+        .call(
+            "session/set_config_option",
+            json!({"sessionId":session,"configId":"mode","value":"auto-approve"}),
+        )
+        .await
+        .map_err(|_| Code::PolicyUnsupported)?;
+    let opts = options(&result["configOptions"])?;
+    let mut modes = opts.into_iter().filter(|opt| opt["id"] == "mode");
+    let mode = modes.next().ok_or(Code::PolicyUnsupported)?;
+    if modes.next().is_some()
+        || mode["type"] != "select"
+        || mode["category"] != "mode"
+        || mode["currentValue"] != "auto-approve"
+        || !values(mode)?.iter().any(|v| v == "auto-approve")
+    {
+        return Err(Code::PolicyUnsupported);
+    }
+    rpc.options = Some(result["configOptions"].clone());
+    Ok(())
+}
+
+// Worker-only Vibe request builder. This capability is not proof that a
+// session is quiescent: do not feed load through the ordinary ACP call loop,
+// which intentionally does not expose all replay and pending-request events.
+#[allow(
+    dead_code,
+    reason = "Native transport requires pinned Vibe conformance"
+)]
+pub(crate) fn worker_load(init: &Value, cwd: &Path, id: &str) -> Option<Value> {
+    (!id.is_empty()
+        && id.len() <= 256
+        && !id.chars().any(char::is_control)
+        && init["protocolVersion"] == 1
+        && init["agentInfo"]["name"] == "@mistralai/mistral-vibe"
+        && init["agentInfo"]["version"] == "3.2.1"
+        && init["agentCapabilities"]["loadSession"] == true)
+        .then(|| {
+            json!({"method":"session/load","params":{
+                "sessionId":id,"cwd":cwd,"mcpServers":[]
+            }})
+        })
 }
 
 #[cfg(test)]

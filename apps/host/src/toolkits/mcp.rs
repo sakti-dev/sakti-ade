@@ -85,7 +85,7 @@ impl Bridge {
                 .create_new(true)
                 .mode(0o600)
                 .open(&file)?;
-            out.write_all(include_bytes!("pi-lifecycle.mjs"))?;
+            out.write_all(include_bytes!("../harnesses/providers/pi/lifecycle.mjs"))?;
             out.sync_all()?;
             if grant.is_snapshot() {
                 let tools = schema::catalog(&grant.role);

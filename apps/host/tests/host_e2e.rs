@@ -9,6 +9,57 @@ use support::{Case, EXPLORATION, Host, MISSION, exact_selection, fixture, git, i
 const PROBE: &str = "/v1/agents/mistral-vibe/probe";
 
 #[tokio::test]
+async fn disabled_runtime_blocks_new_plan_turns_across_host_restart() {
+    let case = Case::new();
+    let host = case.start().await;
+    assert_eq!(
+        host.request(Method::POST, PROBE, String::new(), 200).await["status"],
+        "ready"
+    );
+    let path = "/v1/agent-preferences";
+    let mut change = json!({
+        "request_id": id(),
+        "expected_revision": 0,
+        "default_selection": null,
+        "pinned_agent_ids": [],
+        "runtime_enablement": {"agent_id":"mistral-vibe", "enabled":false},
+    });
+    let saved = host
+        .request(Method::PUT, path, change.to_string(), 200)
+        .await;
+    assert_eq!(saved["disabled_agent_ids"], json!(["mistral-vibe"]));
+    assert_eq!(
+        host.request(Method::PUT, path, change.to_string(), 200)
+            .await,
+        saved
+    );
+    host.stop().await;
+
+    let host = case.start().await;
+    assert_eq!(host.get(path).await, saved);
+    assert_eq!(
+        vibe(&host.get("/v1/agents").await)["availability"],
+        "unavailable"
+    );
+    for explicit in [Value::Null, exact_selection()] {
+        let request = json!({"request_id":id(), "text":"Hello", "agent_selection":explicit});
+        assert_eq!(
+            host.post("/v1/plan/turns", &request, 422).await["code"],
+            "agent_selection_unavailable"
+        );
+    }
+    assert!(case.prompts().is_empty());
+    change["request_id"] = json!(id());
+    change["expected_revision"] = saved["revision"].clone();
+    change["runtime_enablement"]["enabled"] = json!(true);
+    host.request(Method::PUT, path, change.to_string(), 200)
+        .await;
+    assert_eq!(host.plan("Hello").await["status"], "completed");
+    assert_eq!(case.prompts().len(), 1);
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn plan_dispatches_and_replays_the_explicit_agent_selection() {
     let case = Case::new();
     let host = case.start().await;

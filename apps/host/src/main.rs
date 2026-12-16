@@ -1,6 +1,4 @@
 mod agents;
-#[cfg(not(test))]
-pub(crate) mod codex;
 mod config;
 mod db;
 mod harnesses;
@@ -23,7 +21,7 @@ use std::{future::Future, io, process::ExitCode};
 
 use tokio::net::TcpListener;
 
-use harnesses::catalog_view;
+use harnesses::catalog;
 // Standalone service tests mount selected modules at crate root. Share those
 // dependency names without compiling a second copy in the Host.
 pub(crate) use missions::{

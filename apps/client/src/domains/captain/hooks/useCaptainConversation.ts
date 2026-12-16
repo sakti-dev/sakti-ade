@@ -176,7 +176,9 @@ export function useCaptainConversation(
           case "agent_selection_unavailable":
             uncertain = undefined;
             notice.set(
-              "This model or its options are unavailable for Captain. Choose another model or use the Host default.",
+              selection
+                ? "This model or its options are unavailable for Captain. Choose another model or use the Host default."
+                : "The Host default is unavailable for Captain. Choose a model here or update the default in Providers.",
             );
             break;
           case "store_unavailable":

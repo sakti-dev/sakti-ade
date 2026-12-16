@@ -18,8 +18,9 @@ Paths are relative to `apps/host/src/`.
 | --- | --- |
 | `plan/`, `projects/`, `http.rs` | Global Plan and Exploration, Project registration, and their HTTP routes. Plan does not require a Mission or even a registered Project. |
 | `missions/` | Approval, Specify, Build, Work Slice scheduling, result integration, Verify, diffs, and reviewed merge. `lifecycle/` owns cross-phase status and explicit resume; `contract/` holds the handoff types. These modules decide what may happen to a Mission. |
-| `workers/`, `worker_execution/` | `workers/` owns attempt views, chat persistence, and advisory recovery. `worker_execution/` owns the run and dispatch journal and gates dispatch and native resume; its provider adapters execute the authorized turn, not Mission transitions. |
-| `harnesses/`, `worker_credentials/` | Provider catalog, installation, session transport, and Worker-only settings. `harnesses/process/` supervises owned process scopes independently of Mission decisions. |
+| `workers/`, `worker_execution/` | `workers/` owns attempt views, chat persistence, and advisory recovery. `worker_execution/` owns the run and dispatch journal, gates dispatch and native resume, and wires in the provider adapters. |
+| `harnesses/providers/` | Pi, Codex, Vibe, and Antigravity own their launch configuration, provider protocols, resume handling, and extensions. Each provider keeps its focused tests and fixtures nearby. |
+| `harnesses/`, `worker_credentials/` | Shared provider catalog, installation, turn inputs and results, ACP transport, process supervision, and Worker credential settings. |
 | `projects/git.rs`, Mission `git.rs` modules | Git operations and checks, from Project lookup to Mission worktrees, integration, Verify, and merge. The owning workflow decides when to call them. |
 | `db/` | Apply the two startup migration phases, embed the ordered SQL in `apps/host/sql/migrations/`, and configure each SQLite handle. Stores retain their runtime queries. |
 | `main.rs`, `services.rs` | Start and stop the locked Host, assemble ports, enforce the recovery/audit barriers, and mount the routers. |

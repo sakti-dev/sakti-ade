@@ -1,22 +1,20 @@
 //! Test parent only. Exercise the actual registry, Active verifier, confinement,
 //! port and Worker types without the service wiring or any live account.
-#[path = "../../src/harnesses/acp.rs"]
+#[path = "../../src/harnesses/acp/mod.rs"]
 mod acp;
-#[path = "../../src/harnesses/archive.rs"]
-mod archive;
-#[path = "../../src/harnesses/catalog_view.rs"]
-pub(crate) mod catalog_view;
+use installation::archive;
+#[path = "../../src/harnesses/catalog.rs"]
+pub(crate) mod catalog;
 #[path = "../../src/toolkits/codedb/mod.rs"]
 pub(crate) mod codedb;
 #[path = "../../src/harnesses/disk.rs"]
 mod disk;
-#[path = "../../src/harnesses/installation.rs"]
+#[path = "../../src/harnesses/installation/mod.rs"]
 mod installation;
 #[path = "../../src/harnesses/launch.rs"]
 mod launch;
-#[path = "../../src/harnesses/pi_configured.rs"]
-mod pi_configured;
-#[path = "../../src/harnesses/process.rs"]
+use providers::pi::config as pi_configured;
+#[path = "../../src/harnesses/process/mod.rs"]
 mod process;
 pub(crate) use process::{Tree as ProcessTree, recover_owned_scopes, worker_scope_proven_empty};
 #[path = "../../src/harnesses/providers/mod.rs"]
@@ -25,13 +23,14 @@ mod providers;
 mod registry;
 #[path = "../../src/harnesses/roles.rs"]
 mod roles;
-#[path = "../../src/harnesses/session.rs"]
-mod session;
+#[path = "../../src/harnesses/turn.rs"]
+mod turn;
+use acp::session;
 #[path = "../../src/toolkits/mod.rs"]
 mod toolkits;
-#[path = "../../src/worker_execution/vibe/command.rs"]
+#[path = "../../src/harnesses/providers/vibe/worker/command.rs"]
 pub(crate) mod vibe_codedb_command;
-#[path = "../../src/worker_execution/codex/rpc.rs"]
+#[path = "../../src/harnesses/worker_rpc.rs"]
 pub(crate) mod worker_rpc;
 pub(crate) use session::WorkerSignal;
 

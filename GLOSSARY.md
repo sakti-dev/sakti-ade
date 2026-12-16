@@ -92,4 +92,4 @@ A process on a machine that accepts execution work from a **Host** and reports i
 
 ### Harness
 
-An external coding-agent runtime that executes agent turns through the Agent Client Protocol.
+An external coding-agent runtime that executes agent turns through ACP or a native protocol such as Pi RPC or Codex app-server.

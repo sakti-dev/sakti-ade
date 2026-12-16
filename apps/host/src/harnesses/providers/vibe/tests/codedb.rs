@@ -14,17 +14,9 @@ fn setup() -> Case {
     let c = case(AGENT);
     let root = &c.run.data_root;
     scopes::recover(root, Arc::new(Scope::default())).unwrap();
-    fixture::install_with_peer(
-        root,
-        AGENT,
-        include_bytes!("../../../tests/codedb_vibe_fixtures/peer.py"),
-    );
+    fixture::install_with_peer(root, AGENT, include_bytes!("fixtures/peer.py"));
     let bridge = root.join("test bridge");
-    fs::write(
-        &bridge,
-        include_bytes!("../../../tests/codedb_vibe_fixtures/bridge.py"),
-    )
-    .unwrap();
+    fs::write(&bridge, include_bytes!("fixtures/bridge.py")).unwrap();
     fs::set_permissions(&bridge, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(c.run.cwd.join("sentinel"), id()).unwrap();
     c

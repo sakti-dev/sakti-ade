@@ -1,5 +1,9 @@
 use super::{
-    Harnesses, catalog_view::Observation, disk, launch, providers, registry::Record, session,
+    Harnesses,
+    catalog::{Observation, probe_file},
+    disk, launch, providers,
+    registry::Record,
+    session,
 };
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentProbe, AgentProbeStatus as S};
 use sakti_runtime_contract::RunErrorCode as E;
@@ -27,7 +31,7 @@ impl Harnesses {
             .root
             .join("harnesses")
             .join(r.key())
-            .join("probe.json");
+            .join(probe_file(r.key()));
         disk::json(
             &p,
             &Observation {
@@ -50,11 +54,17 @@ impl Harnesses {
             let mut restricted = None;
             let candidates = if r.key() == "codex" {
                 providers::codex::candidates(&h.0.root, r)
+            } else if r.key() == "pi" {
+                providers::pi::rpc_program().into_iter().collect()
             } else {
                 launch::candidates(&h.0.root, r)
             };
             if candidates.is_empty() {
-                let p = h.0.root.join("harnesses").join(r.key()).join("probe.json");
+                let p =
+                    h.0.root
+                        .join("harnesses")
+                        .join(r.key())
+                        .join(probe_file(r.key()));
                 if p.exists() {
                     std::fs::remove_file(p).map_err(|_| "store_unavailable")?;
                 }
@@ -62,6 +72,17 @@ impl Harnesses {
             for path in candidates.into_iter().take(5) {
                 let result = if r.key() == "codex" {
                     providers::codex::exchange(
+                        &h.0.root,
+                        &cwd,
+                        r,
+                        &path,
+                        None,
+                        (h.0.stop.subscribe(), h.0.stop.subscribe()),
+                        None,
+                    )
+                    .await
+                } else if r.key() == "pi" {
+                    providers::pi::session::exchange(
                         &h.0.root,
                         &cwd,
                         r,
@@ -107,7 +128,7 @@ impl Harnesses {
                         return Ok(AgentProbe {
                             agent_id: r.key().into(),
                             status: S::Ready,
-                            protocol_version: Some(1),
+                            protocol_version: (r.key() != "pi").then_some(1),
                             sign_in_hint: None,
                             catalog: Some(v.descriptor),
                         });
@@ -120,8 +141,9 @@ impl Harnesses {
                             E::Cancelled => return Err("store_unavailable".into()),
                             _ => S::Incompatible,
                         };
-                        negotiated =
-                            matches!(status, S::PolicyUnsupported | S::AuthRequired).then_some(1);
+                        negotiated = (r.key() != "pi"
+                            && matches!(status, S::PolicyUnsupported | S::AuthRequired))
+                        .then_some(1);
                         if matches!(status, S::PolicyUnsupported | S::AuthRequired) {
                             let d = AgentDescriptor {
                                 agent_id: r.key().into(),
@@ -142,7 +164,11 @@ impl Harnesses {
                             restricted = Some((path.clone(), d));
                             continue;
                         }
-                        let p = h.0.root.join("harnesses").join(r.key()).join("probe.json");
+                        let p =
+                            h.0.root
+                                .join("harnesses")
+                                .join(r.key())
+                                .join(probe_file(r.key()));
                         if p.exists() {
                             std::fs::remove_file(p).map_err(|_| "store_unavailable")?;
                         }
@@ -152,7 +178,7 @@ impl Harnesses {
             if let Some((path, d)) = restricted {
                 h.record(r, &path, d)?;
                 status = S::PolicyUnsupported;
-                negotiated = Some(1);
+                negotiated = (r.key() != "pi").then_some(1);
             }
             Ok(AgentProbe {
                 agent_id: r.key().into(),

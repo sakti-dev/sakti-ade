@@ -1,7 +1,6 @@
 //! Credential-free catalog, explicit managed installation, and the shared no-tools execution port.
 mod acp;
-mod archive;
-pub(crate) mod catalog_view;
+pub(crate) mod catalog;
 #[path = "../toolkits/codedb/mod.rs"]
 #[cfg_attr(
     test,
@@ -12,18 +11,19 @@ mod disk;
 mod http;
 mod installation;
 mod launch;
-pub(crate) mod pi_configured;
 mod preflight;
 pub(crate) mod process;
 mod providers;
 mod registry;
 mod roles;
-mod session;
+mod turn;
+use acp::session;
+#[cfg(test)]
+use installation::archive;
 #[path = "../toolkits/mod.rs"]
 pub(crate) mod toolkits;
-#[path = "../worker_execution/vibe/command.rs"]
+#[path = "providers/vibe/worker/command.rs"]
 pub(crate) mod vibe_codedb_command;
-#[path = "../worker_execution/codex/rpc.rs"]
 pub(crate) mod worker_rpc;
 
 pub(crate) use http::router;
@@ -32,7 +32,10 @@ pub(crate) use http::router;
     reason = "Standalone harness tests omit Pi Worker production wiring"
 )]
 pub(crate) use process::{Tree as ProcessTree, worker_scope_proven_empty};
-pub(crate) use providers::pi::worker_pi_runtime;
+#[cfg_attr(test, allow(unused_imports))]
+pub(crate) use providers::pi::{
+    WorkerRuntime, config as pi_configured, wire as pi_wire, worker_pi_runtime,
+};
 use sakti_protocol::AgentCatalog;
 use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunPort};
 use std::{
@@ -105,7 +108,7 @@ impl Harnesses {
         Ok(p)
     }
     pub(crate) async fn catalog(&self) -> Result<AgentCatalog, String> {
-        Ok(catalog_view::catalog(&self.0.root))
+        Ok(catalog::catalog(&self.0.root))
     }
     pub(crate) fn run_port(&self) -> RunPort {
         self.scoped_port(None)
@@ -117,7 +120,7 @@ impl Harnesses {
             let h = h.clone();
             let tools = tools.clone();
             Box::pin(async move {
-                let pre = |e| session::fail(e, false);
+                let pre = |e| turn::fail(e, false);
                 if tools.as_ref().is_some_and(|t| !t.claim(&req)) {
                     return Err(pre(E::PolicyUnsupported));
                 }
@@ -126,9 +129,29 @@ impl Harnesses {
                     let _lease = lease;
                     let rec = registry::get(&req.selection.configuration.agent_id)
                         .ok_or_else(|| pre(E::Unavailable))?;
-                    let prompt = session::text_input(&req, &h.0.root).map_err(pre)?;
+                    let database = h.0.root.join("host.sqlite3");
+                    let enabled = tokio::task::spawn_blocking(move || {
+                        match std::fs::metadata(&database) {
+                            // Standalone harnesses have no Host database.
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                            Err(_) => Err(E::Unavailable),
+                            Ok(_) => {
+                                let db = crate::db::open(database, crate::db::Policy::Observation)
+                                    .map_err(|_| E::Unavailable)?;
+                                crate::agents::runtime_enabled(&db, rec.key())
+                                    .map_err(|_| E::Unavailable)
+                            }
+                        }
+                    })
+                    .await
+                    .map_err(|_| pre(E::Unavailable))?
+                    .map_err(pre)?;
+                    if !enabled {
+                        return Err(pre(E::Unavailable));
+                    }
+                    let prompt = turn::text_input(&req, &h.0.root).map_err(pre)?;
                     let role = roles::Route::admit(&req, rec, tools.as_deref()).map_err(pre)?;
-                    let input = session::Input {
+                    let input = turn::Input {
                         config: &req.selection.configuration,
                         role,
                         prompt,
@@ -142,6 +165,17 @@ impl Harnesses {
                     {
                         let outcome = if rec.key() == "codex" {
                             providers::codex::exchange(
+                                &h.0.root,
+                                &req.cwd,
+                                rec,
+                                &path,
+                                Some(&input),
+                                (stop.clone(), h.0.stop.subscribe()),
+                                tools.as_ref(),
+                            )
+                            .await
+                        } else if rec.key() == "pi" {
+                            providers::pi::session::exchange(
                                 &h.0.root,
                                 &req.cwd,
                                 rec,
@@ -168,9 +202,7 @@ impl Harnesses {
                         };
                         match outcome {
                             Ok(v) => {
-                                return v
-                                    .completion
-                                    .ok_or_else(|| session::fail(E::Protocol, true));
+                                return v.completion.ok_or_else(|| turn::fail(E::Protocol, true));
                             }
                             Err(e)
                                 if e.dispatch == DispatchState::NotDispatched
@@ -196,7 +228,7 @@ impl Harnesses {
                 });
                 // If the job panicked, dispatch cannot be disproved.
                 job.await
-                    .unwrap_or_else(|_| Err(session::fail(E::Protocol, true)))
+                    .unwrap_or_else(|_| Err(turn::fail(E::Protocol, true)))
             })
         })
     }
@@ -224,13 +256,13 @@ pub(crate) use providers::codex::tests as codex_role_tests;
 mod testing;
 
 // A distinct managed entry point; the read-only RunPort above cannot opt into it.
+#[allow(unused_imports, reason = "Managed Vibe restore is not yet enabled")]
+pub(crate) use providers::vibe::worker_load;
 #[allow(
     unused_imports,
     reason = "Used by the Worker module after lifecycle assembly"
 )]
 pub(crate) use session::WorkerSignal;
-#[allow(unused_imports, reason = "Managed Vibe restore is not yet enabled")]
-pub(crate) use session::worker_load;
 
 #[allow(
     dead_code,
@@ -251,7 +283,7 @@ impl Harnesses {
         stop: watch::Receiver<bool>,
         operation_id: &str,
     ) -> Result<(), sakti_runtime_contract::RunFailure> {
-        let pre = |e| session::fail(e, false);
+        let pre = |e| turn::fail(e, false);
         if root != self.0.root || config.agent_id != "mistral-vibe" {
             return Err(pre(E::PolicyUnsupported));
         }
@@ -264,7 +296,7 @@ impl Harnesses {
             .checked(&base, rec)
             .ok_or_else(|| pre(E::Unavailable))?;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let input = session::Input {
+        let input = turn::Input {
             config,
             role: None,
             prompt: serde_json::json!([{"type":"text","text":prompt}]),

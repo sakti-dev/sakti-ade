@@ -27,7 +27,7 @@ mod worker_runtime_contract;
 mod worker_restricted_fixtures;
 
 use builds::db;
-use harnesses::catalog_view;
+use harnesses::catalog;
 use mission_diff_fixtures::MISSION;
 use serde_json::json;
 use std::{fs, os::unix::fs::symlink, sync::Arc, time::Duration};

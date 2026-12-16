@@ -26,6 +26,25 @@ fn read_only_policy(agent: &str) -> bool {
     )) && matches!(agent, "mistral-vibe" | "pi" | "codex")
 }
 
+pub(crate) fn disabled_runtimes(db: &Connection) -> rusqlite::Result<Vec<String>> {
+    // Standalone Plan and older service fixtures have no enablement table.
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agents_disabled')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !installed {
+        return Ok(Vec::new());
+    }
+    db.prepare("SELECT agent_id FROM agents_disabled ORDER BY agent_id")?
+        .query_map([], |row| row.get(0))?
+        .collect()
+}
+
+pub(crate) fn runtime_enabled(db: &Connection, agent: &str) -> rusqlite::Result<bool> {
+    Ok(!disabled_runtimes(db)?.iter().any(|id| id == agent))
+}
+
 pub(crate) fn read_only_selection_available(
     db: &Connection,
     catalog: &AgentCatalog,
@@ -188,10 +207,18 @@ impl Agents {
     }
 
     pub(crate) async fn catalog(&self) -> Result<AgentCatalog, String> {
-        let state = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || state.discovery.catalog())
-            .await
-            .map_err(|_| Fault::Store.code().to_owned())
+        self.run(|db, discovery| {
+            let mut catalog = discovery.catalog();
+            let disabled = disabled_runtimes(db)?;
+            for agent in &mut catalog.agents {
+                if disabled.contains(&agent.agent_id) {
+                    agent.availability = sakti_protocol::AgentAvailability::Unavailable;
+                }
+            }
+            Ok(catalog)
+        })
+        .await
+        .map_err(|error| error.code().to_owned())
     }
 
     pub(crate) async fn preferences(&self) -> Result<AgentPreferences, String> {

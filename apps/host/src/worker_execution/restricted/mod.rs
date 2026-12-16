@@ -1,6 +1,7 @@
 //! Only the integrator's tested Pi composition may opt into the bridge.
 //! A provider session cannot resume a suspended Pi tool. Never pass an old
 //! answer to a newly started session, even when the next call looks identical.
+#[path = "../../harnesses/providers/pi/worker/permissions.rs"]
 pub(crate) mod pi;
 
 use super::{WorkerEvent, WorkerPort, WorkerRun};

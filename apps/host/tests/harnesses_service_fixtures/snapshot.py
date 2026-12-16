@@ -84,8 +84,6 @@ def mcp(method, params):
 def activate(mode, base):
     assert not any(key in os.environ for key in ("SAKTI_PI_PLAN_SESSION", "SAKTI_LIFECYCLE"))
     assert json.loads(os.environ["SAKTI_PI_REVIEW_SCHEMA"])["name"] == READ
-    subprocess.run([os.environ["PI_ACP_PI_COMMAND"], "--mode", "rpc", "--no-themes"],
-                   check=True, stdin=subprocess.DEVNULL, timeout=5)
     assert not mcp("tools/list", {})
     assert not mcp("_sakti/ready", {"names": [READ, "bash"]})
     if mode == "scoped":
@@ -124,16 +122,14 @@ def pi(params, mode, child):
 
 
 def peer():
-    managed = "SAKTI_PI_ENTRY" in os.environ
-    base = Path(os.environ["SAKTI_PI_ENTRY"]).parents[2] if managed else Path(__file__).parent
+    base = Path(__file__).parent
     mode = (base / "mode").read_text()
     for line in sys.stdin:
         request = json.loads(line)
         method, params = request["method"], request["params"]
         if method == "initialize":
             assert params["clientCapabilities"] == {}
-            info = ({"name": "pi-acp", "version": "0.0.36"} if managed
-                    else {"name": "@mistralai/mistral-vibe", "version": "3.2.1"})
+            info = {"name": "@mistralai/mistral-vibe", "version": "3.2.1"}
             caps = {"saktiTools": 1}
             if mode != "legacy":
                 caps["saktiVerifySnapshot"] = 1
@@ -144,8 +140,6 @@ def peer():
             assert params == {"cwd": os.getcwd(), "mcpServers": []}
             assert not os.listdir(".")
             rpc("_sakti/tools/call", {"name": READ, "arguments": ARGS}, -32601)
-            if managed:
-                child = activate(mode, base)
             result = {"sessionId": "fresh"}
         elif method == "session/prompt":
             assert params["sessionId"] == "fresh"
@@ -153,10 +147,7 @@ def peer():
                          "tools/list", "tools/call"]:
                 rpc(name, {}, -32601)
             assert rpc("session/request_permission", {})["outcome"]["outcome"] == "cancelled"
-            if managed:
-                pi(params, mode, child)
-            else:
-                acp(params, mode)
+            acp(params, mode)
             emit(method="session/update", params={"sessionId": "fresh", "update": {
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "peer-checked"}}})
@@ -166,36 +157,65 @@ def peer():
         emit(id=request["id"], result=result)
 
 
+def native():
+    base = Path(__file__).parent
+    mode = (base / "mode").read_text()
+    assert "--mode" in sys.argv and "rpc" in sys.argv
+    if mode == "cancel":
+        assert "--no-tools" in sys.argv
+        child = None
+    else:
+        assert "--no-builtin-tools" in sys.argv
+        child = activate(mode, base)
+    for line in sys.stdin:
+        request = json.loads(line)
+        command = request["type"]
+        result = None
+        if command == "get_available_models":
+            result = {"models":[{"provider":"fixture", "id":"model"}]}
+        elif command == "get_state":
+            result = {"sessionId":"fresh", "model":{"provider":"fixture", "id":"model"},
+                      "isStreaming":False, "isCompacting":False, "pendingMessageCount":0}
+        elif command == "prompt":
+            result = {"disposition":"started"}
+            if mode == "scoped":
+                pi({"prompt":[{"text":request["message"]}]}, mode, child)
+            else:
+                assert READ not in request["message"]
+        else:
+            assert command in ("set_auto_compaction", "set_auto_retry")
+        print(json.dumps({"type":"response", "id":request["id"], "command":command,
+                          "success":True, "data":result}), flush=True)
+        if command == "prompt":
+            if mode == "cancel":
+                descendant = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+                (base / "child").write_text(str(descendant.pid))
+                descendant.wait()
+                return
+            print(json.dumps({"type":"message_end", "message":{"role":"assistant",
+                              "provider":"fixture", "model":"model", "stopReason":"stop",
+                              "content":[{"type":"text","text":"peer-checked"}]}}), flush=True)
+            print('{"type":"agent_settled"}', flush=True)
+
+
 def launch():
     with tempfile.TemporaryDirectory(prefix="review-grant-") as name:
         root = Path(name).resolve()
-        entry = root / "dist/bundle/cli.js"
-        entry.parent.mkdir(parents=True)
-        entry.write_text("offline")
-        entry.chmod(0o700)
-        (root / "pi").symlink_to(entry)
-        (root / "package.json").write_text(json.dumps({
-            "name": "@earendil-works/pi-coding-agent", "version": "0.99.0",
-            "bin": {"pi": "dist/bundle/cli.js"}}))
-        (root / "python3").symlink_to(sys.executable)
         if real_node := shutil.which("node"):
             (root / "driver-node").symlink_to(Path(real_node).resolve())
             shutil.copyfile(Path(__file__).with_suffix(".mjs"), root / "driver.mjs")
-        shutil.copyfile(__file__, root / "node")
-        (root / "node").chmod(0o700)
-        env = dict(PATH=str(root), HOME=str(root), PI_CODING_AGENT_DIR=str(root / "profile"),
-                   SAKTI_SNAPSHOT_PEER=str(root))
+        script = Path(__file__).read_text().split("\n", 1)[1]
+        (root / "pi").write_text("#!" + sys.executable + "\n" + script)
+        (root / "pi").chmod(0o700)
+        env = dict(PATH=os.environ["PATH"], HOME=str(root), PI_CODING_AGENT_DIR=str(root / "profile"),
+                   SAKTI_SNAPSHOT_PEER=str(root), SAKTI_PI_BIN=str(root / "pi"))
         subprocess.run([sys.argv[2], "--ignored", "--exact", "snapshot_pi_child"],
                        env=env, cwd=root, timeout=60, check=True)
         assert (root / "verified").is_file()
 
 
-if Path(__file__).name == "node":
-    command = os.environ["SAKTI_PI_LIFECYCLE_EXTENSION"]
-    assert sys.argv[1:] == [os.environ["SAKTI_PI_ENTRY"], "--mode", "rpc", "--no-session",
-                            "--no-builtin-tools", "--no-extensions", "--extension", command,
-                            "--no-skills", "--no-prompt-templates", "--no-themes",
-                            "--no-context-files", "--no-approve", "--offline"]
+if Path(__file__).name == "pi":
+    native()
 elif sys.argv[1:] and sys.argv[1] == "launch":
     launch()
 else:

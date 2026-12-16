@@ -1,4 +1,6 @@
 //! One bounded JSON-RPC conversation with no delegated fs, terminal or MCP capabilities.
+
+pub(super) mod session;
 use sakti_runtime_contract::RunErrorCode as Code;
 use serde_json::{Value, json};
 use tokio::{

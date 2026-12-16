@@ -111,18 +111,6 @@ impl Host {
             );
         }
         if mode.starts_with("check-live") {
-            let source = std::env::var_os("SAKTI_LIVE_PI_INSTALL")
-                .expect("set the managed Pi harness directory");
-            let root = case.0.join("data/harnesses");
-            assert!(
-                Command::new("cp")
-                    .args(["-a", "--"])
-                    .arg(source)
-                    .arg(root.join("pi"))
-                    .status()
-                    .unwrap()
-                    .success()
-            );
             command.env(
                 "PI_CODING_AGENT_DIR",
                 std::env::var_os("PI_CODING_AGENT_DIR").expect("set the configured Pi profile"),

@@ -225,19 +225,60 @@ test("settings replace only explicit defaults and pins; conflicts require a fres
   expect(writes(app).length).toBe(4);
 });
 
-async function managePi(app: App, settings = true, previousVersion = false) {
+async function manageRuntime(app: App, name: string, settings = false, previousVersion = false) {
   await app.press("Use adapter fixtures");
   if (previousVersion) await app.press("Fixture: managed prior version");
   await app.press(settings ? "Open settings" : "Open picker");
   if (settings) {
-    await app.press("label:Manage Pi");
+    await app.press("label:Manage " + name);
   } else {
-    await app.waitFor("Runtime setup");
     await app.press("Runtime setup");
-    await choose(app, "Runtime to manage", "Pi");
+    await choose(app, "Runtime to manage", name);
   }
-  await app.waitFor("Registry version: 0.0.36");
+  await app.waitFor(
+    name === "Pi" ? "Uses Pi CLI installed on the Host." : "Registry version: 0.0.36",
+  );
 }
+
+test("a runtime switch persists across Settings reopen and keeps a disabled default visible", async () => {
+  const app = await open(entry, root);
+  await app.press("Open settings");
+  await app.press("Edit default");
+  await choose(app, "Runtime", "Mistral Vibe · available");
+  await app.press("Save default");
+  await app.waitFor("Preferences saved.");
+  const toggle = "role:switch[Enable Mistral Vibe]";
+  await app.press(toggle);
+  await app.waitFor("Your default runtime is disabled. Choose a replacement or enable it again.");
+  expect(app.accessibility(toggle)?.checked).toBe("false");
+  await app.press("Close view");
+  await app.press("Open settings");
+  await app.waitFor(toggle);
+  expect(app.accessibility(toggle)?.checked).toBe("false");
+  await app.press(toggle);
+  await app.waitFor("Runtime enabled.");
+  expect(app.accessibility(toggle)?.checked).toBe("true");
+});
+
+test("turning on Pi checks the installed CLI without submitting an installation", async () => {
+  const app = await open(entry, root);
+  await manageRuntime(app, "Pi", true);
+  const toggle = "role:switch[Enable Pi]";
+  expect(app.accessibility(toggle)?.checked).toBe("false");
+  expect(app.shows("Refresh installation status")).toBe(false);
+  await app.press(toggle);
+  await app.waitFor(authRequired.sign_in_hint);
+  expect(app.accessibility(toggle)?.checked).toBe("false");
+
+  await app.press("Fixture: ready");
+  await app.press(toggle);
+  await app.waitFor("Ready for read-only requests. No model prompt was sent.");
+  expect(app.accessibility(toggle)?.checked).toBe("true");
+  expect(writes(app).map((entry) => entry.path)).toEqual([
+    "/v1/agents/pi/probe",
+    "/v1/agents/pi/probe",
+  ]);
+});
 test("adapter fixtures require explicit nulls, coherent installation states and scoped preflight data", () => {
   expect(
     isInstallation(notInstalled) && isInstallation(installing) && isInstallation(failedUpdate),
@@ -259,20 +300,20 @@ test("adapter fixtures require explicit nulls, coherent installation states and 
 test("install is explicit, a lost response replays the reviewed ID, and a failed update keeps the active version", async () => {
   const app = await open(entry, root);
   await app.setColorScheme("dark");
-  await managePi(app, true, true);
+  await manageRuntime(app, "Managed fixture", false, true);
   await app.waitFor("Active managed version: 0.0.35");
   expect(writes(app)).toEqual([]);
   await app.press("Lose next response");
-  await app.press("Install Pi 0.0.36");
+  await app.press("Install Managed fixture 0.0.36");
   await app.waitFor("Retry same installation");
   await app.press("Retry same installation");
   await app.waitFor("Installing version 0.0.36…");
-  expect(app.shows("Install Pi 0.0.36")).toBe(false);
-  expect(app.enabled("Check Pi")).toBe(false);
+  expect(app.shows("Install Managed fixture 0.0.36")).toBe(false);
+  expect(app.enabled("Check Managed fixture")).toBe(false);
   const log = writes(app);
   expect(log.length).toBe(2);
   expect(log[1]).toEqual(log[0]);
-  expect(log[0].path).toBe("/v1/agents/pi/installation");
+  expect(log[0].path).toBe("/v1/agents/managed-fixture/installation");
   const request = JSON.parse(log[0].body);
   expect(uuid.test(request.request_id)).toBe(true);
   expect({ ...request, request_id: installRequest.request_id }).toEqual(installRequest);
@@ -280,8 +321,9 @@ test("install is explicit, a lost response replays the reviewed ID, and a failed
   await app.waitFor("Installation failed. The download did not match its checksum.");
   await app.waitFor("Active managed version: 0.0.35");
   await app.press("Close view");
-  await app.press("Open settings");
-  await app.press("label:Manage Pi");
+  await app.press("Open picker");
+  await app.press("Runtime setup");
+  await choose(app, "Runtime to manage", "Managed fixture");
   await app.waitFor("Active managed version: 0.0.35");
   expect(writes(app)).toEqual(log);
   expect(app.openedUrls()).toEqual([]);
@@ -289,15 +331,15 @@ test("install is explicit, a lost response replays the reviewed ID, and a failed
 
 test("a changed registry pin needs a fresh review and a new deliberate action", async () => {
   const app = await open(entry, root);
-  await managePi(app);
+  await manageRuntime(app, "Managed fixture");
   await app.press("Fixture: registry changed");
-  await app.press("Install Pi 0.0.36");
+  await app.press("Install Managed fixture 0.0.36");
   await app.waitFor("The registry version changed. Refresh and review the new version.");
-  expect(app.shows("Install Pi 0.0.36")).toBe(false);
+  expect(app.shows("Install Managed fixture 0.0.36")).toBe(false);
   await app.press("Refresh installation status");
-  await app.waitFor("Install Pi 0.0.37");
+  await app.waitFor("Install Managed fixture 0.0.37");
   expect(writes(app).length).toBe(1);
-  await app.press("Install Pi 0.0.37");
+  await app.press("Install Managed fixture 0.0.37");
   await app.waitFor("Installing version 0.0.37…");
   const [first, second] = writes(app).map((w) => JSON.parse(w.body));
   expect(second.expected_version).toBe("0.0.37");
@@ -307,7 +349,7 @@ test("a changed registry pin needs a fresh review and a new deliberate action", 
 test("probe shows auth, policy and exact advertised choices; neither probe nor setup selects a runtime or starts login", async () => {
   const app = await open(entry, root);
   await app.setColorScheme("light");
-  await managePi(app, false);
+  await manageRuntime(app, "Pi");
   await app.press("label:Runtime to manage");
   await app.keyboard.press("escape");
   await app.waitFor("Runtime to manage: Pi");
@@ -342,9 +384,9 @@ test("probe shows auth, policy and exact advertised choices; neither probe nor s
 
 test("an uncorrelated accepted response cannot confirm an install; refresh recovers it without posting again", async () => {
   const app = await open(entry, root);
-  await managePi(app);
+  await manageRuntime(app, "Managed fixture");
   await app.press("Fixture: unrelated receipt");
-  await app.press("Install Pi 0.0.36");
+  await app.press("Install Managed fixture 0.0.36");
   await app.waitFor("Retry same installation");
   await app.press("Refresh installation status");
   await app.waitFor("Installing version 0.0.36…");

@@ -18,13 +18,13 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-#[path = "antigravity/resume.rs"]
+#[path = "../harnesses/providers/antigravity/worker/resume.rs"]
 pub(crate) mod antigravity;
-#[path = "codex/resume.rs"]
+#[path = "../harnesses/providers/codex/worker/resume.rs"]
 pub(crate) mod codex;
 #[path = "native_evidence.rs"]
 pub(crate) mod evidence;
-#[path = "pi/resume.rs"]
+#[path = "../harnesses/providers/pi/worker/resume.rs"]
 pub(crate) mod pi;
 
 type Checked<T> = Result<T, &'static str>;

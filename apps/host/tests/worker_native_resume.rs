@@ -39,7 +39,7 @@ use axum::{
     http::Request,
 };
 use builds::db;
-use harnesses::catalog_view;
+use harnesses::catalog;
 use mission_diff_fixtures::{BUILD, MISSION, git};
 use rusqlite::{Connection, params};
 use sakti_runtime_contract::{DispatchState, RunErrorCode as Code, RunFailure};

@@ -1,0 +1,399 @@
+//! Native Pi RPC for discovery, Captain, and independent Verify.
+use super::super::super::{
+    process::Tree,
+    registry::Record,
+    roles, toolkits,
+    turn::{self, Input, Ready},
+};
+use super::{self as pi, config, wire as pi_wire};
+use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
+use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunEvent, RunFailure};
+use serde_json::{Value, json};
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio::{
+    io::BufReader,
+    process::{ChildStdin, ChildStdout, Command},
+    sync::watch,
+    time::timeout,
+};
+
+const THINKING: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+struct Rpc {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    budget: pi_wire::Budget,
+}
+
+impl Rpc {
+    async fn read(&mut self) -> Result<Value, E> {
+        let line = self.budget.read(&mut self.output).await?;
+        serde_json::from_slice(&line).map_err(|_| E::Protocol)
+    }
+
+    async fn call(&mut self, command: &str, mut value: Value) -> Result<Value, E> {
+        let id = uuid::Uuid::new_v4().to_string();
+        value["id"] = json!(id);
+        value["type"] = json!(command);
+        pi_wire::send(&mut self.input, &value).await?;
+        let mut reply = self.read().await?;
+        if reply["type"] != "response" || reply["id"] != id || reply["command"] != command {
+            return Err(E::Protocol);
+        }
+        if reply["success"] != true {
+            return Err(pi_wire::error(&reply["error"]));
+        }
+        Ok(reply["data"].take())
+    }
+
+    async fn run(
+        &mut self,
+        input: &Input<'_>,
+        state: &Value,
+        prompt: String,
+        tools: Option<&toolkits::Grant>,
+    ) -> Result<(), E> {
+        let response = self.call("prompt", json!({"message":prompt})).await?;
+        let explicit_settle = match response["disposition"].as_str() {
+            None => false,
+            Some("started") => true,
+            Some(_) => return Err(E::Protocol),
+        };
+        let mut answer = String::new();
+        let mut streamed = String::new();
+        let stream_text = !matches!(input.role, Some(roles::Route::Verify));
+        let mut output_bytes = 0;
+        loop {
+            let event = self.read().await?;
+            match event["type"].as_str() {
+                Some("message_start") if event["message"]["role"] == "assistant" => {
+                    streamed.clear();
+                }
+                Some("message_update")
+                    if stream_text && event["assistantMessageEvent"]["type"] == "text_delta" =>
+                {
+                    let text = event["assistantMessageEvent"]["delta"]
+                        .as_str()
+                        .ok_or(E::Protocol)?;
+                    output_bytes += text.len();
+                    if output_bytes > 32768 {
+                        return Err(E::ReplyTooLarge);
+                    }
+                    streamed.push_str(text);
+                    if !text.is_empty() {
+                        input
+                            .tx
+                            .send(RunEvent::TextDelta(text.into()))
+                            .await
+                            .map_err(|_| E::Cancelled)?;
+                    }
+                }
+                Some("message_end") if event["message"]["role"] == "assistant" => {
+                    let message = &event["message"];
+                    if message["provider"] != state["model"]["provider"]
+                        || message["model"] != state["model"]["id"]
+                    {
+                        return Err(E::UnsupportedConfiguration);
+                    }
+                    match message["stopReason"].as_str() {
+                        Some("toolUse") if tools.is_some() => continue,
+                        Some("stop") => {}
+                        Some("error") => return Err(pi_wire::error(&message["errorMessage"])),
+                        Some("aborted") => return Err(E::Cancelled),
+                        _ => return Err(E::Protocol),
+                    }
+                    let content = message["content"].as_array().ok_or(E::Protocol)?;
+                    answer.clear();
+                    for chunk in content.iter().filter(|chunk| chunk["type"] == "text") {
+                        let text = chunk["text"].as_str().ok_or(E::Protocol)?;
+                        if answer.len() + text.len() > 32768 {
+                            return Err(E::ReplyTooLarge);
+                        }
+                        answer.push_str(text);
+                    }
+                }
+                Some("tool_execution_start") => {
+                    let name = event["toolName"].as_str().ok_or(E::Protocol)?;
+                    if !tools.is_some_and(|grant| grant.allows_tool(name)) {
+                        return Err(E::PolicyUnsupported);
+                    }
+                }
+                Some("agent_end") if !explicit_settle => break,
+                Some("agent_settled") => break,
+                Some("response" | "extension_ui_request") | None => return Err(E::Protocol),
+                _ => {}
+            }
+        }
+        if answer.trim().is_empty() {
+            return Err(E::Protocol);
+        }
+        let remaining = answer.strip_prefix(&streamed).ok_or(E::Protocol)?;
+        if output_bytes + remaining.len() > 32768 {
+            return Err(E::ReplyTooLarge);
+        }
+        if !remaining.is_empty() {
+            input
+                .tx
+                .send(RunEvent::TextDelta(remaining.into()))
+                .await
+                .map_err(|_| E::Cancelled)?;
+        }
+        Ok(())
+    }
+}
+
+fn required_string(value: &Value) -> Result<&str, E> {
+    value
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+        .ok_or(E::Protocol)
+}
+
+async fn describe(rpc: &mut Rpc, record: &Record) -> Result<AgentDescriptor, E> {
+    let result = rpc.call("get_available_models", json!({})).await?;
+    let mut models = Vec::<AgentModel>::new();
+    for model in result["models"]
+        .as_array()
+        .ok_or(E::Protocol)?
+        .iter()
+        .take(128)
+    {
+        let provider = required_string(&model["provider"])?;
+        let id = required_string(&model["id"])?;
+        let model_id = format!("{provider}/{id}");
+        if model_id.len() > 256 || models.iter().any(|model| model.model_id == model_id) {
+            return Err(E::Protocol);
+        }
+        models.push(AgentModel {
+            model_id,
+            name: required_string(&model["name"]).unwrap_or(id).into(),
+        });
+    }
+    if models.is_empty() {
+        return Err(E::AuthRequired);
+    }
+    Ok(AgentDescriptor {
+        agent_id: record.key().into(),
+        name: record.name.clone(),
+        availability: AgentAvailability::Available,
+        models,
+        options: vec![AgentOption {
+            option_id: "thought_level".into(),
+            name: "Reasoning".into(),
+            values: THINKING.iter().map(|level| (*level).into()).collect(),
+        }],
+    })
+}
+
+async fn configure(rpc: &mut Rpc, input: &Input<'_>) -> Result<Value, E> {
+    rpc.call("set_auto_retry", json!({"enabled":false})).await?;
+    rpc.call("set_auto_compaction", json!({"enabled":false}))
+        .await?;
+    if let Some(model) = input.config.model.as_deref() {
+        let (provider, id) = config::model(model).ok_or(E::UnsupportedConfiguration)?;
+        rpc.call("set_model", json!({"provider":provider, "modelId":id}))
+            .await?;
+    }
+    let mut level = None;
+    for (key, value) in &input.config.options {
+        if !matches!(
+            key.as_str(),
+            "thought_level" | "thinking_level" | "thinkingLevel" | "thinking"
+        ) || level.is_some()
+            || !THINKING.contains(&value.as_str())
+        {
+            return Err(E::UnsupportedConfiguration);
+        }
+        level = Some(value.as_str());
+    }
+    if let Some(level) = level {
+        rpc.call("set_thinking_level", json!({"level":level}))
+            .await?;
+    }
+    let state = rpc.call("get_state", json!({})).await?;
+    let provider = required_string(&state["model"]["provider"])?;
+    let model = required_string(&state["model"]["id"])?;
+    if state["isStreaming"] != false
+        || state["isCompacting"] != false
+        || state["pendingMessageCount"] != 0
+        || level.is_some_and(|value| state["thinkingLevel"] != value)
+        || input
+            .config
+            .model
+            .as_deref()
+            .is_some_and(|id| id != format!("{provider}/{model}"))
+    {
+        return Err(E::UnsupportedConfiguration);
+    }
+    Ok(state)
+}
+
+pub(in super::super::super) async fn exchange(
+    root: &Path,
+    cwd: &Path,
+    record: &Record,
+    executable: &Path,
+    input: Option<&Input<'_>>,
+    cancellation: (watch::Receiver<bool>, watch::Receiver<bool>),
+    grant: Option<&Arc<toolkits::Grant>>,
+) -> Result<Ready, RunFailure> {
+    let pre = |error| turn::fail(error, false);
+    if *cancellation.0.borrow() || *cancellation.1.borrow() {
+        return Err(pre(E::Cancelled));
+    }
+    let private_cwd = input.is_none_or(|input| input.role.is_some());
+    if private_cwd {
+        roles::private_empty(cwd).map_err(pre)?;
+    }
+    let grant = match grant {
+        Some(grant) if grant.is_snapshot() && !grant.active().await => None,
+        other => other,
+    };
+    let native = grant.and_then(|grant| grant.native_plan());
+    let previous = native.and_then(|(_, plan)| plan.previous.as_deref());
+    if previous.is_some_and(|prior| prior.vibe_session.is_some()) {
+        return Err(pre(E::PolicyUnsupported));
+    }
+    let bootstrap = input
+        .is_none()
+        .then(|| config::inventory().into_iter().next())
+        .flatten();
+    let selected = input
+        .and_then(|input| input.config.model.as_deref())
+        .or_else(|| bootstrap.as_ref().map(|model| model.model_id.as_str()));
+    let mut command = Command::new(executable);
+    command.current_dir(cwd);
+    let session = pi::prepare_role(
+        &mut command,
+        root,
+        cwd,
+        record,
+        executable,
+        (selected, native.map(|(_, plan)| plan)),
+        true,
+    )
+    .map_err(pre)?
+    .ok_or_else(|| pre(E::PolicyUnsupported))?;
+    if let Some(prior) = previous
+        && prior
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime != &session.runtime)
+        && !session.matches_legacy_runtime(root, record, prior)
+    {
+        return Err(pre(E::PolicyUnsupported));
+    }
+    command.args([
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
+        "--no-approve",
+        "--offline",
+    ]);
+    let bridge = grant
+        .map(|grant| toolkits::mcp::Bridge::prepare(&mut command, grant))
+        .transpose()
+        .map_err(|_| pre(E::PolicyUnsupported))?;
+    if bridge.is_some() {
+        let extension = command
+            .as_std()
+            .get_envs()
+            .find_map(|(key, value)| {
+                (key == "SAKTI_PI_LIFECYCLE_EXTENSION")
+                    .then_some(value)
+                    .flatten()
+                    .map(ToOwned::to_owned)
+            })
+            .ok_or_else(|| pre(E::PolicyUnsupported))?;
+        command
+            .arg("--extension")
+            .arg(extension)
+            .arg("--no-builtin-tools");
+    } else {
+        command.arg("--no-tools");
+    }
+    let mut tree = Tree::managed(command, root, None).map_err(pre)?;
+    let mut rpc = Rpc {
+        input: tree.child.stdin.take().expect("piped stdin"),
+        output: BufReader::new(tree.child.stdout.take().expect("piped stdout")),
+        budget: pi_wire::Budget::default(),
+    };
+    if let Some(bridge) = &bridge {
+        bridge.bind(tree.child.id().ok_or_else(|| pre(E::Protocol))?);
+    }
+    let mut sent = false;
+    let result = tokio::select! {
+        biased;
+        _ = turn::stopped(cancellation.0) => Err(E::Cancelled),
+        _ = turn::stopped(cancellation.1) => Err(E::Cancelled),
+        result = timeout(Duration::from_secs(180), async {
+            tree.verify()?;
+            let descriptor = timeout(Duration::from_secs(15), describe(&mut rpc, record))
+                .await.map_err(|_| E::Timeout)??;
+            let Some(input) = input else {
+                return Ok(Ready { descriptor, completion: None });
+            };
+            let state = timeout(Duration::from_secs(15), configure(&mut rpc, input))
+                .await.map_err(|_| E::Timeout)??;
+            let id = required_string(&state["sessionId"])?;
+            if previous.is_some_and(|prior| prior.session_id != id) {
+                return Err(E::PolicyUnsupported);
+            }
+            let mut prompt = input.prompt.as_array().ok_or(E::Protocol)?.iter()
+                .map(|block| block["text"].as_str().ok_or(E::Protocol))
+                .collect::<Result<Vec<_>, _>>()?.join("\n\n");
+            let active_grant = grant.filter(|_| bridge.as_ref().is_some_and(|bridge| bridge.ready()));
+            if let (Some(bridge), Some(grant)) = (&bridge, active_grant) {
+                prompt.push_str("\n\n");
+                prompt.push_str(&grant.guidance());
+                bridge.arm();
+            }
+            if prompt.len() > 256 * 1024 {
+                return Err(E::ReplyTooLarge);
+            }
+            tree.verify()?;
+            if private_cwd {
+                roles::private_empty(cwd)?;
+            }
+            sent = true;
+            rpc.run(input, &state, prompt, active_grant.map(Arc::as_ref)).await?;
+            if let Some(bridge) = &bridge {
+                bridge.finish().await;
+            }
+            if grant.is_some_and(|grant| grant.snapshot_rejected()) {
+                return Err(E::Protocol);
+            }
+            Ok(Ready { descriptor, completion: Some(RunCompletion { provider_session_id: Some(id.into()) }) })
+        }) => result.unwrap_or(Err(E::Timeout)),
+    };
+    if sent && let Some(grant) = grant {
+        grant.revoke();
+    }
+    drop(bridge);
+    if matches!(result, Err(E::Cancelled | E::Timeout)) {
+        let _ = timeout(
+            Duration::from_millis(200),
+            pi_wire::send(&mut rpc.input, &json!({"type":"abort"})),
+        )
+        .await;
+    }
+    drop(rpc);
+    tree.reap().await.map_err(|error| turn::fail(error, sent))?;
+    let result = result.map_err(|error| turn::fail(error, sent))?;
+    if let Some((selection, plan)) = native
+        && let Some(id) = result
+            .completion
+            .as_ref()
+            .and_then(|value| value.provider_session_id.as_deref())
+        && let Some(checkpoint) = session
+            .checkpoint(cwd, id, selection)
+            .map_err(|error| turn::fail(error, sent))?
+    {
+        plan.completed
+            .set(checkpoint)
+            .map_err(|_| turn::fail(E::Protocol, sent))?;
+    }
+    Ok(result)
+}
