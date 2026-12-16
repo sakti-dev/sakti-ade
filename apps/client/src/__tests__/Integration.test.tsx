@@ -66,7 +66,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.waitFor("Suggested: Mistral Vibe with runtime defaults");
     await app.press("Approve revision 1");
     await app.waitFor("Specify is ready.");
-    expect(app.texts()).toContain("Conversation: " + mission.conversation_id);
+    expect(app.texts()).toContain("Proposal approved");
     await app.press("Back to Plan");
     expect(app.value("id:plan-message")).toBe("Keep this unsent draft");
     expect(app.requests().filter((r) => r.method === "POST").length).toBe(1);

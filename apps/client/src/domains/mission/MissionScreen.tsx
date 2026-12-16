@@ -1,7 +1,7 @@
 import { Scroll, signal, Text, View, type JSX } from "nsh";
+import { Button } from "nsh/base";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { BuildPanel } from "./build/BuildPanel";
-import { Review, selectionLabel } from "./review";
 import { SpecifyPanel } from "./specify/SpecifyPanel";
 import { phaseLabel, useMissionLifecycle } from "./useMissionLifecycle";
 import { useMissionBrief } from "./useMissionBrief";
@@ -11,6 +11,7 @@ function MissionContent(props: Props) {
   const { value, notice, busy, uncertain, load, retry } = useMissionBrief(props);
   const lifecycle = useMissionLifecycle(props.missionId, () => props.onMissing?.(props.missionId));
   const approved = signal(false);
+  const reloadVersion = signal(0);
   const selection = signal<"specify" | "worktrees" | null>(null);
   const openedWorktrees = signal(false);
   const showWorktrees = () =>
@@ -26,11 +27,23 @@ function MissionContent(props: Props) {
     return snapshot === null ? "Mission · Specify" : "Mission";
   };
 
+  const headerButton =
+    "size-8 items-center justify-center rounded-md hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150";
+
   return (
-    <View class="flex-1 bg-background">
-      <View class="flex-row flex-wrap items-center gap-2 border-b border-border px-4 py-2">
-        <ActionButton label="Back to Plan" onPress={props.onBack} />
-        <Text class="text-base font-semibold text-foreground">{phase()}</Text>
+    <View class="min-h-0 flex-1 bg-background">
+      <View class="min-h-10 flex-row flex-wrap items-center gap-2 border-b border-border px-2">
+        <Button accessibilityLabel="Back to Plan" class={headerButton} onPress={props.onBack}>
+          <Text accessible={false} class="text-base text-muted-foreground">
+            ←
+          </Text>
+        </Button>
+        <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
+          <If when={value()?.brief.title}>
+            {(title) => <Text class="text-sm font-semibold text-foreground">{title()}</Text>}
+          </If>
+          <Text class="rounded-md bg-card px-2 py-1 text-xs text-muted-foreground">{phase()}</Text>
+        </View>
         <If
           when={showWorktrees()}
           else={
@@ -41,42 +54,64 @@ function MissionContent(props: Props) {
               }
             >
               <ActionButton
+                variant="secondary"
                 label={lifecycle.state() ? "View worktrees" : "Review Build"}
                 onPress={openWorktrees}
               />
             </If>
           }
         >
-          <ActionButton label="View specification" onPress={() => selection.set("specify")} />
+          <ActionButton
+            variant="secondary"
+            label="View specification"
+            onPress={() => selection.set("specify")}
+          />
         </If>
-        <ActionButton
-          label="Reload Mission"
+        <Button
+          accessibilityLabel="Reload Mission"
+          class={headerButton}
           disabled={busy()}
           onPress={() => {
+            reloadVersion.update((version) => version + 1);
             void load();
             void lifecycle.refresh();
           }}
-        />
+        >
+          <Text accessible={false} class="text-base text-muted-foreground">
+            ↻
+          </Text>
+        </Button>
       </View>
-      <Scroll class="flex-1">
-        <View class="gap-3 p-4">
-          <If when={lifecycle.unavailable()}>
-            <Text class="text-sm text-muted-foreground">Could not refresh the Mission phase.</Text>
-          </If>
-          <If when={lifecycle.state() === undefined && !lifecycle.unavailable()}>
-            <Text class="text-sm text-muted-foreground">Loading Mission phase…</Text>
-          </If>
-          <If when={lifecycle.state() !== undefined}>
-            <View class={showWorktrees() ? "hidden" : "gap-3"}>
-              <SpecifyPanel
-                missionId={props.missionId}
-                readOnly={!!lifecycle.state() || lifecycle.unavailable()}
-                onBuildReviewAvailable={approved.set}
-              />
-            </View>
-          </If>
-          <If when={openedWorktrees() || !!lifecycle.state()}>
-            <View class={showWorktrees() ? "gap-3" : "hidden"}>
+      <If when={lifecycle.unavailable()}>
+        <Text class="px-4 py-2 text-sm text-muted-foreground">
+          Could not refresh the Mission phase.
+        </Text>
+      </If>
+      <If when={notice()}>
+        {(message) => <Text class="px-4 py-2 text-sm text-muted-foreground">{message()}</Text>}
+      </If>
+      <If when={lifecycle.state() === undefined && !lifecycle.unavailable()}>
+        <Text class="px-4 py-2 text-sm text-muted-foreground">Loading Mission phase…</Text>
+      </If>
+      <If when={lifecycle.state() !== undefined || !!value()}>
+        <View class={showWorktrees() ? "hidden" : "min-h-0 flex-1"}>
+          <SpecifyPanel
+            missionId={props.missionId}
+            readOnly={!!lifecycle.state() || lifecycle.unavailable()}
+            onBuildReviewAvailable={approved.set}
+            mission={value()}
+            reloadVersion={reloadVersion()}
+            canLoadConversation={lifecycle.state() !== undefined}
+            retryLeader={lifecycle.state() ? undefined : () => void retry()}
+            retryBusy={busy()}
+            retryUncertain={!!uncertain()}
+          />
+        </View>
+      </If>
+      <If when={openedWorktrees() || !!lifecycle.state()}>
+        <View class={showWorktrees() ? "min-h-0 flex-1" : "hidden"}>
+          <Scroll class="flex-1">
+            <View class="gap-3 p-4">
               <BuildPanel
                 missionId={props.missionId}
                 buildId={lifecycle.state()?.build.build_id}
@@ -87,54 +122,9 @@ function MissionContent(props: Props) {
                 onBuildRecorded={() => void lifecycle.refresh()}
               />
             </View>
-          </If>
-          <If when={showWorktrees() || lifecycle.state() ? null : value()}>
-            {(m) => (
-              <View class="gap-3">
-                <Review brief={m().brief} projects={m().projects} />
-                <Text class="text-xs text-muted-foreground">
-                  {"Mission: " + m().mission_id + " · revision " + m().proposal_revision}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {"Conversation: " + m().conversation_id}
-                </Text>
-                <Text class="text-sm font-medium text-foreground">
-                  {"Leader: " + selectionLabel(m().leader_selection)}
-                </Text>
-                <Text class="text-sm text-foreground">
-                  {"Leader turn: " + m().leader_attempt.status}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {"Attempt: " + m().leader_attempt.attempt_id}
-                </Text>
-                <If when={!!m().leader_attempt.assistant_text}>
-                  <Text class="text-sm text-foreground">{m().leader_attempt.assistant_text}</Text>
-                </If>
-                <If when={!!m().leader_attempt.error_code}>
-                  <Text class="text-sm text-destructive">
-                    {"Leader could not finish: " + m().leader_attempt.error_code}
-                  </Text>
-                </If>
-                <If
-                  when={
-                    m().leader_attempt.status === "failed" ||
-                    m().leader_attempt.status === "interrupted"
-                  }
-                >
-                  <ActionButton
-                    label={uncertain() ? "Resend same retry" : "Retry Leader turn"}
-                    disabled={busy()}
-                    onPress={() => void retry()}
-                  />
-                </If>
-              </View>
-            )}
-          </If>
-          <If when={!lifecycle.state() && !!notice()}>
-            <Text class="text-sm text-muted-foreground">{notice()}</Text>
-          </If>
+          </Scroll>
         </View>
-      </Scroll>
+      </If>
     </View>
   );
 }

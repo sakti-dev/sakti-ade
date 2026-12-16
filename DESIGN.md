@@ -180,3 +180,10 @@ Show the script name and command on compact rows. Put the group’s disclosure c
 | --- | --- | --- |
 | Expand or collapse a split group | Native tree reveal | Immediate |
 | Open or close the split preview | Resize the main pane in place | Same |
+
+## Mission chat motion inventory
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Chat tabs and inline actions | Existing hover and focus states, with short background transitions | Action states update immediately |
+| Transcript and composer | Keep the composer anchored while the transcript grows; reserve its measured height at the latest end | Same layout and scroll behavior |

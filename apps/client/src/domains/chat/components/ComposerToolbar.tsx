@@ -75,8 +75,11 @@ export function ComposerToolbar(props: {
   canSend: boolean;
   onSend: () => void;
   modelPicker: JSX.Element;
+  sendLabel?: string;
+  showTools?: boolean;
 }) {
-  const showTools = () => windowSize().width >= 560;
+  const wide = () => windowSize().width >= 560;
+  const showTools = () => props.showTools !== false && wide();
   return (
     <View class="min-w-0 flex-row items-center justify-between gap-[5px]">
       <View class="min-w-0 flex-1 flex-row items-center gap-[5px]">
@@ -88,15 +91,15 @@ export function ComposerToolbar(props: {
         </If>
       </View>
       <View class="shrink-0 flex-row items-center gap-[5px]">
+        <If when={wide() || props.showTools === false}>{props.modelPicker}</If>
         <If when={showTools()}>
-          {props.modelPicker}
           <Button accessibilityLabel="Voice input" disabled class={iconButton}>
             <ComposerIcon name="mic" size={15} />
           </Button>
         </If>
         <Button
           testID="composer-send"
-          accessibilityLabel="Send"
+          accessibilityLabel={props.sendLabel ?? "Send"}
           disabled={!props.canSend}
           class="size-8 shrink-0 items-center justify-center rounded-full bg-primary hover:bg-primary/90 active:bg-primary/75 disabled:bg-input focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors motion-safe:duration-150"
           onPress={props.onSend}

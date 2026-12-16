@@ -9,6 +9,10 @@ export function ChatComposer(props: {
   value: string;
   canSend: boolean;
   modelPicker: JSX.Element;
+  placeholder?: string;
+  sendLabel?: string;
+  showTools?: boolean;
+  disabled?: boolean;
   onChange: (value: string) => void;
   onSend: () => void;
 }) {
@@ -36,6 +40,7 @@ export function ChatComposer(props: {
         <Input
           testID={props.inputId}
           accessibilityLabel={props.label}
+          disabled={props.disabled}
           multiline
           returnKeyType="send"
           submitBehavior="submit"
@@ -59,7 +64,7 @@ export function ChatComposer(props: {
             accessible={false}
             class="pointer-events-none absolute inset-x-[6px] top-0 text-sm leading-5 text-muted-foreground"
           >
-            Ask anything. @ files, $ skills, / commands
+            {props.placeholder ?? "Ask anything. @ files, $ skills, / commands"}
           </Text>
         </If>
       </View>
@@ -67,6 +72,8 @@ export function ChatComposer(props: {
         canSend={props.canSend}
         onSend={props.onSend}
         modelPicker={props.modelPicker}
+        sendLabel={props.sendLabel}
+        showTools={props.showTools}
       />
     </View>
   );

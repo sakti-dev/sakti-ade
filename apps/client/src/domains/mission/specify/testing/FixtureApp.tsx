@@ -1,5 +1,5 @@
 // Test entry only. Transport and state stay alive when the panel unmounts.
-import { mount, Scroll, signal, Text, View } from "nsh";
+import { mount, signal, Text, View } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { hostOrigin } from "~/shared/host/host-connection";
 import { SpecifyPanel } from "../SpecifyPanel";
@@ -160,8 +160,8 @@ function FixtureApp() {
     return res(output, status);
   };
   return (
-    <Scroll class="flex-1 bg-background">
-      <View class="gap-2 p-2">
+    <View class="min-h-0 flex-1 bg-background">
+      <View class="min-h-0 flex-1">
         <If
           when={show()}
           else={<ActionButton label="Open Mission" onPress={() => show.set(true)} />}
@@ -169,6 +169,8 @@ function FixtureApp() {
           <ActionButton label="Back to Missions" onPress={() => show.set(false)} />
           <SpecifyPanel missionId={id} readOnly={deny()} />
         </If>
+      </View>
+      <View class="shrink-0 flex-row flex-wrap gap-1 p-2">
         <ActionButton label="Fixture: running" onPress={() => place(stream)} />
         <ActionButton label="Fixture: interrupt" onPress={() => place(crash)} />
         <ActionButton label="Fixture: fail" onPress={() => place(fail)} />
@@ -207,7 +209,7 @@ function FixtureApp() {
         />
         <Text>{"Writes: " + JSON.stringify(writes())}</Text>
       </View>
-    </Scroll>
+    </View>
   );
 }
 mount(FixtureApp);

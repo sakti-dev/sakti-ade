@@ -423,7 +423,7 @@ test("restores the saved Mission and falls back only on a confirmed missing resp
   await app.waitFor("Invalid or unavailable Mission response. Reload to try again.");
   state = "online";
   await app.press("Reload Mission");
-  await app.waitFor("Conversation: " + savedMission.conversation_id);
+  await app.waitFor("Proposal approved");
   state = "missing";
   await app.press("Reload Mission");
   await app.waitFor("Start a conversation with Captain.");
@@ -443,7 +443,7 @@ test("Alt+1 returns from a Mission to Captain", async () => {
     },
   });
 
-  await app.waitFor("Conversation: " + savedMission.conversation_id);
+  await app.waitFor("Proposal approved");
   await app.keyboard.press("alt+1");
   await app.waitFor("Start a conversation with Captain.");
 });

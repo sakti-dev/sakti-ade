@@ -31,7 +31,7 @@ function payload(line: string) {
 }
 async function start(app: App) {
   await app.press("Open Mission");
-  await app.waitFor("Mission conversation");
+  await app.waitFor("id:mission-transcript");
 }
 async function editor(app: App) {
   await app.press("Specification");
@@ -90,7 +90,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await app.waitFor("Open Mission");
       await app.keyboard.press("tab");
       await app.keyboard.press("enter");
-      await app.waitFor("Mission conversation");
+      await app.waitFor("id:mission-transcript");
       await editor(app);
       await app.type(bodyLabel, "# Shared scope");
       await app.press("Add appendix: Desktop");
@@ -159,6 +159,24 @@ test("closing while streaming only stops observation; interrupted text survives 
   await app.press("Copy last message to composer");
   expect(app.value(messageLabel)).toBe(interrupted.user_text);
   expect(writes(app).length).toBe(0);
+});
+
+test("the Specify composer stays at the bottom of the transcript", async () => {
+  const app = await open(entry, { ...desktop, height: 900 });
+  await start(app);
+  const transcript = "id:mission-transcript";
+  const composer = "id:mission-composer-dock";
+  await app.waitFor(composer);
+  await app.waitFor("Proposal approved");
+  const list = app.layout(transcript)!;
+  const dock = app.layout(composer)!;
+  expect(Math.abs(list.y + list.height - dock.y - dock.height)).toBeLessThan(2);
+  expect(app.shows("Approved objective")).toBe(false);
+  expect(app.texts().some((line) => line.startsWith("Next message:"))).toBe(false);
+  await app.type(messageLabel, "Keep the audit log");
+  expect(app.layout(composer)?.y).toBe(dock.y);
+  expect(app.value(messageLabel)).toBe("Keep the audit log");
+  expect(writes(app)).toEqual([]);
 });
 test("explicit cancellation targets the displayed active turn without clearing committed text", async () => {
   const app = await open(entry, desktop);

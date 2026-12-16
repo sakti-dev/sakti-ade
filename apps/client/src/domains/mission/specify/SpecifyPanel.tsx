@@ -1,5 +1,5 @@
-import { cleanup, List, signal, Text, View, type JSX } from "nsh";
-import { Input } from "nsh/base";
+import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from "nsh";
+import { Button, Input } from "nsh/base";
 import type { AgentSelection } from "~/contracts/agent-selection";
 import type {
   MissionConversation,
@@ -8,6 +8,9 @@ import type {
   SpecificationContent,
   SpecificationRevision,
 } from "~/contracts/specify";
+import { ChatComposer } from "~/domains/chat/components/ChatComposer";
+import { SpecifyConversation, type ConversationTurn } from "./SpecifyConversation";
+import type { Mission } from "../wire";
 import { AgentPicker } from "~/domains/agents/AgentPicker";
 import { selectionLabel } from "../review";
 import { nonblank } from "../wire";
@@ -18,6 +21,12 @@ import { active, isContent, KiB, sameContent, sameRevision, type Scope } from ".
 type Props = {
   missionId: string;
   readOnly: boolean;
+  mission?: Mission | null;
+  retryLeader?: () => void;
+  retryUncertain?: boolean;
+  retryBusy?: boolean;
+  reloadVersion?: number;
+  canLoadConversation?: boolean;
   onBuildReviewAvailable?: (available: boolean) => void;
 };
 type Job = { label: string; perform: () => Promise<() => void> };
@@ -65,17 +74,6 @@ function RevisionText(p: { value: SpecificationRevision; scope: Scope }) {
     </View>
   );
 }
-const recovery: Record<string, string> = {
-  host_interrupted: "The Host stopped before the turn finished. Partial text was kept.",
-  user_cancelled: "You cancelled this turn. Partial text was kept.",
-  harness_unavailable: "This runtime is unavailable. Choose an available agent for a new turn.",
-  harness_auth_required: "Sign in to the selected runtime before sending another message.",
-  harness_timeout: "The runtime timed out. Review the partial reply before trying again.",
-  harness_failed: "The runtime stopped before it finished. The message was not resent.",
-  reply_too_large: "The reply reached the output limit.",
-  unsupported_configuration: "Choose a model and options supported by this runtime.",
-  policy_unsupported: "This runtime cannot enforce read-only, no-tools execution.",
-};
 function Panel(p: Props) {
   const id = p.missionId,
     life = new AbortController();
@@ -141,7 +139,7 @@ function Panel(p: Props) {
     p.onBuildReviewAvailable?.(!!next.current && next.approved_revision === next.current.revision);
   }
   async function refresh() {
-    if (pending() || life.signal.aborted) return;
+    if (p.canLoadConversation === false || pending() || life.signal.aborted) return;
     stopTimer();
     const seq = ++generation,
       alive = () => !life.signal.aborted && seq === generation;
@@ -318,277 +316,341 @@ function Panel(p: Props) {
       if (!life.signal.aborted && seq === historyGeneration) historyBusy.set(false);
     }
   }
-  void refresh();
+  const turns = (): ConversationTurn[] => {
+    const conversation = chat();
+    if (conversation) return conversation.turns;
+    const mission = p.mission;
+    if (!mission) return [];
+    return [
+      {
+        ...mission.leader_attempt,
+        turn_id: mission.leader_attempt.attempt_id,
+        origin: "approval",
+        user_text: mission.brief.objective,
+      },
+    ];
+  };
+  const canRetryLeader = () => {
+    const status = p.mission?.leader_attempt.status;
+    const current = chat()?.turns.find((turn) => turn.origin === "approval");
+    return (
+      !!p.retryLeader &&
+      (status === "failed" || status === "interrupted") &&
+      (!current || current.status === "failed" || current.status === "interrupted")
+    );
+  };
+  const tabClass = (selected: boolean) =>
+    "min-h-8 justify-center rounded-t-lg px-3 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring " +
+    "motion-safe:transition-colors motion-safe:duration-150 " +
+    (selected ? "bg-card border-t border-primary" : "");
+  effect(() => {
+    void p.reloadVersion;
+    if (p.canLoadConversation !== false) untracked(() => void refresh());
+  });
   return (
-    <View class="gap-3 bg-background p-3">
-      <View class="flex-row flex-wrap items-center gap-2">
-        <ActionButton label="Conversation" onPress={() => tab.set("chat")} />
-        <ActionButton label="Specification" onPress={() => tab.set("spec")} />
-        <ActionButton
-          label="Reload Specify"
-          disabled={!!pending()}
-          onPress={() => void refresh()}
-        />
+    <View class="min-h-0 flex-1">
+      <View class="flex-row items-center border-b border-border px-1">
+        <Button
+          selected={tab() === "chat"}
+          class={tabClass(tab() === "chat")}
+          onPress={() => tab.set("chat")}
+        >
+          <Text class="text-xs text-foreground">Conversation</Text>
+        </Button>
+        <Button
+          selected={tab() === "spec"}
+          class={tabClass(tab() === "spec")}
+          onPress={() => tab.set("spec")}
+        >
+          <Text class="text-xs text-foreground">Specification</Text>
+        </Button>
+        <If when={p.reloadVersion === undefined}>
+          <View class="ml-auto flex-row items-center gap-2 px-2">
+            <ActionButton
+              variant="secondary"
+              label="Reload Specify"
+              disabled={!!pending()}
+              onPress={() => void refresh()}
+            />
+          </View>
+        </If>
       </View>
-      <If when={!scope() && !loadError()}>
-        <Text class="text-sm text-muted-foreground">Loading Specify…</Text>
+      <If when={!scope() && !loadError() && !p.mission}>
+        <Text class="px-4 pt-3 text-sm text-muted-foreground">Loading Specify…</Text>
       </If>
-      <If when={loadError()}>{(msg) => <Text class="text-sm text-destructive">{msg()}</Text>}</If>
-      <If when={pending()}>
-        {(msg) => <Text class="text-sm text-muted-foreground">{msg()}</Text>}
+      <If when={loadError() || pending() || issue()}>
+        {(msg) => <Text class="px-4 pt-2 text-xs text-muted-foreground">{msg()}</Text>}
       </If>
-      <If when={issue()}>{(msg) => <Text class="text-sm text-foreground">{msg()}</Text>}</If>
       <If when={uncertain()}>
-        <ActionButton
-          label="Retry same request"
-          disabled={locked() || !!pending()}
-          onPress={() => void attempt()}
-        />
+        <View class="items-start px-4 pt-2">
+          <ActionButton
+            variant="secondary"
+            label="Retry same request"
+            disabled={locked() || !!pending()}
+            onPress={() => void attempt()}
+          />
+        </View>
       </If>
-      <If when={scope() && locked()}>
-        <Text class="text-sm text-muted-foreground">
+      <If when={scope() && locked() && tab() === "chat"}>
+        <Text class="px-4 pt-2 text-xs text-muted-foreground">
           Read-only · Specify changes are unavailable.
         </Text>
       </If>
-      <If when={tab() === "chat" ? chat() : null}>
-        {(c) => (
-          <View class="gap-2">
-            <Text class="text-sm font-semibold text-foreground">Mission conversation</Text>
-            <List
-              each={[...c().turns].reverse()}
-              inverted
-              keyExtractor={(t) => t.turn_id}
-              estimatedItemSize={120}
-              class="h-72"
-            >
-              {(t) => (
-                <View class="gap-1 border-b border-border py-2">
-                  <Text class="text-xs font-medium text-muted-foreground">
-                    {t().origin === "approval" ? "Approved objective" : "You"}
-                  </Text>
-                  <Text class="text-sm text-foreground">{t().user_text}</Text>
-                  <Text class="text-xs font-medium text-muted-foreground">
-                    {"Leader · " + t().status + " · " + selectionLabel(t().selection)}
-                  </Text>
-                  <Text class="text-sm text-foreground">{t().assistant_text}</Text>
-                  <If when={t().error_code}>
-                    {(e) => <Text class="text-xs text-destructive">{recovery[e()]}</Text>}
-                  </If>
+      <If when={tab() === "chat"}>
+        <SpecifyConversation
+          turns={turns()}
+          retry={canRetryLeader() ? p.retryLeader : undefined}
+          retryBusy={p.retryBusy}
+          retryLabel={p.retryUncertain ? "Resend same retry" : "Retry Leader turn"}
+          checkpoint={
+            <If when={cur() && !locked()}>
+              <View class="my-3 gap-2 rounded-xl border border-border bg-card p-3">
+                <Text class="text-sm font-semibold text-foreground">
+                  {spec()?.approved_revision === head()
+                    ? "Specification approved"
+                    : "Specification ready"}
+                </Text>
+                <View class="items-start">
+                  <ActionButton
+                    variant="secondary"
+                    label="Open spec"
+                    onPress={() => tab.set("spec")}
+                  />
                 </View>
-              )}
-            </List>
-            <If when={activeTurn()?.origin === "message" && !locked()}>
-              <ActionButton label="Cancel active turn" disabled={blocked()} onPress={cancel} />
+              </View>
             </If>
-            <If when={!locked()}>
-              <Text class="text-xs text-muted-foreground">
-                {"Next message: " + selectionLabel(chosen() ?? c().default_selection)}
-              </Text>
-              <ActionButton
-                label={picker() ? "Close agent picker" : "Change message agent"}
-                disabled={blocked()}
-                onPress={() => picker.set(!picker())}
-              />
+          }
+          showComposer={!!chat() && !locked()}
+          composer={
+            <View class="gap-2">
               <If when={picker() && !blocked()}>
-                <View class="gap-1">
-                  <Text class="text-xs text-muted-foreground">
-                    Without an override, this message uses the conversation’s last accepted
-                    selection.
-                  </Text>
+                <View class="gap-2 rounded-xl border border-border bg-card p-3">
                   <AgentPicker
-                    value={chosen() ?? c().default_selection}
+                    value={chosen() ?? chat()?.default_selection ?? null}
                     onChange={(s) => {
                       if (!blocked()) chosen.set(s);
                     }}
                   />
                   <If when={chosen()}>
-                    <ActionButton
-                      label="Use conversation selection"
-                      onPress={() => chosen.set(null)}
-                    />
+                    <View class="items-start">
+                      <ActionButton
+                        variant="secondary"
+                        label="Use conversation selection"
+                        onPress={() => chosen.set(null)}
+                      />
+                    </View>
                   </If>
                 </View>
               </If>
-              <Input
-                accessibilityLabel="Message Specify"
-                placeholder="Message Specify"
-                value={text()}
-                disabled={blocked()}
-                class="rounded-(--radius) border border-input px-3 py-2 text-sm text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                onChange={({ value }) => text.set(value)}
-                onSubmit={send}
-                returnKeyType="send"
-              />
-              <ActionButton label="Send message" disabled={!canSend()} onPress={send} />
-              <If when={c().turns[c().turns.length - 1]}>
-                {(t) => (
-                  <If when={t().origin === "message" && !!t().error_code}>
-                    <ActionButton
-                      label="Copy last message to composer"
-                      disabled={blocked() || !!text()}
-                      onPress={() => {
-                        text.set(t().user_text);
-                        chosen.set(t().selection);
-                        issue.set("Review the message and send it as a new turn if needed.");
-                      }}
-                    />
+              <If when={activeTurn()?.origin === "message"}>
+                <View class="items-end">
+                  <ActionButton
+                    variant="secondary"
+                    label="Cancel active turn"
+                    disabled={blocked()}
+                    onPress={cancel}
+                  />
+                </View>
+              </If>
+              <If when={chat()?.turns.at(-1)}>
+                {(last) => (
+                  <If when={last().origin === "message" && !!last().error_code}>
+                    <View class="items-end">
+                      <ActionButton
+                        variant="secondary"
+                        label="Copy last message to composer"
+                        disabled={blocked() || !!text()}
+                        onPress={() => {
+                          text.set(last().user_text);
+                          chosen.set(last().selection);
+                        }}
+                      />
+                    </View>
                   </If>
                 )}
               </If>
-            </If>
-          </View>
-        )}
+              <ChatComposer
+                inputId="specify-message"
+                label="Message Specify"
+                placeholder="Message Specify"
+                sendLabel="Send message"
+                showTools={false}
+                disabled={blocked()}
+                value={text()}
+                canSend={canSend()}
+                onChange={text.set}
+                onSend={send}
+                modelPicker={
+                  <Button
+                    accessibilityLabel={picker() ? "Close agent picker" : "Change message agent"}
+                    disabled={blocked()}
+                    class="max-w-[240px] rounded-md px-2 py-1 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                    onPress={() => picker.set(!picker())}
+                  >
+                    <Text class="text-xs text-muted-foreground">
+                      {selectionLabel(chosen() ?? chat()?.default_selection ?? null, true)}
+                    </Text>
+                  </Button>
+                }
+              />
+            </View>
+          }
+        />
       </If>
       <If when={tab() === "spec" ? spec() : null}>
         {(v) => (
-          <View class="gap-2">
-            <Text class="text-sm font-semibold text-foreground">Mission specification</Text>
-            <Text class="text-sm text-muted-foreground">
-              {v().approved_revision === null
-                ? "Not approved"
-                : v().approved_revision === head()
-                  ? "Approved · revision " + head()
-                  : "Approval outdated · revision " +
-                    v().approved_revision +
-                    " approved; current is " +
-                    head()}
-            </Text>
-            <If when={!cur()}>
-              <Text class="text-sm text-muted-foreground">No specification yet.</Text>
-            </If>
-            <If when={!edit() || conflict() || locked()}>
-              <If when={older() ?? cur()}>
-                {(r) => <RevisionText value={r()} scope={scope()!} />}
+          <Scroll class="min-h-0 flex-1">
+            <View class="w-full max-w-[890px] gap-2 self-center p-4">
+              <Text class="text-sm font-semibold text-foreground">Mission specification</Text>
+              <Text class="text-sm text-muted-foreground">
+                {v().approved_revision === null
+                  ? "Not approved"
+                  : v().approved_revision === head()
+                    ? "Approved · revision " + head()
+                    : "Approval outdated · revision " +
+                      v().approved_revision +
+                      " approved; current is " +
+                      head()}
+              </Text>
+              <If when={!cur()}>
+                <Text class="text-sm text-muted-foreground">No specification yet.</Text>
               </If>
-            </If>
-            <If when={!locked() ? edit() : null}>
-              {(draft) => (
-                <View class="gap-2">
-                  <Text class="text-sm font-medium text-foreground">
-                    {"Editing from revision " + base()}
-                  </Text>
-                  <MarkdownField
-                    label="Shared Markdown"
-                    value={draft().markdown}
-                    disabled={blocked()}
-                    change={(markdown) => edit.set({ ...draft(), markdown })}
-                  />
-                  <Each of={scope()!.projects} key={(p) => p.project_id}>
-                    {(project) => (
-                      <View class="gap-1">
-                        <Text class="text-xs text-muted-foreground">{project().project_id}</Text>
-                        <If
-                          when={draft().projects.find((x) => x.project_id === project().project_id)}
-                          else={
-                            <ActionButton
-                              label={"Add appendix: " + project().name}
-                              disabled={blocked()}
-                              onPress={() => appendix(project().project_id, "")}
-                            />
-                          }
-                        >
-                          {(item) => (
-                            <View class="gap-1">
-                              <MarkdownField
-                                label={project().name + " appendix"}
-                                value={item().markdown}
-                                disabled={blocked()}
-                                change={(s) => appendix(project().project_id, s)}
-                              />
+              <If when={!edit() || conflict() || locked()}>
+                <If when={older() ?? cur()}>
+                  {(r) => <RevisionText value={r()} scope={scope()!} />}
+                </If>
+              </If>
+              <If when={!locked() ? edit() : null}>
+                {(draft) => (
+                  <View class="gap-2">
+                    <Text class="text-sm font-medium text-foreground">
+                      {"Editing from revision " + base()}
+                    </Text>
+                    <MarkdownField
+                      label="Shared Markdown"
+                      value={draft().markdown}
+                      disabled={blocked()}
+                      change={(markdown) => edit.set({ ...draft(), markdown })}
+                    />
+                    <Each of={scope()!.projects} key={(p) => p.project_id}>
+                      {(project) => (
+                        <View class="gap-1">
+                          <Text class="text-xs text-muted-foreground">{project().project_id}</Text>
+                          <If
+                            when={draft().projects.find(
+                              (x) => x.project_id === project().project_id,
+                            )}
+                            else={
                               <ActionButton
-                                label={"Remove appendix: " + project().name}
+                                label={"Add appendix: " + project().name}
                                 disabled={blocked()}
-                                onPress={() => appendix(project().project_id, null)}
+                                onPress={() => appendix(project().project_id, "")}
                               />
-                            </View>
-                          )}
-                        </If>
-                      </View>
-                    )}
-                  </Each>
-                  <If when={!isContent(draft(), scope()!)}>
-                    <Text class="text-xs text-muted-foreground">
-                      Shared Markdown is required. Limits: 48 KiB shared, 16 KiB per appendix, 64
-                      KiB total.
-                    </Text>
-                  </If>
-                  <ActionButton
-                    label="Save specification"
-                    disabled={
-                      blocked() || conflict() || !changed() || !isContent(draft(), scope()!)
-                    }
-                    onPress={save}
-                  />
-                  <If when={conflict()}>
-                    <Text class="text-sm text-foreground">
-                      Your edits are still here. Compare them with the current revision above.
-                    </Text>
+                            }
+                          >
+                            {(item) => (
+                              <View class="gap-1">
+                                <MarkdownField
+                                  label={project().name + " appendix"}
+                                  value={item().markdown}
+                                  disabled={blocked()}
+                                  change={(s) => appendix(project().project_id, s)}
+                                />
+                                <ActionButton
+                                  label={"Remove appendix: " + project().name}
+                                  disabled={blocked()}
+                                  onPress={() => appendix(project().project_id, null)}
+                                />
+                              </View>
+                            )}
+                          </If>
+                        </View>
+                      )}
+                    </Each>
+                    <If when={!isContent(draft(), scope()!)}>
+                      <Text class="text-xs text-muted-foreground">
+                        Shared Markdown is required. Limits: 48 KiB shared, 16 KiB per appendix, 64
+                        KiB total.
+                      </Text>
+                    </If>
                     <ActionButton
-                      label={"Reapply edits to revision " + head()}
+                      label="Save specification"
+                      disabled={
+                        blocked() || conflict() || !changed() || !isContent(draft(), scope()!)
+                      }
+                      onPress={save}
+                    />
+                    <If when={conflict()}>
+                      <Text class="text-sm text-foreground">
+                        Your edits are still here. Compare them with the current revision above.
+                      </Text>
+                      <ActionButton
+                        label={"Reapply edits to revision " + head()}
+                        disabled={blocked()}
+                        onPress={() => {
+                          base.set(head());
+                          conflict.set(false);
+                          issue.set("");
+                        }}
+                      />
+                    </If>
+                    <ActionButton
+                      label={conflict() ? "Discard edits and load current" : "Discard edits"}
                       disabled={blocked()}
                       onPress={() => {
-                        base.set(head());
+                        edit.set(null);
+                        conflict.set(false);
+                        issue.set("");
+                      }}
+                    />
+                  </View>
+                )}
+              </If>
+              <If when={!edit()}>
+                <If when={(older()?.revision ?? head()) > 1}>
+                  <ActionButton
+                    label="Previous revision"
+                    disabled={historyBusy() || !!pending() || uncertain()}
+                    onPress={() => void history((older()?.revision ?? head()) - 1)}
+                  />
+                </If>
+                <If when={older()}>
+                  <ActionButton
+                    label={"Return to current revision " + head()}
+                    onPress={() => {
+                      ++historyGeneration;
+                      older.set(null);
+                      historyBusy.set(false);
+                    }}
+                  />
+                </If>
+                <If when={!older() && !locked()}>
+                  <ActionButton
+                    label={cur() ? "Edit specification" : "Write specification"}
+                    disabled={blocked() || historyBusy()}
+                    onPress={beginEdit}
+                  />
+                  <If when={conflict()}>
+                    <ActionButton
+                      label={"Review current revision " + head()}
+                      disabled={blocked()}
+                      onPress={() => {
                         conflict.set(false);
                         issue.set("");
                       }}
                     />
                   </If>
-                  <ActionButton
-                    label={conflict() ? "Discard edits and load current" : "Discard edits"}
-                    disabled={blocked()}
-                    onPress={() => {
-                      edit.set(null);
-                      conflict.set(false);
-                      issue.set("");
-                    }}
-                  />
-                </View>
-              )}
-            </If>
-            <If when={!edit()}>
-              <If when={(older()?.revision ?? head()) > 1}>
-                <ActionButton
-                  label="Previous revision"
-                  disabled={historyBusy() || !!pending() || uncertain()}
-                  onPress={() => void history((older()?.revision ?? head()) - 1)}
-                />
-              </If>
-              <If when={older()}>
-                <ActionButton
-                  label={"Return to current revision " + head()}
-                  onPress={() => {
-                    ++historyGeneration;
-                    older.set(null);
-                    historyBusy.set(false);
-                  }}
-                />
-              </If>
-              <If when={!older() && !locked()}>
-                <ActionButton
-                  label={cur() ? "Edit specification" : "Write specification"}
-                  disabled={blocked() || historyBusy()}
-                  onPress={beginEdit}
-                />
-                <If when={conflict()}>
-                  <ActionButton
-                    label={"Review current revision " + head()}
-                    disabled={blocked()}
-                    onPress={() => {
-                      conflict.set(false);
-                      issue.set("");
-                    }}
-                  />
-                </If>
-                <If when={cur() && head() !== v().approved_revision}>
-                  <ActionButton
-                    label={"Approve specification revision " + head()}
-                    disabled={blocked() || conflict() || historyBusy()}
-                    onPress={approve}
-                  />
+                  <If when={cur() && head() !== v().approved_revision}>
+                    <ActionButton
+                      label={"Approve specification revision " + head()}
+                      disabled={blocked() || conflict() || historyBusy()}
+                      onPress={approve}
+                    />
+                  </If>
                 </If>
               </If>
-            </If>
-          </View>
+            </View>
+          </Scroll>
         )}
       </If>
     </View>
@@ -603,6 +665,12 @@ export function SpecifyPanel(p: Props): JSX.Element {
           missionId={id()}
           readOnly={p.readOnly}
           onBuildReviewAvailable={p.onBuildReviewAvailable}
+          mission={p.mission}
+          reloadVersion={p.reloadVersion}
+          canLoadConversation={p.canLoadConversation}
+          retryLeader={p.retryLeader}
+          retryUncertain={p.retryUncertain}
+          retryBusy={p.retryBusy}
         />
       )}
     </Each>

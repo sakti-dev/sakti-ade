@@ -84,11 +84,11 @@ test("reviews both refs and exact selection, then recovers lost approval with an
   await app.waitFor("Retry same request");
   expect(app.enabled(approveButton)).toBe(false);
   await app.press("Retry same request");
-  await app.waitFor("Leader turn: failed");
+  await app.waitFor("failed");
   expect(writes.length).toBe(2);
   expect(writes[0]).toBe(writes[1]);
   expect(JSON.parse(writes[0])).toEqual(approval);
-  expect(app.texts()).toContain("Conversation: " + failed.conversation_id);
+  expect(app.texts()).toContain("Proposal approved");
 });
 
 test("reload after lost approval opens the recorded Mission without another POST", async () => {
@@ -107,7 +107,7 @@ test("reload after lost approval opens the recorded Mission without another POST
   await app.press("Reload proposal");
   await app.waitFor("Open Mission");
   await app.press("Open Mission");
-  await app.waitFor("Leader turn: failed");
+  await app.waitFor("failed");
   expect(app.requests().filter((r) => r.method === "POST").length).toBe(1);
 });
 
@@ -230,13 +230,13 @@ test("two Project references open one conversation; Back preserves the composer 
   });
   await app.type("id:plan-message", "Still unsent");
   await app.press("Open from API");
-  await app.waitFor("Conversation: " + interrupted.conversation_id);
+  await app.waitFor("Proposal approved");
   await app.waitFor("Partial findings.");
   await app.press("Back to Plan");
   await app.waitFor("Still unsent");
   await app.press("Open from Desktop");
-  await app.waitFor("Conversation: " + interrupted.conversation_id);
-  await app.waitFor("Leader turn: interrupted");
+  await app.waitFor("Proposal approved");
+  await app.waitFor("interrupted");
   expect(app.requests().filter((r) => r.url === missionURL).length).toBe(2);
   expect(app.requests().filter((r) => r.method === "POST").length).toBe(0);
 });
@@ -250,7 +250,7 @@ test("keyboard Tab and return open an existing Mission without approving or star
   await app.keyboard.press("tab"); // Plan input
   await app.keyboard.press("tab"); // first repository reference
   await app.keyboard.press("enter");
-  await app.waitFor("Leader turn: interrupted");
+  await app.waitFor("interrupted");
   expect(app.requests().filter((r) => r.method !== "GET").length).toBe(0);
 });
 
@@ -279,7 +279,7 @@ test("explicit retry keeps the Mission and reuses its operation ID after an ambi
     },
   });
   await app.press("Open from Desktop");
-  await app.waitFor("Leader turn: failed");
+  await app.waitFor("failed");
   await app.press("Retry Leader turn");
   await app.waitFor("Resend same retry");
   await app.press("Resend same retry");
@@ -287,7 +287,7 @@ test("explicit retry keeps the Mission and reuses its operation ID after an ambi
   expect(writes.length).toBe(2);
   expect(writes[1]).toBe(writes[0]);
   expect(JSON.parse(writes[0]).expected_attempt_id).toBe(failed.leader_attempt.attempt_id);
-  expect(app.texts()).toContain("Conversation: " + failed.conversation_id);
+  expect(app.texts()).toContain("Proposal approved");
 });
 
 test("durable retry conflict remains visible; disposing the Mission stops queued polls", async () => {
@@ -301,11 +301,11 @@ test("durable retry conflict remains visible; disposing the Mission stops queued
     },
   });
   await app.press("Open from Desktop");
-  await app.waitFor("Leader turn: failed");
+  await app.waitFor("failed");
   await app.press("Retry Leader turn");
   await app.waitFor("Retry rejected: leader_attempt_conflict. Reload the current attempt.");
   await app.press("Reload Mission");
-  await app.waitFor("Leader turn: queued");
+  await app.waitFor("Queued");
   await app.press("Back to Plan");
   await app.wait(1600);
   expect(reads).toBe(2);
@@ -336,7 +336,7 @@ test("malformed attempt response cannot displace the last verified Mission", asy
   await app.press("Reload Mission");
   await app.waitFor("Invalid or unavailable Mission response. Reload to try again.");
   expect(app.texts()).toContain("Partial findings.");
-  expect(app.texts()).toContain("Leader turn: interrupted");
+  expect(app.texts()).toContain("interrupted");
 });
 
 test("pending approval disables writes; leaving the proposal aborts late navigation", async () => {

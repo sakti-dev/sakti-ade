@@ -3,9 +3,10 @@ import { Input } from "nsh/base";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import type { AgentSelection, Brief, ProjectBase, ProjectRef, ProposalInput } from "./wire";
 
-export function selectionLabel(s: AgentSelection | null) {
+export function selectionLabel(s: AgentSelection | null, compact = false) {
   if (!s) return "No Leader selected";
   const c = s.configuration;
+  if (compact) return c.model ?? c.agent_id;
   const options = Object.entries(c.options).map(([k, v]) => k + "=" + v);
   return [
     c.agent_id,
