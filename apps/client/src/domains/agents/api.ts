@@ -162,9 +162,13 @@ async function request<T>(
   }
   throw new Error("Invalid Host response");
 }
+export function loadAgentCatalog(signal: AbortSignal) {
+  return request(catalogs, "GET", [200], isCatalog, signal);
+}
+
 export async function loadAgents(signal: AbortSignal): Promise<AgentData> {
   const [catalog, saved, prefs] = await Promise.all([
-    request(catalogs, "GET", [200], isCatalog, signal),
+    loadAgentCatalog(signal),
     request(profiles, "GET", [200], isProfiles, signal),
     request(preferences, "GET", [200], isPreferences, signal),
   ]);

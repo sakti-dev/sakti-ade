@@ -9,12 +9,16 @@ import {
   type ConversationLink,
 } from "./hooks/useCaptainConversation";
 import { ChatComposer } from "../chat/components/ChatComposer";
+import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
+import { useModelPicker } from "~/domains/agents/useModelPicker";
 
 const turnFeedback = {
-  harness_unavailable: "Vibe is unavailable. Install the managed harness, then send a new message.",
-  harness_auth_required: "Set up Vibe in the Host’s dedicated profile, then send a new message.",
-  harness_failed: "Vibe couldn’t finish the reply. You can send a new message.",
-  harness_timeout: "Vibe took too long. You can send a new message.",
+  harness_unavailable:
+    "The selected runtime is unavailable. Check Providers or choose another model.",
+  harness_auth_required:
+    "The selected runtime needs authentication. Check Providers before sending again.",
+  harness_failed: "The runtime couldn’t finish the reply. You can send a new message.",
+  harness_timeout: "The runtime took too long. You can send a new message.",
   reply_too_large: "The reply exceeded the limit. Try asking a narrower question.",
   project_unavailable: "A selected Project is unavailable.",
   host_interrupted: "The Host stopped before the reply finished. You can send a new message.",
@@ -42,8 +46,11 @@ export function CaptainScreen(props: {
 }) {
   const entrance = createMotion({ enter: "fadeInUp", duration: 240 });
   const openExploration = signal<string | null>(null);
+  const composerHeight = signal(0);
+  const picker = useModelPicker();
   const { turns, draft, link, sending, notice, running, canSend, send } = useCaptainConversation(
     props.scope,
+    picker.selection,
   );
   effect(() => props.onConnectionChange(link()));
 
@@ -58,7 +65,7 @@ export function CaptainScreen(props: {
       >
         <Text class="text-base font-semibold text-foreground">Captain</Text>
       </View>
-      <View class="min-h-0 flex-1" style={{ paddingHorizontal: chatInset() }}>
+      <View class="relative min-h-0 flex-1">
         <If when={turns().length === 0 && link() === "online"}>
           <View class="flex-1 items-center justify-center px-4">
             <Text class="text-sm text-muted-foreground">Start a conversation with Captain.</Text>
@@ -66,14 +73,17 @@ export function CaptainScreen(props: {
         </If>
         <If when={turns().length > 0}>
           <List
+            testID="captain-transcript"
             each={[...turns()].reverse()}
             inverted
+            header={<View style={{ height: composerHeight() }} />}
             keyExtractor={(turn) => turn.request_id}
             estimatedItemSize={120}
-            class="min-w-0 w-full max-w-[890px] flex-1 self-center"
+            class="min-w-0 flex-1"
+            contentStyle={{ paddingHorizontal: chatInset() }}
           >
             {(turn) => (
-              <View class="gap-3 border-b border-border py-4">
+              <View class="w-full max-w-[890px] gap-3 self-center border-b border-border py-4">
                 <View class="gap-1 rounded-xl bg-muted px-3 py-2">
                   <Text class="text-sm font-medium text-muted-foreground">You</Text>
                   <Text class="text-sm text-foreground">{turn().user_text}</Text>
@@ -121,25 +131,34 @@ export function CaptainScreen(props: {
             )}
           </List>
         </If>
-      </View>
-      <View class="pb-[15px] pt-[6px]" style={{ paddingHorizontal: chatInset() }}>
-        <View class="w-full max-w-[890px] gap-2 self-center">
-          <If when={running() || sending()}>
-            <Text class="text-sm text-muted-foreground">
-              {sending() ? "Sending…" : "Waiting for Plan…"}
-            </Text>
-          </If>
-          <If when={!!notice()}>
-            <Text class="text-sm text-muted-foreground">{notice()}</Text>
-          </If>
-          <ChatComposer
-            inputId="plan-message"
-            label="Message Captain"
-            value={draft()}
-            canSend={canSend()}
-            onChange={(value) => draft.set(value)}
-            onSend={() => void send()}
-          />
+        <View
+          testID="captain-composer-dock"
+          class="absolute inset-x-0 bottom-0 pb-[15px] pt-[6px]"
+          style={{ paddingHorizontal: chatInset(), pointerEvents: "box-none" }}
+          onLayout={({ bounds }) => composerHeight.set(bounds.size.height)}
+        >
+          <View
+            class="w-full max-w-[890px] gap-2 self-center"
+            style={{ pointerEvents: "box-none" }}
+          >
+            <If when={running() || sending()}>
+              <Text class="text-sm text-muted-foreground">
+                {sending() ? "Sending…" : "Waiting for Plan…"}
+              </Text>
+            </If>
+            <If when={!!notice()}>
+              <Text class="text-sm text-muted-foreground">{notice()}</Text>
+            </If>
+            <ChatComposer
+              inputId="plan-message"
+              label="Message Captain"
+              value={draft()}
+              canSend={canSend()}
+              modelPicker={<ComposerModelPicker picker={picker} />}
+              onChange={(value) => draft.set(value)}
+              onSend={() => void send()}
+            />
+          </View>
         </View>
       </View>
     </View>

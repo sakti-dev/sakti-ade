@@ -1,16 +1,29 @@
-import { signal, Text, View } from "nsh";
-import { Button, Input } from "nsh/base";
+import { colorScheme, signal, Text, View, type JSX } from "nsh";
+import { Input } from "nsh/base";
+import theme from "~/theme.json";
+import { ComposerToolbar } from "./ComposerToolbar";
 
 export function ChatComposer(props: {
   inputId: string;
   label: string;
   value: string;
   canSend: boolean;
+  modelPicker: JSX.Element;
   onChange: (value: string) => void;
   onSend: () => void;
 }) {
   const fieldHeight = signal(53);
   const focused = signal(false);
+  const colors = () => theme.cssVars[colorScheme()];
+  // A dev window can still have the previous native bundle during hot reload.
+  void import("sakti-composer")
+    .then(({ ComposerAppearance }) =>
+      ComposerAppearance.integrateSurface(
+        theme.cssVars.light.foreground,
+        theme.cssVars.dark.foreground,
+      ),
+    )
+    .catch(() => {});
 
   return (
     <View
@@ -19,40 +32,42 @@ export function ChatComposer(props: {
         (focused() ? "border-input" : "border-border")
       }
     >
-      <Input
-        testID={props.inputId}
-        accessibilityLabel={props.label}
-        placeholder="Ask anything…"
-        multiline
-        returnKeyType="send"
-        submitBehavior="submit"
-        value={props.value}
-        style={{ height: fieldHeight() }}
-        class="w-full bg-transparent px-[6px] py-0 text-sm leading-5 text-foreground placeholder:text-muted-foreground"
-        onFocus={() => focused.set(true)}
-        onBlur={() => focused.set(false)}
-        onContentSizeChange={({ size }) =>
-          fieldHeight.set(Math.min(116, Math.max(53, size.height)))
-        }
-        onChange={({ value }) => props.onChange(value)}
-        onSubmit={props.onSend}
-      />
-      <View class="flex-row justify-end">
-        <Button
-          accessibilityLabel="Send"
-          disabled={!props.canSend}
-          class="size-8 items-center justify-center rounded-full bg-primary hover:bg-primary/85 active:bg-primary/75 disabled:bg-muted focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors motion-safe:duration-150"
-          onPress={props.onSend}
-        >
+      <View class="relative min-w-0">
+        <Input
+          testID={props.inputId}
+          accessibilityLabel={props.label}
+          multiline
+          returnKeyType="send"
+          submitBehavior="submit"
+          value={props.value}
+          style={{
+            height: fieldHeight(),
+            backgroundColor: colors().composer,
+            selectionColor: colors().primary,
+          }}
+          class="w-full px-[6px] py-0 text-sm leading-5 text-foreground"
+          onFocus={() => focused.set(true)}
+          onBlur={() => focused.set(false)}
+          onContentSizeChange={({ size }) =>
+            fieldHeight.set(Math.min(116, Math.max(53, size.height)))
+          }
+          onChange={({ value }) => props.onChange(value)}
+          onSubmit={props.onSend}
+        />
+        <If when={!props.value}>
           <Text
-            class={
-              props.canSend ? "text-lg text-primary-foreground" : "text-lg text-muted-foreground"
-            }
+            accessible={false}
+            class="pointer-events-none absolute inset-x-[6px] top-0 text-sm leading-5 text-muted-foreground"
           >
-            ↑
+            Ask anything. @ files, $ skills, / commands
           </Text>
-        </Button>
+        </If>
       </View>
+      <ComposerToolbar
+        canSend={props.canSend}
+        onSend={props.onSend}
+        modelPicker={props.modelPicker}
+      />
     </View>
   );
 }

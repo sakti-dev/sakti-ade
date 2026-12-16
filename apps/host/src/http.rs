@@ -178,6 +178,16 @@ fn decode(bytes: Bytes) -> Result<SubmitPlanTurn, Error> {
         return Err(Error::InvalidRequest);
     }
     input.request_id.make_ascii_lowercase();
+    if let Some(profile) = input
+        .agent_selection
+        .as_mut()
+        .and_then(|s| s.profile_id.as_mut())
+    {
+        if !is_uuid_v4(profile) {
+            return Err(Error::InvalidRequest);
+        }
+        profile.make_ascii_lowercase();
+    }
     Ok(input)
 }
 
@@ -197,7 +207,9 @@ fn error(code: Error) -> Response {
         Error::InvalidRequest => StatusCode::BAD_REQUEST,
         Error::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         Error::RequestIdConflict | Error::TurnInProgress => StatusCode::CONFLICT,
-        Error::UnknownProject => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::UnknownProject | Error::AgentSelectionUnavailable => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         Error::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
     json(status, PlanHttpError { code })

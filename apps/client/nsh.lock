@@ -2,6 +2,12 @@
   "version": 2,
   "packages": [
     {
+      "name": "sakti-composer",
+      "version": "0.1.0",
+      "path": "ext/sakti-composer",
+      "module": "sakti-composer"
+    },
+    {
       "name": "sakti-folder-picker",
       "version": "0.1.0",
       "path": "ext/sakti-folder-picker",

@@ -10,10 +10,10 @@ const statusLabel = {
   interrupted: "Interrupted",
 } as const;
 const failureLabel = {
-  harness_unavailable: "Vibe is unavailable.",
-  harness_auth_required: "Vibe needs authentication.",
-  harness_failed: "Vibe couldn’t finish.",
-  harness_timeout: "Vibe timed out.",
+  harness_unavailable: "The selected runtime is unavailable.",
+  harness_auth_required: "The selected runtime needs authentication.",
+  harness_failed: "The runtime couldn’t finish.",
+  harness_timeout: "The runtime timed out.",
   reply_too_large: "The reply exceeded the size limit.",
   host_interrupted: "The Host stopped before the exploration finished.",
 };

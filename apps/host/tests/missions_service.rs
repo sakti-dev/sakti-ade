@@ -124,6 +124,7 @@ impl Fixture {
             project_scope: vec![],
             error_project_id: None,
             exploration_id: None,
+            agent_selection: None,
         };
         let turns = Arc::new(Mutex::new(vec![turn]));
         let preparation = Arc::new(Mutex::new(Some(req.input)));

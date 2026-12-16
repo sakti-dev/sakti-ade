@@ -221,6 +221,7 @@ async fn supervise(
                     Ok(Acceptance::Busy) => Err(HttpError::TurnInProgress),
                     Ok(Acceptance::InvalidScope) => Err(HttpError::InvalidRequest),
                     Ok(Acceptance::UnknownProject) => Err(HttpError::UnknownProject),
+                    Ok(Acceptance::AgentSelectionUnavailable) => Err(HttpError::AgentSelectionUnavailable),
                     Err(_) => Err(HttpError::StoreUnavailable),
                 };
                 let _ = reply.send(response);

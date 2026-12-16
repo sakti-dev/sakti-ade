@@ -229,9 +229,13 @@ async function managePi(app: App, settings = true, previousVersion = false) {
   await app.press("Use adapter fixtures");
   if (previousVersion) await app.press("Fixture: managed prior version");
   await app.press(settings ? "Open settings" : "Open picker");
-  await app.waitFor("Runtime setup");
-  await app.press("Runtime setup");
-  await choose(app, "Runtime to manage", "Pi");
+  if (settings) {
+    await app.press("label:Manage Pi");
+  } else {
+    await app.waitFor("Runtime setup");
+    await app.press("Runtime setup");
+    await choose(app, "Runtime to manage", "Pi");
+  }
   await app.waitFor("Registry version: 0.0.36");
 }
 test("adapter fixtures require explicit nulls, coherent installation states and scoped preflight data", () => {
@@ -277,9 +281,7 @@ test("install is explicit, a lost response replays the reviewed ID, and a failed
   await app.waitFor("Active managed version: 0.0.35");
   await app.press("Close view");
   await app.press("Open settings");
-  await app.waitFor("Runtime setup");
-  await app.press("Runtime setup");
-  await choose(app, "Runtime to manage", "Pi");
+  await app.press("label:Manage Pi");
   await app.waitFor("Active managed version: 0.0.35");
   expect(writes(app)).toEqual(log);
   expect(app.openedUrls()).toEqual([]);

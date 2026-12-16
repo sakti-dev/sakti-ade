@@ -1,0 +1,91 @@
+import { expect, open, test } from "nsh/test";
+
+const origin = "http://127.0.0.1:47735";
+const agents = [
+  {
+    agent_id: "codex",
+    name: "Codex",
+    availability: "available",
+    models: [
+      { model_id: "gpt-6-luna", name: "GPT-6 Luna" },
+      { model_id: "gpt-6-astra", name: "GPT-6 Astra" },
+    ],
+    options: [
+      { option_id: "reasoning_effort", name: "Reasoning", values: ["low", "high"] },
+      { option_id: "speed", name: "Speed", values: ["standard", "fast"] },
+    ],
+  },
+  { agent_id: "pi", name: "Pi", availability: "unavailable", models: [], options: [] },
+];
+
+test("Captain sends the selected model and options and keeps a rejected draft", async () => {
+  const app = await open("../../../App.tsx", {
+    platform: "linux",
+    width: 1120,
+    height: 760,
+    reducedMotion: true,
+    network: {
+      [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
+      [origin + "/v1/plan"]: { body: { turns: [] } },
+      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [origin + "/v1/missions?view=board&limit=100"]: { body: { cards: [], next_cursor: null } },
+      [origin + "/v1/agents"]: { body: { agents } },
+      [`POST ${origin}/v1/plan/turns`]: {
+        status: 422,
+        body: { code: "agent_selection_unavailable" },
+      },
+    },
+  });
+  await app.type("id:plan-message", "Keep this draft");
+  await app.press("label:Model and runtime: Host default");
+  await app.waitFor("label:Search models");
+  await app.type("label:Search models", "Luna");
+  await app.waitFor("label:Favorite GPT-6 Luna");
+  expect(app.shows("label:Favorite GPT-6 Astra")).toBe(false);
+  await app.keyboard.press("enter");
+  await app.waitFor("role:radio[High]");
+  await app.press("role:radio[High]");
+  await app.waitFor("label:Model and runtime: GPT-6 Luna High");
+  await app.press("role:button[Fast]");
+  expect(app.accessibility("role:button[Fast]")?.pressed).toBe("true");
+  await app.press("label:Favorite GPT-6 Luna");
+  await app.press("role:tab[Favorites]");
+  await app.waitFor("label:Unfavorite GPT-6 Luna");
+  await app.press("role:tab[Pi]");
+  expect(app.enabled("role:option[Runtime default model]")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitFor("label:Search models", { state: "gone" });
+  await app.press("label:Model and runtime: GPT-6 Luna High");
+  await app.waitFor("label:Search models");
+  await app.press("label:Model and runtime: GPT-6 Luna High");
+  await app.waitFor("label:Search models", { state: "gone" });
+  await app.press("label:Model and runtime: GPT-6 Luna High");
+  await app.waitFor("label:Search models");
+  await app.press("label:Inbox");
+  await app.waitFor("label:Search models", { state: "gone" });
+  await app.press("label:Permissions");
+  await app.waitFor("Ask for approval");
+  expect(app.enabled("label:Full access")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitFor("Ask for approval", { state: "gone" });
+  expect(app.value("id:plan-message")).toBe("Keep this draft");
+  await app.press("id:composer-send");
+  await app.waitFor(
+    "This model or its options are unavailable for Captain. Choose another model or use the Host default.",
+  );
+  expect(app.value("id:plan-message")).toBe("Keep this draft");
+  const posts = app.requests().filter(({ method }) => method === "POST");
+  expect(posts.length).toBe(1);
+  expect(JSON.parse(posts[0].body!).agent_selection).toEqual({
+    profile_id: null,
+    configuration: {
+      agent_id: "codex",
+      model: "gpt-6-luna",
+      options: { reasoning_effort: "high", speed: "fast" },
+    },
+  });
+  await app.press("label:Model and runtime: GPT-6 Luna High");
+  await app.waitFor("Use Host default");
+  await app.press("Use Host default");
+  await app.waitFor("label:Model and runtime: Host default");
+});

@@ -1,5 +1,5 @@
 import { signal, View, type ViewRef } from "nsh";
-import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
+import { ResizablePanel, ResizablePanelGroup, type TreeRef } from "nsh/base";
 import { CaptainScreen } from "../domains/captain/CaptainScreen";
 import type { ConversationLink } from "../domains/captain/hooks/useCaptainConversation";
 import { MissionScreen } from "../domains/mission/MissionScreen";
@@ -25,6 +25,8 @@ import { captainContext, missionContext } from "../domains/context/testing/sampl
 
 import { TerminalPanel, TerminalToggle } from "~/domains/terminal/TerminalPanel";
 import { useTerminalFont } from "~/domains/terminal/useTerminalFont";
+import { ScriptSplitPreview } from "~/domains/scripts/ScriptSplitPreview";
+import { ScriptsSidebar } from "~/domains/scripts/ScriptsSidebar";
 import {
   terminalMaximum,
   terminalMinimum,
@@ -33,7 +35,8 @@ import {
 
 export function WorkspacePage() {
   const navigation = useWorkspaceNavigation();
-  const terminal = useTerminalPanel(navigation.settingsOpen);
+  const scriptPreview = signal(false);
+  const terminal = useTerminalPanel(navigation.settingsOpen, closeScriptPreview);
   const terminalFont = useTerminalFont();
   const connection = signal<ConversationLink>("loading");
   const projects = useCaptainProjects();
@@ -43,19 +46,31 @@ export function WorkspacePage() {
   const gitOpen = () => navigation.section() === "git";
   const inboxOpen = () => navigation.section() === "inbox";
   const contextOpen = () => navigation.section() === "context";
+  const scriptsOpen = () => navigation.section() === "scripts";
+  const bottomOpen = () => terminal.visible() || scriptPreview();
   const repositoryOpen = () => filesOpen() || gitOpen();
   const contextSnapshot = () => (navigation.missionId() ? missionContext : captainContext);
   let inboxSearch: ViewRef | undefined;
   let filesSearch: ViewRef | undefined;
   let gitSearch: ViewRef | undefined;
   let contextFirst: ViewRef | undefined;
+  let scriptsTree: TreeRef | undefined;
+  let settingsButton: ViewRef | undefined;
   const focusRepositorySearch = () => (gitOpen() ? gitSearch : filesSearch)?.focus();
+
+  function closeScriptPreview() {
+    if (!scriptPreview()) return false;
+    scriptPreview.set(false);
+    if (scriptsOpen()) queueMicrotask(() => scriptsTree?.focus());
+    return true;
+  }
 
   function openSection(section: WorkspaceSection) {
     navigation.section.set(section);
     queueMicrotask(() => {
       if (section === "inbox") inboxSearch?.focus();
       else if (section === "context") contextFirst?.focus();
+      else if (section === "scripts") scriptsTree?.focus();
       else focusRepositorySearch();
     });
   }
@@ -74,7 +89,7 @@ export function WorkspacePage() {
             >
               <SampleProjectTabs files={files} />
             </If>
-            <TerminalToggle panel={terminal} />
+            <TerminalToggle panel={terminal} open={bottomOpen()} />
           </View>
         </WorkspaceHeader>
         <View class="min-h-0 flex-1 flex-row">
@@ -84,7 +99,11 @@ export function WorkspacePage() {
             onFiles={() => openSection("files")}
             onGit={() => openSection("git")}
             onContext={() => openSection("context")}
+            onScripts={() => openSection("scripts")}
             onSettings={navigation.openSettings}
+            settingsRef={(node) => {
+              settingsButton = node;
+            }}
           />
           <MissionInbox
             visible={inboxOpen()}
@@ -118,6 +137,13 @@ export function WorkspacePage() {
               }}
             />
           </View>
+          <ScriptsSidebar
+            visible={scriptsOpen()}
+            treeRef={(node) => {
+              scriptsTree = node;
+            }}
+            onPreview={() => scriptPreview.set(true)}
+          />
           <View class="mb-[7px] mr-[7px] min-h-0 min-w-0 flex-1 overflow-hidden rounded-[11px] border border-workspace-outline bg-background">
             <ResizablePanelGroup
               axis="vertical"
@@ -126,7 +152,7 @@ export function WorkspacePage() {
               class="min-h-0 flex-1"
             >
               <ResizablePanel minSize={150} class="min-h-0 min-w-0">
-                <View class={inboxOpen() ? "min-h-0 flex-1" : "hidden"}>
+                <View class={inboxOpen() || scriptsOpen() ? "min-h-0 flex-1" : "hidden"}>
                   <View class={navigation.missionId() ? "hidden" : "min-h-0 flex-1"}>
                     <CaptainScreen
                       scope={{
@@ -173,13 +199,18 @@ export function WorkspacePage() {
               </ResizablePanel>
               <ResizablePanel
                 fixed
-                visible={terminal.visible()}
+                visible={bottomOpen()}
                 size={terminal.height()}
                 minSize={terminalMinimum}
                 maxSize={terminalMaximum}
                 onResize={({ size }) => terminal.height.set(size)}
               >
-                <TerminalPanel panel={terminal} fontFamily={terminalFont.family()} />
+                <View class={scriptPreview() ? "hidden" : "min-h-0 min-w-0 flex-1"}>
+                  <TerminalPanel panel={terminal} fontFamily={terminalFont.family()} />
+                </View>
+                <If when={scriptPreview()}>
+                  <ScriptSplitPreview onClose={closeScriptPreview} />
+                </If>
               </ResizablePanel>
             </ResizablePanelGroup>
           </View>
@@ -187,7 +218,13 @@ export function WorkspacePage() {
         <WorkspaceStatusBar connection={connection()} />
       </View>
       <If when={navigation.settingsOpen()}>
-        <SettingsPage onBack={navigation.closeSettings} terminalFont={terminalFont} />
+        <SettingsPage
+          onBack={() => {
+            navigation.closeSettings();
+            queueMicrotask(() => settingsButton?.focus());
+          }}
+          terminalFont={terminalFont}
+        />
       </If>
     </View>
   );

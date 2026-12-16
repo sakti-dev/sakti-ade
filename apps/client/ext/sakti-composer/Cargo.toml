@@ -1,0 +1,13 @@
+[package]
+name = "sakti-composer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nsh-core = "=0.9.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk4 = { version = "0.11", features = ["v4_14"] }
+
+[workspace]

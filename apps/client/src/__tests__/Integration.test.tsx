@@ -52,9 +52,13 @@ for (const colorScheme of ["light", "dark"] as const) {
     });
     await app.waitFor("Ready to propose the shared outcome.");
     await app.type("id:plan-message", "Keep this unsent draft");
+    const workspaceHeader = app.layout("id:workspace-header")!;
     await app.press("label:Settings");
-    await app.waitFor("Agent settings");
+    await app.waitFor("Default agent");
     await app.waitFor("Explicit default: Not set");
+    const settingsHeader = app.layout("id:workspace-header")!;
+    expect(settingsHeader.height).toBe(workspaceHeader.height);
+    expect(app.layout("id:settings-pane")?.y).toBe(settingsHeader.y + settingsHeader.height);
     await app.press("Back to workspace");
     expect(app.value("id:plan-message")).toBe("Keep this unsent draft");
     await app.wait(510);

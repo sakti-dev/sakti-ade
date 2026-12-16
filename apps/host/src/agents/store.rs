@@ -69,7 +69,7 @@ pub(super) fn role_capabilities(
     db: &Connection,
     discovery: &Discovery,
 ) -> Outcome<AgentRoleCapabilities> {
-    let plan = super::role_selection(db, "plan")?;
+    let plan = super::plan_preference(db)?;
     let verify = super::role_selection(db, "verify")?;
     let catalog = discovery.catalog();
     let mut agents = Vec::with_capacity(catalog.agents.len());
@@ -88,7 +88,12 @@ pub(super) fn role_capabilities(
                 }
             } else if selected
                 .filter(|s| s.configuration.agent_id == agent.agent_id)
-                .is_some_and(|s| validation::selection(db, &catalog, s, true).is_err())
+                .is_some_and(|s| {
+                    !matches!(
+                        super::read_only_selection_available(db, &catalog, s),
+                        Ok(true)
+                    )
+                })
             {
                 SelectionUnavailable
             } else {

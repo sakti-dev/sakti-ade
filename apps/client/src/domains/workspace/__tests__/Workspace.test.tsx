@@ -175,6 +175,72 @@ test("Context shows prompt sections and expandable JSON while preserving the Inb
   expect(app.requests().every((request) => request.method === "GET")).toBe(true);
 });
 
+test("Scripts expands the split group and previews both commands", async () => {
+  const app = await open("../../../App.tsx", {
+    width: 1120,
+    height: 800,
+    platform: "linux",
+    reducedMotion: true,
+    network: {
+      [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
+      [origin + "/v1/plan"]: { body: { turns: [] } },
+      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [board]: { body: { cards: [], next_cursor: null } },
+    },
+  });
+  await app.press("label:Scripts");
+  const group = "role:treeitem[app, logs]";
+  await app.waitFor("role:treeitem[logs]");
+  await app.press(group);
+  await app.waitFor("role:treeitem[logs]", { state: "gone" });
+  await app.keyboard.press("right");
+  await app.waitFor("role:treeitem[logs]");
+  await app.press("label:Preview app and logs split");
+  await app.waitFor("Script preview");
+  expect(app.shows("text:$ bun app:dev")).toBe(true);
+  expect(app.shows("text:$ bun app:log")).toBe(true);
+  expect(app.shows("label:Resize script panes")).toBe(true);
+  expect(app.shows("Local shell")).toBe(false);
+  await app.press("label:Close script preview");
+  await app.waitFor("Script preview", { state: "gone" });
+});
+
+test("Captain floats the composer over a full-height transcript", async () => {
+  const turns = Array.from({ length: 24 }, (_, index) => ({
+    request_id: `6a1c206b-2e9e-45fa-9a0d-${String(index).padStart(12, "0")}`,
+    status: "interrupted",
+    user_text: `Question ${index + 1}`,
+    assistant_text: `Reply ${index + 1}`,
+    error_code: "host_interrupted",
+  }));
+  const app = await open("../../../App.tsx", {
+    width: 1120,
+    height: 760,
+    platform: "linux",
+    reducedMotion: true,
+    network: {
+      [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
+      [origin + "/v1/plan"]: { body: { turns } },
+      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [board]: { body: { cards: [], next_cursor: null } },
+    },
+  });
+  const transcript = "id:captain-transcript";
+  const composer = "id:captain-composer-dock";
+  await app.waitFor("Reply 24");
+  const list = app.layout(transcript)!;
+  const dock = app.layout(composer)!;
+  expect(Math.abs(list.y + list.height - dock.y - dock.height)).toBeLessThan(2);
+  const reply = app.layout("Reply 24")!;
+  expect(reply.y + reply.height).toBeLessThan(dock.y);
+  await app.scroll(transcript, -300);
+  await app.waitUntil(() => (app.layout("Reply 24")?.y ?? Infinity) > reply.y);
+  expect(app.layout(composer)).toEqual(dock);
+  expect(app.layout(transcript)).toEqual(list);
+  await app.type("id:plan-message", "A draft");
+  expect(app.value("id:plan-message")).toBe("A draft");
+});
+
 test("Terminal runs a local shell and keeps its session and height when hidden", async () => {
   const app = await open("../../../App.tsx", {
     width: 1120,
@@ -239,6 +305,10 @@ test("Terminal font loads the saved override and can return to automatic selecti
   });
   const field = "label:Terminal font family";
   await app.press("label:Settings");
+  await app.keyboard.press("ctrl+f");
+  await app.type("label:Search settings", "font");
+  expect(app.shows("label:Providers settings")).toBe(false);
+  await app.press("label:Terminal settings");
   await app.waitUntil(() => app.value(field) === "DejaVu Sans Mono");
   await app.type(field, "x");
   await app.keyboard.press("ctrl+a");
@@ -247,6 +317,7 @@ test("Terminal font loads the saved override and can return to automatic selecti
   await app.waitUntil(() => app.storage()[key] === "");
   await app.press("Back to workspace");
   await app.press("label:Settings");
+  await app.press("label:Terminal settings");
   expect(app.value(field)).toBe("");
   await app.type(field, "CaskaydiaCove Nerd Font Mono");
   await app.press("Save font");

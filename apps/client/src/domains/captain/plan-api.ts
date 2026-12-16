@@ -1,4 +1,5 @@
 import { hostOrigin } from "~/shared/host/host-connection";
+import { isSelection, sameConfiguration, type AgentSelection } from "~/domains/agents/api";
 import { isProjectId, object, scopeLimit } from "~/domains/project/projects-api";
 
 const snapshotUrl = hostOrigin + "/v1/plan";
@@ -31,19 +32,21 @@ export interface PlanTurn {
   error_code: Failure | null;
   project_scope: ProjectScope[];
   error_project_id?: string;
+  agent_selection?: AgentSelection;
 }
 
 export interface Submission {
   request_id: string;
   text: string;
   project_ids?: string[];
+  agent_selection?: AgentSelection;
 }
 
 const rejected = {
   400: ["invalid_request"],
   413: ["request_too_large"],
   409: ["request_id_conflict", "turn_in_progress"],
-  422: ["unknown_project"],
+  422: ["unknown_project", "agent_selection_unavailable"],
   503: ["store_unavailable"],
 } as const;
 
@@ -66,11 +69,17 @@ export function sameTurn(input: Submission, turn: PlanTurn) {
   return (
     turn.request_id === input.request_id &&
     turn.user_text === input.text &&
+    sameAgentSelection(input.agent_selection, turn.agent_selection) &&
     sameIds(
       input.project_ids ?? [],
       turn.project_scope.map((project) => project.project_id),
     )
   );
+}
+
+export function sameAgentSelection(a?: AgentSelection, b?: AgentSelection) {
+  if (!a || !b) return a === b;
+  return a.profile_id === b.profile_id && sameConfiguration(a.configuration, b.configuration);
 }
 
 export function isScope(value: unknown): value is ProjectScope {
@@ -145,6 +154,8 @@ export function parseTurn(value: unknown): PlanTurn {
     throw invalid();
   const explorationId = value.exploration_id ?? null;
   if (explorationId !== null && (!isUuidV4(explorationId) || scope.length === 0)) throw invalid();
+  const selection = value.agent_selection;
+  if (selection !== undefined && !isSelection(selection)) throw invalid();
   const { status, error_code, error_project_id } = parseLifecycle(
     value,
     value.assistant_text,
@@ -158,6 +169,7 @@ export function parseTurn(value: unknown): PlanTurn {
     status,
     error_code,
     project_scope: scope,
+    ...(selection ? { agent_selection: selection } : {}),
     ...(error_project_id !== null ? { error_project_id } : {}),
   };
 }

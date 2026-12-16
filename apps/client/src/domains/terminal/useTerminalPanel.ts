@@ -5,13 +5,14 @@ export const terminalShortcut = "ctrl+`";
 export const terminalMinimum = 120;
 export const terminalMaximum = 440;
 
-export function useTerminalPanel(settingsOpen: () => boolean) {
+export function useTerminalPanel(settingsOpen: () => boolean, closePreview: () => boolean) {
   const visible = signal(false);
   const height = signal(220);
   let terminal: TerminalRef | undefined;
   let trigger: ViewRef | undefined;
 
   function toggle() {
+    if (closePreview()) return;
     const open = !visible();
     visible.set(open);
     queueMicrotask(() => {

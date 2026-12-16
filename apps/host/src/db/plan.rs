@@ -20,7 +20,16 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(include_str!(
         "../../sql/migrations/startup-plan-answer-selections.sql"
     ))?;
-    tx.prepare("SELECT request_id,selection_json,configured FROM plan_answer_selections")?;
+    let has_explicit: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('plan_answer_selections') WHERE name='explicit')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_explicit {
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-plan-explicit-selection.sql"
+        ))?;
+    }
     Ok(())
 }
 

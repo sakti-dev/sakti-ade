@@ -18,6 +18,7 @@ fn snapshots_and_submission_match_the_client_contract() {
         request_id: ID.into(),
         text: "  Cedar\n".into(),
         project_ids: Vec::new(),
+        agent_selection: None,
     };
     let body = json!({"request_id": ID, "text": "  Cedar\n"});
     assert_eq!(to_value(&submit).unwrap(), body);
@@ -84,6 +85,7 @@ fn snapshots_and_submission_match_the_client_contract() {
                 project_scope: Vec::new(),
                 error_project_id: None,
                 exploration_id: None,
+                agent_selection: None,
             }],
         };
         let expected = json!({"turns": [{
@@ -113,6 +115,7 @@ fn http_errors_have_one_typed_code() {
         (TurnInProgress, "turn_in_progress"),
         (StoreUnavailable, "store_unavailable"),
         (UnknownProject, "unknown_project"),
+        (AgentSelectionUnavailable, "agent_selection_unavailable"),
     ] {
         let expected = json!({"code": wire});
         let error = PlanHttpError { code };
@@ -156,6 +159,7 @@ fn scoped_turns_carry_provenance_without_checkout_paths() {
         request_id: ID.into(),
         text: "Compare".into(),
         project_ids: vec![a.into(), b.into()],
+        agent_selection: None,
     };
     assert_eq!(
         to_value(request).unwrap(),

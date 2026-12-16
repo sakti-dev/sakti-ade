@@ -1,0 +1,82 @@
+import type { JSX } from "nsh";
+import { effect, Overlay, signal, View, windowSize, type ViewRef } from "nsh";
+import { Button } from "nsh/base";
+
+export function InWindowPopover(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  label: string;
+  triggerClass: string;
+  trigger: JSX.Element;
+  width: number;
+  align?: "start" | "end";
+  children: JSX.Element;
+}) {
+  let trigger: ViewRef | undefined;
+  const anchor = signal<{ x: number; y: number; width: number; height: number } | null>(null);
+  const width = () => Math.min(props.width, windowSize().width - 24);
+
+  async function reposition() {
+    const frame = await trigger?.measure();
+    if (frame && props.open) anchor.set({ ...frame.pagePosition, ...frame.bounds.size });
+  }
+
+  effect(() => {
+    if (!props.open) {
+      anchor.set(null);
+      return;
+    }
+    windowSize();
+    void reposition();
+  });
+
+  return (
+    <>
+      <Button
+        ref={(node) => {
+          trigger = node;
+        }}
+        onLayout={() => {
+          if (props.open) void reposition();
+        }}
+        accessibilityLabel={props.label}
+        accessibilityState={{ hasPopup: true }}
+        expanded={props.open}
+        onPress={() => props.onOpenChange(!props.open)}
+        class={props.triggerClass}
+      >
+        {props.trigger}
+      </Button>
+      <If when={props.open ? anchor() : null}>
+        {(frame) => (
+          <Overlay
+            style={{
+              width: width(),
+              left: Math.max(
+                12,
+                Math.min(
+                  windowSize().width - width() - 12,
+                  props.align === "start" ? frame().x : frame().x + frame().width - width(),
+                ),
+              ),
+              bottom: Math.max(12, windowSize().height - frame().y + 6),
+            }}
+            onCancel={() => {
+              props.onOpenChange(false);
+              queueMicrotask(() => trigger?.focus());
+            }}
+            onPressOutside={({ pagePosition: { x, y } }) => {
+              const { x: left, y: top, width, height } = frame();
+              if (x < left || x > left + width || y < top || y > top + height)
+                props.onOpenChange(false);
+            }}
+          >
+            <View class="overflow-hidden rounded-[10px] border border-input bg-popover">
+              {props.children}
+            </View>
+          </Overlay>
+        )}
+      </If>
+    </>
+  );
+}

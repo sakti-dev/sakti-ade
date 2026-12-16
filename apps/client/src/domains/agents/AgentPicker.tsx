@@ -28,7 +28,8 @@ export function AgentPicker(props: AgentPickerProps): JSX.Element {
 export function AgentsSettings(): JSX.Element {
   return (
     <Scroll class="flex-1">
-      <View class="p-4">
+      <View class="mx-auto w-full max-w-[1036px] gap-4 px-5 py-6">
+        <Text class="text-xl font-semibold text-foreground">Providers</Text>
         <AgentEditor settings={true} value={null} onChange={() => {}} />
       </View>
     </Scroll>
@@ -146,7 +147,6 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
       }
     } catch {
       if (!life.signal.aborted) {
-        data.set(null);
         notice.set("Could not load agent settings. Check the Host and reload.");
       }
     } finally {
@@ -277,199 +277,222 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
   }
   void load();
   return (
-    <View class="gap-2">
-      <Text class="text-sm font-semibold text-foreground">
-        {props.settings ? "Agent settings" : "Agent"}
-      </Text>
+    <View class={props.settings ? "gap-4" : "gap-2"}>
+      <If when={!props.settings}>
+        <Text class="text-sm font-semibold text-foreground">Agent</Text>
+      </If>
       <If when={data()}>
         {(d) => (
-          <View class="gap-2">
-            <Text class="text-sm text-foreground">
-              {props.settings
-                ? "Explicit default: " + describe(current(), d())
-                : current()
-                  ? "Selected: " + describe(current(), d())
-                  : d().preferences.default_selection
-                    ? "Using default: " + describe(d().preferences.default_selection, d())
-                    : "No agent override"}
-            </Text>
-            <If
-              when={
-                !props.settings &&
-                !current() &&
-                !d().preferences.default_selection &&
-                !editing() &&
-                available().length === 1
-              }
-            >
-              <Text class="text-sm text-muted-foreground">
-                {"Suggested: " + available()[0].name + " with runtime defaults"}
-              </Text>
-            </If>
-            <If when={choices().length > 0 && available().length === 0}>
-              <Text class="text-sm text-muted-foreground">
-                No supported runtime is available on this Host.
-              </Text>
-            </If>
-            <If when={choices().length === 0}>
-              <Text class="text-sm text-muted-foreground">This Host advertises no agents.</Text>
-            </If>
-            <If
-              when={editing()}
-              else={
-                <ActionButton
-                  label={props.settings ? "Edit default" : "Choose agent"}
-                  disabled={locked()}
-                  onPress={begin}
-                />
-              }
-            >
-              <ChoiceField
-                label="Runtime"
-                disabled={locked()}
-                value={picked()?.configuration.agent_id ?? ""}
-                items={[
-                  { value: "", title: props.settings ? "No explicit default" : "Use Host default" },
-                  ...choices().map((a) => ({
-                    value: a.agent_id,
-                    title: agentTitle(a, d().preferences),
-                    disabled: a.availability === "unsupported",
-                  })),
-                ]}
-                onChange={setAgent}
-              />
-              <If when={d().profiles.profiles.length > 0}>
-                <ChoiceField
-                  label="Saved profile"
-                  disabled={locked()}
-                  value={picked()?.profile_id ?? null}
-                  items={d().profiles.profiles.map((p) => ({
-                    value: p.profile_id,
-                    title: p.name + " · " + p.selection.agent_id,
-                  }))}
-                  onChange={(id) => {
-                    const p = d().profiles.profiles.find((p) => p.profile_id === id);
-                    if (p) {
-                      change({ configuration: p.selection, profile_id: id });
-                      advanced.set(false);
-                    }
-                  }}
-                />
+          <View class={props.settings ? "gap-5" : "gap-2"}>
+            <View class={props.settings ? "gap-2 rounded-[9px] bg-card p-4" : "gap-2"}>
+              <If when={props.settings}>
+                <Text class="text-base font-semibold text-foreground">Default agent</Text>
               </If>
-              <If when={picked()}>
-                <Text class="text-sm text-foreground">{"Draft: " + describe(picked(), d())}</Text>
-                <If when={agent()}>
-                  {(a) => (
-                    <View class="gap-2">
-                      <If
-                        when={a().models.length > 0 || a().options.length > 0}
-                        else={
-                          <Text class="text-sm text-muted-foreground">
-                            Runtime defaults only. No model or options advertised.
-                          </Text>
-                        }
-                      >
-                        <ActionButton
-                          label={advanced() ? "Hide advanced choices" : "Advanced choices"}
-                          disabled={locked()}
-                          onPress={() => advanced.set(!advanced())}
-                        />
-                        <If when={advanced()}>
-                          <If
-                            when={a().models.length > 0}
-                            else={
-                              <Text class="text-sm text-muted-foreground">
-                                Runtime default model only.
-                              </Text>
-                            }
-                          >
-                            <ChoiceField
-                              label="Model"
-                              value={picked()?.configuration.model ?? ""}
+              <Text class="text-sm text-foreground">
+                {props.settings
+                  ? "Explicit default: " + describe(current(), d())
+                  : current()
+                    ? "Selected: " + describe(current(), d())
+                    : d().preferences.default_selection
+                      ? "Using default: " + describe(d().preferences.default_selection, d())
+                      : "No agent override"}
+              </Text>
+              <If
+                when={
+                  !props.settings &&
+                  !current() &&
+                  !d().preferences.default_selection &&
+                  !editing() &&
+                  available().length === 1
+                }
+              >
+                <Text class="text-sm text-muted-foreground">
+                  {"Suggested: " + available()[0].name + " with runtime defaults"}
+                </Text>
+              </If>
+              <If when={choices().length > 0 && available().length === 0}>
+                <Text class="text-sm text-muted-foreground">
+                  No supported runtime is available on this Host.
+                </Text>
+              </If>
+              <If when={choices().length === 0}>
+                <Text class="text-sm text-muted-foreground">This Host advertises no agents.</Text>
+              </If>
+              <If
+                when={editing()}
+                else={
+                  <ActionButton
+                    label={props.settings ? "Edit default" : "Choose agent"}
+                    variant={props.settings ? "secondary" : undefined}
+                    disabled={locked()}
+                    onPress={begin}
+                  />
+                }
+              >
+                <ChoiceField
+                  label="Runtime"
+                  disabled={locked()}
+                  value={picked()?.configuration.agent_id ?? ""}
+                  items={[
+                    {
+                      value: "",
+                      title: props.settings ? "No explicit default" : "Use Host default",
+                    },
+                    ...choices().map((a) => ({
+                      value: a.agent_id,
+                      title: agentTitle(a, d().preferences),
+                      disabled: a.availability === "unsupported",
+                    })),
+                  ]}
+                  onChange={setAgent}
+                />
+                <If when={d().profiles.profiles.length > 0}>
+                  <ChoiceField
+                    label="Saved profile"
+                    disabled={locked()}
+                    value={picked()?.profile_id ?? null}
+                    items={d().profiles.profiles.map((p) => ({
+                      value: p.profile_id,
+                      title: p.name + " · " + p.selection.agent_id,
+                    }))}
+                    onChange={(id) => {
+                      const p = d().profiles.profiles.find((p) => p.profile_id === id);
+                      if (p) {
+                        change({ configuration: p.selection, profile_id: id });
+                        advanced.set(false);
+                      }
+                    }}
+                  />
+                </If>
+                <If when={picked()}>
+                  <Text class="text-sm text-foreground">{"Draft: " + describe(picked(), d())}</Text>
+                  <If when={agent()}>
+                    {(a) => (
+                      <View class="gap-2">
+                        <If
+                          when={a().models.length > 0 || a().options.length > 0}
+                          else={
+                            <Text class="text-sm text-muted-foreground">
+                              Runtime defaults only. No model or options advertised.
+                            </Text>
+                          }
+                        >
+                          <If when={!props.settings}>
+                            <ActionButton
+                              label={advanced() ? "Hide advanced choices" : "Advanced choices"}
                               disabled={locked()}
-                              items={[
-                                { value: "", title: "Runtime default model" },
-                                ...a().models.map((m) => ({ value: m.model_id, title: m.name })),
-                              ]}
-                              onChange={setModel}
+                              onPress={() => advanced.set(!advanced())}
                             />
                           </If>
-                          <Each of={a().options} key={(o) => o.option_id}>
-                            {(o) => (
+                          <If when={props.settings || advanced()}>
+                            <If
+                              when={a().models.length > 0}
+                              else={
+                                <Text class="text-sm text-muted-foreground">
+                                  Runtime default model only.
+                                </Text>
+                              }
+                            >
                               <ChoiceField
-                                label={o().name}
+                                label="Model"
+                                value={picked()?.configuration.model ?? ""}
                                 disabled={locked()}
-                                value={optionIndex(
-                                  o().values,
-                                  picked()?.configuration.options,
-                                  o().option_id,
-                                )}
                                 items={[
-                                  { value: "", title: "Runtime default" },
-                                  ...o().values.map((v, i) => ({
-                                    value: String(i),
-                                    title: v || "(empty value)",
-                                  })),
+                                  { value: "", title: "Runtime default model" },
+                                  ...a().models.map((m) => ({ value: m.model_id, title: m.name })),
                                 ]}
-                                onChange={(index) => setOption(o().option_id, index)}
+                                onChange={setModel}
                               />
-                            )}
-                          </Each>
+                            </If>
+                            <Each of={a().options} key={(o) => o.option_id}>
+                              {(o) => (
+                                <ChoiceField
+                                  label={o().name}
+                                  disabled={locked()}
+                                  value={optionIndex(
+                                    o().values,
+                                    picked()?.configuration.options,
+                                    o().option_id,
+                                  )}
+                                  items={[
+                                    { value: "", title: "Runtime default" },
+                                    ...o().values.map((v, i) => ({
+                                      value: String(i),
+                                      title: v || "(empty value)",
+                                    })),
+                                  ]}
+                                  onChange={(index) => setOption(o().option_id, index)}
+                                />
+                              )}
+                            </Each>
+                          </If>
                         </If>
-                      </If>
-                    </View>
-                  )}
-                </If>
-                <If when={problem(!props.settings)}>
-                  {(code) => (
-                    <Text class="text-sm text-destructive">{new AgentError(code()).message}</Text>
-                  )}
-                </If>
-                <If when={!problem(false)}>
-                  <If
-                    when={savingProfile()}
-                    else={
-                      <ActionButton
-                        label="Save as profile"
+                      </View>
+                    )}
+                  </If>
+                  <If when={problem(!props.settings)}>
+                    {(code) => (
+                      <Text class="text-sm text-destructive">{new AgentError(code()).message}</Text>
+                    )}
+                  </If>
+                  <If when={!problem(false)}>
+                    <If
+                      when={savingProfile()}
+                      else={
+                        <ActionButton
+                          label="Save as profile"
+                          disabled={locked()}
+                          onPress={() => savingProfile.set(true)}
+                        />
+                      }
+                    >
+                      <ProfileNameField
+                        value={name()}
+                        onChange={(v) => name.set(v)}
+                        onSubmit={saveProfile}
                         disabled={locked()}
-                        onPress={() => savingProfile.set(true)}
                       />
-                    }
-                  >
-                    <ProfileNameField
-                      value={name()}
-                      onChange={(v) => name.set(v)}
-                      onSubmit={saveProfile}
-                      disabled={locked()}
-                    />
-                    <If when={!!name() && !profileName(name())}>
-                      <Text class="text-sm text-destructive">
-                        Use a nonblank name of up to 128 bytes without control characters.
-                      </Text>
+                      <If when={!!name() && !profileName(name())}>
+                        <Text class="text-sm text-destructive">
+                          Use a nonblank name of up to 128 bytes without control characters.
+                        </Text>
+                      </If>
+                      <ActionButton
+                        label="Save profile"
+                        disabled={locked() || !profileName(name())}
+                        onPress={saveProfile}
+                      />
                     </If>
-                    <ActionButton
-                      label="Save profile"
-                      disabled={locked() || !profileName(name())}
-                      onPress={saveProfile}
-                    />
                   </If>
                 </If>
+                <View class="flex-row flex-wrap gap-2">
+                  <ActionButton
+                    label={props.settings ? "Save default" : "Use selection"}
+                    disabled={locked() || !dirty() || !!problem(!props.settings)}
+                    onPress={apply}
+                  />
+                  <ActionButton
+                    label="Cancel"
+                    disabled={locked()}
+                    onPress={() => editing.set(false)}
+                  />
+                </View>
               </If>
-              <View class="flex-row flex-wrap gap-2">
+            </View>
+            <If when={props.settings}>
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class="text-base font-semibold text-foreground">Runtimes</Text>
                 <ActionButton
-                  label={props.settings ? "Save default" : "Use selection"}
-                  disabled={locked() || !dirty() || !!problem(!props.settings)}
-                  onPress={apply}
-                />
-                <ActionButton
-                  label="Cancel"
-                  disabled={locked()}
-                  onPress={() => editing.set(false)}
+                  label="Refresh catalog"
+                  variant="secondary"
+                  disabled={locked() || editing()}
+                  onPress={() => void load()}
                 />
               </View>
             </If>
             <If when={choices().length > 0}>
               <RuntimeManager
+                embedded={props.settings}
                 agents={choices()}
                 disabled={locked()}
                 onProbe={applyProbe}

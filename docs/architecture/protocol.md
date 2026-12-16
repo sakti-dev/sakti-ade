@@ -38,16 +38,19 @@ Plan is local to one Host data directory. Opening or reading it never requires a
 | --- | --- |
 | `GET /v1/plan` | `200` with `{"turns":[]}` for fresh storage, otherwise turns in durable submission order |
 | `POST /v1/plan/turns` with `{"request_id":"<uuid-v4>","text":"<message>"}` | `202` with the durably accepted running turn |
-| Repeat the same ID, exact text, and canonical scope | `200` with that turn's current state; no additional execution |
-| Repeat an ID with different text or scope | `409`, `request_id_conflict` |
+| Repeat the same ID, exact text, canonical scope, and agent selection | `200` with that turn's current state and no additional execution |
+| Repeat an ID with different text, scope, or agent selection | `409`, `request_id_conflict` |
 | Submit a new ID while a turn runs | `409`, `turn_in_progress`; duplicate IDs are checked first |
 | Non-JSON or malformed body, invalid ID, or blank text | `400`, `invalid_request` |
 | Invalid Project UUIDs or more than eight distinct Project IDs | `400`, `invalid_request` |
 | New submission selecting an unknown Project ID | `422`, `unknown_project` |
+| New submission selecting an unavailable runtime, model, profile, or option | `422`, `agent_selection_unavailable` |
 | Text over 8 KiB UTF-8 or body over 64 KiB | `413`, `request_too_large` |
 | Storage cannot complete the request | `503`, `store_unavailable` |
 
-An optional `project_ids` array on POST supplies the scope; omitted and empty are equivalent. UUID spelling is normalized and the set deduplicated and sorted. Submission identity is (request ID, exact text, canonical selection). Check an existing request before accepting another or reporting overlap. Retrying a turn never resolves its commits again.
+An optional `project_ids` array on POST supplies the scope. Omitted and empty are equivalent. UUID spelling is normalized and the set deduplicated and sorted. Retrying a turn uses the saved commits.
+
+An optional `agent_selection` on POST supplies a complete `AgentSelection` with runtime, model, options, and optional profile provenance. When omitted, the Host resolves the Plan preference, then the general agent preference if its runtime supports Plan, then the operator default. The Host freezes the effective configuration with the turn and echoes an explicit selection on the accepted turn and subsequent reads. Replaying a submission returns that snapshot even if the catalog or defaults have since changed.
 
 HTTP errors have one field: `{"code":"<error>"}`. UUIDs are case-insensitive and returned in lowercase. Each turn contains `request_id`, `status`, `user_text`, `assistant_text`, `error_code`, and `project_scope`. Accepted user text is stored verbatim. `status` is `running`, `completed`, `failed`, or `interrupted`. `assistant_text` starts empty and retains committed partial text. `error_code` is always serialized: null for running and completed; `host_interrupted` for interrupted; or one of `harness_unavailable`, `harness_auth_required`, `harness_failed`, `harness_timeout`, `reply_too_large`, or `project_unavailable` for failed.
 

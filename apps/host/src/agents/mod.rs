@@ -26,6 +26,21 @@ fn read_only_policy(agent: &str) -> bool {
     )) && matches!(agent, "mistral-vibe" | "pi" | "codex")
 }
 
+pub(crate) fn read_only_selection_available(
+    db: &Connection,
+    catalog: &AgentCatalog,
+    selection: &AgentSelection,
+) -> rusqlite::Result<bool> {
+    if !read_only_policy(&selection.configuration.agent_id) {
+        return Ok(false);
+    }
+    match validation::selection(db, catalog, selection, true) {
+        Ok(()) => Ok(true),
+        Err(Fault::Store) => Err(rusqlite::Error::InvalidQuery),
+        Err(_) => Ok(false),
+    }
+}
+
 pub(crate) fn role_selection(
     db: &Connection,
     role: &str,
@@ -52,6 +67,33 @@ pub(crate) fn role_selection(
         .map(serde_json::from_str)
         .transpose()
         .map_err(|_| Error::InvalidQuery)
+}
+
+pub(crate) fn plan_preference(db: &Connection) -> rusqlite::Result<Option<AgentSelection>> {
+    if let Some(selection) = role_selection(db, "plan")? {
+        return Ok(Some(selection));
+    }
+    // The standalone Plan service can start before agent preferences exist.
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                       WHERE type='table' AND name='agents_preferences')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !installed {
+        return Ok(None);
+    }
+    let saved: Option<String> = db.query_row(
+        "SELECT default_selection FROM agents_preferences WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let choice: Option<AgentSelection> = saved
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(choice.filter(|selection| read_only_policy(&selection.configuration.agent_id)))
 }
 
 use discovery::Discovery;

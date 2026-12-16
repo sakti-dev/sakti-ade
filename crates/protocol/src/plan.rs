@@ -1,3 +1,4 @@
+use crate::AgentSelection;
 use serde::{Deserialize, Serialize};
 
 pub const PLAN_PATH: &str = "/v1/plan";
@@ -30,6 +31,9 @@ pub struct PlanTurn {
     /// Older Host responses may omit this field.
     #[serde(default)]
     pub exploration_id: Option<String>,
+    /// Explicit selection supplied by the submitter, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_selection: Option<AgentSelection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +42,8 @@ pub struct SubmitPlanTurn {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_selection: Option<AgentSelection>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +76,7 @@ pub enum PlanHttpErrorCode {
     TurnInProgress,
     StoreUnavailable,
     UnknownProject,
+    AgentSelectionUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

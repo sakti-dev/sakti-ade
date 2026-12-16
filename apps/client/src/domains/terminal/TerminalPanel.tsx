@@ -13,18 +13,18 @@ function terminalIcon(selected: boolean) {
 
 type Panel = ReturnType<typeof useTerminalPanel>;
 
-export function TerminalToggle(props: { panel: Panel }) {
+export function TerminalToggle(props: { panel: Panel; open: boolean }) {
   const panel = props.panel;
-  const label = () => (panel.visible() ? "Hide terminal" : "Show terminal");
+  const label = () => (props.open ? "Hide terminal" : "Show terminal");
   return (
     <Button
       ref={panel.setTrigger}
       accessibilityLabel={label()}
-      expanded={panel.visible()}
+      expanded={props.open}
       onPress={panel.toggle}
       class="size-8 shrink-0 items-center justify-center rounded-md hover:bg-muted aria-expanded:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
     >
-      <Image src={terminalIcon(panel.visible())} fadeDuration={0} class="size-5" />
+      <Image src={terminalIcon(props.open)} fadeDuration={0} class="size-5" />
       <Tooltip placement="bottom">
         <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">
           {label() + " · " + keymap.label(terminalShortcut)}

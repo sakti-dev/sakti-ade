@@ -8,6 +8,73 @@ use support::{Case, EXPLORATION, Host, MISSION, exact_selection, fixture, git, i
 
 const PROBE: &str = "/v1/agents/mistral-vibe/probe";
 
+#[tokio::test]
+async fn plan_dispatches_and_replays_the_explicit_agent_selection() {
+    let case = Case::new();
+    let host = case.start().await;
+    assert_eq!(
+        host.request(Method::POST, PROBE, String::new(), 200).await["status"],
+        "ready"
+    );
+    let path = "/v1/plan/turns";
+    let mut request = json!({
+        "request_id": id(),
+        "text": "Remember the current selection",
+        "agent_selection": exact_selection()
+    });
+    request["agent_selection"]["configuration"]["model"] = json!("missing-model");
+    assert_eq!(
+        host.post(path, &request, 422).await["code"],
+        "agent_selection_unavailable"
+    );
+    assert!(case.prompts().is_empty());
+    request["agent_selection"] = exact_selection();
+    let accepted = host.post(path, &request, 202).await;
+    assert_eq!(accepted["agent_selection"], exact_selection());
+    let snapshot = host
+        .poll("/v1/plan", |plan| plan["turns"][0]["status"] == "completed")
+        .await;
+    assert_eq!(snapshot["turns"][0]["agent_selection"], exact_selection());
+    let calls = case.prompts();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["settings"],
+        json!({"model":"large","reasoning_effort":"high"})
+    );
+    host.stop().await;
+
+    let host = case.start().await;
+    assert_eq!(host.post(path, &request, 200).await, snapshot["turns"][0]);
+    request.as_object_mut().unwrap().remove("agent_selection");
+    assert_eq!(
+        host.post(path, &request, 409).await["code"],
+        "request_id_conflict"
+    );
+    assert_eq!(case.prompts().len(), 1);
+    let preferences = host
+        .request(
+            Method::PUT,
+            "/v1/agent-preferences",
+            json!({
+                "request_id": id(),
+                "expected_revision": 0,
+                "default_selection": exact_selection(),
+                "pinned_agent_ids": [],
+            })
+            .to_string(),
+            200,
+        )
+        .await;
+    assert_eq!(preferences["default_selection"], exact_selection());
+    let turn = host.plan("Use the default agent from Settings").await;
+    assert_eq!(turn["status"], "completed");
+    assert!(turn.get("agent_selection").is_none());
+    let calls = case.prompts();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["settings"], calls[0]["settings"]);
+    host.stop().await;
+}
+
 fn vibe(catalog: &Value) -> &Value {
     catalog["agents"]
         .as_array()

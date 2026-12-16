@@ -9,10 +9,11 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use super::native::{Checkpoint, NativePlan};
-use crate::{db, projects::Registration};
+use crate::{agents, catalog_view, db, projects::Registration};
 
 const COLUMNS: &str = "request_id, status, user_text, assistant_text, error_code, error_project_id,
-    (SELECT exploration_id FROM explorations WHERE request_id=plan_turns.request_id)";
+    (SELECT exploration_id FROM explorations WHERE request_id=plan_turns.request_id),
+    (SELECT selection_json FROM plan_answer_selections WHERE request_id=plan_turns.request_id AND explicit=1)";
 const CONTEXT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -32,6 +33,7 @@ pub(super) enum Acceptance {
     IdConflict,
     InvalidScope,
     UnknownProject,
+    AgentSelectionUnavailable,
     Busy,
 }
 
@@ -140,6 +142,11 @@ impl Store {
     }
 
     pub(super) async fn accept(&self, submission: SubmitPlanTurn) -> rusqlite::Result<Acceptance> {
+        let root = self
+            .0
+            .parent()
+            .ok_or(rusqlite::Error::InvalidPath(self.0.clone()))?
+            .to_owned();
         let scope = canonical_scope(&submission.project_ids);
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -157,11 +164,16 @@ impl Store {
                         .map(|p| &p.project_id)
                         .eq(ids.iter())
                 });
-                return Ok(if turn.user_text == submission.text && matches {
-                    Acceptance::Replay(turn)
-                } else {
-                    Acceptance::IdConflict
-                });
+                return Ok(
+                    if turn.user_text == submission.text
+                        && matches
+                        && turn.agent_selection == submission.agent_selection
+                    {
+                        Acceptance::Replay(turn)
+                    } else {
+                        Acceptance::IdConflict
+                    },
+                );
             }
             let Some(ids) = scope else {
                 return Ok(Acceptance::InvalidScope);
@@ -192,19 +204,31 @@ impl Store {
             if running {
                 return Ok(Acceptance::Busy);
             }
+            let explicit = submission.agent_selection.is_some();
+            let (answer, configured) = if let Some(selection) = &submission.agent_selection {
+                if !agents::read_only_selection_available(
+                    &tx,
+                    &catalog_view::catalog(&root),
+                    selection,
+                )? {
+                    return Ok(Acceptance::AgentSelectionUnavailable);
+                }
+                (selection.clone(), true)
+            } else {
+                selected_answer(&tx, project_scope.is_empty())?
+            };
             tx.execute(
                 "INSERT INTO plan_turns(request_id,status,user_text) VALUES (?1,'running',?2)",
                 params![submission.request_id, submission.text],
             )?;
             // Resolve under the same IMMEDIATE transaction as the idempotency
             // check. Replays, restarts and later preference edits cannot reselect.
-            let (answer, configured) = selected_answer(&tx, project_scope.is_empty())?;
             let encoded =
                 serde_json::to_string(&answer).map_err(|_| rusqlite::Error::InvalidQuery)?;
             tx.execute(
-                "INSERT INTO plan_answer_selections(request_id,selection_json,configured)
-                 VALUES(?,?,?)",
-                params![submission.request_id, encoded, configured],
+                "INSERT INTO plan_answer_selections(request_id,selection_json,configured,explicit)
+                 VALUES(?,?,?,?)",
+                params![submission.request_id, encoded, configured, explicit],
             )?;
             let exploration_id = if project_scope.is_empty() {
                 None
@@ -234,6 +258,7 @@ impl Store {
                 project_scope,
                 error_project_id: None,
                 exploration_id,
+                agent_selection: submission.agent_selection,
             }))
         })
         .await
@@ -507,23 +532,8 @@ fn last_checkpoint(
 }
 
 fn selected_answer(db: &Connection, unscoped: bool) -> rusqlite::Result<(AgentSelection, bool)> {
-    // A Plan-only Host can run before the Services tables are installed.
-    let installed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-                       WHERE type='table' AND name='agent_role_preferences')",
-        [],
-        |row| row.get(0),
-    )?;
-    if installed
-        && let Some(raw) = db
-            .query_row(
-                "SELECT selection_json FROM agent_role_preferences WHERE role='plan'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-    {
-        return Ok((decode_json(&raw)?, true));
+    if let Some(selection) = agents::plan_preference(db)? {
+        return Ok((selection, true));
     }
     // Keep the old env-var behavior even if the Host was restarted with
     // different environment defaults. Clearing an explicit override, however,
@@ -622,6 +632,11 @@ fn decode_turn(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<PlanTurn> {
         error_project_id: row.get(5)?,
         project_scope,
         exploration_id,
+        agent_selection: row
+            .get::<_, Option<String>>(7)?
+            .as_deref()
+            .map(decode_json)
+            .transpose()?,
     })
 }
 
@@ -679,6 +694,7 @@ mod tests {
             request_id: Uuid::new_v4().to_string(),
             text: "remember".into(),
             project_ids: vec![],
+            agent_selection: None,
         };
         let first = submit();
         assert!(matches!(
@@ -758,6 +774,7 @@ mod tests {
             request_id: Uuid::new_v4().to_string(),
             text: "compare".into(),
             project_ids: vec![member.clone()],
+            agent_selection: None,
         };
         let Acceptance::New(turn) = store.accept(request.clone()).await? else {
             panic!("first submission must be accepted")

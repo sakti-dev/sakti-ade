@@ -1,6 +1,8 @@
 import { cleanup, signal } from "nsh";
+import type { AgentSelection } from "~/contracts/agent-selection";
 import {
   loadPlan,
+  sameAgentSelection,
   sameIds,
   sameTurn,
   submitTurn,
@@ -19,7 +21,10 @@ export type CaptainScope = {
   refresh: () => Promise<void>;
 };
 
-export function useCaptainConversation(scope: CaptainScope) {
+export function useCaptainConversation(
+  scope: CaptainScope,
+  selectedAgent: () => AgentSelection | null,
+) {
   const turns = signal<PlanTurn[]>([]);
   const draft = signal("");
   const link = signal<ConversationLink>("loading");
@@ -47,7 +52,11 @@ export function useCaptainConversation(scope: CaptainScope) {
 
   function acknowledge(input: Submission) {
     uncertain = undefined;
-    if (draft() === input.text && sameIds(scope.selectedIds(), input.project_ids ?? []))
+    if (
+      draft() === input.text &&
+      sameIds(scope.selectedIds(), input.project_ids ?? []) &&
+      sameAgentSelection(input.agent_selection, selectedAgent() ?? undefined)
+    )
       draft.set("");
     notice.set("");
   }
@@ -89,8 +98,13 @@ export function useCaptainConversation(scope: CaptainScope) {
     if (disposed || active || !canSend()) return;
     const text = draft();
     const ids = scope.selectedIds();
+    const selection = selectedAgent() ?? undefined;
     const retry =
-      uncertain?.text === text && sameIds(uncertain.project_ids ?? [], ids) ? uncertain : undefined;
+      uncertain?.text === text &&
+      sameIds(uncertain.project_ids ?? [], ids) &&
+      sameAgentSelection(uncertain.agent_selection, selection)
+        ? uncertain
+        : undefined;
     const controller = new AbortController();
     active = controller;
     sending.set(true);
@@ -106,12 +120,18 @@ export function useCaptainConversation(scope: CaptainScope) {
           return;
         }
         // An edit during reconciliation is a different submission.
-        if (draft() !== text || !sameIds(ids, scope.selectedIds())) return;
+        if (
+          draft() !== text ||
+          !sameIds(ids, scope.selectedIds()) ||
+          !sameAgentSelection(selection, selectedAgent() ?? undefined)
+        )
+          return;
       }
       const input = retry ?? {
         request_id: crypto.randomUUID(),
         text,
         ...(ids.length ? { project_ids: ids } : {}),
+        ...(selection ? { agent_selection: selection } : {}),
       };
       uncertain = input;
       const result = await submitTurn(input, controller.signal);
@@ -152,6 +172,12 @@ export function useCaptainConversation(scope: CaptainScope) {
               "A selected Project is no longer registered. Update your selection before sending.",
             );
             void scope.refresh();
+            break;
+          case "agent_selection_unavailable":
+            uncertain = undefined;
+            notice.set(
+              "This model or its options are unavailable for Captain. Choose another model or use the Host default.",
+            );
             break;
           case "store_unavailable":
             notice.set("Plan storage is temporarily unavailable. Your draft is saved here.");

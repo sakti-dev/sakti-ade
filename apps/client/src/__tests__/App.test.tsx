@@ -102,12 +102,12 @@ test("opens empty Plan and renders incremental reply after keyboard send", async
   expect(app.shows("Choose Projects")).toBe(false);
   expect(app.shows("id:captain-header >> label:Projects")).toBe(false);
   expect(app.shows("id:workspace-header >> label:Projects")).toBe(true);
-  expect(app.enabled("Send")).toBe(false);
+  expect(app.enabled("id:composer-send")).toBe(false);
   await app.type(input, "Remember Cedar");
-  expect(app.enabled("Send")).toBe(true);
+  expect(app.enabled("id:composer-send")).toBe(true);
   await app.submit(input);
   await app.waitFor("Waiting for Plan…");
-  expect(app.enabled("Send")).toBe(false);
+  expect(app.enabled("id:composer-send")).toBe(false);
   await app.wait(510);
   await app.waitFor("Stored");
   await app.wait(510);
@@ -145,34 +145,64 @@ test("a fresh launch reads an existing turn and never submits it again", async (
   expect(reopened.requests().every(({ method }) => method === "GET")).toBe(true);
 });
 
-test("refreshes and reuses exactly the same ID when retrying an unconfirmed send", async () => {
+test("refreshes and reuses the same ID and model when retrying an unconfirmed send", async () => {
   const attempts: { request_id: string; text: string }[] = [];
-  let accepted: ReturnType<typeof runningTurn> | undefined;
+  const agentSelection = {
+    profile_id: null,
+    configuration: { agent_id: "pi", model: "example/model", options: { thought_level: "high" } },
+  };
+  let accepted:
+    | (ReturnType<typeof runningTurn> & { agent_selection: typeof agentSelection })
+    | undefined;
   const app = await open("../App.tsx", {
     clock: {},
+    width: 1120,
+    height: 760,
     network: {
       [projectsUrl]: emptyRegistry,
       [healthUrl]: healthy,
+      ["http://127.0.0.1:47735/v1/agents"]: {
+        body: {
+          agents: [
+            {
+              agent_id: "pi",
+              name: "Pi",
+              availability: "available",
+              models: [{ model_id: "example/model", name: "Example" }],
+              options: [{ option_id: "thought_level", name: "Thinking", values: ["high"] }],
+            },
+          ],
+        },
+      },
       [planUrl]: () => (accepted ? { body: { turns: [accepted] } } : empty),
       [`POST ${turnsUrl}`]: (request) => {
         const sent = JSON.parse(request.body!);
         attempts.push(sent);
         if (attempts.length === 1) return { error: "Response lost" };
-        accepted = runningTurn(sent.request_id, sent.text);
+        accepted = { ...runningTurn(sent.request_id, sent.text), agent_selection: agentSelection };
         return { status: 202, body: accepted };
       },
     },
   });
   await app.waitFor("Start a conversation with Captain.");
+  await app.press("label:Model and runtime: Host default");
+  await app.press("role:option[Example]");
+  await app.press("role:radio[High]");
+  await app.keyboard.press("escape");
   await app.type(input, "Remember Cedar");
-  await app.press("Send");
+  await app.press("id:composer-send");
   await app.waitFor("Couldn’t confirm delivery. Check the transcript before sending again.");
   await app.wait(510);
   await app.waitFor("Local Host");
-  expect(app.enabled("Send")).toBe(true);
-  await app.press("Send");
+  expect(app.enabled("id:composer-send")).toBe(true);
+  await app.press("id:composer-send");
   await app.waitFor("Waiting for Plan…");
   expect(attempts.length).toBe(2);
+  expect(attempts[0]).toEqual({
+    request_id: attempts[0].request_id,
+    text: "Remember Cedar",
+    agent_selection: agentSelection,
+  });
   expect(attempts[1]).toEqual(attempts[0]);
   const flows = app.requests().filter(({ url }) => url !== healthUrl && url !== boardUrl);
   expect(flows.slice(-2).map(({ method }) => method)).toEqual(["GET", "POST"]);
@@ -195,7 +225,7 @@ test("recognizes an accepted turn after a lost response without posting again", 
   });
   await app.waitFor("Start a conversation with Captain.");
   await app.type(input, "Remember Cedar");
-  await app.press("Send");
+  await app.press("id:composer-send");
   await app.waitFor("Reconnecting to Host…");
   await app.wait(510);
   await app.waitFor("Waiting for Plan…");
@@ -219,7 +249,7 @@ test("keeps partial text during a polling failure and recovers", async () => {
   await app.wait(510);
   await app.waitFor("Reconnecting to Host…");
   expect(app.texts()).toContain("Stored");
-  expect(app.enabled("Send")).toBe(false);
+  expect(app.enabled("id:composer-send")).toBe(false);
   offline = false;
   turn = { ...turn, status: "completed", assistant_text: "Stored Cedar." };
   await app.wait(510);
@@ -237,7 +267,7 @@ test("does not use a malformed Plan snapshot", async () => {
     },
   });
   await app.waitFor("Reconnecting to Host…");
-  expect(app.enabled("Send")).toBe(false);
+  expect(app.enabled("id:composer-send")).toBe(false);
 });
 
 const api = {
@@ -373,7 +403,7 @@ test("explicit scope is sorted on send and provenance stays in the global transc
   await app.press("Hide Projects");
   await app.keyboard.press("escape");
   await app.type(input, "What connects them?");
-  await app.press("Send");
+  await app.press("id:composer-send");
   await app.waitFor("Waiting for Plan…");
   expect(sent?.project_ids).toEqual([api.project_id, desktop.project_id]);
   await app.wait(510);
@@ -414,7 +444,7 @@ test("changing only the scope after an ambiguous send creates a new request ID",
   await app.press("label:Include API, /src/api");
   await app.keyboard.press("escape");
   await app.type(input, "Same question");
-  await app.press("Send");
+  await app.press("id:composer-send");
   await app.waitFor("Reconnecting to Host…");
   await app.wait(510);
   await app.waitFor("Local Host");
@@ -423,7 +453,7 @@ test("changing only the scope after an ambiguous send creates a new request ID",
   await app.press("label:Include API, /src/api");
   await app.waitFor("No Projects selected");
   await app.keyboard.press("escape");
-  await app.press("Send");
+  await app.press("id:composer-send");
   await app.waitFor("Waiting for Plan…");
   expect(attempts.length).toBe(2);
   expect(attempts[0].project_ids).toEqual([api.project_id]);
@@ -488,7 +518,7 @@ test("only linked turns expose View exploration; detail errors and Back preserve
   await app.waitFor("View exploration");
   expect(app.texts()).toContain("Projects (1)");
   expect(app.value(input)).toBe("Keep this draft");
-  expect(app.enabled("Send")).toBe(true);
+  expect(app.enabled("id:composer-send")).toBe(true);
   expect(app.requests().filter((r) => r.method === "POST").length).toBe(0);
 });
 

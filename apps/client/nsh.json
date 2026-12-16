@@ -137,6 +137,39 @@
             "http"
           ],
           "methods": [
+            "GET",
+            "POST"
+          ],
+          "paths": [
+            "/v1/agents/antigravity/installation",
+            "/v1/agents/codex/installation",
+            "/v1/agents/mistral-vibe/installation",
+            "/v1/agents/pi/installation"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
+            "POST"
+          ],
+          "paths": [
+            "/v1/agents/antigravity/probe",
+            "/v1/agents/codex/probe",
+            "/v1/agents/mistral-vibe/probe",
+            "/v1/agents/pi/probe"
+          ]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": [
+            "http"
+          ],
+          "methods": [
             "GET"
           ],
           "pathPrefixes": [
@@ -204,6 +237,9 @@
     }
   },
   "dependencies": {
+    "sakti-composer": {
+      "path": "ext/sakti-composer"
+    },
     "sakti-local-terminal": {
       "path": "ext/sakti-local-terminal"
     },

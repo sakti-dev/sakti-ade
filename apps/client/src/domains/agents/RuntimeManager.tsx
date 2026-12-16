@@ -1,4 +1,5 @@
-import { cleanup, signal, Text, View, type JSX } from "nsh";
+import { cleanup, signal, Text, View, windowSize, type JSX } from "nsh";
+import { Button } from "nsh/base";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { ChoiceField } from "./controls";
 import type { AgentDescriptor } from "./api";
@@ -47,13 +48,15 @@ function probeText(p: AgentProbe) {
 export function RuntimeManager(props: {
   agents: AgentDescriptor[];
   initialAgent: string | null;
+  embedded?: boolean;
   disabled: boolean;
   onProbe: (result: AgentProbe) => void;
 }): JSX.Element {
-  const expanded = signal(false),
+  const expanded = signal(!!props.embedded),
     target = signal<string | null>(null);
   const state = signal<AgentInstallation | null>(null),
     probe = signal<AgentProbe | null>(null);
+  const modelsOpen = signal(false);
   const notice = signal(""),
     working = signal<"read" | "install" | "probe" | null>(null);
   const ambiguous = signal(false),
@@ -70,11 +73,14 @@ export function RuntimeManager(props: {
   }
   cleanup(stop);
   const locked = () => props.disabled || working() !== null;
-  const name = () => props.agents.find((a) => a.agent_id === target())?.name ?? "";
+  const descriptor = () => props.agents.find((a) => a.agent_id === target());
+  const name = () => descriptor()?.name ?? "";
+  const sideBySide = () => windowSize().width >= 960;
   function select(id: string | null) {
     stop();
     life = new AbortController();
     target.set(id);
+    modelsOpen.set(false);
     state.set(null);
     probe.set(null);
     notice.set("");
@@ -210,98 +216,180 @@ export function RuntimeManager(props: {
       if (!scope.aborted) working.set(null);
     }
   }
+  if (props.embedded) {
+    const agents = props.agents;
+    const initial =
+      agents.find((agent) => agent.agent_id === props.initialAgent) ??
+      agents.find((agent) => agent.availability === "available") ??
+      agents[0];
+    select(initial?.agent_id ?? null);
+  }
   return (
     <View class="gap-2">
-      <ActionButton
-        label={expanded() ? "Close runtime setup" : "Runtime setup"}
-        disabled={locked()}
-        onPress={show}
-      />
+      <If when={!props.embedded}>
+        <ActionButton
+          label={expanded() ? "Close runtime setup" : "Runtime setup"}
+          disabled={locked()}
+          onPress={show}
+        />
+      </If>
       <If when={expanded()}>
-        <View class="gap-2 rounded-(--radius) border border-border p-3">
-          <ChoiceField
-            label="Runtime to manage"
-            value={target()}
-            disabled={locked()}
-            items={props.agents.map((a) => ({ value: a.agent_id, title: a.name }))}
-            onChange={(id) => {
-              if (!locked() && id !== target() && props.agents.some((a) => a.agent_id === id))
-                select(id);
-            }}
-          />
+        <View
+          class={
+            props.embedded
+              ? "overflow-hidden rounded-[9px] border border-workspace-outline bg-card " +
+                (sideBySide() ? "flex-row" : "")
+              : "gap-2 rounded-(--radius) border border-border p-3"
+          }
+        >
           <If
-            when={target()}
+            when={props.embedded}
             else={
-              <Text class="text-sm text-muted-foreground">
-                Choose a runtime to check its installation. This does not change your agent
-                selection.
-              </Text>
+              <ChoiceField
+                label="Runtime to manage"
+                value={target()}
+                disabled={locked()}
+                items={props.agents.map((a) => ({ value: a.agent_id, title: a.name }))}
+                onChange={(id) => {
+                  if (!locked() && id !== target() && props.agents.some((a) => a.agent_id === id))
+                    select(id);
+                }}
+              />
             }
           >
-            <If when={state()}>
-              {(i) => (
-                <View class="gap-1">
-                  <Text class="text-sm text-foreground">
-                    {"Registry version: " + i().requested_version}
-                  </Text>
-                  <Text class="text-sm text-foreground">{stateText(i())}</Text>
-                  <Text class="text-sm text-muted-foreground">
-                    {"Active managed version: " + (i().active_version ?? "none")}
-                  </Text>
-                </View>
-              )}
-            </If>
-            <If when={working() !== null}>
-              <Text class="text-sm text-muted-foreground">
-                {working() === "probe"
-                  ? "Checking compatibility and sign-in…"
-                  : working() === "install"
-                    ? "Requesting installation…"
-                    : "Reading installation status…"}
-              </Text>
-            </If>
-            <If when={!!notice()}>
-              <Text class="text-sm text-destructive">{notice()}</Text>
-            </If>
-            <If when={probe()}>
-              {(p) => (
-                <View class="gap-1">
-                  <Text class="text-sm text-foreground">{probeText(p())}</Text>
-                  <If when={p().protocol_version !== null}>
-                    <Text class="text-sm text-muted-foreground">
-                      {"ACP version: " + p().protocol_version}
+            <View
+              class={
+                "shrink-0 bg-muted " +
+                (sideBySide() ? "w-[220px] border-r border-border" : "border-b border-border")
+              }
+            >
+              <Each of={props.agents} key={(agent) => agent.agent_id}>
+                {(agent) => (
+                  <Button
+                    accessibilityLabel={"Manage " + agent().name}
+                    selected={target() === agent().agent_id}
+                    disabled={props.disabled || working() === "install"}
+                    class={
+                      "min-h-[56px] gap-0.5 border-b border-border px-3 py-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-safe:transition-colors motion-safe:duration-[120ms] " +
+                      (target() === agent().agent_id ? "bg-accent" : "hover:bg-accent")
+                    }
+                    onPress={() => {
+                      if (target() !== agent().agent_id) select(agent().agent_id);
+                    }}
+                  >
+                    <Text class="text-sm font-medium text-foreground">{agent().name}</Text>
+                    <Text class="text-xs text-muted-foreground">
+                      {agent().availability === "available"
+                        ? "Available"
+                        : agent().availability === "unavailable"
+                          ? "Needs setup"
+                          : "Unsupported"}
                     </Text>
-                  </If>
-                  <If when={p().status === "auth_required" && !!p().sign_in_hint}>
-                    <Text class="text-sm text-foreground">{p().sign_in_hint}</Text>
-                  </If>
-                </View>
-              )}
-            </If>
-            <View class="flex-row flex-wrap gap-2">
-              <ActionButton
-                label="Refresh installation status"
-                disabled={locked()}
-                onPress={() => void refresh()}
-              />
-              <ActionButton
-                label={"Check " + name()}
-                disabled={locked() || ambiguous() || state()?.state === "installing"}
-                onPress={() => void check()}
-              />
-              <If when={mayInstall()}>
-                <ActionButton
-                  label={
-                    ambiguous()
-                      ? "Retry same installation"
-                      : "Install " + name() + " " + state()?.requested_version
-                  }
-                  disabled={locked()}
-                  onPress={() => void install()}
-                />
-              </If>
+                  </Button>
+                )}
+              </Each>
             </View>
           </If>
+          <View class={props.embedded ? "min-w-0 flex-1 gap-3 p-4" : "gap-2"}>
+            <If when={props.embedded && !!target()}>
+              <Text class="text-sm font-semibold text-foreground">{name()}</Text>
+              <If when={!!descriptor()?.models.length}>
+                <Button
+                  expanded={modelsOpen()}
+                  class="self-start rounded-md px-2 py-1 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                  onPress={() => modelsOpen.set(!modelsOpen())}
+                >
+                  <Text class="text-xs text-muted-foreground">
+                    {modelsOpen()
+                      ? "Hide models"
+                      : "Show models (" + descriptor()?.models.length + ")"}
+                  </Text>
+                </Button>
+                <If when={modelsOpen()}>
+                  <View class="gap-1 rounded-md border border-border p-2">
+                    <Each of={descriptor()?.models ?? []} key={(model) => model.model_id}>
+                      {(model) => <Text class="text-xs text-foreground">{model().name}</Text>}
+                    </Each>
+                  </View>
+                </If>
+              </If>
+            </If>
+            <If
+              when={target()}
+              else={
+                <Text class="text-sm text-muted-foreground">
+                  Choose a runtime to check its installation. This does not change your agent
+                  selection.
+                </Text>
+              }
+            >
+              <If when={state()}>
+                {(i) => (
+                  <View class="gap-1">
+                    <Text class="text-sm text-foreground">
+                      {"Registry version: " + i().requested_version}
+                    </Text>
+                    <Text class="text-sm text-foreground">{stateText(i())}</Text>
+                    <Text class="text-sm text-muted-foreground">
+                      {"Active managed version: " + (i().active_version ?? "none")}
+                    </Text>
+                  </View>
+                )}
+              </If>
+              <If when={working() !== null}>
+                <Text class="text-sm text-muted-foreground">
+                  {working() === "probe"
+                    ? "Checking compatibility and sign-in…"
+                    : working() === "install"
+                      ? "Requesting installation…"
+                      : "Reading installation status…"}
+                </Text>
+              </If>
+              <If when={!!notice()}>
+                <Text class="text-sm text-destructive">{notice()}</Text>
+              </If>
+              <If when={probe()}>
+                {(p) => (
+                  <View class="gap-1">
+                    <Text class="text-sm text-foreground">{probeText(p())}</Text>
+                    <If when={p().protocol_version !== null}>
+                      <Text class="text-sm text-muted-foreground">
+                        {"ACP version: " + p().protocol_version}
+                      </Text>
+                    </If>
+                    <If when={p().status === "auth_required" && !!p().sign_in_hint}>
+                      <Text class="text-sm text-foreground">{p().sign_in_hint}</Text>
+                    </If>
+                  </View>
+                )}
+              </If>
+              <View class="flex-row flex-wrap gap-2">
+                <ActionButton
+                  label="Refresh installation status"
+                  variant={props.embedded ? "secondary" : undefined}
+                  disabled={locked()}
+                  onPress={() => void refresh()}
+                />
+                <ActionButton
+                  label={"Check " + name()}
+                  variant={props.embedded ? "secondary" : undefined}
+                  disabled={locked() || ambiguous() || state()?.state === "installing"}
+                  onPress={() => void check()}
+                />
+                <If when={mayInstall()}>
+                  <ActionButton
+                    label={
+                      ambiguous()
+                        ? "Retry same installation"
+                        : "Install " + name() + " " + state()?.requested_version
+                    }
+                    disabled={locked()}
+                    onPress={() => void install()}
+                  />
+                </If>
+              </View>
+            </If>
+          </View>
         </View>
       </If>
     </View>

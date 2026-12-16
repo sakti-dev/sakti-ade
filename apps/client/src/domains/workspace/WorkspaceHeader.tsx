@@ -7,7 +7,7 @@ function markSource() {
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
-export function WorkspaceHeader(props: { children?: JSX.Element }) {
+export function WorkspaceHeader(props: { children?: JSX.Element; subtitle?: string }) {
   return (
     <View
       testID="workspace-header"
@@ -24,6 +24,9 @@ export function WorkspaceHeader(props: { children?: JSX.Element }) {
         >
           Sakti
         </Text>
+        <If when={props.subtitle}>
+          <Text class="ml-3 text-sm text-muted-foreground">{props.subtitle}</Text>
+        </If>
       </View>
       {props.children}
     </View>

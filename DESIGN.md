@@ -61,17 +61,22 @@ The main pane starts immediately beside Inbox and below the shared header. Use a
 | --- | --- | --- |
 | Rail button hover and press | 120 ms color transition with selected fill remaining visible | Immediate color change |
 | Open Settings | 150 ms fade on the incoming pane | Immediate |
+| Search Settings or select a section | Apply the filter or selection in place. Keep the header and back action fixed. | Same |
+| Select a runtime | Transition the selected row's fill over 120 ms. Update its details and show status as the Host responds. | Immediate color change |
 | Switch conversation, return from Settings, or reconnect | Keep geometry stable and update visible content or status together | Same |
 
 ### Captain composer
 
-Use the workspace mockup’s rounded composer surface with a multiline text area above a circular send control. Keep Project registration and scope in the shared workspace header’s Projects popover. Enter submits and Shift+Enter inserts a line break.
+Float the single rounded composer above the bottom of the Captain transcript. Keep the scrollbar at the pane edge for the transcript’s full height. Let messages scroll behind the composer and leave enough room at the latest end to read the final reply. Place the multiline input above a toolbar with attachment and permissions on the left, and voice and the circular Send control on the right. Keep Project registration and scope in the header’s Projects popover. Enter submits and Shift+Enter inserts a line break.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
 | Send becomes available or is pressed | 150 ms color transition, with the existing outline for keyboard focus | Immediate color change |
 | Draft wraps or resets | Grow and shrink within the composer’s height limits | Same |
 | Projects opens or closes | Native anchored popover | Same |
+| Permissions opens or closes | Position the in-window permissions panel above the shield | Same |
+| Model picker opens or closes | Position the three-column in-window overlay above the composer button and focus Search models | Same |
+| Filter or select a model | Update the model list or options in place without moving the composer | Same |
 
 ### Captain entry
 
@@ -165,3 +170,12 @@ Settings lets the user save a terminal font family or leave the field blank for 
 | Resize the terminal | Follow the pointer or resize shortcut within the panel bounds | Same |
 | Display terminal output | Keep the native terminal’s cursor and scrollback behavior | Same |
 | Save terminal font | Reflow the terminal grid in place and keep the session running | Same |
+
+### Scripts
+
+Show the script name and command on compact rows. Put the group’s disclosure chevron on the right and indent its members. The split-view icon at the start of the group opens two sample preview panes in the terminal area.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Expand or collapse a split group | Native tree reveal | Immediate |
+| Open or close the split preview | Resize the main pane in place | Same |

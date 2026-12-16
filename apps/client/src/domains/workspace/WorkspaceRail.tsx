@@ -1,4 +1,4 @@
-import { colorScheme, Image, Text, View } from "nsh";
+import { colorScheme, Image, Text, View, type ViewRef } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import theme from "~/theme.json";
 import type { WorkspaceSection } from "./useWorkspaceNavigation";
@@ -28,10 +28,12 @@ function RailButton(props: {
   size?: number;
   selected?: boolean;
   onPress?: () => void;
+  buttonRef?: (node: ViewRef) => void;
 }) {
   const label = () => (props.onPress ? props.label : `${props.label} · Not available yet`);
   return (
     <Button
+      ref={props.buttonRef}
       accessibilityLabel={label()}
       selected={props.selected}
       disabled={!props.onPress}
@@ -60,7 +62,9 @@ export function WorkspaceRail(props: {
   onFiles?: () => void;
   onGit?: () => void;
   onContext?: () => void;
+  onScripts?: () => void;
   onSettings?: () => void;
+  settingsRef?: (node: ViewRef) => void;
 }) {
   return (
     <View class="mx-1.5 mb-[7px] w-11 min-h-0 shrink-0 items-center justify-between rounded-[22px] border border-workspace-outline bg-dock py-[11px]">
@@ -77,11 +81,20 @@ export function WorkspaceRail(props: {
           selected={props.section === "context"}
           onPress={props.onContext}
         />
-        <RailButton label="Scripts" />
+        <RailButton
+          label="Scripts"
+          selected={props.section === "scripts"}
+          onPress={props.onScripts}
+        />
       </View>
       <View class="items-center gap-1">
         <RailButton label="First run" size={17} />
-        <RailButton label="Settings" size={18} onPress={props.onSettings} />
+        <RailButton
+          label="Settings"
+          size={18}
+          onPress={props.onSettings}
+          buttonRef={props.settingsRef}
+        />
       </View>
     </View>
   );
