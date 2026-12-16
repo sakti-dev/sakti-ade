@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod harnesses;
 mod http;
+mod logging;
 mod missions;
 mod plan;
 mod projects;
@@ -21,7 +22,6 @@ mod workers;
 use std::{future::Future, io, process::ExitCode};
 
 use tokio::net::TcpListener;
-use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 use harnesses::catalog_view;
 // Standalone service tests mount selected modules at crate root. Share those
@@ -44,17 +44,10 @@ async fn main() -> ExitCode {
     if let Some(status) = harnesses::codedb::entry().await {
         return status;
     }
-    let filter = EnvFilter::builder()
-        .with_default_directive(LevelFilter::INFO.into())
-        .from_env_lossy();
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .init();
+    logging::init();
 
     if let Err(error) = run().await {
-        eprintln!("{error}");
+        tracing::error!(event = "host_failed", %error, "Host exited with an error");
         return ExitCode::FAILURE;
     }
 
@@ -118,12 +111,14 @@ async fn run() -> Result<(), String> {
         )
         .merge(missions::integration::router(services.integration.clone()))
         .merge(missions::verify::router(services.verify.clone()))
-        .merge(missions::merge::router(services.merge.clone()));
+        .merge(missions::merge::router(services.merge.clone()))
+        .layer(axum::middleware::from_fn(logging::http));
     tracing::info!(event = "host_started", address = %bound_address, "Host listening");
     let runtime = host.harnesses.clone();
     let served = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             shutdown.await;
+            tracing::info!(event = "host_shutdown_requested");
             stop.send_replace(true);
             runtime.stop();
         })
@@ -134,7 +129,9 @@ async fn run() -> Result<(), String> {
     let plan_stopped = host.shutdown().await;
     services_stopped?;
     plan_stopped?;
-    served.map_err(|error| format!("Could not serve Host HTTP: {error}"))
+    served.map_err(|error| format!("Could not serve Host HTTP: {error}"))?;
+    tracing::info!(event = "host_stopped");
+    Ok(())
 }
 
 #[cfg(unix)]

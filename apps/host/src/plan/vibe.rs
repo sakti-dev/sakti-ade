@@ -111,6 +111,7 @@ pub(super) async fn run(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut native = NativePlan::default();
+    tracing::info!(event = "plan_turn_started", request_id = %turn.request_id, project_count = turn.project_scope.len());
     let (code, project, decision) = match execute(&harness, &store, &turn, &mut stop, &mut native)
         .await
     {
@@ -133,6 +134,8 @@ pub(super) async fn run(
         .is_err()
     {
         tracing::error!(event = "plan_finish_store_failed", request_id = %turn.request_id);
+    } else if code.is_none() {
+        tracing::info!(event = "plan_turn_completed", request_id = %turn.request_id);
     }
 }
 
@@ -149,6 +152,7 @@ async fn execute(
         .await
         .map_err(|_| Code::HarnessFailed)?
         .ok_or(Code::HarnessAuthRequired)?;
+    tracing::debug!(event = "plan_runtime_selected", request_id = %turn.request_id, runtime = %answer.configuration.agent_id);
     let deadline = (!unscoped).then(|| Instant::now() + PROMPT_TIME);
     let history = store
         .context(turn.request_id.clone())

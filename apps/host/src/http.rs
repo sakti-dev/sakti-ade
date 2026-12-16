@@ -161,6 +161,7 @@ async fn submit(State(plan): State<Plan>, request: Request) -> Response {
         Ok(input) => input,
         Err(code) => return error(code),
     };
+    tracing::debug!(event = "plan_turn_requested", request_id = %input.request_id);
     match plan.submit(input).await {
         Ok((true, turn)) => json(StatusCode::ACCEPTED, turn),
         Ok((false, turn)) => json(StatusCode::OK, turn),

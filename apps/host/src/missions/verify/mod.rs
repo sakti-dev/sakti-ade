@@ -176,6 +176,7 @@ impl Service {
                     return Ok(());
                 }
                 if let Err(e) = self.tick(&m, &stop).await {
+                    tracing::error!(event = "verify_pump_failed", mission_id = %m, code = e.0);
                     return Err(e.0.into());
                 }
             }
@@ -223,11 +224,27 @@ impl Service {
         }
         let pins = match pins {
             Ok(p) if s.matches(&p) => p,
-            _ => return self.db(true, move |db| store::invalidate(db, &s)).await,
+            _ => {
+                let review_id = s.gate.review.clone();
+                self.db(true, move |db| store::invalidate(db, &s)).await?;
+                tracing::warn!(
+                    event = "verify_inputs_invalidated",
+                    mission_id = mission,
+                    review_id = review_id.as_deref()
+                );
+                return Ok(());
+            }
         };
         let claim = s.clone();
         self.db(true, move |db| store::claim(db, &claim)).await?;
-        s.run.as_mut().ok_or(DB)?.state = "running".into();
+        let run = s.run.as_mut().ok_or(DB)?;
+        run.state = "running".into();
+        let attempt_id = run.id.clone();
+        let review_id = s.gate.review.clone();
+        let build_id = s.gate.build.clone();
+        let role = if run.leader { "leader" } else { "reviewer" };
+        tracing::info!(event = "verify_attempt_started", mission_id = mission, %build_id,
+            review_id = review_id.as_deref(), %attempt_id, role, round = s.gate.round);
         let outcome = review::execute(self, &s, pins, stop).await;
         let interrupted = stopped(stop);
         let current = !interrupted
@@ -235,10 +252,35 @@ impl Service {
                 .await
                 .is_ok_and(|p| s.matches(&p));
         let shutdown = stopped(stop);
-        self.db(true, move |db| {
-            store::finish(db, &s, outcome, current, shutdown)
-        })
-        .await
+        let terminal = self
+            .db(true, move |db| {
+                store::finish(db, &s, outcome, current, shutdown)?;
+                Ok(db.query_row(
+                    "SELECT state,error_code,dispatch FROM verify_runs WHERE run_id=?",
+                    [&s.run.as_ref().ok_or(DB)?.id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                ))
+            })
+            .await?;
+        let Ok((state, code, dispatch)) = terminal else {
+            tracing::error!(event = "verify_outcome_unavailable", mission_id = mission,
+                %attempt_id, code = "store_unavailable");
+            return Ok(());
+        };
+        if let Some(code) = code {
+            tracing::warn!(event = "verify_attempt_finished", mission_id = mission, %build_id,
+                review_id = review_id.as_deref(), %attempt_id, role, %state, %code, dispatch = dispatch.as_deref());
+        } else {
+            tracing::info!(event = "verify_attempt_finished", mission_id = mission, %build_id,
+                review_id = review_id.as_deref(), %attempt_id, role, %state, dispatch = dispatch.as_deref());
+        }
+        Ok(())
     }
 }
 

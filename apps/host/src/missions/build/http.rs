@@ -115,9 +115,13 @@ async fn current(State(s): State<Builds>, k: Key) -> Res<Response> {
 }
 async fn approve(State(s): State<Builds>, k: Key, r: Request) -> Res<Response> {
     let (new, b) = s.approve(mid(k)?, body(r).await?).await?;
+    tracing::info!(event = "build_approval_resolved", mission_id = %b.mission_id,
+        build_id = %b.build_id, replayed = !new);
     Ok(json(if new { Status::ACCEPTED } else { Status::OK }, b))
 }
 async fn retry(State(s): State<Builds>, k: Key, r: Request) -> Res<Response> {
     let (new, b) = s.retry(mid(k)?, body(r).await?).await?;
+    tracing::info!(event = "build_retry_resolved", mission_id = %b.mission_id,
+        build_id = %b.build_id, replayed = !new);
     Ok(json(if new { Status::ACCEPTED } else { Status::OK }, b))
 }

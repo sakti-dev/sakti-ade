@@ -150,7 +150,9 @@ async fn rework(
 
 async fn ack(s: Service, mission: String, request_id: String, action: Action) -> Res<Response> {
     let req = RequestId { request_id };
-    let fresh = s.command(mission, req.clone(), action).await?;
+    let fresh = s.command(mission.clone(), req.clone(), action).await?;
+    tracing::info!(event = "verify_command_resolved", mission_id = %mission,
+        request_id = %req.request_id, replayed = !fresh);
     let status = if fresh {
         StatusCode::ACCEPTED
     } else {

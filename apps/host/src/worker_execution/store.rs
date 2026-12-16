@@ -828,7 +828,11 @@ pub(super) fn finalize(
 }
 
 // Pause, cancel, lost authority and shutdown outrank an observed Git result.
-pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
+pub(super) fn finish(
+    c: &Connection,
+    job: &Job,
+    out: &Exit,
+) -> Result<(&'static str, Option<&'static str>, bool)> {
     let id = &job.run.attempt.attempt_id;
     let op = &job.run.operation_id;
     let control = intent(c, job)?;
@@ -1003,12 +1007,12 @@ pub(super) fn finish(c: &Connection, job: &Job, out: &Exit) -> Result<()> {
         params![checkpoint, waiting, state == "prepared" || resumable, id],
     )?;
     // Never alter a newer version. Preserve dispatch and reap evidence even if it moved.
-    c.execute(
+    let attempt_updated = c.execute(
         "UPDATE lifecycle_worker_attempts SET state=?,error_code=?,version=version+1
                WHERE attempt_id=? AND version=? AND state IN ('starting','running','pausing')",
         params![state, error, id, job.generation],
-    )?;
-    Ok(())
+    )? == 1;
+    Ok((state, error, attempt_updated))
 }
 
 pub(super) fn action_schema(c: &Connection) -> Result<bool> {

@@ -102,6 +102,7 @@ async fn submit(s: Service, k: Key, op: MergeRequest, project: Option<String>) -
         request_id: request.clone(),
     };
     let wake = s.wake.clone();
+    let mission = mid.clone();
     let new = s
         .db(move |db| {
             let new = store::authorize(db, &mid, &request, &review, project.as_deref())?;
@@ -113,5 +114,7 @@ async fn submit(s: Service, k: Key, op: MergeRequest, project: Option<String>) -
             Ok(new)
         })
         .await?;
+    tracing::info!(event = "merge_approval_resolved", mission_id = %mission,
+        operation_id = %ack.request_id, replayed = !new);
     Ok(json(if new { Status::ACCEPTED } else { Status::OK }, ack))
 }

@@ -40,13 +40,14 @@ Acceptance starts with zero registered Projects. Send a message from Plan, close
 
 ## Verify changes
 
-For the Rust workspace, use `forge build --locked -p <package>` and `forge test --fast --locked -p <package>` for local iteration. Report the commands and results you ran. Run these integrated checks in `nix develop .#cargo`, or unset `CARGO` in the default shell before running them. The default shell directs NSH's internal Cargo calls to Forge.
+Use Forge in the default Nix shell for local Rust builds and tests. Add `-p <package>` to focus a run. Report the commands and results you ran. [Build and test guide](docs/development.md#build-and-test)
 
 ```sh
-cargo-fmt fmt --all -- --check
-cargo-clippy clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-scripts/smoke-host.sh
+forge fmt --all -- --check
+forge test --fast --locked --workspace
+nix develop .#cargo -c cargo-clippy clippy --locked --workspace --all-targets -- -D warnings
+forge build --locked -p sakti-host
+SAKTI_SMOKE_HOST_BIN="$PWD/target/debug/sakti-host" scripts/smoke-host.sh
 ```
 
 For Client changes, run the checks from the repository root inside the pinned Nix shell, with NSH 0.9.0 on that shell's `PATH`. Verify `nsh --version` there first.

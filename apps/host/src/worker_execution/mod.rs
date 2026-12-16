@@ -258,6 +258,32 @@ impl Service {
         host: git::Stop,
         cancel: git::Stop,
     ) -> rusqlite::Result<()> {
+        use tracing::Instrument;
+
+        let span = tracing::info_span!("worker_attempt", mission_id = %job.run.build.mission_id,
+            build_id = %job.run.build.build_id, attempt_id = %job.run.attempt.attempt_id,
+            operation_id = %job.run.operation_id, runtime = %job.run.selection.configuration.agent_id);
+        async move {
+            tracing::info!(event = "worker_attempt_started");
+            let result = self.execute_attempt(job, host, cancel).await;
+            if result.is_err() {
+                tracing::error!(
+                    event = "worker_attempt_store_failed",
+                    code = "store_unavailable"
+                );
+            }
+            result
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn execute_attempt(
+        &self,
+        job: store::Job,
+        host: git::Stop,
+        cancel: git::Stop,
+    ) -> rusqlite::Result<()> {
         let mut exit = store::Exit::default();
         if let Err(code) = runtime::check(&job, false, &host).await {
             exit.error = Some(code);
@@ -325,10 +351,22 @@ impl Service {
                 exit.error = Some("stale_state");
             }
         }
-        self.write(move |c| {
-            exit.interrupted = stopping(&host) || stopping(&cancel);
-            store::finish(c, &job, &exit)
-        })
-        .await
+        let (state, code, attempt_updated) = self
+            .write(move |c| {
+                exit.interrupted = stopping(&host) || stopping(&cancel);
+                store::finish(c, &job, &exit)
+            })
+            .await?;
+        if let Some(code) = code {
+            tracing::warn!(
+                event = "worker_attempt_finished",
+                state,
+                code,
+                attempt_updated
+            );
+        } else {
+            tracing::info!(event = "worker_attempt_finished", state, attempt_updated);
+        }
+        Ok(())
     }
 }

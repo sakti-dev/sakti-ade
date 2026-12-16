@@ -53,18 +53,17 @@ forge store path
 forge build --locked -p sakti-host --target-dir target/forge-cache-probe --explain-misses
 ```
 
-Run full workspace compatibility checks with plain Cargo, including doctests. Use `nix develop .#cargo` or unset `CARGO` before running these commands in the default shell. Clippy honors `CARGO` and expects its Cargo invocation to use the matching Rust compiler.
-
-The direct `cargo-fmt` and `cargo-clippy` commands resolve to the tools on the dev-shell PATH. This keeps a different Rustup toolchain in Cargo’s home directory from taking precedence over the pinned tools.
+For local verification, use Forge for formatting, workspace tests, and the Host build used by the smoke check. Run strict Clippy through the pinned toolchain. On this checkout, `forge clippy` can resolve a Rustup compiler older than the workspace requires.
 
 ```sh
-cargo-fmt fmt --all -- --check
-cargo-clippy clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-scripts/smoke-host.sh
+forge fmt --all -- --check
+forge test --fast --locked --workspace
+nix develop .#cargo -c cargo-clippy clippy --locked --workspace --all-targets -- -D warnings
+forge build --locked -p sakti-host
+SAKTI_SMOKE_HOST_BIN="$PWD/target/debug/sakti-host" scripts/smoke-host.sh
 ```
 
-The smoke script starts Host on an OS-assigned loopback port with a temporary data directory, reads the listening address from its startup event, tests the health route and a missing route, then verifies clean SIGTERM exit. On failure it prints any captured Host output.
+The smoke script starts Host on an OS-assigned loopback port with a temporary data directory. It checks health, HTTP diagnostics, startup errors, and clean SIGTERM exit. On failure it prints captured Host output.
 
 ## Client setup
 
@@ -145,8 +144,8 @@ nix develop -c env -u CARGO cargo test --locked -p sakti-host --test agent_toolk
 Build first so the captured log contains process output.
 
 ```sh
-cargo build --locked -p sakti-host
-RUST_LOG=info cargo run --quiet --locked -p sakti-host 2>host.ndjson
+forge build --locked -p sakti-host
+RUST_LOG=info ./target/debug/sakti-host 2>host.ndjson
 ```
 
 While Host runs, use another terminal to inspect the startup event or just the bound address.
@@ -154,6 +153,14 @@ While Host runs, use another terminal to inspect the startup event or just the b
 ```sh
 jq -c 'select(.fields.event == "host_started")' host.ndjson
 jq -r 'select(.fields.event == "host_started") | .fields.address' host.ndjson
+```
+
+The Host emits one JSON record per event to stderr. Use `RUST_LOG='info,sakti_host::logging=debug'` to include HTTP reads and request starts. HTTP completion events report a generated `fields.http_request_id`, method, matched route template, status, and elapsed time. The Host keeps raw URLs, query strings, headers, and bodies out of those events.
+
+Follow a Mission across Build, Worker, Verify, and Merge events by its ID. Worker events carry their identifiers in the active span.
+
+```sh
+jq -c --arg id '<mission-id>' 'select((.fields.mission_id // .span.mission_id) == $id)' host.ndjson
 ```
 
 ## Android follow-up

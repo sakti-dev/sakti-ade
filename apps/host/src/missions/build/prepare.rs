@@ -164,9 +164,10 @@ impl Builds {
                 if audit_cursor.is_some() {
                     audit_cursor = Some(sequence);
                 }
-                self.prepare(&mission, &stop)
-                    .await
-                    .map_err(|_| "store_unavailable")?;
+                if let Err(error) = self.prepare(&mission, &stop).await {
+                    tracing::error!(event = "build_preparation_failed", mission_id = %mission, code = ?error);
+                    return Err("store_unavailable".into());
+                }
             } else if audit_cursor.take().is_some() {
                 // Do not race recovered Worker claims against the startup Mission audit.
                 self.audited.send_replace(true);
@@ -207,6 +208,8 @@ impl Builds {
         if spec.mission_id != mid || spec.revision != b.specification_revision {
             return Err(DB);
         }
+        tracing::info!(event = "build_preparation_started", mission_id = mid, build_id = %b.build_id,
+            revision = b.specification_revision, project_count = b.projects.len());
         let mut interrupted = false;
         for p in &b.projects {
             if *stop.borrow() {
@@ -226,6 +229,8 @@ impl Builds {
                         S::Failed
                     };
                     store::mark(self, &b.build_id, &p.project_id, state, Some(e)).await?;
+                    tracing::warn!(event = "build_worktree_preparation_failed", mission_id = mid,
+                        build_id = %b.build_id, project_id = %p.project_id, code = ?e);
                 }
             }
         }

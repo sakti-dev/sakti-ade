@@ -51,7 +51,7 @@ trap cleanup 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-SAKTI_HOST_ADDR=127.0.0.1:0 SAKTI_HOST_DATA_DIR="$smoke_directory/data" RUST_LOG=info \
+SAKTI_HOST_ADDR=127.0.0.1:0 SAKTI_HOST_DATA_DIR="$smoke_directory/data" RUST_LOG=info,sakti_host::logging=debug \
     "$host_binary" >"$host_stdout" 2>"$host_log" &
 host_pid=$!
 
@@ -81,8 +81,14 @@ jq -es 'length == 1 and .[0] == {"protocol_version": 1, "status": "ok"}' \
 
 missing_status=$(curl --max-time 2 --noproxy 127.0.0.1 -sS \
     --output /dev/null --write-out '%{http_code}' \
-    "http://$bound_address/v1/missing")
+    "http://$bound_address/v1/private-path-marker?private-query-marker=1")
 [ "$missing_status" = 404 ] || fail "Expected HTTP 404 from /v1/missing, got $missing_status"
+
+invalid_status=$(curl --max-time 2 --noproxy 127.0.0.1 -sS \
+    --output /dev/null --write-out '%{http_code}' \
+    -H 'Content-Type: application/json' -H 'X-Smoke: private-header-marker' \
+    --data '{"text":"private-body-marker"}' "http://$bound_address/v1/plan/turns")
+[ "$invalid_status" = 400 ] || fail "Expected HTTP 400 for malformed Plan submission, got $invalid_status"
 
 kill -TERM "$host_pid"
 remaining=10
@@ -97,5 +103,25 @@ else
     host_pid=
     fail "Host exited unsuccessfully after SIGTERM"
 fi
+
+jq -es '
+    all(.[]; type == "object" and has("timestamp") and has("level") and has("target")) and
+    any(.[]; .fields.event == "http_request_finished" and .fields.status == 200
+        and .fields.route == "/v1/health" and (.fields.http_request_id | type == "string")) and
+    any(.[]; .fields.event == "http_request_finished" and .fields.status == 404
+        and .fields.route == "unmatched") and
+    any(.[]; .fields.event == "http_request_finished" and .fields.status == 400
+        and .fields.route == "/v1/plan/turns" and .level == "WARN") and
+    any(.[]; .fields.event == "host_stopped")
+' "$host_log" >/dev/null || fail "Missing structured Host or HTTP log events"
+if grep -q 'private-.*-marker' "$host_log"; then
+    fail "The Host logged raw request data"
+fi
+
+if SAKTI_HOST_ADDR=invalid RUST_LOG=info "$host_binary" >"$host_stdout" 2>"$host_log"; then
+    fail "Host accepted an invalid listen address"
+fi
+jq -es 'any(.[]; .fields.event == "host_failed" and .level == "ERROR")' "$host_log" >/dev/null ||
+    fail "Missing structured fatal startup event"
 
 printf '%s\n' "Host smoke passed at $bound_address"

@@ -17,7 +17,10 @@ impl Service {
         self.checked(job, move |db, j| {
             store::failure(db, j, index, code, None, end)
         })
-        .await
+        .await?;
+        tracing::warn!(event = "merge_project_blocked", operation_id = %job.id,
+            project_id = %job.scope.members[index].project, code);
+        Ok(())
     }
 
     async fn problem(&self, job: &Job, index: usize, code: &'static str) -> Res<()> {
@@ -244,18 +247,20 @@ impl Service {
                 match git::candidate(m, p, stop).await {
                     Ok(Candidate::Ready(oid)) => oid,
                     Ok(Candidate::Conflict(e)) => {
-                        return self
-                            .checked(job, move |db, j| {
-                                store::failure(
-                                    db,
-                                    j,
-                                    index,
-                                    "merge_conflict",
-                                    Some(&e),
-                                    End::Attention("merge_conflict".into()),
-                                )
-                            })
-                            .await;
+                        self.checked(job, move |db, j| {
+                            store::failure(
+                                db,
+                                j,
+                                index,
+                                "merge_conflict",
+                                Some(&e),
+                                End::Attention("merge_conflict".into()),
+                            )
+                        })
+                        .await?;
+                        tracing::warn!(event = "merge_project_blocked", operation_id = %job.id,
+                            project_id = %m.project, code = "merge_conflict");
+                        return Ok(());
                     }
                     Err(code) => return self.problem(job, index, code).await,
                 }

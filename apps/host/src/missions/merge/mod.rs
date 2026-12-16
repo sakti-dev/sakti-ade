@@ -146,15 +146,25 @@ impl Service {
         let _owner = self.owner.try_lock().map_err(|_| "merge_in_progress")?;
         while !stopping(&stop) {
             if let Some(job) = self.db(store::claim).await.map_err(|e| e.0)? {
+                let input = &job.scope.input;
+                tracing::info!(event = "merge_operation_started", mission_id = %input.build.mission_id,
+                    build_id = %input.build.build_id, review_id = %input.review_id,
+                    operation_id = %job.id, recovering = job.recovering, repair = job.repair.is_some());
                 match self.drive(&job, &stop).await {
                     Ok(()) => {}
                     Err(Error("stale_state")) => {
-                        self.db(move |db| store::quarantine(db, &job))
+                        let stale = job.clone();
+                        self.db(move |db| store::quarantine(db, &stale))
                             .await
                             .map_err(|e| e.0)?;
                     }
-                    Err(e) => return Err(e.0.into()),
+                    Err(e) => {
+                        tracing::error!(event = "merge_operation_failed", mission_id = %input.build.mission_id,
+                            build_id = %input.build.build_id, operation_id = %job.id, code = e.0);
+                        return Err(e.0.into());
+                    }
                 }
+                self.log_outcome(&job).await;
             } else {
                 tokio::select! {
                     () = self.wake.notified() => {},
@@ -163,6 +173,33 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    async fn log_outcome(&self, job: &Job) {
+        let operation = job.id.clone();
+        let state = self
+            .db(move |db| {
+                Ok(db.query_row(
+                    "SELECT state FROM mission_merge_operations WHERE operation_id=?",
+                    [&operation],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .await;
+        let input = &job.scope.input;
+        match state.as_deref() {
+            Ok(state @ ("done" | "awaiting_approval")) => {
+                tracing::info!(event = "merge_operation_finished",
+                mission_id = %input.build.mission_id, build_id = %input.build.build_id,
+                review_id = %input.review_id, operation_id = %job.id, state)
+            }
+            Ok(state) => tracing::warn!(event = "merge_operation_stopped",
+                mission_id = %input.build.mission_id, build_id = %input.build.build_id,
+                review_id = %input.review_id, operation_id = %job.id, state),
+            Err(e) => {
+                tracing::error!(event = "merge_outcome_unavailable", operation_id = %job.id, code = e.0)
+            }
+        }
     }
 }
 

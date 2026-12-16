@@ -137,6 +137,13 @@ pub(super) async fn aggregate(s: &Builds, mid: &str, stopped: bool) -> Res<()> {
             params![state, error, b.build_id],
         )?;
         t.commit()?;
+        if let Some(code) = error {
+            tracing::warn!(event = "build_preparation_finished", mission_id = %mid,
+                build_id = %b.build_id, state, code);
+        } else {
+            tracing::info!(event = "build_preparation_finished", mission_id = %mid,
+                build_id = %b.build_id, state);
+        }
         Ok(())
     })
     .await
