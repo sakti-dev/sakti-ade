@@ -1,7 +1,7 @@
 import { createMotion, effect, List, signal, Text, View, windowSize } from "nsh";
-import type { PlanTurn } from "~/plan-api";
+import type { PlanTurn } from "./plan-api";
 import { ActionButton } from "~/shared/ui/plan-controls";
-import { ExplorationCard } from "~/ExplorationCard";
+import { ExplorationCard } from "./ExplorationCard";
 import { MissionProposalList } from "../mission/proposals/MissionProposalList";
 import {
   useCaptainConversation,

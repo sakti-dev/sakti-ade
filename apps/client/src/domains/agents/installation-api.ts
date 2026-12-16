@@ -4,7 +4,7 @@ import type {
   AgentProbe,
   InstallAgentRequest,
 } from "~/contracts/installation";
-import { hostOrigin } from "~/host-connection";
+import { hostOrigin } from "~/shared/host/host-connection";
 import { isCatalog } from "./api";
 
 export type { AgentInstallation, AgentProbe, InstallAgentRequest };

@@ -288,7 +288,7 @@ incompatible shapes. NSH imports compile this plain TS file normally.
 
 | Task | Writable implementation paths |
 | --- | --- |
-| Exploration | apps/host/src/plan/**; apps/client/src/plan-api.ts; apps/client/src/PlanScreen.tsx; apps/client/src/ExplorationCard.tsx; apps/client/src/explorations-api.ts; apps/client/src/domains/captain/__tests__/Exploration.test.tsx; apps/client/src/__tests__/App.test.tsx; scripts/smoke-plan.sh |
+| Exploration | apps/host/src/plan/**; apps/client/src/domains/captain/plan-api.ts; apps/client/src/domains/captain/CaptainScreen.tsx; apps/client/src/domains/captain/ExplorationCard.tsx; apps/client/src/domains/captain/explorations-api.ts; apps/client/src/domains/captain/__tests__/Exploration.test.tsx; apps/client/src/__tests__/App.test.tsx; scripts/smoke-plan.sh |
 | Agents | apps/host/src/agents/**; apps/host/tests/agents_service.rs; apps/client/src/domains/agents/**; apps/client/src/domains/agents/__tests__/Agents.test.tsx |
 | Missions | apps/host/src/missions/**; apps/host/tests/missions_service.rs; apps/client/src/domains/mission/**; apps/client/src/domains/mission/__tests__/Missions.test.tsx |
 | Integrator | apps/host/src/main.rs and http.rs; apps/client/src/App.tsx and nsh.json; DESIGN.md; root manifests/locks; shared docs/contracts/fixtures |

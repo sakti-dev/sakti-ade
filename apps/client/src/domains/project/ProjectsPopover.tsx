@@ -1,6 +1,6 @@
 import { Text } from "nsh";
 import { Button, Popover } from "nsh/base";
-import { ProjectScopeBar } from "~/ProjectScopeBar";
+import { ProjectScopeBar } from "./ProjectScopeBar";
 import type { useCaptainProjects } from "./hooks/useCaptainProjects";
 
 export function ProjectsPopover(props: { registry: ReturnType<typeof useCaptainProjects> }) {

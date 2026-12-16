@@ -1,4 +1,4 @@
-import { hostOrigin } from "./host-connection";
+import { hostOrigin } from "~/shared/host/host-connection";
 
 export const scopeLimit = 8;
 export const isProjectId = (value: unknown): value is string =>

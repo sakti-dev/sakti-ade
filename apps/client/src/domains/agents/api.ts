@@ -1,4 +1,4 @@
-import { hostOrigin } from "~/host-connection";
+import { hostOrigin } from "~/shared/host/host-connection";
 import type { AgentConfiguration, AgentSelection } from "~/contracts/agent-selection";
 export type { AgentConfiguration, AgentSelection } from "~/contracts/agent-selection";
 

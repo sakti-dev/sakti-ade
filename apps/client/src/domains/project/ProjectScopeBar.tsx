@@ -1,6 +1,6 @@
 import { List, signal, Text, View } from "nsh";
 import { scopeLimit, type Project } from "./projects-api";
-import { ActionButton, ProjectOption } from "./shared/ui/plan-controls";
+import { ActionButton, ProjectOption } from "~/shared/ui/plan-controls";
 
 export function ProjectScopeBar(props: {
   projects: Project[];

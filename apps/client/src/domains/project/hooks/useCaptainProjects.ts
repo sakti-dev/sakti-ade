@@ -1,6 +1,11 @@
 import { cleanup, signal } from "nsh";
-import { chooseProjectFolder } from "~/project-picker";
-import { listProjects, registerProject, scopeLimit, type Project } from "~/projects-api";
+import { chooseProjectFolder } from "~/domains/project/project-picker";
+import {
+  listProjects,
+  registerProject,
+  scopeLimit,
+  type Project,
+} from "~/domains/project/projects-api";
 
 export function useCaptainProjects() {
   let disposed = false;

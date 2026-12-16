@@ -6,7 +6,7 @@ import {
   submitTurn,
   type PlanTurn,
   type Submission,
-} from "~/plan-api";
+} from "~/domains/captain/plan-api";
 
 const pollMs = 500;
 const maxBackoffMs = 8_000;

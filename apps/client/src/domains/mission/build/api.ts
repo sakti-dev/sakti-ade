@@ -5,7 +5,7 @@ import type {
   RetryBuildPreparation,
 } from "~/contracts/build";
 import type { MissionSpecification } from "~/contracts/specify";
-import { hostOrigin } from "~/host-connection";
+import { hostOrigin } from "~/shared/host/host-connection";
 import { bytes, record, uuid } from "../wire";
 import {
   matchesReview,

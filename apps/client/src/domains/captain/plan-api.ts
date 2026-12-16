@@ -1,5 +1,5 @@
-import { hostOrigin } from "./host-connection";
-import { isProjectId, object, scopeLimit } from "./projects-api";
+import { hostOrigin } from "~/shared/host/host-connection";
+import { isProjectId, object, scopeLimit } from "~/domains/project/projects-api";
 
 const snapshotUrl = hostOrigin + "/v1/plan";
 const turnsUrl = snapshotUrl + "/turns";

@@ -1,4 +1,4 @@
-import { hostOrigin } from "~/host-connection";
+import { hostOrigin } from "~/shared/host/host-connection";
 import {
   bytes,
   conflict,

@@ -1,6 +1,6 @@
-import { hostOrigin } from "./host-connection";
+import { hostOrigin } from "~/shared/host/host-connection";
 import { isScope, isUuidV4, parseLifecycle, type PlanTurn, type ProjectScope } from "./plan-api";
-import { object, scopeLimit } from "./projects-api";
+import { object, scopeLimit } from "~/domains/project/projects-api";
 
 export interface Exploration {
   exploration_id: string;

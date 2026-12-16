@@ -6,8 +6,8 @@ import {
   parseExploration,
   type DetailState,
   type Exploration,
-} from "~/explorations-api";
-import { parseTurn } from "~/plan-api";
+} from "~/domains/captain/explorations-api";
+import { parseTurn } from "~/domains/captain/plan-api";
 
 import running from "~/fixtures/protocol/exploration/running.json";
 import completed from "~/fixtures/protocol/exploration/completed.json";

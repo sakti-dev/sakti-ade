@@ -1,7 +1,7 @@
 import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
 
 import { explorationReader, type DetailState, type Exploration } from "./explorations-api";
-import { ActionButton } from "./shared/ui/plan-controls";
+import { ActionButton } from "~/shared/ui/plan-controls";
 
 const statusLabel = {
   running: "Exploring",

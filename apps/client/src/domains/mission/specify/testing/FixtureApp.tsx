@@ -1,7 +1,7 @@
 // Test entry only. Transport and state stay alive when the panel unmounts.
 import { mount, Scroll, signal, Text, View } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
-import { hostOrigin } from "~/host-connection";
+import { hostOrigin } from "~/shared/host/host-connection";
 import { SpecifyPanel } from "../SpecifyPanel";
 import { active, isConversation, isRevision, isScope, isTurn } from "../wire";
 import type {

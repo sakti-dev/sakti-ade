@@ -6,7 +6,7 @@ import type {
   SpecificationRevision,
   SubmitMissionTurn,
 } from "~/contracts/specify";
-import { hostOrigin } from "~/host-connection";
+import { hostOrigin } from "~/shared/host/host-connection";
 import { bytes, nonblank, record, sameSelection, selection, u32, uuid } from "../wire";
 import {
   isContent,

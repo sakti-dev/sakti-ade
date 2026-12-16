@@ -2,7 +2,7 @@
 import { mount, signal, Text, View } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { AgentPicker, AgentsSettings } from "../AgentPicker";
-import { hostOrigin } from "~/host-connection";
+import { hostOrigin } from "~/shared/host/host-connection";
 import { isInstallation, type AgentInstallation } from "../installation-api";
 import type { AgentCatalog, AgentPreferences, AgentProfile, AgentSelection } from "../api";
 import catalogFixture from "~/fixtures/protocol/agent/catalog.json";
