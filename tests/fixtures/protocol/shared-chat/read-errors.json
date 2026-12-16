@@ -1,0 +1,34 @@
+[
+  {
+    "status": 400,
+    "body": {
+      "code": "invalid_request"
+    },
+    "case": "cursor belongs to another scope",
+    "client": "keep verified snapshot"
+  },
+  {
+    "status": 404,
+    "body": {
+      "code": "conversation_not_found"
+    },
+    "case": "attempt does not belong to slice",
+    "client": "show missing conversation"
+  },
+  {
+    "status": 409,
+    "body": {
+      "code": "cursor_expired"
+    },
+    "case": "change cursor is outside retained window",
+    "client": "refresh snapshot once"
+  },
+  {
+    "status": 503,
+    "body": {
+      "code": "store_unavailable"
+    },
+    "case": "read store unavailable",
+    "client": "keep verified snapshot and retry observation"
+  }
+]

@@ -8,6 +8,7 @@ import type {
   SpecificationContent,
   SpecificationRevision,
 } from "~/contracts/specify";
+import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { SpecifyConversation, type ConversationTurn } from "./SpecifyConversation";
 import type { Mission } from "../wire";
@@ -28,6 +29,7 @@ type Props = {
   reloadVersion?: number;
   canLoadConversation?: boolean;
   onBuildReviewAvailable?: (available: boolean) => void;
+  onReviewBuild?: () => void;
 };
 type Job = { label: string; perform: () => Promise<() => void> };
 const blank = (): SpecificationContent => ({ markdown: "", projects: [] });
@@ -396,7 +398,7 @@ function Panel(p: Props) {
           Read-only · Specify changes are unavailable.
         </Text>
       </If>
-      <If when={tab() === "chat"}>
+      <View class={tab() === "chat" ? "min-h-0 flex-1" : "hidden"}>
         <SpecifyConversation
           turns={turns()}
           retry={canRetryLeader() ? p.retryLeader : undefined}
@@ -404,20 +406,26 @@ function Panel(p: Props) {
           retryLabel={p.retryUncertain ? "Resend same retry" : "Retry Leader turn"}
           checkpoint={
             <If when={cur() && !locked()}>
-              <View class="my-3 gap-2 rounded-xl border border-border bg-card p-3">
-                <Text class="text-sm font-semibold text-foreground">
-                  {spec()?.approved_revision === head()
+              <TransitionCard
+                title={
+                  spec()?.approved_revision === head()
                     ? "Specification approved"
-                    : "Specification ready"}
-                </Text>
-                <View class="items-start">
-                  <ActionButton
-                    variant="secondary"
-                    label="Open spec"
-                    onPress={() => tab.set("spec")}
-                  />
-                </View>
-              </View>
+                    : "Specification ready"
+                }
+                meta={"Revision " + head()}
+                actions={
+                  <>
+                    <ActionButton
+                      variant="secondary"
+                      label="Open spec"
+                      onPress={() => tab.set("spec")}
+                    />
+                    <If when={spec()?.approved_revision === head() && p.onReviewBuild}>
+                      <ActionButton label="Review Build" onPress={() => p.onReviewBuild?.()} />
+                    </If>
+                  </>
+                }
+              />
             </If>
           }
           showComposer={!!chat() && !locked()}
@@ -496,7 +504,7 @@ function Panel(p: Props) {
             </View>
           }
         />
-      </If>
+      </View>
       <If when={tab() === "spec" ? spec() : null}>
         {(v) => (
           <Scroll class="min-h-0 flex-1">
@@ -625,6 +633,11 @@ function Panel(p: Props) {
                   />
                 </If>
                 <If when={!older() && !locked()}>
+                  <If when={cur() && v().approved_revision === head() && p.onReviewBuild}>
+                    <View class="items-start">
+                      <ActionButton label="Review Build" onPress={() => p.onReviewBuild?.()} />
+                    </View>
+                  </If>
                   <ActionButton
                     label={cur() ? "Edit specification" : "Write specification"}
                     disabled={blocked() || historyBusy()}
@@ -665,6 +678,7 @@ export function SpecifyPanel(p: Props): JSX.Element {
           missionId={id()}
           readOnly={p.readOnly}
           onBuildReviewAvailable={p.onBuildReviewAvailable}
+          onReviewBuild={p.onReviewBuild}
           mission={p.mission}
           reloadVersion={p.reloadVersion}
           canLoadConversation={p.canLoadConversation}

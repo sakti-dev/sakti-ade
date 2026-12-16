@@ -1,0 +1,365 @@
+{
+  "snapshot": {
+    "version": 1,
+    "kind": "snapshot",
+    "target": {
+      "kind": "worker",
+      "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+      "slice_id": "e5c88109-31f1-4956-9ccb-0f73fbe7bf29",
+      "attempt_id": "0a46fe90-b766-4bec-b210-9c3708a59457"
+    },
+    "conversation_id": "worker-a",
+    "cursor": "worker-a-s0",
+    "before": null,
+    "capabilities": {
+      "send": true,
+      "cancel": false,
+      "finish": true,
+      "activity": true,
+      "displayable_thinking": false,
+      "permission_responses": true,
+      "question_responses": false
+    },
+    "turns": [
+      {
+        "id": "worker-t",
+        "order": 1,
+        "role": "worker",
+        "request_id": "c366693d-9340-4f30-83e0-96ed4a742020",
+        "status": "running",
+        "user_text": "Update both sign-in entry points.",
+        "started_at": "2026-12-16T09:15:00Z",
+        "ended_at": null,
+        "error_code": null
+      }
+    ],
+    "parts": [
+      {
+        "id": "explore",
+        "turn_id": "worker-t",
+        "order": 1,
+        "parent_id": null,
+        "actions": [],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "exploration",
+        "title": "Sign-in entry points",
+        "status": "running",
+        "exploration_id": "fccab4d4-0e40-45a1-a124-66b826b57098"
+      },
+      {
+        "id": "tool-api",
+        "turn_id": "worker-t",
+        "order": 2,
+        "parent_id": "explore",
+        "actions": [],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "tool",
+        "tool": "edit",
+        "title": "Edit sign-in",
+        "category": "edit",
+        "status": "running",
+        "input": {
+          "path": "src/sign-in.ts"
+        },
+        "details_truncated": false
+      },
+      {
+        "id": "tool-desktop",
+        "turn_id": "worker-t",
+        "order": 3,
+        "parent_id": null,
+        "actions": [],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "tool",
+        "tool": "edit",
+        "title": "Edit sign-in",
+        "category": "edit",
+        "status": "running",
+        "input": {
+          "path": "src/sign-in.ts"
+        },
+        "details_truncated": false
+      },
+      {
+        "id": "request",
+        "turn_id": "worker-t",
+        "order": 4,
+        "parent_id": null,
+        "actions": [
+          {
+            "kind": "respond_permission",
+            "label": "Deny",
+            "attempt_id": "0a46fe90-b766-4bec-b210-9c3708a59457",
+            "permission_id": "2f185241-fa13-4af8-8df7-4c7808b38d14",
+            "option_id": "deny"
+          }
+        ],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "permission",
+        "title": "Run offline tests",
+        "detail": "Approval required for this command.",
+        "state": "pending"
+      },
+      {
+        "id": "worker-p",
+        "turn_id": "worker-t",
+        "order": 5,
+        "parent_id": null,
+        "actions": [],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "reply",
+        "markdown": "Updated",
+        "streaming": true
+      }
+    ]
+  },
+  "feed": [
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "worker",
+        "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+        "slice_id": "e5c88109-31f1-4956-9ccb-0f73fbe7bf29",
+        "attempt_id": "0a46fe90-b766-4bec-b210-9c3708a59457"
+      },
+      "conversation_id": "worker-a",
+      "cursor": "worker-a-s1",
+      "has_more": true,
+      "updates": [
+        {
+          "seq": 1,
+          "kind": "part_upsert",
+          "part": {
+            "id": "tool-desktop",
+            "turn_id": "worker-t",
+            "order": 3,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "tool",
+            "tool": "edit",
+            "title": "Edit sign-in",
+            "category": "edit",
+            "status": "completed",
+            "input": {
+              "path": "src/sign-in.ts"
+            },
+            "details_truncated": false,
+            "files": [
+              {
+                "change": "modified",
+                "reference": {
+                  "kind": "file",
+                  "project_id": "59d7fb74-3f6d-4ef0-9e19-ca97640d1fd6",
+                  "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "path": "src/sign-in.ts"
+                }
+              }
+            ],
+            "result": {
+              "lines": 3
+            }
+          }
+        },
+        {
+          "seq": 2,
+          "kind": "part_upsert",
+          "part": {
+            "id": "request",
+            "turn_id": "worker-t",
+            "order": 4,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "permission",
+            "title": "Run offline tests",
+            "detail": "Approval required for this command.",
+            "state": "denied"
+          }
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "worker",
+        "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+        "slice_id": "e5c88109-31f1-4956-9ccb-0f73fbe7bf29",
+        "attempt_id": "0a46fe90-b766-4bec-b210-9c3708a59457"
+      },
+      "conversation_id": "worker-a",
+      "cursor": "worker-a-s2",
+      "has_more": false,
+      "updates": [
+        {
+          "seq": 3,
+          "kind": "part_upsert",
+          "part": {
+            "id": "tool-api",
+            "turn_id": "worker-t",
+            "order": 2,
+            "parent_id": "explore",
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "tool",
+            "tool": "edit",
+            "title": "Edit sign-in",
+            "category": "edit",
+            "status": "completed",
+            "input": {
+              "path": "src/sign-in.ts"
+            },
+            "details_truncated": false,
+            "files": [
+              {
+                "change": "modified",
+                "reference": {
+                  "kind": "file",
+                  "project_id": "e45b59aa-6d8e-449b-ae05-3586ce16c034",
+                  "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "path": "src/sign-in.ts"
+                }
+              }
+            ],
+            "result": {
+              "lines": 2
+            }
+          }
+        },
+        {
+          "seq": 4,
+          "kind": "part_upsert",
+          "part": {
+            "id": "explore",
+            "turn_id": "worker-t",
+            "order": 1,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "exploration",
+            "title": "Sign-in entry points",
+            "status": "completed",
+            "exploration_id": "fccab4d4-0e40-45a1-a124-66b826b57098"
+          }
+        },
+        {
+          "seq": 5,
+          "kind": "part_upsert",
+          "part": {
+            "id": "worker-p",
+            "turn_id": "worker-t",
+            "order": 5,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "reply",
+            "markdown": "Updated both files.",
+            "streaming": false
+          }
+        },
+        {
+          "seq": 6,
+          "kind": "turn_upsert",
+          "turn": {
+            "id": "worker-t",
+            "order": 1,
+            "role": "worker",
+            "request_id": "c366693d-9340-4f30-83e0-96ed4a742020",
+            "status": "completed",
+            "user_text": "Update both sign-in entry points.",
+            "started_at": "2026-12-16T09:15:00Z",
+            "ended_at": "2026-12-16T09:15:08Z",
+            "error_code": null
+          }
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "worker",
+        "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+        "slice_id": "e5c88109-31f1-4956-9ccb-0f73fbe7bf29",
+        "attempt_id": "0a46fe90-b766-4bec-b210-9c3708a59457"
+      },
+      "conversation_id": "worker-a",
+      "cursor": "worker-a-s1",
+      "has_more": true,
+      "updates": [
+        {
+          "seq": 1,
+          "kind": "part_upsert",
+          "part": {
+            "id": "tool-desktop",
+            "turn_id": "worker-t",
+            "order": 3,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "tool",
+            "tool": "edit",
+            "title": "Edit sign-in",
+            "category": "edit",
+            "status": "completed",
+            "input": {
+              "path": "src/sign-in.ts"
+            },
+            "details_truncated": false,
+            "files": [
+              {
+                "change": "modified",
+                "reference": {
+                  "kind": "file",
+                  "project_id": "59d7fb74-3f6d-4ef0-9e19-ca97640d1fd6",
+                  "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "path": "src/sign-in.ts"
+                }
+              }
+            ],
+            "result": {
+              "lines": 3
+            }
+          }
+        },
+        {
+          "seq": 2,
+          "kind": "part_upsert",
+          "part": {
+            "id": "request",
+            "turn_id": "worker-t",
+            "order": 4,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "permission",
+            "title": "Run offline tests",
+            "detail": "Approval required for this command.",
+            "state": "denied"
+          }
+        }
+      ]
+    }
+  ],
+  "expect": {
+    "duplicate_page": "worker-a-s1",
+    "late_result_keeps_original_order": true,
+    "file_count": 2,
+    "permission_state": "denied",
+    "summary": "Updated both files."
+  }
+}

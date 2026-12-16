@@ -15,10 +15,12 @@ export function selectionLabel(s: AgentSelection | null, compact = false) {
     s.profile_id ? "profile " + s.profile_id : "no profile",
   ].join(" · ");
 }
-export function Review(props: { brief: Brief; projects: ProjectBase[] }) {
+export function Review(props: { brief: Brief; projects: ProjectBase[]; compact?: boolean }) {
   return (
     <View class="gap-2">
-      <Text class="text-base font-semibold text-foreground">{props.brief.title}</Text>
+      <If when={!props.compact}>
+        <Text class="text-base font-semibold text-foreground">{props.brief.title}</Text>
+      </If>
       <Text class="text-sm text-foreground">{props.brief.objective}</Text>
       <Text class="text-sm text-muted-foreground">Constraints</Text>
       <Text class="text-sm text-foreground">{props.brief.constraints.join("\n") || "None"}</Text>
@@ -26,14 +28,18 @@ export function Review(props: { brief: Brief; projects: ProjectBase[] }) {
       <Text class="text-sm text-foreground">{props.brief.acceptance_criteria.join("\n")}</Text>
       <Text class="text-sm text-muted-foreground">Exploration evidence</Text>
       <Text class="text-sm text-foreground">
-        {props.brief.exploration_ids.join("\n") || "None linked"}
+        {props.compact && props.brief.exploration_ids.length
+          ? String(props.brief.exploration_ids.length) + " linked"
+          : props.brief.exploration_ids.join("\n") || "None linked"}
       </Text>
       <Text class="text-sm text-muted-foreground">Reviewed repositories</Text>
       <Each of={props.projects} key={(p) => p.project_id}>
         {(p) => (
           <View class="gap-1">
             <Text class="text-sm font-medium text-foreground">{p().name}</Text>
-            <Text class="text-xs text-muted-foreground">{p().project_id}</Text>
+            <If when={!props.compact}>
+              <Text class="text-xs text-muted-foreground">{p().project_id}</Text>
+            </If>
             <Text class="text-sm text-foreground">{p().base_branch}</Text>
             <Text class="text-xs text-muted-foreground">{p().base_commit}</Text>
           </View>

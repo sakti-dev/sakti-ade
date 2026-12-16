@@ -1,0 +1,54 @@
+{
+  "snapshot": {
+    "version": 1,
+    "kind": "snapshot",
+    "target": {
+      "kind": "captain"
+    },
+    "conversation_id": "captain-failure",
+    "cursor": "captain-failure-s0",
+    "before": null,
+    "capabilities": {
+      "send": true,
+      "cancel": false,
+      "finish": false,
+      "activity": false,
+      "displayable_thinking": false,
+      "permission_responses": false,
+      "question_responses": false
+    },
+    "turns": [
+      {
+        "id": "failure-t",
+        "order": 1,
+        "role": "captain",
+        "request_id": "c366693d-9340-4f30-83e0-96ed4a742020",
+        "status": "failed",
+        "user_text": "Check sign-in",
+        "started_at": "2026-12-16T09:15:00Z",
+        "ended_at": "2026-12-16T09:15:08Z",
+        "error_code": "harness_timeout"
+      }
+    ],
+    "parts": [
+      {
+        "id": "fail-p",
+        "turn_id": "failure-t",
+        "order": 1,
+        "parent_id": null,
+        "actions": [],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "reply",
+        "markdown": "Preliminary findings.",
+        "streaming": false
+      }
+    ]
+  },
+  "feed": [],
+  "expect": {
+    "keep_partial": true,
+    "show_one_error": true,
+    "show_proposal": false
+  }
+}

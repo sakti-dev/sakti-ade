@@ -141,3 +141,170 @@ test("reopens in Verify and retains that phase through a stale Host response", a
   expect(app.shows("Mission · Verify")).toBe(true);
   expect(app.shows("Mission · Specify")).toBe(false);
 });
+
+test("Work Slice clicks open one tab per attempt and Worker writes preserve their request identity", async () => {
+  const api = "2b4e626e-efaa-4e77-8fa2-bb26e114c07c";
+  const ui = "7e5ac027-ca47-4b49-9991-e252a556f78f";
+  const old = "f22465ec-8b8b-4f2b-9b5b-89293719556b";
+  const apiRoot = url + "/work-slices/api";
+  const uiRoot = url + "/work-slices/desktop";
+  const suffix = (attempt: string, afterReply = 0, afterMessage = 0) =>
+    "/chat?attempt_id=" +
+    attempt +
+    "&after_message=" +
+    afterMessage +
+    "&after_reply=" +
+    afterReply +
+    "&limit=25";
+  let finished = false;
+  const sent: { attempt_id: string; request_id: string; text: string }[] = [];
+  const finishes: string[] = [];
+  const scope = (slice: string) => ({
+    mission_id: mission.mission_id,
+    build_id: ready.build_id,
+    slice_id: slice,
+  });
+  const reply = (generation: number, text: string, message_sequence: number | null = null) => ({
+    generation,
+    text,
+    message_sequence,
+    running: false,
+    error_code: null,
+  });
+  const response = (slice: string, attempt: string, can_send: boolean, text: string) => ({
+    ...scope(slice),
+    attempt_id: attempt,
+    chat_state: can_send ? "open" : "closed",
+    can_send,
+    messages: [],
+    replies: [reply(1, text)],
+    next_message_cursor: null,
+    next_reply_cursor: null,
+  });
+  const summary = (id: string, state: string) => ({
+    attempt_id: id,
+    preparation_state: "prepared",
+    worker_state: state,
+    error_code: null,
+    integrated: false,
+  });
+  const app = await open("../App.tsx", {
+    ...desktop,
+    storage: saved,
+    network: {
+      ...network,
+      [url + "/lifecycle"]: phase("build", 1),
+      [url + "/specification"]: { body: approvedSpec },
+      [url + "/build"]: { body: ready },
+      [url + "/work-slices"]: {
+        body: {
+          build_id: ready.build_id,
+          graph_state: "ready",
+          slices: [
+            {
+              id: "api",
+              title: "API contract",
+              project_id: mission.projects[0].project_id,
+              depends_on: [],
+              state: "prepared",
+              attempt: { attempt_id: api, error_code: null },
+            },
+            {
+              id: "desktop",
+              title: "Desktop sign-in",
+              project_id: mission.projects[1].project_id,
+              depends_on: ["api"],
+              state: "prepared",
+              attempt: { attempt_id: ui, error_code: null },
+            },
+          ],
+        },
+      },
+      [apiRoot + suffix(api)]: () => {
+        const chat = response("api", api, !finished, "## API started");
+        const receipt = sent[1];
+        return {
+          body: receipt
+            ? {
+                ...chat,
+                messages: [{ ...receipt, sequence: 1, status: "replied", reply_generation: 26 }],
+                replies: Array.from({ length: 25 }, (_, i) =>
+                  reply(i + 1, i === 0 ? "## API started" : "API update " + (i + 1)),
+                ),
+                next_reply_cursor: 25,
+              }
+            : chat,
+        };
+      },
+      [apiRoot + suffix(api, 25, 1)]: () => ({
+        body: {
+          ...response("api", api, !finished, ""),
+          replies: [reply(26, "**Checks passed.**", 1)],
+        },
+      }),
+      [uiRoot + suffix(ui)]: { body: response("desktop", ui, true, "Desktop started.") },
+      [apiRoot + suffix(old)]: {
+        body: response("api", old, false, "Partial reply from the old attempt."),
+      },
+      [apiRoot + "/attempts"]: {
+        body: {
+          ...scope("api"),
+          current: summary(api, "running"),
+          previous: [summary(old, "interrupted")],
+          next_cursor: null,
+        },
+      },
+      ["POST " + apiRoot + "/chat/messages"]: (req) => {
+        const input = JSON.parse(req.body!);
+        sent.push(input);
+        return sent.length === 1
+          ? { error: "Response lost" }
+          : {
+              status: 200,
+              body: { ...input, sequence: 1, status: "queued", reply_generation: null },
+            };
+      },
+      ["POST " + apiRoot + "/chat/finish"]: (req) => {
+        const input = JSON.parse(req.body!);
+        finishes.push(input.attempt_id);
+        finished = true;
+        return { status: 202, body: input };
+      },
+    },
+  });
+  await app.press("label:Open Worker: API contract");
+  await app.waitFor("API started");
+  const apiComposer = "id:worker-message-" + api;
+  await app.type(apiComposer, "Run API checks.");
+  await app.press("id:composer-send");
+  await app.waitFor("Retry same Worker request");
+  await app.press("Retry same Worker request");
+  await app.waitFor("Checks passed.");
+  expect(sent.length).toBe(2);
+  expect(sent[0]).toEqual(sent[1]);
+  expect(sent[0].attempt_id).toBe(api);
+  expect(app.requests().some(({ url }) => url === apiRoot + suffix(api, 25, 1))).toBe(true);
+
+  await app.press("role:tab[Mission]");
+  await app.press("label:Open Worker: Desktop sign-in");
+  await app.waitFor("Desktop started.");
+  await app.type("id:worker-message-" + ui, "Retain the Desktop draft");
+  await app.press("role:tab[Mission]");
+  await app.press("label:Open Worker: API contract");
+  expect(app.texts().filter((text) => text === "API contract").length).toBe(2);
+  await app.press("Attempts");
+  await app.press("Previous attempt 1 · interrupted");
+  await app.waitFor("Partial reply from the old attempt.");
+  expect(app.shows("label:Message Worker")).toBe(false);
+  await app.press("role:tab[Worker: API contract]");
+  await app.press("Finish Worker chat");
+  expect(finishes).toEqual([]);
+  await app.press("Confirm finish");
+  await app.waitFor("Chat finished");
+  expect(finishes).toEqual([api]);
+  expect(app.shows(apiComposer)).toBe(false);
+  await app.press("role:tab[Worker: Desktop sign-in]");
+  expect(app.value("id:worker-message-" + ui)).toBe("Retain the Desktop draft");
+  await app.press("label:Close Worker: Desktop sign-in");
+  expect(app.requests().filter((entry) => entry.method === "POST").length).toBe(3);
+});

@@ -1,15 +1,17 @@
-import { createMotion, effect, List, signal, Text, View, windowSize, type JSX } from "nsh";
+import { createMotion, effect, signal, Text, View, type JSX } from "nsh";
 import type { PlanTurn } from "./plan-api";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { ExplorationCard } from "./ExplorationCard";
-import { MissionProposalList } from "../mission/proposals/MissionProposalList";
+import { MissionProposalCard } from "~/domains/mission/proposals/MissionProposalCard";
 import {
   useCaptainConversation,
   type CaptainScope,
   type ConversationLink,
 } from "./hooks/useCaptainConversation";
 import { ChatComposer } from "../chat/components/ChatComposer";
-import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
+import { ChatTurn } from "~/domains/chat/components/ChatTurn";
+import { ChatWindow } from "~/domains/chat/components/ChatWindow";
+import { useCaptainProposals } from "./hooks/useCaptainProposals";
 import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
 import { useModelPicker } from "~/domains/agents/useModelPicker";
 
@@ -33,13 +35,6 @@ function failureText(turn: PlanTurn) {
   return turn.error_code ? turnFeedback[turn.error_code] : "";
 }
 
-function chatInset() {
-  const { width } = windowSize();
-  if (width <= 990) return 13;
-  if (width <= 1200) return 16;
-  return Math.min(42, width * 0.023);
-}
-
 export function CaptainScreen(props: {
   scope: CaptainScope;
   projectScope?: JSX.Element;
@@ -48,13 +43,13 @@ export function CaptainScreen(props: {
 }) {
   const entrance = createMotion({ enter: "fadeInUp", duration: 240 });
   const openExploration = signal<string | null>(null);
-  const composerHeight = signal(0);
   const picker = useModelPicker();
   const { turns, draft, link, sending, notice, running, canSend, send } = useCaptainConversation(
     props.scope,
     picker.selection,
   );
   effect(() => props.onConnectionChange(link()));
+  const proposalFor = useCaptainProposals(() => !!turns().length && link() === "online");
 
   return (
     <View
@@ -67,53 +62,40 @@ export function CaptainScreen(props: {
       >
         <Text class="text-base font-semibold text-foreground">Captain</Text>
       </View>
-      <View class="relative min-h-0 flex-1">
-        <If when={turns().length === 0 && link() === "online"}>
-          <View class="flex-1 items-center justify-center px-4">
+      <ChatWindow
+        turns={turns()}
+        keyOf={(turn) => turn.request_id}
+        transcriptId="captain-transcript"
+        composerId="captain-composer-dock"
+        label="Captain conversation"
+        showComposer
+        empty={
+          <If when={link() === "online"}>
             <Text class="text-sm text-muted-foreground">Start a conversation with Captain.</Text>
-          </View>
-        </If>
-        <If when={turns().length > 0}>
-          <List
-            testID="captain-transcript"
-            each={[...turns()].reverse()}
-            inverted
-            header={<View style={{ height: composerHeight() }} />}
-            keyExtractor={(turn) => turn.request_id}
-            estimatedItemSize={120}
-            class="min-w-0 flex-1"
-            contentStyle={{ paddingHorizontal: chatInset() }}
-          >
-            {(turn) => (
-              <View class="w-full max-w-[890px] gap-3 self-center border-b border-border py-4">
-                <View class="gap-1 rounded-xl bg-muted px-3 py-2">
-                  <Text class="text-sm font-medium text-muted-foreground">You</Text>
-                  <Text class="text-sm text-foreground">{turn().user_text}</Text>
-                  <Each of={turn().project_scope} key={(project) => project.project_id}>
-                    {(project) => (
-                      <Text class="text-xs text-muted-foreground">
-                        {`${project().name} · ${project().commit ?? "Revision not resolved"}`}
-                      </Text>
-                    )}
-                  </Each>
-                </View>
-                <View class="gap-1">
-                  <Text class="text-sm font-medium text-muted-foreground">Captain</Text>
-                  <If when={!!turn().assistant_text}>
-                    <ChatMarkdown
-                      markdown={turn().assistant_text}
-                      streaming={turn().status === "running"}
-                    />
-                  </If>
-                  <If when={!!turn().error_code}>
-                    <Text class="text-sm text-destructive">{failureText(turn())}</Text>
-                  </If>
-                  <If when={turn().status === "completed"}>
-                    <MissionProposalList
-                      originRequestId={turn().request_id}
-                      onOpenMission={props.onOpenMission}
-                    />
-                  </If>
+          </If>
+        }
+        renderTurn={(turn) => (
+          <ChatTurn
+            turn={{
+              id: turn().request_id,
+              author: "Captain",
+              userText: turn().user_text,
+              reply: turn().assistant_text,
+              status: turn().status,
+              error: failureText(turn()),
+            }}
+            provenance={
+              <Each of={turn().project_scope} key={(project) => project.project_id}>
+                {(project) => (
+                  <Text class="text-xs text-muted-foreground">
+                    {`${project().name} · ${project().commit ?? "Revision not resolved"}`}
+                  </Text>
+                )}
+              </Each>
+            }
+            afterReply={
+              <If when={turn().exploration_id || proposalFor(turn().request_id)}>
+                <View class="gap-2">
                   <If when={turn().exploration_id}>
                     {(id) => (
                       <View class="gap-2">
@@ -131,21 +113,26 @@ export function CaptainScreen(props: {
                       </View>
                     )}
                   </If>
+                  <If when={proposalFor(turn().request_id)}>
+                    {(proposal) => (
+                      <Each of={[proposal().proposal_id]} key={(id) => id}>
+                        {() => (
+                          <MissionProposalCard
+                            initial={proposal()}
+                            compact
+                            onOpenMission={props.onOpenMission}
+                          />
+                        )}
+                      </Each>
+                    )}
+                  </If>
                 </View>
-              </View>
-            )}
-          </List>
-        </If>
-        <View
-          testID="captain-composer-dock"
-          class="absolute inset-x-0 bottom-0 pb-[15px] pt-[6px]"
-          style={{ paddingHorizontal: chatInset(), pointerEvents: "box-none" }}
-          onLayout={({ bounds }) => composerHeight.set(bounds.size.height)}
-        >
-          <View
-            class="w-full max-w-[890px] gap-2 self-center"
-            style={{ pointerEvents: "box-none" }}
-          >
+              </If>
+            }
+          />
+        )}
+        composer={
+          <View class="gap-2">
             <If when={running() || sending()}>
               <Text class="text-sm text-muted-foreground">
                 {sending() ? "Sending…" : "Waiting for Plan…"}
@@ -165,8 +152,8 @@ export function CaptainScreen(props: {
               onSend={() => void send()}
             />
           </View>
-        </View>
-      </View>
+        }
+      />
     </View>
   );
 }

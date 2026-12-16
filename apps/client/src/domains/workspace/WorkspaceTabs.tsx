@@ -1,10 +1,11 @@
 import { Scroll, Text, View, type ViewRef } from "nsh";
 import { Button, Tab, Tabs, Tooltip } from "nsh/base";
 
-type Item = { id: string; label: string; description: string };
+type Item = { id: string; label: string; description: string; closable?: boolean };
 
 export function WorkspaceTabs(props: {
   items: Item[];
+  label?: string;
   selected: string | null;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
@@ -23,7 +24,7 @@ export function WorkspaceTabs(props: {
     <Scroll horizontal scrollbar={false} class="h-9 min-w-0 shrink-0 bg-dock">
       <Tabs
         orientation="horizontal"
-        accessibilityLabel="Repository tabs"
+        accessibilityLabel={props.label ?? "Repository tabs"}
         class="h-9 flex-row gap-1"
       >
         <Each of={props.items} key={(item) => item.id}>
@@ -55,13 +56,15 @@ export function WorkspaceTabs(props: {
                   </Text>
                 </Tooltip>
               </Tab>
-              <Button
-                accessibilityLabel={"Close " + item().description}
-                class="mr-2 size-5 shrink-0 items-center justify-center rounded-full hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                onPress={() => close(item().id)}
-              >
-                <Text class="text-sm leading-none text-muted-foreground">×</Text>
-              </Button>
+              <If when={item().closable !== false}>
+                <Button
+                  accessibilityLabel={"Close " + item().description}
+                  class="mr-2 size-5 shrink-0 items-center justify-center rounded-full hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                  onPress={() => close(item().id)}
+                >
+                  <Text class="text-sm leading-none text-muted-foreground">×</Text>
+                </Button>
+              </If>
             </View>
           )}
         </Each>

@@ -205,8 +205,8 @@ test("Scripts expands the split group and previews both commands", async () => {
   await app.waitFor("Script preview", { state: "gone" });
 });
 
-test("Captain floats the composer over a full-height transcript", async () => {
-  const turns = Array.from({ length: 24 }, (_, index) => ({
+test("Captain floats the composer over a full-height transcript and can jump to latest", async () => {
+  const turns = Array.from({ length: 120 }, (_, index) => ({
     request_id: `6a1c206b-2e9e-45fa-9a0d-${String(index).padStart(12, "0")}`,
     status: "interrupted",
     user_text: `Question ${index + 1}`,
@@ -227,17 +227,23 @@ test("Captain floats the composer over a full-height transcript", async () => {
   });
   const transcript = "id:captain-transcript";
   const composer = "id:captain-composer-dock";
-  await app.waitFor("Reply 24");
+  await app.waitFor("Reply 120");
   const list = app.layout(transcript)!;
   const dock = app.layout(composer)!;
   expect(Math.abs(list.y + list.height - dock.y - dock.height)).toBeLessThan(2);
-  const reply = app.layout("Reply 24")!;
+  const reply = app.layout("Reply 120")!;
   expect(reply.y + reply.height).toBeLessThan(dock.y);
   await app.scroll(transcript, -300);
-  await app.waitUntil(() => (app.layout("Reply 24")?.y ?? Infinity) > reply.y);
+  await app.waitUntil(() => (app.layout("Reply 120")?.y ?? Infinity) > reply.y);
   expect(app.layout(composer)).toEqual(dock);
   expect(app.layout(transcript)).toEqual(list);
   await app.type("id:plan-message", "A draft");
+  expect(app.value("id:plan-message")).toBe("A draft");
+  await app.press("Jump to latest");
+  await app.waitUntil(() => {
+    const latest = app.layout("Reply 120");
+    return !!latest && latest.y + latest.height < dock.y;
+  });
   expect(app.value("id:plan-message")).toBe("A draft");
 });
 

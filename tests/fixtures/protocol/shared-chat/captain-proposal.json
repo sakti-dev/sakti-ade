@@ -1,0 +1,220 @@
+{
+  "snapshot": {
+    "version": 1,
+    "kind": "snapshot",
+    "target": {
+      "kind": "captain"
+    },
+    "conversation_id": "captain-global",
+    "cursor": "captain-global-s0",
+    "before": null,
+    "capabilities": {
+      "send": true,
+      "cancel": false,
+      "finish": false,
+      "activity": false,
+      "displayable_thinking": false,
+      "permission_responses": false,
+      "question_responses": false
+    },
+    "turns": [
+      {
+        "id": "t1",
+        "order": 1,
+        "role": "captain",
+        "request_id": "ed9288ca-7ebd-4756-a62d-5a5b15253ef7",
+        "status": "completed",
+        "user_text": "What can we work on?",
+        "started_at": "2026-12-16T09:15:00Z",
+        "ended_at": "2026-12-16T09:15:08Z",
+        "error_code": null
+      },
+      {
+        "id": "t2",
+        "order": 2,
+        "role": "captain",
+        "request_id": "c366693d-9340-4f30-83e0-96ed4a742020",
+        "status": "running",
+        "user_text": "Draft a Mission",
+        "started_at": "2026-12-16T09:15:00Z",
+        "ended_at": null,
+        "error_code": null
+      }
+    ],
+    "parts": [
+      {
+        "id": "p1",
+        "turn_id": "t1",
+        "order": 1,
+        "parent_id": null,
+        "actions": [],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "reply",
+        "markdown": "We can improve sign-in.",
+        "streaming": false
+      },
+      {
+        "id": "p2",
+        "turn_id": "t2",
+        "order": 1,
+        "parent_id": null,
+        "actions": [],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "reply",
+        "markdown": "## Sign-in",
+        "streaming": true
+      }
+    ]
+  },
+  "feed": [
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "captain"
+      },
+      "conversation_id": "captain-global",
+      "cursor": "captain-global-s1",
+      "has_more": false,
+      "updates": [
+        {
+          "seq": 1,
+          "kind": "part_upsert",
+          "part": {
+            "id": "p3",
+            "turn_id": "t2",
+            "order": 2,
+            "parent_id": null,
+            "actions": [
+              {
+                "kind": "approve_proposal",
+                "label": "Create Mission",
+                "proposal_id": "6a054158-4e09-4a59-aac3-c16f1969c845",
+                "expected_revision": 3
+              }
+            ],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "transition",
+            "stage": "plan_to_specify",
+            "state": "pending",
+            "title": "Sign-in rollout",
+            "detail": "Keep email sign-in available.",
+            "references": [
+              {
+                "kind": "proposal",
+                "proposal_id": "6a054158-4e09-4a59-aac3-c16f1969c845",
+                "revision": 3
+              }
+            ]
+          }
+        },
+        {
+          "seq": 2,
+          "kind": "part_upsert",
+          "part": {
+            "id": "p2",
+            "turn_id": "t2",
+            "order": 1,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "reply",
+            "markdown": "## Sign-in\n\nEmail sign-in stays available.",
+            "streaming": true
+          }
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "captain"
+      },
+      "conversation_id": "captain-global",
+      "cursor": "captain-global-s2",
+      "has_more": false,
+      "updates": [
+        {
+          "seq": 3,
+          "kind": "part_upsert",
+          "part": {
+            "id": "p2",
+            "turn_id": "t2",
+            "order": 1,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "reply",
+            "markdown": "## Sign-in\n\nEmail sign-in stays available.",
+            "streaming": false
+          }
+        },
+        {
+          "seq": 4,
+          "kind": "turn_upsert",
+          "turn": {
+            "id": "t2",
+            "order": 2,
+            "role": "captain",
+            "request_id": "c366693d-9340-4f30-83e0-96ed4a742020",
+            "status": "completed",
+            "user_text": "Draft a Mission",
+            "started_at": "2026-12-16T09:15:00Z",
+            "ended_at": "2026-12-16T09:15:08Z",
+            "error_code": null
+          }
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "captain"
+      },
+      "conversation_id": "captain-global",
+      "cursor": "captain-global-s3",
+      "has_more": false,
+      "updates": [
+        {
+          "seq": 5,
+          "kind": "part_upsert",
+          "part": {
+            "id": "p3",
+            "turn_id": "t2",
+            "order": 2,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "transition",
+            "stage": "plan_to_specify",
+            "state": "applied",
+            "title": "Sign-in rollout",
+            "detail": "Keep email sign-in available.",
+            "references": [
+              {
+                "kind": "proposal",
+                "proposal_id": "6a054158-4e09-4a59-aac3-c16f1969c845",
+                "revision": 3
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "expect": {
+    "ordinary_turn": "t1",
+    "proposal_turn": "t2",
+    "proposal_part": "p3",
+    "proposal_can_arrive_before_completed_turn": true,
+    "ambiguous_approval_retries_same_write_request_id": true
+  }
+}

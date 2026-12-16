@@ -67,9 +67,11 @@ The main pane starts immediately beside Inbox and below the shared header. Use a
 | Turn a runtime on or off | Keep the switch Off during installation and readiness checks. Move it after Host confirmation and show progress or setup requirements in place. | Immediate after confirmation |
 | Switch conversation, return from Settings, or reconnect | Keep geometry stable and update visible content or status together | Same |
 
-### Captain composer
+### Shared chat window
 
-Float the single rounded composer above the bottom of the Captain transcript. Keep the scrollbar at the pane edge for the transcript’s full height. Let messages scroll behind the composer and leave enough room at the latest end to read the final reply. Place the multiline input above a toolbar with attachment and permissions on the left, and voice and the circular Send control on the right. Enter submits and Shift+Enter inserts a line break.
+Captain and Specify share the centered transcript, right-aligned user bubbles, full-width Markdown replies, and floating composer. Keep transition cards on the same insets as the reply. A proposal card opens its review details in place, and its primary action is visible in the footer. Ordinary replies have no proposal controls.
+
+Float the single rounded composer above the bottom of the transcript. Keep the scrollbar at the pane edge for the transcript’s full height. Let messages scroll behind the composer and leave enough room at the latest end to read the final reply. Place the multiline input above a toolbar with attachment and permissions on the left, and voice and the circular Send control on the right. Enter submits and Shift+Enter inserts a line break.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
@@ -189,3 +191,13 @@ Show the script name and command on compact rows. Put the group’s disclosure c
 | --- | --- | --- |
 | Chat tabs and inline actions | Existing hover and focus states, with short background transitions | Action states update immediately |
 | Transcript and composer | Keep the composer anchored while the transcript grows; reserve its measured height at the latest end | Same layout and scroll behavior |
+
+### Worker conversations
+
+Use the mockup’s collapsible Work Slices graph and compact Worker banner. One click opens the current attempt in a Mission tab. The attempt chooser can open earlier runs in separate tabs. Keep the shared transcript and composer geometry. Only enable sending when the Host confirms that attempt can accept a message.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Open a slice or switch attempts | Update the active tab’s fill and top highlight while the pane keeps its size | Immediate |
+| Expand or refresh Work Slices | Update the graph in place and keep its status header stable | Same |
+| Finish Worker chat | Keep the transcript mounted and disable sends while the Host drains the queue | Same |

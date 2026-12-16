@@ -1,0 +1,168 @@
+{
+  "snapshot": {
+    "version": 1,
+    "kind": "snapshot",
+    "target": {
+      "kind": "mission",
+      "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2"
+    },
+    "conversation_id": "specify-m1",
+    "cursor": "specify-m1-s0",
+    "before": null,
+    "capabilities": {
+      "send": true,
+      "cancel": true,
+      "finish": false,
+      "activity": false,
+      "displayable_thinking": false,
+      "permission_responses": false,
+      "question_responses": false
+    },
+    "turns": [
+      {
+        "id": "spec-t",
+        "order": 1,
+        "role": "leader",
+        "request_id": "c366693d-9340-4f30-83e0-96ed4a742020",
+        "status": "completed",
+        "user_text": "Keep email sign-in.",
+        "started_at": "2026-12-16T09:15:00Z",
+        "ended_at": "2026-12-16T09:15:08Z",
+        "error_code": null
+      }
+    ],
+    "parts": [
+      {
+        "id": "spec-p",
+        "turn_id": "spec-t",
+        "order": 1,
+        "parent_id": null,
+        "actions": [],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "reply",
+        "markdown": "Email sign-in stays available.",
+        "streaming": false
+      },
+      {
+        "id": "spec-card",
+        "turn_id": "spec-t",
+        "order": 2,
+        "parent_id": null,
+        "actions": [
+          {
+            "kind": "approve_specification",
+            "label": "Approve specification",
+            "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+            "expected_revision": 2
+          }
+        ],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "transition",
+        "stage": "specify_to_build",
+        "state": "pending",
+        "title": "Specification ready",
+        "detail": "Review the referenced specification.",
+        "references": [
+          {
+            "kind": "specification",
+            "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+            "revision": 2
+          }
+        ]
+      }
+    ]
+  },
+  "feed": [
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "mission",
+        "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2"
+      },
+      "conversation_id": "specify-m1",
+      "cursor": "specify-m1-s1",
+      "has_more": false,
+      "updates": [
+        {
+          "seq": 1,
+          "kind": "part_upsert",
+          "part": {
+            "id": "spec-card",
+            "turn_id": "spec-t",
+            "order": 2,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "transition",
+            "stage": "specify_to_build",
+            "state": "stale",
+            "title": "Specification ready",
+            "detail": "Review the referenced specification.",
+            "references": [
+              {
+                "kind": "specification",
+                "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+                "revision": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "mission",
+        "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2"
+      },
+      "conversation_id": "specify-m1",
+      "cursor": "specify-m1-s2",
+      "has_more": false,
+      "updates": [
+        {
+          "seq": 2,
+          "kind": "part_upsert",
+          "part": {
+            "id": "spec-card",
+            "turn_id": "spec-t",
+            "order": 2,
+            "parent_id": null,
+            "actions": [
+              {
+                "kind": "approve_specification",
+                "label": "Approve specification",
+                "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+                "expected_revision": 3
+              }
+            ],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "transition",
+            "stage": "specify_to_build",
+            "state": "pending",
+            "title": "Specification ready",
+            "detail": "Review the referenced specification.",
+            "references": [
+              {
+                "kind": "specification",
+                "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+                "revision": 3
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "expect": {
+    "stale_revision": 2,
+    "replacement_revision": 3,
+    "automatically_approve": false,
+    "retain_draft": true
+  }
+}

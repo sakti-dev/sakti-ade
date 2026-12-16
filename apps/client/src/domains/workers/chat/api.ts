@@ -1,0 +1,108 @@
+import { hostOrigin } from "~/shared/host/host-connection";
+import { record } from "~/domains/mission/wire";
+import {
+  attemptPage,
+  isWorkerMessage,
+  workerPage,
+  type WorkerSnapshot,
+  type WorkerTarget,
+} from "./wire";
+
+export class WorkerChatError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+  }
+}
+
+function path(target: Omit<WorkerTarget, "attempt">) {
+  return (
+    "/v1/missions/" +
+    encodeURIComponent(target.mission) +
+    "/work-slices/" +
+    encodeURIComponent(target.slice)
+  );
+}
+
+async function request(path: string, signal: AbortSignal, body?: object): Promise<unknown> {
+  const response = await fetch(hostOrigin + path, {
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    ...(body
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {}),
+  });
+  const value: unknown = await response.json();
+  if (body ? response.status === 202 || response.status === 200 : response.status === 200)
+    return value;
+  if (response.status < 500 && record(value) && typeof value.code === "string")
+    throw new WorkerChatError(value.code);
+  throw new Error("Worker chat unavailable");
+}
+
+export async function loadTranscript(
+  target: WorkerTarget,
+  owner: AbortSignal,
+): Promise<WorkerSnapshot> {
+  const signal = AbortSignal.any([owner, AbortSignal.timeout(10000)]);
+  let afterMessage = 0,
+    afterReply = 0;
+  const messages: WorkerSnapshot["messages"] = [],
+    replies: WorkerSnapshot["replies"] = [];
+  let page: WorkerSnapshot;
+  do {
+    const query =
+      "?attempt_id=" +
+      target.attempt +
+      "&after_message=" +
+      afterMessage +
+      "&after_reply=" +
+      afterReply +
+      "&limit=25";
+    page = workerPage(
+      await request(path(target) + "/chat" + query, signal),
+      target,
+      afterMessage,
+      afterReply,
+    );
+    messages.push(...page.messages);
+    replies.push(...page.replies);
+    afterMessage = page.messages.at(-1)?.sequence ?? afterMessage;
+    afterReply = page.replies.at(-1)?.generation ?? afterReply;
+  } while (page.next_message_cursor !== null || page.next_reply_cursor !== null);
+  return { ...page, messages, replies };
+}
+
+export type WorkerWrite =
+  | { kind: "message"; requestId: string; text: string }
+  | { kind: "finish"; requestId: string };
+
+export async function writeChat(target: WorkerTarget, op: WorkerWrite, signal: AbortSignal) {
+  const identity = { attempt_id: target.attempt, request_id: op.requestId };
+  const base = path(target) + "/chat";
+  if (op.kind === "message") {
+    const x = await request(base + "/messages", signal, { ...identity, text: op.text });
+    if (!isWorkerMessage(x, target.attempt) || x.request_id !== op.requestId || x.text !== op.text)
+      throw new Error("Invalid Worker message receipt");
+    return;
+  }
+  const x = await request(base + "/finish", signal, identity);
+  if (!record(x) || x.attempt_id !== identity.attempt_id || x.request_id !== identity.request_id)
+    throw new Error("Invalid Worker finish receipt");
+}
+
+export async function loadAttempts(
+  target: Omit<WorkerTarget, "attempt">,
+  signal: AbortSignal,
+  cursor?: string,
+) {
+  const query = cursor ? "?cursor=" + encodeURIComponent(cursor) : "";
+  const page = attemptPage(await request(path(target) + "/attempts" + query, signal), target);
+  if (cursor && page.previous.some((entry) => entry.attempt_id <= cursor))
+    throw new Error("Invalid Worker attempt cursor");
+  return page;
+}

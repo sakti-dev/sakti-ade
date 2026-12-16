@@ -205,7 +205,7 @@ test("refreshes and reuses the same ID and model when retrying an unconfirmed se
     agent_selection: agentSelection,
   });
   expect(attempts[1]).toEqual(attempts[0]);
-  const flows = app.requests().filter(({ url }) => url !== healthUrl && url !== boardUrl);
+  const flows = app.requests().filter(({ url }) => url === planUrl || url === turnsUrl);
   expect(flows.slice(-2).map(({ method }) => method)).toEqual(["GET", "POST"]);
 });
 

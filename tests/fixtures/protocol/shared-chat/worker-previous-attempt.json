@@ -1,0 +1,56 @@
+{
+  "snapshot": {
+    "version": 1,
+    "kind": "snapshot",
+    "target": {
+      "kind": "worker",
+      "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+      "slice_id": "e5c88109-31f1-4956-9ccb-0f73fbe7bf29",
+      "attempt_id": "4a274c81-028c-4d6d-8d30-e2250c54a408"
+    },
+    "conversation_id": "worker-previous",
+    "cursor": "worker-previous-s0",
+    "before": null,
+    "capabilities": {
+      "send": false,
+      "cancel": false,
+      "finish": false,
+      "activity": false,
+      "displayable_thinking": false,
+      "permission_responses": false,
+      "question_responses": false
+    },
+    "turns": [
+      {
+        "id": "attempt-original",
+        "order": 1,
+        "role": "worker",
+        "request_id": null,
+        "status": "interrupted",
+        "user_text": null,
+        "started_at": "2026-12-16T09:15:00Z",
+        "ended_at": "2026-12-16T09:15:08Z",
+        "error_code": "host_interrupted"
+      }
+    ],
+    "parts": [
+      {
+        "id": "old-p",
+        "turn_id": "attempt-original",
+        "order": 1,
+        "parent_id": null,
+        "actions": [],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "reply",
+        "markdown": "Partial work saved.",
+        "streaming": false
+      }
+    ]
+  },
+  "feed": [],
+  "expect": {
+    "composer": false,
+    "retains_partial_reply": true
+  }
+}

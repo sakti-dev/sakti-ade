@@ -98,13 +98,16 @@ function unique(ids: string[]) {
   return new Set(ids).size === ids.length;
 }
 export async function listProposals(
-  origin: string,
+  origin: string | undefined,
   signal: AbortSignal,
   after?: string,
   limit = 50,
 ) {
   const x = await request(
-    proposals + "?origin_request_id=" + requireId(origin) + "&" + params(limit, after),
+    proposals +
+      "?" +
+      (origin === undefined ? "" : "origin_request_id=" + requireId(origin) + "&") +
+      params(limit, after),
     signal,
     [200],
   );
@@ -114,7 +117,7 @@ export async function listProposals(
     !cursor(x.next_cursor) ||
     x.next_cursor === after ||
     !unique(x.proposals.map((p) => p.proposal_id)) ||
-    x.proposals.some((p) => p.origin_request_id !== origin) ||
+    (origin !== undefined && x.proposals.some((p) => p.origin_request_id !== origin)) ||
     (x.next_cursor !== null && !x.proposals.length)
   )
     throw invalid();

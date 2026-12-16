@@ -5,8 +5,7 @@ import catalog from "~/fixtures/protocol/agent/catalog.json";
 import preferences from "~/fixtures/protocol/agent/preferences.json";
 
 const origin = "http://127.0.0.1:47735";
-const list =
-  origin + "/v1/mission-proposals?origin_request_id=" + proposal.origin_request_id + "&limit=50";
+const list = origin + "/v1/mission-proposals?limit=50";
 
 for (const colorScheme of ["light", "dark"] as const) {
   test(`assembled navigation preserves Plan draft and uses the real picker (${colorScheme})`, async () => {
@@ -37,7 +36,19 @@ for (const colorScheme of ["light", "dark"] as const) {
       reducedMotion: true,
       network: {
         [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
-        [origin + "/v1/plan"]: { body: { turns: [completed] } },
+        [origin + "/v1/plan"]: {
+          body: {
+            turns: [
+              {
+                ...completed,
+                request_id: "44e52ddf-84b2-4236-b1da-f89b19724636",
+                user_text: "What can we do today?",
+                assistant_text: "We can improve search.",
+              },
+              completed,
+            ],
+          },
+        },
         [origin + "/v1/projects"]: { body: { projects: [] } },
         [origin + "/v1/agents"]: { body: catalog },
         [origin + "/v1/agent-preferences"]: { body: preferences },
@@ -61,10 +72,14 @@ for (const colorScheme of ["light", "dark"] as const) {
     expect(app.layout("id:settings-pane")?.y).toBe(settingsHeader.y + settingsHeader.height);
     await app.press("Back to workspace");
     expect(app.value("id:plan-message")).toBe("Keep this unsent draft");
-    await app.wait(510);
-    await app.waitFor("Approve revision 1");
+    await app.wait(1210);
+    await app.waitFor("Create Mission");
+    expect(app.texts().filter((value) => value === "Mission proposal").length).toBe(1);
+    expect(app.shows("Check for proposals")).toBe(false);
+    expect(app.requests().filter(({ url }) => url.includes("origin_request_id="))).toEqual([]);
+    await app.press("Open proposal");
     await app.waitFor("Suggested: Mistral Vibe with runtime defaults");
-    await app.press("Approve revision 1");
+    await app.press("Create Mission");
     await app.waitFor("Specify is ready.");
     expect(app.texts()).toContain("Proposal approved");
     await app.press("Back to Plan");

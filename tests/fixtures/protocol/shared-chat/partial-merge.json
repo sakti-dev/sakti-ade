@@ -1,0 +1,155 @@
+{
+  "snapshot": {
+    "version": 1,
+    "kind": "snapshot",
+    "target": {
+      "kind": "mission",
+      "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2"
+    },
+    "conversation_id": "mission-review",
+    "cursor": "mission-review-s0",
+    "before": null,
+    "capabilities": {
+      "send": false,
+      "cancel": false,
+      "finish": false,
+      "activity": false,
+      "displayable_thinking": false,
+      "permission_responses": false,
+      "question_responses": false
+    },
+    "turns": [
+      {
+        "id": "verify-t",
+        "order": 1,
+        "role": "verifier",
+        "request_id": "c366693d-9340-4f30-83e0-96ed4a742020",
+        "status": "completed",
+        "user_text": null,
+        "started_at": "2026-12-16T09:15:00Z",
+        "ended_at": "2026-12-16T09:15:08Z",
+        "error_code": null
+      }
+    ],
+    "parts": [
+      {
+        "id": "merge-card",
+        "turn_id": "verify-t",
+        "order": 1,
+        "parent_id": null,
+        "actions": [
+          {
+            "kind": "open_merge_review",
+            "label": "Review changes",
+            "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+            "lifecycle_version": 7
+          }
+        ],
+        "started_at": null,
+        "ended_at": null,
+        "kind": "transition",
+        "stage": "review_to_done",
+        "state": "pending",
+        "title": "Ready for review",
+        "detail": "Review both Project diffs.",
+        "references": [
+          {
+            "kind": "diff",
+            "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+            "build_id": "3904c877-42c0-4442-ab43-004964280723"
+          }
+        ]
+      }
+    ]
+  },
+  "feed": [
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "mission",
+        "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2"
+      },
+      "conversation_id": "mission-review",
+      "cursor": "mission-review-s1",
+      "has_more": false,
+      "updates": [
+        {
+          "seq": 1,
+          "kind": "part_upsert",
+          "part": {
+            "id": "merge-card",
+            "turn_id": "verify-t",
+            "order": 1,
+            "parent_id": null,
+            "actions": [
+              {
+                "kind": "open_merge_repair",
+                "label": "Review repair",
+                "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+                "lifecycle_version": 8
+              }
+            ],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "transition",
+            "stage": "review_to_done",
+            "state": "partial",
+            "title": "Ready for review",
+            "detail": "API merged. Desktop needs conflict repair.",
+            "references": [
+              {
+                "kind": "diff",
+                "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+                "build_id": "3904c877-42c0-4442-ab43-004964280723"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "kind": "changes",
+      "target": {
+        "kind": "mission",
+        "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2"
+      },
+      "conversation_id": "mission-review",
+      "cursor": "mission-review-s2",
+      "has_more": false,
+      "updates": [
+        {
+          "seq": 2,
+          "kind": "part_upsert",
+          "part": {
+            "id": "merge-card",
+            "turn_id": "verify-t",
+            "order": 1,
+            "parent_id": null,
+            "actions": [],
+            "started_at": null,
+            "ended_at": null,
+            "kind": "transition",
+            "stage": "review_to_done",
+            "state": "applied",
+            "title": "Ready for review",
+            "detail": "Both Projects merged.",
+            "references": [
+              {
+                "kind": "diff",
+                "mission_id": "0caf6000-0033-4bb6-a327-93ae87c721d2",
+                "build_id": "3904c877-42c0-4442-ab43-004964280723"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "expect": {
+    "phase_after_partial": "in_review",
+    "phase_after_confirmation": "done",
+    "repair_preserves_merged_projects": true
+  }
+}
