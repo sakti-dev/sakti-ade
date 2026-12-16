@@ -8,10 +8,11 @@ function searchIcon() {
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
-export function MissionSearch(props: {
+export function SearchField(props: {
+  label: string;
   value: string;
   onChange: (value: string) => void;
-  inputRef: (node: ViewRef) => void;
+  inputRef?: (node: ViewRef) => void;
 }) {
   const focused = signal(false);
   let input: ViewRef | undefined;
@@ -28,10 +29,10 @@ export function MissionSearch(props: {
       <Input
         ref={(node) => {
           input = node;
-          props.inputRef(node);
+          props.inputRef?.(node);
         }}
-        accessibilityLabel="Search Missions"
-        placeholder="Search Missions…"
+        accessibilityLabel={props.label}
+        placeholder={props.label + "…"}
         value={props.value}
         onChange={({ value }) => props.onChange(value)}
         onFocus={() => focused.set(true)}

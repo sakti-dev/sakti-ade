@@ -193,7 +193,8 @@
           ],
           "methods": [
             "GET",
-            "POST"
+            "POST",
+            "PUT"
           ],
           "pathPrefixes": [
             "/v1/missions/"

@@ -1,8 +1,8 @@
-import { Overlay, Scroll, signal, Text, View, windowSize, type ViewRef } from "nsh";
+import { effect, Overlay, Scroll, signal, Text, View, windowSize, type ViewRef } from "nsh";
 import { inboxColumns, type InboxColumn, type InboxMission } from "./inbox-model";
 import { useMissionInbox } from "./useMissionInbox";
 import { CaptainButton } from "./CaptainButton";
-import { MissionSearch } from "./MissionSearch";
+import { SearchField } from "~/shared/ui/SearchField";
 import { MissionGroup } from "./MissionGroup";
 import { MissionPreviewCard } from "./MissionPreviewCard";
 import { useMissionPreview } from "./useMissionPreview";
@@ -16,9 +16,13 @@ export function MissionInbox(props: {
   onMission: (id: string) => void;
   searchRef: (node: ViewRef) => void;
   sampleMissions?: readonly InboxMission[];
+  visible?: boolean;
 }) {
   const inbox = useMissionInbox(props.sampleMissions);
   const preview = useMissionPreview();
+  effect(() => {
+    if (props.visible === false) preview.close();
+  });
   const collapsed = signal<ReadonlySet<InboxColumn>>(new Set(["done", "archived"]));
   const filtering = () => !!inbox.query().trim();
   const missionsFor = (column: InboxColumn) =>
@@ -47,7 +51,7 @@ export function MissionInbox(props: {
   }
   return (
     <View
-      class="min-h-0 shrink-0 bg-sidebar px-2.5"
+      class={props.visible === false ? "hidden" : "min-h-0 shrink-0 bg-sidebar px-2.5"}
       style={{ width: Math.min(305, Math.max(218, windowSize().width * 0.21)) }}
     >
       <View class="h-9 justify-center px-[3px]">
@@ -58,7 +62,12 @@ export function MissionInbox(props: {
       <View class="mb-3 mt-1">
         <CaptainButton selected={!props.selected} onPress={props.onCaptain} />
       </View>
-      <MissionSearch inputRef={props.searchRef} value={inbox.query()} onChange={inbox.query.set} />
+      <SearchField
+        label="Search Missions"
+        inputRef={props.searchRef}
+        value={inbox.query()}
+        onChange={inbox.query.set}
+      />
       <Scroll class="mt-[9px] min-h-0 flex-1" onScroll={preview.close}>
         <View>
           <Each of={activeColumns} key={([key]) => key}>

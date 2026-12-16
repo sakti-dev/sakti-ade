@@ -1,0 +1,144 @@
+import { computed, Scroll, Text, View } from "nsh";
+import { Button, DiffView, type DiffViewRef } from "nsh/base";
+import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
+import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
+import { repositories } from "./testing/sample-repositories";
+import { fileName, type useRepositoryFiles } from "./useRepositoryFiles";
+
+function SourceView(props: { path: string; project: string; source: string }) {
+  const lines = computed(() => props.source.split("\n"));
+  return (
+    <>
+      <View class="min-w-0 shrink-0 border-b border-workspace-outline px-4 py-2">
+        <Text class="truncate text-xs text-muted-foreground">
+          {props.project + " / " + props.path}
+        </Text>
+      </View>
+      <Scroll class="min-h-0 flex-1" contentClass="px-4 py-3">
+        <View selectable>
+          <Each of={lines()}>
+            {(source, index) => (
+              <View class="min-h-5 min-w-0 flex-row items-start gap-3">
+                <Text
+                  accessible={false}
+                  style={{ userSelect: "none" }}
+                  class="w-6 shrink-0 text-right font-mono text-xs leading-5 text-muted-foreground"
+                >
+                  {index() + 1}
+                </Text>
+                <Text class="min-w-0 flex-1 font-mono text-xs leading-5 text-foreground">
+                  {source()}
+                </Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </Scroll>
+    </>
+  );
+}
+
+function RepositoryDiff(props: { project: string; patch: string; path?: string }) {
+  let diff: DiffViewRef | undefined;
+  return (
+    <>
+      <View class="min-w-0 shrink-0 border-b border-workspace-outline px-4 py-2">
+        <Text class="truncate text-xs text-muted-foreground">
+          {props.project + " / " + (props.path ?? "All changes")}
+        </Text>
+      </View>
+      <DiffView
+        ref={(node) => {
+          diff = node;
+        }}
+        accessibilityLabel={props.project + " changes"}
+        class="min-h-0 min-w-0 flex-1"
+        patch={props.patch}
+        layout="unified"
+        indicators="classic"
+        softWrap
+        classes={{ separator: "bg-muted" }}
+        renderFileHeader={(file) => (
+          <Button
+            accessibilityLabel={file.path}
+            accessibilityDescription={`${file.added} added, ${file.deleted} removed`}
+            expanded={!file.collapsed}
+            onPress={() => diff?.toggleFile(file.path)}
+            class="min-w-0 flex-1 flex-row items-center gap-2 border-b border-workspace-outline bg-card px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <DisclosureChevron expanded={!file.collapsed} />
+            <Text class="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
+              {file.oldPath ? file.oldPath + " → " + file.path : file.path}
+            </Text>
+            <Text class="font-mono text-xs text-connected">{"+" + file.added}</Text>
+            <Text class="font-mono text-xs text-destructive">{"−" + file.deleted}</Text>
+          </Button>
+        )}
+      />
+    </>
+  );
+}
+
+export function FileWorkspace(props: {
+  files: ReturnType<typeof useRepositoryFiles>;
+  focusSearch: () => void;
+  git: boolean;
+}) {
+  const files = props.files;
+  const tabs = computed(() =>
+    files.tabs().map((tab) => {
+      const project = repositories[tab.projectId].name;
+      if (tab.kind === "file")
+        return {
+          id: tab.id,
+          label: fileName(tab.file.path),
+          description: project + " / " + tab.file.path,
+        };
+      const path = tab.change?.path;
+      return {
+        id: tab.id,
+        label: path ? fileName(path) + " (diff)" : "All changes",
+        description: path
+          ? (tab.change?.stage === "staged" ? "Staged diff: " : "Diff: ") + project + " / " + path
+          : project + " / All changes",
+      };
+    }),
+  );
+  return (
+    <If
+      when={files.activeId()}
+      else={
+        <View class="min-h-0 flex-1 items-center justify-center p-4">
+          <Text class="text-sm text-muted-foreground">
+            {props.git ? "Open a change from the sidebar." : "Open a file from the sidebar."}
+          </Text>
+        </View>
+      }
+    >
+      <View class="min-h-0 min-w-0 flex-1">
+        <WorkspaceTabs
+          items={tabs()}
+          selected={files.activeId()}
+          onSelect={files.selectTab}
+          onClose={files.closeTab}
+          onEmpty={props.focusSearch}
+        />
+        <Each of={files.tabs()} key={(tab) => tab.id}>
+          {(entry) => {
+            const tab = entry();
+            const project = repositories[tab.projectId].name;
+            return (
+              <View class={tab.id === files.activeId() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+                {tab.kind === "file" ? (
+                  <SourceView path={tab.file.path} project={project} source={tab.file.source} />
+                ) : (
+                  <RepositoryDiff project={project} path={tab.change?.path} patch={tab.patch} />
+                )}
+              </View>
+            );
+          }}
+        </Each>
+      </View>
+    </If>
+  );
+}

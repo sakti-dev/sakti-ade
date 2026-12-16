@@ -1,5 +1,6 @@
 import { cleanup, colorScheme, Image, Text, View, windowSize, type ViewRef } from "nsh";
 import { Button } from "nsh/base";
+import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import theme from "~/theme.json";
 import type { InboxMission } from "./inbox-model";
 import type { useMissionPreview } from "./useMissionPreview";
@@ -12,8 +13,6 @@ const glyphs = {
   in_review: "M12 3 22 20H2ZM12 9v4M12 16v.5",
   done: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM8 12l3 3 5-6",
   archived: "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
-  open: "m6 9 6 6 6-6",
-  closed: "m9 6 6 6-6 6",
 };
 
 function iconSource(icon: keyof typeof glyphs) {
@@ -50,11 +49,7 @@ export function MissionGroup(props: {
           class="flex-row items-center gap-1.5 rounded-md px-[7px] py-1.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
           onPress={props.onToggle}
         >
-          <Image
-            src={iconSource(props.expanded ? "open" : "closed")}
-            fadeDuration={0}
-            class="size-[13px] shrink-0"
-          />
+          <DisclosureChevron expanded={props.expanded} />
           <Text
             class="min-w-0 flex-1 text-xs text-muted-foreground"
             style={{ fontWeight: 550, lineHeight: 17.4 }}

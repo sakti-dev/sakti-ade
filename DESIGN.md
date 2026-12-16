@@ -116,3 +116,39 @@ visible there with retry. Back returns to the same Plan transcript.
 | Open Agents or Mission, return to Plan | Replace the active view; preserve the Plan subtree and draft | Same |
 | Proposal status or Leader result changes | Update text in place, no chunk animation | Same |
 | Approval/retry pending | Disable repeat action with a visible pending label | Same |
+
+### Mission phase navigation
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Open or reload a Mission | Keep the workspace header and pane fixed while the Host resolves the phase | Same |
+| Review Build or return to the specification | Switch content in the same pane and retain the mounted panel state | Same |
+| Build is recorded or the Host advances the phase | Update the phase label and action availability in place | Same |
+
+### Files
+
+The Files rail uses the same sidebar width and search treatment as Inbox. The sample Project strip scopes the tree. Click a file once or press Enter on it to open its tab. Arrow keys move selection within the tree. File tabs attach to the main pane with a static warm highlight on the active tab. The read-only viewer keeps the Project and path above the source and separates line numbers from selectable text.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Switch Inbox and Files | Swap the visible sidebar and main content in place and keep both views mounted | Same |
+| Expand a folder or filter the tree | Update rows in place and preserve the folder expansion when search is cleared | Same |
+| Open, select, or close a file tab | Keep the strip fixed and update the selected fill and top-edge highlight | Same |
+
+### Git
+
+Keep the Files sidebar width and search alignment. Below search, show View all changes and its count, followed by independently collapsible Staged Changes and Changes. Align counts and file statuses to the same right inset. File and aggregate diffs open in the shared tab strip. Render unified diffs with file headers, hunk ranges, line numbers, and added and removed lines.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Filter or expand a change group | Update the rows in place and keep the search field and group headers stable | Same |
+| Open a diff or return to a source tab | Reuse the tab strip and preserve the previous tab’s content | Same |
+
+### Context
+
+Context replaces the conversation pane with a read-only prompt breakdown. Its sidebar links to Instructions, History, and References. Put the role, model, and scope beside the sample-data label so the preview is easy to identify. Tool calls and reference documents expand in place.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Switch between Context and Inbox | Swap the visible pane and keep the conversation mounted | Same |
+| Jump to a section or expand a tool call | Move to the section immediately or reveal the payload in place | Same |

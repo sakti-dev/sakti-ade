@@ -15,7 +15,11 @@ import { ActionButton } from "~/shared/ui/plan-controls";
 import * as api from "./api";
 import { active, isContent, KiB, sameContent, sameRevision, type Scope } from "./wire";
 
-type Props = { missionId: string; readOnly: boolean };
+type Props = {
+  missionId: string;
+  readOnly: boolean;
+  onBuildReviewAvailable?: (available: boolean) => void;
+};
 type Job = { label: string; perform: () => Promise<() => void> };
 const blank = (): SpecificationContent => ({ markdown: "", projects: [] });
 
@@ -134,6 +138,7 @@ function Panel(p: Props) {
       throw new Error("Invalid approval sequence");
     if (edit() && base() !== (next.current?.revision ?? 0)) conflict.set(true);
     spec.set(next);
+    p.onBuildReviewAvailable?.(!!next.current && next.approved_revision === next.current.revision);
   }
   async function refresh() {
     if (pending() || life.signal.aborted) return;
@@ -593,7 +598,13 @@ function Panel(p: Props) {
 export function SpecifyPanel(p: Props): JSX.Element {
   return (
     <Each of={[p.missionId]} key={(id) => id}>
-      {(id) => <Panel missionId={id()} readOnly={p.readOnly} />}
+      {(id) => (
+        <Panel
+          missionId={id()}
+          readOnly={p.readOnly}
+          onBuildReviewAvailable={p.onBuildReviewAvailable}
+        />
+      )}
     </Each>
   );
 }

@@ -2,9 +2,11 @@ import { cleanup, keymap, signal, Storage } from "nsh";
 import { uuid } from "../mission/wire";
 
 const selectionKey = "sakti.workspace.conversation";
+export type WorkspaceSection = "inbox" | "files" | "git" | "context";
 
 export function useWorkspaceNavigation() {
   const settingsOpen = signal(false);
+  const section = signal<WorkspaceSection>("inbox");
   const missionId = signal("");
   let selectionChanged = false;
   let disposed = false;
@@ -25,7 +27,12 @@ export function useWorkspaceNavigation() {
     pendingWrite = pendingWrite.then(() => Storage.setItem(selectionKey, id)).catch(() => {});
   }
 
-  const openCaptain = () => selectMission("");
+  function openMission(id: string) {
+    section.set("inbox");
+    selectMission(id);
+  }
+
+  const openCaptain = () => openMission("");
   keymap.bind(
     "alt+1",
     () => {
@@ -36,8 +43,9 @@ export function useWorkspaceNavigation() {
 
   return {
     missionId,
+    section,
     settingsOpen,
-    openMission: selectMission,
+    openMission,
     openCaptain,
     openSettings: () => settingsOpen.set(true),
     closeSettings: () => settingsOpen.set(false),

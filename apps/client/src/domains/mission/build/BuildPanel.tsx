@@ -121,14 +121,21 @@ function Progress(props: { b: BuildPreparation; review: BuildPreview | null }) {
       </Each>
       <If when={props.b.status === "ready"}>
         <Text class="text-sm text-muted-foreground">
-          The worktrees and specification files are ready. No Workers have been started.
+          The worktrees and specification files are ready.
         </Text>
       </If>
     </View>
   );
 }
 
-function BuildSession(props: { missionId: string }) {
+type Props = {
+  missionId: string;
+  buildId?: string;
+  readOnly?: boolean;
+  onBuildRecorded?: () => void;
+};
+
+function BuildSession(props: Props) {
   const id = props.missionId,
     owner = new AbortController(),
     s = owner.signal;
@@ -156,10 +163,15 @@ function BuildSession(props: { missionId: string }) {
   }); // Only end observation; never cancel Host work.
   function accept(next: BuildPreparation) {
     const previous = build();
-    if (previous && !sameBuild(previous, next)) throw new Error("Build pins changed");
+    if (
+      (props.buildId && next.build_id !== props.buildId) ||
+      (previous && !sameBuild(previous, next))
+    )
+      throw new Error("Build pins changed");
     build.set(next);
     changed.set(null);
     allowed.set(true);
+    if (!previous) props.onBuildRecorded?.();
   }
   async function load() {
     if (s.aborted || busy()) return;
@@ -174,7 +186,7 @@ function BuildSession(props: { missionId: string }) {
         accept(next);
         if (uncertain()?.kind === "approve" || !retryable(next)) uncertain.set(null);
       } else {
-        if (build()) throw new Error("Recorded Build disappeared");
+        if (build() || props.buildId) throw new Error("Recorded Build disappeared");
         if (!uncertain()) {
           const p = await getPreview(id, s);
           if (s.aborted) return;
@@ -205,7 +217,7 @@ function BuildSession(props: { missionId: string }) {
     }
   }
   async function submit(op: Operation) {
-    if (s.aborted || busy()) return;
+    if (s.aborted || busy() || props.readOnly) return;
     stop();
     busy.set(true);
     allowed.set(false);
@@ -256,7 +268,7 @@ function BuildSession(props: { missionId: string }) {
   }
   function approve() {
     const p = reviewed();
-    if (p && allowed() && !build() && !uncertain() && !changed())
+    if (p && allowed() && !props.buildId && !build() && !uncertain() && !changed())
       void submit({ kind: "approve", id: crypto.randomUUID(), reviewed: p });
   }
   function retry() {
@@ -272,7 +284,7 @@ function BuildSession(props: { missionId: string }) {
         when={build()}
         else={
           <View class="gap-2">
-            <If when={reviewed()}>
+            <If when={props.readOnly || props.buildId ? null : reviewed()}>
               {(p) => (
                 <View class="gap-2">
                   <Review p={p()} />
@@ -290,7 +302,7 @@ function BuildSession(props: { missionId: string }) {
         {(b) => (
           <View class="gap-2">
             <Progress b={b()} review={reviewed()} />
-            <If when={retryable(b())}>
+            <If when={!props.readOnly && retryable(b())}>
               <ActionButton
                 label="Retry remaining worktrees"
                 disabled={busy() || !allowed() || !!uncertain()}
@@ -303,7 +315,7 @@ function BuildSession(props: { missionId: string }) {
       <If when={!!notice()}>
         <Text class="text-sm text-muted-foreground">{notice()}</Text>
       </If>
-      <If when={changed()}>
+      <If when={props.readOnly ? null : changed()}>
         {(p) => (
           <ActionButton
             label="Review updated preview"
@@ -318,7 +330,7 @@ function BuildSession(props: { missionId: string }) {
           />
         )}
       </If>
-      <If when={uncertain()}>
+      <If when={props.readOnly ? null : uncertain()}>
         {(op) => (
           <ActionButton
             label="Resend same request"
@@ -331,10 +343,17 @@ function BuildSession(props: { missionId: string }) {
     </View>
   );
 }
-export function BuildPanel(props: { missionId: string }): JSX.Element {
+export function BuildPanel(props: Props): JSX.Element {
   return (
     <Each of={[props.missionId]} key={(id) => id}>
-      {(id) => <BuildSession missionId={id()} />}
+      {(id) => (
+        <BuildSession
+          missionId={id()}
+          buildId={props.buildId}
+          readOnly={props.readOnly}
+          onBuildRecorded={props.onBuildRecorded}
+        />
+      )}
     </Each>
   );
 }

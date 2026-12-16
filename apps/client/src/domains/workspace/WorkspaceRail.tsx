@@ -1,6 +1,7 @@
 import { colorScheme, Image, Text, View } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import theme from "~/theme.json";
+import type { WorkspaceSection } from "./useWorkspaceNavigation";
 
 const glyphs = {
   Inbox: "M5 4h14l3 9v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-6zm-3 9h6l2 3h4l2-3h6",
@@ -53,14 +54,29 @@ function RailButton(props: {
   );
 }
 
-export function WorkspaceRail(props: { onInbox: () => void; onSettings?: () => void }) {
+export function WorkspaceRail(props: {
+  section?: WorkspaceSection;
+  onInbox: () => void;
+  onFiles?: () => void;
+  onGit?: () => void;
+  onContext?: () => void;
+  onSettings?: () => void;
+}) {
   return (
     <View class="mx-1.5 mb-[7px] w-11 min-h-0 shrink-0 items-center justify-between rounded-[22px] border border-workspace-outline bg-dock py-[11px]">
       <View class="items-center gap-1">
-        <RailButton label="Inbox" selected onPress={props.onInbox} />
-        <RailButton label="Files" />
-        <RailButton label="Git" />
-        <RailButton label="Context" />
+        <RailButton
+          label="Inbox"
+          selected={props.section === undefined || props.section === "inbox"}
+          onPress={props.onInbox}
+        />
+        <RailButton label="Files" selected={props.section === "files"} onPress={props.onFiles} />
+        <RailButton label="Git" selected={props.section === "git"} onPress={props.onGit} />
+        <RailButton
+          label="Context"
+          selected={props.section === "context"}
+          onPress={props.onContext}
+        />
         <RailButton label="Scripts" />
       </View>
       <View class="items-center gap-1">

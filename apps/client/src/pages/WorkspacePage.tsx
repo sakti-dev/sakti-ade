@@ -2,7 +2,10 @@ import { signal, View, type ViewRef } from "nsh";
 import { CaptainScreen } from "../domains/captain/CaptainScreen";
 import type { ConversationLink } from "../domains/captain/hooks/useCaptainConversation";
 import { MissionScreen } from "../domains/mission/MissionScreen";
-import { useWorkspaceNavigation } from "../domains/workspace/useWorkspaceNavigation";
+import {
+  useWorkspaceNavigation,
+  type WorkspaceSection,
+} from "../domains/workspace/useWorkspaceNavigation";
 import { WorkspaceRail } from "../domains/workspace/WorkspaceRail";
 import { WorkspaceHeader } from "../domains/workspace/WorkspaceHeader";
 import { WorkspaceStatusBar } from "../domains/workspace/WorkspaceStatusBar";
@@ -10,26 +13,67 @@ import { SettingsPage } from "./SettingsPage";
 import { MissionInbox } from "../domains/mission/inbox/MissionInbox";
 import { ProjectsPopover } from "../domains/project/ProjectsPopover";
 import { useCaptainProjects } from "../domains/project/hooks/useCaptainProjects";
+import { FilesSidebar, SampleProjectTabs } from "../domains/repository/FilesSidebar";
+import { FileWorkspace } from "../domains/repository/FileWorkspace";
+import { GitSidebar } from "../domains/repository/GitSidebar";
+import { useRepositoryFiles } from "../domains/repository/useRepositoryFiles";
+import { ContextSidebar } from "../domains/context/ContextSidebar";
+import { ContextPane } from "../domains/context/ContextPane";
+import { useContextNavigation } from "../domains/context/useContextNavigation";
+import { captainContext, missionContext } from "../domains/context/testing/sample-context";
 
 export function WorkspacePage() {
   const navigation = useWorkspaceNavigation();
   const connection = signal<ConversationLink>("loading");
   const projects = useCaptainProjects();
+  const files = useRepositoryFiles();
+  const context = useContextNavigation(navigation.missionId);
+  const filesOpen = () => navigation.section() === "files";
+  const gitOpen = () => navigation.section() === "git";
+  const inboxOpen = () => navigation.section() === "inbox";
+  const contextOpen = () => navigation.section() === "context";
+  const repositoryOpen = () => filesOpen() || gitOpen();
+  const contextSnapshot = () => (navigation.missionId() ? missionContext : captainContext);
   let inboxSearch: ViewRef | undefined;
+  let filesSearch: ViewRef | undefined;
+  let gitSearch: ViewRef | undefined;
+  let contextFirst: ViewRef | undefined;
+  const focusRepositorySearch = () => (gitOpen() ? gitSearch : filesSearch)?.focus();
+
+  function openSection(section: WorkspaceSection) {
+    navigation.section.set(section);
+    queueMicrotask(() => {
+      if (section === "inbox") inboxSearch?.focus();
+      else if (section === "context") contextFirst?.focus();
+      else focusRepositorySearch();
+    });
+  }
   return (
     <View class="min-h-0 flex-1 bg-background">
       <View class={navigation.settingsOpen() ? "hidden" : "min-h-0 flex-1 bg-sidebar"}>
         <WorkspaceHeader>
-          <If when={!navigation.missionId()}>
-            <ProjectsPopover registry={projects} />
+          <If
+            when={repositoryOpen()}
+            else={
+              <If when={!navigation.missionId()}>
+                <ProjectsPopover registry={projects} />
+              </If>
+            }
+          >
+            <SampleProjectTabs files={files} />
           </If>
         </WorkspaceHeader>
         <View class="min-h-0 flex-1 flex-row">
           <WorkspaceRail
-            onInbox={() => inboxSearch?.focus()}
+            section={navigation.section()}
+            onInbox={() => openSection("inbox")}
+            onFiles={() => openSection("files")}
+            onGit={() => openSection("git")}
+            onContext={() => openSection("context")}
             onSettings={navigation.openSettings}
           />
           <MissionInbox
+            visible={inboxOpen()}
             selected={navigation.missionId()}
             onCaptain={navigation.openCaptain}
             onMission={navigation.openMission}
@@ -37,27 +81,70 @@ export function WorkspacePage() {
               inboxSearch = node;
             }}
           />
+          <FilesSidebar
+            files={files}
+            visible={filesOpen()}
+            searchRef={(node) => {
+              filesSearch = node;
+            }}
+          />
+          <GitSidebar
+            files={files}
+            visible={gitOpen()}
+            searchRef={(node) => {
+              gitSearch = node;
+            }}
+          />
+          <View class={contextOpen() ? "min-h-0 shrink-0" : "hidden"}>
+            <ContextSidebar
+              snapshot={contextSnapshot()}
+              navigation={context}
+              firstRef={(node) => {
+                contextFirst = node;
+              }}
+            />
+          </View>
           <View class="mb-[7px] mr-[7px] min-h-0 min-w-0 flex-1 overflow-hidden rounded-[11px] border border-workspace-outline bg-background">
-            <View class={navigation.missionId() ? "hidden" : "min-h-0 flex-1"}>
-              <CaptainScreen
-                scope={{
-                  selectedIds: projects.selectedIds,
-                  isAvailable: projects.isAvailable,
-                  refresh: projects.refreshProjects,
-                }}
-                onOpenMission={navigation.openMission}
-                onConnectionChange={connection.set}
-              />
-            </View>
-            <If when={navigation.missionId()}>
-              {(id) => (
-                <MissionScreen
-                  missionId={id()}
-                  onBack={navigation.openCaptain}
-                  onMissing={navigation.missionMissing}
+            <View class={inboxOpen() ? "min-h-0 flex-1" : "hidden"}>
+              <View class={navigation.missionId() ? "hidden" : "min-h-0 flex-1"}>
+                <CaptainScreen
+                  scope={{
+                    selectedIds: projects.selectedIds,
+                    isAvailable: projects.isAvailable,
+                    refresh: projects.refreshProjects,
+                  }}
+                  onOpenMission={navigation.openMission}
+                  onConnectionChange={connection.set}
                 />
-              )}
-            </If>
+              </View>
+              <If when={navigation.missionId()}>
+                {(id) => (
+                  <MissionScreen
+                    missionId={id()}
+                    onBack={navigation.openCaptain}
+                    onMissing={navigation.missionMissing}
+                  />
+                )}
+              </If>
+            </View>
+            <View class={repositoryOpen() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+              <FileWorkspace files={files} focusSearch={focusRepositorySearch} git={gitOpen()} />
+            </View>
+            <View class={contextOpen() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+              <Each of={[navigation.missionId() || "captain"]} key={(id) => id}>
+                {(id) => (
+                  <ContextPane
+                    snapshot={id() === "captain" ? captainContext : missionContext}
+                    navigation={context}
+                    onFile={(reference) => {
+                      files.projectId.set(reference.project);
+                      files.openFile(reference.path);
+                      openSection("files");
+                    }}
+                  />
+                )}
+              </Each>
+            </View>
           </View>
         </View>
         <WorkspaceStatusBar connection={connection()} />
