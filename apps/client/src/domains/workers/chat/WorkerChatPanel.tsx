@@ -105,7 +105,6 @@ export function WorkerChatPanel(props: {
               label="Message Worker"
               placeholder="Message Worker"
               showTools={false}
-              modelPicker={<></>}
               disabled={chat.pending() || !!chat.uncertain()}
               value={chat.draft()}
               canSend={chat.canSend()}

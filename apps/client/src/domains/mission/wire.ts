@@ -40,7 +40,7 @@ export interface Mission {
   conversation_id: string;
   proposal_id: string;
   proposal_revision: number;
-  phase: "specify";
+  phase: "specify" | "build" | "verify" | "in_review" | "done";
   brief: Brief;
   projects: ProjectBase[];
   leader_selection: AgentSelection;
@@ -177,6 +177,13 @@ function attempt(x: unknown): x is Attempt {
     x.error_code === null
   );
 }
+export const isMissionPhase = (value: unknown): value is Mission["phase"] =>
+  value === "specify" ||
+  value === "build" ||
+  value === "verify" ||
+  value === "in_review" ||
+  value === "done";
+
 export function mission(x: unknown): x is Mission {
   return (
     record(x) &&
@@ -184,7 +191,7 @@ export function mission(x: unknown): x is Mission {
     uuid(x.conversation_id) &&
     uuid(x.proposal_id) &&
     positive(x.proposal_revision) &&
-    x.phase === "specify" &&
+    isMissionPhase(x.phase) &&
     isBrief(x.brief) &&
     projects(x.projects, base) &&
     selection(x.leader_selection) &&

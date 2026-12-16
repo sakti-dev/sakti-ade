@@ -78,11 +78,12 @@ for (const colorScheme of ["light", "dark"] as const) {
     expect(app.shows("Check for proposals")).toBe(false);
     expect(app.requests().filter(({ url }) => url.includes("origin_request_id="))).toEqual([]);
     await app.press("Open proposal");
-    await app.waitFor("Suggested: Mistral Vibe with runtime defaults");
+    await app.waitFor("Acceptance criteria");
+    await app.press("role:tab[Captain]");
     await app.press("Create Mission");
     await app.waitFor("Specify is ready.");
     expect(app.texts()).toContain("Proposal approved");
-    await app.press("Back to Plan");
+    await app.press("Captain");
     expect(app.value("id:plan-message")).toBe("Keep this unsent draft");
     expect(app.requests().filter((r) => r.method === "POST").length).toBe(1);
   });

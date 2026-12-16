@@ -66,6 +66,7 @@ pub(super) fn initial(m: &Mission) -> MissionTurn {
         origin: MissionTurnOrigin::Approval,
         user_text: m.brief.objective.clone(),
         assistant_text: a.assistant_text.clone(),
+        activity: None,
         selection: m.leader_selection.clone(),
         status,
         error_code,

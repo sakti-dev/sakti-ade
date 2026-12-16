@@ -109,7 +109,7 @@ six=eb03fdb1-9449-4e94-8808-21b6725767b2
 
 start_host
 get_plan
-assert_json '. == {"turns":[]}'
+assert_json '.turns == [] and (.models.scoped.configuration.agent_id | type == "string") and (.models.unscoped.configuration.agent_id | type == "string")'
 post_raw 400 '{invalid'
 assert_json '. == {"code":"invalid_request"}'
 request 400 /v1/plan/turns -H 'Content-Type: text/plain' --data-binary '{}'

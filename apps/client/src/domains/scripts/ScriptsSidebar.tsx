@@ -1,6 +1,7 @@
-import { colorScheme, Image, Text, View, windowSize } from "nsh";
+import { colorScheme, Image, Text, View } from "nsh";
 import { Button, Tooltip, Tree, type TreeRef } from "nsh/base";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
+import { workspaceSidebarWidth } from "~/domains/workspace/workspace-layout";
 import theme from "~/theme.json";
 import { scriptsById, scriptTree, splitId } from "./sampleScripts";
 
@@ -26,7 +27,7 @@ export function ScriptsSidebar(props: {
   return (
     <View
       class={props.visible ? "min-h-0 shrink-0 bg-sidebar px-2.5" : "hidden"}
-      style={{ width: Math.min(305, Math.max(218, windowSize().width * 0.21)) }}
+      style={{ width: workspaceSidebarWidth() }}
     >
       <View class="h-9 flex-row items-center justify-between px-[3px]">
         <Text class="text-sm font-semibold text-foreground">Scripts</Text>

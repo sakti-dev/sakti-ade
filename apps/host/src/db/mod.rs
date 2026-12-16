@@ -18,7 +18,7 @@ use crate::{
 mod shared;
 #[cfg(test)]
 use crate::builds::db as shared;
-pub(crate) use shared::{Policy, open, plan};
+pub(crate) use shared::{Policy, activity, open, plan};
 
 /// Within a version, preserve the individual execute_batch calls. A failure
 /// at any step rolls back every step (including earlier version writes).
@@ -107,6 +107,12 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         tx.prepare("SELECT run_id,receipt_json FROM verify_check_receipts")?;
         tx.execute_batch(worker_execution::native_resume::TIMEOUT_SCHEMA)?;
         tx.prepare("SELECT operation_id,clean_oid FROM worker_native_timeout_recoveries")?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-worker-activity.sql"
+        ))?;
+        tx.prepare("SELECT operation_id,started_ms,ended_ms FROM worker_activity_runs")?;
+        tx.prepare("SELECT operation_id,ordinal,kind,path,status FROM worker_activity_tools")?;
+        activity::install(&tx)?;
         // IF NOT EXISTS must not hide a table-name collision on upgrade.
         tx.prepare("SELECT request_id,proposal FROM toolkit_plan_decisions")?;
         tx.prepare("SELECT mission_id,revision,turn_id FROM toolkit_build_requests")?;

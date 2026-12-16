@@ -2,6 +2,7 @@ import { colorScheme, Image, Text, View, type ViewRef } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import theme from "~/theme.json";
 import type { WorkspaceSection } from "./useWorkspaceNavigation";
+import { railInset, railWidth } from "./workspace-layout";
 
 const glyphs = {
   Inbox: "M5 4h14l3 9v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-6zm-3 9h6l2 3h4l2-3h6",
@@ -67,7 +68,10 @@ export function WorkspaceRail(props: {
   settingsRef?: (node: ViewRef) => void;
 }) {
   return (
-    <View class="mx-1.5 mb-[7px] w-11 min-h-0 shrink-0 items-center justify-between rounded-[22px] border border-workspace-outline bg-dock py-[11px]">
+    <View
+      class="mb-[7px] min-h-0 shrink-0 items-center justify-between rounded-[22px] border border-workspace-outline bg-dock py-[11px]"
+      style={{ width: railWidth, marginLeft: railInset, marginRight: railInset }}
+    >
       <View class="items-center gap-1">
         <RailButton
           label="Inbox"

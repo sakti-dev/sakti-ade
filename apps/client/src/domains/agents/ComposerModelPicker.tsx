@@ -1,4 +1,4 @@
-import { colorScheme, Image, Scroll, Text, View, windowSize } from "nsh";
+import { colorScheme, computed, Image, Scroll, Text, View, windowSize } from "nsh";
 import {
   Button,
   Command,
@@ -13,6 +13,7 @@ import {
 import theme from "~/theme.json";
 import { InWindowPopover } from "~/shared/ui/InWindowPopover";
 import { optionLabel, useModelPicker } from "./useModelPicker";
+import type { AgentSelection } from "~/contracts/agent-selection";
 
 type Picker = ReturnType<typeof useModelPicker>;
 const icons: Record<string, string> = {
@@ -24,6 +25,12 @@ const icons: Record<string, string> = {
   search: "M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0Zm-2 4 6 6",
 };
 const runtimeIcon = "M3 5h18v14H3zM7 9l3 3-3 3m6 0h4";
+const runtimeNames = new Map([
+  ["codex", "Codex"],
+  ["pi", "Pi"],
+  ["antigravity", "Google Antigravity"],
+  ["mistral-vibe", "Mistral Vibe"],
+]);
 const rowClass =
   "h-8 min-w-0 flex-row items-center justify-between gap-2 rounded-md px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring";
 
@@ -119,17 +126,27 @@ function ModelOptions(props: { picker: Picker; compact: boolean }) {
   );
 }
 
-export function ComposerModelPicker(props: { picker: Picker }) {
+export function ComposerModelPicker(props: {
+  picker: Picker;
+  disabled?: boolean;
+  defaultSelection?: AgentSelection | null;
+}) {
   const picker = props.picker;
   const compact = () => windowSize().width < 640;
-  const label = () => {
-    const choice = picker.selected();
-    const options = picker.selection()?.configuration.options;
+  const configuration = () => (picker.selection() ?? props.defaultSelection)?.configuration;
+  const summary = computed(() => {
+    const selected = configuration();
+    if (!selected) return { text: "Choose model", label: "Choose model" };
+    const runtime = picker.agents().find((agent) => agent.agent_id === selected.agent_id);
+    const options = selected.options;
     const effort = options?.reasoning_effort ?? options?.thought_level ?? options?.thinking_level;
-    return choice
-      ? [choice.model.name, effort && optionLabel(effort)].filter(Boolean).join(" ")
-      : "Host default";
-  };
+    const model = runtime?.models.find((model) => model.model_id === selected.model);
+    const text = [model?.name ?? selected.model, effort && optionLabel(effort)]
+      .filter(Boolean)
+      .join(" ");
+    const name = runtime?.name ?? runtimeNames.get(selected.agent_id) ?? selected.agent_id;
+    return { text, label: text ? name + " · " + text : name };
+  });
   const speed = () =>
     picker
       .selected()
@@ -140,14 +157,17 @@ export function ComposerModelPicker(props: { picker: Picker }) {
   return (
     <InWindowPopover
       width={550}
-      label={"Model and runtime: " + label()}
+      label={"Model and runtime: " + summary().label}
+      disabled={props.disabled}
       open={picker.open()}
       onOpenChange={picker.setOpen}
       triggerClass="h-[29px] max-w-52 min-w-0 flex-row items-center gap-1.5 rounded-md px-1.5 hover:bg-muted aria-expanded:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
       trigger={
         <>
-          <Icon name={picker.selected()?.agent.agent_id ?? "runtime"} />
-          <Text class="min-w-0 truncate text-xs text-muted-foreground">{label()}</Text>
+          <Icon name={configuration()?.agent_id ?? "runtime"} />
+          <If when={summary().text}>
+            {(text) => <Text class="min-w-0 truncate text-xs text-muted-foreground">{text()}</Text>}
+          </If>
         </>
       }
     >
@@ -260,7 +280,7 @@ export function ComposerModelPicker(props: { picker: Picker }) {
           class="ml-auto h-7 rounded-md px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
           onPress={() => picker.selection.set(null)}
         >
-          <Text class="text-xs text-muted-foreground">Use Host default</Text>
+          <Text class="text-xs text-muted-foreground">Reset model</Text>
         </Button>
       </View>
     </InWindowPopover>

@@ -6,16 +6,19 @@ import type {
   SpecificationContent,
   SpecificationRevision,
 } from "~/contracts/specify";
+import { isChatActivity } from "~/domains/chat/activity-wire";
 import {
   bounded,
   bytes,
   list,
+  isMissionPhase,
   nonblank,
   record,
   sameSelection,
   selection,
   u32,
   uuid,
+  type Mission,
 } from "../wire";
 
 export const KiB = 1024;
@@ -24,7 +27,7 @@ export const active = (t: MissionTurn) => t.status === "running" || t.status ===
 export type Scope = {
   mission_id: string;
   conversation_id: string;
-  phase: "specify" | "build";
+  phase: Mission["phase"];
   projects: { project_id: string; name: string }[];
 };
 export function isScope(x: unknown, id: string): x is Scope {
@@ -33,7 +36,7 @@ export function isScope(x: unknown, id: string): x is Scope {
     uuid(x.mission_id) &&
     x.mission_id === id &&
     uuid(x.conversation_id) &&
-    (x.phase === "specify" || x.phase === "build") &&
+    isMissionPhase(x.phase) &&
     list(
       x.projects,
       8,
@@ -62,7 +65,8 @@ export function isTurn(x: unknown): x is MissionTurn {
       ? x.request_id === null
       : x.origin === "message" && uuid(x.request_id)) ||
     !nonblank(x.user_text, 8 * KiB) ||
-    !bounded(x.assistant_text, 32 * KiB)
+    !bounded(x.assistant_text, 32 * KiB) ||
+    (x.activity !== undefined && !isChatActivity(x.activity))
   )
     return false;
   switch (x.status) {

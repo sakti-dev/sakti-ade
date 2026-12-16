@@ -426,12 +426,11 @@ test("restores the saved Mission and falls back only on a confirmed missing resp
     },
   });
 
-  await app.waitFor("Invalid or unavailable Mission response. Reload to try again.");
+  await app.waitFor("Could not sync the Mission. Retrying…");
   state = "online";
-  await app.press("Reload Mission");
   await app.waitFor("Proposal approved");
   state = "missing";
-  await app.press("Reload Mission");
+  await app.wait(5100);
   await app.waitFor("Start a conversation with Captain.");
   expect(app.requests().every(({ method }) => method === "GET")).toBe(true);
 });

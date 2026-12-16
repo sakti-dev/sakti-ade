@@ -1,7 +1,5 @@
-import { createMotion, effect, signal, Text, View, type JSX } from "nsh";
+import { createMotion, effect, Text, View, type JSX } from "nsh";
 import type { PlanTurn } from "./plan-api";
-import { ActionButton } from "~/shared/ui/plan-controls";
-import { ExplorationCard } from "./ExplorationCard";
 import { MissionProposalCard } from "~/domains/mission/proposals/MissionProposalCard";
 import {
   useCaptainConversation,
@@ -11,8 +9,8 @@ import {
 import { ChatComposer } from "../chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
+import { ExploreRunTabs } from "~/domains/chat/components/ExploreRunTabs";
 import { useCaptainProposals } from "./hooks/useCaptainProposals";
-import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
 import { useModelPicker } from "~/domains/agents/useModelPicker";
 
 const turnFeedback = {
@@ -38,16 +36,22 @@ function failureText(turn: PlanTurn) {
 export function CaptainScreen(props: {
   scope: CaptainScope;
   projectScope?: JSX.Element;
+  settingsOpen?: boolean;
   onOpenMission: (id: string) => void;
   onConnectionChange: (connection: ConversationLink) => void;
 }) {
   const entrance = createMotion({ enter: "fadeInUp", duration: 240 });
-  const openExploration = signal<string | null>(null);
   const picker = useModelPicker();
-  const { turns, draft, link, sending, notice, running, canSend, send } = useCaptainConversation(
-    props.scope,
-    picker.selection,
-  );
+  const { turns, draft, link, sending, notice, running, canSend, send, defaultSelection, refresh } =
+    useCaptainConversation(props.scope, picker.selection);
+  let visitedSettings = false;
+  effect(() => {
+    if (props.settingsOpen) visitedSettings = true;
+    else if (visitedSettings) {
+      visitedSettings = false;
+      void refresh();
+    }
+  });
   effect(() => props.onConnectionChange(link()));
   const proposalFor = useCaptainProposals(() => !!turns().length && link() === "online");
 
@@ -56,63 +60,46 @@ export function CaptainScreen(props: {
       class="flex-1 bg-background pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
       style={entrance.style}
     >
-      <View
-        testID="captain-header"
-        class="min-h-10 justify-center border-b border-border px-4 py-1"
-      >
-        <Text class="text-base font-semibold text-foreground">Captain</Text>
-      </View>
-      <ChatWindow
-        turns={turns()}
-        keyOf={(turn) => turn.request_id}
-        transcriptId="captain-transcript"
-        composerId="captain-composer-dock"
-        label="Captain conversation"
-        showComposer
-        empty={
-          <If when={link() === "online"}>
-            <Text class="text-sm text-muted-foreground">Start a conversation with Captain.</Text>
-          </If>
-        }
-        renderTurn={(turn) => (
-          <ChatTurn
-            turn={{
-              id: turn().request_id,
-              author: "Captain",
-              userText: turn().user_text,
-              reply: turn().assistant_text,
-              status: turn().status,
-              error: failureText(turn()),
-            }}
-            provenance={
-              <Each of={turn().project_scope} key={(project) => project.project_id}>
-                {(project) => (
-                  <Text class="text-xs text-muted-foreground">
-                    {`${project().name} · ${project().commit ?? "Revision not resolved"}`}
-                  </Text>
-                )}
-              </Each>
+      <ExploreRunTabs
+        parentLabel="Captain"
+        activities={turns().map((turn) => turn.activity)}
+        renderParent={(openRun, openDocument) => (
+          <ChatWindow
+            turns={turns()}
+            keyOf={(turn) => turn.request_id}
+            transcriptId="captain-transcript"
+            composerId="captain-composer-dock"
+            label="Captain conversation"
+            showComposer
+            empty={
+              <If when={link() === "online"}>
+                <Text class="text-sm text-muted-foreground">
+                  Start a conversation with Captain.
+                </Text>
+              </If>
             }
-            afterReply={
-              <If when={turn().exploration_id || proposalFor(turn().request_id)}>
-                <View class="gap-2">
-                  <If when={turn().exploration_id}>
-                    {(id) => (
-                      <View class="gap-2">
-                        <View class="items-start">
-                          <ActionButton
-                            label={openExploration() === id() ? "Back" : "View exploration"}
-                            onPress={() =>
-                              openExploration.set(openExploration() === id() ? null : id())
-                            }
-                          />
-                        </View>
-                        <If when={openExploration() === id()}>
-                          <ExplorationCard explorationId={id()} />
-                        </If>
-                      </View>
+            renderTurn={(turn) => (
+              <ChatTurn
+                onOpenExplore={openRun}
+                turn={{
+                  id: turn().request_id,
+                  author: "Captain",
+                  userText: turn().user_text,
+                  reply: turn().assistant_text,
+                  activity: turn().activity,
+                  status: turn().status,
+                  error: failureText(turn()),
+                }}
+                provenance={
+                  <Each of={turn().project_scope} key={(project) => project.project_id}>
+                    {(project) => (
+                      <Text class="text-xs text-muted-foreground">
+                        {`${project().name} · ${project().commit ?? "Revision not resolved"}`}
+                      </Text>
                     )}
-                  </If>
+                  </Each>
+                }
+                afterReply={
                   <If when={proposalFor(turn().request_id)}>
                     {(proposal) => (
                       <Each of={[proposal().proposal_id]} key={(id) => id}>
@@ -120,39 +107,41 @@ export function CaptainScreen(props: {
                           <MissionProposalCard
                             initial={proposal()}
                             compact
+                            onOpenDocument={openDocument}
                             onOpenMission={props.onOpenMission}
                           />
                         )}
                       </Each>
                     )}
                   </If>
-                </View>
-              </If>
+                }
+              />
+            )}
+            composer={
+              <View class="gap-2">
+                <If when={running() || sending()}>
+                  <Text class="text-sm text-muted-foreground">
+                    {sending() ? "Sending…" : "Waiting for Plan…"}
+                  </Text>
+                </If>
+                <If when={!!notice()}>
+                  <Text class="text-sm text-muted-foreground">{notice()}</Text>
+                </If>
+                <ChatComposer
+                  inputId="plan-message"
+                  label="Message Captain"
+                  value={draft()}
+                  canSend={canSend()}
+                  projectScope={props.projectScope}
+                  picker={picker}
+                  defaultSelection={defaultSelection()}
+                  onChange={(value) => draft.set(value)}
+                  onSend={() => void send()}
+                />
+              </View>
             }
           />
         )}
-        composer={
-          <View class="gap-2">
-            <If when={running() || sending()}>
-              <Text class="text-sm text-muted-foreground">
-                {sending() ? "Sending…" : "Waiting for Plan…"}
-              </Text>
-            </If>
-            <If when={!!notice()}>
-              <Text class="text-sm text-muted-foreground">{notice()}</Text>
-            </If>
-            <ChatComposer
-              inputId="plan-message"
-              label="Message Captain"
-              value={draft()}
-              canSend={canSend()}
-              projectScope={props.projectScope}
-              modelPicker={<ComposerModelPicker picker={picker} />}
-              onChange={(value) => draft.set(value)}
-              onSend={() => void send()}
-            />
-          </View>
-        }
       />
     </View>
   );

@@ -91,6 +91,48 @@ async fn frozen_initial_and_running_replies_are_snapshots_not_new_messages() {
 }
 
 #[tokio::test]
+async fn tool_activity_belongs_to_the_original_reply_after_reopen() {
+    let mut f = Fixture::prepared();
+    let older = f.run(2, "Edited the file.", false);
+    let current = f.run(4, "Running the check.", true);
+    f.batch(include_str!(
+        "../sql/migrations/startup-worker-activity.sql"
+    ));
+    f.db.execute_batch(
+        "INSERT INTO worker_activity_runs SELECT operation_id,1000,9000 FROM worker_runs WHERE generation=2;
+         INSERT INTO worker_activity_runs SELECT operation_id,10000,NULL FROM worker_runs WHERE generation=4;",
+    ).unwrap();
+    f.db.execute(
+        "INSERT INTO worker_activity_tools VALUES(?1,2,'edit','src/main.rs','completed'),(?1,1,'read','src/main.rs','completed'),(?2,1,'command',NULL,'running')",
+        params![older, current],
+    ).unwrap();
+
+    let before = f.get(&chat()).await;
+    assert_eq!(
+        before["replies"][0]["activity"],
+        json!({
+            "started_ms":1000,"ended_ms":9000,"truncated":false,
+            "calls":[{"ordinal":1,"kind":"read","path":"src/main.rs","status":"completed"},
+                     {"ordinal":2,"kind":"edit","path":"src/main.rs","status":"completed"}]
+        })
+    );
+    assert_eq!(
+        before["replies"][1]["activity"]["calls"][0]["status"],
+        "running"
+    );
+    f.batch("UPDATE lifecycle_worker_attempts SET state='prepared',version=5");
+    f.db = Connection::open(f.root.join("host.sqlite3")).unwrap();
+    f.app = worker_chat::router(f.root.clone());
+    let reopened = f.get(&chat()).await;
+    assert_eq!(reopened["replies"][0], before["replies"][0]);
+    assert_eq!(
+        reopened["replies"][1]["activity"]["calls"][0]["status"],
+        "interrupted"
+    );
+    assert!(reopened["replies"][1]["activity"]["ended_ms"].is_null());
+}
+
+#[tokio::test]
 async fn history_is_scoped_and_replays_survive_retry_and_reopen() {
     let mut f = Fixture::prepared();
     f.original();

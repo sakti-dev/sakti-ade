@@ -767,6 +767,7 @@ pub(super) struct Exit {
     pub launched: bool,
     pub native: Option<native_resume::Turn>,
     pub sent: bool,
+    pub activity_start: Option<u64>,
     pub interrupted: bool,
     pub reap_failed: bool,
     pub error: Option<&'static str>,
@@ -836,6 +837,7 @@ pub(super) fn finish(
     let id = &job.run.attempt.attempt_id;
     let op = &job.run.operation_id;
     let control = intent(c, job)?;
+    super::activity::finish(c, op)?;
     let (unanswered, granted) = if action_schema(c)? {
         let abandoned = c.execute(
             "UPDATE worker_action_requests SET disposition='abandoned'

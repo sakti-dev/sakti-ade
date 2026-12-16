@@ -69,6 +69,9 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
         .await;
     assert_eq!(saved["plan_selection"], selection);
     assert!(saved["verify_selection"].is_null());
+    let models = &host.get("/v1/plan").await["models"];
+    assert_eq!(models["scoped"], selection);
+    assert_eq!(models["unscoped"], selection);
     let first = send_plan(&host, "first").await;
     assert_eq!(first["status"], "completed");
     assert_eq!(first["assistant_text"], "large:high");
@@ -84,6 +87,10 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
     .await;
     host.stop().await;
     let reopened = Host::start(&case).await;
+    assert_eq!(
+        reopened.get("/v1/plan").await["models"]["unscoped"],
+        changed
+    );
     let next = send_plan(&reopened, "next").await;
     assert_eq!(next["status"], "completed");
     assert_eq!(next["assistant_text"], "small:low");
@@ -138,6 +145,32 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
     });
     host.post(PLAN, &request, 202).await;
     case.reached("plan-stage").await;
+    let plan_activity = host.get("/v1/plan").await;
+    let running = plan_activity["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|turn| turn["request_id"] == origin)
+        .unwrap();
+    assert_eq!(running["status"], "running");
+    assert!(running["activity"]["ended_ms"].is_null());
+    let calls = running["activity"]["calls"].as_array().unwrap();
+    for (name, status) in [
+        ("explore", "completed"),
+        ("create_mission", "failed"),
+        ("create_mission", "completed"),
+    ] {
+        assert!(
+            calls
+                .iter()
+                .any(|call| call["name"] == name && call["status"] == status)
+        );
+    }
+    assert!(
+        calls
+            .iter()
+            .all(|call| call["path"].is_null() && call.as_object().unwrap().len() == 5)
+    );
     let query = format!("/v1/mission-proposals?origin_request_id={origin}");
     assert_eq!(host.get(&query).await["proposals"], json!([]));
     assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
@@ -153,7 +186,10 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
     );
     assert_eq!(draft["projects"][0]["project_id"], project["project_id"]);
     assert_eq!(draft["projects"][0]["base_branch"], "refs/heads/main");
-    assert_eq!(host.post(PLAN, &request, 200).await["status"], "completed");
+    let plan_turn = host.post(PLAN, &request, 200).await;
+    assert_eq!(plan_turn["status"], "completed");
+    assert_eq!(plan_turn["activity"]["calls"].as_array(), Some(calls));
+    assert!(plan_turn["activity"]["ended_ms"].is_u64());
     assert_eq!(count(&case, "mission_proposals"), 1);
     assert_eq!(count(&case, "mission_approvals"), 0);
     assert!(!case.0.join("auto-proposal").exists());
@@ -179,9 +215,13 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
     let message = turn("review");
     let reply = host.post(&turns, &message, 202).await;
     completed(&host, &path, &reply).await;
-    assert_eq!(
-        host.post(&turns, &message, 200).await["turn_id"],
-        reply["turn_id"]
+    let specify_turn = host.post(&turns, &message, 200).await;
+    assert_eq!(specify_turn["turn_id"], reply["turn_id"]);
+    let calls = specify_turn["activity"]["calls"].as_array().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["name"] == "request_build_approval" && call["status"] == "completed")
     );
     let again = host.post(&turns, &turn("repeat"), 202).await;
     completed(&host, &path, &again).await;
@@ -190,6 +230,14 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
     host.stop().await;
 
     let host = Host::start(&case).await;
+    assert_eq!(
+        host.post(PLAN, &request, 200).await["activity"],
+        plan_turn["activity"]
+    );
+    assert_eq!(
+        host.post(&turns, &message, 200).await["activity"],
+        specify_turn["activity"]
+    );
     assert_eq!(case.version(), 15);
     assert_eq!(count(&case, "mission_proposals"), 1);
     let state = host.get(&spec).await;

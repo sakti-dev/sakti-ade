@@ -1,6 +1,9 @@
-import { colorScheme, signal, Text, View, type JSX } from "nsh";
+import { colorScheme, effect, signal, Text, untracked, View, type JSX } from "nsh";
 import { Input } from "nsh/base";
 import theme from "~/theme.json";
+import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
+import type { useModelPicker } from "~/domains/agents/useModelPicker";
+import type { AgentSelection } from "~/contracts/agent-selection";
 import { ComposerToolbar } from "./ComposerToolbar";
 
 export function ChatComposer(props: {
@@ -8,10 +11,10 @@ export function ChatComposer(props: {
   label: string;
   value: string;
   canSend: boolean;
-  modelPicker: JSX.Element;
+  picker?: ReturnType<typeof useModelPicker>;
+  defaultSelection?: AgentSelection | null;
   projectScope?: JSX.Element;
   placeholder?: string;
-  sendLabel?: string;
   showTools?: boolean;
   disabled?: boolean;
   onChange: (value: string) => void;
@@ -20,6 +23,14 @@ export function ChatComposer(props: {
   const fieldHeight = signal(53);
   const focused = signal(false);
   const colors = () => theme.cssVars[colorScheme()];
+  let requestedCatalog = false;
+  effect(() => {
+    const picker = props.picker;
+    if (props.defaultSelection && picker && !requestedCatalog) {
+      requestedCatalog = true;
+      untracked(() => void picker.load());
+    }
+  });
   // A dev window can still have the previous native bundle during hot reload.
   void import("sakti-composer")
     .then(({ ComposerAppearance }) =>
@@ -72,9 +83,18 @@ export function ChatComposer(props: {
       <ComposerToolbar
         canSend={props.canSend}
         onSend={props.onSend}
-        modelPicker={props.modelPicker}
+        modelPicker={
+          <If when={props.picker}>
+            {(picker) => (
+              <ComposerModelPicker
+                picker={picker()}
+                disabled={props.disabled}
+                defaultSelection={props.defaultSelection}
+              />
+            )}
+          </If>
+        }
         projectScope={props.projectScope}
-        sendLabel={props.sendLabel}
         showTools={props.showTools}
       />
     </View>

@@ -1,0 +1,132 @@
+//! Durable public receipts for calls made through the Host's toolkit gateway.
+use rusqlite::{Connection, OptionalExtension, Result, params};
+use sakti_protocol::{ToolActivity, ToolKind, ToolStatus, TurnActivity};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DISPLAY_LIMIT: usize = 64;
+const SCHEMA: &str = include_str!("../../sql/migrations/startup-conversation-activity.sql");
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scope {
+    Plan,
+    Specify,
+}
+
+impl Scope {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Specify => "specify",
+        }
+    }
+}
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|time| u64::try_from(time.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn install(c: &Connection) -> Result<()> {
+    c.execute_batch(SCHEMA)?;
+    c.prepare(
+        "SELECT scope,turn_id,ordinal,name,started_ms,ended_ms,failed FROM conversation_tool_calls",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn installed(c: &Connection) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='conversation_tool_calls' AND type='table')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn start(
+    c: &Connection,
+    scope: Scope,
+    id: &str,
+    name: &str,
+    started: u64,
+) -> Result<Option<u32>> {
+    c.query_row(
+        "INSERT INTO conversation_tool_calls(scope,turn_id,ordinal,name,started_ms)
+         SELECT ?1,?2,next,?3,?4 FROM (
+             SELECT coalesce(max(ordinal),0)+1 AS next FROM conversation_tool_calls
+             WHERE scope=?1 AND turn_id=?2
+         ) WHERE next<=?5 RETURNING ordinal",
+        params![scope.key(), id, name, started, DISPLAY_LIMIT + 1],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub(crate) fn settle(
+    c: &Connection,
+    scope: Scope,
+    id: &str,
+    ordinal: u32,
+    failed: bool,
+) -> Result<()> {
+    c.execute(
+        "UPDATE conversation_tool_calls SET failed=?4
+         WHERE scope=?1 AND turn_id=?2 AND ordinal=?3 AND failed IS NULL AND ended_ms IS NULL",
+        params![scope.key(), id, ordinal, failed],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn finish(c: &Connection, scope: Scope, id: &str) -> Result<()> {
+    if installed(c)? {
+        c.execute(
+            "UPDATE conversation_tool_calls SET ended_ms=max(started_ms,?3)
+             WHERE scope=?1 AND turn_id=?2 AND ended_ms IS NULL",
+            params![scope.key(), id, now()],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read(
+    c: &Connection,
+    scope: Scope,
+    id: &str,
+    running: bool,
+) -> Result<Option<TurnActivity>> {
+    let mut query = c.prepare_cached(
+        "SELECT ordinal,name,failed,started_ms,ended_ms FROM conversation_tool_calls
+         WHERE scope=?1 AND turn_id=?2 ORDER BY ordinal LIMIT ?3",
+    )?;
+    let mut rows = query.query(params![scope.key(), id, DISPLAY_LIMIT + 1])?;
+    let mut activity = None;
+    while let Some(row) = rows.next()? {
+        let started_ms = row.get(3)?;
+        let ended_ms = row.get(4)?;
+        let activity = activity.get_or_insert_with(|| TurnActivity {
+            started_ms,
+            ended_ms,
+            calls: Vec::new(),
+            truncated: false,
+        });
+        if activity.calls.len() == DISPLAY_LIMIT {
+            activity.truncated = true;
+            break;
+        }
+        activity.calls.push(ToolActivity {
+            ordinal: row.get(0)?,
+            kind: ToolKind::Other,
+            name: Some(row.get(1)?),
+            path: None,
+            status: match row.get(2)? {
+                Some(false) => ToolStatus::Completed,
+                Some(true) => ToolStatus::Failed,
+                None if running => ToolStatus::Running,
+                None => ToolStatus::Interrupted,
+            },
+        });
+    }
+    Ok(activity)
+}

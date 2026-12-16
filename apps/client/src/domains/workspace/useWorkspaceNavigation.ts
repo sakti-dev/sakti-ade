@@ -4,19 +4,20 @@ import { uuid } from "../mission/wire";
 const selectionKey = "sakti.workspace.conversation";
 export type WorkspaceSection = "inbox" | "files" | "git" | "context" | "scripts";
 
-export function useWorkspaceNavigation() {
+export function useWorkspaceNavigation(previewMission?: string) {
   const settingsOpen = signal(false);
   const section = signal<WorkspaceSection>("inbox");
-  const missionId = signal("");
+  const missionId = signal(previewMission ?? "");
   let selectionChanged = false;
   let disposed = false;
   let pendingWrite = Promise.resolve();
 
-  void Storage.getItem(selectionKey)
-    .then((saved) => {
-      if (!disposed && !selectionChanged && uuid(saved)) missionId.set(saved);
-    })
-    .catch(() => {});
+  if (previewMission === undefined)
+    void Storage.getItem(selectionKey)
+      .then((saved) => {
+        if (!disposed && !selectionChanged && uuid(saved)) missionId.set(saved);
+      })
+      .catch(() => {});
   cleanup(() => {
     disposed = true;
   });
@@ -24,7 +25,8 @@ export function useWorkspaceNavigation() {
   function selectMission(id: string) {
     selectionChanged = true;
     missionId.set(id);
-    pendingWrite = pendingWrite.then(() => Storage.setItem(selectionKey, id)).catch(() => {});
+    if (previewMission === undefined)
+      pendingWrite = pendingWrite.then(() => Storage.setItem(selectionKey, id)).catch(() => {});
   }
 
   function openMission(id: string) {

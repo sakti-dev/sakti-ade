@@ -30,7 +30,14 @@ esac
 case "$#:${1:-}" in
     0:) ;;
     1:--preview-inbox) exec "$nsh_binary" run apps/client/src/domains/mission/inbox/testing/InboxPreview.tsx --target linux ;;
-    *) fail "Usage: ./scripts/dev.sh [--preview-inbox]" ;;
+    1:--preview-release)
+        preview_data=$(mktemp -d)
+        trap 'rm -rf -- "$preview_data"' EXIT
+        XDG_DATA_HOME="$preview_data" XDG_STATE_HOME="$preview_data" \
+            "$nsh_binary" run apps/client/src/domains/mission/testing/ReleasePreview.tsx --target linux
+        exit
+        ;;
+    *) fail "Usage: ./scripts/dev.sh [--preview-inbox | --preview-release]" ;;
 esac
 
 host_address=127.0.0.1:47735

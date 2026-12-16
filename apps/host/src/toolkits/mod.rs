@@ -1,4 +1,5 @@
 //! One Host-owned catalog, validator and grant across private ACP and MCP.
+mod activity;
 mod domain;
 pub(crate) mod mcp;
 mod schema;
@@ -119,6 +120,7 @@ fn bind(host: &Harnesses, operation: &str, selection: AgentSelection, role: Role
         operation: operation.to_owned(),
         selection,
         role,
+        started_ms: db::activity::now(),
         claimed: AtomicBool::new(false),
         revoked: AtomicBool::new(false),
     })))
@@ -236,6 +238,7 @@ pub(super) struct Grant {
     operation: String,
     selection: AgentSelection,
     role: Role,
+    started_ms: u64,
     claimed: AtomicBool,
     revoked: AtomicBool,
 }
@@ -412,7 +415,7 @@ pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Gran
                 r.get::<_,String>(4)?)),
         ).ok()?;
         let selection = serde_json::from_str(&raw).ok()?;
-        Some(Arc::new(Grant { root,operation,selection,role,
+        Some(Arc::new(Grant { root,operation,selection,role,started_ms:0,
             claimed:AtomicBool::new(true),revoked:AtomicBool::new(false) }))
     }).await.ok().flatten()
 }
@@ -584,6 +587,23 @@ impl Session {
         {
             return None;
         }
+        let activity = self.grant.start_activity(name).await;
+        let result = self.invoke_tool(name, args).await;
+        if let Some((scope, ordinal)) = activity {
+            self.grant
+                .settle_activity(
+                    scope,
+                    ordinal,
+                    result
+                        .as_ref()
+                        .is_none_or(|body| body.get("error").is_some()),
+                )
+                .await;
+        }
+        result
+    }
+
+    async fn invoke_tool(&mut self, name: &str, args: &Value) -> Option<Value> {
         let action = match &self.grant.role {
             Role::Plan {
                 projects,

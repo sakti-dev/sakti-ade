@@ -2,12 +2,13 @@ import { View, type JSX } from "nsh";
 import type { MissionTurn } from "~/contracts/specify";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
+import { ExploreRunTabs } from "~/domains/chat/components/ExploreRunTabs";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ActionButton } from "~/shared/ui/plan-controls";
 
 export type ConversationTurn = Pick<
   MissionTurn,
-  "turn_id" | "origin" | "user_text" | "assistant_text" | "status"
+  "turn_id" | "origin" | "user_text" | "assistant_text" | "status" | "activity"
 > & { error_code: string | null };
 
 const recovery: Record<string, string> = {
@@ -32,44 +33,57 @@ export function SpecifyConversation(props: {
   showComposer: boolean;
 }) {
   return (
-    <ChatWindow
-      turns={props.turns}
-      keyOf={(turn) => turn.turn_id}
-      transcriptId="mission-transcript"
-      composerId="mission-composer-dock"
-      label="Mission conversation"
-      showComposer={props.showComposer}
-      checkpoint={props.checkpoint}
-      composer={props.composer}
-      renderTurn={(turn) => (
-        <ChatTurn
-          turn={{
-            id: turn().turn_id,
-            author: "Leader",
-            userText: turn().origin === "approval" ? null : turn().user_text,
-            reply: turn().assistant_text,
-            status: turn().status,
-            error: turn().error_code
-              ? (recovery[turn().error_code ?? ""] ?? "Leader could not finish this turn.")
-              : undefined,
-          }}
-          opening={
-            <If when={turn().origin === "approval"}>
-              <TransitionCard title="Proposal approved" marker="✓" description={turn().user_text} />
-            </If>
-          }
-          afterReply={
-            <If when={turn().origin === "approval" && props.retry}>
-              <View class="items-start">
-                <ActionButton
-                  variant="secondary"
-                  label={props.retryLabel ?? "Retry Leader turn"}
-                  disabled={props.retryBusy}
-                  onPress={() => props.retry?.()}
-                />
-              </View>
-            </If>
-          }
+    <ExploreRunTabs
+      parentLabel="Mission"
+      assignedBy="Leader"
+      activities={props.turns.map((turn) => turn.activity)}
+      renderParent={(openRun) => (
+        <ChatWindow
+          turns={props.turns}
+          keyOf={(turn) => turn.turn_id}
+          transcriptId="mission-transcript"
+          composerId="mission-composer-dock"
+          label="Mission conversation"
+          showComposer={props.showComposer}
+          checkpoint={props.checkpoint}
+          composer={props.composer}
+          renderTurn={(turn) => (
+            <ChatTurn
+              onOpenExplore={openRun}
+              turn={{
+                id: turn().turn_id,
+                author: "Leader",
+                userText: turn().origin === "approval" ? null : turn().user_text,
+                reply: turn().assistant_text,
+                activity: turn().activity,
+                status: turn().status,
+                error: turn().error_code
+                  ? (recovery[turn().error_code ?? ""] ?? "Leader could not finish this turn.")
+                  : undefined,
+              }}
+              opening={
+                <If when={turn().origin === "approval"}>
+                  <TransitionCard
+                    title="Proposal approved"
+                    marker="✓"
+                    description={turn().user_text}
+                  />
+                </If>
+              }
+              afterReply={
+                <If when={turn().origin === "approval" && props.retry}>
+                  <View class="items-start">
+                    <ActionButton
+                      variant="secondary"
+                      label={props.retryLabel ?? "Retry Leader turn"}
+                      disabled={props.retryBusy}
+                      onPress={() => props.retry?.()}
+                    />
+                  </View>
+                </If>
+              }
+            />
+          )}
         />
       )}
     />

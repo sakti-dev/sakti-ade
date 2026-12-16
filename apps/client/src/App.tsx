@@ -2,11 +2,7 @@ import { mount, resource, Text, View } from "nsh";
 import { isAvailable as desktopWindows, Window } from "nsh/desktop";
 import { ActionButton } from "./shared/ui/plan-controls";
 import { checkHost } from "~/shared/host/host-connection";
-import { AgentPicker } from "./domains/agents/AgentPicker";
-import { setAgentPicker } from "./domains/mission/proposals/agent-picker";
 import { WorkspacePage } from "./pages/WorkspacePage";
-
-setAgentPicker(AgentPicker);
 
 function ConnectionScreen() {
   const connection = resource(({ signal }) => checkHost(signal));

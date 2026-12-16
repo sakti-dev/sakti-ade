@@ -49,7 +49,8 @@ export function WorkSliceGraph(props: {
 
   return (
     <View
-      class="w-full max-w-[890px] gap-2 self-center"
+      testID="work-slice-graph"
+      class="w-full max-w-[890px] gap-2 self-center py-2"
       onLayout={({ bounds }) => width.set(bounds.size.width)}
     >
       <Button
@@ -57,7 +58,7 @@ export function WorkSliceGraph(props: {
         class="min-h-7 flex-row items-center gap-2 rounded-md px-1 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
         onPress={() => expanded.set(!expanded())}
       >
-        <Text class="text-sm font-semibold text-foreground">Work Slices</Text>
+        <Text class="text-sm font-semibold text-foreground">Orchestration</Text>
         <If when={props.slices.length > 0}>
           <Text class="flex-1 text-xs text-muted-foreground">{props.slices.length} slices</Text>
         </If>

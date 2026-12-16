@@ -19,6 +19,10 @@ const agents = [
 ];
 
 test("Captain sends the selected model and options and keeps a rejected draft", async () => {
+  const initial = {
+    profile_id: null,
+    configuration: { agent_id: "codex", model: "gpt-6-astra", options: {} },
+  };
   const app = await open("../../../App.tsx", {
     platform: "linux",
     width: 1120,
@@ -26,7 +30,9 @@ test("Captain sends the selected model and options and keeps a rejected draft", 
     reducedMotion: true,
     network: {
       [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
-      [origin + "/v1/plan"]: { body: { turns: [] } },
+      [origin + "/v1/plan"]: {
+        body: { turns: [], models: { scoped: initial, unscoped: initial } },
+      },
       [origin + "/v1/projects"]: { body: { projects: [] } },
       [origin + "/v1/missions?view=board&limit=100"]: { body: { cards: [], next_cursor: null } },
       [origin + "/v1/agents"]: { body: { agents } },
@@ -37,7 +43,10 @@ test("Captain sends the selected model and options and keeps a rejected draft", 
     },
   });
   await app.type("id:plan-message", "Keep this draft");
-  await app.press("label:Model and runtime: Host default");
+  await app.waitFor("label:Model and runtime: Codex · GPT-6 Astra");
+  expect(app.texts()).toContain("GPT-6 Astra");
+  expect(app.texts()).not.toContain("Codex · GPT-6 Astra");
+  await app.press("label:Model and runtime: Codex · GPT-6 Astra");
   await app.waitFor("label:Search models");
   await app.type("label:Search models", "Luna");
   await app.waitFor("label:Favorite GPT-6 Luna");
@@ -45,7 +54,7 @@ test("Captain sends the selected model and options and keeps a rejected draft", 
   await app.keyboard.press("enter");
   await app.waitFor("role:radio[High]");
   await app.press("role:radio[High]");
-  await app.waitFor("label:Model and runtime: GPT-6 Luna High");
+  await app.waitFor("label:Model and runtime: Codex · GPT-6 Luna High");
   await app.press("role:button[Fast]");
   expect(app.accessibility("role:button[Fast]")?.pressed).toBe("true");
   await app.press("label:Favorite GPT-6 Luna");
@@ -55,11 +64,13 @@ test("Captain sends the selected model and options and keeps a rejected draft", 
   expect(app.enabled("role:option[Runtime default model]")).toBe(false);
   await app.keyboard.press("escape");
   await app.waitFor("label:Search models", { state: "gone" });
-  await app.press("label:Model and runtime: GPT-6 Luna High");
+  expect(app.texts()).toContain("GPT-6 Luna High");
+  expect(app.texts()).not.toContain("Codex · GPT-6 Luna High");
+  await app.press("label:Model and runtime: Codex · GPT-6 Luna High");
   await app.waitFor("label:Search models");
-  await app.press("label:Model and runtime: GPT-6 Luna High");
+  await app.press("label:Model and runtime: Codex · GPT-6 Luna High");
   await app.waitFor("label:Search models", { state: "gone" });
-  await app.press("label:Model and runtime: GPT-6 Luna High");
+  await app.press("label:Model and runtime: Codex · GPT-6 Luna High");
   await app.waitFor("label:Search models");
   await app.press("label:Inbox");
   await app.waitFor("label:Search models", { state: "gone" });
@@ -84,8 +95,8 @@ test("Captain sends the selected model and options and keeps a rejected draft", 
       options: { reasoning_effort: "high", speed: "fast" },
     },
   });
-  await app.press("label:Model and runtime: GPT-6 Luna High");
-  await app.waitFor("Use Host default");
-  await app.press("Use Host default");
-  await app.waitFor("label:Model and runtime: Host default");
+  await app.press("label:Model and runtime: Codex · GPT-6 Luna High");
+  await app.waitFor("Reset model");
+  await app.press("Reset model");
+  await app.waitFor("label:Model and runtime: Codex · GPT-6 Astra");
 });

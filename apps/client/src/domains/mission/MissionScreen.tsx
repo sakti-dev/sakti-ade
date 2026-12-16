@@ -1,5 +1,4 @@
-import { effect, Scroll, signal, Text, untracked, View, type JSX } from "nsh";
-import { Button } from "nsh/base";
+import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { BuildPanel } from "./build/BuildPanel";
 import { SpecifyPanel } from "./specify/SpecifyPanel";
@@ -12,10 +11,18 @@ import { missionTab, useWorkerTabs } from "~/domains/workers/chat/useWorkerTabs"
 import { phaseLabel, useMissionLifecycle } from "./useMissionLifecycle";
 import { useMissionBrief } from "./useMissionBrief";
 
-type Props = { missionId: string; onBack(): void; onMissing?(id: string): void };
+type Props = {
+  missionId: string;
+  mountHeader?: (render: () => JSX.Element) => () => void;
+  onMissing?(id: string): void;
+};
 function MissionContent(props: Props) {
-  const { value, notice, busy, uncertain, load, retry } = useMissionBrief(props);
+  const { value, notice, busy, uncertain, retry } = useMissionBrief(props);
   const lifecycle = useMissionLifecycle(props.missionId, () => props.onMissing?.(props.missionId));
+  const inProgress = () => {
+    const phase = lifecycle.state()?.phase;
+    return phase === "build" || phase === "verify";
+  };
   const buildId = () => lifecycle.state()?.build.build_id;
   const work = useWorkSlices(props.missionId, buildId);
   const workers = useWorkerTabs();
@@ -28,73 +35,76 @@ function MissionContent(props: Props) {
   const projectName = (id: string) =>
     value()?.projects.find((project) => project.project_id === id)?.name ?? "Project";
   const openSlice = (slice: WorkSlice) => workers.open(slice, slice.attempt?.attempt_id ?? null);
+  const renderWorkSlices = () => (
+    <WorkSliceGraph
+      slices={work.graph()?.slices ?? []}
+      state={work.graph()?.graph_state}
+      notice={work.notice()}
+      projectName={projectName}
+      openSlice={openSlice}
+    />
+  );
   const approved = signal(false);
-  const reloadVersion = signal(0);
-  const selection = signal<"specify" | "worktrees" | null>(null);
-  const openedWorktrees = signal(false);
-  const showWorktrees = () =>
-    selection() === "worktrees" || (selection() === null && !!lifecycle.state());
-  const openWorktrees = () => {
+  const reviewing = signal(false);
+  const reviewBuild = () => {
     workers.selected.set(missionTab);
-    openedWorktrees.set(true);
-    selection.set("worktrees");
+    reviewing.set(true);
     void lifecycle.refresh();
   };
+  const showBuildReview = () => reviewing() && !buildId();
   const phase = () => {
     const snapshot = lifecycle.state();
     if (snapshot) return "Mission · " + phaseLabel[snapshot.phase];
     return snapshot === null ? "Mission · Specify" : "Mission";
   };
 
-  const headerButton =
-    "size-8 items-center justify-center rounded-md hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 motion-safe:transition-colors motion-safe:duration-150";
-
+  const renderHeader = () => (
+    <View
+      testID="mission-header"
+      class={
+        "min-h-10 min-w-0 flex-row items-center gap-2 pr-2 " +
+        (props.mountHeader ? "flex-1" : "border-b border-border pl-2")
+      }
+    >
+      <View class="min-w-0 flex-1 flex-row items-center gap-2">
+        <If when={value()?.brief.title}>
+          {(title) => (
+            <Text
+              testID="mission-header-title"
+              class="min-w-0 shrink truncate text-sm font-semibold text-foreground"
+            >
+              {title()}
+            </Text>
+          )}
+        </If>
+        <Text class="shrink-0 rounded-md bg-card px-2 py-1 text-xs text-muted-foreground">
+          {phase()}
+        </Text>
+      </View>
+      <If when={buildId()}>
+        {(id) => (
+          <BuildPanel
+            missionId={props.missionId}
+            buildId={id()}
+            compact
+            projectName={projectName}
+            readOnly={lifecycle.unavailable() || lifecycle.state()?.phase !== "build"}
+          />
+        )}
+      </If>
+      <If when={showBuildReview()}>
+        <ActionButton
+          variant="secondary"
+          label="Close Build review"
+          onPress={() => reviewing.set(false)}
+        />
+      </If>
+    </View>
+  );
+  if (props.mountHeader) cleanup(props.mountHeader(renderHeader));
   return (
     <View class="min-h-0 flex-1 bg-background">
-      <View class="min-h-10 flex-row flex-wrap items-center gap-2 border-b border-border px-2">
-        <Button accessibilityLabel="Back to Plan" class={headerButton} onPress={props.onBack}>
-          <Text accessible={false} class="text-base text-muted-foreground">
-            ←
-          </Text>
-        </Button>
-        <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
-          <If when={value()?.brief.title}>
-            {(title) => <Text class="text-sm font-semibold text-foreground">{title()}</Text>}
-          </If>
-          <Text class="rounded-md bg-card px-2 py-1 text-xs text-muted-foreground">{phase()}</Text>
-        </View>
-        <If
-          when={showWorktrees()}
-          else={
-            <If when={!!lifecycle.state()}>
-              <ActionButton variant="secondary" label="View worktrees" onPress={openWorktrees} />
-            </If>
-          }
-        >
-          <ActionButton
-            variant="secondary"
-            label="View specification"
-            onPress={() => {
-              workers.selected.set(missionTab);
-              selection.set("specify");
-            }}
-          />
-        </If>
-        <Button
-          accessibilityLabel="Reload Mission"
-          class={headerButton}
-          disabled={busy()}
-          onPress={() => {
-            reloadVersion.update((version) => version + 1);
-            void load();
-            void lifecycle.refresh();
-          }}
-        >
-          <Text accessible={false} class="text-base text-muted-foreground">
-            ↻
-          </Text>
-        </Button>
-      </View>
+      {!props.mountHeader && renderHeader()}
       <If when={workers.tabs().length > 0}>
         <WorkspaceTabs
           label="Mission tabs"
@@ -129,43 +139,31 @@ function MissionContent(props: Props) {
         <Text class="px-4 py-2 text-sm text-muted-foreground">Loading Mission phase…</Text>
       </If>
       <If when={lifecycle.state() !== undefined || !!value()}>
-        <View class={!missionOpen() || showWorktrees() ? "hidden" : "min-h-0 flex-1"}>
+        <View class={!missionOpen() || showBuildReview() ? "hidden" : "min-h-0 flex-1"}>
           <SpecifyPanel
             missionId={props.missionId}
             readOnly={!!lifecycle.state() || lifecycle.unavailable()}
+            showLeaderComposer={inProgress()}
             onBuildReviewAvailable={approved.set}
             onReviewBuild={
-              lifecycle.state() === null && !lifecycle.unavailable() ? openWorktrees : undefined
+              lifecycle.state() === null && !lifecycle.unavailable() ? reviewBuild : undefined
             }
             mission={value()}
-            reloadVersion={reloadVersion()}
             canLoadConversation={lifecycle.state() !== undefined}
             retryLeader={lifecycle.state() ? undefined : () => void retry()}
             retryBusy={busy()}
             retryUncertain={!!uncertain()}
+            workSlices={buildId() ? renderWorkSlices : undefined}
           />
         </View>
       </If>
-      <If when={openedWorktrees() || !!lifecycle.state()}>
-        <View class={missionOpen() && showWorktrees() ? "min-h-0 flex-1" : "hidden"}>
+      <If when={reviewing() && !buildId()}>
+        <View class={showBuildReview() ? "min-h-0 flex-1" : "hidden"}>
           <Scroll class="flex-1">
             <View class="gap-3 p-4">
-              <If when={buildId()}>
-                <WorkSliceGraph
-                  slices={work.graph()?.slices ?? []}
-                  state={work.graph()?.graph_state}
-                  notice={work.notice()}
-                  projectName={projectName}
-                  openSlice={openSlice}
-                />
-              </If>
               <BuildPanel
                 missionId={props.missionId}
-                buildId={lifecycle.state()?.build.build_id}
-                readOnly={
-                  lifecycle.unavailable() ||
-                  (lifecycle.state() ? lifecycle.state()?.phase !== "build" : !approved())
-                }
+                readOnly={lifecycle.unavailable() || !approved()}
                 onBuildRecorded={() => void lifecycle.refresh()}
               />
             </View>
@@ -228,7 +226,11 @@ export function MissionScreen(props: Props): JSX.Element {
   return (
     <Each of={[props.missionId]} key={(id) => id}>
       {(id) => (
-        <MissionContent missionId={id()} onBack={props.onBack} onMissing={props.onMissing} />
+        <MissionContent
+          missionId={id()}
+          mountHeader={props.mountHeader}
+          onMissing={props.onMissing}
+        />
       )}
     </Each>
   );

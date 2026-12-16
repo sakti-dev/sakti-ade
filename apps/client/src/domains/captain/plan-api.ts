@@ -1,4 +1,6 @@
 import { hostOrigin } from "~/shared/host/host-connection";
+import type { ChatActivity } from "~/contracts/chat";
+import { isChatActivity } from "~/domains/chat/activity-wire";
 import { isSelection, sameConfiguration, type AgentSelection } from "~/domains/agents/api";
 import { isProjectId, object, scopeLimit } from "~/domains/project/projects-api";
 
@@ -28,6 +30,7 @@ export interface PlanTurn {
   exploration_id: string | null;
   user_text: string;
   assistant_text: string;
+  activity?: ChatActivity;
   status: "running" | "completed" | "failed" | "interrupted";
   error_code: Failure | null;
   project_scope: ProjectScope[];
@@ -41,6 +44,9 @@ export interface Submission {
   project_ids?: string[];
   agent_selection?: AgentSelection;
 }
+
+export type PlanModels = { scoped: AgentSelection; unscoped: AgentSelection };
+type PlanSnapshot = { turns: PlanTurn[]; models: PlanModels | null };
 
 const rejected = {
   400: ["invalid_request"],
@@ -155,7 +161,9 @@ export function parseTurn(value: unknown): PlanTurn {
   const explorationId = value.exploration_id ?? null;
   if (explorationId !== null && (!isUuidV4(explorationId) || scope.length === 0)) throw invalid();
   const selection = value.agent_selection;
+  const activity = value.activity;
   if (selection !== undefined && !isSelection(selection)) throw invalid();
+  if (activity !== undefined && !isChatActivity(activity)) throw invalid();
   const { status, error_code, error_project_id } = parseLifecycle(
     value,
     value.assistant_text,
@@ -169,6 +177,7 @@ export function parseTurn(value: unknown): PlanTurn {
     status,
     error_code,
     project_scope: scope,
+    ...(activity ? { activity } : {}),
     ...(selection ? { agent_selection: selection } : {}),
     ...(error_project_id !== null ? { error_project_id } : {}),
   };
@@ -178,7 +187,7 @@ function requestSignal(signal: AbortSignal) {
   return AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]);
 }
 
-export async function loadPlan(signal: AbortSignal): Promise<PlanTurn[]> {
+export async function loadPlan(signal: AbortSignal): Promise<PlanSnapshot> {
   const response = await fetch(snapshotUrl, {
     cache: "no-store",
     redirect: "error",
@@ -196,7 +205,11 @@ export async function loadPlan(signal: AbortSignal): Promise<PlanTurn[]> {
   ) {
     throw new Error("Invalid Plan history");
   }
-  return turns;
+  const models = body.models;
+  if (models === undefined) return { turns, models: null };
+  if (!object(models) || !isSelection(models.scoped) || !isSelection(models.unscoped))
+    throw new Error("Invalid Plan model selections");
+  return { turns, models: { scoped: models.scoped, unscoped: models.unscoped } };
 }
 
 export async function submitTurn(input: Submission, signal: AbortSignal): Promise<SubmitResult> {

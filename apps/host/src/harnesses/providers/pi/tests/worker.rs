@@ -270,6 +270,7 @@ assert "DUMMY_OPENAI_ONLY" not in " ".join(args)"#)
                         assert!(sent);
                         text.push_str(&s);
                     }
+                    WorkerEvent::Activity(_) => assert!(sent),
                     _ => panic!("unexpected lifecycle event"),
                 }
             }
@@ -296,6 +297,12 @@ assert "DUMMY_OPENAI_ONLY" not in " ".join(args)"#)
 async fn real_worker_pump_preserves_git_authority_and_dispatches_once() {
     for case in ["commit", "dirty"] {
         let t = Fixture::new(case);
+        t.f.db()
+            .execute_batch(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/sql/migrations/startup-worker-activity.sql"
+            )))
+            .unwrap();
         t.f.db()
             .execute(
                 "UPDATE mission_approvals SET selection_json=?",
@@ -324,6 +331,14 @@ async fn real_worker_pump_preserves_git_authority_and_dispatches_once() {
             t.run.cwd.to_str().unwrap()
         );
         assert_eq!(t.commands().lines().filter(|s| *s == "prompt").count(), 1);
+        let activity = t.f.db().query_row(
+            "SELECT ordinal,kind,path,status,a.ended_ms>=a.started_ms FROM worker_activity_tools
+             JOIN worker_activity_runs a USING(operation_id)",
+            [],
+            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, bool>(4)?)),
+        ).unwrap();
+        assert_eq!(activity, (1, "write".into(), "tracked".into(), "completed".into(), true));
     }
 }
 

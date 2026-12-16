@@ -67,6 +67,9 @@ pub struct MissionTurn {
     pub user_text: String,
     /// Visible text committed before publication.
     pub assistant_text: String,
+    /// Public tool activity for this turn, when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<crate::TurnActivity>,
     /// Current execution state.
     pub status: MissionTurnStatus,
     /// Null for queued/running/completed states.

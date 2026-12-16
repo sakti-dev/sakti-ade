@@ -39,7 +39,7 @@ Plan is local to one Host data directory. Opening or reading it never requires a
 
 | Request | Result |
 | --- | --- |
-| `GET /v1/plan` | `200` with `{"turns":[]}` for fresh storage, otherwise turns in durable submission order |
+| `GET /v1/plan` | `200` with turns in durable submission order and `models.scoped` and `models.unscoped` for the next turn without a per-message override |
 | `POST /v1/plan/turns` with `{"request_id":"<uuid-v4>","text":"<message>"}` | `202` with the durably accepted running turn |
 | Repeat the same ID, exact text, canonical scope, and agent selection | `200` with that turn's current state and no additional execution |
 | Repeat an ID with different text, scope, or agent selection | `409`, `request_id_conflict` |
@@ -114,6 +114,14 @@ behavior still to be implemented.
 `GET /v1/missions?view=board` returns `cards` in Mission creation order and a nullable `next_cursor`. It uses the existing Mission list pagination with `limit` (1–100, default 50) and `after`. The regular Mission list response is available without the `view` parameter.
 
 Each card contains `mission_id`, `title`, `projects` (Project IDs and names), `phase`, `column`, `status`, and `needs_attention`. Specify maps to `todo`, Build and Verify map to `in_progress`, and In Review and Done map to `in_review` and `done`. A Mission spanning multiple Projects still has one card. Status comes from the current lifecycle and approval records, so a merge conflict remains in `in_review` with status `merge_conflict`. The board is read-only and uses the existing Mission routes for actions.
+
+## Chat transcript activity
+
+On `GET /v1/missions/{id}/work-slices/{slice}/chat`, a Pi Worker reply can include `activity` alongside its text. The activity belongs to that reply generation and attempt. It contains `started_ms` and nullable `ended_ms` in Unix milliseconds, up to 64 ordered `calls`, and a `truncated` flag. The existing transcript pagination applies.
+
+Each call contains a stable turn-local `ordinal`, a `kind`, an optional worktree-relative `path` represented as a string or null, and a `status`. Kinds are `read`, `edit`, `write`, `search`, `command`, and `other`. Status is `running`, `completed`, `failed`, or `interrupted`. The Host projects bounded metadata. It omits raw tool arguments, tool results, and provider reasoning. Text-only replies omit `activity`.
+
+Plan and Specify turns use the same optional `activity` on `GET /v1/plan` and `GET /v1/missions/{id}/conversation`. For calls observed by the Sakti toolkit gateway, `name` is the catalog tool name and `path` is null. A completed call means the toolkit returned successfully. Any approval requested by that call still has its own lifecycle.
 
 ## Reconnect direction
 

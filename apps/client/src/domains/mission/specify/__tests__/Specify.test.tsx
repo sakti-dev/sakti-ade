@@ -133,12 +133,10 @@ test("loading, network error and retry preserve the last verified partial reply"
   await app.press("Fixture: resume reads");
   await app.waitFor("The shared contract");
   await app.press("Fixture: invalid response");
-  await app.press("Reload Specify");
-  await app.waitFor("Could not verify the latest Host state. Reload to try again.");
+  await app.waitFor("Could not sync Specify. Retrying…");
   expect(app.texts()).toContain("The shared contract");
   await app.press("Fixture: invalid response");
   await app.press("Fixture: fail");
-  await app.press("Reload Specify");
   await app.waitFor("The runtime stopped before it finished. The message was not resent.");
   expect(writes(app).length).toBe(0);
 });
@@ -148,7 +146,7 @@ test("closing while streaming only stops observation; interrupted text survives 
   await app.press("Fixture: running");
   await start(app);
   await app.waitFor("The shared contract");
-  expect(app.enabled("Send message")).toBe(false);
+  expect(app.enabled("id:composer-send")).toBe(false);
   await app.press("Back to Missions");
   await app.press("Fixture: interrupt");
   await app.wait(1600);
@@ -196,7 +194,7 @@ test("retries an uncertain send using the exact same identity, text and null sel
   await app.press("Fixture: lose response");
   await app.submit(messageLabel);
   await app.waitFor("Retry same request");
-  expect(app.enabled("Send message")).toBe(false);
+  expect(app.enabled("id:composer-send")).toBe(false);
   await app.press("Retry same request");
   await app.waitFor("Cancel active turn");
   const ops = writes(app);
@@ -206,7 +204,7 @@ test("retries an uncertain send using the exact same identity, text and null sel
   expect(payload(ops[0]).selection).toBe(null);
   expect(app.texts().filter((t) => t === "  Exact text  ").length).toBe(1);
 });
-test("concurrent draft survives conflict; reload never implicitly rebases, saves or approves it", async () => {
+test("concurrent draft survives conflict; sync never implicitly rebases, saves or approves it", async () => {
   const app = await open(entry, desktop);
   await start(app);
   await editor(app);
@@ -215,7 +213,7 @@ test("concurrent draft survives conflict; reload never implicitly rebases, saves
   await app.press("Save specification");
   await app.waitFor("Reapply edits to revision 1");
   expect(app.value(bodyLabel)).toBe("My unsaved Markdown");
-  await app.press("Reload Specify");
+  await app.wait(5100);
   expect(app.enabled("Save specification")).toBe(false);
   await app.press("Reapply edits to revision 1");
   await app.press("Save specification");
@@ -232,7 +230,7 @@ test("Build phase keeps history and hides the composer and editor", async () => 
   await app.press("Fixture: read-only");
   await start(app);
   await app.waitFor("Read-only · Specify changes are unavailable.");
-  expect(app.texts().includes("Send message")).toBe(false);
+  expect(app.shows("id:composer-send")).toBe(false);
   await app.press("Specification");
   await app.waitFor("No specification yet.");
   expect(app.texts().includes("Write specification")).toBe(false);
@@ -241,21 +239,26 @@ test("Build phase keeps history and hides the composer and editor", async () => 
 test("an explicit picker choice is sent as an immutable snapshot rather than creating a profile", async () => {
   const app = await open(entry, desktop);
   await start(app);
-  await app.press("Change message agent");
-  await app.waitFor("Choose agent");
-  await app.press("Choose agent");
-  await app.press("label:Runtime");
-  await app.press("Use Host default");
-  await app.press("label:Runtime");
-  await app.press("Mistral Vibe · available");
-  await app.press("Use selection");
-  await app.waitFor("Selected: Mistral Vibe · Runtime default model");
-  await app.press("Close agent picker");
+  expect(app.shows("label:Attach a file")).toBe(true);
+  expect(app.shows("label:Voice input")).toBe(true);
+  await app.press("label:Permissions");
+  await app.waitFor("Permissions are set by the Host.");
+  await app.keyboard.press("escape");
+  await app.press("label:Projects");
+  await app.waitFor("Mission Projects");
+  expect(app.shows("Choose Projects")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.press("label:Model and runtime: Mistral Vibe");
+  await app.waitFor("label:Search models");
+  await app.press("role:option[Runtime default model]");
+  await app.waitFor("Reset model");
+  expect(app.enabled("Reset model")).toBe(true);
+  await app.keyboard.press("escape");
   await app.type(messageLabel, "Use this configuration");
-  await app.submit(messageLabel);
+  await app.press("id:composer-send");
   await app.waitFor("Cancel active turn");
   const ops = writes(app);
-  expect(ops.length).toBe(2);
-  expect(payload(ops[1]).selection).toEqual(accepted.mission.leader_selection);
+  expect(ops.length).toBe(1);
+  expect(payload(ops[0]).selection).toEqual(accepted.mission.leader_selection);
   expect(ops.some((w) => w.startsWith("POST /v1/agent-profiles"))).toBe(false);
 });

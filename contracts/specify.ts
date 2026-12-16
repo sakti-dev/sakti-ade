@@ -1,5 +1,6 @@
 /** Shared structural wire shapes; API decoders must also validate semantic invariants. */
 import type { AgentSelection } from "./agent-selection";
+import type { ChatActivity } from "./chat";
 export type MissionTurnStatus = "queued" | "running" | "completed" | "failed" | "interrupted" | "cancelled";
 export type MissionTurnOrigin = "approval" | "message";
 export type MissionTurnError = "harness_unavailable" | "harness_auth_required" | "harness_failed" | "harness_timeout" | "reply_too_large" | "host_interrupted" | "user_cancelled" | "unsupported_configuration" | "policy_unsupported";
@@ -11,6 +12,7 @@ export interface MissionTurn {
   origin: MissionTurnOrigin;
   user_text: string;
   assistant_text: string;
+  activity?: ChatActivity;
   status: MissionTurnStatus;
   error_code: MissionTurnError | null;
   selection: AgentSelection;

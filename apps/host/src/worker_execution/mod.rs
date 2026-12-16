@@ -1,4 +1,5 @@
 //! One service per locked Host data root. No migrations, Git integration or phase writes.
+pub(crate) mod activity;
 mod chat;
 #[cfg(test)]
 #[allow(
@@ -86,6 +87,7 @@ pub(crate) enum WorkerEvent {
     Native(native_resume::Negotiation),
     Dispatch(oneshot::Sender<()>),
     Text(String),
+    Activity(activity::Event),
     Permission {
         permission_id: String,
         summary: String,

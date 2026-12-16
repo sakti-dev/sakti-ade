@@ -6,6 +6,7 @@ import {
   sameIds,
   sameTurn,
   submitTurn,
+  type PlanModels,
   type PlanTurn,
   type Submission,
 } from "~/domains/captain/plan-api";
@@ -26,6 +27,7 @@ export function useCaptainConversation(
   selectedAgent: () => AgentSelection | null,
 ) {
   const turns = signal<PlanTurn[]>([]);
+  const models = signal<PlanModels | null>(null);
   const draft = signal("");
   const link = signal<ConversationLink>("loading");
   const sending = signal(false);
@@ -61,10 +63,11 @@ export function useCaptainConversation(
     notice.set("");
   }
 
-  function applySnapshot(next: PlanTurn[]) {
-    turns.set(next);
+  function applySnapshot(next: Awaited<ReturnType<typeof loadPlan>>) {
+    turns.set(next.turns);
+    models.set(next.models);
     const previous = uncertain;
-    if (previous && next.some((turn) => sameTurn(previous, turn))) {
+    if (previous && next.turns.some((turn) => sameTurn(previous, turn))) {
       acknowledge(previous);
     }
     if (link() === "reconnecting") void scope.refresh();
@@ -209,5 +212,7 @@ export function useCaptainConversation(
     controller?.abort();
   });
   void refresh();
-  return { turns, draft, link, sending, notice, running, canSend, send };
+  const defaultSelection = () =>
+    (scope.selectedIds().length ? models()?.scoped : models()?.unscoped) ?? null;
+  return { turns, draft, link, sending, notice, running, canSend, send, defaultSelection, refresh };
 }

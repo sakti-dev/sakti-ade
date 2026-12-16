@@ -1,4 +1,4 @@
-import { cleanup, signal, Text, View, type JSX } from "nsh";
+import { cleanup, Scroll, signal, Text, View, type JSX } from "nsh";
 import type {
   BuildPreparation,
   BuildPreparationError,
@@ -6,6 +6,7 @@ import type {
   WorktreePreparationStatus,
 } from "~/contracts/build";
 import { ActionButton } from "~/shared/ui/plan-controls";
+import { InWindowPopover } from "~/shared/ui/InWindowPopover";
 import { approveBuild, BuildIssue, getBuild, getPreview, retryBuild } from "./api";
 import { consistentReview, sameBuild } from "./wire";
 
@@ -83,15 +84,23 @@ function Review(props: { p: BuildPreview }) {
     </View>
   );
 }
-function Progress(props: { b: BuildPreparation; review: BuildPreview | null }) {
+function Progress(props: {
+  b: BuildPreparation;
+  review: BuildPreview | null;
+  compact?: boolean;
+  projectName?: (id: string) => string;
+}) {
+  const technical = signal(false);
   return (
     <View class="gap-2">
-      <Text class="text-base font-semibold text-foreground">{titles[props.b.status]}</Text>
-      <Text class="text-sm text-muted-foreground">
-        {"Pinned specification · revision " + props.b.specification_revision}
-      </Text>
-      <Text class="text-xs text-muted-foreground">{"Build: " + props.b.build_id}</Text>
-      <If when={props.b.error_code}>
+      <If when={!props.compact}>
+        <Text class="text-base font-semibold text-foreground">{titles[props.b.status]}</Text>
+        <Text class="text-sm text-muted-foreground">
+          {"Pinned specification · revision " + props.b.specification_revision}
+        </Text>
+        <Text class="text-xs text-muted-foreground">{"Build: " + props.b.build_id}</Text>
+      </If>
+      <If when={props.compact ? null : props.b.error_code}>
         {(code) => <Text class="text-sm text-destructive">{reason[code()]}</Text>}
       </If>
       <Each of={props.b.projects} key={(p) => p.project_id}>
@@ -99,19 +108,22 @@ function Progress(props: { b: BuildPreparation; review: BuildPreview | null }) {
           <View class="gap-1 rounded-(--radius) border border-border p-3">
             <Text class="text-sm font-semibold text-foreground">
               {props.review?.projects.find((r) => r.project_id === p().project_id)?.name ??
+                props.projectName?.(p().project_id) ??
                 p().project_id}
             </Text>
             <Text class="text-sm text-foreground">{labels[p().status]}</Text>
-            <Text class="text-xs text-muted-foreground">{p().base_branch}</Text>
-            <Text class="text-xs text-muted-foreground">{p().base_commit}</Text>
-            <Text class="text-xs text-muted-foreground">{p().branch}</Text>
-            <If when={p().path}>
-              {(path) => <Text class="text-xs text-muted-foreground">{path()}</Text>}
+            <If when={!props.compact || technical()}>
+              <Text class="text-xs text-muted-foreground">{p().base_branch}</Text>
+              <Text class="text-xs text-muted-foreground">{p().base_commit}</Text>
+              <Text class="text-xs text-muted-foreground">{p().branch}</Text>
+              <If when={p().path}>
+                {(path) => <Text class="text-xs text-muted-foreground">{path()}</Text>}
+              </If>
             </If>
             <If when={p().error_code}>
               {(code) => <Text class="text-sm text-destructive">{reason[code()]}</Text>}
             </If>
-            <If when={p().status === "needs_attention"}>
+            <If when={!props.compact && p().status === "needs_attention"}>
               <Text class="text-sm text-foreground">
                 Inspect this worktree before retrying. Nothing will be reset or deleted here.
               </Text>
@@ -119,6 +131,13 @@ function Progress(props: { b: BuildPreparation; review: BuildPreview | null }) {
           </View>
         )}
       </Each>
+      <If when={props.compact}>
+        <ActionButton
+          variant="secondary"
+          label={technical() ? "Hide technical details" : "Technical details"}
+          onPress={() => technical.update((value) => !value)}
+        />
+      </If>
       <If when={props.b.status === "ready"}>
         <Text class="text-sm text-muted-foreground">
           The worktrees and specification files are ready.
@@ -131,6 +150,8 @@ function Progress(props: { b: BuildPreparation; review: BuildPreview | null }) {
 type Props = {
   missionId: string;
   buildId?: string;
+  compact?: boolean;
+  projectName?: (id: string) => string;
   readOnly?: boolean;
   onBuildRecorded?: () => void;
 };
@@ -146,6 +167,7 @@ function BuildSession(props: Props) {
   const busy = signal(false),
     allowed = signal(false),
     notice = signal("Loading worktree status…");
+  const open = signal(false);
   let timer: ReturnType<typeof setTimeout> | undefined,
     delay = 1000;
   const stop = () => {
@@ -154,8 +176,11 @@ function BuildSession(props: Props) {
   };
   const schedule = () => {
     stop();
-    if (!s.aborted && !uncertain() && build()?.status === "preparing")
+    if (s.aborted) return;
+    if (!uncertain() && build()?.status === "preparing")
       timer = setTimeout(() => void load(), delay);
+    else if (props.compact && build()?.status !== "ready")
+      timer = setTimeout(() => void load(), Math.max(5000, delay));
   };
   cleanup(() => {
     stop();
@@ -168,6 +193,7 @@ function BuildSession(props: Props) {
       (previous && !sameBuild(previous, next))
     )
       throw new Error("Build pins changed");
+    if (!retryable(next)) open.set(false);
     build.set(next);
     changed.set(null);
     allowed.set(true);
@@ -206,7 +232,9 @@ function BuildSession(props: Props) {
       notice.set(
         e instanceof BuildIssue
           ? (failures[e.code] ?? "Build data changed. Refresh to review.")
-          : "Cannot verify worktree status. Refresh to try again.",
+          : props.compact
+            ? "Could not sync Build status. Retrying…"
+            : "Cannot verify worktree status. Refresh to try again.",
       );
       delay = Math.min(8000, delay * 2);
     } finally {
@@ -277,9 +305,11 @@ function BuildSession(props: Props) {
       void submit({ kind: "retry", id: crypto.randomUUID(), previous: b });
   }
   void load();
-  return (
+  const details = () => (
     <View class="gap-3 border-t border-border bg-background p-4">
-      <Text class="text-base font-semibold text-foreground">Build worktrees</Text>
+      <Text class="text-base font-semibold text-foreground">
+        {props.compact ? "Build needs attention" : "Build worktrees"}
+      </Text>
       <If
         when={build()}
         else={
@@ -301,7 +331,12 @@ function BuildSession(props: Props) {
       >
         {(b) => (
           <View class="gap-2">
-            <Progress b={b()} review={reviewed()} />
+            <Progress
+              b={b()}
+              review={reviewed()}
+              compact={props.compact}
+              projectName={props.projectName}
+            />
             <If when={!props.readOnly && retryable(b())}>
               <ActionButton
                 label="Retry remaining worktrees"
@@ -339,9 +374,38 @@ function BuildSession(props: Props) {
           />
         )}
       </If>
-      <ActionButton label="Refresh worktree status" disabled={busy()} onPress={() => void load()} />
+      <If when={!props.compact}>
+        <ActionButton
+          label="Refresh worktree status"
+          disabled={busy()}
+          onPress={() => void load()}
+        />
+      </If>
     </View>
   );
+  return props.compact ? (
+    <If when={retryableStatus()}>
+      <InWindowPopover
+        open={open()}
+        onOpenChange={open.set}
+        label="Build needs attention"
+        triggerClass="min-h-7 items-center justify-center rounded-md border border-border bg-card px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+        trigger={<Text class="text-xs text-destructive">Build needs attention</Text>}
+        width={380}
+        align="end"
+        side="below"
+      >
+        <Scroll class="max-h-96">{details()}</Scroll>
+      </InWindowPopover>
+    </If>
+  ) : (
+    <If when={!props.onBuildRecorded || !build()}>{details()}</If>
+  );
+
+  function retryableStatus() {
+    const current = build();
+    return current !== null && retryable(current);
+  }
 }
 export function BuildPanel(props: Props): JSX.Element {
   return (
@@ -350,6 +414,8 @@ export function BuildPanel(props: Props): JSX.Element {
         <BuildSession
           missionId={id()}
           buildId={props.buildId}
+          compact={props.compact}
+          projectName={props.projectName}
           readOnly={props.readOnly}
           onBuildRecorded={props.onBuildRecorded}
         />

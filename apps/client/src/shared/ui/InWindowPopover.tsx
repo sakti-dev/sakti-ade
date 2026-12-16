@@ -6,10 +6,12 @@ export function InWindowPopover(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   label: string;
+  disabled?: boolean;
   triggerClass: string;
   trigger: JSX.Element;
   width: number;
   align?: "start" | "end";
+  side?: "above" | "below";
   children: JSX.Element;
 }) {
   let trigger: ViewRef | undefined;
@@ -40,6 +42,7 @@ export function InWindowPopover(props: {
           if (props.open) void reposition();
         }}
         accessibilityLabel={props.label}
+        disabled={props.disabled}
         accessibilityState={{ hasPopup: true }}
         expanded={props.open}
         onPress={() => props.onOpenChange(!props.open)}
@@ -59,7 +62,9 @@ export function InWindowPopover(props: {
                   props.align === "start" ? frame().x : frame().x + frame().width - width(),
                 ),
               ),
-              bottom: Math.max(12, windowSize().height - frame().y + 6),
+              ...(props.side === "below"
+                ? { top: frame().y + frame().height + 6 }
+                : { bottom: Math.max(12, windowSize().height - frame().y + 6) }),
             }}
             onCancel={() => {
               props.onOpenChange(false);

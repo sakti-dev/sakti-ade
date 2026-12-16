@@ -3,6 +3,12 @@
 use rusqlite::{Connection, OpenFlags, Result};
 use std::{path::Path, time::Duration};
 
+#[path = "activity.rs"]
+#[allow(
+    dead_code,
+    reason = "Standalone test binaries mount only the services they exercise"
+)]
+pub(crate) mod activity;
 #[path = "plan.rs"]
 pub(crate) mod plan;
 

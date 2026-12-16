@@ -233,6 +233,7 @@ impl Specify {
                 {
                     return Err(STORE);
                 }
+                crate::db::activity::finish(c, crate::db::activity::Scope::Specify, &id)?;
                 if state == "completed"
                     && let Some(revision) = review
                 {

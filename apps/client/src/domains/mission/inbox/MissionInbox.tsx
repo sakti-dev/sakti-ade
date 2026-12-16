@@ -1,4 +1,5 @@
-import { effect, Overlay, Scroll, signal, Text, View, windowSize, type ViewRef } from "nsh";
+import { effect, Overlay, Scroll, signal, Text, View, type ViewRef } from "nsh";
+import { inboxInset, workspaceSidebarWidth } from "~/domains/workspace/workspace-layout";
 import { inboxColumns, type InboxColumn, type InboxMission } from "./inbox-model";
 import { useMissionInbox } from "./useMissionInbox";
 import { CaptainButton } from "./CaptainButton";
@@ -51,11 +52,15 @@ export function MissionInbox(props: {
   }
   return (
     <View
-      class={props.visible === false ? "hidden" : "min-h-0 shrink-0 bg-sidebar px-2.5"}
-      style={{ width: Math.min(305, Math.max(218, windowSize().width * 0.21)) }}
+      class={props.visible === false ? "hidden" : "min-h-0 shrink-0 bg-sidebar"}
+      style={{ width: workspaceSidebarWidth(), paddingLeft: inboxInset, paddingRight: inboxInset }}
     >
       <View class="h-9 justify-center px-[3px]">
-        <Text class="text-foreground" style={{ fontSize: 13, fontWeight: 620 }}>
+        <Text
+          testID="inbox-heading"
+          class="text-foreground"
+          style={{ fontSize: 13, fontWeight: 620 }}
+        >
           Inbox
         </Text>
       </View>

@@ -3,6 +3,7 @@ import preview from "~/fixtures/protocol/build/preview.json";
 import ready from "~/fixtures/protocol/build/ready.json";
 import mission from "~/fixtures/protocol/mission/mission.json";
 import conversation from "~/fixtures/protocol/specify/conversation.json";
+import planTurn from "~/fixtures/protocol/exploration/legacy-turn.json";
 import approvedSpec from "~/fixtures/protocol/specify/specification.json";
 import { phaseLabel } from "~/domains/mission/useMissionLifecycle";
 
@@ -32,6 +33,49 @@ const network = {
 };
 const desktop = { width: 1120, height: 1200, platform: "linux" as const, clock: {} };
 const saved = { "sakti.workspace.conversation": mission.mission_id };
+
+test("Captain and Specify render their own saved tool activity", async () => {
+  const toolActivity = (name: string, duration: number) => ({
+    started_ms: 1000,
+    ended_ms: 1000 + duration,
+    calls: [{ ordinal: 1, kind: "other", name, path: null, status: "completed" }],
+    truncated: false,
+  });
+  const app = await open("../App.tsx", {
+    ...desktop,
+    network: {
+      ...network,
+      [origin + "/v1/plan"]: {
+        body: { turns: [{ ...planTurn, activity: toolActivity("list_missions", 3000) }] },
+      },
+      [url + "/lifecycle"]: noBuild,
+      [url + "/specification"]: { body: approvedSpec },
+      [url + "/build"]: noBuild,
+      [url + "/conversation"]: {
+        body: {
+          ...conversation,
+          turns: [
+            conversation.turns[0],
+            {
+              ...conversation.turns[1],
+              status: "completed",
+              activity: toolActivity("request_build_approval", 5000),
+            },
+          ],
+        },
+      },
+    },
+  });
+  await app.press("Worked for 3s");
+  await app.press("list_missions");
+  expect(app.texts().some((text) => text.includes('"tool": "list_missions"'))).toBe(true);
+  await app.press("label:" + mission.brief.title);
+  await app.press("Worked for 5s");
+  await app.press("request_build_approval");
+  expect(app.texts().some((text) => text.includes('"tool": "request_build_approval"'))).toBe(true);
+  expect(app.shows("The shared contract")).toBe(true);
+  expect(app.shows("list_missions")).toBe(false);
+});
 
 function phase(phase: keyof typeof phaseLabel, version: number) {
   return {
@@ -90,8 +134,12 @@ test("Inbox opens Specify and requires separate approvals for specification and 
   expect(app.requests().filter((request) => request.method === "POST").length).toBe(1);
   await app.press("Approve Build for revision 1");
   await app.waitFor("Mission · Build");
-  await app.waitFor("Worktrees ready");
-  await app.press("View specification");
+  await app.waitFor("Orchestration");
+  expect(app.shows("Worktrees ready")).toBe(false);
+  expect(app.shows("View worktrees")).toBe(false);
+  expect(app.shows("Back to Plan")).toBe(false);
+  expect(app.shows("label:Reload Mission")).toBe(false);
+  await app.press("Specification");
   await app.waitFor("Approved · revision 1");
   expect(app.shows("Edit specification")).toBe(false);
   expect(app.requests().filter((request) => request.method === "POST").length).toBe(2);
@@ -110,12 +158,15 @@ test("reopens the recorded Build and follows later Host phases without submittin
     },
   });
   await app.waitFor("Mission · Build");
-  await app.waitFor("Worktrees ready");
+  await app.waitFor("Orchestration");
+  await app.waitFor("label:Message Leader");
+  expect(app.enabled("id:composer-send")).toBe(false);
   for (const [index, next] of (["verify", "in_review", "done"] as const).entries()) {
     current = phase(next, index + 2);
-    await app.press("Reload Mission");
+    await app.wait(5100);
     await app.waitFor("Mission · " + phaseLabel[next]);
-    expect(app.shows("Worktrees ready")).toBe(true);
+    expect(app.shows("Worktrees ready")).toBe(false);
+    expect(app.shows("label:Message Leader")).toBe(next === "verify");
   }
   expect(app.requests().every((request) => request.method === "GET")).toBe(true);
   expect(app.requests().some((request) => request.url === url + "/build-preview")).toBe(false);
@@ -134,9 +185,9 @@ test("reopens in Verify and retains that phase through a stale Host response", a
     },
   });
   await app.waitFor("Mission · Verify");
-  await app.waitFor("Worktrees ready");
+  await app.waitFor("Orchestration");
   current = phase("build", 1);
-  await app.press("Reload Mission");
+  await app.wait(5100);
   await app.waitFor("Could not refresh the Mission phase.");
   expect(app.shows("Mission · Verify")).toBe(true);
   expect(app.shows("Mission · Specify")).toBe(false);
@@ -196,6 +247,23 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
       [url + "/lifecycle"]: phase("build", 1),
       [url + "/specification"]: { body: approvedSpec },
       [url + "/build"]: { body: ready },
+      [url + "/conversation"]: {
+        body: {
+          ...conversation,
+          turns: [
+            conversation.turns[0],
+            ...Array.from({ length: 16 }, (_, index) => ({
+              ...conversation.turns[1],
+              turn_id: "07214944-a2f7-4b6e-bd24-" + String(index).padStart(12, "0"),
+              request_id: "e56eff33-adbf-4abc-b921-" + String(index).padStart(12, "0"),
+              status: "completed",
+              error_code: null,
+              user_text: "Question " + (index + 1),
+              assistant_text: "Mission reply " + (index + 1),
+            })),
+          ],
+        },
+      },
       [url + "/work-slices"]: {
         body: {
           build_id: ready.build_id,
@@ -222,6 +290,18 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
       },
       [apiRoot + suffix(api)]: () => {
         const chat = response("api", api, !finished, "## API started");
+        const first = {
+          ...chat.replies[0],
+          activity: {
+            started_ms: 1_000,
+            ended_ms: 9_000,
+            calls: [
+              { ordinal: 1, kind: "edit", path: "src/sign-in.ts", status: "completed" },
+              { ordinal: 2, kind: "write", path: "tests/sign-in.test.ts", status: "completed" },
+            ],
+            truncated: false,
+          },
+        };
         const receipt = sent[1];
         return {
           body: receipt
@@ -229,11 +309,11 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
                 ...chat,
                 messages: [{ ...receipt, sequence: 1, status: "replied", reply_generation: 26 }],
                 replies: Array.from({ length: 25 }, (_, i) =>
-                  reply(i + 1, i === 0 ? "## API started" : "API update " + (i + 1)),
+                  i === 0 ? first : reply(i + 1, "API update " + (i + 1)),
                 ),
                 next_reply_cursor: 25,
               }
-            : chat,
+            : { ...chat, replies: [first] },
         };
       },
       [apiRoot + suffix(api, 25, 1)]: () => ({
@@ -272,8 +352,24 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
       },
     },
   });
+  await app.waitFor("Mission reply 16");
+  const transcript = "id:mission-transcript";
+  const graph = "id:work-slice-graph";
+  const latest = app.layout("Mission reply 16")!;
+  const graphAtLatest = app.layout(graph)!;
+  expect(graphAtLatest.y).toBeGreaterThanOrEqual(latest.y + latest.height);
+  await app.scroll(transcript, -300);
+  await app.waitUntil(() => (app.layout(graph)?.y ?? Infinity) > graphAtLatest.y);
+  await app.scroll(transcript, 500);
   await app.press("label:Open Worker: API contract");
   await app.waitFor("API started");
+  await app.press("Worked for 8s");
+  await app.press("Edit file · src/sign-in.ts");
+  expect(app.texts().some((text) => text.includes('"path": "src/sign-in.ts"'))).toBe(true);
+  await app.press("Worked for 8s");
+  await app.press("Wrote 1 file");
+  await app.waitFor("tests/sign-in.test.ts");
+  expect(app.shows("API started")).toBe(true);
   const apiComposer = "id:worker-message-" + api;
   await app.type(apiComposer, "Run API checks.");
   await app.press("id:composer-send");

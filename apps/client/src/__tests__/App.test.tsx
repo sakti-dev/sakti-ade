@@ -100,7 +100,6 @@ test("opens empty Plan and renders incremental reply after keyboard send", async
   await app.waitFor("Start a conversation with Captain.");
   expect(app.shows("id:project-tab-strip >> text:Add Project")).toBe(true);
   expect(app.shows("Choose Projects")).toBe(false);
-  expect(app.shows("id:captain-header >> label:Projects")).toBe(false);
   expect(app.shows("id:workspace-header >> label:Add Project")).toBe(true);
   expect(app.shows("label:Projects")).toBe(true);
   expect(app.enabled("id:composer-send")).toBe(false);
@@ -186,7 +185,7 @@ test("refreshes and reuses the same ID and model when retrying an unconfirmed se
     },
   });
   await app.waitFor("Start a conversation with Captain.");
-  await app.press("label:Model and runtime: Host default");
+  await app.press("label:Model and runtime: Choose model");
   await app.press("role:option[Example]");
   await app.press("role:radio[High]");
   await app.keyboard.press("escape");
@@ -572,7 +571,7 @@ test("an unavailable Project names the affected checkout and keeps unresolved pr
   expect(app.texts()).toContain("Desktop · Revision not resolved");
 });
 
-test("only linked turns expose View exploration; detail errors and Back preserve draft and Projects", async () => {
+test("older Exploration records retain their reply and project scope without an extra action", async () => {
   const explorationUrl = `http://127.0.0.1:47735/v1/explorations/${linkedTurn.exploration_id}`;
   const app = await open("../App.tsx", {
     height: 1200,
@@ -581,29 +580,12 @@ test("only linked turns expose View exploration; detail errors and Back preserve
       [healthUrl]: healthy,
       [projectsUrl]: { body: { projects: [api] } },
       [planUrl]: { body: { turns: [legacyTurn, linkedTurn] } },
-      [explorationUrl]: { error: "Connection refused" },
     },
   });
-  await app.waitFor("View exploration");
-  expect(app.texts().filter((text) => text === "View exploration").length).toBe(1);
-  expect(app.requests().filter((r) => r.url === explorationUrl).length).toBe(0);
-  await app.type(input, "Keep this draft");
-  await app.press("label:Projects");
-  await app.press("Choose Projects");
-  await app.press("label:Include API, /src/api");
-  await app.press("Hide Projects");
-  await app.keyboard.press("escape");
-  await app.press("View exploration");
-  await app.waitFor("Couldn’t refresh exploration.");
-  await app.press("Check again");
-  await app.press("Back");
-  await app.waitFor("View exploration");
-  await app.press("label:Projects");
-  await app.waitFor("Selected: API");
-  await app.keyboard.press("escape");
-  expect(app.value(input)).toBe("Keep this draft");
-  expect(app.enabled("id:composer-send")).toBe(true);
-  expect(app.requests().filter((r) => r.method === "POST").length).toBe(0);
+  await app.waitFor(linkedTurn.assistant_text);
+  expect(app.texts()).toContain("API · " + linkedTurn.project_scope[0].commit);
+  expect(app.texts()).not.toContain("View exploration");
+  expect(app.requests().some((r) => r.url === explorationUrl)).toBe(false);
 });
 
 test("explicit null references never become actions, even if the reply mentions exploration", async () => {

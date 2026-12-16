@@ -1,0 +1,133 @@
+import { computed, signal, View, type JSX } from "nsh";
+import type { ChatActivity, ExploreRun } from "~/contracts/chat";
+import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
+import { ChatTurn } from "./ChatTurn";
+import { ChatWindow } from "./ChatWindow";
+
+const parent = "parent:chat";
+
+export type ChatDocument = {
+  id: string;
+  title: string;
+  render: () => JSX.Element;
+};
+
+type ChildTab =
+  | { id: string; kind: "explore"; run: ExploreRun }
+  | { id: string; kind: "document"; document: ChatDocument };
+
+export function ExploreRunTabs(props: {
+  parentLabel: string;
+  assignedBy?: string;
+  activities: readonly (ChatActivity | undefined)[];
+  renderParent: (
+    openRun: (run: ExploreRun) => void,
+    openDocument: (document: ChatDocument) => void,
+  ) => JSX.Element;
+}) {
+  const tabs = signal<ChildTab[]>([]);
+  const selected = signal(parent);
+  const latest = computed(() => {
+    const runs = new Map<string, ExploreRun>();
+    for (const activity of props.activities) {
+      for (const call of activity?.calls ?? []) {
+        if (call.explore_run) runs.set(call.explore_run.id, call.explore_run);
+      }
+    }
+    return runs;
+  });
+  const runFor = (opened: ExploreRun) => latest().get(opened.id) ?? opened;
+
+  function open(run: ExploreRun) {
+    selectTab({ id: run.id, kind: "explore", run });
+  }
+
+  function selectTab(tab: ChildTab) {
+    if (!tabs().some((item) => item.id === tab.id)) tabs.set([...tabs(), tab]);
+    selected.set(tab.id);
+  }
+
+  function openDocument(document: ChatDocument) {
+    selectTab({ id: "document:" + document.id, kind: "document", document });
+  }
+
+  function close(id: string) {
+    if (selected() === id) selected.set(parent);
+    tabs.set(tabs().filter((run) => run.id !== id));
+  }
+
+  return (
+    <View class="min-h-0 flex-1">
+      <If when={tabs().length > 0}>
+        <WorkspaceTabs
+          label={props.parentLabel + " chat tabs"}
+          items={[
+            {
+              id: parent,
+              label: props.parentLabel,
+              description: props.parentLabel,
+              closable: false,
+            },
+            ...tabs().map((tab) =>
+              tab.kind === "document"
+                ? {
+                    id: tab.id,
+                    label: tab.document.title,
+                    description: "Proposal: " + tab.document.title,
+                  }
+                : {
+                    id: tab.id,
+                    label: "Explore · " + runFor(tab.run).title,
+                    description: "Explore: " + runFor(tab.run).title,
+                  },
+            ),
+          ]}
+          selected={selected()}
+          onSelect={selected.set}
+          onClose={close}
+          onEmpty={() => selected.set(parent)}
+        />
+      </If>
+      <View class={selected() === parent ? "min-h-0 flex-1" : "hidden"}>
+        {props.renderParent(open, openDocument)}
+      </View>
+      <Each of={tabs()} key={(run) => run.id}>
+        {(tab) => {
+          const item = tab();
+          if (item.kind === "document") {
+            return (
+              <View class={selected() === item.id ? "min-h-0 flex-1" : "hidden"}>
+                {item.document.render()}
+              </View>
+            );
+          }
+          const run = () => runFor(item.run);
+          return (
+            <View class={selected() === tab().id ? "min-h-0 flex-1" : "hidden"}>
+              <ChatWindow
+                turns={[run()]}
+                keyOf={(item) => item.id}
+                transcriptId={"explore-transcript-" + tab().id}
+                label={"Explore transcript: " + run().title}
+                composerId={"explore-composer-" + tab().id}
+                showComposer={false}
+                renderTurn={(item) => (
+                  <ChatTurn
+                    userLabel={"Assigned by " + (props.assignedBy ?? props.parentLabel)}
+                    turn={{
+                      id: item().id,
+                      author: "Explore",
+                      userText: item().task,
+                      reply: item().reply,
+                      status: item().status,
+                    }}
+                  />
+                )}
+              />
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
+}

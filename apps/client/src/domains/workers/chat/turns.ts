@@ -30,6 +30,7 @@ export function workerTurns(chat: WorkerSnapshot): ChatTurnModel[] {
         author: "Worker",
         userText: message.text,
         reply: reply?.text ?? "",
+        activity: reply?.activity,
         status: reply?.running
           ? "running"
           : failed || reply?.error_code
@@ -56,6 +57,7 @@ export function workerTurns(chat: WorkerSnapshot): ChatTurnModel[] {
         author: "Worker",
         userText: null,
         reply: reply.text,
+        activity: reply.activity,
         status: reply.running ? "running" : reply.error_code ? "failed" : "completed",
         error: reply.error_code
           ? (failures[reply.error_code] ?? "The Worker could not finish this reply.")

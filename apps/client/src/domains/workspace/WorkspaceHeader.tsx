@@ -1,5 +1,6 @@
 import { colorScheme, Image, Text, View, windowSize, type JSX } from "nsh";
 import theme from "~/theme.json";
+import { railColumnWidth } from "./workspace-layout";
 
 function markSource() {
   const colors = theme.cssVars[colorScheme()];
@@ -7,26 +8,41 @@ function markSource() {
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
-export function WorkspaceHeader(props: { children?: JSX.Element; subtitle?: string }) {
+export function WorkspaceHeader(props: {
+  children?: JSX.Element;
+  subtitle?: string;
+  leadingWidth?: number;
+  leadingAction?: JSX.Element;
+  hideBrand?: boolean;
+}) {
   return (
     <View
       testID="workspace-header"
       class="shrink-0 flex-row items-center justify-between bg-sidebar pr-3"
       style={{ height: windowSize().height <= 830 ? 45 : 49 }}
     >
-      <View class="flex-row items-center">
-        <View class="w-14 shrink-0 items-center">
-          <Image src={markSource()} fadeDuration={0} class="size-5" />
-        </View>
-        <Text
-          class="text-foreground"
-          style={{ fontSize: 15, fontWeight: 660, letterSpacing: -0.45 }}
-        >
-          Sakti
-        </Text>
+      <View class="shrink-0 flex-row items-center" style={{ width: props.leadingWidth }}>
+        <If when={!props.hideBrand}>
+          <View class="shrink-0 items-center" style={{ width: railColumnWidth }}>
+            <Image
+              testID="workspace-brand-mark"
+              src={markSource()}
+              fadeDuration={0}
+              class="size-5"
+            />
+          </View>
+          <Text
+            testID="workspace-brand"
+            class="ml-[13px] text-foreground"
+            style={{ fontSize: 15, fontWeight: 660, letterSpacing: -0.45 }}
+          >
+            Sakti
+          </Text>
+        </If>
         <If when={props.subtitle}>
           <Text class="ml-3 text-sm text-muted-foreground">{props.subtitle}</Text>
         </If>
+        {props.leadingAction}
       </View>
       {props.children}
     </View>

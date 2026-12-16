@@ -5,6 +5,10 @@ import type { Mission } from "./wire";
 function retryable(m: Mission) {
   return m.leader_attempt.status === "failed" || m.leader_attempt.status === "interrupted";
 }
+function pollDelay(m: Mission) {
+  const status = m.leader_attempt.status;
+  return status === "queued" || status === "running" ? 750 : 5000;
+}
 export function useMissionBrief(props: { missionId: string; onMissing?(id: string): void }) {
   const id = props.missionId,
     value = signal<Mission | null>(null),
@@ -24,9 +28,7 @@ export function useMissionBrief(props: { missionId: string; onMissing?(id: strin
   });
   function schedule() {
     stopTimer();
-    const s = value()?.leader_attempt.status;
-    if (!scope.signal.aborted && !uncertain() && (s === "queued" || s === "running"))
-      timer = setTimeout(() => void load(), delay);
+    if (!scope.signal.aborted) timer = setTimeout(() => void load(), delay);
   }
   async function load() {
     if (scope.signal.aborted || busy()) return;
@@ -38,7 +40,7 @@ export function useMissionBrief(props: { missionId: string; onMissing?(id: strin
       const old = value();
       if (old && !sameMission(old, next)) throw new Error();
       value.set(next);
-      delay = 750;
+      delay = pollDelay(next);
       if (
         uncertain() &&
         next.leader_attempt.attempt_id !== uncertain()!.m.leader_attempt.attempt_id
@@ -48,13 +50,14 @@ export function useMissionBrief(props: { missionId: string; onMissing?(id: strin
     } catch (e) {
       if (scope.signal.aborted) return;
       if (e instanceof ServiceError && e.code === "mission_not_found" && props.onMissing) {
+        scope.abort();
         props.onMissing(id);
         return;
       }
       notice.set(
         e instanceof ServiceError
           ? "Cannot load Mission: " + e.code
-          : "Invalid or unavailable Mission response. Reload to try again.",
+          : "Could not sync the Mission. Retrying…",
       );
       delay = Math.min(8000, delay * 2);
     } finally {
@@ -74,16 +77,19 @@ export function useMissionBrief(props: { missionId: string; onMissing?(id: strin
       const next = await retryLeader(op.m, op.request, scope.signal);
       if (scope.signal.aborted) return;
       value.set(next);
+      delay = pollDelay(next);
       uncertain.set(null);
       notice.set("Retry recorded.");
     } catch (e) {
       if (scope.signal.aborted) return;
       if (e instanceof ServiceError) {
         uncertain.set(null);
-        notice.set("Retry rejected: " + e.code + ". Reload the current attempt.");
+        delay = 750;
+        notice.set("Retry rejected: " + e.code + ". Checking the current attempt…");
       } else {
         uncertain.set(op);
-        notice.set("Retry not confirmed. Reload the Mission or resend the same retry request.");
+        delay = 750;
+        notice.set("Retry not confirmed. Resend the same retry request.");
       }
     } finally {
       if (!scope.signal.aborted) {
@@ -93,5 +99,5 @@ export function useMissionBrief(props: { missionId: string; onMissing?(id: strin
     }
   }
   void load();
-  return { value, notice, busy, uncertain, load, retry };
+  return { value, notice, busy, uncertain, retry };
 }

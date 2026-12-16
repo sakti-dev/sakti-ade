@@ -171,6 +171,7 @@ async fn native(t: &Fixture, dir: &Path, prior: Option<&str>) -> String {
                 ack.send(()).unwrap();
             }
             WorkerEvent::Text(text) if dispatched => output.push_str(&text),
+            WorkerEvent::Activity(_) if dispatched => {}
             _ => panic!("unexpected action"),
         }
     }

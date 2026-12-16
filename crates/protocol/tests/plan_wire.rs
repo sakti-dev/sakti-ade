@@ -11,7 +11,11 @@ fn snapshots_and_submission_match_the_client_contract() {
     assert_eq!(PLAN_PATH, "/v1/plan");
     assert_eq!(PLAN_TURNS_PATH, "/v1/plan/turns");
     assert_eq!(
-        to_value(PlanSnapshot { turns: vec![] }).unwrap(),
+        to_value(PlanSnapshot {
+            turns: vec![],
+            models: None
+        })
+        .unwrap(),
         json!({"turns": []})
     );
     let submit = SubmitPlanTurn {
@@ -76,6 +80,7 @@ fn snapshots_and_submission_match_the_client_contract() {
         ),
     ] {
         let snapshot = PlanSnapshot {
+            models: None,
             turns: vec![PlanTurn {
                 request_id: ID.into(),
                 user_text: "  Cedar\n".into(),
@@ -86,6 +91,7 @@ fn snapshots_and_submission_match_the_client_contract() {
                 error_project_id: None,
                 exploration_id: None,
                 agent_selection: None,
+                activity: None,
             }],
         };
         let expected = json!({"turns": [{

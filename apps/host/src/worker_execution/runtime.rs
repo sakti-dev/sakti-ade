@@ -459,8 +459,19 @@ impl Service {
                     return Err("stale_state");
                 }
                 exit.sent = true;
+                exit.activity_start = Some(super::activity::now());
                 if ack.send(()).is_err() && (chat || exit.native.is_some()) {
                     return Err("dispatch_uncertain");
+                }
+            }
+            WorkerEvent::Activity(event) => {
+                if let Some(started) = exit.activity_start
+                    && self
+                        .write(move |c| super::activity::record(c, &id, started, event))
+                        .await
+                        .is_err()
+                {
+                    tracing::warn!(event = "worker_activity_store_unavailable");
                 }
             }
             WorkerEvent::Text(text) => {

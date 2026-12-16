@@ -24,7 +24,12 @@ export function TerminalToggle(props: { panel: Panel; open: boolean }) {
       onPress={panel.toggle}
       class="size-8 shrink-0 items-center justify-center rounded-md hover:bg-muted aria-expanded:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
     >
-      <Image src={terminalIcon(props.open)} fadeDuration={0} class="size-5" />
+      <Image
+        testID="terminal-toggle-icon"
+        src={terminalIcon(props.open)}
+        fadeDuration={0}
+        class="size-5"
+      />
       <Tooltip placement="bottom">
         <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">
           {label() + " · " + keymap.label(terminalShortcut)}

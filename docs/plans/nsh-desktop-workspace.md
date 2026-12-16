@@ -1,5 +1,7 @@
 # Sakti desktop workspace in NSH
 
+The [Shared Chat Window implementation plan](shared-chat-window.md) specifies the chat component inventory, visual references, integration order, and acceptance checks.
+
 ## Scope
 
 Port the approved workspace and settings previews to NSH TSX in `apps/client`. Start with the native Linux Client and the local Host. **Captain** is the UI name for global Plan and uses the existing Plan contract. The latest references are `.dot/mission-workspace-left-rail.html` and `.dot/settings.html`. The decisions below should travel with any implementation brief because those previews live outside Git.

@@ -1,14 +1,15 @@
-import { cleanup, effect, signal, Text, untracked, View } from "nsh";
+import { cleanup, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
+import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
+import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
+import { CompactProposal } from "./CompactProposal";
 import { approveProposal, getProposal, reviseProposal, ServiceError } from "../api";
 import { defaultLeader } from "./default-leader";
-import { MissionPicker } from "./agent-picker";
 import { Editor, Review, selectionLabel } from "../review";
 import {
   input,
   sameSelection,
-  selection,
   type AgentSelection,
   type Proposal,
   type ProposalInput,
@@ -18,6 +19,29 @@ type Edit = { p: Proposal; input: ProposalInput; id: string; kind: "edit" };
 type Approval = { p: Proposal; chosen: AgentSelection; kind: "approve" };
 const printable = (e: unknown) =>
   e instanceof ServiceError ? e.code : "Invalid or unavailable Host response";
+
+function proposalMarkdown(proposal: Proposal) {
+  const { brief, projects } = proposal;
+  const bullets = (items: string[]) =>
+    items.map((item) => "- " + item.replaceAll("\n", "\n  ")).join("\n");
+  return [
+    brief.objective,
+    brief.constraints.length ? "## Constraints\n\n" + bullets(brief.constraints) : "",
+    "## Acceptance criteria\n\n" + bullets(brief.acceptance_criteria),
+    "## Projects\n\n" +
+      bullets(
+        projects.map(
+          (project) =>
+            project.name + " · `" + project.base_branch + "`\n\n  `" + project.base_commit + "`",
+        ),
+      ),
+    brief.exploration_ids.length
+      ? "## Exploration references\n\n" + bullets(brief.exploration_ids)
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
 function draftOf(p: Proposal): ProposalInput {
   return {
     brief: p.brief,
@@ -28,12 +52,11 @@ function draftOf(p: Proposal): ProposalInput {
 export function MissionProposalCard(props: {
   initial: Proposal;
   compact?: boolean;
+  onOpenDocument?: (document: ChatDocument) => void;
   onOpenMission(id: string): void;
 }) {
   const initial = props.initial;
-  const details = signal(false);
-  const p = signal(initial),
-    choice = signal<AgentSelection | null>(initial.leader_selection);
+  const p = signal(initial);
   const suggested = signal<AgentSelection | null>(null),
     defaultNote = signal("");
   const edit = signal<ProposalInput | null>(null),
@@ -42,23 +65,27 @@ export function MissionProposalCard(props: {
   const busy = signal(false),
     uncertain = signal<Edit | Approval | null>(null),
     notice = signal("");
-  let pickedHere = false;
   const scope = new AbortController();
   cleanup(() => scope.abort());
-  if (initial.status === "draft")
-    void defaultLeader(scope.signal).then(
-      (v) => {
-        if (!scope.signal.aborted) suggested.set(v);
-      },
-      () => {
-        if (!scope.signal.aborted)
-          defaultNote.set("Could not load the default. Choose a Leader explicitly.");
-      },
-    );
-  const effective = () => choice() ?? suggested();
+  async function refreshDefault() {
+    try {
+      const selected = await defaultLeader(scope.signal);
+      if (!scope.signal.aborted) {
+        suggested.set(selected);
+        defaultNote.set(selected ? "" : "Set a default agent in Settings → Providers.");
+      }
+      return selected;
+    } catch {
+      if (!scope.signal.aborted)
+        defaultNote.set("Could not load the default agent. Try creating the Mission again.");
+      return null;
+    }
+  }
+  if (initial.status === "draft") void refreshDefault();
+  const effective = suggested;
   const frozen = () => busy() || !!uncertain();
   const needsRevision = () =>
-    !sameSelection(p().leader_selection, choice()) && p().leader_selection !== null;
+    p().leader_selection !== null && !sameSelection(p().leader_selection, effective());
   effect(() => {
     const next = props.initial;
     if (busy() || uncertain()) return;
@@ -74,13 +101,11 @@ export function MissionProposalCard(props: {
         return;
       p.set(next);
       if (edit()) staleEdit.set(true);
-      else if (!pickedHere) choice.set(next.leader_selection);
       blocked.set(false);
     });
   });
   function startEdit() {
-    if (!frozen() && p().status === "draft")
-      edit.set({ ...draftOf(p()), leader_selection: choice() });
+    if (!frozen() && p().status === "draft") edit.set(draftOf(p()));
   }
   async function submit(op: Approval | Edit) {
     if (busy() || scope.signal.aborted) return;
@@ -98,8 +123,6 @@ export function MissionProposalCard(props: {
         if (scope.signal.aborted) return;
         p.set(next);
         edit.set(null);
-        pickedHere = false;
-        choice.set(next.leader_selection);
         blocked.set(false);
         staleEdit.set(false);
         uncertain.set(null);
@@ -109,7 +132,11 @@ export function MissionProposalCard(props: {
       if (scope.signal.aborted) return;
       if (!(e instanceof ServiceError)) {
         uncertain.set(op);
-        notice.set("Response not confirmed. Retry the same request or reload the proposal.");
+        notice.set(
+          props.compact
+            ? "Response not confirmed. Retry the same request."
+            : "Response not confirmed. Retry the same request or reload the proposal.",
+        );
         return;
       }
       uncertain.set(null);
@@ -118,10 +145,11 @@ export function MissionProposalCard(props: {
         p.set(d.proposal);
         blocked.set(d.code === "base_changed");
         staleEdit.set(!!edit() && op.p.revision !== d.proposal.revision);
-        if (!edit() && !pickedHere) choice.set(d.proposal.leader_selection);
         notice.set(
-          d.code === "base_changed"
-            ? "Base changed. Save a revision to resolve the refs again.\n" +
+          d.code === "base_changed" && props.compact
+            ? "A base branch changed. Ask Captain to prepare an updated proposal."
+            : d.code === "base_changed"
+              ? "Base changed. Save a revision to resolve the refs again.\n" +
                 d.changed_projects
                   .map(
                     (c) =>
@@ -132,24 +160,41 @@ export function MissionProposalCard(props: {
                       (c.current_commit ?? "ref removed"),
                   )
                   .join("\n")
-            : d.code === "stale_revision"
-              ? "Revision changed. Review the current proposal before continuing."
-              : "Already approved. Open the existing Mission.",
+              : d.code === "stale_revision"
+                ? "Revision changed. Review the current proposal before continuing."
+                : "Already approved. Open the existing Mission.",
         );
-      } else notice.set("Request rejected: " + e.code + ". Review or reload the proposal.");
+      } else
+        notice.set(
+          "Request rejected: " +
+            e.code +
+            (props.compact ? "." : ". Review or reload the proposal."),
+        );
     } finally {
       if (!scope.signal.aborted) busy.set(false);
     }
   }
-  function approve() {
-    const s = effective();
-    if (p().status !== "draft" || frozen() || edit() || blocked() || needsRevision() || !s) return;
-    void submit({ kind: "approve", p: p(), chosen: s });
+  async function approve() {
+    if (
+      p().status !== "draft" ||
+      frozen() ||
+      edit() ||
+      blocked() ||
+      (!props.compact && (needsRevision() || !effective()))
+    )
+      return;
+    const proposal = p();
+    busy.set(true);
+    const chosen = await refreshDefault();
+    if (scope.signal.aborted) return;
+    busy.set(false);
+    if (chosen && p() === proposal && !needsRevision())
+      await submit({ kind: "approve", p: proposal, chosen });
   }
   function save() {
     const edited = edit();
     if (p().status !== "draft" || frozen() || !edited || staleEdit()) return;
-    const next = { ...edited, leader_selection: choice() };
+    const next = { ...edited, leader_selection: null };
     if (!input(next)) {
       notice.set("Check the brief, unique Project IDs, full branch refs and evidence IDs.");
       return;
@@ -166,10 +211,10 @@ export function MissionProposalCard(props: {
       if (next.origin_request_id !== prior.origin_request_id || next.revision < prior.revision)
         throw new Error();
       p.set(next);
+      if (next.status === "draft" && !uncertain()) await refreshDefault();
       // If an unresolved write is still not visible, its exact body must remain the only possible write.
       const op = uncertain();
       if (next.status === "approved" || (op && op.p.revision < next.revision)) uncertain.set(null);
-      if (!edit() && !uncertain() && !pickedHere) choice.set(next.leader_selection);
       if (edit() && next.revision !== prior.revision) staleEdit.set(true);
       if (next.revision !== prior.revision) blocked.set(false);
       notice.set(
@@ -190,69 +235,20 @@ export function MissionProposalCard(props: {
     if (id) props.onOpenMission(id);
   };
   const approveDisabled = () => frozen() || blocked() || needsRevision() || !effective();
-  return (
-    <TransitionCard
-      title={p().brief.title}
-      eyebrow={p().status === "approved" ? "Proposal approved" : "Mission proposal"}
-      meta={"Revision " + p().revision}
-      description={props.compact && !details() ? p().brief.objective : undefined}
-      actions={
-        <If when={props.compact}>
-          <If
-            when={p().status === "draft"}
-            else={<ActionButton label="Open Mission" onPress={openMission} />}
-          >
-            <If when={!edit()}>
-              <ActionButton label="Create Mission" disabled={approveDisabled()} onPress={approve} />
-            </If>
-          </If>
-        </If>
-      }
-    >
-      <If when={props.compact}>
-        <View class="items-start">
-          <ActionButton
-            variant="secondary"
-            label={details() ? "Hide proposal" : "Open proposal"}
-            onPress={() => details.set(!details())}
-          />
-        </View>
-      </If>
-      <If when={!props.compact || details()}>
-        <Review compact={props.compact} brief={p().brief} projects={p().projects} />
-      </If>
-      <If
-        when={p().status === "draft"}
-        else={
-          <If when={!props.compact}>
-            <ActionButton label="Open Mission" onPress={openMission} />
-          </If>
-        }
-      >
-        <Text class="text-sm font-medium text-foreground">
-          {"Leader: " + selectionLabel(effective())}
-        </Text>
-        <If when={!choice() && !!defaultNote()}>
-          <Text class="text-sm text-muted-foreground">{defaultNote()}</Text>
-        </If>
-        <If when={!frozen() && (!props.compact || details())}>
-          <MissionPicker
-            value={choice()}
-            onChange={(s) => {
-              if (!frozen() && (s === null || selection(s))) {
-                pickedHere = true;
-                choice.set(s);
-              }
-            }}
-          />
+  const review = () => (
+    <>
+      <Review brief={p().brief} projects={p().projects} />
+      <If when={p().status === "draft"}>
+        <If when={!props.compact}>
+          <Text class="text-sm font-medium text-foreground">
+            {"Leader: " + selectionLabel(effective())}
+          </Text>
         </If>
         <If
           when={edit()}
           else={
             <View class="flex-row flex-wrap gap-2">
-              <If when={!props.compact || details()}>
-                <ActionButton label="Revise proposal" disabled={frozen()} onPress={startEdit} />
-              </If>
+              <ActionButton label="Revise proposal" disabled={frozen()} onPress={startEdit} />
               <If when={!props.compact}>
                 <ActionButton
                   label={"Approve revision " + p().revision}
@@ -286,34 +282,103 @@ export function MissionProposalCard(props: {
                 onPress={() => {
                   edit.set(null);
                   staleEdit.set(false);
-                  pickedHere = false;
-                  choice.set(p().leader_selection);
                 }}
               />
             </View>
           )}
         </If>
+      </If>
+    </>
+  );
+  const feedback = () => (
+    <>
+      <If when={p().status === "draft"}>
+        <If when={!effective() && !!defaultNote()}>
+          <Text class="text-xs text-muted-foreground">{defaultNote()}</Text>
+        </If>
         <If when={needsRevision() && !edit()}>
-          <Text class="text-sm text-muted-foreground">
-            Save the Leader change as a revision before approving.
+          <Text class="text-xs text-muted-foreground">
+            {props.compact
+              ? "This proposal pins a different agent. Ask Captain for an updated proposal."
+              : "Save a proposal revision to use the default agent."}
           </Text>
         </If>
-        <If when={uncertain()}>
-          {(op) => (
-            <ActionButton
-              label="Retry same request"
-              disabled={busy()}
-              onPress={() => void submit(op())}
-            />
-          )}
-        </If>
-        <If when={!props.compact || details() || !!notice()}>
-          <ActionButton label="Reload proposal" disabled={busy()} onPress={() => void reload()} />
+        <If when={uncertain() || !props.compact}>
+          <View class="flex-row flex-wrap gap-2">
+            <If when={uncertain()}>
+              {(op) => (
+                <ActionButton
+                  size={props.compact ? "compact" : undefined}
+                  label="Retry same request"
+                  disabled={busy()}
+                  onPress={() => void submit(op())}
+                />
+              )}
+            </If>
+            <If when={!props.compact}>
+              <ActionButton
+                label="Reload proposal"
+                disabled={busy()}
+                onPress={() => void reload()}
+              />
+            </If>
+          </View>
         </If>
       </If>
       <If when={!!notice()}>
-        <Text class="text-sm text-foreground">{notice()}</Text>
+        <Text class="text-xs text-muted-foreground">{notice()}</Text>
       </If>
+    </>
+  );
+  if (props.compact) {
+    return (
+      <CompactProposal
+        proposal={p()}
+        onOpen={() =>
+          props.onOpenDocument?.({
+            id: p().proposal_id,
+            title: p().brief.title,
+            render: () => (
+              <Scroll class="min-h-0 flex-1" testID="proposal-document">
+                <View class="w-full max-w-[890px] self-center gap-3 p-4">
+                  <Text class="text-base font-semibold text-foreground">{p().brief.title}</Text>
+                  <Text class="text-xs text-muted-foreground">{"Revision " + p().revision}</Text>
+                  <ChatMarkdown markdown={proposalMarkdown(p())} streaming={false} />
+                </View>
+              </Scroll>
+            ),
+          })
+        }
+        feedback={feedback()}
+        actions={
+          <If
+            when={p().status === "draft"}
+            else={<ActionButton size="compact" label="Open Mission" onPress={openMission} />}
+          >
+            <If when={!edit()}>
+              <ActionButton
+                size="compact"
+                label="Create Mission"
+                disabled={frozen() || blocked()}
+                onPress={approve}
+              />
+            </If>
+          </If>
+        }
+      />
+    );
+  }
+  return (
+    <TransitionCard
+      title={p().brief.title}
+      eyebrow={p().status === "approved" ? "Proposal approved" : "Mission proposal"}
+      meta={"Revision " + p().revision}
+    >
+      {review()}
+      <If when={p().status === "approved"}>
+        <ActionButton label="Open Mission" onPress={openMission} />
+      </If>
+      {feedback()}
     </TransitionCard>
   );
 }

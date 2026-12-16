@@ -1,4 +1,4 @@
-import { signal, View, type ViewRef } from "nsh";
+import { signal, View, type JSX, type ViewRef } from "nsh";
 import { ResizablePanel, ResizablePanelGroup, type TreeRef } from "nsh/base";
 import { CaptainScreen } from "../domains/captain/CaptainScreen";
 import type { ConversationLink } from "../domains/captain/hooks/useCaptainConversation";
@@ -9,6 +9,13 @@ import {
 } from "../domains/workspace/useWorkspaceNavigation";
 import { WorkspaceRail } from "../domains/workspace/WorkspaceRail";
 import { WorkspaceHeader } from "../domains/workspace/WorkspaceHeader";
+import { SidebarToggle } from "../domains/workspace/SidebarToggle";
+import {
+  inboxInset,
+  railColumnWidth,
+  workspacePaneRadius,
+  workspaceSidebarWidth,
+} from "../domains/workspace/workspace-layout";
 import { WorkspaceStatusBar } from "../domains/workspace/WorkspaceStatusBar";
 import { SettingsPage } from "./SettingsPage";
 import { MissionInbox } from "../domains/mission/inbox/MissionInbox";
@@ -38,8 +45,8 @@ import {
   useTerminalPanel,
 } from "~/domains/terminal/useTerminalPanel";
 
-export function WorkspacePage() {
-  const navigation = useWorkspaceNavigation();
+export function WorkspacePage(props: { previewMission?: string }) {
+  const navigation = useWorkspaceNavigation(props.previewMission);
   const scriptPreview = signal(false);
   const terminal = useTerminalPanel(navigation.settingsOpen, closeScriptPreview);
   const terminalFont = useTerminalFont();
@@ -48,6 +55,15 @@ export function WorkspacePage() {
   const recent = useRecentProjects();
   const activeProject = signal<string | null>(null);
   const addingProject = signal(false);
+  const sidebarOpen = signal(true);
+  const missionHeader = signal<{ render: () => JSX.Element } | null>(null);
+  function mountMissionHeader(render: () => JSX.Element) {
+    const slot = { render };
+    missionHeader.set(slot);
+    return () => {
+      missionHeader.update((current) => (current === slot ? null : current));
+    };
+  }
   let addProjectButton: ViewRef | undefined;
   let firstProjectAction: ViewRef | undefined;
   function openProject(project: Project, replacing?: string) {
@@ -71,6 +87,11 @@ export function WorkspacePage() {
   const inboxOpen = () => navigation.section() === "inbox";
   const contextOpen = () => navigation.section() === "context";
   const scriptsOpen = () => navigation.section() === "scripts";
+  const paneLeft = () => railColumnWidth + (sidebarOpen() ? workspaceSidebarWidth() : 0);
+  const visibleMissionHeaders = () => {
+    const slot = missionHeader();
+    return slot && !addingProject() && (inboxOpen() || scriptsOpen()) ? [slot] : [];
+  };
   const bottomOpen = () => terminal.visible() || scriptPreview();
   const repositoryOpen = () => filesOpen() || gitOpen();
   const contextSnapshot = () => (navigation.missionId() ? missionContext : captainContext);
@@ -91,6 +112,7 @@ export function WorkspacePage() {
 
   function openSection(section: WorkspaceSection) {
     navigation.section.set(section);
+    sidebarOpen.set(true);
     queueMicrotask(() => {
       if (section === "inbox") inboxSearch?.focus();
       else if (section === "context") contextFirst?.focus();
@@ -101,8 +123,42 @@ export function WorkspacePage() {
   return (
     <View class="min-h-0 flex-1 bg-background">
       <View class={navigation.settingsOpen() ? "hidden" : "min-h-0 flex-1 bg-sidebar"}>
-        <WorkspaceHeader>
-          <View class="min-w-0 flex-row items-center gap-2">
+        <WorkspaceHeader
+          hideBrand={!sidebarOpen() && !addingProject()}
+          leadingWidth={addingProject() ? undefined : paneLeft() + workspacePaneRadius}
+          leadingAction={
+            <>
+              <If when={!addingProject()}>
+                <View
+                  class={sidebarOpen() ? "flex-1 flex-row justify-end" : "shrink-0 items-center"}
+                  style={
+                    sidebarOpen()
+                      ? { marginRight: workspacePaneRadius + inboxInset }
+                      : { width: railColumnWidth }
+                  }
+                >
+                  <SidebarToggle
+                    expanded={sidebarOpen()}
+                    onPress={() => sidebarOpen.update((open) => !open)}
+                  />
+                </View>
+              </If>
+              <If when={visibleMissionHeaders().length > 0}>
+                <View
+                  accessible={false}
+                  class="pointer-events-none absolute inset-y-0 justify-center"
+                  style={{ left: paneLeft() }}
+                >
+                  <View testID="mission-header-divider" class="h-4 w-px bg-workspace-outline" />
+                </View>
+              </If>
+            </>
+          }
+        >
+          <Each of={visibleMissionHeaders()} key={(slot) => slot}>
+            {(slot) => slot().render()}
+          </Each>
+          <View class="min-w-0 shrink flex-row items-center gap-2">
             <ProjectTabs
               projects={projects.projects()}
               activeId={activeProject() ?? projects.projects()[0]?.project_id ?? null}
@@ -146,7 +202,7 @@ export function WorkspacePage() {
             }}
           />
           <MissionInbox
-            visible={inboxOpen()}
+            visible={inboxOpen() && sidebarOpen()}
             selected={navigation.missionId()}
             onCaptain={navigation.openCaptain}
             onMission={navigation.openMission}
@@ -156,19 +212,19 @@ export function WorkspacePage() {
           />
           <FilesSidebar
             files={files}
-            visible={filesOpen()}
+            visible={filesOpen() && sidebarOpen()}
             searchRef={(node) => {
               filesSearch = node;
             }}
           />
           <GitSidebar
             files={files}
-            visible={gitOpen()}
+            visible={gitOpen() && sidebarOpen()}
             searchRef={(node) => {
               gitSearch = node;
             }}
           />
-          <View class={contextOpen() ? "min-h-0 shrink-0" : "hidden"}>
+          <View class={contextOpen() && sidebarOpen() ? "min-h-0 shrink-0" : "hidden"}>
             <ContextSidebar
               snapshot={contextSnapshot()}
               navigation={context}
@@ -178,13 +234,17 @@ export function WorkspacePage() {
             />
           </View>
           <ScriptsSidebar
-            visible={scriptsOpen()}
+            visible={scriptsOpen() && sidebarOpen()}
             treeRef={(node) => {
               scriptsTree = node;
             }}
             onPreview={() => scriptPreview.set(true)}
           />
-          <View class="mb-[7px] mr-[7px] min-h-0 min-w-0 flex-1 overflow-hidden rounded-[11px] border border-workspace-outline bg-background">
+          <View
+            testID="workspace-main-pane"
+            class="mb-[7px] mr-[7px] min-h-0 min-w-0 flex-1 overflow-hidden border border-workspace-outline bg-background"
+            style={{ borderRadius: workspacePaneRadius }}
+          >
             <ResizablePanelGroup
               axis="vertical"
               handleAccessibilityLabel="Resize terminal panel"
@@ -201,6 +261,7 @@ export function WorkspacePage() {
                         refresh: projects.refreshProjects,
                       }}
                       projectScope={<ProjectsPopover registry={projects} />}
+                      settingsOpen={navigation.settingsOpen()}
                       onOpenMission={navigation.openMission}
                       onConnectionChange={connection.set}
                     />
@@ -209,7 +270,7 @@ export function WorkspacePage() {
                     {(id) => (
                       <MissionScreen
                         missionId={id()}
-                        onBack={navigation.openCaptain}
+                        mountHeader={mountMissionHeader}
                         onMissing={navigation.missionMissing}
                       />
                     )}

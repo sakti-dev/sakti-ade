@@ -1,3 +1,4 @@
+use sakti_protocol::TurnActivity;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -41,6 +42,8 @@ pub(super) struct WorkerReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_origin: Option<&'static str>,
     pub error_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<TurnActivity>,
 }
 
 #[derive(Serialize)]

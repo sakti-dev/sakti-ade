@@ -89,6 +89,8 @@ On Linux, the terminal button or Ctrl+Backtick starts the default shell in a loc
 
 Use `~/` for imports that cross multiple parent directories. It points at Client source, with explicit aliases for shared contracts, test fixtures, and the Client theme. Keep the specific aliases before `~` in `nsh.json` because NSH tries matching aliases in order. The paths in `src/tsconfig.json` provide the same mappings for type checking.
 
+To open the native release workspace with fixture data, run `./scripts/dev.sh --preview-release`. The **Scenario** picker opens Captain conversations and Mission stages in the standard Client. The preview uses an in-memory Host substitute and temporary Client storage. Closing the window discards preview changes.
+
 ## Check the native connection
 
 Follow the [two-terminal launch](../README.md#quick-start) for normal use. To verify the Client lifecycle:

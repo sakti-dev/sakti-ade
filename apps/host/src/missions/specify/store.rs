@@ -83,14 +83,27 @@ fn decode<T: DeserializeOwned>(col: usize, s: &str, quoted: bool) -> rusqlite::R
     })
 }
 const COLUMNS: &str = "turn_id,request_id,prompt,reply,state,error,selection";
-fn map_turn(r: &Row<'_>) -> rusqlite::Result<MissionTurn> {
+fn map_turn(c: &Connection, r: &Row<'_>, observed: bool) -> rusqlite::Result<MissionTurn> {
+    let turn_id: String = r.get(0)?;
+    let status = decode(4, &r.get::<_, String>(4)?, true)?;
+    let activity = if observed {
+        db::activity::read(
+            c,
+            db::activity::Scope::Specify,
+            &turn_id,
+            status == MissionTurnStatus::Running,
+        )?
+    } else {
+        None
+    };
     Ok(MissionTurn {
-        turn_id: r.get(0)?,
+        turn_id,
         request_id: Some(r.get(1)?),
         origin: MissionTurnOrigin::Message,
         user_text: r.get(2)?,
         assistant_text: r.get(3)?,
-        status: decode(4, &r.get::<_, String>(4)?, true)?,
+        status,
+        activity,
         error_code: r
             .get::<_, Option<String>>(5)?
             .map(|s| decode(5, &s, true))
@@ -99,10 +112,11 @@ fn map_turn(r: &Row<'_>) -> rusqlite::Result<MissionTurn> {
     })
 }
 pub(super) fn turn(c: &Connection, m: &str, id: &str) -> ResultOf<MissionTurn> {
+    let observed = db::activity::installed(c)?;
     c.query_row(
         &format!("SELECT {COLUMNS} FROM specify_turns WHERE mission_id=? AND turn_id=?"),
         [m, id],
-        map_turn,
+        |row| map_turn(c, row, observed),
     )
     .optional()?
     .ok_or(Fault::Code("turn_not_found"))
@@ -123,7 +137,8 @@ pub(super) fn conversation(c: &Connection, m: &Mission) -> ResultOf<MissionConve
     ))?;
     let mut turns = Vec::new();
     let mut bytes = 0;
-    for row in st.query_map([&m.mission_id], map_turn)? {
+    let observed = db::activity::installed(c)?;
+    for row in st.query_map([&m.mission_id], |row| map_turn(c, row, observed))? {
         let t = row?;
         bytes += serde_json::to_vec(&t)?.len();
         if bytes > 1024 * 1024 {

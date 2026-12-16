@@ -157,3 +157,28 @@ export interface ChatChanges {
 export type ChatReadError = {
   code: "invalid_request" | "conversation_not_found" | "cursor_expired" | "store_unavailable";
 };
+export interface ExploreRun {
+  id: string;
+  title: string;
+  task: string;
+  reply: string;
+  status: "running" | "completed" | "failed" | "interrupted";
+}
+
+export interface ChatToolActivity {
+  ordinal: number;
+  kind: "read" | "edit" | "write" | "search" | "command" | "other";
+  name?: string;
+  path: string | null;
+  status: "running" | "completed" | "failed" | "interrupted";
+  explore_run?: ExploreRun;
+}
+
+export interface ChatActivity {
+  started_ms: number;
+  ended_ms: number | null;
+  calls: ChatToolActivity[];
+  truncated: boolean;
+  /** A provider-approved explanation for display, when available. */
+  thinking?: string;
+}

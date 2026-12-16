@@ -6,9 +6,11 @@ use super::{
 };
 use crate::worker_execution::{
     WorkerEvent, WorkerRun,
+    activity::{Event as Activity, relative_path},
     native_resume::{Negotiation, Request, Response, evidence, pi as resume},
 };
 use crate::{harnesses::pi_wire, lifecycle_contract::PermissionMode};
+use sakti_protocol::ToolKind;
 use sakti_runtime_contract::RunErrorCode as E;
 use serde_json::{Value, json};
 use std::{
@@ -369,7 +371,14 @@ impl Rpc {
         }
     }
 
-    async fn tools(&mut self, calls: BTreeMap<String, Value>) -> Result<Vec<Value>, E> {
+    async fn tools(
+        &mut self,
+        calls: BTreeMap<String, Value>,
+        events: &mpsc::Sender<WorkerEvent>,
+        launch: &Launch,
+        cwd: &Path,
+        ordinal: &mut u32,
+    ) -> Result<Vec<Value>, E> {
         // Parallel execution may interleave notifications from different IDs.
         let mut pending = calls;
         let mut active = BTreeMap::new();
@@ -403,19 +412,51 @@ impl Rpc {
                     if v["toolName"] != call["name"] || v["args"] != call["arguments"] {
                         return Err(BAD);
                     }
-                    active.insert(id.to_owned(), call);
+                    *ordinal += 1;
+                    let kind = match v["toolName"].as_str() {
+                        Some("read") => ToolKind::Read,
+                        Some("edit") => ToolKind::Edit,
+                        Some("write") => ToolKind::Write,
+                        Some("find" | "grep" | "ls") => ToolKind::Search,
+                        Some("bash") => ToolKind::Command,
+                        _ => ToolKind::Other,
+                    };
+                    let path = if matches!(kind, ToolKind::Read | ToolKind::Edit | ToolKind::Write)
+                    {
+                        v["args"]["path"]
+                            .as_str()
+                            .and_then(|path| relative_path(path, cwd))
+                            .filter(|path| launch.public(path))
+                    } else {
+                        None
+                    };
+                    events
+                        .send(WorkerEvent::Activity(Activity::Start {
+                            ordinal: *ordinal,
+                            kind,
+                            path,
+                        }))
+                        .await
+                        .map_err(|_| E::Cancelled)?;
+                    active.insert(id.to_owned(), (call, *ordinal));
                 }
                 Some("tool_execution_update") => {
-                    if active.get(id).ok_or(BAD)?["name"] != v["toolName"] {
+                    if active.get(id).ok_or(BAD)?.0["name"] != v["toolName"] {
                         return Err(BAD);
                     }
                 }
                 Some("tool_execution_end") => {
-                    if active.remove(id).ok_or(BAD)?["name"] != v["toolName"]
-                        || !v["isError"].is_boolean()
-                    {
+                    let (call, ordinal) = active.remove(id).ok_or(BAD)?;
+                    if call["name"] != v["toolName"] || !v["isError"].is_boolean() {
                         return Err(BAD);
                     }
+                    events
+                        .send(WorkerEvent::Activity(Activity::End {
+                            ordinal,
+                            failed: v["isError"].as_bool().ok_or(BAD)?,
+                        }))
+                        .await
+                        .map_err(|_| E::Cancelled)?;
                     finished.insert(id.to_owned(), (v["toolName"].clone(), v["isError"].clone()));
                 }
                 _ => return Err(BAD),
@@ -424,7 +465,14 @@ impl Rpc {
         Ok(results)
     }
 
-    pub async fn turn(&mut self, launch: &Launch, state: State, prompt: &str) -> Result<String, E> {
+    pub async fn turn(
+        &mut self,
+        launch: &Launch,
+        state: State,
+        prompt: &str,
+        events: &mpsc::Sender<WorkerEvent>,
+        cwd: &Path,
+    ) -> Result<String, E> {
         // Set before starting a potentially partial write. A failed preflight
         // response after this point is not evidence that replay is safe.
         self.uncertain = true;
@@ -437,6 +485,7 @@ impl Rpc {
         let mut count = 0;
         let mut text = String::new();
         let mut seen = std::collections::BTreeSet::new();
+        let mut ordinal = 0;
         loop {
             self.event("turn_start").await?;
             if count == 0 {
@@ -469,7 +518,7 @@ impl Rpc {
             if (msg["stopReason"] == "stop") != calls.is_empty() {
                 return Err(BAD);
             }
-            let results = self.tools(calls).await?;
+            let results = self.tools(calls, events, launch, cwd, &mut ordinal).await?;
             count += 1 + results.len();
             let end = self.event("turn_end").await?;
             if end["message"] != msg || end["toolResults"].as_array() != Some(&results) {

@@ -36,8 +36,8 @@ pub use exploration::Exploration;
 pub use exploration::ExplorationHttpError;
 pub use exploration::ExplorationHttpErrorCode;
 pub use plan::{
-    PLAN_PATH, PLAN_TURNS_PATH, PlanHttpError, PlanHttpErrorCode, PlanProject, PlanSnapshot,
-    PlanTurn, PlanTurnErrorCode, PlanTurnStatus, SubmitPlanTurn,
+    PLAN_PATH, PLAN_TURNS_PATH, PlanHttpError, PlanHttpErrorCode, PlanModels, PlanProject,
+    PlanSnapshot, PlanTurn, PlanTurnErrorCode, PlanTurnStatus, SubmitPlanTurn,
 };
 pub use project::{
     CloneProject, PROJECTS_PATH, Project, ProjectHttpError, ProjectHttpErrorCode, ProjectSnapshot,
@@ -88,3 +88,6 @@ pub use installation::{
 pub use specify::SpecificationConflictCode;
 
 pub use build::BuildConflictCode;
+
+mod turn_activity;
+pub use turn_activity::{ToolActivity, ToolKind, ToolStatus, TurnActivity};

@@ -129,6 +129,8 @@ visible there with retry. Back returns to the same Plan transcript.
 
 ### Mission phase navigation
 
+Place the active Mission title, phase, and actions in the workspace header between the Sakti brand and Project tabs. Truncate long titles to keep the header on one line. Chat and Worker tabs begin below the header.
+
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
 | Open or reload a Mission | Keep the workspace header and pane fixed while the Host resolves the phase | Same |
@@ -201,3 +203,22 @@ Use the mockup’s collapsible Work Slices graph and compact Worker banner. One 
 | Open a slice or switch attempts | Update the active tab’s fill and top highlight while the pane keeps its size | Immediate |
 | Expand or refresh Work Slices | Update the graph in place and keep its status header stable | Same |
 | Finish Worker chat | Keep the transcript mounted and disable sends while the Host drains the queue | Same |
+
+### Turn activity
+
+Place the expandable activity tree below the agent heading and above the reply. Keep the final reply visible when the tree is collapsed. Show completed edit and write summaries below the reply using the mockup’s disclosure rows. Use **A** only when a result confirms that a file was added.
+
+Put the summary chevron immediately after the elapsed time. Reveal the local completion time at the far right only while the pointer is over the summary row.
+
+When an Explore activity has a child run, its row opens that run in a chat tab titled for the assigned scope. Keep the parent conversation mounted while switching tabs. Opening the same run again selects its existing tab. Closing the active Explore tab returns to the parent conversation.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Expand a turn, tool call, or file group | Keep the activity icon or file marker on the leading edge. Rotate the trailing chevron as details open. | Immediate |
+| A tool completes or the reply arrives | Update the existing row in place and keep the summary below the activity tree | Same |
+
+### Release workspace preview
+
+Captain’s compact Mission proposal shows the title, base branch summary, goal, and participating Projects. Keep **Create Mission** in the footer. **Open proposal** selects a document tab with the revision and Markdown. Reopen the same proposal in its existing tab and keep the conversation mounted while switching. Use the default agent for creation.
+
+Use the native Mission conversation as the default view after Build starts. The Mission phase and conversation sync automatically. Show **Build needs attention** beside the phase when preparation fails or is interrupted. Its popover contains project names and recovery actions, with Git references and paths under Technical details. Opening the popover preserves transcript position. The **Orchestration** graph follows the last chat turn, scrolls with the conversation, and opens the existing Worker tabs. The preview scenario picker switches the fixture and its Mission immediately.

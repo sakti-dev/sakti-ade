@@ -281,7 +281,9 @@ impl Session<'_> {
         if let Some(link) = &self.lifecycle {
             link.arm(pid);
         }
-        let mut text = rpc.turn(&self.launch, state, &prompt).await?;
+        let mut text = rpc
+            .turn(&self.launch, state, &prompt, self.events, &self.run.cwd)
+            .await?;
         if let Some(link) = &self.lifecycle
             && let Some(report) = link.finish().await
         {

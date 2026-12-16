@@ -1,4 +1,4 @@
-use crate::AgentSelection;
+use crate::{AgentSelection, TurnActivity};
 use serde::{Deserialize, Serialize};
 
 pub const PLAN_PATH: &str = "/v1/plan";
@@ -7,6 +7,15 @@ pub const PLAN_TURNS_PATH: &str = "/v1/plan/turns";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanSnapshot {
     pub turns: Vec<PlanTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<PlanModels>,
+}
+
+/// Settings the Host would use for the next Plan turn without an explicit override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanModels {
+    pub scoped: AgentSelection,
+    pub unscoped: AgentSelection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +31,8 @@ pub struct PlanTurn {
     pub status: PlanTurnStatus,
     pub user_text: String,
     pub assistant_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<TurnActivity>,
     pub error_code: Option<PlanTurnErrorCode>,
     #[serde(default)]
     pub project_scope: Vec<PlanProject>,

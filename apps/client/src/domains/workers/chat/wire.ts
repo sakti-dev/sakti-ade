@@ -1,4 +1,6 @@
 import { bounded, list, nonblank, record, uuid } from "~/domains/mission/wire";
+import type { ChatActivity } from "~/contracts/chat";
+import { isChatActivity } from "~/domains/chat/activity-wire";
 
 export type WorkerTarget = { mission: string; build: string; slice: string; attempt: string };
 export type WorkerMessage = {
@@ -15,6 +17,7 @@ export type WorkerReply = {
   text: string;
   running: boolean;
   error_code: string | null;
+  activity?: ChatActivity;
 };
 export type WorkerSnapshot = {
   can_send: boolean;
@@ -67,7 +70,8 @@ function isWorkerReply(value: unknown): value is WorkerReply {
     nullableCounter(value.message_sequence) &&
     bounded(value.text, 32768) &&
     typeof value.running === "boolean" &&
-    nullableCode(value.error_code)
+    nullableCode(value.error_code) &&
+    (value.activity === undefined || isChatActivity(value.activity))
   );
 }
 

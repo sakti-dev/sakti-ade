@@ -51,7 +51,9 @@ test("rejects malformed nested data, inconsistent states, invalid UUIDs and byte
   expect(
     mission({ ...failed, leader_attempt: { ...failed.leader_attempt, status: "running" } }),
   ).toBe(false);
-  expect(mission({ ...failed, phase: "build" })).toBe(false);
+  expect(mission({ ...failed, phase: "unknown" })).toBe(false);
+  for (const phase of ["build", "verify", "in_review", "done"])
+    expect(mission({ ...result.mission, phase })).toBe(true);
   expect(selection({ ...approval.leader_selection, profile_id: undefined })).toBe(false);
   expect(
     conflict({
@@ -111,7 +113,7 @@ test("reload after lost approval opens the recorded Mission without another POST
   expect(app.requests().filter((r) => r.method === "POST").length).toBe(1);
 });
 
-test("multiple supported choices do not invent a default; only manual fixture selection enables approval", async () => {
+test("multiple supported runtimes require a default before approval", async () => {
   const app = await open(entry, {
     ...desktop,
     network: {
@@ -123,11 +125,8 @@ test("multiple supported choices do not invent a default; only manual fixture se
   });
   await app.waitFor("Leader: No Leader selected");
   expect(app.enabled(approveButton)).toBe(false);
-  await app.press("Select fixture Leader");
-  await app.waitFor(label);
-  expect(app.enabled(approveButton)).toBe(true);
-  await app.press("Use default Leader");
-  await app.waitFor("Leader: No Leader selected");
+  await app.waitFor("Set a default agent in Settings → Providers.");
+  expect(app.shows("Select fixture Leader")).toBe(false);
   expect(app.requests().filter((r) => r.method !== "GET").length).toBe(0);
 });
 
@@ -303,8 +302,7 @@ test("durable retry conflict remains visible; disposing the Mission stops queued
   await app.press("Open from Desktop");
   await app.waitFor("Failed");
   await app.press("Retry Leader turn");
-  await app.waitFor("Retry rejected: leader_attempt_conflict. Reload the current attempt.");
-  await app.press("Reload Mission");
+  await app.waitFor("Retry rejected: leader_attempt_conflict. Checking the current attempt…");
   await app.waitFor("Queued");
   await app.press("Back to Plan");
   await app.wait(1600);
@@ -333,8 +331,8 @@ test("malformed attempt response cannot displace the last verified Mission", asy
   });
   await app.press("Open from Desktop");
   await app.waitFor("Partial findings.");
-  await app.press("Reload Mission");
-  await app.waitFor("Invalid or unavailable Mission response. Reload to try again.");
+  await app.wait(5100);
+  await app.waitFor("Could not sync the Mission. Retrying…");
   expect(app.texts()).toContain("Partial findings.");
   expect(app.texts()).toContain("Interrupted");
 });

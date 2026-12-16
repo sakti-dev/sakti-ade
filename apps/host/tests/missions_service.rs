@@ -125,6 +125,7 @@ impl Fixture {
             error_project_id: None,
             exploration_id: None,
             agent_selection: None,
+            activity: None,
         };
         let turns = Arc::new(Mutex::new(vec![turn]));
         let preparation = Arc::new(Mutex::new(Some(req.input)));
@@ -137,7 +138,12 @@ impl Fixture {
                 let turns = turns.clone();
                 Arc::new(move || {
                     let turns = turns.lock().unwrap().clone();
-                    Box::pin(async move { Ok(PlanSnapshot { turns }) })
+                    Box::pin(async move {
+                        Ok(PlanSnapshot {
+                            turns,
+                            models: None,
+                        })
+                    })
                 })
             },
             exploration: {

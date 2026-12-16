@@ -10,7 +10,8 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sakti_protocol::{
-    AgentSelection, ProposalProject, SpecificationContent, SpecificationRevision,
+    AgentSelection, ProposalProject, SpecificationContent, SpecificationRevision, ToolActivity,
+    ToolKind, ToolStatus, TurnActivity,
 };
 use std::path::PathBuf;
 
@@ -478,6 +479,65 @@ fn next<T>(rows: &mut Vec<T>, limit: usize, key: impl Fn(&T) -> u64) -> Option<u
     }
 }
 
+fn activity(
+    db: &Connection,
+    attempt: &str,
+    generation: u64,
+    running: bool,
+) -> rusqlite::Result<Option<TurnActivity>> {
+    let timing = db
+        .query_row(
+            "SELECT a.started_ms,a.ended_ms FROM worker_activity_runs a
+         JOIN worker_runs r USING(operation_id) WHERE r.attempt_id=? AND r.generation=?",
+            params![attempt, generation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((started_ms, ended_ms)) = timing else {
+        return Ok(None);
+    };
+    let mut q = db.prepare(
+        "SELECT t.ordinal,t.kind,t.path,t.status FROM worker_activity_tools t
+         JOIN worker_runs r USING(operation_id) WHERE r.attempt_id=? AND r.generation=?
+         ORDER BY t.ordinal LIMIT 65",
+    )?;
+    let mut calls = q
+        .query_map(params![attempt, generation], |row| {
+            let kind = match row.get::<_, String>(1)?.as_str() {
+                "read" => ToolKind::Read,
+                "edit" => ToolKind::Edit,
+                "write" => ToolKind::Write,
+                "search" => ToolKind::Search,
+                "command" => ToolKind::Command,
+                "other" => ToolKind::Other,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
+            let status = match row.get::<_, String>(3)?.as_str() {
+                "running" if running => ToolStatus::Running,
+                "running" => ToolStatus::Interrupted,
+                "completed" => ToolStatus::Completed,
+                "failed" => ToolStatus::Failed,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            };
+            Ok(ToolActivity {
+                ordinal: row.get(0)?,
+                kind,
+                name: None,
+                path: row.get(2)?,
+                status,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let truncated = calls.len() > 64;
+    calls.truncate(64);
+    Ok(Some(TurnActivity {
+        started_ms,
+        ended_ms,
+        calls,
+        truncated,
+    }))
+}
+
 fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
     let mut chat = WorkerChat {
         mission_id: scope.mission.clone(),
@@ -569,11 +629,21 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
                 text: row.get(2)?,
                 running,
                 error_code,
+                activity: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     chat.next_message_cursor = next(&mut chat.messages, page.limit, |m| m.sequence);
     chat.next_reply_cursor = next(&mut chat.replies, page.limit, |r| r.generation);
+    if !chat.replies.is_empty() && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_activity_tools')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        for reply in &mut chat.replies {
+            reply.activity = activity(db, aid, reply.generation, reply.running)?;
+        }
+    }
     Ok(chat)
 }
 

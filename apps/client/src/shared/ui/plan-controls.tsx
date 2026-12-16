@@ -5,6 +5,7 @@ export function ActionButton(props: {
   label: string;
   disabled?: boolean;
   variant?: "secondary";
+  size?: "compact";
   onPress: () => void;
 }) {
   return (
@@ -12,8 +13,13 @@ export function ActionButton(props: {
       class={
         "rounded-(--radius) motion-safe:active:scale-[0.97] motion-safe:transition-all motion-safe:duration-180 motion-safe:ease-out focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 " +
         (props.variant === "secondary"
-          ? "border border-input bg-muted px-3 py-1.5 hover:bg-accent"
-          : "bg-primary px-4 py-2 hover:bg-primary/85 active:bg-primary/75")
+          ? "border border-input bg-muted hover:bg-accent "
+          : "bg-primary hover:bg-primary/85 active:bg-primary/75 ") +
+        (props.size === "compact"
+          ? "px-2 py-1"
+          : props.variant === "secondary"
+            ? "px-3 py-1.5"
+            : "px-4 py-2")
       }
       disabled={props.disabled}
       onPress={() => props.onPress()}
@@ -22,7 +28,8 @@ export function ActionButton(props: {
         class={
           props.variant === "secondary"
             ? "text-xs font-medium text-foreground"
-            : "text-sm font-medium text-primary-foreground"
+            : (props.size === "compact" ? "text-xs" : "text-sm") +
+              " font-medium text-primary-foreground"
         }
       >
         {props.label}

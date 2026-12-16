@@ -1,4 +1,4 @@
-//! Native styling scoped to Captain's multiline composer.
+//! Native styling scoped to the Captain and Mission multiline composers.
 
 use nsh_core::prelude::*;
 
@@ -53,14 +53,17 @@ mod linux {
             let provider = gtk::CssProvider::new();
             provider.load_from_string(&format!(
                 "
-                #plan-message scrolledwindow, #plan-message textview, #plan-message textview > text {{
+                #plan-message scrolledwindow, #plan-message textview, #plan-message textview > text,
+                #specify-message scrolledwindow, #specify-message textview, #specify-message textview > text {{
                     background: transparent;
                 }}
-                .nsh-light #plan-message textview, .nsh-light #plan-message textview > text {{
+                .nsh-light #plan-message textview, .nsh-light #plan-message textview > text,
+                .nsh-light #specify-message textview, .nsh-light #specify-message textview > text {{
                     color: {light};
                     caret-color: {light};
                 }}
-                .nsh-dark #plan-message textview, .nsh-dark #plan-message textview > text {{
+                .nsh-dark #plan-message textview, .nsh-dark #plan-message textview > text,
+                .nsh-dark #specify-message textview, .nsh-dark #specify-message textview > text {{
                     color: {dark};
                     caret-color: {dark};
                 }}

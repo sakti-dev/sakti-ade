@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sakti_protocol::{
-    AgentConfiguration, AgentSelection, Exploration, PlanProject, PlanSnapshot, PlanTurn,
-    PlanTurnErrorCode, PlanTurnStatus, Project, ProjectSnapshot, ProposalInput, SubmitPlanTurn,
+    AgentConfiguration, AgentSelection, Exploration, PlanModels, PlanProject, PlanSnapshot,
+    PlanTurn, PlanTurnErrorCode, PlanTurnStatus, Project, ProjectSnapshot, ProposalInput,
+    SubmitPlanTurn,
 };
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -106,13 +107,20 @@ impl Store {
     pub(super) async fn snapshot(&self) -> rusqlite::Result<PlanSnapshot> {
         self.run(|connection| {
             let tx = connection.transaction()?;
+            let observed = db::activity::installed(&tx)?;
             let mut query = tx.prepare(&format!(
                 "SELECT {COLUMNS} FROM plan_turns ORDER BY sequence"
             ))?;
             let turns = query
-                .query_map([], |row| decode_turn(&tx, row))?
+                .query_map([], |row| decode_turn(&tx, row, observed))?
                 .collect::<Result<_, _>>()?;
-            Ok(PlanSnapshot { turns })
+            Ok(PlanSnapshot {
+                turns,
+                models: Some(PlanModels {
+                    scoped: selected_answer(&tx, false)?.0,
+                    unscoped: selected_answer(&tx, true)?.0,
+                }),
+            })
         })
         .await
     }
@@ -154,7 +162,7 @@ impl Store {
                 .query_row(
                     &format!("SELECT {COLUMNS} FROM plan_turns WHERE request_id=?1"),
                     [&submission.request_id],
-                    |row| decode_turn(&tx, row),
+                    |row| decode_turn(&tx, row, db::activity::installed(&tx)?),
                 )
                 .optional()?;
             if let Some(turn) = existing {
@@ -254,6 +262,7 @@ impl Store {
                 status: PlanTurnStatus::Running,
                 user_text: submission.text,
                 assistant_text: String::new(),
+                activity: None,
                 error_code: None,
                 project_scope,
                 error_project_id: None,
@@ -357,6 +366,7 @@ impl Store {
                  WHERE request_id=?1 AND status='running'",
                 params![request_id, status, code, project],
             )?)?;
+            db::activity::finish(&tx, db::activity::Scope::Plan, &request_id)?;
             if let Some(link) = exploration {
                 // The composite FK checks that a Project error identifies a saved member.
                 updated(tx.execute(
@@ -622,15 +632,28 @@ fn decode_error(row: &Row<'_>) -> rusqlite::Result<Option<PlanTurnErrorCode>> {
         .transpose()
 }
 
-fn decode_turn(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<PlanTurn> {
+fn decode_turn(conn: &Connection, row: &Row<'_>, observed: bool) -> rusqlite::Result<PlanTurn> {
+    let id: String = row.get(0)?;
+    let status = decode_enum(1, row.get(1)?)?;
+    let activity = if observed {
+        db::activity::read(
+            conn,
+            db::activity::Scope::Plan,
+            &id,
+            status == PlanTurnStatus::Running,
+        )?
+    } else {
+        None
+    };
     let exploration_id: Option<String> = row.get(6)?;
     let project_scope = match &exploration_id {
         Some(id) => read_scope(conn, id)?,
         None => Vec::new(),
     };
     Ok(PlanTurn {
-        request_id: row.get(0)?,
-        status: decode_enum(1, row.get(1)?)?,
+        request_id: id,
+        status,
+        activity,
         user_text: row.get(2)?,
         assistant_text: row.get(3)?,
         error_code: decode_error(row)?,

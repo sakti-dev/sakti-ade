@@ -1,6 +1,5 @@
 import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from "nsh";
 import { Button, Input } from "nsh/base";
-import type { AgentSelection } from "~/contracts/agent-selection";
 import type {
   MissionConversation,
   MissionSpecification,
@@ -12,8 +11,8 @@ import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { SpecifyConversation, type ConversationTurn } from "./SpecifyConversation";
 import type { Mission } from "../wire";
-import { AgentPicker } from "~/domains/agents/AgentPicker";
-import { selectionLabel } from "../review";
+import { useModelPicker } from "~/domains/agents/useModelPicker";
+import { MissionProjectsPopover } from "~/domains/project/ProjectsPopover";
 import { nonblank } from "../wire";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import * as api from "./api";
@@ -22,14 +21,15 @@ import { active, isContent, KiB, sameContent, sameRevision, type Scope } from ".
 type Props = {
   missionId: string;
   readOnly: boolean;
+  showLeaderComposer?: boolean;
   mission?: Mission | null;
   retryLeader?: () => void;
   retryUncertain?: boolean;
   retryBusy?: boolean;
-  reloadVersion?: number;
   canLoadConversation?: boolean;
   onBuildReviewAvailable?: (available: boolean) => void;
   onReviewBuild?: () => void;
+  workSlices?: () => JSX.Element;
 };
 type Job = { label: string; perform: () => Promise<() => void> };
 const blank = (): SpecificationContent => ({ markdown: "", projects: [] });
@@ -87,9 +87,8 @@ function Panel(p: Props) {
     uncertain = signal(false),
     issue = signal(""),
     loadError = signal("");
-  const text = signal(""),
-    chosen = signal<AgentSelection | null>(null),
-    picker = signal(false);
+  const text = signal("");
+  const picker = useModelPicker();
   const edit = signal<SpecificationContent | null>(null),
     base = signal(0),
     conflict = signal(false);
@@ -164,7 +163,7 @@ function Panel(p: Props) {
       loadError.set(
         e instanceof api.SpecifyError
           ? "Cannot refresh: " + e.code
-          : "Could not verify the latest Host state. Reload to try again.",
+          : "Could not sync Specify. Retrying…",
       );
       backoff = Math.min(10000, backoff * 2);
     } finally {
@@ -225,14 +224,13 @@ function Panel(p: Props) {
   function send() {
     if (!canSend()) return;
     const m = scope()!,
-      payload = { request_id: crypto.randomUUID(), text: text(), selection: chosen() };
+      payload = { request_id: crypto.randomUUID(), text: text(), selection: picker.selection() };
     start("Sending message…", async () => {
       const turn = await api.submit(m, payload, life.signal);
       return () => {
         confirmTurn(turn);
         text.set("");
-        chosen.set(null);
-        picker.set(false);
+        picker.selection.set(null);
       };
     });
   }
@@ -346,8 +344,16 @@ function Panel(p: Props) {
     "motion-safe:transition-colors motion-safe:duration-150 " +
     (selected ? "bg-card border-t border-primary" : "");
   effect(() => {
-    void p.reloadVersion;
     if (p.canLoadConversation !== false) untracked(() => void refresh());
+  });
+  effect(() => {
+    if (blocked()) untracked(() => picker.setOpen(false));
+  });
+  effect(() => {
+    if (p.workSlices) {
+      tab.set("chat");
+      issue.set("");
+    }
   });
   return (
     <View class="min-h-0 flex-1">
@@ -366,16 +372,6 @@ function Panel(p: Props) {
         >
           <Text class="text-xs text-foreground">Specification</Text>
         </Button>
-        <If when={p.reloadVersion === undefined}>
-          <View class="ml-auto flex-row items-center gap-2 px-2">
-            <ActionButton
-              variant="secondary"
-              label="Reload Specify"
-              disabled={!!pending()}
-              onPress={() => void refresh()}
-            />
-          </View>
-        </If>
       </View>
       <If when={!scope() && !loadError() && !p.mission}>
         <Text class="px-4 pt-3 text-sm text-muted-foreground">Loading Specify…</Text>
@@ -393,7 +389,7 @@ function Panel(p: Props) {
           />
         </View>
       </If>
-      <If when={scope() && locked() && tab() === "chat"}>
+      <If when={scope() && locked() && !p.showLeaderComposer && tab() === "chat"}>
         <Text class="px-4 pt-2 text-xs text-muted-foreground">
           Read-only · Specify changes are unavailable.
         </Text>
@@ -405,50 +401,39 @@ function Panel(p: Props) {
           retryBusy={p.retryBusy}
           retryLabel={p.retryUncertain ? "Resend same retry" : "Retry Leader turn"}
           checkpoint={
-            <If when={cur() && !locked()}>
-              <TransitionCard
-                title={
-                  spec()?.approved_revision === head()
-                    ? "Specification approved"
-                    : "Specification ready"
-                }
-                meta={"Revision " + head()}
-                actions={
-                  <>
-                    <ActionButton
-                      variant="secondary"
-                      label="Open spec"
-                      onPress={() => tab.set("spec")}
-                    />
-                    <If when={spec()?.approved_revision === head() && p.onReviewBuild}>
-                      <ActionButton label="Review Build" onPress={() => p.onReviewBuild?.()} />
-                    </If>
-                  </>
-                }
-              />
-            </If>
-          }
-          showComposer={!!chat() && !locked()}
-          composer={
-            <View class="gap-2">
-              <If when={picker() && !blocked()}>
-                <View class="gap-2 rounded-xl border border-border bg-card p-3">
-                  <AgentPicker
-                    value={chosen() ?? chat()?.default_selection ?? null}
-                    onChange={(s) => {
-                      if (!blocked()) chosen.set(s);
-                    }}
-                  />
-                  <If when={chosen()}>
-                    <View class="items-start">
+            <>
+              <If when={cur() && !locked()}>
+                <TransitionCard
+                  title={
+                    spec()?.approved_revision === head()
+                      ? "Specification approved"
+                      : "Specification ready"
+                  }
+                  meta={"Revision " + head()}
+                  actions={
+                    <>
                       <ActionButton
                         variant="secondary"
-                        label="Use conversation selection"
-                        onPress={() => chosen.set(null)}
+                        label="Open spec"
+                        onPress={() => tab.set("spec")}
                       />
-                    </View>
-                  </If>
-                </View>
+                      <If when={spec()?.approved_revision === head() && p.onReviewBuild}>
+                        <ActionButton label="Review Build" onPress={() => p.onReviewBuild?.()} />
+                      </If>
+                    </>
+                  }
+                />
+              </If>
+              <If when={p.workSlices}>{(render) => render()()}</If>
+            </>
+          }
+          showComposer={!!p.showLeaderComposer || (!!chat() && !locked())}
+          composer={
+            <View class="gap-2">
+              <If when={p.showLeaderComposer}>
+                <Text class="text-xs text-muted-foreground">
+                  Leader messaging is unavailable during this phase.
+                </Text>
               </If>
               <If when={activeTurn()?.origin === "message"}>
                 <View class="items-end">
@@ -470,7 +455,7 @@ function Panel(p: Props) {
                         disabled={blocked() || !!text()}
                         onPress={() => {
                           text.set(last().user_text);
-                          chosen.set(last().selection);
+                          picker.selection.set(last().selection);
                         }}
                       />
                     </View>
@@ -479,26 +464,18 @@ function Panel(p: Props) {
               </If>
               <ChatComposer
                 inputId="specify-message"
-                label="Message Specify"
-                placeholder="Message Specify"
-                sendLabel="Send message"
-                showTools={false}
+                label={p.showLeaderComposer ? "Message Leader" : "Message Specify"}
                 disabled={blocked()}
                 value={text()}
                 canSend={canSend()}
                 onChange={text.set}
                 onSend={send}
-                modelPicker={
-                  <Button
-                    accessibilityLabel={picker() ? "Close agent picker" : "Change message agent"}
-                    disabled={blocked()}
-                    class="max-w-[240px] rounded-md px-2 py-1 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                    onPress={() => picker.set(!picker())}
-                  >
-                    <Text class="text-xs text-muted-foreground">
-                      {selectionLabel(chosen() ?? chat()?.default_selection ?? null, true)}
-                    </Text>
-                  </Button>
+                picker={picker}
+                defaultSelection={chat()?.default_selection ?? p.mission?.leader_selection}
+                projectScope={
+                  <MissionProjectsPopover
+                    projects={scope()?.projects ?? p.mission?.projects ?? []}
+                  />
                 }
               />
             </View>
@@ -677,10 +654,11 @@ export function SpecifyPanel(p: Props): JSX.Element {
         <Panel
           missionId={id()}
           readOnly={p.readOnly}
+          showLeaderComposer={p.showLeaderComposer}
           onBuildReviewAvailable={p.onBuildReviewAvailable}
           onReviewBuild={p.onReviewBuild}
+          workSlices={p.workSlices}
           mission={p.mission}
-          reloadVersion={p.reloadVersion}
           canLoadConversation={p.canLoadConversation}
           retryLeader={p.retryLeader}
           retryUncertain={p.retryUncertain}

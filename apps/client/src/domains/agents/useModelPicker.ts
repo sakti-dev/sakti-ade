@@ -3,6 +3,35 @@ import { loadAgentCatalog, type AgentDescriptor, type AgentSelection } from "./a
 
 const favoritesKey = "sakti.composer.favorite-models";
 const favoriteFilter = "favorites";
+const favorites = signal<string[]>([]);
+let loadedFavorites = false;
+let editedFavorites = false;
+let writeFavorites = Promise.resolve();
+
+function loadFavorites() {
+  if (loadedFavorites) return;
+  loadedFavorites = true;
+  void Storage.getItem(favoritesKey)
+    .then((saved) => {
+      if (editedFavorites || !saved) return;
+      const parsed: unknown = JSON.parse(saved);
+      if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
+        favorites.set(parsed);
+      }
+    })
+    .catch(() => {});
+}
+
+function toggleFavorite(id: string) {
+  editedFavorites = true;
+  const next = favorites().includes(id)
+    ? favorites().filter((entry) => entry !== id)
+    : [...favorites(), id];
+  favorites.set(next);
+  writeFavorites = writeFavorites
+    .then(() => Storage.setItem(favoritesKey, JSON.stringify(next)))
+    .catch(() => {});
+}
 
 function modelsFor(agent: AgentDescriptor) {
   return agent.models.length ? agent.models : [{ model_id: null, name: "Runtime default model" }];
@@ -22,20 +51,9 @@ export function useModelPicker() {
   const filter = signal("");
   const query = signal("");
   const selection = signal<AgentSelection | null>(null);
-  const favorites = signal<string[]>([]);
   let active: AbortController | undefined;
-  let editedFavorites = false;
-  let write = Promise.resolve();
   let disposed = false;
-  void Storage.getItem(favoritesKey)
-    .then((saved) => {
-      if (disposed || editedFavorites || !saved) return;
-      const parsed: unknown = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-        favorites.set(parsed);
-      }
-    })
-    .catch(() => {});
+  loadFavorites();
   cleanup(() => {
     disposed = true;
     active?.abort();
@@ -143,14 +161,7 @@ export function useModelPicker() {
       filter.set(id);
       query.set("");
     },
-    toggleFavorite(id: string) {
-      editedFavorites = true;
-      const next = favorites().includes(id)
-        ? favorites().filter((entry) => entry !== id)
-        : [...favorites(), id];
-      favorites.set(next);
-      write = write.then(() => Storage.setItem(favoritesKey, JSON.stringify(next))).catch(() => {});
-    },
+    toggleFavorite,
     chooseOption(id: string, value?: string) {
       const current = selection();
       if (!current) return;
