@@ -175,6 +175,84 @@ test("Context shows prompt sections and expandable JSON while preserving the Inb
   expect(app.requests().every((request) => request.method === "GET")).toBe(true);
 });
 
+test("Terminal runs a local shell and keeps its session and height when hidden", async () => {
+  const app = await open("../../../App.tsx", {
+    width: 1120,
+    height: 800,
+    platform: "linux",
+    reducedMotion: true,
+    network: {
+      [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
+      [origin + "/v1/plan"]: { body: { turns: [] } },
+      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [board]: { body: { cards: [], next_cursor: null } },
+    },
+  });
+  const panel = "id:terminal-panel";
+  const height = () => app.layout(panel)?.height ?? 0;
+  await app.type("id:plan-message", "Keep this draft");
+  expect(app.shows(panel)).toBe(false);
+  await app.keyboard.press("ctrl+`");
+  await app.waitFor("Local shell");
+  for (const key of "tty") await app.keyboard.press(key);
+  await app.keyboard.press("enter");
+  const ptyPaths = () => app.texts().filter((text) => /^\/dev\/pts\/\d+$/.test(text.trim()));
+  await app.waitUntil(() => ptyPaths().length === 1);
+  const initialHeight = height();
+  expect(initialHeight).toBeGreaterThan(0);
+  await app.drag("label:Resize terminal panel", { x: 0, y: -54 });
+  expect(height()).toBeGreaterThan(initialHeight);
+  const resizedHeight = height();
+  await app.keyboard.press("alt+shift+up");
+  expect(height()).toBeGreaterThan(resizedHeight);
+  const savedHeight = height();
+  await app.keyboard.press("ctrl+`");
+  await app.waitFor(panel, { state: "gone" });
+  expect(app.value("id:plan-message")).toBe("Keep this draft");
+  await app.keyboard.press("enter");
+  await app.waitFor(panel);
+  expect(height()).toBe(savedHeight);
+  expect(ptyPaths()).toHaveLength(1);
+  for (const key of "exit") await app.keyboard.press(key);
+  await app.keyboard.press("enter");
+  await app.waitFor("Shell exited");
+  expect(app.shows("New shell")).toBe(true);
+  await app.press("label:Hide terminal panel");
+  await app.waitFor(panel, { state: "gone" });
+  expect(app.requests().every((request) => request.method === "GET")).toBe(true);
+});
+
+test("Terminal font loads the saved override and can return to automatic selection", async () => {
+  const key = "sakti.terminal.font";
+  const app = await open("../../../App.tsx", {
+    width: 1120,
+    height: 800,
+    platform: "linux",
+    reducedMotion: true,
+    storage: { [key]: "DejaVu Sans Mono" },
+    network: {
+      [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
+      [origin + "/v1/plan"]: { body: { turns: [] } },
+      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [board]: { body: { cards: [], next_cursor: null } },
+    },
+  });
+  const field = "label:Terminal font family";
+  await app.press("label:Settings");
+  await app.waitUntil(() => app.value(field) === "DejaVu Sans Mono");
+  await app.type(field, "x");
+  await app.keyboard.press("ctrl+a");
+  await app.keyboard.press("backspace");
+  await app.press("Save font");
+  await app.waitUntil(() => app.storage()[key] === "");
+  await app.press("Back to workspace");
+  await app.press("label:Settings");
+  expect(app.value(field)).toBe("");
+  await app.type(field, "CaskaydiaCove Nerd Font Mono");
+  await app.press("Save font");
+  await app.waitUntil(() => app.storage()[key] === "CaskaydiaCove Nerd Font Mono");
+});
+
 test("replaces the Mission hover preview when moving between rows", async () => {
   const nextMission = {
     ...mission,

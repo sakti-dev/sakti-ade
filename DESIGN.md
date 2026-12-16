@@ -152,3 +152,16 @@ Context replaces the conversation pane with a read-only prompt breakdown. Its si
 | --- | --- | --- |
 | Switch between Context and Inbox | Swap the visible pane and keep the conversation mounted | Same |
 | Jump to a section or expand a tool call | Move to the section immediately or reveal the payload in place | Same |
+
+### Terminal
+
+Open the terminal below the main pane, with the rail and sidebar in place. The header toggle and Ctrl+Backtick show or hide it. A native resize handle separates it from the workspace. The Linux Client starts the user’s default shell in their home directory when they first open the panel. Keep the local session running while the panel is hidden and show a New shell action after it exits.
+
+Settings lets the user save a terminal font family or leave the field blank for automatic selection. Show which font Auto resolves to. Apply the saved font to the open terminal in place.
+
+| Change | Motion | Reduced motion |
+| --- | --- | --- |
+| Show or hide terminal | Resize the main pane in place and move focus to the terminal or its toggle | Same |
+| Resize the terminal | Follow the pointer or resize shortcut within the panel bounds | Same |
+| Display terminal output | Keep the native terminal’s cursor and scrollback behavior | Same |
+| Save terminal font | Reflow the terminal grid in place and keep the session running | Same |

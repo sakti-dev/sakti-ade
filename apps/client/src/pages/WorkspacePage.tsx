@@ -1,4 +1,5 @@
 import { signal, View, type ViewRef } from "nsh";
+import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { CaptainScreen } from "../domains/captain/CaptainScreen";
 import type { ConversationLink } from "../domains/captain/hooks/useCaptainConversation";
 import { MissionScreen } from "../domains/mission/MissionScreen";
@@ -22,8 +23,18 @@ import { ContextPane } from "../domains/context/ContextPane";
 import { useContextNavigation } from "../domains/context/useContextNavigation";
 import { captainContext, missionContext } from "../domains/context/testing/sample-context";
 
+import { TerminalPanel, TerminalToggle } from "~/domains/terminal/TerminalPanel";
+import { useTerminalFont } from "~/domains/terminal/useTerminalFont";
+import {
+  terminalMaximum,
+  terminalMinimum,
+  useTerminalPanel,
+} from "~/domains/terminal/useTerminalPanel";
+
 export function WorkspacePage() {
   const navigation = useWorkspaceNavigation();
+  const terminal = useTerminalPanel(navigation.settingsOpen);
+  const terminalFont = useTerminalFont();
   const connection = signal<ConversationLink>("loading");
   const projects = useCaptainProjects();
   const files = useRepositoryFiles();
@@ -52,16 +63,19 @@ export function WorkspacePage() {
     <View class="min-h-0 flex-1 bg-background">
       <View class={navigation.settingsOpen() ? "hidden" : "min-h-0 flex-1 bg-sidebar"}>
         <WorkspaceHeader>
-          <If
-            when={repositoryOpen()}
-            else={
-              <If when={!navigation.missionId()}>
-                <ProjectsPopover registry={projects} />
-              </If>
-            }
-          >
-            <SampleProjectTabs files={files} />
-          </If>
+          <View class="min-w-0 flex-row items-center gap-2">
+            <If
+              when={repositoryOpen()}
+              else={
+                <If when={!navigation.missionId()}>
+                  <ProjectsPopover registry={projects} />
+                </If>
+              }
+            >
+              <SampleProjectTabs files={files} />
+            </If>
+            <TerminalToggle panel={terminal} />
+          </View>
         </WorkspaceHeader>
         <View class="min-h-0 flex-1 flex-row">
           <WorkspaceRail
@@ -105,52 +119,75 @@ export function WorkspacePage() {
             />
           </View>
           <View class="mb-[7px] mr-[7px] min-h-0 min-w-0 flex-1 overflow-hidden rounded-[11px] border border-workspace-outline bg-background">
-            <View class={inboxOpen() ? "min-h-0 flex-1" : "hidden"}>
-              <View class={navigation.missionId() ? "hidden" : "min-h-0 flex-1"}>
-                <CaptainScreen
-                  scope={{
-                    selectedIds: projects.selectedIds,
-                    isAvailable: projects.isAvailable,
-                    refresh: projects.refreshProjects,
-                  }}
-                  onOpenMission={navigation.openMission}
-                  onConnectionChange={connection.set}
-                />
-              </View>
-              <If when={navigation.missionId()}>
-                {(id) => (
-                  <MissionScreen
-                    missionId={id()}
-                    onBack={navigation.openCaptain}
-                    onMissing={navigation.missionMissing}
+            <ResizablePanelGroup
+              axis="vertical"
+              handleAccessibilityLabel="Resize terminal panel"
+              handleClass="bg-border group-hover:bg-primary group-active:bg-primary"
+              class="min-h-0 flex-1"
+            >
+              <ResizablePanel minSize={150} class="min-h-0 min-w-0">
+                <View class={inboxOpen() ? "min-h-0 flex-1" : "hidden"}>
+                  <View class={navigation.missionId() ? "hidden" : "min-h-0 flex-1"}>
+                    <CaptainScreen
+                      scope={{
+                        selectedIds: projects.selectedIds,
+                        isAvailable: projects.isAvailable,
+                        refresh: projects.refreshProjects,
+                      }}
+                      onOpenMission={navigation.openMission}
+                      onConnectionChange={connection.set}
+                    />
+                  </View>
+                  <If when={navigation.missionId()}>
+                    {(id) => (
+                      <MissionScreen
+                        missionId={id()}
+                        onBack={navigation.openCaptain}
+                        onMissing={navigation.missionMissing}
+                      />
+                    )}
+                  </If>
+                </View>
+                <View class={repositoryOpen() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+                  <FileWorkspace
+                    files={files}
+                    focusSearch={focusRepositorySearch}
+                    git={gitOpen()}
                   />
-                )}
-              </If>
-            </View>
-            <View class={repositoryOpen() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
-              <FileWorkspace files={files} focusSearch={focusRepositorySearch} git={gitOpen()} />
-            </View>
-            <View class={contextOpen() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
-              <Each of={[navigation.missionId() || "captain"]} key={(id) => id}>
-                {(id) => (
-                  <ContextPane
-                    snapshot={id() === "captain" ? captainContext : missionContext}
-                    navigation={context}
-                    onFile={(reference) => {
-                      files.projectId.set(reference.project);
-                      files.openFile(reference.path);
-                      openSection("files");
-                    }}
-                  />
-                )}
-              </Each>
-            </View>
+                </View>
+                <View class={contextOpen() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+                  <Each of={[navigation.missionId() || "captain"]} key={(id) => id}>
+                    {(id) => (
+                      <ContextPane
+                        snapshot={id() === "captain" ? captainContext : missionContext}
+                        navigation={context}
+                        onFile={(reference) => {
+                          files.projectId.set(reference.project);
+                          files.openFile(reference.path);
+                          openSection("files");
+                        }}
+                      />
+                    )}
+                  </Each>
+                </View>
+              </ResizablePanel>
+              <ResizablePanel
+                fixed
+                visible={terminal.visible()}
+                size={terminal.height()}
+                minSize={terminalMinimum}
+                maxSize={terminalMaximum}
+                onResize={({ size }) => terminal.height.set(size)}
+              >
+                <TerminalPanel panel={terminal} fontFamily={terminalFont.family()} />
+              </ResizablePanel>
+            </ResizablePanelGroup>
           </View>
         </View>
         <WorkspaceStatusBar connection={connection()} />
       </View>
       <If when={navigation.settingsOpen()}>
-        <SettingsPage onBack={navigation.closeSettings} />
+        <SettingsPage onBack={navigation.closeSettings} terminalFont={terminalFont} />
       </If>
     </View>
   );

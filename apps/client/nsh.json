@@ -204,6 +204,9 @@
     }
   },
   "dependencies": {
+    "sakti-local-terminal": {
+      "path": "ext/sakti-local-terminal"
+    },
     "sakti-folder-picker": {
       "path": "ext/sakti-folder-picker"
     }

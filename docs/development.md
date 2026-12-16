@@ -86,6 +86,8 @@ nix develop -c oxlint -c apps/client/.oxlintrc.json apps/client/src
 
 The Client entry is `apps/client/src/App.tsx`. NSH 0.9.0 looks for `tsconfig.json` beside the entry. NSH applies TSX edits while its development session is open. The vendored NSH skills come from Longbridge's upstream revision `9f19f61b3acbdfb0b7d1dc03e4458b3e6a6400c5`. Check the generated declarations from NSH 0.9.0 when following skill examples. [Upstream skills](https://github.com/longbridge/nsh/tree/9f19f61b3acbdfb0b7d1dc03e4458b3e6a6400c5/skills) · [Upstream license](../.agents/skills/LICENSE-APACHE)
 
+On Linux, the terminal button or Ctrl+Backtick starts the default shell in a local Client PTY. Open the panel and run `pwd` or `stty size` to try it. Restart `scripts/dev.sh` after adding a native extension so NSH builds and links a fresh development host.
+
 Use `~/` for imports that cross multiple parent directories. It points at Client source, with explicit aliases for shared contracts, test fixtures, and the Client theme. Keep the specific aliases before `~` in `nsh.json` because NSH tries matching aliases in order. The paths in `src/tsconfig.json` provide the same mappings for type checking.
 
 ## Check the native connection

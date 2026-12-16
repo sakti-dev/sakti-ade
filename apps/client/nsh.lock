@@ -6,6 +6,12 @@
       "version": "0.1.0",
       "path": "ext/sakti-folder-picker",
       "module": "sakti-folder-picker"
+    },
+    {
+      "name": "sakti-local-terminal",
+      "version": "0.1.0",
+      "path": "ext/sakti-local-terminal",
+      "module": "sakti-local-terminal"
     }
   ]
 }
