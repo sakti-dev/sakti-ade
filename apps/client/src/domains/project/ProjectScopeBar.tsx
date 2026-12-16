@@ -8,7 +8,6 @@ export function ProjectScopeBar(props: {
   busy: boolean;
   retry: boolean;
   feedback: string;
-  onAdd: () => void;
   onRefresh: () => void;
   onSelect: (project: Project, checked: boolean) => void;
 }) {
@@ -22,9 +21,8 @@ export function ProjectScopeBar(props: {
     ),
   ];
   return (
-    <View class="gap-1">
+    <View testID="project-actions" class="gap-1">
       <View class="flex-row flex-wrap items-center gap-2">
-        <ActionButton label="Add Project" disabled={props.busy} onPress={props.onAdd} />
         <ActionButton
           label={expanded() ? "Hide Projects" : "Choose Projects"}
           onPress={() => expanded.set(!expanded())}

@@ -1,4 +1,4 @@
-import { createMotion, effect, List, signal, Text, View, windowSize } from "nsh";
+import { createMotion, effect, List, signal, Text, View, windowSize, type JSX } from "nsh";
 import type { PlanTurn } from "./plan-api";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { ExplorationCard } from "./ExplorationCard";
@@ -9,6 +9,7 @@ import {
   type ConversationLink,
 } from "./hooks/useCaptainConversation";
 import { ChatComposer } from "../chat/components/ChatComposer";
+import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
 import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
 import { useModelPicker } from "~/domains/agents/useModelPicker";
 
@@ -41,6 +42,7 @@ function chatInset() {
 
 export function CaptainScreen(props: {
   scope: CaptainScope;
+  projectScope?: JSX.Element;
   onOpenMission: (id: string) => void;
   onConnectionChange: (connection: ConversationLink) => void;
 }) {
@@ -98,7 +100,10 @@ export function CaptainScreen(props: {
                 <View class="gap-1">
                   <Text class="text-sm font-medium text-muted-foreground">Captain</Text>
                   <If when={!!turn().assistant_text}>
-                    <Text class="text-sm text-foreground">{turn().assistant_text}</Text>
+                    <ChatMarkdown
+                      markdown={turn().assistant_text}
+                      streaming={turn().status === "running"}
+                    />
                   </If>
                   <If when={!!turn().error_code}>
                     <Text class="text-sm text-destructive">{failureText(turn())}</Text>
@@ -154,6 +159,7 @@ export function CaptainScreen(props: {
               label="Message Captain"
               value={draft()}
               canSend={canSend()}
+              projectScope={props.projectScope}
               modelPicker={<ComposerModelPicker picker={picker} />}
               onChange={(value) => draft.set(value)}
               onSend={() => void send()}

@@ -40,7 +40,7 @@ pub use plan::{
     PlanTurn, PlanTurnErrorCode, PlanTurnStatus, SubmitPlanTurn,
 };
 pub use project::{
-    PROJECTS_PATH, Project, ProjectHttpError, ProjectHttpErrorCode, ProjectSnapshot,
+    CloneProject, PROJECTS_PATH, Project, ProjectHttpError, ProjectHttpErrorCode, ProjectSnapshot,
     RegisterProject,
 };
 

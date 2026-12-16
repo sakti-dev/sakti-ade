@@ -18,12 +18,15 @@ The Client shows **Host connected** on a valid HTTP 200 response for protocol ve
 
 ## Local Project registry
 
-The Client asks the Host to register a folder only after native picker confirmation. Canceling does not send a request. The registry uses JSON and `Cache-Control: no-store`.
+The Client asks the Host to register a new local folder after native picker confirmation. Opening a recent Project revalidates its saved path using the same registration route. Canceling the picker does not send a request. The registry uses JSON and `Cache-Control: no-store`.
 
 | Request | Result |
 | --- | --- |
 | `GET /v1/projects` | `200` with `{"projects":[...]}` (empty on a fresh Host) |
 | `POST /v1/projects` with `{"path":"<absolute local directory>"}` | `201` with a new Project, or `200` with the already registered Project |
+| `POST /v1/projects/clone` with `{"url":"<https:// or ssh:// URL>","destination":"<absolute parent directory>"}` | Clone to a new child directory named after the repository, then register it |
+| Clone target already exists | `409`, `destination_exists` |
+| Clone fails or times out | `502`, `clone_failed` |
 | Malformed request or nonabsolute path | `400`, `invalid_request` |
 | Not a readable Git working tree with a resolvable HEAD (including bare/unborn/missing repositories) | `422`, `invalid_checkout` |
 | Storage unavailable | `503`, `store_unavailable` |

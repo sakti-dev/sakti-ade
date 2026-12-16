@@ -15,6 +15,13 @@ pub struct RegisterProject {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloneProject {
+    pub url: String,
+    pub destination: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSnapshot {
     pub projects: Vec<Project>,
 }
@@ -24,6 +31,8 @@ pub struct ProjectSnapshot {
 pub enum ProjectHttpErrorCode {
     InvalidRequest,
     InvalidCheckout,
+    DestinationExists,
+    CloneFailed,
     StoreUnavailable,
 }
 

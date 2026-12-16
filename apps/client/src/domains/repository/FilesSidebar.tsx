@@ -1,9 +1,10 @@
 import { colorScheme, Image, Text, View, windowSize, type ViewRef } from "nsh";
-import { Tabs, Tab, Tree, type TreeEntry, type TreeRef } from "nsh/base";
+import { Tree, type TreeEntry, type TreeRef } from "nsh/base";
 import { SearchField } from "~/shared/ui/SearchField";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import theme from "~/theme.json";
-import { projectIds, repositories } from "./testing/sample-repositories";
+import { repositories } from "./testing/sample-repositories";
+import { SampleProjectTabs } from "./SampleProjectTabs";
 import type { useRepositoryFiles } from "./useRepositoryFiles";
 
 type Files = ReturnType<typeof useRepositoryFiles>;
@@ -54,31 +55,6 @@ function FileRow(props: { entry: TreeEntry; modified: boolean; onOpen: () => voi
   );
 }
 
-export function SampleProjectTabs(props: { files: Files }) {
-  return (
-    <Tabs
-      orientation="horizontal"
-      accessibilityLabel="Sample Projects"
-      class="min-w-0 flex-row gap-1 rounded-lg border border-workspace-outline bg-dock p-1"
-    >
-      <Each of={projectIds} key={(id) => id}>
-        {(id) => (
-          <Tab
-            selected={props.files.projectId() === id()}
-            class="relative h-7 justify-center overflow-hidden rounded-md px-3 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring selected:bg-selected"
-            onPress={() => props.files.projectId.set(id())}
-          >
-            <If when={props.files.projectId() === id()}>
-              <View class="pointer-events-none absolute inset-x-1 top-0 h-px bg-linear-to-r from-transparent via-primary/40 to-transparent" />
-            </If>
-            <Text class="text-xs font-medium text-foreground">{repositories[id()].name}</Text>
-          </Tab>
-        )}
-      </Each>
-    </Tabs>
-  );
-}
-
 export function FilesSidebar(props: {
   files: Files;
   visible: boolean;
@@ -95,6 +71,7 @@ export function FilesSidebar(props: {
         <Text class="text-sm font-semibold text-foreground">Files</Text>
         <Text class="text-xs text-muted-foreground">Sample files</Text>
       </View>
+      <SampleProjectTabs files={files} />
       <SearchField
         label="Search files"
         inputRef={props.searchRef}

@@ -2,6 +2,7 @@ import { computed, Scroll, signal, Text, View, windowSize, type ViewRef } from "
 import { Button, Collapsible } from "nsh/base";
 import { SearchField } from "~/shared/ui/SearchField";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
+import { SampleProjectTabs } from "./SampleProjectTabs";
 import { changes, type Change } from "./testing/sample-changes";
 import { fileName, type useRepositoryFiles } from "./useRepositoryFiles";
 
@@ -89,6 +90,7 @@ export function GitSidebar(props: {
         <Text class="text-sm font-semibold text-foreground">Git</Text>
         <Text class="text-xs text-muted-foreground">Sample changes</Text>
       </View>
+      <SampleProjectTabs files={files} />
       <SearchField
         label="Search changes"
         inputRef={props.searchRef}

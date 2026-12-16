@@ -69,7 +69,8 @@
             "http"
           ],
           "paths": [
-            "/v1/projects"
+            "/v1/projects",
+            "/v1/projects/clone"
           ],
           "methods": [
             "GET",

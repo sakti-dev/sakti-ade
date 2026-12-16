@@ -7,7 +7,7 @@ A compatible local Host opens the workspace. The connection screen keeps **Check
 ## Desktop
 
 - Use a compact header and a left rail for Inbox, Files, Git, Context, Scripts and Settings. Inbox pins global **Captain** above Mission search and keeps **Archived** at the bottom when archive data is available.
-- Put Project tabs in the header. Their selection scopes repository tools. A multi-repository Mission opens one conversation. Mission chat, Work Slices, files and diffs use the main pane’s tabs.
+- Put registered Projects in a scrollable strip at the top right, just before the terminal toggle. Use 28 px tabs, a 3 px inset, a warm top-edge glow for the active Project, and a divider before the plus. The plus opens a full-width Add Project page with two entry actions and Recent Projects below them. Captain’s composer owns its per-message Project scope. A multi-repository Mission opens one conversation. Mission chat, Work Slices, files and diffs use the main pane’s tabs.
 - Context replaces the main pane with the active conversation’s available instructions and history. The terminal opens below the main pane. Keep a thin status bar for connection and session status.
 - Settings uses the same header height and returns to the mounted Workspace. During reconnect, retain the last available content and update status in place. [Desktop implementation plan](docs/plans/nsh-desktop-workspace.md)
 
@@ -61,6 +61,7 @@ The main pane starts immediately beside Inbox and below the shared header. Use a
 | --- | --- | --- |
 | Rail button hover and press | 120 ms color transition with selected fill remaining visible | Immediate color change |
 | Open Settings | 150 ms fade on the incoming pane | Immediate |
+| Switch Project tabs | Keep the header fixed. Update the active fill and glow in place with a short background transition. | Update immediately. |
 | Search Settings or select a section | Apply the filter or selection in place. Keep the header and back action fixed. | Same |
 | Select a runtime | Transition the selected row's fill over 120 ms. Update its details and show status as the Host responds. | Immediate color change |
 | Turn a runtime on or off | Keep the switch Off during installation and readiness checks. Move it after Host confirmation and show progress or setup requirements in place. | Immediate after confirmation |
@@ -68,13 +69,14 @@ The main pane starts immediately beside Inbox and below the shared header. Use a
 
 ### Captain composer
 
-Float the single rounded composer above the bottom of the Captain transcript. Keep the scrollbar at the pane edge for the transcript’s full height. Let messages scroll behind the composer and leave enough room at the latest end to read the final reply. Place the multiline input above a toolbar with attachment and permissions on the left, and voice and the circular Send control on the right. Keep Project registration and scope in the header’s Projects popover. Enter submits and Shift+Enter inserts a line break.
+Float the single rounded composer above the bottom of the Captain transcript. Keep the scrollbar at the pane edge for the transcript’s full height. Let messages scroll behind the composer and leave enough room at the latest end to read the final reply. Place the multiline input above a toolbar with attachment and permissions on the left, and voice and the circular Send control on the right. Enter submits and Shift+Enter inserts a line break.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
 | Send becomes available or is pressed | 150 ms color transition, with the existing outline for keyboard focus | Immediate color change |
 | Draft wraps or resets | Grow and shrink within the composer’s height limits | Same |
-| Projects opens or closes | Native anchored popover | Same |
+| Open or leave Add Project | Keep the header fixed and swap the content below it. Keep the workspace mounted. | Same |
+| Expand the clone form | Reveal the fields below the two actions and focus Repository URL. | Same |
 | Permissions opens or closes | Position the in-window permissions panel above the shield | Same |
 | Model picker opens or closes | Position the three-column in-window overlay above the composer button and focus Search models | Same |
 | Filter or select a model | Update the model list or options in place without moving the composer | Same |

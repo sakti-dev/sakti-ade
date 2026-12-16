@@ -1,6 +1,7 @@
 import { cleanup, signal } from "nsh";
 import { chooseProjectFolder } from "~/domains/project/project-picker";
 import {
+  cloneProject,
   listProjects,
   registerProject,
   scopeLimit,
@@ -55,14 +56,20 @@ export function useCaptainProjects() {
     }
   }
 
-  async function addProject() {
+  const missingRecent = signal<string | null>(null);
+
+  async function addProject(
+    input?: { path: string; recentId: string } | { url: string; destination: string },
+  ) {
     if (disposed || projectRequest) return;
     const controller = new AbortController();
     projectRequest = controller;
     projectBusy.set(true);
     projectNotice.set("");
     try {
-      const choice = await chooseProjectFolder();
+      const choice = input
+        ? { status: "selected" as const, path: "path" in input ? input.path : input.destination }
+        : await chooseProjectFolder();
       if (projectRequest !== controller || choice.status === "cancelled") return;
       if (choice.status !== "selected") {
         projectNotice.set(
@@ -74,25 +81,38 @@ export function useCaptainProjects() {
         );
         return;
       }
-      projectNotice.set("Registering Project…");
-      const result = await registerProject(choice.path, controller.signal);
+      const cloning = input && "url" in input;
+      projectNotice.set(cloning ? "Cloning repository…" : "Opening Project…");
+      const result = cloning
+        ? await cloneProject(input.url, input.destination, controller.signal)
+        : await registerProject(choice.path, controller.signal);
       if (projectRequest !== controller) return;
       if ("project" in result) {
         const record = result.project;
-        projects.set([
-          ...projects().filter((entry) => entry.project_id !== record.project_id),
-          record,
-        ]);
+        const known = projects();
+        projects.set(
+          known.some((entry) => entry.project_id === record.project_id)
+            ? known.map((entry) => (entry.project_id === record.project_id ? record : entry))
+            : [...known, record],
+        );
         projectNotice.set(
           result.existing ? `${record.name} is already registered.` : `Added ${record.name}.`,
         );
+        missingRecent.set(null);
+        return record;
       } else {
+        if (result.code === "invalid_checkout" && input && "recentId" in input)
+          missingRecent.set(input.recentId);
         projectNotice.set(
-          result.code === "invalid_checkout"
-            ? "Not a readable Git checkout with a commit. Choose another folder."
-            : result.code === "invalid_request"
-              ? "The Host needs an absolute local folder. Choose another folder."
-              : "Project storage is unavailable. Try Add Project again.",
+          result.code === "destination_exists"
+            ? "A folder with this repository name already exists. Choose another destination."
+            : result.code === "clone_failed"
+              ? "Couldn’t clone the repository. Check the URL and access, then try again."
+              : result.code === "invalid_checkout"
+                ? "Not a readable Git checkout with a commit. Choose another folder."
+                : result.code === "invalid_request"
+                  ? "The Host needs an absolute local folder. Choose another folder."
+                  : "Project storage is unavailable. Try Add Project again.",
         );
       }
     } catch {
@@ -125,6 +145,7 @@ export function useCaptainProjects() {
     isAvailable,
     changeScope,
     addProject,
+    missingRecent,
     refreshProjects,
   };
 }

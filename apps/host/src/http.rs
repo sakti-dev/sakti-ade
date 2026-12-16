@@ -9,12 +9,15 @@ use axum::{
     routing::{get, post},
 };
 use sakti_protocol::{
-    HEALTH_PATH, HealthResponse, PLAN_PATH, PLAN_TURNS_PATH, PROJECTS_PATH, PlanHttpError,
-    PlanHttpErrorCode as Error, ProjectHttpError, ProjectHttpErrorCode as ProjectError,
-    RegisterProject, SubmitPlanTurn,
+    CloneProject, HEALTH_PATH, HealthResponse, PLAN_PATH, PLAN_TURNS_PATH, PROJECTS_PATH,
+    PlanHttpError, PlanHttpErrorCode as Error, ProjectHttpError,
+    ProjectHttpErrorCode as ProjectError, RegisterProject, SubmitPlanTurn,
 };
 
 use crate::plan::Plan;
+
+#[path = "projects/clone.rs"]
+mod project_clone;
 
 const BODY_LIMIT: usize = 64 * 1024;
 const TEXT_LIMIT: usize = 8 * 1024;
@@ -31,6 +34,10 @@ pub(crate) fn router(plan: Plan) -> Router {
         .route(
             PROJECTS_PATH,
             get(projects).post(register).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/projects/clone",
+            post(clone_project).fallback(method_not_allowed),
         )
         .with_state(plan)
 }
@@ -143,9 +150,32 @@ async fn register(State(plan): State<Plan>, request: Request) -> Response {
     }
 }
 
+async fn clone_project(State(plan): State<Plan>, request: Request) -> Response {
+    let Ok(bytes) = read_json_body(request).await else {
+        return project_error(ProjectError::InvalidRequest);
+    };
+    let Ok(input) = serde_json::from_slice::<CloneProject>(&bytes) else {
+        return project_error(ProjectError::InvalidRequest);
+    };
+    let path = match project_clone::checkout(&input.url, &input.destination).await {
+        Ok(path) => path,
+        Err(code) => return project_error(code),
+    };
+    let Some(path) = path.to_str() else {
+        return project_error(ProjectError::InvalidCheckout);
+    };
+    match plan.register(path.to_owned()).await {
+        Ok((true, project)) => json(StatusCode::CREATED, project),
+        Ok((false, project)) => json(StatusCode::OK, project),
+        Err(code) => project_error(code),
+    }
+}
+
 fn project_error(code: ProjectError) -> Response {
     let status = match code {
         ProjectError::InvalidRequest => StatusCode::BAD_REQUEST,
+        ProjectError::DestinationExists => StatusCode::CONFLICT,
+        ProjectError::CloneFailed => StatusCode::BAD_GATEWAY,
         ProjectError::InvalidCheckout => StatusCode::UNPROCESSABLE_ENTITY,
         ProjectError::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
     };

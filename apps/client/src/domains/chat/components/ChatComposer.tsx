@@ -9,6 +9,7 @@ export function ChatComposer(props: {
   value: string;
   canSend: boolean;
   modelPicker: JSX.Element;
+  projectScope?: JSX.Element;
   placeholder?: string;
   sendLabel?: string;
   showTools?: boolean;
@@ -72,6 +73,7 @@ export function ChatComposer(props: {
         canSend={props.canSend}
         onSend={props.onSend}
         modelPicker={props.modelPicker}
+        projectScope={props.projectScope}
         sendLabel={props.sendLabel}
         showTools={props.showTools}
       />

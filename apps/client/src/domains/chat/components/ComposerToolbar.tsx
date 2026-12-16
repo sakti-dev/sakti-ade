@@ -75,6 +75,7 @@ export function ComposerToolbar(props: {
   canSend: boolean;
   onSend: () => void;
   modelPicker: JSX.Element;
+  projectScope?: JSX.Element;
   sendLabel?: string;
   showTools?: boolean;
 }) {
@@ -89,6 +90,7 @@ export function ComposerToolbar(props: {
           </Button>
           <PermissionsMenu />
         </If>
+        {props.projectScope}
       </View>
       <View class="shrink-0 flex-row items-center gap-[5px]">
         <If when={wide() || props.showTools === false}>{props.modelPicker}</If>

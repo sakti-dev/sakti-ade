@@ -1,6 +1,6 @@
 import { List, signal, Text, View, windowSize, type JSX } from "nsh";
-import { TextView } from "nsh/base";
 import type { MissionTurn } from "~/contracts/specify";
+import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
 import { ActionButton } from "~/shared/ui/plan-controls";
 
 export type ConversationTurn = Pick<
@@ -73,11 +73,9 @@ function Turn(props: {
             </If>
           </View>
           <If when={!!props.turn.assistant_text}>
-            <TextView
+            <ChatMarkdown
               markdown={props.turn.assistant_text}
-              options={{ html: false, images: false, streaming: waiting() }}
-              class="min-w-0 text-sm text-foreground"
-              selectable
+              streaming={props.turn.status === "running"}
             />
           </If>
           <If when={props.turn.error_code}>

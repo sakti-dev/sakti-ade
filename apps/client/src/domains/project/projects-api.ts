@@ -15,7 +15,7 @@ export function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isProject(value: unknown): value is Project {
+export function isProject(value: unknown): value is Project {
   return (
     object(value) &&
     isProjectId(value.project_id) &&
@@ -72,4 +72,33 @@ export async function registerProject(path: string, signal: AbortSignal): Promis
     if (response.status === 503 && body.code === "store_unavailable") return { code: body.code };
   }
   throw new Error("Could not confirm registration");
+}
+
+export async function cloneProject(
+  url: string,
+  destination: string,
+  signal: AbortSignal,
+): Promise<Registration | { code: "destination_exists" | "clone_failed" }> {
+  const response = await fetch(endpoint + "/clone", {
+    ...request(signal),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(190_000)]),
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url, destination }),
+  });
+  const body: unknown = await response.json();
+  if ((response.status === 201 || response.status === 200) && isProject(body))
+    return { project: body, existing: response.status === 200 };
+  if (object(body)) {
+    const code = body.code;
+    if (
+      code === "invalid_request" ||
+      code === "invalid_checkout" ||
+      code === "destination_exists" ||
+      code === "clone_failed" ||
+      code === "store_unavailable"
+    )
+      return { code };
+  }
+  throw new Error("Could not confirm clone");
 }

@@ -98,10 +98,11 @@ test("opens empty Plan and renders incremental reply after keyboard send", async
     },
   });
   await app.waitFor("Start a conversation with Captain.");
-  expect(app.shows("Add Project")).toBe(false);
+  expect(app.shows("id:project-tab-strip >> text:Add Project")).toBe(true);
   expect(app.shows("Choose Projects")).toBe(false);
   expect(app.shows("id:captain-header >> label:Projects")).toBe(false);
-  expect(app.shows("id:workspace-header >> label:Projects")).toBe(true);
+  expect(app.shows("id:workspace-header >> label:Add Project")).toBe(true);
+  expect(app.shows("label:Projects")).toBe(true);
   expect(app.enabled("id:composer-send")).toBe(false);
   await app.type(input, "Remember Cedar");
   expect(app.enabled("id:composer-send")).toBe(true);
@@ -233,9 +234,9 @@ test("recognizes an accepted turn after a lost response without posting again", 
   expect(app.requests().filter(({ method }) => method === "POST").length).toBe(1);
 });
 
-test("keeps partial text during a polling failure and recovers", async () => {
+test("renders partial Markdown during a polling failure and recovers", async () => {
   let offline = false;
-  let turn = runningTurn(id, "Remember Cedar", "Stored");
+  let turn = runningTurn(id, "Remember Cedar", "## Stored");
   const app = await open("../App.tsx", {
     clock: {},
     network: {
@@ -251,7 +252,7 @@ test("keeps partial text during a polling failure and recovers", async () => {
   expect(app.texts()).toContain("Stored");
   expect(app.enabled("id:composer-send")).toBe(false);
   offline = false;
-  turn = { ...turn, status: "completed", assistant_text: "Stored Cedar." };
+  turn = { ...turn, status: "completed", assistant_text: "## Stored\n\nStored Cedar." };
   await app.wait(510);
   await app.waitFor("Stored Cedar.");
   await app.waitFor("Local Host");
@@ -316,39 +317,89 @@ test("only a confirmed picker choice registers; cancel, invalid, retry and alias
       },
     },
   });
-  await app.press("label:Projects");
-  await app.waitFor("No Projects selected");
+  await app.press("label:Add Project");
+  await app.waitFor("id:add-project-page");
+  expect(app.shows("label:Files")).toBe(false);
   const before = app.requests().filter(({ url }) => url === projectsUrl).length;
-  await app.press("Add Project");
+  const addProject = "Open Local Folder";
+  await app.press(addProject);
   expect(app.requests().filter(({ url }) => url === projectsUrl).length).toBe(before);
   choice = { status: "selected", path: "/invalid" };
-  await app.press("Add Project");
+  await app.press(addProject);
   await app.waitFor("Not a readable Git checkout with a commit. Choose another folder.");
   choice = { status: "selected", path: "/src/api" };
   hold = true;
   const opened = new Promise<void>((resolve) => {
     pickerOpened = resolve;
   });
-  const pressed = app.press("Add Project");
+  const pressed = app.press(addProject);
   try {
     // NSH waits for the async press handler to settle. Observe the pending
     // chooser before awaiting the completed press.
     await Promise.race([opened, pressed]);
-    expect(app.enabled("Add Project")).toBe(false);
+    expect(app.enabled(addProject)).toBe(false);
     expect(registrations).toEqual(["/invalid"]);
   } finally {
     hold = false;
     resolvePicker?.();
     await pressed;
   }
-  await app.waitFor("Added API.");
+  await app.waitFor("role:tab[API]");
+  await app.waitUntil(() => !app.shows("id:add-project-page"));
+  await app.press("label:Add Project");
+  await app.waitFor("Recent Projects");
   choice = { status: "selected", path: "/alias" };
-  await app.press("Add Project");
-  await app.waitFor("API is already registered.");
+  await app.press(addProject);
+  await app.waitUntil(() => !app.shows("id:add-project-page"));
   expect(registrations).toEqual(["/invalid", "/src/api", "/alias"]);
-  expect(app.texts()).toContain("No Projects selected");
+  await app.press("label:Projects");
+  await app.waitFor("No Projects selected");
   await app.press("Choose Projects");
-  expect(app.texts().filter((text) => text === "API").length).toBe(1);
+  expect(app.shows("id:project-actions >> text:API")).toBe(true);
+});
+
+test("cloning keeps failed input and opens the registered Project from the welcome page", async () => {
+  const clones: unknown[] = [];
+  const app = await open("../App.tsx", {
+    network: {
+      [healthUrl]: healthy,
+      [planUrl]: empty,
+      [projectsUrl]: { body: { projects: [desktop] } },
+      [`POST ${projectsUrl}/clone`]: (request) => {
+        clones.push(JSON.parse(request.body!));
+        return clones.length === 1
+          ? { status: 502, body: { code: "clone_failed" } }
+          : { status: 201, body: api };
+      },
+    },
+  });
+  await app.type(input, "Keep this draft");
+  await app.press("label:Add Project");
+  await app.press("Clone Git Repository");
+  const url = "https://github.com/example/api.git";
+  await app.type("label:Repository URL", url);
+  await app.type("label:Save to", "/src");
+  await app.press("Clone Repository");
+  await app.waitFor("Couldn’t clone the repository. Check the URL and access, then try again.");
+  expect(app.value("label:Repository URL")).toBe(url);
+  expect(app.value("label:Save to")).toBe("/src");
+  await app.press("Clone Repository");
+  await app.waitFor("role:tab[API]");
+  await app.waitUntil(() => !app.shows("id:add-project-page"));
+  expect(app.value(input)).toBe("Keep this draft");
+  expect(clones).toEqual([
+    { url, destination: "/src" },
+    { url, destination: "/src" },
+  ]);
+  await app.press("label:Add Project");
+  await app.waitFor("label:Open API");
+  await app.waitUntil(
+    () => app.storage()["sakti.projects.recent"]?.includes(api.project_id) === true,
+  );
+  await app.press("label:Remove API from Recents");
+  await app.waitUntil(() => app.storage()["sakti.projects.recent"] === "[]");
+  expect(app.shows("label:Open API")).toBe(false);
+  expect(app.shows("role:tab[API]")).toBe(true);
 });
 
 test("explicit scope is sorted on send and provenance stays in the global transcript when narrowing", async () => {
@@ -417,6 +468,37 @@ test("explicit scope is sorted on send and provenance stays in the global transc
   await app.press("Hide Projects");
   await app.keyboard.press("escape");
   expect(app.texts()).toContain("The earlier answer.");
+});
+
+test("registered Project tabs stay in the upper-right header when switching workspace sections", async () => {
+  const app = await open("../App.tsx", {
+    width: 1120,
+    height: 760,
+    network: {
+      [healthUrl]: healthy,
+      [planUrl]: empty,
+      [projectsUrl]: { body: { projects: [api, desktop] } },
+    },
+  });
+  const strip = "id:project-tab-strip";
+  const apiTab = strip + " >> role:tab[API]";
+  const desktopTab = strip + " >> role:tab[Desktop]";
+  await app.waitFor(apiTab);
+  expect(app.accessibility(apiTab)?.selected).toBe(true);
+  const header = app.layout("id:workspace-header")!;
+  const tabs = app.layout(strip)!;
+  expect(tabs.x).toBeGreaterThan(header.x + header.width / 2);
+  expect(header.x + header.width - tabs.x - tabs.width).toBeLessThan(60);
+  expect(tabs.width).toBeGreaterThan(110);
+  await app.press(desktopTab);
+  expect(app.accessibility(desktopTab)?.selected).toBe(true);
+  await app.press("label:Files");
+  expect(app.accessibility(desktopTab)?.selected).toBe(true);
+  await app.press("label:Add Project");
+  await app.waitFor("id:add-project-page");
+  expect(app.shows("label:Files")).toBe(false);
+  await app.press(desktopTab);
+  await app.waitFor("role:tree[API files]");
 });
 
 test("changing only the scope after an ambiguous send creates a new request ID", async () => {
@@ -516,7 +598,9 @@ test("only linked turns expose View exploration; detail errors and Back preserve
   await app.press("Check again");
   await app.press("Back");
   await app.waitFor("View exploration");
-  expect(app.texts()).toContain("Projects (1)");
+  await app.press("label:Projects");
+  await app.waitFor("Selected: API");
+  await app.keyboard.press("escape");
   expect(app.value(input)).toBe("Keep this draft");
   expect(app.enabled("id:composer-send")).toBe(true);
   expect(app.requests().filter((r) => r.method === "POST").length).toBe(0);

@@ -12,9 +12,14 @@ import { WorkspaceHeader } from "../domains/workspace/WorkspaceHeader";
 import { WorkspaceStatusBar } from "../domains/workspace/WorkspaceStatusBar";
 import { SettingsPage } from "./SettingsPage";
 import { MissionInbox } from "../domains/mission/inbox/MissionInbox";
-import { ProjectsPopover } from "../domains/project/ProjectsPopover";
+import { ProjectTabs } from "../domains/project/ProjectTabs";
+import { AddProjectView } from "~/domains/project/AddProjectView";
+import { ProjectsPopover } from "~/domains/project/ProjectsPopover";
+import { useAddProject } from "~/domains/project/hooks/useAddProject";
+import { useRecentProjects } from "~/domains/project/hooks/useRecentProjects";
+import type { Project } from "~/domains/project/projects-api";
 import { useCaptainProjects } from "../domains/project/hooks/useCaptainProjects";
-import { FilesSidebar, SampleProjectTabs } from "../domains/repository/FilesSidebar";
+import { FilesSidebar } from "../domains/repository/FilesSidebar";
 import { FileWorkspace } from "../domains/repository/FileWorkspace";
 import { GitSidebar } from "../domains/repository/GitSidebar";
 import { useRepositoryFiles } from "../domains/repository/useRepositoryFiles";
@@ -40,6 +45,25 @@ export function WorkspacePage() {
   const terminalFont = useTerminalFont();
   const connection = signal<ConversationLink>("loading");
   const projects = useCaptainProjects();
+  const recent = useRecentProjects();
+  const activeProject = signal<string | null>(null);
+  const addingProject = signal(false);
+  let addProjectButton: ViewRef | undefined;
+  let firstProjectAction: ViewRef | undefined;
+  function openProject(project: Project, replacing?: string) {
+    activeProject.set(project.project_id);
+    recent.opened(project, replacing);
+    if (addingProject()) closeAddProject();
+  }
+  const form = useAddProject(projects, openProject);
+  function closeAddProject() {
+    addingProject.set(false);
+    queueMicrotask(() => addProjectButton?.focus());
+  }
+  function openAddProject() {
+    addingProject.set(true);
+    queueMicrotask(() => firstProjectAction?.focus());
+  }
   const files = useRepositoryFiles();
   const context = useContextNavigation(navigation.missionId);
   const filesOpen = () => navigation.section() === "files";
@@ -79,20 +103,36 @@ export function WorkspacePage() {
       <View class={navigation.settingsOpen() ? "hidden" : "min-h-0 flex-1 bg-sidebar"}>
         <WorkspaceHeader>
           <View class="min-w-0 flex-row items-center gap-2">
-            <If
-              when={repositoryOpen()}
-              else={
-                <If when={!navigation.missionId()}>
-                  <ProjectsPopover registry={projects} />
-                </If>
-              }
-            >
-              <SampleProjectTabs files={files} />
+            <ProjectTabs
+              projects={projects.projects()}
+              activeId={activeProject() ?? projects.projects()[0]?.project_id ?? null}
+              adding={addingProject()}
+              onSelect={(project) => {
+                addingProject.set(false);
+                openProject(project);
+              }}
+              onAdd={openAddProject}
+              addRef={(node) => {
+                addProjectButton = node;
+              }}
+            />
+            <If when={!addingProject()}>
+              <TerminalToggle panel={terminal} open={bottomOpen()} />
             </If>
-            <TerminalToggle panel={terminal} open={bottomOpen()} />
           </View>
         </WorkspaceHeader>
-        <View class="min-h-0 flex-1 flex-row">
+        <If when={addingProject()}>
+          <AddProjectView
+            registry={projects}
+            recent={recent}
+            form={form}
+            onBack={closeAddProject}
+            firstRef={(node) => {
+              firstProjectAction = node;
+            }}
+          />
+        </If>
+        <View class={addingProject() ? "hidden" : "min-h-0 flex-1 flex-row"}>
           <WorkspaceRail
             section={navigation.section()}
             onInbox={() => openSection("inbox")}
@@ -160,6 +200,7 @@ export function WorkspacePage() {
                         isAvailable: projects.isAvailable,
                         refresh: projects.refreshProjects,
                       }}
+                      projectScope={<ProjectsPopover registry={projects} />}
                       onOpenMission={navigation.openMission}
                       onConnectionChange={connection.set}
                     />
@@ -215,7 +256,9 @@ export function WorkspacePage() {
             </ResizablePanelGroup>
           </View>
         </View>
-        <WorkspaceStatusBar connection={connection()} />
+        <If when={!addingProject()}>
+          <WorkspaceStatusBar connection={connection()} />
+        </If>
       </View>
       <If when={navigation.settingsOpen()}>
         <SettingsPage
