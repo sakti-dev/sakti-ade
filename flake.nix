@@ -38,7 +38,7 @@
           ]) ++ extras;
         } // extraAttrs);
       in {
-        devShells.default = shell [ pkgs.forge pkgs.uv pkgs.oxfmt pkgs.oxlint ] {
+        devShells.default = shell [ pkgs.forge pkgs.uv pkgs.oxfmt pkgs.oxlint pkgs.util-linux ] {
           # NSH uses CARGO for the Rust builds it starts internally.
           CARGO = "${pkgs.forge}/bin/forge";
           # pkg-config inputs for the custom NSH Linux host and its GTK picker.

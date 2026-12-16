@@ -141,7 +141,16 @@ nix develop -c env -u CARGO cargo test --locked -p sakti-host --test agent_toolk
 
 ## Read Host logs
 
-Build first so the captured log contains process output.
+`./scripts/dev.sh` prints the log path when it starts the Host. It captures Host stderr in `host.ndjson` under `${XDG_STATE_HOME:-$HOME/.local/state}/sakti-code/dev/`. The next Host launch moves that file to `host.previous.ndjson`, replacing the older run. Reusing an already running Host leaves its logging and the saved files alone. Client output stays in the terminal.
+
+Watch the current log while the Host runs.
+
+```sh
+tail -F "${XDG_STATE_HOME:-$HOME/.local/state}/sakti-code/dev/host.ndjson" |
+  jq --unbuffered -c 'select(.level == "WARN" or .level == "ERROR")'
+```
+
+To choose your own output file, build and run the Host directly.
 
 ```sh
 forge build --locked -p sakti-host
