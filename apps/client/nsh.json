@@ -1,6 +1,8 @@
 {
   "name": "Sakti",
   "id": "dev.sakti.code",
+  "dataDir": "${homeDir}/.sakti/client",
+  "logDir": "${homeDir}/.sakti/logs/client",
   "appearance": "system",
   "theme": "theme.json",
   "window": {

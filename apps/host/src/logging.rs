@@ -1,4 +1,9 @@
-use std::{io, time::Instant};
+use std::{
+    fs::{DirBuilder, File, OpenOptions},
+    io,
+    path::Path,
+    time::Instant,
+};
 
 use axum::{
     extract::{MatchedPath, Request},
@@ -7,18 +12,34 @@ use axum::{
     response::Response,
 };
 use tracing::Instrument;
-use tracing_subscriber::{EnvFilter, filter::LevelFilter};
+use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt::writer::MakeWriterExt};
 use uuid::Uuid;
 
-pub(crate) fn init() {
+pub(crate) fn open_log(path: &Path) -> io::Result<File> {
+    let mut directory = DirBuilder::new();
+    directory.recursive(true);
+    let mut file = OpenOptions::new();
+    file.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        directory.mode(0o700);
+        file.mode(0o600);
+    }
+    directory.create(path.parent().expect("configured Host log has a parent"))?;
+    file.open(path)
+}
+
+pub(crate) fn init(log: Option<File>) {
     let filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::INFO.into())
         .from_env_lossy();
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .init();
+    let subscriber = tracing_subscriber::fmt().json().with_env_filter(filter);
+    if let Some(log) = log {
+        subscriber.with_writer(io::stderr.and(log)).init();
+    } else {
+        subscriber.with_writer(io::stderr).init();
+    }
 }
 
 pub(crate) async fn http(request: Request, next: Next) -> Response {

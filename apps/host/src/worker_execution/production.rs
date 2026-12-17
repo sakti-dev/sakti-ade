@@ -152,5 +152,8 @@ async fn conformance_host() {
         .with_writer(std::io::stderr)
         .init();
     tracing::info!(event = "conformance_armed");
-    crate::run().await.expect("conformance Host failed");
+    let storage = crate::config::storage_paths().expect("conformance Host storage paths");
+    crate::run(storage.data)
+        .await
+        .expect("conformance Host failed");
 }

@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::{Bytes, to_bytes},
     extract::{Path, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -23,8 +23,22 @@ const BODY_LIMIT: usize = 64 * 1024;
 const TEXT_LIMIT: usize = 8 * 1024;
 
 pub(crate) fn router(plan: Plan) -> Router {
+    // A dev launcher verifies the listener belongs to its own child before
+    // opening the Client. Standalone Hosts omit this marker.
+    let dev_launch = std::env::var("SAKTI_DEV_LAUNCH_ID")
+        .ok()
+        .and_then(|value| HeaderValue::from_str(&value).ok());
     Router::new()
-        .route(HEALTH_PATH, get(|| async { Json(HealthResponse::ready()) }))
+        .route(
+            HEALTH_PATH,
+            get(move || async move {
+                let mut response = Json(HealthResponse::ready()).into_response();
+                if let Some(launch) = dev_launch {
+                    response.headers_mut().insert("x-sakti-dev-launch", launch);
+                }
+                response
+            }),
+        )
         .route(PLAN_PATH, get(snapshot).fallback(method_not_allowed))
         .route(PLAN_TURNS_PATH, post(submit).fallback(method_not_allowed))
         .route(

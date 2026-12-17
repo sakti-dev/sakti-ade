@@ -17,7 +17,7 @@ mod worker_execution;
 mod worker_runtime_contract;
 mod workers;
 
-use std::{future::Future, io, process::ExitCode};
+use std::{future::Future, io, path::PathBuf, process::ExitCode};
 
 use tokio::net::TcpListener;
 
@@ -42,9 +42,27 @@ async fn main() -> ExitCode {
     if let Some(status) = harnesses::codedb::entry().await {
         return status;
     }
-    logging::init();
+    let storage = config::storage_paths().and_then(|paths| {
+        let log = paths
+            .log
+            .as_deref()
+            .map(logging::open_log)
+            .transpose()
+            .map_err(|error| format!("Could not open the production Host log: {error}"))?;
+        Ok((paths.data, log))
+    });
 
-    if let Err(error) = run().await {
+    let result = match storage {
+        Ok((data, log)) => {
+            logging::init(log);
+            run(data).await
+        }
+        Err(error) => {
+            logging::init(None);
+            Err(error)
+        }
+    };
+    if let Err(error) = result {
         tracing::error!(event = "host_failed", %error, "Host exited with an error");
         return ExitCode::FAILURE;
     }
@@ -52,7 +70,7 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn run() -> Result<(), String> {
+async fn run(data_dir: PathBuf) -> Result<(), String> {
     let address = config::listen_addr()?;
     let listener = TcpListener::bind(address)
         .await
@@ -63,7 +81,6 @@ async fn run() -> Result<(), String> {
     let shutdown = shutdown_signal()
         .map_err(|error| format!("Could not install Host shutdown handlers: {error}"))?;
 
-    let data_dir = config::data_dir()?;
     let host = plan::PlanHost::start(data_dir.clone()).await?;
     let data_dir = match data_dir.canonicalize() {
         Ok(root) => root,

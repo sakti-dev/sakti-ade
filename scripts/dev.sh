@@ -41,6 +41,12 @@ case "$#:${1:-}" in
 esac
 
 host_address=127.0.0.1:47735
+case "${XDG_DATA_HOME:-}" in
+    /*) dev_data_dir="$XDG_DATA_HOME/sakti-code" ;;
+    *) dev_data_dir="${HOME:?Set HOME or an absolute XDG_DATA_HOME}/.local/share/sakti-code" ;;
+esac
+host_data_dir=${SAKTI_HOST_DATA_DIR-$dev_data_dir}
+IFS= read -r dev_launch_id </proc/sys/kernel/random/uuid
 host_pid=
 client_pid=
 host_log_temp=
@@ -64,16 +70,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 host_ready() {
-    curl --noproxy 127.0.0.1 --max-time 1 -fsS "http://$host_address/v1/health" 2>/dev/null |
-        jq -es 'length == 1 and .[0].status == "ok" and .[0].protocol_version == 1' >/dev/null 2>&1
+    marker=$(curl --noproxy 127.0.0.1 --max-time 1 -fsS -o /dev/null \
+        -w '%header{x-sakti-dev-launch}' "http://$host_address/v1/health" 2>/dev/null) &&
+        [ "$marker" = "$dev_launch_id" ]
 }
 
 start_host() {
-    if host_ready; then
-        printf 'Using Sakti Host at %s\n' "$host_address"
-        return
-    fi
-
     case "${XDG_STATE_HOME:-}" in
         /*) state_dir=$XDG_STATE_HOME ;;
         *) state_dir="${HOME:?Set HOME or an absolute XDG_STATE_HOME}/.local/state" ;;
@@ -83,34 +85,35 @@ start_host() {
     # Serialize rotation and startup across dev launches from different worktrees.
     exec 9>>"$log_dir/launch.lock"
     flock -x 9
-    if host_ready; then
-        printf 'Using Sakti Host at %s\n' "$host_address"
-    else
-        forge build --locked --target-dir target -p sakti-host
-        host_log="$log_dir/host.ndjson"
-        previous_log="$log_dir/host.previous.ndjson"
-        host_log_temp=$(mktemp "$log_dir/.host.XXXXXXXX")
-        if [ -e "$host_log" ] || [ -L "$host_log" ]; then
-            mv -fT -- "$host_log" "$previous_log"
-        fi
-        mv -fT -- "$host_log_temp" "$host_log"
-        host_log_temp=
-        printf 'Host log: %s\n' "$host_log"
-        if [ -f "$previous_log" ]; then
-            printf 'Previous Host log: %s\n' "$previous_log"
-        fi
-        SAKTI_HOST_ADDR="$host_address" "$repo_root/target/debug/sakti-host" 9>&- 2>>"$host_log" &
-        host_pid=$!
-        remaining=30
-        while ! host_ready; do
-            kill -0 "$host_pid" 2>/dev/null ||
-                fail "Sakti Host exited before it was ready. See $host_log"
-            [ "$remaining" -gt 0 ] ||
-                fail "Timed out waiting for Sakti Host at $host_address. See $host_log"
-            sleep 1
-            remaining=$((remaining - 1))
-        done
+    if curl --noproxy 127.0.0.1 --max-time 1 -fsS -o /dev/null \
+        "http://$host_address/v1/health" 2>/dev/null; then
+        fail "A Sakti Host is already running at $host_address. Stop it before starting dev."
     fi
+    forge build --locked --target-dir target -p sakti-host
+    host_log="$log_dir/host.ndjson"
+    previous_log="$log_dir/host.previous.ndjson"
+    host_log_temp=$(mktemp "$log_dir/.host.XXXXXXXX")
+    if [ -e "$host_log" ] || [ -L "$host_log" ]; then
+        mv -fT -- "$host_log" "$previous_log"
+    fi
+    mv -fT -- "$host_log_temp" "$host_log"
+    host_log_temp=
+    printf 'Host log: %s\n' "$host_log"
+    if [ -f "$previous_log" ]; then
+        printf 'Previous Host log: %s\n' "$previous_log"
+    fi
+    SAKTI_HOST_ADDR="$host_address" SAKTI_HOST_DATA_DIR="$host_data_dir" \
+        SAKTI_DEV_LAUNCH_ID="$dev_launch_id" "$repo_root/target/debug/sakti-host" 9>&- 2>>"$host_log" &
+    host_pid=$!
+    remaining=30
+    while ! host_ready; do
+        kill -0 "$host_pid" 2>/dev/null ||
+            fail "Sakti Host exited before it was ready. See $host_log"
+        [ "$remaining" -gt 0 ] ||
+            fail "Timed out waiting for Sakti Host at $host_address. See $host_log"
+        sleep 1
+        remaining=$((remaining - 1))
+    done
     exec 9>&-
 }
 

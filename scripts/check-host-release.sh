@@ -135,7 +135,8 @@ runtime_roots "$host" > "$work/roots"
 mapfile -t roots < "$work/roots"
 nix path-info --offline --recursive "${roots[@]}" | sort -u > "$work/resolved"
 cmp "$unpacked/runtime-paths.txt" "$work/resolved"
-env -i PATH="$PATH" HOME="$work/home" SAKTI_SMOKE_HOST_BIN="$host" scripts/smoke-host.sh
+env -i PATH="$PATH" HOME="$work/home" SAKTI_SMOKE_HOST_BIN="$host" \
+    SAKTI_SMOKE_PRODUCTION=1 scripts/smoke-host.sh
 
 if [[ $mode == build ]]; then
     mkdir -p "$output"

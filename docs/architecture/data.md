@@ -4,7 +4,9 @@ The health probe is stateless. The global Plan transcript lives in SQLite owned 
 
 ## Host data directory
 
-`SAKTI_HOST_DATA_DIR` overrides the location. The Linux default is `$XDG_DATA_HOME/sakti-code` if XDG_DATA_HOME is absolute, or `$HOME/.local/share/sakti-code` otherwise. The directory contains `host.sqlite3`, `host.lock`, the dedicated Vibe profile `vibe-home/`, and the isolated process/session directory `plan-cwd/`. Keep `plan-cwd/` free of project files.
+The standalone Host uses `~/.sakti/host/` and appends structured events to `~/.sakti/logs/host.ndjson` as well as stderr. An explicit `SAKTI_HOST_DATA_DIR` overrides the Host data path and leaves log capture to the caller. The Host directory contains `host.sqlite3`, `host.lock`, the dedicated Vibe profile `vibe-home/`, and isolated process and session directories such as `plan-cwd/`. Keep `plan-cwd/` free of project files.
+
+The packaged NSH Client keeps its local state in `~/.sakti/client/` and its logs in `~/.sakti/logs/client/`. Development uses separate XDG state. Existing databases stay in their original directories.
 
 The Host takes an exclusive process lock before opening and recovering the database. Do not remove the lock file while a Host could be running. Startup changes any unfinished running turn to interrupted without replaying it. On graceful shutdown the Host signals its Plan worker, terminates and reaps its active ACP child, and waits for the worker before releasing the data lock.
 

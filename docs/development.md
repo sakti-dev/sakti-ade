@@ -145,7 +145,9 @@ nix develop -c env -u CARGO cargo test --locked -p sakti-host --test agent_toolk
 
 ## Read Host logs
 
-`./scripts/dev.sh` prints the log path when it starts the Host. It captures Host stderr in `host.ndjson` under `${XDG_STATE_HOME:-$HOME/.local/state}/sakti-code/dev/`. The next Host launch moves that file to `host.previous.ndjson`, replacing the older run. Reusing an already running Host leaves its logging and the saved files alone. Client output stays in the terminal.
+`./scripts/dev.sh` keeps Host data under `${XDG_DATA_HOME:-$HOME/.local/share}/sakti-code/` unless `SAKTI_HOST_DATA_DIR` is set. It prints the log path and captures Host stderr in `host.ndjson` under `${XDG_STATE_HOME:-$HOME/.local/state}/sakti-code/dev/`. The next dev Host launch moves that file to `host.previous.ndjson`, replacing the older run. Client output stays in the terminal. Stop any Host already running on port 47735 before starting dev.
+
+For a production session, start the standalone `sakti-host` and open the packaged Client. They keep production state and logs under `~/.sakti/`. [Production data paths](architecture/data.md#host-data-directory)
 
 Watch the current log while the Host runs.
 

@@ -51,7 +51,14 @@ trap cleanup 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-SAKTI_HOST_ADDR=127.0.0.1:0 SAKTI_HOST_DATA_DIR="$smoke_directory/data" RUST_LOG=info,sakti_host::logging=debug \
+if [ "${SAKTI_SMOKE_PRODUCTION:-0}" = 1 ]; then
+    export HOME="$smoke_directory/home" XDG_DATA_HOME="$smoke_directory/xdg-data"
+    mkdir -- "$HOME"
+    unset SAKTI_HOST_DATA_DIR
+else
+    export SAKTI_HOST_DATA_DIR="$smoke_directory/data"
+fi
+SAKTI_HOST_ADDR=127.0.0.1:0 RUST_LOG=info,sakti_host::logging=debug \
     "$host_binary" >"$host_stdout" 2>"$host_log" &
 host_pid=$!
 
@@ -116,6 +123,12 @@ jq -es '
 ' "$host_log" >/dev/null || fail "Missing structured Host or HTTP log events"
 if grep -q 'private-.*-marker' "$host_log"; then
     fail "The Host logged raw request data"
+fi
+
+if [ "${SAKTI_SMOKE_PRODUCTION:-0}" = 1 ]; then
+    [ -s "$HOME/.sakti/host/host.sqlite3" ] || fail "Missing production Host database"
+    cmp "$host_log" "$HOME/.sakti/logs/host.ndjson" || fail "Missing production Host log events"
+    [ ! -e "$XDG_DATA_HOME" ] || fail "The production Host wrote to XDG data"
 fi
 
 if SAKTI_HOST_ADDR=invalid RUST_LOG=info "$host_binary" >"$host_stdout" 2>"$host_log"; then
