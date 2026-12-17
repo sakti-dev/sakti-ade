@@ -1,5 +1,6 @@
 import { cleanup, effect, signal, untracked } from "nsh";
-import { nonblank } from "~/domains/mission/wire";
+import { nonblank, sameSelection } from "~/domains/mission/wire";
+import type { AgentSelection } from "~/contracts/agent-selection";
 import { loadTranscript, WorkerChatError, writeChat, type WorkerWrite } from "./api";
 import { workerTurns } from "./turns";
 import type { WorkerSnapshot, WorkerTarget } from "./wire";
@@ -10,6 +11,9 @@ const rejections: Record<string, string> = {
   queue_full: "The Worker’s queue is full. Wait for a reply before sending.",
   invalid_request: "The Host rejected this request.",
   idempotency_conflict: "This request could not be confirmed. Reload the conversation.",
+  stale_state: "This Worker changed. Check its current status before trying again.",
+  unsupported_worker_model: "This Worker cannot use the selected model.",
+  worker_switch_blocked: "Wait for the queued messages to finish before handing off.",
 };
 
 export function useWorkerConversation(
@@ -44,7 +48,7 @@ export function useWorkerConversation(
   function settle(op: WorkerWrite) {
     uncertain.set(null);
     if (op.kind === "finish") finished.set(true);
-    else if (draft().trim() === op.text) draft.set("");
+    else if (op.kind === "message" && draft().trim() === op.text) draft.set("");
     notice.set("");
   }
 
@@ -63,7 +67,10 @@ export function useWorkerConversation(
       if (
         op?.kind === "message" &&
         next.messages.some(
-          (message) => message.request_id === op.requestId && message.text === op.text,
+          (message) =>
+            message.request_id === op.requestId &&
+            message.text === op.text &&
+            (!op.selection || sameSelection(message.selection ?? null, op.selection)),
         )
       )
         settle(op);
@@ -130,14 +137,38 @@ export function useWorkerConversation(
       (!!data()?.can_send || data()?.chat_state === "open" || !!uncertain()),
     canSend: () => available() && nonblank(draft().trim(), 8192) && !draft().includes("\0"),
     canFinish: () => available() && data()?.chat_state === "open",
+    canStop: () =>
+      current() && fresh() && !!data()?.user_control?.can_stop && !pending() && !uncertain(),
+    canResume: () =>
+      current() && fresh() && !!data()?.user_control?.can_resume && !pending() && !uncertain(),
     refresh,
-    send() {
+    send(selection?: AgentSelection) {
       if (available() && nonblank(draft().trim(), 8192) && !draft().includes("\0"))
-        return submit({ kind: "message", requestId: crypto.randomUUID(), text: draft().trim() });
+        return submit({
+          kind: "message",
+          requestId: crypto.randomUUID(),
+          text: draft().trim(),
+          selection,
+        });
     },
     finish() {
       if (available() && data()?.chat_state === "open")
         return submit({ kind: "finish", requestId: crypto.randomUUID() });
+    },
+    control(kind: "stop" | "resume" | "help") {
+      const capability = data()?.user_control;
+      if (
+        current() &&
+        fresh() &&
+        !uncertain() &&
+        (kind === "stop"
+          ? capability?.can_stop
+          : kind === "resume"
+            ? capability?.can_resume
+            : capability?.can_request_help)
+      ) {
+        return submit({ kind, requestId: crypto.randomUUID() });
+      }
     },
     retry() {
       const op = uncertain();

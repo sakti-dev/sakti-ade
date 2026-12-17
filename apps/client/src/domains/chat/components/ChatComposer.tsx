@@ -1,4 +1,4 @@
-import { colorScheme, effect, signal, Text, untracked, View, type JSX } from "nsh";
+import { cleanup, colorScheme, effect, signal, Text, untracked, View, type JSX } from "nsh";
 import { Input } from "nsh/base";
 import theme from "~/theme.json";
 import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
@@ -14,8 +14,6 @@ export function ChatComposer(props: {
   picker?: ReturnType<typeof useModelPicker>;
   defaultSelection?: AgentSelection | null;
   projectScope?: JSX.Element;
-  placeholder?: string;
-  showTools?: boolean;
   disabled?: boolean;
   onChange: (value: string) => void;
   onSend: () => void;
@@ -31,15 +29,26 @@ export function ChatComposer(props: {
       untracked(() => void picker.load());
     }
   });
-  // A dev window can still have the previous native bundle during hot reload.
-  void import("sakti-composer")
-    .then(({ ComposerAppearance }) =>
-      ComposerAppearance.integrateSurface(
-        theme.cssVars.light.foreground,
-        theme.cssVars.dark.foreground,
-      ),
-    )
-    .catch(() => {});
+  effect(() => {
+    const inputId = props.inputId;
+    let dispose: (() => void) | undefined;
+    let disposed = false;
+    cleanup(() => {
+      disposed = true;
+      dispose?.();
+    });
+    void import("sakti-composer")
+      .then(({ ComposerAppearance }) => {
+        if (disposed) return;
+        ComposerAppearance.integrateSurface(
+          inputId,
+          theme.cssVars.light.foreground,
+          theme.cssVars.dark.foreground,
+        );
+        dispose = () => ComposerAppearance.removeSurface(inputId);
+      })
+      .catch(() => {});
+  });
 
   return (
     <View
@@ -76,7 +85,7 @@ export function ChatComposer(props: {
             accessible={false}
             class="pointer-events-none absolute inset-x-[6px] top-0 text-sm leading-5 text-muted-foreground"
           >
-            {props.placeholder ?? "Ask anything. @ files, $ skills, / commands"}
+            Ask anything. @ files, $ skills, / commands
           </Text>
         </If>
       </View>
@@ -95,7 +104,6 @@ export function ChatComposer(props: {
           </If>
         }
         projectScope={props.projectScope}
-        showTools={props.showTools}
       />
     </View>
   );

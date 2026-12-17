@@ -1,6 +1,9 @@
 use super::{
     Error, MAX_SAFE, Result, canonical, valid_text,
-    wire::{ChatMessage, FinishChat, Page, SendMessage, WorkerChat, WorkerReply},
+    wire::{
+        ChatMessage, FinishChat, Handoff, HandoffReceipt, ModelChange, Page, SendMessage,
+        UserControl, WorkerChat, WorkerReply,
+    },
 };
 use crate::{
     builds::git,
@@ -212,7 +215,14 @@ impl Scope {
                     WHERE i.build_id=w.build_id AND i.slice_id=w.slice_id)
                AND NOT EXISTS (SELECT 1 FROM worker_chat_messages msg
                     WHERE msg.attempt_id=w.attempt_id AND (
-                      msg.status IN ('uncertain','undelivered','failed')
+                      (msg.status IN ('uncertain','undelivered','failed')
+                       AND NOT EXISTS (SELECT 1 FROM worker_stop_boundaries h WHERE h.operation_id=msg.operation_id)
+                       AND NOT (msg.status='undelivered' AND EXISTS (
+                         SELECT 1 FROM worker_operation_models models
+                         JOIN worker_runs stopped USING(operation_id)
+                         WHERE stopped.operation_id=msg.operation_id
+                           AND stopped.dispatch='not_dispatched' AND stopped.reaped=1
+                           AND models.selection!=models.previous)))
                       OR (msg.operation_id IS NOT NULL AND NOT EXISTS (
                         SELECT 1 FROM worker_runs bound WHERE bound.attempt_id=w.attempt_id
                         AND bound.operation_id=msg.operation_id))))
@@ -224,8 +234,11 @@ impl Scope {
                AND (
                  (w.state='prepared' AND k.safe=1
                    AND (r.generation IS NULL OR (r.reaped=1 AND (
-                     (r.dispatch='dispatched' AND r.error_code IS NULL)
-                     OR (r.dispatch='not_dispatched' AND (r.error_code IS NULL OR r.error_code='host_interrupted'))))))
+                     (r.dispatch='dispatched' AND (r.error_code IS NULL OR EXISTS(
+                       SELECT 1 FROM worker_stop_boundaries h WHERE h.operation_id=r.operation_id)))
+                     OR (r.dispatch='not_dispatched' AND (r.error_code IS NULL OR r.error_code='host_interrupted'
+                       OR EXISTS(SELECT 1 FROM worker_operation_models model
+                         WHERE model.operation_id=r.operation_id AND model.selection!=model.previous)))))))
                  OR (w.state='starting' AND k.safe=1 AND r.generation=w.version
                      AND r.dispatch='not_dispatched' AND r.reaped=0 AND r.error_code IS NULL)
                  OR (w.state='running' AND r.generation=w.version AND r.reaped=0
@@ -342,6 +355,7 @@ fn message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         text: row.get(3)?,
         status: row.get(4)?,
         reply_generation: row.get::<_, Option<u64>>(5)?.map(counter).transpose()?,
+        selection: selection_column(row, 7)?,
     };
     if !canonical(&value.request_id)
         || !valid_text(&value.text)
@@ -356,10 +370,36 @@ fn message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     Ok(value)
 }
 
+fn selection_column(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<AgentSelection>> {
+    row.get::<_, Option<String>>(index)?
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+fn effective_selection(db: &Connection, aid: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT coalesce((SELECT m.selection FROM worker_runs r
+          LEFT JOIN worker_operation_models m USING(operation_id)
+          WHERE r.attempt_id=k.attempt_id AND r.dispatch='dispatched'
+          ORDER BY r.generation DESC LIMIT 1),k.selection_json)
+         FROM worker_control k WHERE attempt_id=?",
+            [aid],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 fn existing(db: &Connection, aid: &str, rid: &str) -> Result<Option<ChatMessage>> {
     Ok(db.query_row(
-        "SELECT m.seq,m.attempt_id,m.request_id,m.text,m.status,r.generation,m.operation_id IS NOT NULL
+        "SELECT m.seq,m.attempt_id,m.request_id,m.text,m.status,r.generation,m.operation_id IS NOT NULL,s.selection
          FROM worker_chat_messages m LEFT JOIN worker_runs r USING(operation_id,attempt_id)
+         LEFT JOIN worker_message_models s USING(seq)
          WHERE m.attempt_id=? AND m.request_id=?",
         [aid, rid],
         message,
@@ -383,8 +423,22 @@ fn enqueue(
 ) -> Result<(bool, ChatMessage)> {
     let aid = req.attempt_id.as_str();
     let scope = Scope::lookup(db, mid, sid, Some(aid))?;
+    let requested = req
+        .selection
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| Error::Invalid)?;
     if let Some(row) = existing(db, aid, &req.request_id)? {
-        return if row.text == req.text {
+        let prior: Option<String> = db
+            .query_row(
+                "SELECT requested FROM worker_message_models WHERE seq=?",
+                [row.sequence],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        return if row.text == req.text && requested == prior {
             Ok((false, row))
         } else {
             Err(Error::Conflict)
@@ -392,6 +446,38 @@ fn enqueue(
     }
     let chat = state(db, aid)?;
     scope.gate(db, aid, chat.as_deref(), false)?;
+    let original: String = db.query_row(
+        "SELECT selection_json FROM worker_control WHERE attempt_id=?",
+        [aid],
+        |r| r.get(0),
+    )?;
+    let effective = effective_selection(db, aid)?.ok_or(Error::Stale)?;
+    if let Some(selection) = &req.selection {
+        let from: AgentSelection = serde_json::from_str(&effective).map_err(|_| Error::Store)?;
+        if !native_models(db, aid)?
+            || !switch_supported(selection)
+            || !crate::agents::runtime_enabled(db, &selection.configuration.agent_id)?
+        {
+            return Err(Error::UnsupportedModel);
+        }
+        if from.configuration.agent_id != selection.configuration.agent_id
+            && db.query_row(
+                "SELECT coalesce((SELECT mode FROM worker_modes WHERE build_id=?1),'full_access')!='full_access'
+                    OR EXISTS(SELECT 1 FROM worker_chat_messages WHERE attempt_id=?2 AND status='queued')",
+                params![scope.build, aid], |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::SwitchBlocked);
+        }
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_chat_messages m JOIN worker_message_models s USING(seq)
+         WHERE m.attempt_id=?1 AND m.status IN ('queued','dispatching')
+           AND json_extract(s.selection,'$.configuration.agent_id')!=json_extract(?2,'$.configuration.agent_id'))",
+        params![aid, effective], |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Error::SwitchBlocked);
+    }
     if chat.is_none() {
         db.execute(
             "INSERT INTO worker_chat_attempts(attempt_id,state) VALUES(?,'open')",
@@ -402,6 +488,16 @@ fn enqueue(
             "INSERT INTO worker_chat_messages(attempt_id,request_id,text,status) VALUES(?,?,?,'queued')",
             params![aid, req.request_id, req.text],
         )?;
+    if requested.is_some() || effective != original {
+        db.execute(
+            "INSERT INTO worker_message_models VALUES(?,?,?)",
+            params![
+                db.last_insert_rowid(),
+                requested,
+                requested.as_ref().unwrap_or(&effective)
+            ],
+        )?;
+    }
     let inserted = existing(db, aid, &req.request_id)?.ok_or(Error::Store)?;
     Ok((true, inserted))
 }
@@ -423,6 +519,7 @@ pub(crate) fn toolkit_message(
         attempt_id: attempt.into(),
         request_id: uuid::Uuid::new_v4().to_string(),
         text: text.into(),
+        selection: None,
     };
     match enqueue(tx, mission.into(), slice, req) {
         Ok((_, row)) => Ok(
@@ -546,6 +643,8 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
         attempt_id: page.attempt_id.or_else(|| scope.current.clone()),
         chat_state: None,
         can_send: false,
+        user_control: None,
+        selection: None,
         messages: Vec::new(),
         replies: Vec::new(),
         next_message_cursor: None,
@@ -567,14 +666,56 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
         return Err(Error::Invalid);
     }
     chat.chat_state = state(db, aid)?;
+    if scope.current.as_deref() == Some(aid) && user_controls_installed(db)? {
+        if native_models(db, aid)? {
+            chat.selection = effective_selection(db, aid)?
+                .map(|raw| serde_json::from_str(&raw).map_err(|_| Error::Store))
+                .transpose()?;
+        }
+        chat.user_control = db.query_row(
+            "SELECT w.state,k.safe,k.intent,k.permission_id IS NULL AND k.checkpoint IS NULL,
+               u.attempt_id IS NOT NULL,
+               s.phase='build' AND s.resume_required=0,
+               NOT EXISTS(SELECT 1 FROM worker_runs r WHERE r.attempt_id=w.attempt_id AND r.reaped=0),
+               EXISTS(SELECT 1 FROM worker_leader_notices n WHERE n.attempt_id=w.attempt_id AND n.kind='worker_help_requested')
+             FROM lifecycle_worker_attempts w JOIN worker_control k USING(attempt_id)
+             JOIN lifecycle_state s USING(build_id)
+             LEFT JOIN worker_user_pauses u USING(attempt_id) WHERE w.attempt_id=?",
+            [aid],
+            |r| {
+                let state: String = r.get(0)?;
+                let idle = r.get::<_, Option<String>>(2)?.is_none();
+                let paused: bool = r.get(4)?;
+                let build: bool = r.get(5)?;
+                Ok(UserControl {
+                    can_stop: build && idle && !paused
+                        && matches!(state.as_str(), "prepared" | "starting" | "running"),
+                    can_resume: build && idle && paused && r.get::<_, bool>(1)?
+                        && r.get::<_, bool>(3)? && r.get::<_, bool>(6)?
+                        && matches!(state.as_str(), "paused" | "interrupted"),
+                    can_request_help: build && !r.get::<_, bool>(7)? && matches!(state.as_str(),
+                        "paused" | "interrupted" | "failed" | "needs_attention"),
+                    help_requested: r.get(7)?,
+                    state: if paused {
+                        match state.as_str() {
+                            "pausing" => "stopping",
+                            "needs_attention" | "interrupted" if !r.get::<_, bool>(6)? => "stop_unconfirmed",
+                            _ => "stopped",
+                        }.into()
+                    } else { "available".into() },
+                })
+            },
+        ).optional()?;
+    }
     chat.can_send = match scope.gate(db, aid, chat.chat_state.as_deref(), false) {
         Ok(()) => true,
         Err(Error::Stale | Error::Full | Error::Closed) => false,
         Err(err) => return Err(err),
     };
     let mut messages = db.prepare(
-        "SELECT m.seq,m.attempt_id,m.request_id,m.text,m.status,r.generation,m.operation_id IS NOT NULL
+        "SELECT m.seq,m.attempt_id,m.request_id,m.text,m.status,r.generation,m.operation_id IS NOT NULL,s.selection
          FROM worker_chat_messages m LEFT JOIN worker_runs r USING(operation_id,attempt_id)
+         LEFT JOIN worker_message_models s USING(seq)
          WHERE m.attempt_id=? AND m.seq>? ORDER BY m.seq LIMIT ?",
     )?;
     chat.messages = messages
@@ -601,9 +742,12 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
         "SELECT r.generation,m.seq,r.output,
                 r.reaped=0 AND r.error_code IS NULL AND w.version=r.generation
                 AND w.state IN ('starting','running','pausing') AND w.error_code IS NULL,
-                r.error_code,r.reaped,r.dispatch,{origin}
+                r.error_code,r.reaped,r.dispatch,{origin},
+                CASE WHEN r.dispatch='dispatched' THEN model.previous END,
+                CASE WHEN r.dispatch='dispatched' THEN model.selection END
          FROM worker_runs r JOIN lifecycle_worker_attempts w USING(attempt_id)
          LEFT JOIN worker_chat_messages m ON m.attempt_id=r.attempt_id AND m.operation_id=r.operation_id
+         LEFT JOIN worker_operation_models model USING(operation_id)
          WHERE r.attempt_id=? AND r.generation>? ORDER BY r.generation LIMIT ?"
     ))?;
     chat.replies = replies
@@ -630,6 +774,10 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
                 running,
                 error_code,
                 activity: None,
+                model_change: selection_column(row, 8)?
+                    .zip(selection_column(row, 9)?)
+                    .filter(|(from, to)| from.configuration != to.configuration)
+                    .map(|(from, to)| ModelChange { from, to }),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -647,6 +795,45 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
     Ok(chat)
 }
 
+fn user_controls_installed(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_user_pauses')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+fn native_models(db: &Connection, aid: &str) -> rusqlite::Result<bool> {
+    let installed = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+         AND name='worker_native_dispatches')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !installed {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_native_dispatches d JOIN worker_runs r USING(operation_id)
+         WHERE d.attempt_id=? AND r.dispatch='dispatched')",
+        [aid], |row| row.get(0),
+    )
+}
+
+fn switch_supported(to: &AgentSelection) -> bool {
+    let target = &to.configuration;
+    to.profile_id.is_none()
+        && crate::lifecycle_contract::valid_worker(target)
+        && target.model.is_some()
+        && target.options.len() == 1
+        && match target.agent_id.as_str() {
+            "codex" => target.options.contains_key("reasoning_effort"),
+            "pi" => target.options.contains_key("thought_level"),
+            "mistral-vibe" => target.options.contains_key("thinking"),
+            _ => false,
+        }
+}
+
 pub(super) async fn read(
     root: PathBuf,
     mid: String,
@@ -656,6 +843,61 @@ pub(super) async fn read(
     transaction(root, false, move |db| {
         let scope = Scope::lookup(db, mid, &sid, page.attempt_id.as_deref())?;
         transcript(db, scope, page)
+    })
+    .await
+}
+
+pub(super) async fn read_handoff(
+    root: PathBuf,
+    mid: String,
+    sid: String,
+    attempt: String,
+) -> Result<HandoffReceipt> {
+    transaction(root, false, move |db| {
+        let scope = Scope::lookup(db, mid, &sid, Some(&attempt))?;
+        let assignment = crate::worker_execution::handoff::read(db, &attempt)?;
+        let handoff = if let Some(assignment) = assignment {
+            let spec = assignment.specification;
+            let slice = assignment.slice;
+            if spec.mission_id != scope.mission
+                || slice.id != sid
+                || slice.project_id != scope.slice.project_id
+            {
+                return Err(Error::Store);
+            }
+            let references = crate::builds::reference_delivery::approved(
+                db,
+                &scope.build,
+                &spec,
+                Some(&slice.project_id),
+            )?;
+            let project_scope = spec
+                .content
+                .projects
+                .into_iter()
+                .find(|project| project.project_id == slice.project_id)
+                .map(|project| project.markdown);
+            Some(Handoff {
+                title: slice.title,
+                objective: slice.objective,
+                project_id: slice.project_id,
+                depends_on: slice.depends_on,
+                requirements: assignment.requirements,
+                specification_revision: spec.revision,
+                specification: spec.content.markdown,
+                project_scope,
+                references,
+            })
+        } else {
+            None
+        };
+        Ok(HandoffReceipt {
+            mission_id: scope.mission,
+            build_id: scope.build,
+            slice_id: sid,
+            attempt_id: attempt,
+            handoff,
+        })
     })
     .await
 }

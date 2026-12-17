@@ -1,4 +1,4 @@
-import { effect, Overlay, Scroll, signal, Text, View, type ViewRef } from "nsh";
+import { effect, Overlay, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { inboxInset, workspaceSidebarWidth } from "~/domains/workspace/workspace-layout";
 import { inboxColumns, type InboxColumn, type InboxMission } from "./inbox-model";
 import { useMissionInbox } from "./useMissionInbox";
@@ -22,7 +22,7 @@ export function MissionInbox(props: {
   const inbox = useMissionInbox(props.sampleMissions);
   const preview = useMissionPreview();
   effect(() => {
-    if (props.visible === false) preview.close();
+    if (props.visible === false) untracked(preview.close);
   });
   const collapsed = signal<ReadonlySet<InboxColumn>>(new Set(["done", "archived"]));
   const filtering = () => !!inbox.query().trim();

@@ -28,6 +28,140 @@ use sakti_mission_diff::{DiffError, read_diff};
 use serde_json::json;
 
 #[tokio::test]
+async fn mission_git_collects_current_workers_and_omits_integrated_attempts() {
+    let f = Fixture::new();
+    let db = f.db();
+    for schema in [
+        include_str!("../sql/migrations/008-work-slices.sql"),
+        include_str!("../sql/migrations/010a-lifecycle.sql"),
+        include_str!("../sql/migrations/startup-toolkit-lifecycle.sql"),
+    ] {
+        db.execute_batch(schema).unwrap();
+    }
+    db.execute(
+        "UPDATE mission_members SET project_json=? WHERE mission_id=?",
+        params![json!({"name":"API"}).to_string(), MISSION],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO slice_generations VALUES(?,'generation','ready',NULL,?)",
+        params![
+            BUILD,
+            json!({"slices":[
+                {"id":"one","title":"API implementation"},
+                {"id":"two","title":"Release smoke tests"}
+            ]})
+            .to_string()
+        ],
+    )
+    .unwrap();
+
+    fs::write(f.tree.join("integrated.txt"), "Mission result\n").unwrap();
+    git(&f.tree, &["add", "integrated.txt"]);
+    git(&f.tree, &["commit", "-qm", "integrate"]);
+    let mission_tip = git(&f.tree, &["rev-parse", "HEAD"]);
+    let prep_path = f.data.join("missions").join(MISSION).join("workers");
+    fs::create_dir_all(&prep_path).unwrap();
+    let one = "eed01234-0000-4000-8000-000000000001";
+    let two = "eed01234-0000-4000-8000-000000000002";
+    for (slice, id, text) in [("one", one, "API edit\n"), ("two", two, "Test edit\n")] {
+        let branch = format!("worker-{slice}");
+        let path = prep_path.join(id);
+        let path = path.to_str().unwrap();
+        git(
+            &f.project,
+            &["worktree", "add", "-qb", &branch, path, &f.base],
+        );
+        fs::write(PathBuf::from(path).join("tracked"), text).unwrap();
+        if slice == "one" {
+            git(PathBuf::from(path).as_path(), &["add", "tracked"]);
+        }
+        let metadata = fs::metadata(path).unwrap();
+        db.execute(
+            "INSERT INTO lifecycle_worker_attempts VALUES(?,?,?,?,?,?,?,?,'running',1,'full_access',NULL)",
+            params![id, BUILD, slice, PROJECT, f.base, branch, path,
+                format!("{}:{}", std::os::unix::fs::MetadataExt::dev(&metadata), std::os::unix::fs::MetadataExt::ino(&metadata))],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO lifecycle_current_workers VALUES(?,?,?,?)",
+            params![BUILD, slice, PROJECT, id],
+        )
+        .unwrap();
+    }
+
+    let http = f.serve().await;
+    let read = || http.mission_route(MISSION, "git", 200);
+    let snapshot = read().await;
+    let project = &snapshot["projects"][0];
+    assert_eq!(project["name"], "API");
+    assert_eq!(
+        project["changes"]["integrated"]["entries"][0]["path"],
+        "integrated.txt"
+    );
+    assert_eq!(project["workers"][0]["title"], "API implementation");
+    assert_eq!(
+        project["workers"][0]["changes"]["staged"]["entries"][0]["path"],
+        "tracked"
+    );
+    assert_eq!(
+        project["workers"][1]["changes"]["unstaged"]["entries"][0]["path"],
+        "tracked"
+    );
+    assert!(!snapshot.to_string().contains(f.data.to_str().unwrap()));
+    http.mission_route(OTHER, "git", 404).await;
+
+    db.execute(
+        "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
+        params![one, mission_tip],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO lifecycle_integrations VALUES(?,?,?,?,?,?)",
+        params![BUILD, "one", PROJECT, one, f.base, mission_tip],
+    )
+    .unwrap();
+    let updated = read().await;
+    let workers = updated["projects"][0]["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0]["attempt_id"], two);
+    assert!(f.wakes().await.is_empty());
+}
+
+#[tokio::test]
+async fn files_use_only_the_ready_mission_worktree_even_when_build_failed() {
+    let f = Fixture::new();
+    fs::write(f.tree.join("tracked"), "Mission source").unwrap();
+    fs::write(f.tree.join("status.txt"), "v2").unwrap();
+    fs::write(f.tree.join("private.ignored"), "ignored").unwrap();
+    symlink(&f.project, f.tree.join("outside")).unwrap();
+    f.db()
+        .execute_batch("UPDATE build_authorizations SET state='failed',error='project_unavailable'")
+        .unwrap();
+    let http = f.serve().await;
+    let list = http.route(MISSION, PROJECT, "files", 200).await;
+    let paths = list["paths"].as_array().unwrap();
+    assert!(paths.contains(&json!("status.txt")));
+    assert!(!paths.contains(&json!("private.ignored")));
+    assert!(!paths.contains(&json!("outside")));
+    assert_eq!(
+        http.route(MISSION, PROJECT, "files?path=tracked", 200)
+            .await,
+        json!({"source":"Mission source"})
+    );
+    http.route(MISSION, PROJECT, "files?path=outside%2Ftracked", 422)
+        .await;
+    http.route(MISSION, PROJECT, "files?path=%2E%2E%2Ftracked", 400)
+        .await;
+    http.route(MISSION, PROJECT, "files?path=.git", 400).await;
+    http.route(MISSION, OTHER, "files", 404).await;
+    f.db()
+        .execute_batch("UPDATE build_members SET state='creating'")
+        .unwrap();
+    http.route(MISSION, PROJECT, "files", 409).await;
+    assert!(f.wakes().await.is_empty());
+}
+
+#[tokio::test]
 async fn pinned_layers_lossless_names_and_read_only_git_state() {
     let f = Fixture::new();
     let http = f.serve().await;

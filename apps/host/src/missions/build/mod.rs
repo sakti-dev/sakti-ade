@@ -18,6 +18,11 @@ pub(crate) mod prepare;
     test,
     allow(dead_code, reason = "Standalone tests mount subsets of the Host")
 )]
+pub(crate) mod recovery;
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Standalone tests mount subsets of the Host")
+)]
 #[path = "../reference_delivery.rs"]
 pub(crate) mod reference_delivery;
 mod store;
@@ -123,6 +128,9 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Builds, String> {
 }
 
 impl Builds {
+    pub(crate) fn preparation_wake(&self) -> Arc<Notify> {
+        self.wake.clone()
+    }
     /// Read one SQLite snapshot without invoking Git or waiting for the worker.
     pub(crate) async fn current(
         &self,

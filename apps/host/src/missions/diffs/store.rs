@@ -40,6 +40,14 @@ pub(super) struct Observation {
 }
 
 pub(super) fn observe(db: &Connection, key: &Key) -> Result<Observation> {
+    observe_member(db, key, true)
+}
+
+pub(super) fn observe_member(
+    db: &Connection,
+    key: &Key,
+    require_ready_build: bool,
+) -> Result<Observation> {
     // LEFT JOINs distinguish absence from an unready member, in one snapshot.
     // Membership is the approved Build's, not today's global Project registry.
     let mut query = db.prepare(
@@ -65,7 +73,7 @@ pub(super) fn observe(db: &Connection, key: &Key) -> Result<Observation> {
     if row.get::<_, Option<String>>("project_id")?.is_none() {
         return Err(Error::ProjectNotInMission);
     }
-    if row.get::<_, String>("build_state")? != "ready"
+    if (require_ready_build && row.get::<_, String>("build_state")? != "ready")
         || row.get::<_, String>("member_state")? != "ready"
     {
         return Err(Error::WorktreeNotReady);

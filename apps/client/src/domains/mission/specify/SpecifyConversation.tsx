@@ -1,4 +1,5 @@
 import { View, type JSX } from "nsh";
+import type { ExploreRun } from "~/contracts/chat";
 import type { MissionTurn } from "~/contracts/specify";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
@@ -29,63 +30,77 @@ export function SpecifyConversation(props: {
   retryLabel?: string;
   retryBusy?: boolean;
   checkpoint?: JSX.Element;
+  proposalDocuments?: JSX.Element;
   composer?: JSX.Element;
   showComposer: boolean;
+  onOpenExplore?: (run: () => ExploreRun) => void;
 }) {
-  return (
-    <ExploreRunTabs
-      parentLabel="Mission"
-      assignedBy="Leader"
-      activities={props.turns.map((turn) => turn.activity)}
-      renderParent={(openRun) => (
-        <ChatWindow
-          turns={props.turns}
-          keyOf={(turn) => turn.turn_id}
-          transcriptId="mission-transcript"
-          composerId="mission-composer-dock"
-          label="Mission conversation"
-          showComposer={props.showComposer}
-          checkpoint={props.checkpoint}
-          composer={props.composer}
-          renderTurn={(turn) => (
-            <ChatTurn
-              onOpenExplore={openRun}
-              turn={{
-                id: turn().turn_id,
-                author: "Leader",
-                userText: turn().origin === "approval" ? null : turn().user_text,
-                reply: turn().assistant_text,
-                activity: turn().activity,
-                status: turn().status,
-                error: turn().error_code
-                  ? (recovery[turn().error_code ?? ""] ?? "Leader could not finish this turn.")
-                  : undefined,
-              }}
-              opening={
-                <If when={turn().origin === "approval"}>
-                  <TransitionCard
-                    title="Proposal approved"
-                    marker="✓"
-                    description={turn().user_text}
-                  />
-                </If>
-              }
-              afterReply={
-                <If when={turn().origin === "approval" && props.retry}>
-                  <View class="items-start">
-                    <ActionButton
-                      variant="secondary"
-                      label={props.retryLabel ?? "Retry Leader turn"}
-                      disabled={props.retryBusy}
-                      onPress={() => props.retry?.()}
-                    />
-                  </View>
-                </If>
-              }
-            />
-          )}
+  const renderChat = (openRun: (run: ExploreRun) => void) => (
+    <ChatWindow
+      turns={props.turns}
+      keyOf={(turn) => turn.turn_id}
+      transcriptId="mission-transcript"
+      composerId="mission-composer-dock"
+      label="Mission conversation"
+      showComposer={props.showComposer}
+      checkpoint={props.checkpoint}
+      composer={props.composer}
+      renderTurn={(turn) => (
+        <ChatTurn
+          onOpenExplore={openRun}
+          turn={{
+            id: turn().turn_id,
+            author: "Leader",
+            userText: turn().origin === "approval" ? null : turn().user_text,
+            reply: turn().assistant_text,
+            activity: turn().activity,
+            status: turn().status,
+            error: turn().error_code
+              ? (recovery[turn().error_code ?? ""] ?? "Leader could not finish this turn.")
+              : undefined,
+          }}
+          opening={
+            <If when={turn().origin === "approval"}>
+              <TransitionCard title="Proposal approved" marker="✓" description={turn().user_text}>
+                {props.proposalDocuments}
+              </TransitionCard>
+            </If>
+          }
+          afterReply={
+            <If when={turn().origin === "approval" && props.retry}>
+              <View class="items-start">
+                <ActionButton
+                  variant="secondary"
+                  label={props.retryLabel ?? "Retry Leader turn"}
+                  disabled={props.retryBusy}
+                  onPress={() => props.retry?.()}
+                />
+              </View>
+            </If>
+          }
         />
       )}
+    />
+  );
+
+  if (props.onOpenExplore) {
+    return renderChat((opened) => {
+      props.onOpenExplore?.(() => {
+        for (const turn of props.turns) {
+          for (const call of turn.activity?.calls ?? []) {
+            if (call.explore_run?.id === opened.id) return call.explore_run;
+          }
+        }
+        return opened;
+      });
+    });
+  }
+  return (
+    <ExploreRunTabs
+      parentLabel="Chat"
+      assignedBy="Leader"
+      activities={props.turns.map((turn) => turn.activity)}
+      renderParent={renderChat}
     />
   );
 }

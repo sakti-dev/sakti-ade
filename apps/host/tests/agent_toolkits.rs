@@ -11,6 +11,148 @@ use support::{Case, MISSION, fixture, id, turn};
 
 const PLAN: &str = "/v1/plan/turns";
 
+#[tokio::test]
+async fn mission_scripts_run_restart_stop_and_keep_output() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    let case = Case::new();
+    case.repositories();
+    case.schema4();
+    // A deterministic package-manager peer verifies argv and executes a real
+    // child without depending on npm, node_modules, or external services.
+    let npm = case.0.join("npm");
+    let python = fs::read_link(case.0.join("python3")).unwrap();
+    fs::write(&npm, format!(
+        "#!{}\nimport os, sys, time\nassert sys.argv[1:] == ['run', 'app:dev']\nprint(os.getcwd(), flush=True)\nwhile True: time.sleep(1)\n",
+        python.display()
+    )).unwrap();
+    fs::set_permissions(npm, fs::Permissions::from_mode(0o700)).unwrap();
+    let host = Host::start(&case).await;
+    let spec = format!("{MISSION}/specification");
+    let revision = save(&host, &spec, 0).await;
+    host.post(
+        &format!("{spec}/approval"),
+        &json!({"request_id":id(),"revision":revision["revision"]}),
+        200,
+    )
+    .await;
+    let preview = host.get(&format!("{MISSION}/build-preview")).await;
+    let build = format!("{MISSION}/build");
+    host.post(&build, &json!({
+        "request_id":id(),"specification_revision":revision["revision"],"projects":preview["projects"]
+    }), 202).await;
+    let ready = host.poll(&build, |value| value["status"] == "ready").await;
+    let member = &ready["projects"][0];
+    let tree = member["path"].as_str().unwrap();
+    fs::write(
+        Path::new(tree).join("package.json"),
+        json!({
+            "packageManager":"npm@10",
+            "scripts":{"app:dev":"example", "app:logs":"example"},
+            "sakti":{"scriptGroups":{"App + Logs":["app:dev","app:logs"]}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let status = format!("{MISSION}/scripts");
+    let inventory = host.get(&status).await;
+    let project = inventory["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|project| project["id"] == member["project_id"])
+        .unwrap();
+    assert_eq!(project["scripts"][0]["state"], "idle");
+    assert_eq!(project["splits"][0]["name"], "App + Logs");
+    assert_eq!(inventory["runs"], json!([]));
+    let script_id = &project["scripts"][0]["id"];
+    let control = |action| json!({"action":action,"script_id":script_id});
+    let first = host.post(&status, &control("run"), 200).await;
+    let repeat = host.post(&status, &control("run"), 200).await;
+    assert_eq!(first["run"]["run_id"], repeat["run"]["run_id"]);
+    host.poll(&status, |value| {
+        value["runs"][0]["output"]
+            .as_str()
+            .is_some_and(|output| output.contains(tree))
+    })
+    .await;
+    let restarted = host.post(&status, &control("restart"), 200).await;
+    assert_ne!(first["run"]["run_id"], restarted["run"]["run_id"]);
+    host.poll(&status, |value| {
+        value["runs"][0]["output"]
+            .as_str()
+            .is_some_and(|output| output.contains(tree))
+    })
+    .await;
+    let stopped = host.post(&status, &control("stop"), 200).await;
+    assert_eq!(stopped["run"]["state"], "stopped");
+    let saved = host.get(&status).await;
+    assert_eq!(saved["runs"][0]["run_id"], restarted["run"]["run_id"]);
+    assert!(saved["runs"][0]["output"].as_str().unwrap().contains(tree));
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn leader_retries_only_the_explicitly_requested_failed_build() {
+    let case = Case::new();
+    case.repositories();
+    let mission = case.schema4();
+    let host = Host::start(&case).await;
+    let spec = format!("{MISSION}/specification");
+    let revision = save(&host, &spec, 0).await;
+    host.post(
+        &format!("{spec}/approval"),
+        &json!({"request_id":id(),"revision":revision["revision"]}),
+        200,
+    )
+    .await;
+    let preview = host.get(&format!("{MISSION}/build-preview")).await;
+    let branch = format!(
+        "sakti/m/{}/{}",
+        mission["mission_id"].as_str().unwrap(),
+        preview["projects"][0]["project_id"].as_str().unwrap()
+    );
+    let api = case.0.join("API");
+    support::git(&api, &["branch", &branch]);
+    let path = format!("{MISSION}/build");
+    let authorized = host.post(&path, &json!({
+        "request_id":id(),"specification_revision":revision["revision"],"projects":preview["projects"]
+    }), 202).await;
+    host.poll(&path, |value| value["status"] == "failed").await;
+    support::git(&api, &["branch", "-d", &branch]);
+    let turns = format!("{MISSION}/turns");
+    let mut request = turn("recover-build");
+    request["recovery_build_id"] = json!(id());
+    assert_eq!(
+        host.post(&turns, &request, 409).await["code"],
+        "build_recovery_stale"
+    );
+    request["recovery_build_id"] = authorized["build_id"].clone();
+    let accepted = host.post(&turns, &request, 202).await;
+    let reply = reference_turn(&host, &accepted, "completed").await;
+    assert_eq!(
+        reply["assistant_text"],
+        "The Host queued the preparation retry."
+    );
+    let ready = host.poll(&path, |value| value["status"] == "ready").await;
+    assert_eq!(ready["build_id"], authorized["build_id"]);
+    for (ready, original) in ready["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(preview["projects"].as_array().unwrap())
+    {
+        assert_eq!(ready["base_commit"], original["base_commit"]);
+    }
+    assert_eq!(count(&case, "build_operations"), 2);
+    assert_eq!(
+        host.post(&turns, &request, 200).await["turn_id"],
+        accepted["turn_id"]
+    );
+    host.stop().await;
+}
+
 fn count(case: &Case, table: &str) -> i64 {
     Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .unwrap()

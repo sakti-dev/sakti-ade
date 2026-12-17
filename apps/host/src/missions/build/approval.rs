@@ -236,14 +236,7 @@ impl Builds {
                 if !matches!(b.status, B::Failed | B::Interrupted) {
                     return Err(Error::Code("build_in_progress"));
                 }
-                tx.execute(
-                    "UPDATE build_authorizations SET state='preparing',error=NULL WHERE build_id=?",
-                    [&b.build_id],
-                )?;
-                tx.execute(
-                    "INSERT INTO build_operations VALUES(?,?,'retry',?)",
-                    params![op.request_id, b.build_id, payload],
-                )?;
+                store::stage_retry(&tx, &op, &payload)?;
                 let b = store::current(&tx, &mid)?.ok_or(DB)?;
                 tx.commit()?;
                 Ok((true, b))

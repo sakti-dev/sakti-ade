@@ -106,7 +106,10 @@ async fn control(
     let (Ok(Path((mid, id, op))), Some(req)) = (path, parse::<RequestId>(headers, body)) else {
         return error(INVALID);
     };
-    if !matches!(op.as_str(), "pause" | "cancel" | "retry") {
+    if !matches!(
+        op.as_str(),
+        "pause" | "stop" | "resume" | "help" | "cancel" | "retry"
+    ) {
         return error(INVALID);
     }
     let Some(id) = slices::uuid(&id) else {
@@ -269,48 +272,88 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
                 return Ok(Err(absent(c, build, &id)?));
             };
             let live = matches!(state.as_str(), "starting" | "running" | "pausing");
-            match (op.as_str(), state.as_str()) {
-                ("retry", "cancelled" | "failed" | "needs_attention") if intent.is_none() => {
-                    if c.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM lifecycle_current_workers x
-                        JOIN lifecycle_integrations i USING(build_id,slice_id) WHERE x.attempt_id=?)
-                        OR EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=? AND reaped=0)",
-                        [&id, &id],
-                        |r| r.get::<_, bool>(0),
-                    )? {
-                        return Ok(Err(STALE));
-                    }
-                    c.execute(
-                        "UPDATE worker_control SET intent='retry' WHERE attempt_id=?",
-                        [id],
-                    )?;
+            if op == "help" {
+                if matches!(state.as_str(), "completed" | "cancelled") {
+                    return Ok(Err(STALE));
                 }
-                ("pause" | "cancel", _)
-                    if live
-                        && intent.as_deref() != Some("cancel")
-                        && (intent.is_none() || op == "cancel") =>
+                c.execute(
+                    "INSERT INTO worker_leader_notices(event_id,attempt_id,kind)
+                     VALUES(?,?,'worker_help_requested') ON CONFLICT(attempt_id,kind) DO NOTHING",
+                    params![uuid::Uuid::new_v4().to_string(), id],
+                )?;
+            } else if op == "stop" {
+                if !matches!(state.as_str(), "prepared" | "starting" | "running")
+                    || intent.is_some()
                 {
+                    return Ok(Err(STALE));
+                }
+                c.execute("INSERT INTO worker_user_pauses VALUES(?)", [&id])?;
+                if live {
                     c.execute(
-                        "UPDATE worker_control SET intent=? WHERE attempt_id=?",
-                        params![op, id],
+                        "UPDATE worker_control SET intent='pause' WHERE attempt_id=?",
+                        [&id],
                     )?;
                     c.execute(
                         "UPDATE lifecycle_worker_attempts SET state='pausing' WHERE attempt_id=?",
-                        [id],
-                    )?;
-                }
-                ("pause", "prepared")
-                | ("cancel", "prepared" | "paused" | "interrupted" | "waiting_permission") => {
-                    let cancel = op == "cancel";
-                    c.execute(
-                        "UPDATE worker_control SET intent=NULL WHERE attempt_id=?",
                         [&id],
                     )?;
-                    c.execute("UPDATE lifecycle_worker_attempts SET state=?,version=version+1,error_code=?
+                } else {
+                    c.execute(
+                        "UPDATE lifecycle_worker_attempts SET state='paused',version=version+1 WHERE attempt_id=?",
+                        [&id],
+                    )?;
+                }
+            } else if op == "resume" {
+                if !matches!(state.as_str(), "paused" | "interrupted") || intent.is_some() {
+                    return Ok(Err(STALE));
+                }
+                if !store::resume_user_pause(c, build, &id)? {
+                    return Ok(Err(STALE));
+                }
+            } else {
+                match (op.as_str(), state.as_str()) {
+                    ("retry", "cancelled" | "failed" | "needs_attention") if intent.is_none() => {
+                        if c.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM lifecycle_current_workers x
+                        JOIN lifecycle_integrations i USING(build_id,slice_id) WHERE x.attempt_id=?)
+                        OR EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=? AND reaped=0)",
+                            [&id, &id],
+                            |r| r.get::<_, bool>(0),
+                        )? {
+                            return Ok(Err(STALE));
+                        }
+                        c.execute(
+                            "UPDATE worker_control SET intent='retry' WHERE attempt_id=?",
+                            [id],
+                        )?;
+                    }
+                    ("pause" | "cancel", _)
+                        if live
+                            && intent.as_deref() != Some("cancel")
+                            && (intent.is_none() || op == "cancel") =>
+                    {
+                        c.execute(
+                            "UPDATE worker_control SET intent=? WHERE attempt_id=?",
+                            params![op, id],
+                        )?;
+                        c.execute(
+                        "UPDATE lifecycle_worker_attempts SET state='pausing' WHERE attempt_id=?",
+                        [id],
+                    )?;
+                    }
+                    ("pause", "prepared")
+                    | ("cancel", "prepared" | "paused" | "interrupted" | "waiting_permission") => {
+                        let cancel = op == "cancel";
+                        c.execute(
+                            "UPDATE worker_control SET intent=NULL WHERE attempt_id=?",
+                            [&id],
+                        )?;
+                        c.execute("UPDATE lifecycle_worker_attempts SET state=?,version=version+1,error_code=?
                                WHERE attempt_id=?",params![if cancel {"cancelled"} else {"paused"},
                                                           cancel.then_some("user_cancelled"),id])?;
+                    }
+                    _ => return Ok(Err(STALE)),
                 }
-                _ => return Ok(Err(STALE)),
             }
         }
     }

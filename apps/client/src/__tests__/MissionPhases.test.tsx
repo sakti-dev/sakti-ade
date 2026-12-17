@@ -11,6 +11,7 @@ import { phaseLabel } from "~/domains/mission/useMissionLifecycle";
 
 const origin = "http://127.0.0.1:47735";
 const url = origin + "/v1/missions/" + mission.mission_id;
+const references = url + "/specification/revisions/1/references";
 const noBuild = { status: 404, body: { code: "build_not_found" } };
 const network = {
   [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
@@ -32,9 +33,83 @@ const network = {
   },
   [url]: { body: mission },
   [url + "/conversation"]: { body: conversation },
+  [references]: { body: { references: [] } },
 };
 const desktop = { width: 1120, height: 1200, platform: "linux" as const, clock: {} };
 const saved = { "sakti.workspace.conversation": mission.mission_id };
+
+const specificationFiles = {
+  body: {
+    references: [
+      {
+        id: "plan",
+        source: {
+          kind: "project",
+          project_id: mission.projects[0].project_id,
+          path: "docs/plan.md",
+        },
+        purpose: "implementation_plan",
+        audience_project_ids: [],
+        version: { kind: "snapshot", sha256: "1".repeat(64) },
+        text: "Plan captured with the specification.",
+      },
+      {
+        id: "criteria",
+        source: { kind: "mission", name: "criteria.txt" },
+        purpose: "acceptance_criteria",
+        audience_project_ids: [],
+        version: { kind: "snapshot", sha256: "2".repeat(64) },
+        text: "Acceptance criteria captured separately.",
+      },
+    ],
+  },
+};
+
+test("Mission pins Chat in a single strip while documents are open", async () => {
+  const app = await open("../App.tsx", {
+    ...desktop,
+    storage: saved,
+    network: {
+      ...network,
+      [url + "/lifecycle"]: noBuild,
+      [url + "/specification"]: { body: approvedSpec },
+      [url + "/build"]: noBuild,
+      [references]: specificationFiles,
+    },
+  });
+  const chat = "role:tab[Chat]";
+  const specification = "role:tab[Specification]";
+  await app.waitFor("id:mission-transcript");
+  expect(app.shows(chat)).toBe(false);
+  expect(app.shows(specification)).toBe(false);
+  expect(app.shows("id:mission-header >> text:Open specification")).toBe(false);
+  const plan = mission.projects[0].name + " / docs/plan.md";
+  await app.press("text:" + plan + " >> nth=0");
+  await app.waitFor("Plan captured with the specification.");
+  await app.press(chat);
+  await app.press("text:criteria.txt >> nth=0");
+  await app.waitFor("Acceptance criteria captured separately.");
+  expect(app.shows("role:tab[" + plan + " · revision 1]")).toBe(true);
+  await app.press("label:Close " + plan + " · revision 1");
+  await app.press("label:Close criteria.txt · revision 1");
+
+  await app.press("Open specification");
+  await app.waitFor("Mission specification");
+  expect(app.shows(chat)).toBe(true);
+  expect(app.shows("label:Close Chat")).toBe(false);
+
+  await app.press("label:Files");
+  await app.waitFor("This project’s worktree has not been prepared.");
+  expect(app.shows("Sample files")).toBe(false);
+  expect(app.shows(specification)).toBe(true);
+  expect(app.count(chat)).toBe(1);
+
+  await app.press(chat);
+  await app.waitFor("id:mission-transcript");
+  await app.press("label:Close Specification");
+  await app.waitFor("id:mission-transcript");
+  expect(app.shows(chat)).toBe(false);
+});
 
 test("Captain and Specify render their own saved tool activity", async () => {
   const toolActivity = (name: string, duration: number) => ({
@@ -115,6 +190,7 @@ test("Inbox opens Specify and requires separate approvals for specification and 
       },
       [url + "/build"]: () => (built ? { body: ready } : noBuild),
       [url + "/build-preview"]: { body: preview },
+      [references]: specificationFiles,
       ["POST " + url + "/build"]: (req) => {
         const request = JSON.parse(req.body!);
         expect(request.specification_revision).toBe(1);
@@ -127,11 +203,21 @@ test("Inbox opens Specify and requires separate approvals for specification and 
 
   await app.press("label:" + mission.brief.title);
   await app.waitFor("Mission · Specify");
-  await app.press("Specification");
+  const plan = mission.projects[0].name + " / docs/plan.md";
+  await app.waitFor("id:specification-checkpoint-files >> text:" + plan);
+  expect(app.shows("id:specification-checkpoint-files >> text:criteria.txt")).toBe(true);
+  await app.press("Open specification");
   await app.waitFor("Approve specification revision 1");
   expect(app.shows("Review Build")).toBe(false);
   await app.press("Approve specification revision 1");
   await app.press("Review Build");
+  await app.waitFor("id:build-review-specification-files >> text:" + plan);
+  await app.press("id:build-review-specification-files >> text:" + plan);
+  await app.waitFor("Plan captured with the specification.");
+  await app.press("role:tab[Chat]");
+  await app.press("id:build-review-specification-files >> text:criteria.txt");
+  await app.waitFor("Acceptance criteria captured separately.");
+  await app.press("role:tab[Chat]");
   await app.waitFor("Approve Build for revision 1");
   expect(app.requests().filter((request) => request.method === "POST").length).toBe(1);
   await app.press("Approve Build for revision 1");
@@ -141,7 +227,7 @@ test("Inbox opens Specify and requires separate approvals for specification and 
   expect(app.shows("View worktrees")).toBe(false);
   expect(app.shows("Back to Plan")).toBe(false);
   expect(app.shows("label:Reload Mission")).toBe(false);
-  await app.press("Specification");
+  await app.press("Open specification");
   await app.waitFor("Approved · revision 1");
   expect(app.shows("Edit specification")).toBe(false);
   expect(app.requests().filter((request) => request.method === "POST").length).toBe(2);
@@ -294,7 +380,7 @@ test("Mission Leader messaging in Build and Verify", async () => {
   expect(submitted[2]).toBe(submitted[1]);
   expect(messages.length).toBe(2);
   await reopened.waitUntil(() => reopened.storage()[key] === "");
-  await reopened.press("Specification");
+  await reopened.press("Open specification");
   await reopened.waitFor("Approved · revision 1");
   expect(reopened.shows("Edit specification")).toBe(false);
   expect(reopened.requests().filter(({ method }) => method === "POST").length).toBe(1);
@@ -361,7 +447,6 @@ test("Leader capability fails closed on older Hosts and follows reconnect and re
 test("Work Slice clicks open one tab per attempt and Worker writes preserve their request identity", async () => {
   const api = "2b4e626e-efaa-4e77-8fa2-bb26e114c07c";
   const ui = "7e5ac027-ca47-4b49-9991-e252a556f78f";
-  const old = "f22465ec-8b8b-4f2b-9b5b-89293719556b";
   const apiRoot = url + "/work-slices/api";
   const uiRoot = url + "/work-slices/desktop";
   const suffix = (attempt: string, afterReply = 0, afterMessage = 0) =>
@@ -396,13 +481,6 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
     replies: [reply(1, text)],
     next_message_cursor: null,
     next_reply_cursor: null,
-  });
-  const summary = (id: string, state: string) => ({
-    attempt_id: id,
-    preparation_state: "prepared",
-    worker_state: state,
-    error_code: null,
-    integrated: false,
   });
   const app = await open("../App.tsx", {
     ...desktop,
@@ -488,17 +566,6 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
         },
       }),
       [uiRoot + suffix(ui)]: { body: response("desktop", ui, true, "Desktop started.") },
-      [apiRoot + suffix(old)]: {
-        body: response("api", old, false, "Partial reply from the old attempt."),
-      },
-      [apiRoot + "/attempts"]: {
-        body: {
-          ...scope("api"),
-          current: summary(api, "running"),
-          previous: [summary(old, "interrupted")],
-          next_cursor: null,
-        },
-      },
       ["POST " + apiRoot + "/chat/messages"]: (req) => {
         const input = JSON.parse(req.body!);
         sent.push(input);
@@ -536,6 +603,9 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
   await app.waitFor("tests/sign-in.test.ts");
   expect(app.shows("API started")).toBe(true);
   const apiComposer = "id:worker-message-" + api;
+  const apiDock = "id:worker-composer-" + api;
+  expect(app.shows(apiDock + " >> text:Ask anything. @ files, $ skills, / commands")).toBe(true);
+  expect(app.shows(apiDock + " >> label:Permissions")).toBe(true);
   await app.type(apiComposer, "Run API checks.");
   await app.press("id:composer-send");
   await app.waitFor("Retry same Worker request");
@@ -546,18 +616,14 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
   expect(sent[0].attempt_id).toBe(api);
   expect(app.requests().some(({ url }) => url === apiRoot + suffix(api, 25, 1))).toBe(true);
 
-  await app.press("role:tab[Mission]");
+  await app.press("role:tab[Chat]");
   await app.press("label:Open Worker: Desktop sign-in");
   await app.waitFor("Desktop started.");
   await app.type("id:worker-message-" + ui, "Retain the Desktop draft");
-  await app.press("role:tab[Mission]");
+  await app.press("role:tab[Chat]");
   await app.press("label:Open Worker: API contract");
   expect(app.texts().filter((text) => text === "API contract").length).toBe(2);
-  await app.press("Attempts");
-  await app.press("Previous attempt 1 · interrupted");
-  await app.waitFor("Partial reply from the old attempt.");
-  expect(app.shows("label:Message Worker")).toBe(false);
-  await app.press("role:tab[Worker: API contract]");
+  expect(app.shows("Attempts")).toBe(false);
   await app.press("Finish Worker chat");
   expect(finishes).toEqual([]);
   await app.press("Confirm finish");

@@ -160,6 +160,7 @@ impl Peer {
             (exe, "thought_level")
         };
         let run = WorkerRun {
+            native_epoch: None,
             build: BuildKey {
                 mission_id: MISSION.into(),
                 build_id: BUILD.into(),

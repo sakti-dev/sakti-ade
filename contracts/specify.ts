@@ -1,9 +1,24 @@
 /** Shared structural wire shapes; API decoders must also validate semantic invariants. */
 import type { AgentSelection } from "./agent-selection";
 import type { ChatActivity } from "./chat";
-export type MissionTurnStatus = "queued" | "running" | "completed" | "failed" | "interrupted" | "cancelled";
+export type MissionTurnStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "interrupted"
+  | "cancelled";
 export type MissionTurnOrigin = "approval" | "message";
-export type MissionTurnError = "harness_unavailable" | "harness_auth_required" | "harness_failed" | "harness_timeout" | "reply_too_large" | "host_interrupted" | "user_cancelled" | "unsupported_configuration" | "policy_unsupported";
+export type MissionTurnError =
+  | "harness_unavailable"
+  | "harness_auth_required"
+  | "harness_failed"
+  | "harness_timeout"
+  | "reply_too_large"
+  | "host_interrupted"
+  | "user_cancelled"
+  | "unsupported_configuration"
+  | "policy_unsupported";
 export type SpecificationOrigin = "user" | "leader";
 export type SpecificationConflictCode = "specification_conflict" | "specification_not_approved";
 export interface MissionTurn {
@@ -22,12 +37,13 @@ export interface MissionConversation {
   conversation_id: string;
   can_message_leader: boolean;
   default_selection: AgentSelection;
-  turns: (MissionTurn)[];
+  turns: MissionTurn[];
 }
 export interface SubmitMissionTurn {
   request_id: string;
   text: string;
   selection: AgentSelection | null;
+  recovery_build_id?: string;
 }
 export interface CancelMissionTurn {
   request_id: string;
@@ -39,7 +55,7 @@ export interface ProjectSpecification {
 }
 export interface SpecificationContent {
   markdown: string;
-  projects: (ProjectSpecification)[];
+  projects: ProjectSpecification[];
   verification_check?: { script: string };
 }
 export interface SpecificationRevision {

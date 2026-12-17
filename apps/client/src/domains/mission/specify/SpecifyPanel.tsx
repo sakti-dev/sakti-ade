@@ -1,5 +1,9 @@
 import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from "nsh";
-import { Button, Input } from "nsh/base";
+import { Input } from "nsh/base";
+import type { ExploreRun } from "~/contracts/chat";
+import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
+import { SpecificationDocuments } from "./SpecificationDocuments";
+import { useSpecificationReferences } from "./references";
 import type {
   MissionSpecification,
   MissionTurn,
@@ -40,7 +44,14 @@ type Props = {
   canLoadConversation?: boolean;
   onBuildReviewAvailable?: (available: boolean) => void;
   onReviewBuild?: () => void;
-  workSlices?: () => JSX.Element;
+  buildActivity?: (
+    ask: (build: string, text: string) => void,
+    canAsk: () => boolean,
+  ) => JSX.Element;
+  showSpecification?: boolean;
+  onOpenSpecification?: () => void;
+  onOpenExplore?: (run: () => ExploreRun) => void;
+  onOpenDocument?: (document: ChatDocument) => void;
 };
 type Job = {
   label: string;
@@ -94,11 +105,14 @@ function RevisionText(p: { value: SpecificationRevision; scope: Scope }) {
 function Panel(p: Props) {
   const id = p.missionId,
     life = new AbortController();
+  const references = useSpecificationReferences(api.references, life.signal);
   const scope = signal<Scope | null>(null),
     chat = signal<ConversationSnapshot | null>(null),
     spec = signal<MissionSpecification | null>(null);
-  const tab = signal<"chat" | "spec">("chat"),
-    pending = signal(""),
+  const standaloneSpecification = signal(false);
+  const showingSpecification = () => p.showSpecification ?? standaloneSpecification();
+  const openSpecification = p.onOpenSpecification ?? (() => standaloneSpecification.set(true));
+  const pending = signal(""),
     uncertain = signal(false),
     issue = signal(""),
     loadError = signal("");
@@ -119,6 +133,10 @@ function Panel(p: Props) {
   let backoff = 1000;
   const cur = () => spec()?.current ?? null;
   const head = () => cur()?.revision ?? 0;
+  const currentReferences = () => {
+    const state = references.state();
+    return state?.revision === head() ? state : null;
+  };
   const locked = () => p.readOnly || scope()?.phase !== "specify";
   const occupied = () => !!pending() || uncertain() || !scope() || !chat() || !spec();
   const blocked = () => locked() || occupied();
@@ -166,6 +184,9 @@ function Panel(p: Props) {
       throw new Error("Invalid approval sequence");
     if (edit() && base() !== (next.current?.revision ?? 0)) conflict.set(true);
     spec.set(next);
+    const currentScope = scope();
+    if (p.onOpenDocument && currentScope && next.current)
+      void references.load(currentScope, next.current.revision);
     p.onBuildReviewAvailable?.(!!next.current && next.approved_revision === next.current.revision);
   }
   async function restore(m: Scope, c: ConversationSnapshot, alive: () => boolean) {
@@ -187,13 +208,16 @@ function Panel(p: Props) {
             turn.user_text === draft.text &&
             (draft.selection === null || sameSelection(turn.selection, draft.selection)),
         );
+      if (!accepted || draft.composer) {
+        text.set(draft.composer?.text ?? draft.text);
+        picker.selection.set(draft.composer ? draft.composer.selection : draft.selection);
+      }
       if (!accepted) {
-        text.set(draft.text);
-        picker.selection.set(draft.selection);
         if (draft.request_id !== null) {
-          const payload = { ...draft, request_id: draft.request_id };
+          const { composer, ...request } = draft;
+          const payload = { ...request, request_id: draft.request_id };
           submitting.set(payload);
-          job = messageJob(m, payload);
+          job = messageJob(m, payload, composer);
           uncertain.set(true);
           issue.set("Delivery not confirmed. Retry only the same request.");
         }
@@ -292,7 +316,9 @@ function Panel(p: Props) {
         issue.set(
           e.current
             ? "The specification changed. Review the current text before continuing."
-            : "Host rejected the request: " + e.code + ".",
+            : e.code === "build_recovery_stale"
+              ? "Build preparation changed. Check its current status before asking again."
+              : "Host rejected the request: " + e.code + ".",
         );
       } else {
         uncertain.set(true);
@@ -318,14 +344,18 @@ function Panel(p: Props) {
       : [...c.turns, t];
     chat.set({ ...c, turns, default_selection: turns[turns.length - 1].selection });
   }
-  function messageJob(m: Scope, payload: SubmitMissionTurn): Job {
+  function messageJob(
+    m: Scope,
+    payload: SubmitMissionTurn,
+    composer?: Pick<SubmitMissionTurn, "text" | "selection">,
+  ): Job {
     return {
       kind: "message",
       label: "Sending message…",
       perform: async () => {
         // Commit the immutable retry envelope before the network can see it.
         try {
-          await saveDraft(localKey(), payload);
+          await saveDraft(localKey(), { ...payload, composer });
           if (!life.signal.aborted) storageIssue.set("");
         } catch {
           if (!life.signal.aborted)
@@ -336,8 +366,10 @@ function Panel(p: Props) {
         const turn = await api.submit(m, payload, life.signal);
         return () => {
           confirmTurn(turn);
-          text.set("");
-          picker.selection.set(null);
+          if (!payload.recovery_build_id) {
+            text.set("");
+            picker.selection.set(null);
+          }
           submitting.set(null);
         };
       },
@@ -356,6 +388,21 @@ function Panel(p: Props) {
     }
     submitting.set(payload);
     job = messageJob(scope()!, payload);
+    void attempt();
+  }
+  const canAskBuildRecovery = () => !messageBlocked() && !activeTurn() && !job;
+  function askBuildRecovery(build: string, message: string) {
+    if (!canAskBuildRecovery()) return;
+    const payload = {
+      request_id: crypto.randomUUID(),
+      text: message,
+      selection: null,
+      recovery_build_id: build,
+    };
+    const composer =
+      bytes(text()) <= 8 * KiB ? { text: text(), selection: picker.selection() } : undefined;
+    submitting.set(payload);
+    job = messageJob(scope()!, payload, composer);
     void attempt();
   }
   function cancel() {
@@ -468,10 +515,6 @@ function Panel(p: Props) {
       (!current || current.status === "failed" || current.status === "interrupted")
     );
   };
-  const tabClass = (selected: boolean) =>
-    "min-h-8 justify-center rounded-t-lg px-3 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring " +
-    "motion-safe:transition-colors motion-safe:duration-150 " +
-    (selected ? "bg-card border-t border-primary" : "");
   effect(() => {
     // Phase changes and reconnection also refresh the conversation capability.
     if (p.canLoadConversation === false) return;
@@ -481,27 +524,17 @@ function Panel(p: Props) {
   effect(() => {
     if (messageBlocked()) untracked(() => picker.setOpen(false));
   });
-  effect(() => {
-    if (p.workSlices) tab.set("chat");
-  });
   return (
     <View class="min-h-0 flex-1">
-      <View class="flex-row items-center border-b border-border px-1">
-        <Button
-          selected={tab() === "chat"}
-          class={tabClass(tab() === "chat")}
-          onPress={() => tab.set("chat")}
-        >
-          <Text class="text-xs text-foreground">Conversation</Text>
-        </Button>
-        <Button
-          selected={tab() === "spec"}
-          class={tabClass(tab() === "spec")}
-          onPress={() => tab.set("spec")}
-        >
-          <Text class="text-xs text-foreground">Specification</Text>
-        </Button>
-      </View>
+      {!p.onOpenSpecification && showingSpecification() && (
+        <View class="items-start px-4 pt-2">
+          <ActionButton
+            variant="secondary"
+            label="Back to chat"
+            onPress={() => standaloneSpecification.set(false)}
+          />
+        </View>
+      )}
       <If when={!scope() && !loadError() && !p.mission}>
         <Text class="px-4 pt-3 text-sm text-muted-foreground">Loading Specify…</Text>
       </If>
@@ -518,7 +551,7 @@ function Panel(p: Props) {
           />
         </View>
       </If>
-      <If when={scope() && locked() && !p.showLeaderComposer && tab() === "chat"}>
+      <If when={scope() && locked() && !p.showLeaderComposer && !showingSpecification()}>
         <Text class="px-4 pt-2 text-xs text-muted-foreground">
           Read-only · Specify changes are unavailable.
         </Text>
@@ -526,9 +559,20 @@ function Panel(p: Props) {
           <Text class="px-4 pt-2 text-sm text-foreground">{"Draft: " + text()}</Text>
         </If>
       </If>
-      <View class={tab() === "chat" ? "min-h-0 flex-1" : "hidden"}>
+      <View class={!showingSpecification() ? "min-h-0 flex-1" : "hidden"}>
         <SpecifyConversation
           turns={turns()}
+          proposalDocuments={
+            <SpecificationDocuments
+              revision={head()}
+              scope={scope()}
+              references={currentReferences()?.items}
+              failed={!!currentReferences()?.failed}
+              onOpenSpecification={openSpecification}
+              onOpenDocument={p.onOpenDocument}
+            />
+          }
+          onOpenExplore={p.onOpenExplore}
           retry={canRetryLeader() ? p.retryLeader : undefined}
           retryBusy={p.retryBusy}
           retryLabel={p.retryUncertain ? "Resend same retry" : "Retry Leader turn"}
@@ -547,16 +591,30 @@ function Panel(p: Props) {
                       <ActionButton
                         variant="secondary"
                         label="Open spec"
-                        onPress={() => tab.set("spec")}
+                        onPress={openSpecification}
                       />
                       <If when={spec()?.approved_revision === head() && p.onReviewBuild}>
                         <ActionButton label="Review Build" onPress={() => p.onReviewBuild?.()} />
                       </If>
                     </>
                   }
-                />
+                >
+                  <If when={p.onOpenDocument}>
+                    <View testID="specification-checkpoint-files">
+                      <SpecificationDocuments
+                        revision={head()}
+                        scope={scope()}
+                        references={currentReferences()?.items}
+                        failed={!!currentReferences()?.failed}
+                        onOpenDocument={p.onOpenDocument}
+                      />
+                    </View>
+                  </If>
+                </TransitionCard>
               </If>
-              <If when={p.workSlices}>{(render) => render()()}</If>
+              <If when={p.buildActivity}>
+                {(render) => render()(askBuildRecovery, canAskBuildRecovery)}
+              </If>
             </>
           }
           showComposer={!!p.showLeaderComposer || (!!chat() && !locked())}
@@ -614,7 +672,7 @@ function Panel(p: Props) {
           }
         />
       </View>
-      <If when={tab() === "spec" ? spec() : null}>
+      <If when={showingSpecification() ? spec() : null}>
         {(v) => (
           <Scroll class="min-h-0 flex-1">
             <View class="w-full max-w-[890px] gap-2 self-center p-4">
@@ -791,7 +849,11 @@ export function SpecifyPanel(p: Props): JSX.Element {
           showLeaderComposer={p.showLeaderComposer}
           onBuildReviewAvailable={p.onBuildReviewAvailable}
           onReviewBuild={p.onReviewBuild}
-          workSlices={p.workSlices}
+          buildActivity={p.buildActivity}
+          showSpecification={p.showSpecification}
+          onOpenSpecification={p.onOpenSpecification}
+          onOpenExplore={p.onOpenExplore}
+          onOpenDocument={p.onOpenDocument}
           mission={p.mission}
           canLoadConversation={p.canLoadConversation}
           retryLeader={p.retryLeader}

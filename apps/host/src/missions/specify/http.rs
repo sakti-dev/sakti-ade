@@ -162,6 +162,9 @@ async fn submit(
         return Err(INVALID);
     }
     q.request_id = context::uuid(&q.request_id)?;
+    if let Some(build) = &mut q.recovery_build_id {
+        *build = context::uuid(build)?;
+    }
     if let Some(v) = &mut q.selection {
         context::selection(v)?;
     }

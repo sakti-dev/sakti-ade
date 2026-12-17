@@ -27,6 +27,10 @@ pub(crate) fn router(data_root: PathBuf) -> Router {
             get(chat).head(method).fallback(method),
         )
         .route(
+            "/v1/missions/{id}/work-slices/{slice}/chat/handoff",
+            get(handoff).head(method).fallback(method),
+        )
+        .route(
             "/v1/missions/{id}/work-slices/{slice}/chat/messages",
             post(messages).fallback(method),
         )
@@ -60,6 +64,10 @@ impl IntoResponse for Error {
             Self::Closed => (StatusCode::CONFLICT, "chat_closed"),
             Self::Conflict => (StatusCode::CONFLICT, "idempotency_conflict"),
             Self::Full => (StatusCode::CONFLICT, "queue_full"),
+            Self::UnsupportedModel => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "unsupported_worker_model")
+            }
+            Self::SwitchBlocked => (StatusCode::CONFLICT, "worker_switch_blocked"),
             Self::Store => (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable"),
         };
         response(status, json!({"code":code}))
@@ -143,6 +151,21 @@ async fn chat(
     let (mid, sid) = path(route)?;
     let page = page(query)?;
     let result = store::read(root, mid, sid, page).await?;
+    Ok(response(StatusCode::OK, result))
+}
+
+async fn handoff(
+    State(root): State<PathBuf>,
+    route: Route,
+    RawQuery(query): RawQuery,
+) -> Result<Response> {
+    let (mid, sid) = path(route)?;
+    let attempt = query
+        .as_deref()
+        .and_then(|raw| raw.strip_prefix("attempt_id="))
+        .filter(|id| canonical(id))
+        .ok_or(Error::Invalid)?;
+    let result = store::read_handoff(root, mid, sid, attempt.to_owned()).await?;
     Ok(response(StatusCode::OK, result))
 }
 

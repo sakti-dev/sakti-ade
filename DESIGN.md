@@ -63,6 +63,7 @@ The main pane starts immediately beside Inbox and below the shared header. Use a
 | Open Settings | 150 ms fade on the incoming pane | Immediate |
 | Switch Project tabs | Keep the header fixed. Update the active fill and glow in place with a short background transition. | Update immediately. |
 | Search Settings or select a section | Apply the filter or selection in place. Keep the header and back action fixed. | Same |
+| Open or close the Default agent picker | Open the composer’s picker below the Settings trigger and focus Search models. Save the changed selection on close. | Same |
 | Select a runtime | Transition the selected row's fill over 120 ms. Update its details and show status as the Host responds. | Immediate color change |
 | Turn a runtime on or off | Keep the switch Off during installation and readiness checks. Move it after Host confirmation and show progress or setup requirements in place. | Immediate after confirmation |
 | Switch conversation, return from Settings, or reconnect | Keep geometry stable and update visible content or status together | Same |
@@ -129,7 +130,7 @@ visible there with retry. Back returns to the same Plan transcript.
 
 ### Mission phase navigation
 
-Place the active Mission title, phase, and actions in the workspace header between the Sakti brand and Project tabs. Truncate long titles to keep the header on one line. Chat and Worker tabs begin below the header.
+Place the active Mission title, phase, and actions in the workspace header between the Sakti brand and Project tabs. Truncate long titles to keep the header on one line. List specification files inside **Proposal approved**. Opening a file selects its own document tab with the saved contents for that revision. Chat is pinned first in the main pane's tab strip and has no close action. Show the strip only while a specification, file, diff, Explore run, or Worker attempt is open.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
@@ -139,7 +140,7 @@ Place the active Mission title, phase, and actions in the workspace header betwe
 
 ### Files
 
-The Files rail uses the same sidebar width and search treatment as Inbox. The sample Project strip scopes the tree. Click a file once or press Enter on it to open its tab. Arrow keys move selection within the tree. File tabs attach to the main pane with a static warm highlight on the active tab. The read-only viewer keeps the Project and path above the source and separates line numbers from selectable text.
+The Files rail uses the same sidebar width and search treatment as Inbox. With an active Mission, the tree browses that Mission's worktree for the selected Project. A Mission with multiple Projects shows compact text tabs with an underline on the selected Project. An unavailable worktree shows its state in place of the tree. Click a file once or press Enter on it to open its tab. Arrow keys move selection within the tree. File tabs attach to the main pane with a static warm highlight on the active tab. The read-only viewer keeps the Project and path above the source and separates line numbers from selectable text.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
@@ -149,7 +150,7 @@ The Files rail uses the same sidebar width and search treatment as Inbox. The sa
 
 ### Git
 
-Keep the Files sidebar width and search alignment. Below search, show View all changes and its count, followed by independently collapsible Staged Changes and Changes. Align counts and file statuses to the same right inset. File and aggregate diffs open in the shared tab strip. Render unified diffs with file headers, hunk ranges, line numbers, and added and removed lines.
+Keep the Files sidebar width and search alignment. For an active Mission, list changes across its Projects below **View all changes**, grouped under **Integrated** and **In progress**. Use one row per Project and path. If several Workers touched a file, show the Worker count on that row and label each diff with its Worker and Git stage in the main pane. A file with both integrated and pending edits appears under **In progress** with both versions in the diff pane. File and aggregate diffs use the shared tab strip and render unified diffs with hunk ranges, line numbers, and added and removed lines.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
@@ -180,12 +181,14 @@ Settings lets the user save a terminal font family or leave the field blank for 
 
 ### Scripts
 
-Show the script name and command on compact rows. Put the group’s disclosure chevron on the right and indent its members. The split-view icon at the start of the group opens two sample preview panes in the terminal area.
+Group available scripts by Project in the active Mission. Show each name and command on a compact row. Keep Run, Stop, and Restart controls on the script row in the Scripts sidebar. Selecting a script focuses its terminal. Keep both split-group members visible, with indentation and a tree guide beneath the group header.
+
+List standalone scripts and split groups on the right side as soon as the terminal panel opens, grouped by Project. Each split group occupies one entry and displays both panes when selected. Select the first available split or script on initial open. Selecting a managed terminal highlights its script or group in the sidebar. Managed entries stay pinned after exit or stop and retain the last run’s output. New terminal opens an independent shell in the selected Project’s Mission working copy. Only manual terminal entries have a Close action. Agent-started scripts update the list without changing terminal selection.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
 | Expand or collapse a split group | Native tree reveal | Immediate |
-| Open or close the split preview | Resize the main pane in place | Same |
+| Open a script or split group | Focus the existing terminal or open the panel in place | Same |
 
 ## Mission chat motion inventory
 
@@ -196,11 +199,14 @@ Show the script name and command on compact rows. Put the group’s disclosure c
 
 ### Worker conversations
 
-Use the mockup’s collapsible Work Slices graph and compact Worker banner. One click opens the current attempt in a Mission tab. The attempt chooser can open earlier runs in separate tabs. Keep the shared transcript and composer geometry. Only enable sending when the Host confirms that attempt can accept a message.
+Use the mockup’s collapsible Work Slices graph and compact Worker banner. One click opens the current attempt in a Mission tab. Keep the shared transcript and composer geometry. Only enable sending when the Host confirms that attempt can accept a message.
+
+Show the Worker’s pending model switch or runtime handoff as a muted line above the composer. Keep the composer anchored as the line appears and while the current reply streams. When the new turn dispatches, put a permanent from → to marker immediately above it. Update the Stop and Resume actions in place and show the confirmed stop in the Worker banner.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
 | Open a slice or switch attempts | Update the active tab’s fill and top highlight while the pane keeps its size | Immediate |
+| Expand the Leader handoff | Reveal the saved scope, acceptance criteria, dependencies, and references in place. Keep the composer anchored. | Immediate |
 | Expand or refresh Work Slices | Update the graph in place and keep its status header stable | Same |
 | Finish Worker chat | Keep the transcript mounted and disable sends while the Host drains the queue | Same |
 
@@ -221,4 +227,8 @@ When an Explore activity has a child run, its row opens that run in a chat tab t
 
 Captain’s compact Mission proposal shows the title, base branch summary, goal, and participating Projects. Keep **Create Mission** in the footer. **Open proposal** selects a document tab with the revision and Markdown. Reopen the same proposal in its existing tab and keep the conversation mounted while switching. Use the default agent for creation.
 
-Use the native Mission conversation as the default view after Build starts. The Mission phase and conversation sync automatically. Show **Build needs attention** beside the phase when preparation fails or is interrupted. Its popover contains project names and recovery actions, with Git references and paths under Technical details. Opening the popover preserves transcript position. The **Orchestration** graph follows the last chat turn, scrolls with the conversation, and opens the existing Worker tabs. The preview scenario picker switches the fixture and its Mission immediately.
+List every saved reference with its path and purpose in the Specify checkpoint and the Build approval review. The Build review lists references from the exact revision it will pin. Open each reference in its own document tab using the existing tab selection highlight. Returning to Chat restores the review in place.
+
+Use the native Mission conversation as the default view after Build starts. The Mission phase and conversation sync automatically. Show preparation failures and interruptions in a chat card above **Orchestration**, with affected Projects, reasons, and recovery actions. Expand Technical details in place to show Git references and paths. After recovery, remove the card in place. The graph scrolls with the conversation and opens the existing Worker tabs. The preview scenario picker switches the fixture and its Mission immediately.
+
+Use flat Project rows in the preparation card, with blocked Projects first. Put each reason under its Project name and align its status at the trailing edge. Keep the details disclosure, **Ask Leader**, and compact retry action on one row when space allows. Details open in place and the disclosure chevron updates immediately, including with reduced motion. **Ask Leader** sends the preparation errors into the conversation and keeps the composer draft in place.

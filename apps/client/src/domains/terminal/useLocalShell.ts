@@ -1,4 +1,4 @@
-import { cleanup, effect, signal } from "nsh";
+import { cleanup, effect, signal, untracked } from "nsh";
 import type { TerminalRef } from "nsh/base";
 import { LocalTerminal } from "sakti-local-terminal";
 
@@ -6,7 +6,7 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function useLocalShell(visible: () => boolean) {
+export function useLocalShell(visible: () => boolean, cwd?: string) {
   const status = signal<"idle" | "running" | "exited" | "error">("idle");
   const notice = signal("");
   let terminal: TerminalRef | undefined;
@@ -48,7 +48,7 @@ export function useLocalShell(visible: () => boolean) {
   function start() {
     if (!terminal || !dimensions || session) return;
     try {
-      session = new LocalTerminal(dimensions.cols, dimensions.rows);
+      session = new LocalTerminal(dimensions.cols, dimensions.rows, cwd);
       decoder = new TextDecoder();
       notice.set("");
       terminal.reset();
@@ -60,7 +60,7 @@ export function useLocalShell(visible: () => boolean) {
   }
 
   effect(() => {
-    if (visible() && status() === "idle") start();
+    if (visible() && status() === "idle") untracked(start);
   });
   cleanup(stop);
 

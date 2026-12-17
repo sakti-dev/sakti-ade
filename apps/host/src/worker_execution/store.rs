@@ -219,6 +219,7 @@ pub(super) fn resume(c: &Connection, mid: &str, request: &str) -> Result<bool> {
         c.execute(
             "UPDATE lifecycle_worker_attempts SET state='waiting_permission',error_code=NULL,
              version=version+1 WHERE state IN ('paused','interrupted') AND build_id=?
+             AND attempt_id NOT IN (SELECT attempt_id FROM worker_user_pauses)
              AND attempt_id IN (SELECT k.attempt_id FROM worker_control k
                JOIN worker_permissions p USING(attempt_id,permission_id)
                WHERE k.safe=1 AND k.checkpoint IS NOT NULL AND p.decision IS NULL)",
@@ -229,6 +230,7 @@ pub(super) fn resume(c: &Connection, mid: &str, request: &str) -> Result<bool> {
              AND attempt_id IN (SELECT attempt_id FROM lifecycle_current_workers
                JOIN lifecycle_worker_attempts USING(attempt_id,build_id,slice_id,project_id)
                WHERE build_id=? AND state IN ('paused','interrupted'))
+             AND NOT EXISTS (SELECT 1 FROM worker_user_pauses u WHERE u.attempt_id=worker_control.attempt_id)
              AND (permission_id IS NULL OR EXISTS(SELECT 1 FROM worker_permissions p
                WHERE p.permission_id=worker_control.permission_id AND p.decision IS NOT NULL
                AND p.applied_by IS NULL))
@@ -239,6 +241,26 @@ pub(super) fn resume(c: &Connection, mid: &str, request: &str) -> Result<bool> {
         if chat::installed(c)? {
             chat::release(c, &ledger.build)?;
         }
+    }
+    Ok(true)
+}
+
+pub(super) fn resume_user_pause(c: &Connection, build: &str, id: &str) -> Result<bool> {
+    if c.execute(
+        "UPDATE worker_control SET intent='resume' WHERE attempt_id=?1 AND safe=1
+           AND intent IS NULL AND permission_id IS NULL AND checkpoint IS NULL
+           AND EXISTS(SELECT 1 FROM worker_user_pauses u WHERE u.attempt_id=?1)
+           AND NOT EXISTS(SELECT 1 FROM worker_runs r WHERE r.attempt_id=?1 AND r.reaped=0)
+           AND EXISTS(SELECT 1 FROM lifecycle_state WHERE build_id=?2
+             AND phase='build' AND resume_required=0)",
+        params![id, build],
+    )? != 1
+    {
+        return Ok(false);
+    }
+    c.execute("DELETE FROM worker_user_pauses WHERE attempt_id=?", [id])?;
+    if chat::installed(c)? {
+        chat::release_attempt(c, build, Some(id))?;
     }
     Ok(true)
 }
@@ -312,6 +334,7 @@ pub(super) fn recover(c: &Connection, evidence: &ScopeEvidence) -> Result<()> {
         // Never signal a reused process ID. An unproven live group holds its slot.
         let gone = cleaned(&op, group, true);
         let cancelled = intent.as_deref() == Some("cancel");
+        let user_pause = user_paused(c, &id)?;
         let safe = gone && dispatch == "not_dispatched" && safe && !cancelled;
         let code = if !gone {
             "reap_unconfirmed"
@@ -336,6 +359,8 @@ pub(super) fn recover(c: &Connection, evidence: &ScopeEvidence) -> Result<()> {
             params![
                 if cancelled {
                     "cancelled"
+                } else if user_pause && gone {
+                    "paused"
                 } else {
                     "interrupted"
                 },
@@ -349,7 +374,11 @@ pub(super) fn recover(c: &Connection, evidence: &ScopeEvidence) -> Result<()> {
             } else {
                 "uncertain"
             };
-            chat::retire(c, &id, status)?;
+            if user_pause && !cancelled {
+                chat::hold(c, &id, status)?;
+            } else {
+                chat::retire(c, &id, status)?;
+            }
         }
     }
     if chat::installed(c)? {
@@ -379,6 +408,14 @@ pub(super) fn recover(c: &Connection, evidence: &ScopeEvidence) -> Result<()> {
     Ok(())
 }
 
+fn user_paused(c: &Connection, id: &str) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_user_pauses WHERE attempt_id=?)",
+        [id],
+        |r| r.get(0),
+    )
+}
+
 #[derive(Clone)]
 pub(super) struct Job {
     pub run: WorkerRun,
@@ -390,6 +427,7 @@ pub(super) struct Job {
     pub finalize: bool,
     pub generation: u64,
     pub binding: Option<native_resume::Binding>,
+    pub previous_selection: AgentSelection,
     phase: (u32, u64),
 }
 
@@ -479,6 +517,7 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
                  JOIN worker_control k USING(attempt_id)
                  WHERE x.attempt_id=? AND x.build_id=? AND x.slice_id=? AND x.project_id=?
                    AND w.state='prepared' AND k.safe=1 AND k.intent IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM worker_user_pauses u WHERE u.attempt_id=w.attempt_id)
                  AND NOT EXISTS (SELECT 1 FROM lifecycle_completed_attempts d
                    WHERE d.attempt_id=w.attempt_id)
                  AND NOT EXISTS (SELECT 1 FROM worker_runs r
@@ -510,9 +549,9 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
             if !launch && !next.finalize() {
                 continue;
             }
-            let selection: AgentSelection = parse(selection)?;
-            if selection != resolve_worker(slice.worker.as_ref(), &approved)
-                || !profile_matches(c, &selection)?
+            let original: AgentSelection = parse(selection)?;
+            if original != resolve_worker(slice.worker.as_ref(), &approved)
+                || !profile_matches(c, &original)?
             {
                 c.execute(
                     "UPDATE lifecycle_worker_attempts SET state='needs_attention',
@@ -522,6 +561,12 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
                 )?;
                 continue;
             }
+            let previous = chat::effective_selection(c, &a.attempt_id)?;
+            let selected_model = match &next.follow_up {
+                Some(turn) => chat::requested_selection(c, turn.message_sequence)?
+                    .unwrap_or_else(|| original.clone()),
+                None => previous.clone(),
+            };
             // The v10 fake continuation is not authorization for a real tool.
             if (permission.is_some() && (action_schema(c)? || mode(c, build)? != "full_access"))
                 || (next.boundary.is_some() && (checkpoint.is_some() || permission.is_some()))
@@ -554,6 +599,13 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
                 )
             };
             let selected = mode(c, build)?;
+            let handoff = previous.configuration.agent_id != selected_model.configuration.agent_id
+                || (next.follow_up.is_some() && chat::stopped_boundary(c, &a.attempt_id)?);
+            let native_epoch = if handoff {
+                Some(operation.clone())
+            } else {
+                chat::native_epoch(c, &a.attempt_id)?
+            };
             let run = WorkerRun {
                 build: BuildKey {
                     mission_id: ledger.mission.clone(),
@@ -568,7 +620,8 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
                 },
                 data_root: PathBuf::new(),
                 cwd: PathBuf::from(&a.path),
-                selection,
+                selection: selected_model,
+                native_epoch,
                 specification: parse(ledger.specification.clone())?,
                 operation_id: operation,
                 permission_mode: parse(format!("\"{selected}\""))?,
@@ -586,15 +639,18 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
                 {
                     return Err(Error::InvalidQuery);
                 }
+                super::handoff::capture(c, &run)?;
                 c.execute(
                     "INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch)
                      VALUES(?,?,?,'not_dispatched')",
                     params![run.operation_id, a.attempt_id, generation],
                 )?;
                 chat::bind(c, &run)?;
+                chat::bind_model(c, &run, &previous)?;
             }
             let job = Job {
                 binding: native_resume::binding(c, &run)?,
+                previous_selection: previous,
                 run,
                 ledger: ledger.clone(),
                 branch: a.branch,
@@ -698,7 +754,19 @@ pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
     else {
         return Ok(false);
     };
-    if declaration != job.run.slice || selection != job.run.selection {
+    let execution_selection = if job.finalize {
+        chat::effective_selection(c, &key.attempt_id)?
+    } else {
+        let raw = c
+            .query_row(
+                "SELECT selection FROM worker_operation_models WHERE operation_id=?",
+                [&job.run.operation_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(parse).transpose()?.unwrap_or(selection)
+    };
+    if declaration != job.run.slice || execution_selection != job.run.selection {
         return Ok(false);
     }
     // Never turn an orphaned live approval into a fresh prompt or result.
@@ -724,7 +792,9 @@ pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
          JOIN mission_approvals m USING(mission_id)
          WHERE w.attempt_id=? AND w.build_id=? AND w.slice_id=? AND w.project_id=?
            AND w.version=? AND w.state=? AND w.base_commit=? AND w.branch=? AND w.path=?
-           AND w.directory_id=? AND w.permission_mode=? AND k.intent IS NULL
+           AND w.directory_id=? AND w.permission_mode=?
+           AND (k.intent IS NULL OR (w.state='pausing' AND k.intent='pause'
+             AND EXISTS (SELECT 1 FROM worker_user_pauses u WHERE u.attempt_id=w.attempt_id)))
            AND m.mission_id=? AND a.state='prepared'
            AND (? OR EXISTS (SELECT 1 FROM worker_runs r WHERE r.attempt_id=w.attempt_id
              AND r.operation_id=? AND r.generation=w.version AND r.reaped=0))
@@ -778,6 +848,8 @@ pub(super) struct Exit {
     pub reap_failed: bool,
     pub error: Option<&'static str>,
     pub result: Option<String>,
+    pub stop_boundary: Option<String>,
+    pub stop_blocker: Option<&'static str>,
     pub recovery: Option<String>,
     pub parked: Option<String>,
     pub permission: Option<String>,
@@ -834,7 +906,7 @@ pub(super) fn finalize(
     chat::close(c, id)
 }
 
-// Pause, cancel, lost authority and shutdown outrank an observed Git result.
+// A manual stop also accepts a reply already completed under current authority.
 pub(super) fn finish(
     c: &Connection,
     job: &Job,
@@ -843,6 +915,7 @@ pub(super) fn finish(
     let id = &job.run.attempt.attempt_id;
     let op = &job.run.operation_id;
     let control = intent(c, job)?;
+    let user_pause = user_paused(c, id)? && control.as_deref() != Some("cancel");
     super::activity::finish(c, op)?;
     let (unanswered, granted) = if action_schema(c)? {
         let abandoned = c.execute(
@@ -883,11 +956,72 @@ pub(super) fn finish(
         && !unanswered
         && !granted
         && (!out.sent || (out.parked.is_some() && job.run.follow_up.is_none()));
+    let stopped_clean = out.stop_boundary.as_ref().filter(|_| {
+        user_pause
+            && !unanswered
+            && !granted
+            && !out.reap_failed
+            && out.error == Some("runtime_cancelled")
+    });
+    let stopped_clean = if stopped_clean.is_some()
+        && valid(c, job, "pausing")?
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM worker_runs r
+               JOIN worker_native_dispatches d USING(operation_id)
+               WHERE r.operation_id=? AND r.dispatch='dispatched')",
+            [op],
+            |row| row.get::<_, bool>(0),
+        )? {
+        stopped_clean
+    } else {
+        None
+    };
+    let completed_before_stop = user_pause
+        && chatting
+        && !unanswered
+        && !granted
+        && !out.reap_failed
+        && out.error.is_none()
+        && valid(c, job, "pausing")?
+        && match &out.result {
+            Some(oid) => chat::advance(c, job, oid)?,
+            None => false,
+        };
+    let rejected_switch = job.previous_selection != job.run.selection
+        && chatting
+        && safe
+        && !out.sent
+        && !out.reap_failed
+        && !out.interrupted
+        && control.is_none()
+        && !user_pause
+        && matches!(
+            out.error,
+            Some(
+                "policy_unsupported"
+                    | "unsupported_configuration"
+                    | "auth_required"
+                    | "runtime_unavailable"
+            )
+        );
     let prompt = out.permission.as_deref();
     let (state, error) = if out.reap_failed || out.error == Some("reap_unconfirmed") {
         ("needs_attention", Some("reap_unconfirmed"))
     } else if control.as_deref() == Some("cancel") {
         ("cancelled", Some("user_cancelled"))
+    } else if user_pause {
+        (
+            "paused",
+            if stopped_clean.is_some() {
+                Some("user_cancelled")
+            } else {
+                if !safe && !completed_before_stop {
+                    Some(out.stop_blocker.unwrap_or("dispatch_uncertain"))
+                } else {
+                    None
+                }
+            },
+        )
     } else if out.interrupted {
         (
             "interrupted",
@@ -903,6 +1037,9 @@ pub(super) fn finish(
         } else {
             ("paused", (!safe).then_some("dispatch_uncertain"))
         }
+    } else if rejected_switch {
+        chat::hold(c, id, "undelivered")?;
+        ("prepared", out.error)
     } else if unanswered {
         ("needs_attention", Some("fresh_approval_required"))
     } else if granted && (out.error.is_some() || out.parked.is_some() || out.result.is_none()) {
@@ -967,7 +1104,8 @@ pub(super) fn finish(
     {
         return Err(Error::InvalidQuery);
     }
-    if state == "prepared"
+    if (state == "prepared" || completed_before_stop)
+        && !rejected_switch
         && let Some(turn) = &out.native
     {
         native_resume::advance(
@@ -984,7 +1122,12 @@ pub(super) fn finish(
         )?;
         native_resume::advance(c, job, turn, oid)?;
     }
-    let resumable = (safe || recovery.is_some()) && !out.reap_failed;
+    if let Some(oid) = stopped_clean {
+        chat::stop_boundary(c, job, oid)?;
+    }
+    let resumable =
+        (safe || recovery.is_some() || stopped_clean.is_some() || completed_before_stop)
+            && !out.reap_failed;
     if chatting
         && state != "prepared"
         && !(resumable && matches!(state, "paused" | "interrupted" | "waiting_permission"))
@@ -999,7 +1142,11 @@ pub(super) fn finish(
         } else {
             "failed"
         };
-        chat::retire(c, id, claimed)?;
+        if user_pause {
+            chat::hold(c, id, claimed)?;
+        } else {
+            chat::retire(c, id, claimed)?;
+        }
     }
     // A provider dispatch is not an action-use receipt. Legacy rows remain
     // historical only; the new per-action CAS below is the sole claim path.
@@ -1018,8 +1165,27 @@ pub(super) fn finish(
     let attempt_updated = c.execute(
         "UPDATE lifecycle_worker_attempts SET state=?,error_code=?,version=version+1
                WHERE attempt_id=? AND version=? AND state IN ('starting','running','pausing')",
-        params![state, error, id, job.generation],
+        params![
+            state,
+            if rejected_switch { None } else { error },
+            id,
+            job.generation
+        ],
     )? == 1;
+    if attempt_updated
+        && (!user_pause || error == Some("reap_unconfirmed"))
+        && matches!(state, "failed" | "needs_attention")
+        && !matches!(
+            error,
+            Some("dirty_worktree" | "reply_too_large" | "protocol_error")
+        )
+    {
+        c.execute(
+            "INSERT INTO worker_leader_notices(event_id,attempt_id,kind) VALUES(?,?,'worker_blocked')
+             ON CONFLICT(attempt_id,kind) DO NOTHING",
+            params![Uuid::new_v4().to_string(), id],
+        )?;
+    }
     Ok((state, error, attempt_updated))
 }
 

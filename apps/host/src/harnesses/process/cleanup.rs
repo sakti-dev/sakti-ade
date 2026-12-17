@@ -41,7 +41,7 @@ impl Owner {
                     Scope::begin(&root, operation.as_deref(), true)
                         .map_err(|_| Code::Cancelled)
                         .and_then(|scope| scope.ok_or(Code::PolicyUnsupported))
-                        .and_then(|scope| Tree::launch(cmd, Some(scope), Some(owner)))
+                        .and_then(|scope| Tree::launch(cmd, Some(scope), Some(owner), false))
                 };
                 // Losing the receiver drops the returned Tree, which submits
                 // back to this same, unbounded one-shot cleanup channel.

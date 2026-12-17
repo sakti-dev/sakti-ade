@@ -167,8 +167,28 @@ impl Rpc {
         if models.is_empty() {
             return Err(E::AuthRequired);
         }
-        let state = self.state(self.prior).await?;
         let config = &run.selection.configuration;
+        let mut state = self.state(self.prior).await?;
+        if let Some((provider, id)) = config.model.as_deref().and_then(launch::model)
+            && (provider != state.provider || id != state.id)
+        {
+            if !models
+                .iter()
+                .any(|m| m["provider"] == provider && m["id"] == id)
+            {
+                return Err(CONFIG);
+            }
+            self.call("set_model", json!({"provider":provider,"modelId":id}))
+                .await?;
+            state = self.state(self.prior).await?;
+        }
+        if let Some(level) = config.options.get("thought_level")
+            && level != &state.thinking
+        {
+            self.call("set_thinking_level", json!({"level":level}))
+                .await?;
+            state = self.state(self.prior).await?;
+        }
         let effective = (state.provider.as_str(), state.id.as_str());
         if launch::model(&format!("{}/{}", state.provider, state.id)) != Some(effective)
             || config

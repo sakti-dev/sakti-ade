@@ -166,8 +166,9 @@ pub(super) fn claim(db: &mut Connection) -> Res<Option<Notice>> {
         )
         .optional()?;
     let Some((event_id, build, project_id, kind, source_id, raw)) = next else {
+        let notice = claim_worker(&tx)?;
         tx.commit()?;
-        return Ok(None);
+        return Ok(notice);
     };
     let selection = serde_json::from_str(&raw).map_err(|_| Error::Storage)?;
     let current = store::audit(&tx, &build.build_id)?.ok_or(Error::Stale)?;
@@ -198,6 +199,70 @@ pub(super) fn claim(db: &mut Connection) -> Res<Option<Notice>> {
     }))
 }
 
+fn claim_worker(tx: &Connection) -> Res<Option<Notice>> {
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='worker_leader_notices' AND type='table')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    let next = tx
+        .query_row(
+            "SELECT n.event_id,w.build_id,w.project_id,n.kind,n.attempt_id
+         FROM worker_leader_notices n
+         JOIN lifecycle_current_workers x USING(attempt_id)
+         JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
+         JOIN lifecycle_state s USING(build_id)
+         LEFT JOIN worker_user_pauses p USING(attempt_id)
+         WHERE n.state='queued' AND s.phase='build' AND s.resume_required=0
+           AND (n.kind='worker_help_requested' OR
+                (w.state IN ('failed','needs_attention')
+                 AND (p.attempt_id IS NULL OR w.error_code='reap_unconfirmed')))
+         ORDER BY n.sequence LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((event_id, build_id, project_id, kind, source_id)) = next else {
+        return Ok(None);
+    };
+    let build = store::audit(tx, &build_id)?;
+    let authorized = build
+        .as_ref()
+        .is_some_and(|b| b.members.iter().any(|m| m.id == project_id))
+        && valid(&source_id)
+        && valid(&event_id);
+    let state = if authorized {
+        "dispatching"
+    } else {
+        "unavailable"
+    };
+    if tx.execute(
+        "UPDATE worker_leader_notices SET state=? WHERE event_id=? AND state='queued'",
+        params![state, event_id],
+    )? != 1
+    {
+        return Err(Error::Stale);
+    }
+    Ok(build.filter(|_| authorized).map(|build| Notice {
+        event_id,
+        build: build.key,
+        project_id,
+        kind,
+        source_id,
+        selection: build.selection,
+    }))
+}
+
 fn reason(code: RunErrorCode) -> &'static str {
     match code {
         RunErrorCode::Timeout => "timeout",
@@ -214,6 +279,22 @@ fn reason(code: RunErrorCode) -> &'static str {
 
 fn record(db: &mut Connection, n: &Notice, result: Result<(), RunFailure>) -> Res<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if matches!(n.kind.as_str(), "worker_blocked" | "worker_help_requested") {
+        let state = match result {
+            Ok(()) => "handled",
+            Err(error) if error.dispatch == DispatchState::NotDispatched => "unavailable",
+            Err(_) => "uncertain",
+        };
+        if tx.execute(
+            "UPDATE worker_leader_notices SET state=? WHERE event_id=? AND state='dispatching'",
+            params![state, n.event_id],
+        )? != 1
+        {
+            return Err(Error::Stale);
+        }
+        tx.commit()?;
+        return Ok(());
+    }
     let (state, why) = match result {
         Ok(()) => ("handled", None),
         Err(f) => (

@@ -53,6 +53,7 @@ pub(crate) fn recover_owned_scopes(root: &Path) -> std::io::Result<()> {
 pub(crate) struct Harnesses(Arc<Inner>);
 struct Inner {
     root: PathBuf,
+    scripts: Arc<toolkits::scripts::Scripts>,
     mutation: tokio::sync::Mutex<()>,
     stop: watch::Sender<bool>,
     jobs: Mutex<usize>,
@@ -73,6 +74,7 @@ pub(crate) fn open(data_dir: &Path) -> Result<Harnesses, String> {
     }
     installation::recover(&root)?;
     Ok(Harnesses(Arc::new(Inner {
+        scripts: toolkits::scripts::Scripts::open(root.clone()),
         root,
         mutation: tokio::sync::Mutex::new(()),
         stop: watch::channel(false).0,
@@ -90,6 +92,10 @@ impl Drop for Lease {
     }
 }
 impl Harnesses {
+    pub(crate) fn scripts(&self) -> Arc<toolkits::scripts::Scripts> {
+        self.0.scripts.clone()
+    }
+
     fn lease(&self) -> Result<Lease, E> {
         let mut n = self.0.jobs.lock().map_err(|_| E::Unavailable)?;
         if *self.0.stop.borrow() {
@@ -245,6 +251,7 @@ impl Harnesses {
         while *counts.borrow_and_update() != 0 {
             counts.changed().await.map_err(|_| "store_unavailable")?;
         }
+        self.0.scripts.shutdown().await?;
         Ok(())
     }
 }

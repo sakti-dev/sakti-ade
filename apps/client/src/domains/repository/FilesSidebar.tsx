@@ -1,10 +1,8 @@
 import { colorScheme, Image, Text, View, windowSize, type ViewRef } from "nsh";
-import { Tree, type TreeEntry, type TreeRef } from "nsh/base";
+import { Tab, Tabs, Tree, type TreeEntry, type TreeRef } from "nsh/base";
 import { SearchField } from "~/shared/ui/SearchField";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import theme from "~/theme.json";
-import { repositories } from "./testing/sample-repositories";
-import { SampleProjectTabs } from "./SampleProjectTabs";
 import type { useRepositoryFiles } from "./useRepositoryFiles";
 
 type Files = ReturnType<typeof useRepositoryFiles>;
@@ -18,7 +16,13 @@ function folderIcon() {
 
 function FileRow(props: { entry: TreeEntry; modified: boolean; onOpen: () => void }) {
   const { depth, folder, label } = props.entry;
-  const kind = label.endsWith(".md") ? "M" : label.endsWith(".json") ? "{}" : "TS";
+  const kind = label.endsWith(".md")
+    ? "M"
+    : label.endsWith(".json")
+      ? "{}"
+      : label.endsWith(".ts") || label.endsWith(".tsx")
+        ? "TS"
+        : "·";
   return (
     <View
       class="min-h-7 min-w-0 flex-1 flex-row items-center gap-2 py-1 pr-1.5"
@@ -69,48 +73,92 @@ export function FilesSidebar(props: {
     >
       <View class="h-9 flex-row items-center justify-between px-[3px]">
         <Text class="text-sm font-semibold text-foreground">Files</Text>
-        <Text class="text-xs text-muted-foreground">Sample files</Text>
+        <If when={files.showingSamples()}>
+          <Text class="text-xs text-muted-foreground">Sample files</Text>
+        </If>
       </View>
-      <SampleProjectTabs files={files} />
+      <If when={files.fileProjects().length > 1}>
+        <Tabs
+          orientation="horizontal"
+          accessibilityLabel={files.showingSamples() ? "Sample Projects" : "Mission Projects"}
+          class="mb-2 min-w-0 flex-row flex-wrap gap-x-2"
+        >
+          <Each of={files.fileProjects()} key={(project) => project.id}>
+            {(project) => (
+              <Tab
+                accessibilityLabel={
+                  files.showingSamples() ? project().name : project().name + " worktree"
+                }
+                selected={files.fileProjectId() === project().id}
+                class="min-h-7 justify-center border-b border-transparent px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring selected:border-primary"
+                onPress={() => files.selectFileProject(project().id)}
+              >
+                <Text
+                  class={
+                    files.fileProjectId() === project().id
+                      ? "text-xs font-medium text-foreground"
+                      : "text-xs text-muted-foreground"
+                  }
+                >
+                  {project().name}
+                </Text>
+              </Tab>
+            )}
+          </Each>
+        </Tabs>
+      </If>
       <SearchField
         label="Search files"
         inputRef={props.searchRef}
-        value={files.query()}
-        onChange={files.setQuery}
+        value={files.fileQuery()}
+        onChange={files.setFileQuery}
       />
-      <Each of={[files.projectId()]} key={(id) => id}>
-        {(id) => (
-          <Tree
-            ref={(node) => {
-              tree = node;
-            }}
-            accessibilityLabel={repositories[id()].name + " files"}
-            items={files.tree().items}
-            expanded={files.expanded()}
-            selected={files.selectedPath()}
-            onExpandedChange={({ expanded }) => files.setExpanded(expanded)}
-            onSelectedChange={({ selected }) => files.selectPath(selected)}
-            onAction={({ id }) => files.openFile(id)}
-            class="mt-2 min-h-0 flex-1"
-            listClass="gap-1"
-            itemClass="group min-h-7 rounded-md hover:bg-muted selected:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
-            empty={<Text class="px-2 py-2 text-xs text-muted-foreground">No matching files.</Text>}
-            renderItem={(entry) => (
-              <FileRow
-                entry={entry}
-                onOpen={() => {
-                  files.selectPath(entry.id);
-                  files.openFile(entry.id);
-                  tree?.focus();
+      <If when={files.fileError()}>
+        {(message) => <Text class="px-2 pt-2 text-xs text-destructive">{message()}</Text>}
+      </If>
+      <If when={files.incomplete()}>
+        <Text class="px-2 pt-2 text-xs text-muted-foreground">Some files could not be listed.</Text>
+      </If>
+      <If
+        when={files.fileNotice()}
+        else={
+          <Each of={[files.fileProjectId()]} key={(id) => id}>
+            {() => (
+              <Tree
+                ref={(node) => {
+                  tree = node;
                 }}
-                modified={repositories[id()].files.some(
-                  (file) => file.path === entry.id && "modified" in file && file.modified,
+                accessibilityLabel={files.fileProjectName() + " files"}
+                items={files.tree().items}
+                expanded={files.expanded()}
+                selected={files.selectedPath()}
+                onExpandedChange={({ expanded }) => files.setExpanded(expanded)}
+                onSelectedChange={({ selected }) => files.selectPath(selected)}
+                onAction={({ id }) => files.openFile(id)}
+                class="mt-2 min-h-0 flex-1"
+                listClass="gap-1"
+                itemClass="group min-h-7 rounded-md hover:bg-muted selected:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
+                empty={
+                  <Text class="px-2 py-2 text-xs text-muted-foreground">No matching files.</Text>
+                }
+                renderItem={(entry) => (
+                  <FileRow
+                    entry={entry}
+                    onOpen={() => {
+                      files.selectPath(entry.id);
+                      files.openFile(entry.id);
+                      tree?.focus();
+                    }}
+                    modified={files.modified(entry.id)}
+                  />
                 )}
               />
             )}
-          />
-        )}
-      </Each>
+          </Each>
+        }
+      >
+        {(message) => <Text class="px-2 py-2 text-xs text-muted-foreground">{message()}</Text>}
+      </If>
     </View>
   );
 }

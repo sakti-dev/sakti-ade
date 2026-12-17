@@ -2,8 +2,8 @@ import { computed, Scroll, Text, View } from "nsh";
 import { Button, DiffView, type DiffViewRef } from "nsh/base";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
-import { repositories } from "./testing/sample-repositories";
 import { fileName, type useRepositoryFiles } from "./useRepositoryFiles";
+import { MissionDiffView } from "./mission-git/MissionDiffView";
 
 function SourceView(props: { path: string; project: string; source: string }) {
   const lines = computed(() => props.source.split("\n"));
@@ -79,31 +79,39 @@ function RepositoryDiff(props: { project: string; patch: string; path?: string }
   );
 }
 
-export function FileWorkspace(props: {
-  files: ReturnType<typeof useRepositoryFiles>;
-  focusSearch: () => void;
-  git: boolean;
-}) {
-  const files = props.files;
-  const tabs = computed(() =>
-    files.tabs().map((tab) => {
-      const project = repositories[tab.projectId].name;
-      if (tab.kind === "file")
-        return {
-          id: tab.id,
-          label: fileName(tab.file.path),
-          description: project + " / " + tab.file.path,
-        };
-      const path = tab.change?.path;
+export function repositoryTabs(files: ReturnType<typeof useRepositoryFiles>) {
+  return files.tabs().map((tab) => {
+    const project = tab.projectName;
+    if (tab.kind === "file")
       return {
         id: tab.id,
-        label: path ? fileName(path) + " (diff)" : "All changes",
-        description: path
-          ? (tab.change?.stage === "staged" ? "Staged diff: " : "Diff: ") + project + " / " + path
-          : project + " / All changes",
+        label: fileName(tab.file.path),
+        description: project + " / " + tab.file.path,
       };
-    }),
-  );
+    if (tab.kind === "mission-diff")
+      return {
+        id: tab.id,
+        label: tab.path ? fileName(tab.path) + " (diff)" : "All changes",
+        description: tab.path ? "Diff: " + project + " / " + tab.path : "All Mission changes",
+      };
+    const path = tab.change?.path;
+    return {
+      id: tab.id,
+      label: path ? fileName(path) + " (diff)" : "All changes",
+      description: path
+        ? (tab.change?.stage === "staged" ? "Staged diff: " : "Diff: ") + project + " / " + path
+        : project + " / All changes",
+    };
+  });
+}
+
+export function FileWorkspace(props: {
+  files: ReturnType<typeof useRepositoryFiles>;
+  focusSearch?: () => void;
+  git?: boolean;
+  embedded?: boolean;
+}) {
+  const files = props.files;
   return (
     <If
       when={files.activeId()}
@@ -116,21 +124,30 @@ export function FileWorkspace(props: {
       }
     >
       <View class="min-h-0 min-w-0 flex-1">
-        <WorkspaceTabs
-          items={tabs()}
-          selected={files.activeId()}
-          onSelect={files.selectTab}
-          onClose={files.closeTab}
-          onEmpty={props.focusSearch}
-        />
+        <If when={!props.embedded}>
+          <WorkspaceTabs
+            items={repositoryTabs(files)}
+            selected={files.activeId()}
+            onSelect={files.selectTab}
+            onClose={files.closeTab}
+            onEmpty={() => props.focusSearch?.()}
+          />
+        </If>
         <Each of={files.tabs()} key={(tab) => tab.id}>
           {(entry) => {
             const tab = entry();
-            const project = repositories[tab.projectId].name;
+            const project = tab.projectName;
             return (
               <View class={tab.id === files.activeId() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
                 {tab.kind === "file" ? (
                   <SourceView path={tab.file.path} project={project} source={tab.file.source} />
+                ) : tab.kind === "mission-diff" ? (
+                  <MissionDiffView
+                    changeId={tab.changeId}
+                    filePath={tab.path}
+                    projectName={project}
+                    projects={files.missionGit.current()?.projects ?? []}
+                  />
                 ) : (
                   <RepositoryDiff project={project} path={tab.change?.path} patch={tab.patch} />
                 )}

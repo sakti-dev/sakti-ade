@@ -144,6 +144,10 @@ Plan and Specify turns use the same optional `activity` on `GET /v1/plan` and `G
 
 The Client saves drafts and unconfirmed requests locally by Mission and conversation. A retry reuses the original envelope; reopening never posts automatically. The Host resumes queued work, interrupts running turns without replay and keeps partial text. Once Build is authorized, even an earlier queued turn uses a read-only Leader snapshot. An accepted reply may finish after Verify closes. Prose never changes state. A turn accepted in an eligible delivery phase can receive the optional intervention capability below; older Specify turns, provider-generated prose, Worker messages and independent review never receive its authority.
 
+### Leader-assisted Build preparation
+
+The **Ask Leader** action submits a Leader message with an explicit `recovery_build_id`. The Host accepts it only for the Mission’s current failed or interrupted Build. The message runs with the recorded preparation states and error codes and, on a tool-capable transport, only the argument-free `retry_build_preparation` tool. The grant is tied to the running turn and the observed failure. A retry uses the existing approval and worktree preparation queue. A changed Build, cancelled turn, or intervening retry invalidates the grant.
+
 ### Leader-directed adjustments
 
 On a tool-capable Leader transport, the Host may expose only `propose_leader_adjustment` for an accepted delivery message. Its exact object is `{affected_slice_ids, explanation, outcome}`; `outcome` is either `{kind:"supplemental", slices:SliceDeclaration[]}` or `{kind:"approval_required"}`. Affected IDs are unique (up to 64); a supplemental proposal needs at least one. Explanation is nonblank (2 KiB UTF-8), with at most 32 KiB for the whole object. IDs for the authorizing turn, Build or Worker attempts are not tool inputs. Messages remain conversational if this capability is unavailable.
@@ -154,6 +158,32 @@ On a tool-capable Leader transport, the Host may expose only `propose_leader_adj
 - `applied`: the supplemental graph entered the next Build round and uses normal scheduling, integration and Verify. During Verify the old run loses eligibility atomically, including any queued Verifier follow-up; its original conversation and evidence remain historical. The subsequent review needs its own pass and the user still decides whether to Merge.
 - `approval_required`: the Host records a delivery hold without changing the approved revision, scope, pins or Merge authority. Resume All cannot approve it. Changing those inputs requires a human decision; this path does not implement revision and reapproval.
 - `stale`: the retained hold no longer matches the Build or attempt identities. The scheduler will not silently retarget it. The Leader transcript shows the Host’s current receipt alongside any model text. After a Host restart, a parked adjustment crosses only the existing explicit Resume All barrier; no Leader prompt is replayed.
+
+## Worker handoff
+
+Use `GET /v1/missions/{id}/work-slices/{slice}/chat/handoff?attempt_id={attempt}` to read the assignment frozen when that attempt received its first run reservation. The receipt includes the Mission, Build, Work Slice, and attempt IDs. The handoff contains the slice objective and dependencies, approved requirements, specification revision and text, project appendix, and references for the Worker’s project. Each reference includes its pinned Git commit or snapshot digest and the approved text. The same audience rules apply to Worker prompts and the handoff view.
+
+The endpoint returns `handoff: null` if the attempt has no saved assignment. It returns a missing-attempt error when the attempt belongs to another scope. Reading the receipt never reads a live checkout or claims work.
+
+## Mission worktree files
+
+`GET /v1/missions/{id}/projects/{project_id}/files` browses the current Build's ready worktree for that Project. It returns `{paths, incomplete}` with tracked and unignored regular file paths present in the worktree. A ready Project stays browsable during a partial preparation failure. A Build that has yet to be authorized returns `build_not_found`. A member whose worktree is still being prepared or needs attention returns `worktree_not_ready`.
+
+Supply an encoded relative path as `?path=...` to get `{source}` for a regular UTF-8 file up to 256 KiB. Invalid paths return 400. Files unavailable as text return 422 with `file_unreadable`. Git metadata and symlink traversal are excluded. Reads never change the checkout or wake the Leader.
+
+## Mission Git
+
+`GET /v1/missions/{id}/git` returns `{mission_id, projects, incomplete}`. Each Project has `{project_id, name, status, changes, workers}`. The Project worktree uses its approved Build base. Each current Worker uses its own pinned base and returns `{attempt_id, title, changes}`. Once the Host records an integration receipt, the integrated attempt is excluded from the Worker list. Superseded retry worktrees are excluded.
+
+Each non-null `changes` has the same `integrated`, `staged`, `unstaged`, and `untracked` sections as the per-Project diff. A Worker's `integrated` section represents its local commits. An unavailable Project or Worker has null `changes`, so other worktrees remain visible. The read shares a deadline and caps the number of Workers, entries, and patch bytes. The route is read-only and does not create incidents or wake the Leader.
+
+## Mission scripts
+
+`GET /v1/missions/{id}/scripts` lists each approved Project’s scripts, configured splits, and retained managed runs. A ready Project discovers scripts from the root `package.json` in its Mission worktree. The package manager is selected from `packageManager` or the worktree’s lockfile, with npm as the default. Configure a split with `"sakti":{"scriptGroups":{"App + Logs":["app:dev","app:logs"]}}` in that manifest.
+
+`POST /v1/missions/{id}/scripts` accepts `{action, script_id}`. `run` reuses a live run or starts a new one. `restart` waits for the previous process to be reaped before starting another. `stop` ends the process and retains its output. `status` accepts an omitted `script_id` to list the Mission’s scripts, including idle ones. Each retained run includes its identity, state, and exit code when available.
+
+Build and Worker grants expose these actions through `manage_script`. A Worker can read Mission status and control only scripts for its own Project. The Host resolves the command and working copy. Agent calls cannot provide shell text or a working directory. Managed output stays in memory for the most recent run of each script while the Host is running.
 
 ## Reconnect direction
 

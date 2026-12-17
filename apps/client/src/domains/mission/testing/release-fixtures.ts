@@ -1,11 +1,13 @@
-import catalog from "~/fixtures/protocol/agent/catalog.json";
 import preferences from "~/fixtures/protocol/agent/preferences.json";
 import base from "~/fixtures/protocol/mission/mission.json";
 import exploration from "~/fixtures/protocol/exploration/completed.json";
 import type { BuildPreparation, BuildPreparationError } from "~/contracts/build";
 import type { ChatActivity } from "~/contracts/chat";
+import type { AgentSelection } from "~/contracts/agent-selection";
+import type { WorkerMessage, WorkerReply } from "~/domains/workers/chat/wire";
 import type { MissionSpecification, MissionTurn } from "~/contracts/specify";
 import type { PlanTurn } from "~/domains/captain/plan-api";
+import type { AgentCatalog } from "~/domains/agents/api";
 import type { Mission, Proposal } from "../wire";
 import { hostOrigin } from "~/shared/host/host-connection";
 import type { WorkSlice } from "../work-slices/work-slices";
@@ -15,6 +17,41 @@ const repos = base.projects;
 const leader = {
   profile_id: null,
   configuration: { agent_id: "mistral-vibe", model: "devstral-2", options: {} },
+};
+const catalog: AgentCatalog = {
+  agents: [
+    {
+      agent_id: "mistral-vibe",
+      name: "Mistral Vibe",
+      availability: "available",
+      models: [{ model_id: "devstral-2", name: "Devstral 2" }],
+      options: [],
+    },
+    {
+      agent_id: "codex",
+      name: "Codex",
+      availability: "available",
+      models: [
+        { model_id: "gpt-6-luna", name: "GPT-6 Luna" },
+        { model_id: "gpt-6-astra", name: "GPT-6 Astra" },
+      ],
+      options: [{ option_id: "reasoning_effort", name: "Reasoning", values: ["low", "high"] }],
+    },
+    {
+      agent_id: "pi",
+      name: "Pi",
+      availability: "available",
+      models: [{ model_id: "kei/gpt-6-luna", name: "GPT-6 Luna" }],
+      options: [{ option_id: "thinking_level", name: "Thinking", values: ["low", "high"] }],
+    },
+    {
+      agent_id: "antigravity",
+      name: "Google Antigravity",
+      availability: "unsupported",
+      models: [],
+      options: [],
+    },
+  ],
 };
 const missionSeeds = [
   {
@@ -69,6 +106,42 @@ const failureChoices: { code: BuildPreparationError; title: string }[] = [
   { code: "worktree_changed", title: "Worktree changed" },
 ];
 
+const auditReferences = [
+  {
+    id: "proposal",
+    source: {
+      kind: "project",
+      project_id: repos[0].project_id,
+      path: "openspec/changes/audit-events/proposal.md",
+    },
+    purpose: "context",
+    text: "# Audit events\n\nRecord sign-in and role changes before release.",
+  },
+  {
+    id: "requirements",
+    source: {
+      kind: "project",
+      project_id: repos[0].project_id,
+      path: "openspec/changes/audit-events/specs/audit/spec.md",
+    },
+    purpose: "acceptance_criteria",
+    text: "# Audit requirements\n\nRetain audit events for 90 days.",
+  },
+  {
+    id: "desktop-plan",
+    source: { kind: "project", project_id: repos[1].project_id, path: "docs/audit-events-plan.md" },
+    purpose: "implementation_plan",
+    text: "# Desktop audit plan\n\nAdd an integration test for role changes.",
+  },
+].map((reference) => ({
+  ...reference,
+  audience_project_ids: [],
+  version: {
+    kind: "git",
+    commit: repos.find((repo) => repo.project_id === reference.source.project_id)!.base_commit,
+  },
+}));
+
 export const scenarios = [
   { value: "captain", title: "Captain · release planning", mission: -1 },
   ...missionSeeds.map((seed, mission) => ({
@@ -86,6 +159,7 @@ export const scenarios = [
   { value: "denied", title: "Worker · permission denied", mission: 1 },
   { value: "expired", title: "Worker · permission expired", mission: 1 },
   { value: "worker-stop", title: "Worker · interrupted attempt", mission: 1 },
+  { value: "worker-switch", title: "Worker · model switch and handoff", mission: 1 },
   { value: "spec-conflict", title: "Specify · stale revision", mission: 0 },
   { value: "rework", title: "Verify · changes requested", mission: 3 },
   { value: "rework-running", title: "Build · rework round", mission: 3 },
@@ -365,19 +439,34 @@ export function createReleasePreview(scenario: Scenario) {
         error_code: "harness_unavailable",
       }),
     );
-  const turnsByAttempt = new Map<
-    string,
-    { messages: object[]; replies: object[]; closed: boolean }
-  >();
+  type PreviewWorkerChat = {
+    messages: WorkerMessage[];
+    replies: WorkerReply[];
+    closed: boolean;
+    paused: boolean;
+    selection: AgentSelection;
+    helpRequested: boolean;
+  };
+  const turnsByAttempt = new Map<string, PreviewWorkerChat>();
   const activeAttempt = (seed: Seed) => id(800 + seeds.indexOf(seed));
   const oldAttempt = (seed: Seed) => id(900 + seeds.indexOf(seed));
   function workerChat(seed: Seed, attempt: string) {
     const prior = turnsByAttempt.get(attempt);
     if (prior) return prior;
     const historical = attempt === oldAttempt(seed);
-    const snapshot = {
+    const snapshot: PreviewWorkerChat = {
       messages: [],
       closed: historical || scenario.value === "worker-stop" || seed.mission.phase === "done",
+      paused: false,
+      selection: {
+        profile_id: null,
+        configuration: {
+          agent_id: "codex",
+          model: "gpt-6-luna",
+          options: { reasoning_effort: "low" },
+        },
+      },
+      helpRequested: false,
       replies: [
         {
           generation: 1,
@@ -409,11 +498,50 @@ export function createReleasePreview(scenario: Scenario) {
     turnsByAttempt.set(attempt, snapshot);
     return snapshot;
   }
+  function drainWorker(chat: PreviewWorkerChat) {
+    if (chat.paused || chat.messages.some(({ status }) => status === "dispatching")) return;
+    const next = chat.messages.find(({ status }) => status === "queued");
+    if (!next) return;
+    next.status = "dispatching";
+    setTimeout(() => {
+      if (chat.paused) {
+        next.status = "queued";
+        return;
+      }
+      const from = chat.selection;
+      const to = next.selection;
+      if (to) chat.selection = to;
+      next.status = "replied";
+      next.reply_generation = chat.replies.length + 1;
+      chat.replies.push({
+        generation: next.reply_generation,
+        message_sequence: next.sequence,
+        text: "I ran the focused tests in the simulated worktree.",
+        running: false,
+        error_code: null,
+        model_change: to ? { from, to } : undefined,
+      });
+      drainWorker(chat);
+    }, 800);
+  }
   const respond = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   const missing = (code: string) => respond({ code }, 404);
 
   const receipts = new Map<string, { payload: string; turn: MissionTurn }>();
+  const scriptRuns = new Map<
+    string,
+    {
+      script_id: string;
+      run_id: string;
+      name: string;
+      command: string;
+      state: "running" | "stopped";
+      exit_code: null;
+      output: string;
+    }
+  >();
+  let scriptGeneration = 0;
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const address = String(input);
     if (!address.startsWith(hostOrigin + "/v1/")) return missing("preview_route_unavailable");
@@ -445,13 +573,7 @@ export function createReleasePreview(scenario: Scenario) {
           root_path: `/demo/${p.name.toLowerCase()}`,
         })),
       });
-    if (path === "/v1/agents")
-      return respond({
-        agents: catalog.agents.map((agent) => ({
-          ...agent,
-          models: [{ model_id: "devstral-2", name: "Devstral 2" }],
-        })),
-      });
+    if (path === "/v1/agents") return respond(catalog);
     if (path === "/v1/agent-preferences")
       return respond({ ...preferences, default_selection: leader, plan_selection: leader });
     if (path === "/v1/agent-profiles") return respond({ profiles: [] });
@@ -493,6 +615,134 @@ export function createReleasePreview(scenario: Scenario) {
     const { mission, specification } = seed;
     const suffix = match?.[2] ?? "";
     if (!suffix) return respond(mission);
+    if (suffix === "scripts") {
+      const projects = mission.projects.map((project) => {
+        const member = seed.build.projects.find((p) => p.project_id === project.project_id);
+        const ready = mission.phase !== "specify" && member?.status === "ready";
+        const scripts = ready
+          ? ["app", "logs", "test"].map((name) => ({
+              id: project.project_id + ":" + name,
+              name,
+              command: "bun run " + name,
+            }))
+          : [];
+        return {
+          id: project.project_id,
+          name: project.name,
+          directory: ready ? (member?.path ?? null) : null,
+          notice: ready ? null : "Sakti can’t access the Project checkout.",
+          scripts,
+          splits: ready
+            ? [{ name: "App + Logs", script_ids: scripts.slice(0, 2).map(({ id }) => id) }]
+            : [],
+        };
+      });
+      if (method === "POST") {
+        const script = projects
+          .flatMap((project) => project.scripts)
+          .find(({ id }) => id === body.script_id);
+        if (!script) return respond({ error: "unknown" }, 404);
+        const key = mission.mission_id + "/" + script.id;
+        const old = scriptRuns.get(key);
+        if (old && body.action === "stop") {
+          old.state = "stopped";
+          return respond({ run: old });
+        }
+        if (old?.state === "running" && body.action === "run") return respond({ run: old });
+        const run = {
+          script_id: script.id,
+          run_id: String(++scriptGeneration),
+          name: script.name,
+          command: script.command,
+          state: "running" as const,
+          exit_code: null,
+          output: "Running " + script.name + "\n",
+        };
+        scriptRuns.set(key, run);
+        return respond({ run });
+      }
+      return respond({
+        projects,
+        runs: [...scriptRuns.entries()]
+          .filter(([key]) => key.startsWith(mission.mission_id + "/"))
+          .map(([, run]) => run),
+      });
+    }
+    if (suffix === "git") {
+      const empty = { entries: [], incomplete: false };
+      function changes(stage: "staged" | "unstaged" | "integrated", path: string, source: string) {
+        const hex = Array.from(new TextEncoder().encode(path), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join("");
+        return {
+          integrated: empty,
+          staged: empty,
+          unstaged: empty,
+          untracked: empty,
+          [stage]: {
+            incomplete: false,
+            entries: [
+              {
+                path,
+                path_hex: hex,
+                kind: "modified",
+                content: {
+                  kind: "text",
+                  truncated: false,
+                  patch: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-v1\n+${source}\n`,
+                },
+              },
+            ],
+          },
+        };
+      }
+      const attempts = [
+        {
+          attempt_id: "97c98592-d5d8-4b20-a599-465ebfad5d23",
+          title: "Desktop implementation",
+          changes: changes("staged", "src/release.ts", "release-v2"),
+        },
+        {
+          attempt_id: "585a7d2b-c325-462c-9955-e3b5bfb6b0e4",
+          title: "Release smoke tests",
+          changes: changes("unstaged", "src/release.ts", "release-smoke-v2"),
+        },
+      ];
+      return respond({
+        mission_id: mission.mission_id,
+        incomplete: false,
+        projects: mission.projects.map((project, index) => {
+          const worktree = seed.build.projects.find(
+            (member) => member.project_id === project.project_id,
+          );
+          const ready = mission.phase !== "specify" && worktree?.status === "ready";
+          return {
+            project_id: project.project_id,
+            name: project.name,
+            status: ready ? "ready" : "not_ready",
+            changes: ready
+              ? changes("integrated", index === 0 ? "README.md" : "status.txt", "v2")
+              : null,
+            workers: seed === status && index === 1 && ready ? attempts : [],
+          };
+        }),
+      });
+    }
+    const fileProject = suffix.match(/^projects\/([^/]+)\/files$/)?.[1];
+    if (fileProject) {
+      const member = seed.build.projects.find((project) => project.project_id === fileProject);
+      const project = mission.projects.find(({ project_id }) => project_id === fileProject);
+      if (!member || !project) return missing("project_not_in_mission");
+      if (mission.phase === "specify" || member.status !== "ready")
+        return respond({ code: "worktree_not_ready" }, 409);
+      const file = seed === status ? "status.txt" : "README.md";
+      const path = new URLSearchParams(query).get("path");
+      if (path === null) return respond({ paths: [file], incomplete: false });
+      if (path !== file) return respond({ code: "file_unreadable" }, 422);
+      return respond({
+        source: seed === status ? "v2\n" : mission.brief.title + " · " + project.name,
+      });
+    }
     if (suffix === "lifecycle")
       return mission.phase === "specify"
         ? missing("build_not_found")
@@ -538,6 +788,13 @@ export function createReleasePreview(scenario: Scenario) {
         return respond({ code: "leader_messaging_closed" }, 409);
       if (seed.turns.some((t) => t.status === "queued" || t.status === "running"))
         return respond({ code: "conversation_busy" }, 409);
+      const recovery = body.recovery_build_id;
+      if (
+        recovery &&
+        (recovery !== seed.build.build_id ||
+          (seed.build.status !== "failed" && seed.build.status !== "interrupted"))
+      )
+        return respond({ code: "build_recovery_stale" }, 409);
       const turn: MissionTurn = {
         turn_id: crypto.randomUUID(),
         request_id: body.request_id,
@@ -552,8 +809,9 @@ export function createReleasePreview(scenario: Scenario) {
       seed.turns.push(turn);
       setTimeout(() => {
         turn.status = "completed";
-        turn.assistant_text =
-          mission.phase === "specify"
+        turn.assistant_text = recovery
+          ? "Restore the registered API checkout, then I can retry preparation."
+          : mission.phase === "specify"
             ? "I added that requirement to the conversation. The saved specification is available for review."
             : "Your feedback is in our conversation. The approved Build has not changed.";
       }, 1000);
@@ -576,6 +834,12 @@ export function createReleasePreview(scenario: Scenario) {
       return respond(specification.current);
     }
     if (suffix === "specification") return respond(specification);
+    const referenceRevision = /^specification\/revisions\/([1-9]\d*)\/references$/.exec(suffix);
+    if (referenceRevision && method === "GET") {
+      if (Number(referenceRevision[1]) > (specification.current?.revision ?? 0))
+        return missing("specification_not_found");
+      return respond({ references: seed === audit ? auditReferences : [] });
+    }
     if (suffix.startsWith("specification/revisions/")) return respond(specification.current);
     if (suffix === "build-preview")
       return respond({
@@ -628,6 +892,18 @@ export function createReleasePreview(scenario: Scenario) {
       ];
       return respond({ build_id: seed.build.build_id, graph_state: "ready", slices });
     }
+    const workerControl = suffix.match(/^workers\/([^/]+)\/(stop|resume|help)$/);
+    if (workerControl && method === "POST") {
+      const [, attempt, action] = workerControl;
+      if (attempt !== activeAttempt(seed)) return respond({ code: "stale_state" }, 409);
+      const chat = workerChat(seed, attempt);
+      if (action === "help") chat.helpRequested = true;
+      else {
+        chat.paused = action === "stop";
+        if (!chat.paused) drainWorker(chat);
+      }
+      return respond({ request_id: body.request_id }, 202);
+    }
     const sub = suffix.match(/^work-slices\/([^/]+)\/(.+)$/);
     if (sub) {
       const [, slice, route] = sub;
@@ -652,21 +928,101 @@ export function createReleasePreview(scenario: Scenario) {
         });
       }
       const attempt = query.match(/(?:^|&)attempt_id=([^&]+)/)?.[1] ?? activeAttempt(seed);
+      if (route === "chat/handoff") {
+        if (attempt !== activeAttempt(seed) && attempt !== oldAttempt(seed))
+          return missing("attempt_not_found");
+        const api = slice === "api";
+        const project = repos[api ? 0 : 1];
+        const exportFix = seed === seeds[1];
+        return respond({
+          ...identity,
+          attempt_id: attempt,
+          handoff: {
+            title: api ? "API implementation" : "Desktop integration",
+            project_id: project.project_id,
+            objective:
+              exportFix && api
+                ? "Fix the server crash when an export is cancelled."
+                : mission.brief.objective,
+            depends_on: api ? [] : ["api"],
+            requirements: {
+              constraints:
+                exportFix && api
+                  ? ["Keep Desktop changes in the Desktop integration slice."]
+                  : mission.brief.constraints,
+              acceptance_criteria:
+                exportFix && api
+                  ? [
+                      "Cancelling an active export returns the expected cancellation response.",
+                      "Successful exports still complete normally.",
+                    ]
+                  : mission.brief.acceptance_criteria,
+            },
+            specification_revision: 1,
+            specification: exportFix
+              ? "# Fix the export crash\n\nHandle export cancellation without terminating the server."
+              : mission.brief.objective,
+            project_scope:
+              exportFix && api
+                ? "Update the API cancellation path and add a regression test."
+                : null,
+            references:
+              exportFix && api
+                ? [
+                    {
+                      id: "cancellation-contract",
+                      source: {
+                        kind: "project",
+                        project_id: project.project_id,
+                        path: "docs/export-cancellation.md",
+                      },
+                      purpose: "implementation_plan",
+                      text: "# Export cancellation\n\nReturn the cancellation response after stopping the export job.",
+                      version: { kind: "git", commit: project.base_commit },
+                    },
+                    {
+                      id: "cancellation-fixture",
+                      source: {
+                        kind: "project",
+                        project_id: project.project_id,
+                        path: "tests/fixtures/cancel-export.json",
+                      },
+                      purpose: "context",
+                      text: '{ "export": "archive", "state": "cancelled" }',
+                      version: { kind: "git", commit: project.base_commit },
+                    },
+                  ]
+                : [],
+          },
+        });
+      }
       const chat = workerChat(seed, attempt);
       if (route === "chat")
         return respond({
           ...identity,
           attempt_id: attempt,
           chat_state: chat.closed ? "closed" : "open",
-          can_send: !chat.closed,
+          can_send: !chat.closed && !chat.paused,
+          selection: chat.selection,
+          user_control:
+            attempt === activeAttempt(seed)
+              ? {
+                  state: chat.paused ? "stopped" : "available",
+                  can_stop: !chat.closed && !chat.paused,
+                  can_resume: chat.paused,
+                  can_request_help: chat.paused && !chat.helpRequested,
+                  help_requested: chat.helpRequested,
+                }
+              : undefined,
           messages: chat.messages,
           replies: chat.replies,
           next_message_cursor: null,
           next_reply_cursor: null,
         });
       if (route === "chat/messages" && method === "POST") {
+        if (chat.paused) return respond({ code: "stale_attempt" }, 409);
         const sequence = chat.messages.length + 1;
-        const queued = {
+        const queued: WorkerMessage = {
           ...body,
           attempt_id: attempt,
           sequence,
@@ -674,17 +1030,9 @@ export function createReleasePreview(scenario: Scenario) {
           reply_generation: null,
         };
         chat.messages.push(queued);
-        setTimeout(() => {
-          Object.assign(queued, { status: "replied", reply_generation: sequence + 1 });
-          chat.replies.push({
-            generation: sequence + 1,
-            message_sequence: sequence,
-            text: "I ran the focused tests in the simulated worktree.",
-            running: false,
-            error_code: null,
-          });
-        }, 800);
-        return respond(queued, 202);
+        const receipt = respond(queued, 202);
+        drainWorker(chat);
+        return receipt;
       }
       if (route === "chat/finish" && method === "POST") {
         chat.closed = true;

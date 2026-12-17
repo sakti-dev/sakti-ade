@@ -2,8 +2,9 @@
 //! transaction. A queued message is data, never an approval or a resume token.
 use crate::builds::reference_delivery;
 
-use super::{CompletedChatTurn, FollowUp, WorkerRun, store::Job};
+use super::{CompletedChatTurn, FollowUp, WorkerRun, handoff, store::Job};
 use rusqlite::{Connection, Error, OptionalExtension, Result, params};
+use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::RunErrorCode;
 use serde_json::json;
 
@@ -13,7 +14,15 @@ impl WorkerRun {
     // Called only by the blocking launch preparations, never by capability
     // probes or inside the dispatch transaction. Do not hold the read snapshot
     // over a process launch, native negotiation or provider call.
-    fn references(&self) -> Result<Vec<reference_delivery::ResolvedReference>, RunErrorCode> {
+    fn task_context(
+        &self,
+    ) -> Result<
+        (
+            Vec<reference_delivery::ResolvedReference>,
+            Option<handoff::Requirements>,
+        ),
+        RunErrorCode,
+    > {
         if self.build.mission_id != self.specification.mission_id
             || self.build.spec_revision != self.specification.revision
         {
@@ -23,7 +32,7 @@ impl WorkerRun {
         // The isolated native adapter fixtures have no Host database at all.
         #[cfg(test)]
         if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let unavailable = |_| self.reject_context("reference_store_unavailable");
         let mut db = crate::db::open(path, crate::db::Policy::Observation).map_err(unavailable)?;
@@ -36,8 +45,11 @@ impl WorkerRun {
             Some(&self.slice.project_id),
         )
         .map_err(|_| RunErrorCode::UnsupportedConfiguration)?;
+        let requirements = handoff::read(&tx, &self.attempt.attempt_id)
+            .map_err(unavailable)?
+            .map(|assignment| assignment.requirements);
         tx.commit().map_err(unavailable)?;
-        Ok(references)
+        Ok((references, requirements))
     }
 
     fn bounded_prompt(&self, prompt: String) -> Result<String, RunErrorCode> {
@@ -61,24 +73,43 @@ impl WorkerRun {
         {
             return Err(self.reject_context("reference_scope_mismatch"));
         }
-        let references = self.references()?;
+        let (references, requirements) = self.task_context()?;
+        if let Some(requirements) = requirements
+            && !(requirements.constraints.is_empty() && requirements.acceptance_criteria.is_empty())
+        {
+            let evidence = serde_json::to_string(&requirements)
+                .map_err(|_| self.reject_context("worker_prompt_invalid"))?;
+            self.append_task_field(&mut base, "requirements", &evidence)?;
+        }
         if !references.is_empty() {
-            if base.pop() != Some('}') {
-                return Err(self.reject_context("worker_prompt_invalid"));
-            }
-            if !base.ends_with('{') {
-                base.push(',');
-            }
-            base.push_str("\"references\":");
             let evidence = serde_json::to_string(&references)
                 .map_err(|_| self.reject_context("reference_encoding_failed"))?;
-            base.push_str(&evidence);
-            base.push('}');
+            self.append_task_field(&mut base, "references", &evidence)?;
         }
         if !native {
             base = self.prompt_with_chat(base)?;
         }
         self.bounded_prompt(base)
+    }
+
+    fn append_task_field(
+        &self,
+        base: &mut String,
+        key: &'static str,
+        value: &str,
+    ) -> Result<(), RunErrorCode> {
+        if base.pop() != Some('}') {
+            return Err(self.reject_context("worker_prompt_invalid"));
+        }
+        if !base.ends_with('{') {
+            base.push(',');
+        }
+        base.push('"');
+        base.push_str(key);
+        base.push_str("\":");
+        base.push_str(value);
+        base.push('}');
+        Ok(())
     }
 
     pub(crate) fn prompt_with_chat(&self, base: String) -> Result<String, RunErrorCode> {
@@ -195,17 +226,24 @@ fn history(c: &Connection, id: &str) -> Result<Vec<CompletedChatTurn>> {
     let mut turns = Vec::new();
     let mut bytes = 2;
     let mut stmt = c.prepare(
-        "SELECT m.text,r.output FROM worker_runs r
+        "SELECT m.text,r.output,h.operation_id IS NOT NULL FROM worker_runs r
          LEFT JOIN worker_chat_messages m USING(attempt_id,operation_id)
+         LEFT JOIN worker_stop_boundaries h USING(operation_id)
          WHERE r.attempt_id=? AND r.reaped=1 AND r.dispatch='dispatched'
-           AND r.error_code IS NULL AND (m.seq IS NULL OR m.status='replied')
+           AND ((r.error_code IS NULL AND (m.seq IS NULL OR m.status='replied'))
+             OR (r.error_code='user_cancelled' AND h.operation_id IS NOT NULL))
          ORDER BY r.generation DESC",
     )?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
+        let assistant: String = row.get(1)?;
         let turn = CompletedChatTurn {
             user: row.get(0)?,
-            assistant: row.get(1)?,
+            assistant: if row.get::<_, bool>(2)? {
+                format!("[User stopped this reply; partial output follows.]\n{assistant}")
+            } else {
+                assistant
+            },
         };
         let original = turn.user.is_none();
         bytes += serde_json::to_vec(&turn)
@@ -256,8 +294,14 @@ pub(super) fn next(c: &Connection, id: &str) -> Result<Option<Next>> {
     }
     let pending = c
         .query_row(
-            "SELECT seq,text,status FROM worker_chat_messages
-             WHERE attempt_id=? AND status!='replied' ORDER BY seq LIMIT 1",
+            "SELECT m.seq,m.text,m.status FROM worker_chat_messages m
+             WHERE m.attempt_id=? AND m.status!='replied'
+             AND NOT EXISTS (SELECT 1 FROM worker_stop_boundaries h WHERE h.operation_id=m.operation_id)
+             AND NOT (m.status='undelivered' AND EXISTS (
+                SELECT 1 FROM worker_operation_models s JOIN worker_runs r USING(operation_id)
+                WHERE r.operation_id=m.operation_id AND r.dispatch='not_dispatched' AND r.reaped=1
+                  AND s.selection!=s.previous))
+             ORDER BY m.seq LIMIT 1",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)),
         )
@@ -291,7 +335,13 @@ fn sealed(c: &Connection, id: &str) -> Result<bool> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM worker_chat_finish_requests WHERE attempt_id=?1)
          AND NOT EXISTS(SELECT 1 FROM worker_chat_messages
-                        WHERE attempt_id=?1 AND status!='replied')",
+                        WHERE attempt_id=?1 AND status!='replied'
+                        AND NOT EXISTS (SELECT 1 FROM worker_stop_boundaries h
+                                        WHERE h.operation_id=worker_chat_messages.operation_id)
+                        AND NOT (status='undelivered' AND EXISTS (
+                           SELECT 1 FROM worker_operation_models s JOIN worker_runs r USING(operation_id)
+                           WHERE r.operation_id=worker_chat_messages.operation_id
+                             AND r.dispatch='not_dispatched' AND r.reaped=1 AND s.selection!=s.previous)))",
         [id],
         |r| r.get(0),
     )
@@ -312,6 +362,80 @@ pub(super) fn bind(c: &Connection, run: &WorkerRun) -> Result<()> {
     {
         return Err(Error::InvalidQuery);
     }
+    Ok(())
+}
+
+pub(super) fn requested_selection(c: &Connection, sequence: u64) -> Result<Option<AgentSelection>> {
+    let raw = c
+        .query_row(
+            "SELECT selection FROM worker_message_models WHERE seq=?",
+            [sequence],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.map(super::store::parse).transpose()
+}
+
+pub(super) fn effective_selection(c: &Connection, attempt: &str) -> Result<AgentSelection> {
+    super::store::parse(c.query_row(
+        "SELECT coalesce((SELECT m.selection FROM worker_runs r
+          LEFT JOIN worker_operation_models m USING(operation_id)
+          WHERE r.attempt_id=k.attempt_id AND r.dispatch='dispatched'
+          ORDER BY r.generation DESC LIMIT 1),k.selection_json)
+         FROM worker_control k WHERE attempt_id=?",
+        [attempt],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn bind_model(c: &Connection, run: &WorkerRun, previous: &AgentSelection) -> Result<()> {
+    let json = |selection| serde_json::to_string(selection).map_err(|_| Error::InvalidQuery);
+    c.execute(
+        "INSERT INTO worker_operation_models VALUES(?,?,?,?)",
+        params![
+            run.operation_id,
+            json(&run.selection)?,
+            json(previous)?,
+            run.native_epoch
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn native_epoch(c: &Connection, attempt: &str) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT m.session_epoch FROM worker_runs r LEFT JOIN worker_operation_models m USING(operation_id)
+         WHERE r.attempt_id=? AND r.dispatch='dispatched' ORDER BY r.generation DESC LIMIT 1",
+        [attempt],
+        |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten())
+}
+
+pub(super) fn stopped_boundary(c: &Connection, attempt: &str) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_stop_boundaries h WHERE h.operation_id=(
+           SELECT operation_id FROM worker_runs WHERE attempt_id=? AND dispatch='dispatched'
+           ORDER BY generation DESC LIMIT 1))",
+        [attempt],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn stop_boundary(c: &Connection, job: &Job, oid: &str) -> Result<()> {
+    let aid = &job.run.attempt.attempt_id;
+    c.execute(
+        "INSERT INTO worker_stop_boundaries VALUES(?,?)",
+        params![job.run.operation_id, oid],
+    )?;
+    c.execute(
+        "INSERT INTO worker_chat_attempts(attempt_id,state,clean_oid) VALUES(?,'open',?)
+         ON CONFLICT(attempt_id) DO UPDATE SET clean_oid=excluded.clean_oid",
+        params![aid, oid],
+    )?;
+    c.execute(
+        "UPDATE worker_chat_messages SET status='failed' WHERE operation_id=? AND status='dispatching'",
+        [&job.run.operation_id],
+    )?;
     Ok(())
 }
 
@@ -404,6 +528,14 @@ pub(super) fn retire(c: &Connection, id: &str, claimed: &str) -> Result<()> {
     close(c, id)
 }
 
+pub(super) fn hold(c: &Connection, id: &str, claimed: &str) -> Result<()> {
+    c.execute(
+        "UPDATE worker_chat_messages SET status=? WHERE attempt_id=? AND status='dispatching'",
+        params![claimed, id],
+    )?;
+    Ok(())
+}
+
 // Prepared cancellation and replacement happen outside this service. Do not
 // overwrite evidence for a still-running owner; it must report reap first.
 pub(super) fn sweep(c: &Connection) -> Result<()> {
@@ -412,7 +544,9 @@ pub(super) fn sweep(c: &Connection) -> Result<()> {
          JOIN lifecycle_worker_attempts w USING(attempt_id)
          LEFT JOIN lifecycle_current_workers x USING(attempt_id,build_id,slice_id,project_id)
          WHERE a.state!='closed' AND (x.attempt_id IS NULL
-           OR w.state IN ('cancelled','failed','needs_attention','completed'))
+           OR w.state IN ('cancelled','failed','completed')
+           OR (w.state='needs_attention' AND NOT EXISTS (
+                SELECT 1 FROM worker_user_pauses u WHERE u.attempt_id=a.attempt_id)))
            AND NOT EXISTS(SELECT 1 FROM worker_runs r WHERE r.attempt_id=w.attempt_id AND r.reaped=0)",
     )?.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>>>()?;
     for id in stale {
@@ -443,16 +577,21 @@ pub(super) fn park(c: &Connection) -> Result<()> {
 // A known non-send can be released only by explicit Resume All. Preserve the
 // reaped operation as a non-dispatched generation, never an answer.
 pub(super) fn release(c: &Connection, build: &str) -> Result<()> {
+    release_attempt(c, build, None)
+}
+
+pub(super) fn release_attempt(c: &Connection, build: &str, attempt: Option<&str>) -> Result<()> {
     c.execute(
         "UPDATE worker_chat_messages SET status='queued',operation_id=NULL WHERE status='dispatching'
          AND EXISTS(SELECT 1 FROM worker_runs r JOIN worker_control k USING(attempt_id)
            JOIN lifecycle_current_workers x USING(attempt_id)
            JOIN lifecycle_worker_attempts w USING(attempt_id,build_id,slice_id,project_id)
-           WHERE x.build_id=? AND r.operation_id=worker_chat_messages.operation_id
+           WHERE x.build_id=?1 AND (?2 IS NULL OR r.attempt_id=?2)
+             AND r.operation_id=worker_chat_messages.operation_id
              AND r.attempt_id=worker_chat_messages.attempt_id AND r.dispatch='not_dispatched'
              AND r.reaped=1 AND r.generation+1=w.version AND w.state IN ('paused','interrupted')
              AND k.safe=1 AND k.intent='resume' AND k.permission_id IS NULL AND k.checkpoint IS NULL)",
-        [build],
+        params![build, attempt],
     )?;
     Ok(())
 }

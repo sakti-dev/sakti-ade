@@ -1,18 +1,190 @@
 import { expect, open, test } from "nsh/test";
 
-test("release fixture opens a compact Build failure alongside the real conversation", async () => {
+test("Mission scripts stay pinned in the terminal list while manual shells can close", async () => {
   const app = await open("./ReleasePreview.tsx", {
     width: 1120,
     height: 900,
     platform: "linux",
     reducedMotion: true,
   });
+  await app.keyboard.press("ctrl+`");
+  await app.waitFor("label:Focus split App + Logs");
+  await app.waitFor("label:Focus script test");
+  expect(app.shows("label:Focus script app")).toBe(false);
+  expect(app.shows("label:Focus script logs")).toBe(false);
+  expect(app.shows("label:Run app")).toBe(false);
+  expect(app.shows("label:Stop app")).toBe(false);
+  expect(app.requests().every((request) => request.method === "GET")).toBe(true);
+  await app.press("label:Scripts");
+  await app.waitFor("Sakti can’t access the Project checkout.");
+  await app.waitFor("label:Run app");
+  await app.press("label:Open App + Logs split");
+  expect(app.shows("label:Scripts in App + Logs")).toBe(false);
+  expect(app.shows("label:Open script app")).toBe(true);
+  expect(app.shows("label:Open script logs")).toBe(true);
+  expect(app.shows("label:Run App + Logs in split terminals")).toBe(false);
+  await app.press("label:Run app");
+  await app.press("label:Run logs");
+  await app.waitFor("label:Focus split App + Logs");
+  await app.waitFor("label:Stop app");
+  await app.waitFor("label:Stop logs");
+  await app.press("label:Stop app");
+  await app.waitFor("label:Rerun app");
+  expect(app.shows("label:Stop logs")).toBe(true);
+  await app.press("label:New terminal");
+  await app.waitFor("label:Close Local shell");
+  await app.press("label:Close Local shell");
+  await app.waitFor("label:Close Local shell", { state: "gone" });
+  await app.press("label:Focus split App + Logs");
+  await app.waitFor("label:Rerun app");
+  expect(app.shows("label:Close app")).toBe(false);
+  await app.press("label:Rerun app");
+  await app.waitFor("label:Restart app");
+  await app.press("label:Inbox");
+  expect(app.shows("label:Restart app")).toBe(false);
+  expect(app.shows("label:Focus split App + Logs")).toBe(true);
+});
+
+test("Mission Git opens both Worker diffs from a single file row", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 900,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Update release status");
+  await app.press("label:Git");
+  const file = "label:Desktop / src/release.ts";
+  await app.waitFor(file);
+  expect(app.count(file)).toBe(1);
+  expect(app.shows("2 Workers")).toBe(true);
+  expect(app.shows("Sample changes")).toBe(false);
+  await app.press(file);
+  await app.waitFor("role:tab[Diff: Desktop / src/release.ts]");
+  await app.waitFor("label:Desktop implementation · Staged");
+  await app.waitFor("label:Release smoke tests · Unstaged");
+  await app.waitFor("text:release-v2");
+  await app.waitFor("text:release-smoke-v2");
+  await app.press("label:View all changes");
+  await app.waitFor("role:tab[All Mission changes]");
+  await app.press("label:Show changes for Desktop / src/release.ts");
+  await app.waitFor("label:Release smoke tests · Unstaged");
+
+  await app.press("label:Inbox");
+  await app.press("label:Fix the export crash");
+  await app.press("label:Git");
+  await app.waitFor("label:API / README.md");
+  expect(app.shows(file)).toBe(false);
+  expect(app.shows("role:tab[Diff: Desktop / src/release.ts]")).toBe(false);
+});
+
+test("Files follows the selected Mission and keeps a ready project accessible", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 900,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Update release status");
+  await app.press("label:Files");
+  await app.waitFor("role:tree[Desktop files]");
+  expect(app.shows("Sample files")).toBe(false);
+  await app.press("role:tab[API worktree]");
+  await app.waitFor("This project’s worktree needs attention.");
+  expect(app.shows("role:treeitem[status.txt]")).toBe(false);
+  await app.press("role:tab[Desktop worktree]");
+  await app.press("role:treeitem[status.txt] >> text:status.txt");
+  await app.waitFor("role:tab[Desktop / status.txt]");
+  await app.waitFor("text:v2");
+
+  await app.press("label:Inbox");
+  await app.press("label:Fix the export crash");
+  await app.press("label:Files");
+  await app.waitFor("role:treeitem[README.md]");
+  expect(app.shows("role:treeitem[status.txt]")).toBe(false);
+  expect(app.shows("role:tab[Desktop / status.txt]")).toBe(false);
+});
+
+test("Worker preview stops quietly and shows pending and applied model changes", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1000,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Fix the export crash");
+  await app.waitFor("Orchestration");
+  await app.press("label:Open Worker: API implementation");
+  await app.waitFor("Fix the server crash when an export is cancelled.");
+  expect(app.shows("3 references")).toBe(true);
+  expect(app.shows("Acceptance criteria")).toBe(false);
+  await app.press("label:Leader handoff");
+  await app.waitFor("Acceptance criteria");
+  await app.press("API / docs/export-cancellation.md");
+  await app.waitFor("Return the cancellation response after stopping the export job.");
+  await app.press("role:tab[Worker: API implementation]");
+  await app.press("label:Leader handoff");
+  await app.press("Stop Worker");
+  await app.waitFor("Stopped by you");
+  expect(app.shows("Help requested")).toBe(false);
+  expect(app.shows("Ask Leader for help")).toBe(true);
+  await app.press("Resume Worker");
+  await app.press("label:Model and runtime: Codex · GPT-6 Luna Low");
+  await app.press("role:tab[Codex]");
+  await app.press("role:option[GPT-6 Astra]");
+  await app.keyboard.press("escape");
+  await app.waitFor("Model switch pending");
+  await app.type("label:Message Worker", "Check the cancellation tests.");
+  await app.press("id:composer-send");
+  await app.waitFor("Model changed");
+  expect(app.shows("Model switch pending")).toBe(false);
+
+  await app.press("label:Model and runtime: Codex · GPT-6 Astra Low");
+  await app.press("role:tab[Pi]");
+  await app.press("role:option[GPT-6 Luna]");
+  await app.keyboard.press("escape");
+  await app.waitFor("Context handoff pending");
+  await app.type("label:Message Worker", "Continue the audit in Pi.");
+  await app.press("id:composer-send");
+  await app.press("Handoff and send");
+  await app.waitFor("Runtime handoff");
+  expect(app.shows("Context handoff pending")).toBe(false);
+});
+
+test("release fixture lists runtimes in the Settings model picker", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 900,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Settings");
+  await app.waitFor("label:Manage Pi");
+  await app.press("label:Model and runtime: Mistral Vibe · Devstral 2");
+  await app.waitFor("role:tab[Codex]");
+  expect(app.shows("role:tab[Mistral Vibe]")).toBe(true);
+  expect(app.shows("role:tab[Pi]")).toBe(true);
+  await app.press("role:tab[Google Antigravity]");
+  expect(app.enabled("role:option[Runtime default model]")).toBe(false);
+  await app.press("role:tab[Codex]");
+  expect(app.enabled("role:option[GPT-6 Luna]")).toBe(true);
+});
+
+test("release fixture shows Build preparation failure and recovery in the conversation", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 900,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Captain");
   await app.waitFor("Mission proposal");
   expect(app.layout("id:workspace-brand")!.x).toBe(app.layout("id:inbox-heading")!.x);
   await app.waitFor("The runtime took too long. You can send a new message.");
   await app.press("label:Update release status");
   await app.waitFor("id:mission-transcript");
-  await app.waitFor("Build needs attention");
+  await app.waitFor("Build preparation failed");
+  expect(app.shows("id:mission-header >> text:Build preparation failed")).toBe(false);
   const workspaceHeader = app.layout("id:workspace-header")!;
   const missionHeader = app.layout("id:mission-header")!;
   const title = app.layout("id:mission-header-title")!;
@@ -50,15 +222,24 @@ test("release fixture opens a compact Build failure alongside the real conversat
   expect(app.shows("id:captain-entry")).toBe(true);
   expect(app.shows("id:workspace-brand")).toBe(true);
   expect(app.shows("id:workspace-brand-mark")).toBe(true);
-  expect(app.shows("Preparation failed")).toBe(false);
-  expect(app.shows("The registered checkout is unavailable.")).toBe(false);
-  await app.press("label:Build needs attention");
   await app.waitFor("The registered checkout is unavailable.");
   expect(app.shows("Technical details")).toBe(true);
+  const details = app.layout("label:Technical details")!;
+  const retry = app.layout("Retry remaining worktrees")!;
+  expect(retry.x).toBeGreaterThan(details.x + details.width);
+  expect(Math.abs(retry.y - details.y)).toBeLessThan(10);
+  await app.press("label:Technical details");
+  await app.waitFor("refs/heads/main");
+  await app.press("label:Hide technical details");
+  expect(app.shows("refs/heads/main")).toBe(false);
   expect(app.shows("Could not sync the Mission. Retrying…")).toBe(false);
   expect(app.shows("Refresh worktree status")).toBe(false);
+  await app.type("label:Message Leader", "Keep this draft");
+  await app.press("Ask Leader");
+  await app.waitFor("Restore the registered API checkout, then I can retry preparation.");
+  expect(app.shows("Keep this draft")).toBe(true);
   await app.press("Retry remaining worktrees");
-  expect(app.shows("label:Build needs attention")).toBe(false);
+  await app.waitUntil(() => !app.shows("Build preparation failed"));
   expect(app.shows("Worktrees ready")).toBe(false);
   expect(app.shows("View worktrees")).toBe(false);
   expect(app.shows("id:mission-transcript")).toBe(true);
@@ -71,6 +252,7 @@ test("release fixture shows activity details and the hover timestamp", async () 
     platform: "linux",
     reducedMotion: true,
   });
+  await app.press("label:Captain");
   await app.waitFor("Mission proposal");
   const interruptionNotices = app.texts().filter((text) => text === "Interrupted").length;
   expect(app.shows("9:07 PM")).toBe(false);
@@ -102,7 +284,9 @@ test("release fixture approves a Captain proposal through the native chat card",
     platform: "linux",
     reducedMotion: true,
   });
+  await app.press("label:Captain");
   await app.waitFor("Open proposal");
+  expect(app.shows("id:proposal-approved-status")).toBe(false);
   expect(app.shows("main")).toBe(true);
   expect(app.shows("Revision 1")).toBe(false);
   expect(app.shows("Leader: mistral-vibe · devstral-2 · no profile")).toBe(false);
@@ -125,6 +309,22 @@ test("release fixture approves a Captain proposal through the native chat card",
   await app.waitFor(
     "I drafted the audit event schema. Please review the retention rules before we start Build.",
   );
+  const files = "id:specification-checkpoint-files >> text:";
+  await app.waitFor(files + "API / openspec/changes/audit-events/proposal.md");
+  expect(app.shows(files + "API / openspec/changes/audit-events/specs/audit/spec.md")).toBe(true);
+  await app.press(files + "Desktop / docs/audit-events-plan.md");
+  await app.waitFor("Add an integration test for role changes.");
+  await app.press("role:tab[Chat]");
+  await app.press("Open spec");
+  await app.press("Approve specification revision 1");
+  await app.press("Review Build");
+  await app.waitFor(
+    "id:build-review-specification-files >> text:Desktop / docs/audit-events-plan.md",
+  );
+  expect(app.shows("Approve Build for revision 1")).toBe(true);
+  await app.press("label:Captain");
+  await app.waitFor("id:proposal-approved-status");
+  expect(app.shows("Open Mission")).toBe(true);
 });
 
 test("release fixture opens a distinct Explore chat tab per subagent run", async () => {
@@ -134,6 +334,7 @@ test("release fixture opens a distinct Explore chat tab per subagent run", async
     platform: "linux",
     reducedMotion: true,
   });
+  await app.press("label:Captain");
   await app.waitFor("Worked for 2m 9s");
   expect(app.shows("View exploration")).toBe(false);
   await app.type("id:plan-message", "Keep this Captain draft");

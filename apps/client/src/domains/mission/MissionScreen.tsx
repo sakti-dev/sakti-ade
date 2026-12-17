@@ -1,11 +1,14 @@
 import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from "nsh";
+import type { ExploreRun } from "~/contracts/chat";
+import { ExploreTranscript, type ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
+import { FileWorkspace, repositoryTabs } from "~/domains/repository/FileWorkspace";
+import type { useRepositoryFiles } from "~/domains/repository/useRepositoryFiles";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { BuildPanel } from "./build/BuildPanel";
 import { SpecifyPanel } from "./specify/SpecifyPanel";
 import { WorkSliceGraph } from "./work-slices/WorkSliceGraph";
 import { useWorkSlices, type WorkSlice } from "./work-slices/work-slices";
 import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
-import { WorkerAttemptPicker } from "~/domains/workers/chat/WorkerAttemptPicker";
 import { WorkerChatPanel } from "~/domains/workers/chat/WorkerChatPanel";
 import { missionTab, useWorkerTabs } from "~/domains/workers/chat/useWorkerTabs";
 import { phaseLabel, useMissionLifecycle } from "./useMissionLifecycle";
@@ -13,9 +16,12 @@ import { useMissionBrief } from "./useMissionBrief";
 
 type Props = {
   missionId: string;
+  files?: ReturnType<typeof useRepositoryFiles>;
   mountHeader?: (render: () => JSX.Element) => () => void;
   onMissing?(id: string): void;
 };
+const specificationTab = "specification";
+
 function MissionContent(props: Props) {
   const { value, notice, busy, uncertain, retry } = useMissionBrief(props);
   const lifecycle = useMissionLifecycle(props.missionId, () => props.onMissing?.(props.missionId));
@@ -25,29 +31,98 @@ function MissionContent(props: Props) {
   };
   const buildId = () => lifecycle.state()?.build.build_id;
   const work = useWorkSlices(props.missionId, buildId);
-  const workers = useWorkerTabs();
+  const selected = signal(missionTab);
+  const workers = useWorkerTabs(selected);
+  const specificationOpen = signal(false);
+  const documents = signal<ChatDocument[]>([]);
+  const explorations = signal<{ id: string; run: () => ExploreRun }[]>([]);
+  const files = props.files;
+  if (files) {
+    let handled = untracked(files.lastOpened);
+    effect(() => {
+      const opened = files.lastOpened();
+      if (opened && opened !== handled) untracked(() => selected.set(opened.id));
+      handled = opened;
+    });
+  }
+  const fileTabs = () => (files ? repositoryTabs(files) : []);
+  const repositorySelected = () => files?.tabs().some((tab) => tab.id === selected());
+  function openSpecification() {
+    specificationOpen.set(true);
+    selected.set(specificationTab);
+  }
+  function openDocument(document: ChatDocument) {
+    if (!documents().some(({ id }) => id === document.id))
+      documents.update((tabs) => [...tabs, document]);
+    selected.set(document.id);
+  }
+  function openExplore(run: () => ExploreRun) {
+    const id = "explore:" + run().id;
+    if (!explorations().some((item) => item.id === id)) {
+      explorations.update((items) => [...items, { id, run }]);
+    }
+    selected.set(id);
+  }
+  function selectTab(id: string) {
+    if (files?.tabs().some((tab) => tab.id === id)) files.selectTab(id);
+    selected.set(id);
+  }
+  function closeTab(id: string) {
+    if (id === missionTab) return;
+    if (id === specificationTab) {
+      specificationOpen.set(false);
+    } else if (documents().some((document) => document.id === id)) {
+      documents.update((tabs) => tabs.filter((document) => document.id !== id));
+    } else if (id.startsWith("explore:")) {
+      explorations.update((items) => items.filter((item) => item.id !== id));
+    } else if (files?.tabs().some((tab) => tab.id === id)) {
+      files.closeTab(id);
+    } else {
+      workers.close(id);
+      return;
+    }
+    if (selected() === id) selected.set(missionTab);
+  }
   effect(() => {
     const slices = work.graph()?.slices;
     if (slices) untracked(() => workers.bindWaiting(slices));
   });
-  const missionOpen = () => workers.selected() === missionTab;
+  const missionOpen = () => selected() === missionTab;
   const liveSlice = (id: string) => work.graph()?.slices.find((slice) => slice.id === id);
   const projectName = (id: string) =>
     value()?.projects.find((project) => project.project_id === id)?.name ?? "Project";
   const openSlice = (slice: WorkSlice) => workers.open(slice, slice.attempt?.attempt_id ?? null);
-  const renderWorkSlices = () => (
-    <WorkSliceGraph
-      slices={work.graph()?.slices ?? []}
-      state={work.graph()?.graph_state}
-      notice={work.notice()}
-      projectName={projectName}
-      openSlice={openSlice}
-    />
+  const renderBuildActivity = (
+    ask: (build: string, text: string) => void,
+    canAsk: () => boolean,
+  ) => (
+    <>
+      <If when={buildId()}>
+        {(id) => (
+          <BuildPanel
+            missionId={props.missionId}
+            buildId={id()}
+            compact
+            projectName={projectName}
+            readOnly={lifecycle.unavailable() || lifecycle.state()?.phase !== "build"}
+            onAskLeader={ask}
+            canAskLeader={canAsk}
+          />
+        )}
+      </If>
+      <WorkSliceGraph
+        slices={work.graph()?.slices ?? []}
+        state={work.graph()?.graph_state}
+        notice={work.notice()}
+        projectName={projectName}
+        openSlice={openSlice}
+      />
+    </>
   );
   const approved = signal(false);
   const reviewing = signal(false);
   const reviewBuild = () => {
-    workers.selected.set(missionTab);
+    selected.set(missionTab);
     reviewing.set(true);
     void lifecycle.refresh();
   };
@@ -81,17 +156,6 @@ function MissionContent(props: Props) {
           {phase()}
         </Text>
       </View>
-      <If when={buildId()}>
-        {(id) => (
-          <BuildPanel
-            missionId={props.missionId}
-            buildId={id()}
-            compact
-            projectName={projectName}
-            readOnly={lifecycle.unavailable() || lifecycle.state()?.phase !== "build"}
-          />
-        )}
-      </If>
       <If when={showBuildReview()}>
         <ActionButton
           variant="secondary"
@@ -101,15 +165,48 @@ function MissionContent(props: Props) {
       </If>
     </View>
   );
-  if (props.mountHeader) cleanup(props.mountHeader(renderHeader));
+  const mountHeader = props.mountHeader;
+  if (mountHeader) {
+    let mounted = true;
+    let removeHeader: (() => void) | undefined;
+    queueMicrotask(() => {
+      if (mounted) removeHeader = mountHeader(renderHeader);
+    });
+    cleanup(() => {
+      mounted = false;
+      removeHeader?.();
+    });
+  }
   return (
     <View class="min-h-0 flex-1 bg-background">
       {!props.mountHeader && renderHeader()}
-      <If when={workers.tabs().length > 0}>
+      <If
+        when={
+          specificationOpen() ||
+          documents().length ||
+          explorations().length ||
+          workers.tabs().length ||
+          fileTabs().length
+        }
+      >
         <WorkspaceTabs
           label="Mission tabs"
           items={[
-            { id: missionTab, label: "Mission", description: "Mission", closable: false },
+            { id: missionTab, label: "Chat", description: "Chat", closable: false },
+            ...(specificationOpen()
+              ? [{ id: specificationTab, label: "Specification", description: "Specification" }]
+              : []),
+            ...documents().map(({ id, title, description }) => ({
+              id,
+              label: title,
+              description: description ?? title,
+            })),
+            ...fileTabs(),
+            ...explorations().map(({ id, run }) => ({
+              id,
+              label: "Explore · " + run().title,
+              description: "Explore: " + run().title,
+            })),
             ...workers.tabs().map((tab) => ({
               id: tab.id,
               label: tab.slice.title,
@@ -121,10 +218,10 @@ function MissionContent(props: Props) {
                   : ""),
             })),
           ]}
-          selected={workers.selected()}
-          onSelect={workers.selected.set}
-          onClose={workers.close}
-          onEmpty={() => workers.selected.set(missionTab)}
+          selected={selected()}
+          onSelect={selectTab}
+          onClose={closeTab}
+          onEmpty={() => selected.set(missionTab)}
         />
       </If>
       <If when={lifecycle.unavailable()}>
@@ -139,7 +236,13 @@ function MissionContent(props: Props) {
         <Text class="px-4 py-2 text-sm text-muted-foreground">Loading Mission phase…</Text>
       </If>
       <If when={lifecycle.state() !== undefined || !!value()}>
-        <View class={!missionOpen() || showBuildReview() ? "hidden" : "min-h-0 flex-1"}>
+        <View
+          class={
+            selected() === specificationTab || (missionOpen() && !showBuildReview())
+              ? "min-h-0 flex-1"
+              : "hidden"
+          }
+        >
           <SpecifyPanel
             missionId={props.missionId}
             readOnly={!!lifecycle.state() || lifecycle.unavailable()}
@@ -155,28 +258,52 @@ function MissionContent(props: Props) {
             retryLeader={lifecycle.state() ? undefined : () => void retry()}
             retryBusy={busy()}
             retryUncertain={!!uncertain()}
-            workSlices={buildId() ? renderWorkSlices : undefined}
+            buildActivity={buildId() ? renderBuildActivity : undefined}
+            showSpecification={selected() === specificationTab}
+            onOpenSpecification={openSpecification}
+            onOpenDocument={openDocument}
+            onOpenExplore={openExplore}
           />
         </View>
       </If>
       <If when={reviewing() && !buildId()}>
-        <View class={showBuildReview() ? "min-h-0 flex-1" : "hidden"}>
+        <View class={missionOpen() && showBuildReview() ? "min-h-0 flex-1" : "hidden"}>
           <Scroll class="flex-1">
             <View class="gap-3 p-4">
               <BuildPanel
                 missionId={props.missionId}
                 readOnly={lifecycle.unavailable() || !approved()}
                 onBuildRecorded={() => void lifecycle.refresh()}
+                onOpenDocument={openDocument}
               />
             </View>
           </Scroll>
         </View>
       </If>
+      {files && (
+        <View class={repositorySelected() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+          <FileWorkspace files={files} embedded />
+        </View>
+      )}
+      <Each of={explorations()} key={(item) => item.id}>
+        {(item) => (
+          <View class={selected() === item().id ? "min-h-0 flex-1" : "hidden"}>
+            <ExploreTranscript run={item().run()} assignedBy="Leader" />
+          </View>
+        )}
+      </Each>
+      <Each of={documents()} key={(document) => document.id}>
+        {(document) => (
+          <View class={selected() === document().id ? "min-h-0 flex-1" : "hidden"}>
+            {document().render()}
+          </View>
+        )}
+      </Each>
       <If when={buildId()}>
         {(build) => (
           <Each of={workers.tabs()} key={(tab) => tab.id}>
             {(tab) => {
-              const active = () => workers.selected() === tab().id;
+              const active = () => selected() === tab().id;
               const currentAttempt = () => liveSlice(tab().slice.id)?.attempt?.attempt_id;
               const attempt = () => tab().attempt;
               const scope = () => ({
@@ -186,13 +313,6 @@ function MissionContent(props: Props) {
               });
               return (
                 <View class={active() ? "min-h-0 flex-1" : "hidden"}>
-                  <WorkerAttemptPicker
-                    target={scope()}
-                    selected={attempt() ?? null}
-                    onOpen={(attemptId) =>
-                      workers.open(liveSlice(tab().slice.id) ?? tab().slice, attemptId)
-                    }
-                  />
                   <If
                     when={attempt()}
                     else={
@@ -210,6 +330,8 @@ function MissionContent(props: Props) {
                             project={projectName(tab().slice.project_id)}
                             visible={active()}
                             current={currentAttempt() === id()}
+                            projects={value()?.projects ?? []}
+                            onOpenDocument={openDocument}
                           />
                         )}
                       </Each>
@@ -230,6 +352,7 @@ export function MissionScreen(props: Props): JSX.Element {
       {(id) => (
         <MissionContent
           missionId={id()}
+          files={props.files}
           mountHeader={props.mountHeader}
           onMissing={props.onMissing}
         />

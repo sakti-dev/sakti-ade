@@ -1,17 +1,13 @@
 import { createMotion, effect, Text, View, type JSX } from "nsh";
 import type { PlanTurn } from "./plan-api";
 import { MissionProposalCard } from "~/domains/mission/proposals/MissionProposalCard";
-import {
-  useCaptainConversation,
-  type CaptainScope,
-  type ConversationLink,
-} from "./hooks/useCaptainConversation";
+import type { useCaptainConversation } from "./hooks/useCaptainConversation";
 import { ChatComposer } from "../chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
 import { ExploreRunTabs } from "~/domains/chat/components/ExploreRunTabs";
 import { useCaptainProposals } from "./hooks/useCaptainProposals";
-import { useModelPicker } from "~/domains/agents/useModelPicker";
+import type { useModelPicker } from "~/domains/agents/useModelPicker";
 
 const turnFeedback = {
   harness_unavailable:
@@ -34,16 +30,16 @@ function failureText(turn: PlanTurn) {
 }
 
 export function CaptainScreen(props: {
-  scope: CaptainScope;
+  conversation: ReturnType<typeof useCaptainConversation>;
+  picker: ReturnType<typeof useModelPicker>;
   projectScope?: JSX.Element;
   settingsOpen?: boolean;
   onOpenMission: (id: string) => void;
-  onConnectionChange: (connection: ConversationLink) => void;
 }) {
   const entrance = createMotion({ enter: "fadeInUp", duration: 240 });
-  const picker = useModelPicker();
+  const picker = props.picker;
   const { turns, draft, link, sending, notice, running, canSend, send, defaultSelection, refresh } =
-    useCaptainConversation(props.scope, picker.selection);
+    props.conversation;
   let visitedSettings = false;
   effect(() => {
     if (props.settingsOpen) visitedSettings = true;
@@ -52,7 +48,6 @@ export function CaptainScreen(props: {
       void refresh();
     }
   });
-  effect(() => props.onConnectionChange(link()));
   const proposalFor = useCaptainProposals(() => !!turns().length && link() === "online");
 
   return (

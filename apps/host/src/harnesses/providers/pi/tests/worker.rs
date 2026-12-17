@@ -163,6 +163,7 @@ assert "DUMMY_OPENAI_ONLY" not in " ".join(args)"#)
         )
         .unwrap();
         let run = WorkerRun {
+    native_epoch: None,
             build: BuildKey {
                 mission_id: MISSION.into(),
                 build_id: BUILD.into(),

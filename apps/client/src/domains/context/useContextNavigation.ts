@@ -1,16 +1,17 @@
-import { effect, signal, type ScrollRef } from "nsh";
+import { computed, signal, type ScrollRef } from "nsh";
 
 export const contextSections = ["Instructions", "History", "References"] as const;
 type Section = (typeof contextSections)[number];
 
 export function useContextNavigation(conversationId: () => string) {
-  const section = signal<Section>("Instructions");
+  const scope = computed(() => ({ conversation: conversationId() }));
+  const selection = signal<{ scope: ReturnType<typeof scope>; section: Section }>();
+  const section = () => {
+    const current = selection();
+    return current && current.scope === scope() ? current.section : "Instructions";
+  };
   const offsets = new Map<Section, number>();
   let scroller: ScrollRef | undefined;
-  effect(() => {
-    conversationId();
-    section.set("Instructions");
-  });
   return {
     section,
     setScroller: (ref: ScrollRef) => {
@@ -18,7 +19,7 @@ export function useContextNavigation(conversationId: () => string) {
     },
     measure: (label: Section, top: number) => offsets.set(label, top),
     jump: (label: Section) => {
-      section.set(label);
+      selection.set({ scope: scope(), section: label });
       scroller?.scrollTo({
         y: label === "Instructions" ? 0 : (offsets.get(label) ?? 0),
         animated: false,

@@ -14,6 +14,7 @@ import theme from "~/theme.json";
 import { InWindowPopover } from "~/shared/ui/InWindowPopover";
 import { optionLabel, useModelPicker } from "./useModelPicker";
 import type { AgentSelection } from "~/contracts/agent-selection";
+import type { AgentOption } from "./api";
 
 type Picker = ReturnType<typeof useModelPicker>;
 const icons: Record<string, string> = {
@@ -33,6 +34,11 @@ const runtimeNames = new Map([
 ]);
 const rowClass =
   "h-8 min-w-0 flex-row items-center justify-between gap-2 rounded-md px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring";
+const isSpeedToggle = ({ option_id, values }: AgentOption) =>
+  option_id === "speed" &&
+  values.length === 2 &&
+  values.includes("standard") &&
+  values.includes("fast");
 
 function Icon(props: { name: string; filled?: boolean }) {
   const src = () => {
@@ -68,7 +74,7 @@ function RuntimeTab(props: { picker: Picker; id: string; label: string }) {
 function ModelOptions(props: { picker: Picker; compact: boolean }) {
   const picker = props.picker;
   const options = () =>
-    picker.selected()?.agent.options.filter((option) => option.option_id !== "speed") ?? [];
+    picker.selected()?.agent.options.filter((option) => !isSpeedToggle(option)) ?? [];
   return (
     <Scroll
       class={
@@ -130,8 +136,11 @@ export function ComposerModelPicker(props: {
   picker: Picker;
   disabled?: boolean;
   defaultSelection?: AgentSelection | null;
+  settings?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const picker = props.picker;
+  const setOpen = (open: boolean) => (props.onOpenChange ?? picker.setOpen)(open);
   const compact = () => windowSize().width < 640;
   const configuration = () => (picker.selection() ?? props.defaultSelection)?.configuration;
   const summary = computed(() => {
@@ -139,34 +148,59 @@ export function ComposerModelPicker(props: {
     if (!selected) return { text: "Choose model", label: "Choose model" };
     const runtime = picker.agents().find((agent) => agent.agent_id === selected.agent_id);
     const options = selected.options;
-    const effort = options?.reasoning_effort ?? options?.thought_level ?? options?.thinking_level;
+    const effort =
+      options.reasoning_effort ??
+      options.thought_level ??
+      options.thinking_level ??
+      options.effort ??
+      options.thinking;
     const model = runtime?.models.find((model) => model.model_id === selected.model);
     const text = [model?.name ?? selected.model, effort && optionLabel(effort)]
       .filter(Boolean)
       .join(" ");
     const name = runtime?.name ?? runtimeNames.get(selected.agent_id) ?? selected.agent_id;
-    return { text, label: text ? name + " · " + text : name };
+    const fullLabel = props.settings
+      ? [
+          name,
+          model?.name ?? selected.model ?? "Runtime default model",
+          effort && optionLabel(effort),
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : [name, text].filter(Boolean).join(" · ");
+    return { text: props.settings ? fullLabel : text, label: fullLabel };
   });
-  const speed = () =>
-    picker
-      .selected()
-      ?.agent.options.find(
-        ({ option_id, values }) =>
-          option_id === "speed" && values.includes("standard") && values.includes("fast"),
-      );
+  const speed = () => picker.selected()?.agent.options.find(isSpeedToggle);
   return (
     <InWindowPopover
       width={550}
+      align={props.settings ? "start" : undefined}
+      side={props.settings ? "below" : undefined}
       label={"Model and runtime: " + summary().label}
       disabled={props.disabled}
       open={picker.open()}
-      onOpenChange={picker.setOpen}
-      triggerClass="h-[29px] max-w-52 min-w-0 flex-row items-center gap-1.5 rounded-md px-1.5 hover:bg-muted aria-expanded:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+      onOpenChange={setOpen}
+      triggerClass={
+        "min-w-0 flex-row items-center gap-1.5 rounded-md hover:bg-muted aria-expanded:bg-muted focus-visible:ring-2 focus-visible:ring-ring " +
+        (props.settings
+          ? "h-10 w-full max-w-[550px] border border-input bg-background px-3"
+          : "h-[29px] max-w-52 px-1.5")
+      }
       trigger={
         <>
           <Icon name={configuration()?.agent_id ?? "runtime"} />
           <If when={summary().text}>
-            {(text) => <Text class="min-w-0 truncate text-xs text-muted-foreground">{text()}</Text>}
+            {(text) => (
+              <Text
+                class={
+                  props.settings
+                    ? "min-w-0 truncate text-sm text-foreground"
+                    : "min-w-0 truncate text-xs text-muted-foreground"
+                }
+              >
+                {text()}
+              </Text>
+            )}
           </If>
         </>
       }
@@ -194,7 +228,7 @@ export function ComposerModelPicker(props: {
               query={picker.query()}
               filterable={false}
               onQueryChange={({ query }) => picker.query.set(query)}
-              onCancel={() => picker.setOpen(false)}
+              onCancel={() => setOpen(false)}
               onSelect={({ id }) => picker.select(id)}
               items={picker.rows().map((row) => ({
                 id: row.id,
@@ -280,7 +314,9 @@ export function ComposerModelPicker(props: {
           class="ml-auto h-7 rounded-md px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
           onPress={() => picker.selection.set(null)}
         >
-          <Text class="text-xs text-muted-foreground">Reset model</Text>
+          <Text class="text-xs text-muted-foreground">
+            {props.settings ? "Clear default" : "Reset model"}
+          </Text>
         </Button>
       </View>
     </InWindowPopover>

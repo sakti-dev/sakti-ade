@@ -68,6 +68,7 @@ fn probe(value: ProviderCapability) -> CapabilityProbe {
 fn run(f: &Case, agent: &str) -> WorkerRun {
     let attempt_id = f.reserve("api");
     WorkerRun {
+        native_epoch: None,
         build: BuildKey {
             mission_id: MISSION.into(),
             build_id: BUILD.into(),

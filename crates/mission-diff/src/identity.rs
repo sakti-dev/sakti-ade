@@ -57,7 +57,7 @@ fn git_path(git: &Git<'_>, args: &[&str]) -> Result<PathBuf, DiffError> {
     Ok(path)
 }
 
-pub(crate) fn verify(git: &Git<'_>, identity: &WorktreeIdentity) -> Result<State, DiffError> {
+pub(crate) fn verify_checkout(git: &Git<'_>, identity: &WorktreeIdentity) -> Result<(), DiffError> {
     git.check()?;
     canonical(git.root)?;
     canonical(&identity.canonical_common_dir)?;
@@ -77,14 +77,18 @@ pub(crate) fn verify(git: &Git<'_>, identity: &WorktreeIdentity) -> Result<State
     if root.as_os_str() != git.root.as_os_str() || common != identity.canonical_common_dir {
         return Err(WorktreeUnavailable);
     }
-    git.check_config()?;
     let branch = git
         .probe(&["symbolic-ref", "--quiet", "HEAD"])?
         .ok_or(WorktreeUnavailable)?;
     if line(&branch)? != identity.expected_ref.as_bytes() {
         return Err(WorktreeUnavailable);
     }
+    Ok(())
+}
 
+pub(crate) fn verify(git: &Git<'_>, identity: &WorktreeIdentity) -> Result<State, DiffError> {
+    verify_checkout(git, identity)?;
+    git.check_config()?;
     let format = git
         .probe(&["rev-parse", "--show-object-format=storage"])?
         .ok_or(GitFailed)?;

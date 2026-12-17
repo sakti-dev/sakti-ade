@@ -2,16 +2,15 @@ import { cleanup, Scroll, signal, Text, View, type JSX } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { RuntimeManager } from "./RuntimeManager";
 import type { AgentProbe } from "./installation-api";
-import { ChoiceField, ProfileNameField } from "./controls";
+import { ChoiceField } from "./controls";
 import {
   AgentError,
-  createProfile,
   issue,
   loadAgentCatalog,
   loadAgents,
-  profileName,
   ranked,
   recordPick,
+  sameConfiguration,
   savePreferences,
   type AgentData,
   type AgentDescriptor,
@@ -19,6 +18,8 @@ import {
   type AgentSelection,
   type RuntimeEnablement,
 } from "./api";
+import { ComposerModelPicker } from "./ComposerModelPicker";
+import { useModelPicker } from "./useModelPicker";
 
 export interface AgentPickerProps {
   value: AgentSelection | null;
@@ -72,9 +73,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
   const editing = signal(false),
     draft = signal<AgentSelection | null>(null),
     advanced = signal(false);
-  const savingProfile = signal(false),
-    name = signal(""),
-    dirty = signal(false);
+  const dirty = signal(false);
   const life = new AbortController();
   let pending: Job | undefined;
   cleanup(() => life.abort());
@@ -87,6 +86,23 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
     data()?.catalog.agents.find((a) => a.agent_id === picked()?.configuration.agent_id);
   const choices = () => (data() ? ranked(data()!) : []);
   const disabledRuntimes = () => data()?.preferences.disabled_agent_ids ?? [];
+  const settingsPicker = props.settings
+    ? useModelPicker({
+        agents: choices,
+        selection: draft,
+        isDisabled: (id) => locked() || disabledRuntimes().includes(id),
+      })
+    : undefined;
+  const changed = () => {
+    if (!props.settings) return dirty();
+    const next = picked();
+    const saved = current();
+    if (!next || !saved) return next !== saved;
+    return (
+      next.profile_id !== saved.profile_id ||
+      !sameConfiguration(next.configuration, saved.configuration)
+    );
+  };
   const available = () =>
     choices().filter(
       (a) => a.availability === "available" && !disabledRuntimes().includes(a.agent_id),
@@ -131,16 +147,12 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
     draft.set(s);
     dirty.set(true);
     notice.set("");
-    savingProfile.set(false);
-    name.set("");
   }
   function begin() {
     if (!data() || locked()) return;
     draft.set(current());
     dirty.set(false);
     advanced.set(false);
-    savingProfile.set(false);
-    name.set("");
     notice.set("");
     editing.set(true);
   }
@@ -151,6 +163,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
       const d = await loadAgents(life.signal);
       if (!life.signal.aborted) {
         data.set(d);
+        if (props.settings) draft.set(d.preferences.default_selection);
         notice.set("");
       }
     } catch {
@@ -178,6 +191,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
       if (e instanceof AgentError && e.code !== "store_unavailable") {
         pending = undefined;
         notice.set(e.message);
+        if (props.settings) draft.set(current());
         if (e.code === "stale_revision") {
           data.set(null);
           editing.set(false);
@@ -198,7 +212,6 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
   function persist(
     selection: AgentSelection | null,
     pins: string[],
-    close: boolean,
     enablement?: RuntimeEnablement,
   ) {
     const d = data();
@@ -209,7 +222,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
       const prefs = await savePreferences(id, revision, selection, pins, signal, enablement);
       return () => {
         writePrefs(prefs);
-        if (close) editing.set(false);
+        if (props.settings) draft.set(prefs.default_selection);
         notice.set(
           enablement
             ? enablement.enabled
@@ -231,14 +244,18 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
       // The confirmed enablement remains authoritative until the catalog can refresh.
     }
   }
+  function saveDefault() {
+    if (changed() && !problem(false)) persist(picked(), pinned());
+  }
+  function setDefaultPickerOpen(open: boolean) {
+    const wasOpen = settingsPicker?.open();
+    settingsPicker?.setOpen(open);
+    if (wasOpen && !open) saveDefault();
+  }
   function apply() {
     const s = picked(),
       d = data();
-    if (!d || locked() || !dirty() || problem(!props.settings)) return;
-    if (props.settings) {
-      persist(s, pinned(), true);
-      return;
-    }
+    if (!d || locked() || !changed() || problem(true)) return;
     if (s === null) {
       editing.set(false);
       props.onChange(null);
@@ -251,23 +268,6 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
         writePrefs(prefs);
         editing.set(false);
         props.onChange(s);
-      };
-    });
-  }
-  function saveProfile() {
-    const s = picked(),
-      n = name(),
-      d = data();
-    if (!d || !s || locked() || problem(false) || !profileName(n)) return;
-    const id = crypto.randomUUID();
-    start(async (signal) => {
-      const p = await createProfile(id, n, s.configuration, signal);
-      return () => {
-        const next = [...d.profiles.profiles.filter((item) => item.profile_id !== p.profile_id), p];
-        data.set({ ...d, profiles: { profiles: next } });
-        savingProfile.set(false);
-        name.set("");
-        notice.set("Profile saved: " + p.name);
       };
     });
   }
@@ -318,15 +318,15 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
               <If when={props.settings}>
                 <Text class="text-base font-semibold text-foreground">Default agent</Text>
               </If>
-              <Text class="text-sm text-foreground">
-                {props.settings
-                  ? "Explicit default: " + describe(current(), d())
-                  : current()
+              <If when={!props.settings}>
+                <Text class="text-sm text-foreground">
+                  {current()
                     ? "Selected: " + describe(current(), d())
                     : d().preferences.default_selection
                       ? "Using default: " + describe(d().preferences.default_selection, d())
                       : "No agent override"}
-              </Text>
+                </Text>
+              </If>
               <If
                 when={
                   props.settings &&
@@ -359,34 +359,44 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                 <Text class="text-sm text-muted-foreground">This Host advertises no agents.</Text>
               </If>
               <If
-                when={editing()}
-                else={
-                  <ActionButton
-                    label={props.settings ? "Edit default" : "Choose agent"}
-                    variant={props.settings ? "secondary" : undefined}
-                    disabled={locked()}
-                    onPress={begin}
-                  />
-                }
+                when={props.settings || editing()}
+                else={<ActionButton label="Choose agent" disabled={locked()} onPress={begin} />}
               >
-                <ChoiceField
-                  label="Runtime"
-                  disabled={locked()}
-                  value={picked()?.configuration.agent_id ?? ""}
-                  items={[
-                    {
-                      value: "",
-                      title: props.settings ? "No explicit default" : "Use Host default",
-                    },
-                    ...choices().map((a) => ({
-                      value: a.agent_id,
-                      title: agentTitle(a, d().preferences),
-                      disabled:
-                        a.availability === "unsupported" || disabledRuntimes().includes(a.agent_id),
-                    })),
-                  ]}
-                  onChange={setAgent}
-                />
+                <If
+                  when={settingsPicker}
+                  else={
+                    <ChoiceField
+                      label="Runtime"
+                      disabled={locked()}
+                      value={picked()?.configuration.agent_id ?? ""}
+                      items={[
+                        {
+                          value: "",
+                          title: "Use Host default",
+                        },
+                        ...choices().map((a) => ({
+                          value: a.agent_id,
+                          title: agentTitle(a, d().preferences),
+                          disabled:
+                            a.availability === "unsupported" ||
+                            disabledRuntimes().includes(a.agent_id),
+                        })),
+                      ]}
+                      onChange={setAgent}
+                    />
+                  }
+                >
+                  {(picker) => (
+                    <View class="min-w-0 items-start">
+                      <ComposerModelPicker
+                        picker={picker()}
+                        disabled={locked()}
+                        settings
+                        onOpenChange={setDefaultPickerOpen}
+                      />
+                    </View>
+                  )}
+                </If>
                 <If when={d().profiles.profiles.length > 0}>
                   <ChoiceField
                     label="Saved profile"
@@ -401,13 +411,18 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                       if (p) {
                         change({ configuration: p.selection, profile_id: id });
                         advanced.set(false);
+                        if (props.settings) saveDefault();
                       }
                     }}
                   />
                 </If>
                 <If when={picked()}>
-                  <Text class="text-sm text-foreground">{"Draft: " + describe(picked(), d())}</Text>
-                  <If when={agent()}>
+                  <If when={!props.settings}>
+                    <Text class="text-sm text-foreground">
+                      {"Draft: " + describe(picked(), d())}
+                    </Text>
+                  </If>
+                  <If when={props.settings ? undefined : agent()}>
                     {(a) => (
                       <View class="gap-2">
                         <If
@@ -418,14 +433,12 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                             </Text>
                           }
                         >
-                          <If when={!props.settings}>
-                            <ActionButton
-                              label={advanced() ? "Hide advanced choices" : "Advanced choices"}
-                              disabled={locked()}
-                              onPress={() => advanced.set(!advanced())}
-                            />
-                          </If>
-                          <If when={props.settings || advanced()}>
+                          <ActionButton
+                            label={advanced() ? "Hide advanced choices" : "Advanced choices"}
+                            disabled={locked()}
+                            onPress={() => advanced.set(!advanced())}
+                          />
+                          <If when={advanced()}>
                             <If
                               when={a().models.length > 0}
                               else={
@@ -476,48 +489,21 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                       <Text class="text-sm text-destructive">{new AgentError(code()).message}</Text>
                     )}
                   </If>
-                  <If when={!problem(false)}>
-                    <If
-                      when={savingProfile()}
-                      else={
-                        <ActionButton
-                          label="Save as profile"
-                          disabled={locked()}
-                          onPress={() => savingProfile.set(true)}
-                        />
-                      }
-                    >
-                      <ProfileNameField
-                        value={name()}
-                        onChange={(v) => name.set(v)}
-                        onSubmit={saveProfile}
-                        disabled={locked()}
-                      />
-                      <If when={!!name() && !profileName(name())}>
-                        <Text class="text-sm text-destructive">
-                          Use a nonblank name of up to 128 bytes without control characters.
-                        </Text>
-                      </If>
-                      <ActionButton
-                        label="Save profile"
-                        disabled={locked() || !profileName(name())}
-                        onPress={saveProfile}
-                      />
-                    </If>
-                  </If>
                 </If>
-                <View class="flex-row flex-wrap gap-2">
-                  <ActionButton
-                    label={props.settings ? "Save default" : "Use selection"}
-                    disabled={locked() || !dirty() || !!problem(!props.settings)}
-                    onPress={apply}
-                  />
-                  <ActionButton
-                    label="Cancel"
-                    disabled={locked()}
-                    onPress={() => editing.set(false)}
-                  />
-                </View>
+                <If when={!props.settings}>
+                  <View class="flex-row flex-wrap gap-2">
+                    <ActionButton
+                      label="Use selection"
+                      disabled={locked() || !changed() || !!problem(true)}
+                      onPress={apply}
+                    />
+                    <ActionButton
+                      label="Cancel"
+                      disabled={locked()}
+                      onPress={() => editing.set(false)}
+                    />
+                  </View>
+                </If>
               </If>
             </View>
             <If when={props.settings}>
@@ -526,7 +512,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                 <ActionButton
                   label="Refresh catalog"
                   variant="secondary"
-                  disabled={locked() || editing()}
+                  disabled={locked() || changed()}
                   onPress={() => void load()}
                 />
               </View>
@@ -539,15 +525,14 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                 onProbe={applyProbe}
                 disabledAgentIds={disabledRuntimes()}
                 onEnablement={
-                  props.settings && !editing()
-                    ? (agent_id, enabled) =>
-                        persist(current(), pinned(), false, { agent_id, enabled })
+                  props.settings && !changed()
+                    ? (agent_id, enabled) => persist(current(), pinned(), { agent_id, enabled })
                     : undefined
                 }
                 initialAgent={(editing() ? picked() : current())?.configuration.agent_id ?? null}
               />
             </If>
-            <If when={props.settings && !editing() && choices().length > 0}>
+            <If when={props.settings && !changed() && choices().length > 0}>
               <ChoiceField
                 label="Change pin"
                 value={null}
@@ -560,7 +545,6 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                   persist(
                     d().preferences.default_selection,
                     pinned().includes(id) ? pinned().filter((p) => p !== id) : [...pinned(), id],
-                    false,
                   )
                 }
               />

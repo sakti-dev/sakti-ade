@@ -262,13 +262,12 @@ impl Peer {
                 return Err(Code::Protocol);
             };
             assert!(store == expected);
-            assert!(
-                store
-                    == run
-                        .data_root
-                        .join("worker-native")
-                        .join(&run.attempt.attempt_id)
-            );
+            let attempt = &run.attempt.attempt_id;
+            let name = run
+                .native_epoch
+                .as_ref()
+                .map_or_else(|| attempt.clone(), |epoch| format!("{attempt}-{epoch}"));
+            assert_eq!(store, run.data_root.join("worker-native").join(name));
             (Some(store), restore)
         } else {
             (None, None)
@@ -514,7 +513,26 @@ fn port(scenario: &str, store: Option<PathBuf>) -> WorkerPort {
     let case = scenario.to_owned();
     let mode = case.clone();
     restricted::wrap(
-        Arc::new(move |run, tx, _| Box::pin(run_peer(run, tx, case.clone(), store.clone(), None))),
+        Arc::new(move |run, tx, mut stop| {
+            let stopping = case == "manual stop";
+            let scenario = if stopping {
+                "initial".into()
+            } else {
+                case.clone()
+            };
+            let store = store.clone();
+            Box::pin(async move {
+                run_peer(run, tx, scenario, store, None).await?;
+                if stopping {
+                    stop.wait_for(|requested| *requested).await.unwrap();
+                    return Err(RunFailure {
+                        code: Code::Cancelled,
+                        dispatch: DispatchState::Dispatched,
+                    });
+                }
+                Ok(())
+            })
+        }),
         Arc::new(move |run, tx, _, pi| {
             Box::pin(run_peer(
                 run,

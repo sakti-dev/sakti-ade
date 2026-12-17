@@ -127,7 +127,10 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
             round,
             ..
         } => json!(["build", mission, build, round]),
-        Role::Adjustment(_) | Role::Verify(_) | Role::Rework { .. } => {
+        Role::Adjustment(_)
+        | Role::BuildRecovery { .. }
+        | Role::Verify(_)
+        | Role::Rework { .. } => {
             return Err(Error::InvalidQuery);
         }
     };

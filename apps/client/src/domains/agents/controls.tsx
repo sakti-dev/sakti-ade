@@ -1,5 +1,5 @@
 import { Text, View } from "nsh";
-import { Input, Select } from "nsh/base";
+import { Select } from "nsh/base";
 
 export interface Choice {
   value: string;
@@ -35,25 +35,6 @@ export function ChoiceField(props: {
           </Text>
         </View>
       }
-    />
-  );
-}
-export function ProfileNameField(props: {
-  value: string;
-  onChange: (v: string) => void;
-  onSubmit: () => void;
-  disabled: boolean;
-}) {
-  return (
-    <Input
-      accessibilityLabel="Profile name"
-      placeholder="Profile name"
-      value={props.value}
-      disabled={props.disabled}
-      class="rounded-(--radius) border border-input bg-background px-3 py-2 text-sm text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-      onChange={({ value }) => props.onChange(value)}
-      onSubmit={props.onSubmit}
-      returnKeyType="done"
     />
   );
 }

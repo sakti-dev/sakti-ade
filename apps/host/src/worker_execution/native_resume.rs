@@ -140,6 +140,10 @@ pub(super) struct Binding {
     id: String,
     fingerprint: String,
     clean: bool,
+    selection: Option<sakti_protocol::AgentSelection>,
+    epoch: Option<String>,
+    adapter: String,
+    stopped: bool,
     pub(super) recovery: Option<String>,
 }
 
@@ -175,25 +179,26 @@ pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Bindin
     let row = c
         .query_row(
             "SELECT d.operation_id,d.generation,d.native_id,d.fingerprint,
-            coalesce(d.adapter=?1 AND r.dispatch='dispatched' AND r.reaped=1
+            coalesce(r.dispatch='dispatched' AND r.reaped=1
             AND r.process_group IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM worker_runs n WHERE n.attempt_id=d.attempt_id
-              AND n.generation>d.generation AND n.operation_id!=?2
+              AND n.generation>d.generation AND n.operation_id!=?1
               AND (n.reaped=0 OR n.dispatch!='not_dispatched')),0),
             coalesce(r.error_code IS NULL AND b.clean_oid=a.clean_oid
               AND a.state IN ('open','closing'),0),
             CASE WHEN r.error_code='runtime_timeout' AND d.adapter='pi'
-              AND a.attempt_id IS NULL THEN b.clean_oid END
+              AND a.attempt_id IS NULL THEN b.clean_oid END, coalesce(m.selection,k.selection_json),
+              m.session_epoch,d.adapter,
+              coalesce(r.error_code='user_cancelled' AND h.clean_oid=a.clean_oid,0)
          FROM worker_native_dispatches d
          LEFT JOIN worker_runs r USING(attempt_id,operation_id,generation)
          LEFT JOIN worker_native_boundaries b USING(attempt_id,operation_id,generation)
          LEFT JOIN worker_chat_attempts a USING(attempt_id)
-         WHERE d.attempt_id=?3 ORDER BY d.generation DESC LIMIT 1",
-            params![
-                run.selection.configuration.agent_id,
-                run.operation_id,
-                run.attempt.attempt_id
-            ],
+         LEFT JOIN worker_operation_models m USING(operation_id)
+         LEFT JOIN worker_stop_boundaries h USING(operation_id)
+         JOIN worker_control k USING(attempt_id)
+         WHERE d.attempt_id=?2 ORDER BY d.generation DESC LIMIT 1",
+            params![run.operation_id, run.attempt.attempt_id],
             |r| {
                 Ok((
                     Binding {
@@ -202,6 +207,13 @@ pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Bindin
                         id: r.get(2)?,
                         fingerprint: r.get(3)?,
                         clean: r.get(5)?,
+                        selection: r
+                            .get::<_, Option<String>>(7)?
+                            .map(store::parse)
+                            .transpose()?,
+                        epoch: r.get(8)?,
+                        adapter: r.get(9)?,
+                        stopped: r.get(10)?,
                         recovery: None,
                     },
                     r.get::<_, bool>(4)?,
@@ -226,7 +238,7 @@ pub(super) fn binding(c: &Connection, run: &WorkerRun) -> DbResult<Option<Bindin
             )
             .optional()?;
     }
-    binding.clean = reaped && (binding.clean || binding.recovery.is_some());
+    binding.clean = reaped && (binding.clean || binding.stopped || binding.recovery.is_some());
     Ok(Some(binding))
 }
 
@@ -247,7 +259,14 @@ fn directory(run: &WorkerRun, fresh: bool) -> Checked<PathBuf> {
         return Err(STALE);
     }
     let root = run.data_root.join("worker-native");
-    let dir = root.join(id);
+    let attempt = root.join(id);
+    let dir = match &run.native_epoch {
+        Some(epoch) if uuid(epoch).as_ref() == Some(epoch) && private(&attempt) => {
+            root.join(format!("{id}-{epoch}"))
+        }
+        Some(_) => return Err(POLICY),
+        None => attempt,
+    };
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
     if fresh
@@ -344,6 +363,8 @@ pub(super) struct Turn {
     operation: String,
     missing: bool,
     fingerprint: String,
+    previous_fingerprint: String,
+    handoff: bool,
     dir: PathBuf,
     opened: bool,
     replacing: bool,
@@ -353,12 +374,16 @@ pub(super) struct Turn {
 
 impl Turn {
     fn committed_fingerprint(&self) -> String {
+        self.bind_principal(&self.fingerprint)
+    }
+
+    fn bind_principal(&self, fingerprint: &str) -> String {
         let Some(principal) = self.principal else {
-            return self.fingerprint.clone();
+            return fingerprint.to_owned();
         };
         let mut digest = Sha256::new();
         digest.update(b"sakti.worker.remote-principal.v1");
-        digest.update(self.fingerprint.as_bytes());
+        digest.update(fingerprint.as_bytes());
         digest.update(principal);
         format!("{:x}", digest.finalize())
     }
@@ -395,6 +420,10 @@ fn empty(probe: Scope, run: &WorkerRun, operation: &str) -> Checked<()> {
 impl Gate {
     pub(super) fn prepare(&self, job: &Job) -> Checked<Option<Turn>> {
         let run = &job.run;
+        let handoff = job
+            .binding
+            .as_ref()
+            .is_some_and(|old| old.epoch != run.native_epoch);
         #[cfg(test)]
         if let Some(case) = super::conformance::LIVE.get()
             && (case.attempt != run.attempt.attempt_id
@@ -414,9 +443,22 @@ impl Gate {
                 || (run.follow_up.is_some() == old.recovery.is_some())
                 || run.answer.is_some()
                 || run.checkpoint.is_some()
+                || (handoff
+                    && ((old.adapter == run.selection.configuration.agent_id && !old.stopped)
+                        || run.native_epoch.as_deref() != Some(run.operation_id.as_str())
+                        || (old.adapter != run.selection.configuration.agent_id
+                            && run.permission_mode != PermissionMode::FullAccess)
+                        || run
+                            .follow_up
+                            .as_ref()
+                            .is_none_or(|chat| chat.prior.is_empty())))
+                || (old.stopped && !handoff)
+                || (!handoff && old.adapter != run.selection.configuration.agent_id)
             {
                 return Err(STALE);
             }
+        } else if job.previous_selection != run.selection {
+            return Err(POLICY);
         } else if run.follow_up.is_some() || run.checkpoint.is_some() || run.answer.is_some() {
             // Pre-v15 chat and historical continuations keep their original path.
             return Ok(None);
@@ -432,10 +474,29 @@ impl Gate {
                 Ok(None)
             };
         };
-        let dir = directory(run, job.binding.is_none())?;
-        let fingerprint = fingerprint(job, trusted, &dir)?;
-        let missing = if let Some(old) = &job.binding {
-            if !trusted.requires_principal && old.fingerprint != fingerprint {
+        let dir = directory(run, job.binding.is_none() || handoff)?;
+        let next_fingerprint = fingerprint(job, trusted, &dir)?;
+        let mut previous_fingerprint = next_fingerprint.clone();
+        let missing = if let Some(old) = &job.binding
+            && !handoff
+        {
+            if let Some(previous) = &old.selection
+                && previous != &run.selection
+            {
+                // Re-prove the source installation and configuration before
+                // asking the same provider to resume with the destination model.
+                let mut source = job.clone();
+                source.run.selection = previous.clone();
+                let source_proof = self.verified(&source.run).ok_or(POLICY)?;
+                if previous.configuration.agent_id != run.selection.configuration.agent_id
+                    || trusted.install != source_proof.install
+                    || trusted.requires_principal != source_proof.requires_principal
+                {
+                    return Err(POLICY);
+                }
+                previous_fingerprint = fingerprint(&source, source_proof, &dir)?;
+            }
+            if !trusted.requires_principal && old.fingerprint != previous_fingerprint {
                 return Err(POLICY);
             }
             absent(run, &dir, &old.id, trusted)?
@@ -458,7 +519,9 @@ impl Gate {
         Ok(Some(Turn {
             operation: run.operation_id.clone(),
             missing,
-            fingerprint,
+            fingerprint: next_fingerprint,
+            previous_fingerprint,
+            handoff,
             dir,
             opened: false,
             replacing: false,
@@ -530,12 +593,15 @@ impl Gate {
             // Some providers persist a new session during its first turn.
             // A clean boundary still requires the durable session after reap.
             if absent(run, &turn.dir, id, trusted)?
-                && (reaped || !trusted.first_session_pending || job.binding.is_some())
+                && (reaped
+                    || !trusted.first_session_pending
+                    || (job.binding.is_some() && !turn.handoff))
             {
                 return Err(POLICY);
             }
         } else if let Some(old) = &job.binding
             && !turn.replacing
+            && !turn.handoff
             && absent(run, &turn.dir, &old.id, trusted)? != turn.missing
         {
             return Err(POLICY);
@@ -597,7 +663,11 @@ impl Service {
             return Err(STALE);
         }
         let trusted = self.native.verify(job, turn, false).await?;
-        let old = job.binding.as_ref().map(|b| b.id.as_str());
+        let old = job
+            .binding
+            .as_ref()
+            .filter(|_| !turn.handoff)
+            .map(|b| b.id.as_str());
         let reply = match event.request {
             Request::Open if !turn.opened => Response::Open {
                 store: turn.dir.clone(),
@@ -607,11 +677,10 @@ impl Service {
                 if turn.opened && trusted.requires_principal && turn.principal.is_none() =>
             {
                 turn.principal = Some(principal);
-                if job
-                    .binding
-                    .as_ref()
-                    .is_some_and(|old| old.fingerprint != turn.committed_fingerprint())
-                {
+                if job.binding.as_ref().is_some_and(|old| {
+                    !turn.handoff
+                        && old.fingerprint != turn.bind_principal(&turn.previous_fingerprint)
+                }) {
                     return Err("auth_required");
                 }
                 Response::PrincipalAccepted
@@ -646,7 +715,7 @@ impl Service {
                     || old.is_some_and(|previous| (id == previous) == turn.replacing)
                     || turn.missing != turn.replacing
                     || (absent(run, &turn.dir, &id, trusted)?
-                        && (!trusted.first_session_pending || job.binding.is_some()))
+                        && (!trusted.first_session_pending || old.is_some()))
                 {
                     return Err(POLICY);
                 }
@@ -655,7 +724,7 @@ impl Service {
                     Response::Recover { commit }
                 } else {
                     Response::Prompt {
-                        history: if turn.replacing {
+                        history: if turn.replacing || turn.handoff {
                             Some(run.follow_up.as_ref().ok_or(STALE)?.prior.clone())
                         } else {
                             None
@@ -666,6 +735,7 @@ impl Service {
             _ => return Err(STALE),
         };
         let missing = matches!(&reply, Response::Replacement);
+        let handoff = turn.handoff;
         let saved = job.clone();
         let gates = (host.clone(), local.clone());
         let accepted = self
@@ -676,7 +746,9 @@ impl Service {
                 {
                     return Ok(false);
                 }
-                if let Some(old) = &saved.binding {
+                if let Some(old) = &saved.binding
+                    && !handoff
+                {
                     if missing {
                         return Ok(c.execute(
                             "INSERT OR IGNORE INTO worker_native_missing
@@ -734,7 +806,8 @@ pub(super) fn dispatch(c: &Connection, job: &Job, turn: Option<&Turn>) -> DbResu
         return Ok(false);
     }
     if let Some(turn) = turn {
-        let origin = job.binding.as_ref().map(|_| {
+        let previous = job.binding.as_ref().filter(|_| !turn.handoff);
+        let origin = previous.map(|_| {
             if turn.replacing {
                 "transcript_rebuild"
             } else {
@@ -752,7 +825,7 @@ pub(super) fn dispatch(c: &Connection, job: &Job, turn: Option<&Turn>) -> DbResu
                 turn.ready.as_deref().ok_or(Error::InvalidQuery)?,
                 turn.committed_fingerprint(),
                 origin,
-                job.binding.as_ref().map(|previous| &previous.operation)
+                previous.map(|previous| &previous.operation)
             ],
         )?;
     }

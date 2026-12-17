@@ -16,6 +16,7 @@ export function ChatTimeline<T>(props: {
   label: string;
   clearance: number;
   checkpoint?: JSX.Element;
+  introduction?: JSX.Element;
   empty?: JSX.Element;
 }) {
   let list: ListRef | undefined;
@@ -58,10 +59,11 @@ export function ChatTimeline<T>(props: {
             <View style={{ height: props.clearance }} />
           </View>
         }
+        footer={props.introduction}
       >
         {props.renderTurn}
       </List>
-      <If when={props.turns.length === 0 && props.empty}>
+      <If when={props.turns.length === 0 && !props.introduction && props.empty}>
         <View
           class="pointer-events-none absolute inset-x-0 top-0 items-center justify-center px-4"
           style={{ bottom: props.clearance }}

@@ -76,7 +76,7 @@ def lifecycle_access(params):
 
     catalog = rpc(access["list"], bound)
     assert {tool["name"] for tool in catalog["tools"]} == {
-        "message_leader", "complete_task", "update_todos", "tool_search", "tool_call"
+        "message_leader", "complete_task", "update_todos", "manage_script", "tool_search", "tool_call"
     }
     report = {"report": "scoped worker report",
               "evidence": [{"check": "fixture", "result": "no repository writes"}]}

@@ -148,3 +148,22 @@ pub(super) async fn aggregate(s: &Builds, mid: &str, stopped: bool) -> Res<()> {
     })
     .await
 }
+pub(super) fn stage_retry(
+    c: &rusqlite::Transaction<'_>,
+    op: &sakti_protocol::RetryBuildPreparation,
+    payload: &str,
+) -> rusqlite::Result<()> {
+    if c.execute(
+        "UPDATE build_authorizations SET state='preparing',error=NULL
+         WHERE build_id=? AND state IN ('failed','interrupted')",
+        [&op.expected_build_id],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    c.execute(
+        "INSERT INTO build_operations VALUES(?,?,'retry',?)",
+        rusqlite::params![op.request_id, op.expected_build_id, payload],
+    )?;
+    Ok(())
+}

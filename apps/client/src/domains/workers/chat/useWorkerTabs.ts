@@ -1,4 +1,4 @@
-import { signal } from "nsh";
+import { signal, type Signal } from "nsh";
 import type { WorkSlice } from "~/domains/mission/work-slices/work-slices";
 
 export type WorkerTab = {
@@ -9,9 +9,8 @@ export type WorkerTab = {
 
 export const missionTab = "mission";
 
-export function useWorkerTabs() {
+export function useWorkerTabs(selected: Signal<string>) {
   const tabs = signal<WorkerTab[]>([]);
-  const selected = signal(missionTab);
   function open(slice: WorkSlice, attempt: string | null) {
     const existing = tabs().find((tab) => tab.slice.id === slice.id && tab.attempt === attempt);
     if (existing) {
@@ -44,5 +43,5 @@ export function useWorkerTabs() {
     tabs.set(next);
     if (selected() === id) selected.set(next[index - 1]?.id ?? next[index]?.id ?? missionTab);
   }
-  return { tabs, selected, open, close, bindWaiting };
+  return { tabs, open, close, bindWaiting };
 }

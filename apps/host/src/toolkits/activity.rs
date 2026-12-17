@@ -10,7 +10,9 @@ impl Grant {
     pub(super) async fn start_activity(self: &Arc<Self>, name: &str) -> Option<(Scope, u32)> {
         let scope = match self.role {
             Role::Plan { .. } => Scope::Plan,
-            Role::Leader { .. } | Role::Adjustment(_) => Scope::Specify,
+            Role::Leader { .. } | Role::Adjustment(_) | Role::BuildRecovery { .. } => {
+                Scope::Specify
+            }
             _ => return None,
         };
         let grant = self.clone();

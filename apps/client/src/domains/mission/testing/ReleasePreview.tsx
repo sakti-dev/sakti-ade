@@ -14,6 +14,8 @@ const outcomes: Record<string, { label: string; next: string }> = {
   partial: { label: "Simulate merge recovery", next: "merged-cli" },
 };
 
+const initialScenario = scenarios.find(({ value }) => value === "mission-2") ?? scenarios[0];
+
 function ReleasePreview() {
   const state = signal<{
     version: number;
@@ -21,8 +23,8 @@ function ReleasePreview() {
     data: ReturnType<typeof createReleasePreview>;
   }>({
     version: 0,
-    scenario: scenarios[0],
-    data: createReleasePreview(scenarios[0]),
+    scenario: initialScenario,
+    data: createReleasePreview(initialScenario),
   });
   const permission = signal(false);
   globalThis.fetch = (input, init) => state().data.fetch(input, init);

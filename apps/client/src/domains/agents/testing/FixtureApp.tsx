@@ -141,10 +141,6 @@ function FixtureApp() {
         replay === undefined ? 202 : 200,
       );
       wrongReceipt = false;
-    } else if (method === "POST" && path === "/v1/agent-profiles") {
-      const p = { ...profileFixture, name: payload.name, selection: payload.selection };
-      if (replay === undefined) profiles = [...profiles, p];
-      result = response(p, replay === undefined ? 201 : 200);
     } else if (method === "POST" && path === "/v1/agent-preferences/selections") {
       if (replay === undefined) {
         const agent_id = payload.selection.configuration.agent_id;
@@ -225,6 +221,12 @@ function FixtureApp() {
           }}
         />
         <ActionButton label="Open settings" onPress={() => page.set("settings")} />
+        <ActionButton
+          label="Seed saved profile"
+          onPress={() => {
+            profiles = [profileFixture];
+          }}
+        />
         <ActionButton label="Advertise choices" onPress={advanced} />
         <ActionButton label="Use adapter fixtures" onPress={enableAdapters} />
       </If>

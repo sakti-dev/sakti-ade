@@ -1,9 +1,11 @@
-import { colorScheme, Image, Text, View } from "nsh";
+import { colorScheme, Image, Scroll, Text, View } from "nsh";
 import { Button, Tooltip, Tree, type TreeRef } from "nsh/base";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import { workspaceSidebarWidth } from "~/domains/workspace/workspace-layout";
 import theme from "~/theme.json";
 import { scriptsById, scriptTree, splitId } from "./sampleScripts";
+import { MissionScriptsSidebar } from "./MissionScriptsSidebar";
+import type { useMissionScripts } from "./useMissionScripts";
 
 const glyphs = {
   service: "M4 4h16v16H4zM4 12h16M7 8h2m-2 8h2",
@@ -23,6 +25,8 @@ export function ScriptsSidebar(props: {
   visible: boolean;
   treeRef: (node: TreeRef) => void;
   onPreview: () => void;
+  mission: string;
+  scripts: ReturnType<typeof useMissionScripts>;
 }) {
   return (
     <View
@@ -31,64 +35,75 @@ export function ScriptsSidebar(props: {
     >
       <View class="h-9 flex-row items-center justify-between px-[3px]">
         <Text class="text-sm font-semibold text-foreground">Scripts</Text>
-        <Text class="text-xs text-muted-foreground">Sample scripts</Text>
+        <If when={!props.mission}>
+          <Text class="text-xs text-muted-foreground">Sample scripts</Text>
+        </If>
       </View>
-      <Tree
-        ref={props.treeRef}
-        accessibilityLabel="Scripts"
-        items={scriptTree}
-        defaultExpanded={[splitId]}
-        reveal
-        class="min-h-0 flex-1"
-        listClass="gap-0.5"
-        itemClass="group min-h-7 rounded-md hover:bg-muted selected:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
-        renderItem={(entry) => {
-          const script = scriptsById.get(entry.id);
-          return (
-            <View
-              class="relative min-h-7 min-w-0 flex-1 flex-row items-center gap-1.5 px-1.5"
-              style={{ paddingLeft: 6 + entry.depth * 12 }}
-            >
-              <If when={entry.depth > 0}>
-                <View class="pointer-events-none absolute inset-y-0 left-3 w-px bg-border" />
-              </If>
-              <If
-                when={script}
-                else={
-                  <>
-                    <Button
-                      accessibilityLabel="Preview app and logs split"
-                      class="h-7 w-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                      onPress={props.onPreview}
-                    >
-                      <Image src={scriptIcon("split")} fadeDuration={0} class="size-4" />
-                      <Tooltip placement="right">
-                        <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">
-                          Preview split
+      <If
+        when={props.mission}
+        else={
+          <Tree
+            ref={props.treeRef}
+            accessibilityLabel="Scripts"
+            items={scriptTree}
+            defaultExpanded={[splitId]}
+            reveal
+            class="min-h-0 flex-1"
+            listClass="gap-0.5"
+            itemClass="group min-h-7 rounded-md hover:bg-muted selected:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
+            renderItem={(entry) => {
+              const script = scriptsById.get(entry.id);
+              return (
+                <View
+                  class="relative min-h-7 min-w-0 flex-1 flex-row items-center gap-1.5 px-1.5"
+                  style={{ paddingLeft: 6 + entry.depth * 12 }}
+                >
+                  <If when={entry.depth > 0}>
+                    <View class="pointer-events-none absolute inset-y-0 left-3 w-px bg-border" />
+                  </If>
+                  <If
+                    when={script}
+                    else={
+                      <>
+                        <Button
+                          accessibilityLabel="Preview app and logs split"
+                          class="h-7 w-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                          onPress={props.onPreview}
+                        >
+                          <Image src={scriptIcon("split")} fadeDuration={0} class="size-4" />
+                          <Tooltip placement="right">
+                            <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">
+                              Preview split
+                            </Text>
+                          </Tooltip>
+                        </Button>
+                        <Text class="min-w-0 flex-1 truncate text-sm text-foreground">
+                          {entry.label}
                         </Text>
-                      </Tooltip>
-                    </Button>
-                    <Text class="min-w-0 flex-1 truncate text-sm text-foreground">
-                      {entry.label}
-                    </Text>
-                    <DisclosureChevron followRow />
-                  </>
-                }
-              >
-                {(item) => (
-                  <>
-                    <Image src={scriptIcon(item().icon)} fadeDuration={0} class="size-4" />
-                    <Text class="shrink-0 text-sm text-foreground">{entry.label}</Text>
-                    <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                      {item().command}
-                    </Text>
-                  </>
-                )}
-              </If>
-            </View>
-          );
-        }}
-      />
+                        <DisclosureChevron followRow />
+                      </>
+                    }
+                  >
+                    {(item) => (
+                      <>
+                        <Image src={scriptIcon(item().icon)} fadeDuration={0} class="size-4" />
+                        <Text class="shrink-0 text-sm text-foreground">{entry.label}</Text>
+                        <Text class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                          {item().command}
+                        </Text>
+                      </>
+                    )}
+                  </If>
+                </View>
+              );
+            }}
+          />
+        }
+      >
+        <Scroll class="min-h-0 flex-1">
+          <MissionScriptsSidebar scripts={props.scripts} />
+        </Scroll>
+      </If>
     </View>
   );
 }

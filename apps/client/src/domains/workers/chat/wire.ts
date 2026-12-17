@@ -1,5 +1,6 @@
-import { bounded, list, nonblank, record, uuid } from "~/domains/mission/wire";
+import { bounded, list, nonblank, record, uuid, selection } from "~/domains/mission/wire";
 import type { ChatActivity } from "~/contracts/chat";
+import type { AgentSelection } from "~/contracts/agent-selection";
 import { isChatActivity } from "~/domains/chat/activity-wire";
 
 export type WorkerTarget = { mission: string; build: string; slice: string; attempt: string };
@@ -10,6 +11,7 @@ export type WorkerMessage = {
   text: string;
   status: "queued" | "dispatching" | "replied" | "undelivered" | "uncertain" | "failed";
   reply_generation: number | null;
+  selection?: AgentSelection;
 };
 export type WorkerReply = {
   generation: number;
@@ -18,6 +20,7 @@ export type WorkerReply = {
   running: boolean;
   error_code: string | null;
   activity?: ChatActivity;
+  model_change?: { from: AgentSelection; to: AgentSelection };
 };
 export type WorkerSnapshot = {
   can_send: boolean;
@@ -26,14 +29,31 @@ export type WorkerSnapshot = {
   replies: WorkerReply[];
   next_message_cursor: number | null;
   next_reply_cursor: number | null;
+  user_control?: WorkerUserControl;
+  selection?: AgentSelection;
 };
 
-export type AttemptEntry = {
-  attempt_id: string;
-  preparation_state: string | null;
-  worker_state: string | null;
-  integrated: boolean;
+type WorkerUserControl = {
+  state: "available" | "stopping" | "stopped" | "stop_unconfirmed";
+  can_stop: boolean;
+  can_resume: boolean;
+  can_request_help?: boolean;
+  help_requested?: boolean;
 };
+
+function userControl(value: unknown): value is WorkerUserControl {
+  return (
+    record(value) &&
+    (value.state === "available" ||
+      value.state === "stopping" ||
+      value.state === "stopped" ||
+      value.state === "stop_unconfirmed") &&
+    typeof value.can_stop === "boolean" &&
+    typeof value.can_resume === "boolean" &&
+    (value.can_request_help === undefined || typeof value.can_request_help === "boolean") &&
+    (value.help_requested === undefined || typeof value.help_requested === "boolean")
+  );
+}
 
 export const sliceId = (value: unknown): value is string =>
   typeof value === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value);
@@ -52,6 +72,7 @@ export function isWorkerMessage(value: unknown, attempt: string): value is Worke
     uuid(value.request_id) &&
     positive(value.sequence) &&
     nonblank(value.text, 8192) &&
+    (value.selection === undefined || selection(value.selection)) &&
     !value.text.includes("\0") &&
     (value.status === "queued" ||
       value.status === "dispatching" ||
@@ -71,6 +92,10 @@ function isWorkerReply(value: unknown): value is WorkerReply {
     bounded(value.text, 32768) &&
     typeof value.running === "boolean" &&
     nullableCode(value.error_code) &&
+    (value.model_change === undefined ||
+      (record(value.model_change) &&
+        selection(value.model_change.from) &&
+        selection(value.model_change.to))) &&
     (value.activity === undefined || isChatActivity(value.activity))
   );
 }
@@ -111,6 +136,8 @@ export function workerPage(
       value.chat_state === "closed"
     ) ||
     (value.can_send && (value.chat_state === "closed" || value.chat_state === "closing")) ||
+    (value.user_control !== undefined && !userControl(value.user_control)) ||
+    (value.selection !== undefined && !selection(value.selection)) ||
     !list(value.messages, 25, (item): item is WorkerMessage =>
       isWorkerMessage(item, target.attempt),
     ) ||
@@ -123,36 +150,12 @@ export function workerPage(
     throw new Error("Invalid Worker transcript");
   return {
     can_send: value.can_send,
+    user_control: value.user_control,
+    selection: value.selection,
     chat_state: value.chat_state,
     messages: value.messages,
     replies: value.replies,
     next_message_cursor: value.next_message_cursor,
     next_reply_cursor: value.next_reply_cursor,
   };
-}
-
-function isAttempt(x: unknown): x is AttemptEntry {
-  return (
-    record(x) &&
-    uuid(x.attempt_id) &&
-    nullableCode(x.preparation_state) &&
-    nullableCode(x.worker_state) &&
-    typeof x.integrated === "boolean"
-  );
-}
-
-export function attemptPage(value: unknown, target: Omit<WorkerTarget, "attempt">) {
-  if (
-    !scope(value, target) ||
-    !(value.current === null || isAttempt(value.current)) ||
-    !list(value.previous, 25, isAttempt) ||
-    !(value.next_cursor === null || uuid(value.next_cursor)) ||
-    (value.next_cursor !== null && value.previous.at(-1)?.attempt_id !== value.next_cursor) ||
-    new Set(value.previous.map((entry) => entry.attempt_id)).size !== value.previous.length ||
-    value.previous.some(
-      (entry) => entry.attempt_id === (isAttempt(value.current) ? value.current.attempt_id : null),
-    )
-  )
-    throw new Error("Invalid Worker attempt history");
-  return { current: value.current, previous: value.previous, next: value.next_cursor };
 }

@@ -1,7 +1,8 @@
 import { signal, View, type JSX, type ViewRef } from "nsh";
 import { ResizablePanel, ResizablePanelGroup, type TreeRef } from "nsh/base";
 import { CaptainScreen } from "../domains/captain/CaptainScreen";
-import type { ConversationLink } from "../domains/captain/hooks/useCaptainConversation";
+import { useCaptainConversation } from "../domains/captain/hooks/useCaptainConversation";
+import { useModelPicker } from "~/domains/agents/useModelPicker";
 import { MissionScreen } from "../domains/mission/MissionScreen";
 import {
   useWorkspaceNavigation,
@@ -39,6 +40,7 @@ import { TerminalPanel, TerminalToggle } from "~/domains/terminal/TerminalPanel"
 import { useTerminalFont } from "~/domains/terminal/useTerminalFont";
 import { ScriptSplitPreview } from "~/domains/scripts/ScriptSplitPreview";
 import { ScriptsSidebar } from "~/domains/scripts/ScriptsSidebar";
+import { useMissionScripts } from "~/domains/scripts/useMissionScripts";
 import {
   terminalMaximum,
   terminalMinimum,
@@ -50,8 +52,16 @@ export function WorkspacePage(props: { previewMission?: string }) {
   const scriptPreview = signal(false);
   const terminal = useTerminalPanel(navigation.settingsOpen, closeScriptPreview);
   const terminalFont = useTerminalFont();
-  const connection = signal<ConversationLink>("loading");
   const projects = useCaptainProjects();
+  const captainPicker = useModelPicker();
+  const captain = useCaptainConversation(
+    {
+      selectedIds: projects.selectedIds,
+      isAvailable: projects.isAvailable,
+      refresh: projects.refreshProjects,
+    },
+    captainPicker.selection,
+  );
   const recent = useRecentProjects();
   const activeProject = signal<string | null>(null);
   const addingProject = signal(false);
@@ -80,17 +90,27 @@ export function WorkspacePage(props: { previewMission?: string }) {
     addingProject.set(true);
     queueMicrotask(() => firstProjectAction?.focus());
   }
-  const files = useRepositoryFiles();
   const context = useContextNavigation(navigation.missionId);
   const filesOpen = () => navigation.section() === "files";
   const gitOpen = () => navigation.section() === "git";
+  const files = useRepositoryFiles(
+    navigation.missionId,
+    () => filesOpen() && sidebarOpen(),
+    () => gitOpen() && sidebarOpen() && !navigation.settingsOpen() && !addingProject(),
+  );
   const inboxOpen = () => navigation.section() === "inbox";
   const contextOpen = () => navigation.section() === "context";
   const scriptsOpen = () => navigation.section() === "scripts";
+  const scripts = useMissionScripts(
+    navigation.missionId,
+    () => !navigation.settingsOpen() && ((scriptsOpen() && sidebarOpen()) || terminal.visible()),
+    () => terminal.visible.set(true),
+    activeProject,
+  );
   const paneLeft = () => railColumnWidth + (sidebarOpen() ? workspaceSidebarWidth() : 0);
   const visibleMissionHeaders = () => {
     const slot = missionHeader();
-    return slot && !addingProject() && (inboxOpen() || scriptsOpen()) ? [slot] : [];
+    return slot && !addingProject() && !contextOpen() ? [slot] : [];
   };
   const bottomOpen = () => terminal.visible() || scriptPreview();
   const repositoryOpen = () => filesOpen() || gitOpen();
@@ -235,6 +255,8 @@ export function WorkspacePage(props: { previewMission?: string }) {
           </View>
           <ScriptsSidebar
             visible={scriptsOpen() && sidebarOpen()}
+            mission={navigation.missionId()}
+            scripts={scripts}
             treeRef={(node) => {
               scriptsTree = node;
             }}
@@ -252,31 +274,42 @@ export function WorkspacePage(props: { previewMission?: string }) {
               class="min-h-0 flex-1"
             >
               <ResizablePanel minSize={150} class="min-h-0 min-w-0">
-                <View class={inboxOpen() || scriptsOpen() ? "min-h-0 flex-1" : "hidden"}>
-                  <View class={navigation.missionId() ? "hidden" : "min-h-0 flex-1"}>
-                    <CaptainScreen
-                      scope={{
-                        selectedIds: projects.selectedIds,
-                        isAvailable: projects.isAvailable,
-                        refresh: projects.refreshProjects,
-                      }}
-                      projectScope={<ProjectsPopover registry={projects} />}
-                      settingsOpen={navigation.settingsOpen()}
-                      onOpenMission={navigation.openMission}
-                      onConnectionChange={connection.set}
-                    />
-                  </View>
+                <View
+                  class={
+                    !navigation.missionId() && (inboxOpen() || scriptsOpen())
+                      ? "min-h-0 flex-1"
+                      : "hidden"
+                  }
+                >
+                  <CaptainScreen
+                    conversation={captain}
+                    picker={captainPicker}
+                    projectScope={<ProjectsPopover registry={projects} />}
+                    settingsOpen={navigation.settingsOpen()}
+                    onOpenMission={navigation.openMission}
+                  />
+                </View>
+                <View
+                  class={navigation.missionId() && !contextOpen() ? "min-h-0 flex-1" : "hidden"}
+                >
                   <If when={navigation.missionId()}>
                     {(id) => (
                       <MissionScreen
                         missionId={id()}
+                        files={files}
                         mountHeader={mountMissionHeader}
                         onMissing={navigation.missionMissing}
                       />
                     )}
                   </If>
                 </View>
-                <View class={repositoryOpen() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+                <View
+                  class={
+                    repositoryOpen() && !navigation.missionId()
+                      ? "min-h-0 min-w-0 flex-1"
+                      : "hidden"
+                  }
+                >
                   <FileWorkspace
                     files={files}
                     focusSearch={focusRepositorySearch}
@@ -290,8 +323,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
                         snapshot={id() === "captain" ? captainContext : missionContext}
                         navigation={context}
                         onFile={(reference) => {
-                          files.projectId.set(reference.project);
-                          files.openFile(reference.path);
+                          files.openSampleReference(reference.project, reference.path);
                           openSection("files");
                         }}
                       />
@@ -308,7 +340,12 @@ export function WorkspacePage(props: { previewMission?: string }) {
                 onResize={({ size }) => terminal.height.set(size)}
               >
                 <View class={scriptPreview() ? "hidden" : "min-h-0 min-w-0 flex-1"}>
-                  <TerminalPanel panel={terminal} fontFamily={terminalFont.family()} />
+                  <TerminalPanel
+                    panel={terminal}
+                    fontFamily={terminalFont.family()}
+                    mission={navigation.missionId()}
+                    scripts={scripts}
+                  />
                 </View>
                 <If when={scriptPreview()}>
                   <ScriptSplitPreview onClose={closeScriptPreview} />
@@ -318,7 +355,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
           </View>
         </View>
         <If when={!addingProject()}>
-          <WorkspaceStatusBar connection={connection()} />
+          <WorkspaceStatusBar connection={captain.link()} />
         </If>
       </View>
       <If when={navigation.settingsOpen()}>

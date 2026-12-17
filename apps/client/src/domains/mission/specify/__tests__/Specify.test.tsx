@@ -34,7 +34,7 @@ async function start(app: App) {
   await app.waitFor("id:mission-transcript");
 }
 async function editor(app: App) {
-  await app.press("Specification");
+  await app.press("Open specification");
   await app.waitFor("No specification yet.");
   await app.press("Write specification");
   await app.waitFor("Editing from revision 0");
@@ -234,7 +234,7 @@ test("Build phase keeps history and hides the composer and editor", async () => 
   await start(app);
   await app.waitFor("Read-only · Specify changes are unavailable.");
   expect(app.shows("id:composer-send")).toBe(false);
-  await app.press("Specification");
+  await app.press("Open specification");
   await app.waitFor("No specification yet.");
   expect(app.texts().includes("Write specification")).toBe(false);
   expect(writes(app).length).toBe(0);

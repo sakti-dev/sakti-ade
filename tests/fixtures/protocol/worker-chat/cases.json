@@ -44,7 +44,14 @@
         }
       ],
       "next_message_cursor": null,
-      "next_reply_cursor": null
+      "next_reply_cursor": null,
+      "user_control": {
+        "state": "available",
+        "can_stop": true,
+        "can_resume": false,
+        "can_request_help": false,
+        "help_requested": false
+      }
     }
   },
   {
@@ -225,7 +232,14 @@
         }
       ],
       "next_message_cursor": null,
-      "next_reply_cursor": null
+      "next_reply_cursor": null,
+      "user_control": {
+        "state": "available",
+        "can_stop": true,
+        "can_resume": false,
+        "can_request_help": false,
+        "help_requested": false
+      }
     }
   },
   {

@@ -9,6 +9,7 @@ const parent = "parent:chat";
 export type ChatDocument = {
   id: string;
   title: string;
+  description?: string;
   render: () => JSX.Element;
 };
 
@@ -104,30 +105,36 @@ export function ExploreRunTabs(props: {
           const run = () => runFor(item.run);
           return (
             <View class={selected() === tab().id ? "min-h-0 flex-1" : "hidden"}>
-              <ChatWindow
-                turns={[run()]}
-                keyOf={(item) => item.id}
-                transcriptId={"explore-transcript-" + tab().id}
-                label={"Explore transcript: " + run().title}
-                composerId={"explore-composer-" + tab().id}
-                showComposer={false}
-                renderTurn={(item) => (
-                  <ChatTurn
-                    userLabel={"Assigned by " + (props.assignedBy ?? props.parentLabel)}
-                    turn={{
-                      id: item().id,
-                      author: "Explore",
-                      userText: item().task,
-                      reply: item().reply,
-                      status: item().status,
-                    }}
-                  />
-                )}
-              />
+              <ExploreTranscript run={run()} assignedBy={props.assignedBy ?? props.parentLabel} />
             </View>
           );
         }}
       </Each>
     </View>
+  );
+}
+
+export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }) {
+  return (
+    <ChatWindow
+      turns={[props.run]}
+      keyOf={(item) => item.id}
+      transcriptId={"explore-transcript-" + props.run.id}
+      label={"Explore transcript: " + props.run.title}
+      composerId={"explore-composer-" + props.run.id}
+      showComposer={false}
+      renderTurn={(item) => (
+        <ChatTurn
+          userLabel={"Assigned by " + props.assignedBy}
+          turn={{
+            id: item().id,
+            author: "Explore",
+            userText: item().task,
+            reply: item().reply,
+            status: item().status,
+          }}
+        />
+      )}
+    />
   );
 }

@@ -36,7 +36,11 @@ fn size(cols: u16, rows: u16) -> PtySize {
 }
 
 impl Session {
-    pub(super) fn open(cols: u16, rows: u16) -> Result<Self, Box<dyn Error + Send + Sync>> {
+    pub(super) fn open(
+        cols: u16,
+        rows: u16,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let pair = native_pty_system().openpty(size(cols, rows))?;
         let fd = pair
             .master
@@ -52,7 +56,17 @@ impl Session {
         // Let portable-pty select the account's configured login shell.
         command.env_remove("SHELL");
         command.env("TERM", "xterm-256color");
-        if let Some(home) = env::home_dir() {
+        if let Some(cwd) = cwd {
+            if !cwd.is_absolute()
+                || cwd.canonicalize()?.as_os_str() != cwd.as_os_str()
+                || !cwd.is_dir()
+            {
+                return Err(
+                    io::Error::other("The terminal working directory is unavailable.").into(),
+                );
+            }
+            command.cwd(cwd);
+        } else if let Some(home) = env::home_dir() {
             command.cwd(home);
         }
         let child = pair.slave.spawn_command(command)?;

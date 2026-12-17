@@ -1,4 +1,4 @@
-import { cleanup, effect, keymap, signal, Storage } from "nsh";
+import { cleanup, effect, keymap, signal, Storage, type Signal } from "nsh";
 import { loadAgentCatalog, type AgentDescriptor, type AgentSelection } from "./api";
 
 const favoritesKey = "sakti.composer.favorite-models";
@@ -43,14 +43,22 @@ export function optionLabel(value: string) {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-export function useModelPicker() {
+export function useModelPicker(
+  settings?: {
+    agents: () => AgentDescriptor[];
+    selection: Signal<AgentSelection | null>;
+    isDisabled: (id: string) => boolean;
+  },
+  include: (agent: AgentDescriptor) => boolean = () => true,
+) {
   const open = signal(false);
   const loading = signal(false);
   const failed = signal(false);
-  const agents = signal<AgentDescriptor[]>([]);
+  const catalog = signal<AgentDescriptor[]>([]);
+  const agents = () => settings?.agents() ?? catalog();
   const filter = signal("");
   const query = signal("");
-  const selection = signal<AgentSelection | null>(null);
+  const selection = settings?.selection ?? signal<AgentSelection | null>(null);
   let active: AbortController | undefined;
   let disposed = false;
   loadFavorites();
@@ -61,7 +69,10 @@ export function useModelPicker() {
 
   const choices = () =>
     agents().flatMap((agent) =>
-      modelsFor(agent).map((model) => ({
+      (settings
+        ? [{ model_id: null, name: "Runtime default model" }, ...agent.models]
+        : modelsFor(agent)
+      ).map((model) => ({
         id: JSON.stringify([agent.agent_id, model.model_id]),
         agent,
         model,
@@ -78,10 +89,14 @@ export function useModelPicker() {
     choices().filter(({ agent, id }) =>
       filter() === favoriteFilter ? favorites().includes(id) : agent.agent_id === filter(),
     );
+  const disabled = (agent: AgentDescriptor) =>
+    loading() ||
+    (settings
+      ? agent.availability === "unsupported" || settings.isDisabled(agent.agent_id)
+      : agent.availability !== "available");
   const select = (id: string) => {
     const choice = choices().find((entry) => entry.id === id);
-    if (loading() || !choice || choice.agent.availability !== "available" || selected()?.id === id)
-      return;
+    if (!choice || disabled(choice.agent) || selected()?.id === id) return;
     selection.set({
       profile_id: null,
       configuration: { agent_id: choice.agent.agent_id, model: choice.model.model_id, options: {} },
@@ -95,10 +110,12 @@ export function useModelPicker() {
     loading.set(true);
     failed.set(false);
     try {
-      const catalog = await loadAgentCatalog(controller.signal);
+      const response = await loadAgentCatalog(controller.signal);
       if (disposed) return;
-      const supported = catalog.agents.filter((agent) => agent.availability !== "unsupported");
-      agents.set(supported);
+      const supported = response.agents.filter(
+        (agent) => agent.availability !== "unsupported" && include(agent),
+      );
+      catalog.set(supported);
       if (!filter()) {
         const first = supported.find((agent) => agent.availability === "available") ?? supported[0];
         filter.set(first?.agent_id ?? favoriteFilter);
@@ -121,9 +138,9 @@ export function useModelPicker() {
         ),
       )
       .map((choice) => {
-        const disabled = loading() || choice.agent.availability !== "available";
-        const shortcut = !disabled && ++enabled <= 7 ? `mod+${enabled}` : undefined;
-        return { ...choice, disabled, shortcut };
+        const unavailable = disabled(choice.agent);
+        const shortcut = !unavailable && ++enabled <= 7 ? `mod+${enabled}` : undefined;
+        return { ...choice, disabled: unavailable, shortcut };
       });
   };
 
@@ -154,7 +171,16 @@ export function useModelPicker() {
     favoriteFilter,
     setOpen(next: boolean) {
       open.set(next);
-      if (next) void load();
+      if (next && settings) {
+        const current = selection()?.configuration.agent_id;
+        const available = agents();
+        filter.set(
+          available.find((agent) => agent.agent_id === current)?.agent_id ??
+            available.find((agent) => !disabled(agent))?.agent_id ??
+            available[0]?.agent_id ??
+            favoriteFilter,
+        );
+      } else if (next) void load();
       if (!next) query.set("");
     },
     chooseFilter(id: string) {
@@ -167,8 +193,14 @@ export function useModelPicker() {
       if (!current) return;
       const options = { ...current.configuration.options };
       if (value === undefined) delete options[id];
-      else options[id] = value;
-      selection.set({ ...current, configuration: { ...current.configuration, options } });
+      else
+        Object.defineProperty(options, id, {
+          value,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      selection.set({ profile_id: null, configuration: { ...current.configuration, options } });
     },
   };
 }

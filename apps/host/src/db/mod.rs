@@ -76,11 +76,27 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
                 tx.pragma_update(None, "user_version", next)?;
             }
         }
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-worker-user-controls.sql"
+        ))?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-worker-handoffs.sql"
+        ))?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-worker-model-dispatch.sql"
+        ))?;
+        tx.execute(
+            "UPDATE worker_leader_notices SET state='uncertain' WHERE state='dispatching'",
+            [],
+        )?;
         lifecycle::park(&tx)?;
         recover_preparations(&tx)?;
         // Feature tables are additive even on a current v15 database. Install
         // and validate them all before dispatch, or roll back the whole step.
         specify_references(&tx)?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-build-recovery.sql"
+        ))?;
         tx.execute_batch(include_str!("../../sql/migrations/startup-toolkits.sql"))?;
         tx.execute_batch(include_str!(
             "../../sql/migrations/startup-toolkit-lifecycle.sql"

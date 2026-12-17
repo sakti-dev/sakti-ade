@@ -59,7 +59,8 @@ pub(super) enum Channel {
 pub(super) struct Delivery {
     build_id: String,
     revision: u32,
-    preparation: String,
+    pub(super) preparation: String,
+    preparation_error: Option<String>,
     pub(super) phase: MissionPhase,
     round: u32,
     review_id: Option<String>,
@@ -93,7 +94,7 @@ pub(super) fn channel(c: &Connection, mission: &str) -> ResultOf<Channel> {
     let row = c
         .query_row(
             "SELECT b.state,COALESCE(s.phase,'build'),COALESCE(s.round,1),
-                    s.review_id,s.blocker,COALESCE(s.resume_required,0)
+                    s.review_id,s.blocker,COALESCE(s.resume_required,0),b.error
              FROM build_authorizations b JOIN specify_approvals a USING(mission_id,revision)
              LEFT JOIN lifecycle_state s USING(build_id)
              WHERE b.mission_id=? AND b.build_id=? AND b.revision=?",
@@ -103,6 +104,7 @@ pub(super) fn channel(c: &Connection, mission: &str) -> ResultOf<Channel> {
                     build_id: build.clone(),
                     revision: g.current,
                     preparation: r.get(0)?,
+                    preparation_error: r.get(6)?,
                     phase: decode(1, &r.get::<_, String>(1)?, true)?,
                     round: r.get(2)?,
                     review_id: r.get(3)?,
@@ -135,7 +137,7 @@ pub(super) fn delivery_context(
     // Proposal base commits can differ from the reviewed Build. Do not
     // send locations, worktree paths or proposal pins as current evidence.
     let mut members = c.prepare(
-        "SELECT project_id,base_branch,base_commit FROM build_members
+        "SELECT project_id,base_branch,base_commit,state,error FROM build_members
          WHERE build_id=? ORDER BY project_id LIMIT 9",
     )?;
     let pins = members
@@ -144,6 +146,8 @@ pub(super) fn delivery_context(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -151,7 +155,7 @@ pub(super) fn delivery_context(
         return Err(STORE);
     }
     let mut projects = Vec::new();
-    for (id, branch, commit) in pins {
+    for (id, branch, commit, state, error) in pins {
         let member = m
             .projects
             .iter()
@@ -159,6 +163,7 @@ pub(super) fn delivery_context(
             .ok_or(STORE)?;
         projects.push(serde_json::json!({
             "project_id": id, "name": member.name, "base_branch": branch, "base_commit": commit,
+            "preparation":state, "preparation_error":error,
         }));
     }
     let graph = (ports.graph)(c, &m.mission_id, &d.build_id)?;
@@ -404,6 +409,21 @@ pub(super) fn accept(
     idle(c, m)?;
     let id = uuid::Uuid::new_v4().to_string();
     c.execute("INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state) VALUES(?,?,?,?,?,?,'queued')",params![id,op.mission,op.id,req.text,serde_json::to_string(selection)?,rev])?;
+    if let Some(build) = &req.recovery_build_id {
+        if c.execute(
+            "INSERT INTO leader_build_recovery
+             SELECT ?1,b.build_id,(SELECT count(*) FROM build_operations WHERE build_id=b.build_id)
+             FROM build_authorizations b JOIN mission_delivery_gate g USING(build_id,mission_id)
+             LEFT JOIN lifecycle_state s USING(build_id)
+             WHERE b.mission_id=?2 AND b.build_id=?3 AND b.state IN ('failed','interrupted')
+               AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+               AND coalesce(s.phase,'build')='build'",
+            params![id, op.mission, build],
+        )? != 1
+        {
+            return Err(Fault::Code("build_recovery_stale"));
+        }
+    }
     op.record(c, &id)?;
     if adjustments_installed(c)? {
         // Capture eligibility at human submit, not by classifying later prose

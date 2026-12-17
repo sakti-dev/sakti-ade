@@ -14,7 +14,7 @@ PROJECT = "33333333-3333-4333-8333-333333333333"
 ARGS = {"project_id": PROJECT, "path": "docs/check.txt"}
 DENIED = ["propose_mission_references", "create_mission", "request_build_approval",
           "complete_task", "message_leader", "update_todos", "message_worker",
-          "manage_work_slice", "orchestration_status", "get_verify_findings",
+          "manage_work_slice", "orchestration_status", "get_verify_findings", "manage_script",
           "propose_repair_slices", "explore", "list_missions", "get_mission",
           "tool_search", "tool_call", "read", "bash", "tools/list"]
 

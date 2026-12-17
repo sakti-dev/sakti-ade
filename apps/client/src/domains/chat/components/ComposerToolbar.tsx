@@ -76,14 +76,12 @@ export function ComposerToolbar(props: {
   onSend: () => void;
   modelPicker: JSX.Element;
   projectScope?: JSX.Element;
-  showTools?: boolean;
 }) {
   const wide = () => windowSize().width >= 560;
-  const showTools = () => props.showTools !== false && wide();
   return (
     <View class="min-w-0 flex-row items-center justify-between gap-[5px]">
       <View class="min-w-0 flex-1 flex-row items-center gap-[5px]">
-        <If when={showTools()}>
+        <If when={wide()}>
           <Button accessibilityLabel="Attach a file" disabled class={iconButton}>
             <ComposerIcon name="clip" />
           </Button>
@@ -93,7 +91,7 @@ export function ComposerToolbar(props: {
       </View>
       <View class="shrink-0 flex-row items-center gap-[5px]">
         <If when={wide()}>{props.modelPicker}</If>
-        <If when={showTools()}>
+        <If when={wide()}>
           <Button accessibilityLabel="Voice input" disabled class={iconButton}>
             <ComposerIcon name="mic" size={15} />
           </Button>

@@ -11,6 +11,7 @@ export function ChatWindow<T>(props: {
   composer?: JSX.Element;
   showComposer: boolean;
   checkpoint?: JSX.Element;
+  introduction?: JSX.Element;
   empty?: JSX.Element;
 }) {
   const dockHeight = signal(0);
@@ -24,6 +25,7 @@ export function ChatWindow<T>(props: {
         label={props.label}
         clearance={props.showComposer ? dockHeight() : 12}
         checkpoint={props.checkpoint}
+        introduction={props.introduction}
         empty={props.empty}
       />
       <If when={props.showComposer}>

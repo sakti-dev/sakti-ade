@@ -38,6 +38,49 @@ use serde_json::{Value, json};
 use worker_chat_fixtures::*;
 
 #[tokio::test]
+async fn handoff_returns_the_frozen_assignment_and_reference_for_the_owned_attempt() {
+    let f = Fixture::prepared();
+    let uri = format!("{}/handoff?attempt_id={A}", chat());
+    assert!(f.get(&uri).await["handoff"].is_null());
+    let slice = json!({
+        "id": "api", "project_id": P, "title": "Original assignment",
+        "objective": "Keep the approved behavior", "depends_on": ["desktop"]
+    });
+    let requirements =
+        json!({"constraints": [], "acceptance_criteria": ["Preserve the API reply"]});
+    f.db.execute(
+        "INSERT INTO worker_handoffs
+         SELECT ?1,?2,specification,?3 FROM build_authorizations WHERE build_id=?4",
+        params![A, slice.to_string(), requirements.to_string(), B],
+    )
+    .unwrap();
+    use builds::reference_delivery::fixtures as references;
+    f.db.execute_batch(references::SCHEMA).unwrap();
+    let reference = references::insert(
+        &f.db,
+        M,
+        0,
+        json!({"id":"acceptance","purpose":"acceptance_criteria","audience_project_ids":[],
+               "source":{"kind":"mission","name":"acceptance.md"}}),
+        "The original approved content",
+    );
+    let handoff = &f.get(&uri).await["handoff"];
+    assert_eq!(handoff["objective"], slice["objective"]);
+    assert_eq!(handoff["depends_on"], slice["depends_on"]);
+    assert_eq!(handoff["requirements"], requirements);
+    assert_eq!(handoff["references"], json!([reference]));
+    assert!(handoff.get("worker").is_none());
+    let foreign = format!(
+        "{}/handoff?attempt_id={A}",
+        chat().replace("/api/", "/desktop/")
+    );
+    assert_eq!(
+        f.request("GET", &foreign, "", "").await,
+        error(404, "attempt_not_found")
+    );
+}
+
+#[tokio::test]
 async fn frozen_initial_and_running_replies_are_snapshots_not_new_messages() {
     let f = Fixture::new();
     f.check(0).await;

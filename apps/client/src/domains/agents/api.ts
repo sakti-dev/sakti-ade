@@ -234,23 +234,6 @@ export function ranked(data: AgentData): AgentDescriptor[] {
     );
   });
 }
-export async function createProfile(
-  request_id: string,
-  name: string,
-  selection: AgentConfiguration,
-  signal: AbortSignal,
-) {
-  if (!uuid(request_id) || !profileName(name) || !isConfiguration(selection))
-    throw new AgentError("invalid_request");
-  const result = await request(profiles, "POST", [201, 200], profile, signal, {
-    request_id,
-    name,
-    selection,
-  });
-  if (result.name !== name || !sameConfiguration(result.selection, selection))
-    throw new Error("Invalid Host response");
-  return result;
-}
 export function recordPick(request_id: string, selection: AgentSelection, signal: AbortSignal) {
   if (!uuid(request_id) || !isSelection(selection)) throw new AgentError("invalid_request");
   return request(preferences + "/selections", "POST", [200], isPreferences, signal, {

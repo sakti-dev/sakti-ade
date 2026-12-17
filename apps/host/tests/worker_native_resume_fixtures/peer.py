@@ -34,7 +34,7 @@ def record(identity):
     return {"adapter": adapter, "id": identity, "cwd": cwd}
 
 
-if scenario not in ("legacy", "initial", "committed timeout"):
+if scenario not in ("legacy", "initial", "committed timeout", "runtime handoff", "stopped handoff"):
     if adapter == "mistral-vibe":
         emit(protocolVersion=1, agentInfo={"name": "@mistralai/mistral-vibe", "version": "3.2.1"},
              agentCapabilities={"loadSession": True})
@@ -112,8 +112,9 @@ assert request["method"] == prompt and request["id"] == identity
 if scenario not in ("initial", "committed timeout", "recover timeout"):
     chat = request["chat"]
     assert chat["current"]["text"] == "second" and chat["current"]["sequence"] == 1
-    if scenario in ("definitive missing", "legacy"):
-        assert chat["prior"] == [{"user": None, "assistant": "first"}]
+    if scenario in ("definitive missing", "legacy", "runtime handoff", "stopped handoff"):
+        first = "[User stopped this reply; partial output follows.]\nfirst" if scenario == "stopped handoff" else "first"
+        assert chat["prior"] == [{"user": None, "assistant": first}]
     else:
         assert "prior" not in chat
 emit(state="reply", text="first" if scenario == "initial" else "second reply")

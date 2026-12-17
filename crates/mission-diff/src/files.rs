@@ -44,11 +44,11 @@ pub(crate) struct Observation {
     sample: Option<Vec<u8>>,
 }
 
-fn via_fd(file: &File) -> PathBuf {
+pub(crate) fn via_fd(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-fn pin(root: &File, path: &Path) -> io::Result<File> {
+pub(crate) fn pin(root: &File, path: &Path) -> io::Result<File> {
     let mut parent = root.try_clone()?;
     let mut parts = path.components().peekable();
     while let Some(part) = parts.next() {

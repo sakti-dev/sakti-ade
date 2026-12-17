@@ -148,7 +148,9 @@ def adjust(text, p):
 
 def coordinate(p):
     names, call = lifecycle(p)
-    assert names == {"tool_search","tool_call","explore","orchestration_status","message_worker","manage_work_slice"}
+    assert names == {"tool_search","tool_call","explore","orchestration_status","message_worker","manage_work_slice","manage_script"}
+    scripts = call("manage_script", {"action": "status"})
+    assert len(scripts["projects"]) == 1 and scripts["runs"] == []
     status = call("orchestration_status", {})
     item, = status["slices"]
     assert item["id"] == "items" and not item["retired"] and item["worker_state"] == "running"
@@ -197,7 +199,7 @@ def worker_message():
                                text=True, capture_output=True, timeout=8, check=True)
         return json.loads(reply.stdout)
     assert {t["name"] for t in invoke({})["tools"]} == {
-        "message_leader","complete_task","update_todos","tool_search","tool_call"
+        "message_leader","complete_task","update_todos","manage_script","tool_search","tool_call"
     }
     pending = {"name":"message_leader","arguments":{"kind":"question","text":"Add a fixture?"}}
     receipt = invoke(pending)

@@ -24,7 +24,7 @@ export function useMissionPreview() {
   function close() {
     cancelClose();
     cancelOpen();
-    active.set(null);
+    if (active()) active.set(null);
   }
   function show(row: ViewRef, mission: () => InboxMission, fromKeyboard: boolean) {
     cancelClose();

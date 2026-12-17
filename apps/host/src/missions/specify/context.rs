@@ -151,7 +151,10 @@ pub(super) fn delivery(
     review: Option<&serde_json::Value>,
     adjustment: bool,
 ) -> ResultOf<String> {
-    let authority = if adjustment {
+    let authority = if adjustment && matches!(build.preparation.as_str(), "failed" | "interrupted")
+    {
+        "If retry_build_preparation is offered, diagnose the recorded Project preparation errors. +         Retry only where a retry can reasonably help, and report the actual tool receipt. +         For an unavailable checkout or changed base, tell the human what to restore first. +         Never edit files, replace registrations, update pins or claim approval."
+    } else if adjustment {
         "Only if the Host actually provides propose_leader_adjustment, use it for a scoped \
          change requested in the current human message. Never edit files, mutate pins or \
          claim approval. If the tool is absent, discuss only. Report only the received status."

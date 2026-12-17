@@ -1,5 +1,5 @@
 import type { JSX } from "nsh";
-import { effect, Overlay, signal, View, windowSize, type ViewRef } from "nsh";
+import { computed, effect, Overlay, signal, View, windowSize, type ViewRef } from "nsh";
 import { Button } from "nsh/base";
 
 export function InWindowPopover(props: {
@@ -15,19 +15,24 @@ export function InWindowPopover(props: {
   children: JSX.Element;
 }) {
   let trigger: ViewRef | undefined;
-  const anchor = signal<{ x: number; y: number; width: number; height: number } | null>(null);
+  const opening = computed(() => (props.open ? {} : null));
+  const anchor = signal<{ opening: object; x: number; y: number; width: number; height: number }>();
+  const currentAnchor = () => {
+    const frame = anchor();
+    return frame?.opening === opening() ? frame : undefined;
+  };
   const width = () => Math.min(props.width, windowSize().width - 24);
 
   async function reposition() {
+    const current = opening();
+    if (!current) return;
     const frame = await trigger?.measure();
-    if (frame && props.open) anchor.set({ ...frame.pagePosition, ...frame.bounds.size });
+    if (frame && opening() === current)
+      anchor.set({ opening: current, ...frame.pagePosition, ...frame.bounds.size });
   }
 
   effect(() => {
-    if (!props.open) {
-      anchor.set(null);
-      return;
-    }
+    if (!opening()) return;
     windowSize();
     void reposition();
   });
@@ -50,7 +55,7 @@ export function InWindowPopover(props: {
       >
         {props.trigger}
       </Button>
-      <If when={props.open ? anchor() : null}>
+      <If when={currentAnchor()}>
         {(frame) => (
           <Overlay
             style={{

@@ -90,6 +90,9 @@ async fn run() -> Result<(), String> {
     let stop = host.stop.clone();
     let router = http::router(host.plan.clone())
         .merge(harnesses::router(host.harnesses.clone()))
+        .merge(harnesses::toolkits::scripts::router(
+            host.harnesses.scripts(),
+        ))
         .merge(agents::router(services.agents.clone()))
         .merge(missions::approval::router(services.missions.clone()))
         .merge(missions::specify::router(services.specify.clone()))

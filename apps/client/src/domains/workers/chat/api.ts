@@ -1,12 +1,9 @@
 import { hostOrigin } from "~/shared/host/host-connection";
-import { record } from "~/domains/mission/wire";
-import {
-  attemptPage,
-  isWorkerMessage,
-  workerPage,
-  type WorkerSnapshot,
-  type WorkerTarget,
-} from "./wire";
+import { record, sameSelection } from "~/domains/mission/wire";
+import type { AgentSelection } from "~/contracts/agent-selection";
+import type { ReferenceScope } from "~/domains/mission/specify/references";
+import { workerHandoff } from "./handoff";
+import { isWorkerMessage, workerPage, type WorkerSnapshot, type WorkerTarget } from "./wire";
 
 export class WorkerChatError extends Error {
   constructor(readonly code: string) {
@@ -44,6 +41,19 @@ async function request(path: string, signal: AbortSignal, body?: object): Promis
   throw new Error("Worker chat unavailable");
 }
 
+export async function loadHandoff(
+  target: WorkerTarget,
+  projects: ReferenceScope["projects"],
+  signal: AbortSignal,
+) {
+  const query = "?attempt_id=" + encodeURIComponent(target.attempt);
+  return workerHandoff(
+    await request(path(target) + "/chat/handoff" + query, signal),
+    target,
+    projects,
+  );
+}
+
 export async function loadTranscript(
   target: WorkerTarget,
   owner: AbortSignal,
@@ -78,31 +88,44 @@ export async function loadTranscript(
 }
 
 export type WorkerWrite =
-  | { kind: "message"; requestId: string; text: string }
-  | { kind: "finish"; requestId: string };
+  | { kind: "message"; requestId: string; text: string; selection?: AgentSelection }
+  | { kind: "finish" | "stop" | "resume" | "help"; requestId: string };
 
 export async function writeChat(target: WorkerTarget, op: WorkerWrite, signal: AbortSignal) {
   const identity = { attempt_id: target.attempt, request_id: op.requestId };
   const base = path(target) + "/chat";
   if (op.kind === "message") {
-    const x = await request(base + "/messages", signal, { ...identity, text: op.text });
-    if (!isWorkerMessage(x, target.attempt) || x.request_id !== op.requestId || x.text !== op.text)
+    const x = await request(base + "/messages", signal, {
+      ...identity,
+      text: op.text,
+      selection: op.selection,
+    });
+    if (
+      !isWorkerMessage(x, target.attempt) ||
+      x.request_id !== op.requestId ||
+      x.text !== op.text ||
+      (op.selection && !sameSelection(x.selection ?? null, op.selection))
+    )
       throw new Error("Invalid Worker message receipt");
     return;
   }
-  const x = await request(base + "/finish", signal, identity);
-  if (!record(x) || x.attempt_id !== identity.attempt_id || x.request_id !== identity.request_id)
-    throw new Error("Invalid Worker finish receipt");
-}
-
-export async function loadAttempts(
-  target: Omit<WorkerTarget, "attempt">,
-  signal: AbortSignal,
-  cursor?: string,
-) {
-  const query = cursor ? "?cursor=" + encodeURIComponent(cursor) : "";
-  const page = attemptPage(await request(path(target) + "/attempts" + query, signal), target);
-  if (cursor && page.previous.some((entry) => entry.attempt_id <= cursor))
-    throw new Error("Invalid Worker attempt cursor");
-  return page;
+  const x =
+    op.kind === "finish"
+      ? await request(base + "/finish", signal, identity)
+      : await request(
+          "/v1/missions/" +
+            encodeURIComponent(target.mission) +
+            "/workers/" +
+            encodeURIComponent(target.attempt) +
+            "/" +
+            op.kind,
+          signal,
+          { request_id: op.requestId },
+        );
+  if (
+    !record(x) ||
+    x.request_id !== identity.request_id ||
+    (op.kind === "finish" && x.attempt_id !== identity.attempt_id)
+  )
+    throw new Error("Invalid Worker action receipt");
 }

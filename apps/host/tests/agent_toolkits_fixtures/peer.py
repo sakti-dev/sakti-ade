@@ -234,6 +234,17 @@ for line in sys.stdin:
                 assert current == "next" and settings == {"model": "small", "thinking": "low"}
                 assert history == [{"user": "first", "assistant": "large:high"}]
             text = settings["model"] + ":" + settings["thinking"]
+        elif current == "recover-build":
+            access = p["_meta"]["saktiTools"]
+            scope = {"sessionId": session, "binding": access["binding"]}
+            tool = "retry_build_preparation"
+            assert {item["name"] for item in rpc(access["list"], scope)["tools"]} == {tool}
+            assert "branch_taken" in instructions
+            rpc(access["call"], dict(scope, name=tool, arguments={"build_id": "another"}), -32602)
+            call = dict(scope, name=tool, arguments={})
+            assert rpc(access["call"], call)["status"] == "queued"
+            rpc(access["call"], call, -32602)
+            text = "The Host queued the preparation retry."
         elif "saktiTools" in p.get("_meta", {}):
             staged(p["_meta"]["saktiTools"], current)
             text = "Pending." if current.startswith("refs-") else "Review requested."

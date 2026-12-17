@@ -147,31 +147,17 @@ test("zero profiles: defaults need no setup; losing a committed response reuses 
   expect(writes(app).length).toBe(2);
 });
 
-test("save as profile is optional, reopens from Host data, and selection records frozen provenance", async () => {
+test("existing Host profiles remain selectable and record frozen provenance", async () => {
   const app = await open(entry, root);
+  await app.press("Seed saved profile");
   await startPicker(app);
-  await app.press("Save as profile");
-  await app.type("label:Profile name", saved.name);
-  await app.press("Lose next response");
-  await app.press("Save profile");
-  await app.waitFor("Retry same action");
-  await app.press("Retry same action");
-  await app.waitFor("Profile saved: " + saved.name);
-  const first = writes(app);
-  expect(first.length).toBe(2);
-  expect(first[1]).toEqual(first[0]);
-  const body = JSON.parse(first[0].body);
-  expect({ ...body, request_id: create.request_id }).toEqual(create);
-  await app.press("Close view");
-  await app.press("Open picker");
-  await app.waitFor("No agent override");
-  await app.press("Choose agent");
+  expect(app.shows("Save as profile")).toBe(false);
   await choose(app, "Saved profile", saved.name + " · " + saved.selection.agent_id);
   await app.press("Use selection");
   await app.waitFor("Selected: Mistral Vibe · Runtime default model · Profile: " + saved.name);
   const last = writes(app);
-  expect(last.length).toBe(3);
-  expect(JSON.parse(last[2].body).selection).toEqual({
+  expect(last.length).toBe(1);
+  expect(JSON.parse(last[0].body).selection).toEqual({
     configuration: saved.selection,
     profile_id: saved.profile_id,
   });
@@ -189,23 +175,23 @@ test("advanced fields only offer advertised choices; supported but unavailable i
   await choose(app, "Runtime", "Offline runtime · unavailable");
   await app.waitFor("This agent is unavailable on this Host.");
   expect(app.enabled("Use selection")).toBe(false);
-  expect(app.enabled("Save as profile")).toBe(true);
+  expect(app.shows("Save as profile")).toBe(false);
   expect(writes(app)).toEqual([]);
 });
 
 test("settings replace only explicit defaults and pins; conflicts require a fresh review", async () => {
   const app = await open(entry, root);
   await app.press("Open settings");
-  await app.waitFor("Explicit default: Not set");
+  await app.waitFor("label:Model and runtime: Choose model");
+  expect(app.shows("Save default")).toBe(false);
+  expect(app.shows("Cancel")).toBe(false);
   await choose(app, "Change pin", "Pin Mistral Vibe");
   await app.waitFor("Preferences saved.");
-  await app.press("Edit default");
-  await choose(app, "Runtime", "Mistral Vibe · available · pinned");
   await app.press("Lose next response");
-  await app.press("Save default");
+  await chooseDefaultRuntime(app);
   await app.waitFor("Retry same action");
   await app.press("Retry same action");
-  await app.waitFor("Explicit default: Mistral Vibe · Runtime default model");
+  await app.waitFor("label:Model and runtime: Mistral Vibe · Runtime default model");
   const log = writes(app);
   expect(log.length).toBe(3);
   expect(log[2]).toEqual(log[1]);
@@ -218,12 +204,36 @@ test("settings replace only explicit defaults and pins; conflicts require a fres
   await choose(app, "Change pin", "Unpin Mistral Vibe");
   await app.waitFor("Preferences changed. Reload and review them before saving.");
   await app.press("Reload agents");
-  await app.waitFor("Explicit default: Mistral Vibe · Runtime default model");
+  await app.waitFor("label:Model and runtime: Mistral Vibe · Runtime default model");
   await app.press("Close view");
   await app.press("Open picker");
   await app.waitFor("Using default: Mistral Vibe · Runtime default model");
   expect(writes(app).length).toBe(4);
 });
+
+test("Settings model button shows the runtime, model and effort", async () => {
+  const app = await open(entry, root);
+  await app.press("Advertise choices");
+  await app.press("Open settings");
+  await app.press("label:Model and runtime: Choose model");
+  await app.press("role:option[Fixture model]");
+  await app.press("role:radio[Focused]");
+  await app.keyboard.press("escape");
+  await app.waitFor("Preferences saved.");
+  const label = "Mistral Vibe · Fixture model · Focused";
+  expect(app.texts()).toContain(label);
+  expect(app.layout("label:Model and runtime: " + label)!.width).toBeGreaterThan(208);
+});
+
+async function chooseDefaultRuntime(app: App) {
+  const before = writes(app).length;
+  await app.press("label:Model and runtime: Choose model");
+  await app.waitFor("label:Search models");
+  await app.press("role:tab[Mistral Vibe]");
+  await app.press("role:option[Runtime default model]");
+  expect(writes(app).length).toBe(before);
+  await app.keyboard.press("escape");
+}
 
 async function manageRuntime(app: App, name: string, settings = false, previousVersion = false) {
   await app.press("Use adapter fixtures");
@@ -243,9 +253,7 @@ async function manageRuntime(app: App, name: string, settings = false, previousV
 test("a runtime switch persists across Settings reopen and keeps a disabled default visible", async () => {
   const app = await open(entry, root);
   await app.press("Open settings");
-  await app.press("Edit default");
-  await choose(app, "Runtime", "Mistral Vibe · available");
-  await app.press("Save default");
+  await chooseDefaultRuntime(app);
   await app.waitFor("Preferences saved.");
   const toggle = "role:switch[Enable Mistral Vibe]";
   await app.press(toggle);

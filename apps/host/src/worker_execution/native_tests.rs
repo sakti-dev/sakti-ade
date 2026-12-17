@@ -102,6 +102,7 @@ fn case(agent: &str) -> Case {
         _ => ("selected", "thought_level"),
     };
     let run = WorkerRun {
+        native_epoch: None,
         build: BuildKey {
             mission_id: mission.clone(),
             build_id: build.clone(),

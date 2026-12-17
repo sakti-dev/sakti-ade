@@ -7,6 +7,7 @@ mod chat;
     reason = "Only the Host unit test arms live instrumentation"
 )]
 pub(crate) mod conformance;
+pub(crate) mod handoff;
 mod http;
 #[allow(
     dead_code,
@@ -36,13 +37,18 @@ use tokio::{
     task::JoinSet,
 };
 
-pub(crate) const SCHEMA: &str = include_str!("../../sql/migrations/010b-workers.sql");
+pub(crate) const SCHEMA: &str = concat!(
+    include_str!("../../sql/migrations/010b-workers.sql"),
+    include_str!("../../sql/migrations/startup-worker-user-controls.sql"),
+    include_str!("../../sql/migrations/startup-worker-handoffs.sql"),
+);
 
 #[derive(Clone)]
 pub(crate) struct WorkerRun {
     pub build: BuildKey,
     pub attempt: AttemptKey,
     pub selection: AgentSelection,
+    pub native_epoch: Option<String>,
     pub data_root: PathBuf,
     pub cwd: PathBuf,
     pub permission_mode: PermissionMode,
@@ -328,11 +334,27 @@ impl Service {
                         exit.reap_failed |= code == "reap_unconfirmed";
                         exit.error = Some(code);
                     }
+                    if exit.sent
+                        && exit.launched
+                        && exit.native.is_some()
+                        && exit.error == Some("runtime_cancelled")
+                        && !exit.reap_failed
+                        && !stopping(&host)
+                        && matches!(
+                            (self.native.scope)(&job.run.data_root, &job.run.operation_id),
+                            Ok(Some(true))
+                        )
+                    {
+                        match runtime::check(&job, true, &host).await {
+                            Ok(oid) => exit.stop_boundary = Some(oid),
+                            Err(code) => exit.stop_blocker = Some(code),
+                        }
+                    }
                     if exit.error.is_none()
                         && exit.parked.is_none()
                         && !exit.reap_failed
                         && !stopping(&host)
-                        && !stopping(&cancel)
+                        && (!stopping(&cancel) || exit.sent)
                     {
                         match runtime::check(&job, true, &host).await {
                             Ok(oid) => exit.result = Some(oid),

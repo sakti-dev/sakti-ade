@@ -215,10 +215,11 @@ fn valid(run: &WorkerRun) -> bool {
         && serde_json::to_vec(content).is_ok_and(|bytes| bytes.len() <= 64 * 1024)
         && selection.profile_id.as_deref().is_none_or(canonical)
         && crate::lifecycle_contract::valid_worker(config)
-        && slice
-            .worker
-            .as_ref()
-            .is_none_or(|declared| selection.profile_id.is_none() && declared == config)
+        && (run.follow_up.is_some()
+            || slice
+                .worker
+                .as_ref()
+                .is_none_or(|declared| selection.profile_id.is_none() && declared == config))
         && run
             .checkpoint
             .as_deref()

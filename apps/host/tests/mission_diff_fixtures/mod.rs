@@ -209,10 +209,16 @@ impl Http {
     }
 
     pub async fn get(&self, mission: &str, project: &str, status: u16) -> Value {
-        let url = format!(
-            "{}/v1/missions/{mission}/projects/{project}/diff",
-            self.base
-        );
+        self.route(mission, project, "diff", status).await
+    }
+
+    pub async fn route(&self, mission: &str, project: &str, route: &str, status: u16) -> Value {
+        self.mission_route(mission, &format!("projects/{project}/{route}"), status)
+            .await
+    }
+
+    pub async fn mission_route(&self, mission: &str, route: &str, status: u16) -> Value {
+        let url = format!("{}/v1/missions/{mission}/{route}", self.base);
         let response = self.client.get(url).send().await.unwrap();
         assert_eq!(response.headers()["cache-control"], "no-store");
         let actual = response.status().as_u16();

@@ -1,5 +1,6 @@
 //! Read-only Mission diffs. Only incident bookkeeping may write, never Git.
 //! The Host owns the data-directory lock, migrations and wake delivery.
+mod mission;
 mod store;
 mod wire;
 
@@ -12,12 +13,17 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path as Route, State, rejection::PathRejection},
+    extract::{
+        Path as Route, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
-use sakti_mission_diff::{DiffError, Limits, MissionDiff, WorktreeIdentity, read_diff};
+use sakti_mission_diff::{
+    DiffError, Limits, MissionDiff, WorktreeFiles, WorktreeIdentity, read_diff, read_worktree_files,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -122,8 +128,16 @@ pub(super) fn with_reader(
 ) -> Router {
     Router::new()
         .route(
+            "/v1/missions/{id}/git",
+            get(mission::snapshot).head(method).fallback(method),
+        )
+        .route(
             "/v1/missions/{id}/projects/{project_id}/diff",
             get(snapshot).head(method).fallback(method),
+        )
+        .route(
+            "/v1/missions/{id}/projects/{project_id}/files",
+            get(files).head(method).fallback(method),
         )
         .with_state(Arc::new(Service {
             data,
@@ -179,6 +193,64 @@ async fn snapshot(
     .map_err(|_| Error::DiffFailed)?
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileQuery {
+    path: Option<String>,
+}
+
+async fn files(
+    State(service): State<Arc<Service>>,
+    path: std::result::Result<Route<(String, String)>, PathRejection>,
+    query: std::result::Result<Query<FileQuery>, QueryRejection>,
+) -> Result<Response> {
+    let Route((mission, project)) = path.map_err(|_| Error::InvalidRequest)?;
+    let Query(query) = query.map_err(|_| Error::InvalidRequest)?;
+    let key = Key {
+        mission: id(&mission)?,
+        project: id(&project)?,
+    };
+    let deadline = Instant::now() + LIMITS.timeout;
+    let permit = tokio::time::timeout(LIMITS.timeout, service.permits.clone().acquire_owned())
+        .await
+        .map_err(|_| Error::DiffTimeout)?
+        .map_err(|_| Error::DiffFailed)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let db = store::connect(&service.data)?;
+        let before = store::observe_member(&db, &key, false)?;
+        let (identity, common_id) = service.identity(&key, &before.record)?;
+        if !same_common(&identity, common_id) {
+            return Err(Error::WorktreeUnavailable);
+        }
+        let result = read_worktree_files(&identity, query.path.as_deref(), deadline);
+        let after = store::observe_member(&db, &key, false);
+        match after {
+            Ok(now) if now.record == before.record && same_common(&identity, common_id) => (),
+            Err(Error::StoreUnavailable) => return Err(Error::StoreUnavailable),
+            _ => return Err(Error::ChangedDuringRead),
+        }
+        Ok(
+            match result.map_err(|error| match error {
+                DiffError::InvalidInput => Error::InvalidRequest,
+                other => other.into(),
+            })? {
+                WorktreeFiles::List { paths, incomplete } => response(
+                    StatusCode::OK,
+                    json!({"paths": paths, "incomplete": incomplete}),
+                ),
+                WorktreeFiles::Text(source) => response(StatusCode::OK, json!({"source": source})),
+                WorktreeFiles::Unreadable => response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"code": "file_unreadable"}),
+                ),
+            },
+        )
+    })
+    .await
+    .map_err(|_| Error::DiffFailed)?
+}
+
 // Private JSON written by builds::git::Location. The original checkout is
 // not the Mission tree. Use the worktree path and directory_id on the member.
 #[derive(Deserialize)]
@@ -195,11 +267,19 @@ fn stamp(value: &str) -> Result<(u64, u64)> {
     ))
 }
 
+fn same_common(identity: &WorktreeIdentity, common_id: (u64, u64)) -> bool {
+    identity
+        .canonical_common_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == common_id)
+}
+
 impl Service {
-    fn read(&self, key: &Key, deadline: Instant) -> Result<MissionDiff> {
-        let mut db = store::connect(&self.data)?;
-        let before = store::observe(&db, key)?;
-        let record = &before.record;
+    fn identity(
+        &self,
+        key: &Key,
+        record: &store::Record,
+    ) -> Result<(WorktreeIdentity, (u64, u64))> {
         let location: Location =
             serde_json::from_str(&record.location).map_err(|_| Error::StoreUnavailable)?;
         let expected = self
@@ -224,14 +304,15 @@ impl Service {
             expected_ref: format!("refs/heads/{}", record.branch),
             build_base_commit: record.base.clone(),
         };
+        Ok((identity, common_id))
+    }
+
+    fn read(&self, key: &Key, deadline: Instant) -> Result<MissionDiff> {
+        let mut db = store::connect(&self.data)?;
+        let before = store::observe(&db, key)?;
+        let (identity, common_id) = self.identity(key, &before.record)?;
         let read = || {
-            let same_common = || {
-                identity
-                    .canonical_common_dir
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == common_id)
-            };
-            let verified = same_common();
+            let verified = same_common(&identity, common_id);
             let timeout = deadline.saturating_duration_since(Instant::now());
             if timeout.is_zero() {
                 return Err(DiffError::TimedOut);
@@ -243,7 +324,7 @@ impl Service {
             if Instant::now() >= deadline {
                 return Err(DiffError::TimedOut);
             }
-            if !same_common() {
+            if !same_common(&identity, common_id) {
                 return Err(DiffError::ChangedDuringRead);
             }
             outcome

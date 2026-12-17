@@ -66,7 +66,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     const workspaceHeader = app.layout("id:workspace-header")!;
     await app.press("label:Settings");
     await app.waitFor("Default agent");
-    await app.waitFor("Explicit default: Not set");
+    await app.waitFor("label:Model and runtime: Choose model");
     const settingsHeader = app.layout("id:workspace-header")!;
     expect(settingsHeader.height).toBe(workspaceHeader.height);
     expect(app.layout("id:settings-pane")?.y).toBe(settingsHeader.y + settingsHeader.height);

@@ -125,14 +125,23 @@ impl Services {
                     )
                 },
             ))?;
-            specify.install_adjustments(Arc::new(move |db, mission, turn| {
-                let access = crate::work_slices::adjustment::capture(db, mission, turn)?;
-                Ok(access.map(|a| toolkits::adjustment_port(&adjustment_runtime, turn, a)))
-            }))?;
             let builds = Arc::new(builds::open(
                 &data,
                 build_ports(data.clone(), specify.clone(), build_missions),
             )?);
+            let wake = builds.preparation_wake();
+            specify.install_adjustments(Arc::new(move |db, mission, turn| {
+                if let Some(access) = builds::recovery::Access::capture(db, mission, turn)? {
+                    return Ok(Some(toolkits::build_recovery_port(
+                        &adjustment_runtime,
+                        turn,
+                        access,
+                        wake.clone(),
+                    )));
+                }
+                let access = crate::work_slices::adjustment::capture(db, mission, turn)?;
+                Ok(access.map(|a| toolkits::adjustment_port(&adjustment_runtime, turn, a)))
+            }))?;
             ledger
                 .set(Arc::downgrade(&builds))
                 .map_err(|_| "Build ledger already set")?;

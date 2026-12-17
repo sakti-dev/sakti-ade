@@ -3,7 +3,19 @@ import type { SubmitMissionTurn } from "~/contracts/specify";
 import { bounded, bytes, nonblank, record, selection, uuid } from "../wire";
 import { KiB, type Scope } from "./wire";
 
-type Draft = Omit<SubmitMissionTurn, "request_id"> & { request_id: string | null };
+type Composer = Pick<SubmitMissionTurn, "text" | "selection">;
+type Draft = Omit<SubmitMissionTurn, "request_id"> & {
+  request_id: string | null;
+  composer?: Composer;
+};
+
+function composer(value: unknown): value is Composer & Record<string, unknown> {
+  return (
+    record(value) &&
+    bounded(value.text, 8 * KiB) &&
+    (value.selection === null || selection(value.selection))
+  );
+}
 
 export const draftKey = (m: Scope) => "sakti.leader." + m.mission_id + "." + m.conversation_id;
 
@@ -27,11 +39,18 @@ export async function readDraft(key: string): Promise<Draft | null> {
     const x: unknown = JSON.parse(value);
     if (
       record(x) &&
-      bounded(x.text, 8 * KiB) &&
+      composer(x) &&
       (x.request_id === null || (uuid(x.request_id) && nonblank(x.text, 8 * KiB))) &&
-      (x.selection === null || selection(x.selection))
+      (x.recovery_build_id === undefined || uuid(x.recovery_build_id)) &&
+      (x.composer === undefined || composer(x.composer))
     )
-      return { request_id: x.request_id, text: x.text, selection: x.selection };
+      return {
+        request_id: x.request_id,
+        text: x.text,
+        selection: x.selection,
+        recovery_build_id: x.recovery_build_id,
+        composer: x.composer,
+      };
   } catch {
     // Malformed local data is never replayed.
   }

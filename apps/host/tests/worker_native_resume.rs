@@ -91,12 +91,62 @@ async fn seed(agent: &str, mode: &str, native: bool) -> (Case, String) {
     }
     if native {
         c.execute_batch(NATIVE).unwrap();
+        c.execute_batch(include_str!(
+            "../sql/migrations/startup-worker-model-dispatch.sql"
+        ))
+        .unwrap();
         c.pragma_update(None, "user_version", 15).unwrap();
     }
     s.resume(MISSION, &id()).await.unwrap();
     c.execute("INSERT INTO worker_modes VALUES(?,?)", [BUILD, mode])
         .unwrap();
     (f, a)
+}
+
+#[tokio::test]
+async fn changing_models_reuses_the_session_and_runtime_handoff_opens_a_new_one() {
+    for (agent, option, expected) in [
+        ("codex", "reasoning_effort", "thread/resume"),
+        ("pi", "thought_level", "new_session"),
+    ] {
+        let (f, attempt) = seed("codex", "full_access", true).await;
+        crash(&f, true).await;
+        queue(&f, &attempt);
+        let choice = json!({"profile_id":null,"configuration":{
+            "agent_id":agent,"model":"another-model","options":{(option):"low"}
+        }});
+        f.db()
+            .execute(
+                "INSERT INTO worker_message_models SELECT seq,?1,?1 FROM worker_chat_messages",
+                [choice.to_string()],
+            )
+            .unwrap();
+        let scenario = if agent == "codex" {
+            "model switch"
+        } else {
+            "runtime handoff"
+        };
+        let second = open(f.data.clone(), scenario, true);
+        resume(&second, &f).await;
+        let pump = start(&second);
+        wait(|| f.count("worker_runs WHERE reaped=1") == 2).await;
+        stop(pump).await;
+        assert_eq!(
+            f.count("worker_native_boundaries"),
+            2,
+            "{scenario}: {}",
+            page(&f).await
+        );
+        let reply = &page(&f).await["replies"][1];
+        assert_eq!(reply["model_change"]["to"], choice);
+        assert_eq!(
+            reply["model_change"]["from"]["configuration"]["agent_id"],
+            "codex"
+        );
+        let trace = fs::read_to_string(f.data.join("trace")).unwrap();
+        assert_eq!(trace.lines().next(), Some(expected));
+        assert_eq!(f.count("worker_runs WHERE reaped=0"), 0);
+    }
 }
 
 fn chat(c: &Connection) {
@@ -106,6 +156,45 @@ fn chat(c: &Connection) {
         [],
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_manually_stopped_native_turn_can_hand_off_without_replaying() {
+    let (f, attempt) = seed("codex", "full_access", true).await;
+    let first = open(f.data.clone(), "manual stop", true);
+    chat(&f.db());
+    f.release_gate();
+    let http = f.http(&first).await;
+    let pump = start(&first);
+    wait(|| f.count("worker_runs WHERE dispatch='dispatched' AND output='first'") == 1).await;
+    assert_eq!(http.cmd(&attempt, "stop").await, 202);
+    f.wait(&attempt, "paused").await;
+    stop(pump).await;
+    assert_eq!(f.count("worker_stop_boundaries"), 1, "{}", page(&f).await);
+    assert_eq!(f.count("worker_leader_notices"), 0);
+    assert_eq!(page(&f).await["replies"][0]["error_code"], "user_cancelled");
+
+    queue(&f, &attempt);
+    let choice = json!({"profile_id":null,"configuration":{
+        "agent_id":"pi","model":"another-model","options":{"thought_level":"low"}
+    }});
+    f.db()
+        .execute(
+            "INSERT INTO worker_message_models SELECT seq,?1,?1 FROM worker_chat_messages",
+            [choice.to_string()],
+        )
+        .unwrap();
+    let second = open(f.data.clone(), "stopped handoff", true);
+    resume(&second, &f).await;
+    assert!(page(&f).await["user_control"]["can_resume"] == true);
+    assert_eq!(f.http(&second).await.cmd(&attempt, "resume").await, 202);
+    let pump = start(&second);
+    wait(|| f.count("worker_runs WHERE reaped=1") == 2).await;
+    stop(pump).await;
+    let transcript = page(&f).await;
+    assert_eq!(transcript["replies"][0]["text"], "first");
+    assert_eq!(transcript["replies"][1]["model_change"]["to"], choice);
+    assert_eq!(transcript["messages"][0]["status"], "replied");
 }
 
 fn queue(f: &Case, a: &str) {

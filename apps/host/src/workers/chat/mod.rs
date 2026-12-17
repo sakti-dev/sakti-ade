@@ -17,6 +17,8 @@ enum Error {
     Closed,
     Full,
     Conflict,
+    UnsupportedModel,
+    SwitchBlocked,
     Store,
 }
 

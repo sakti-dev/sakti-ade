@@ -103,6 +103,9 @@ pub struct SubmitMissionTurn {
     pub text: String,
     /// Null inherits the conversation default at first acceptance.
     pub selection: Option<AgentSelection>,
+    /// Explicit request to diagnose and retry this Build's preparation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_build_id: Option<String>,
 }
 
 /// Wire representation of CancelMissionTurn.

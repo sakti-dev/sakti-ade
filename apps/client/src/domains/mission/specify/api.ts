@@ -8,6 +8,7 @@ import type {
 } from "~/contracts/specify";
 import { hostOrigin } from "~/shared/host/host-connection";
 import { bytes, nonblank, record, sameSelection, selection, u32, uuid } from "../wire";
+import { readReferences, type ReferenceScope } from "./references";
 import {
   isContent,
   isConversation,
@@ -108,6 +109,11 @@ export async function historical(scope: Scope, n: number, s: AbortSignal) {
   check(positive(n));
   const x = await json(scope.mission_id, "/specification/revisions/" + n, s, [200]);
   return isRevision(x, scope) && x.revision === n ? x : invalid();
+}
+export async function references(scope: ReferenceScope, n: number, s: AbortSignal) {
+  check(positive(n));
+  const x = await json(scope.mission_id, "/specification/revisions/" + n + "/references", s, [200]);
+  return readReferences(x, scope) ?? invalid();
 }
 export async function submit(scope: Scope, p: SubmitMissionTurn, s: AbortSignal) {
   check(

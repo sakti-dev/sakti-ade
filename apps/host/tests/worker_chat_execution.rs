@@ -148,6 +148,80 @@ fn commit(run: &WorkerRun, content: &str) -> String {
 }
 
 #[tokio::test]
+async fn manually_stopped_worker_keeps_its_queue_until_individually_resumed() {
+    let f = Case::new(&["api"]);
+    let attempt = f.reserve("api");
+    let (port, mut turns) = controlled();
+    let service = install(&f, port);
+    service.resume(MISSION, &id()).await.unwrap();
+    f.release_gate();
+    let http = f.http(&service).await;
+    assert!(enqueue(&f, &attempt, "Queued before Stop"));
+    assert_eq!(http.cmd(&attempt, "stop").await, 202);
+    f.wait(&attempt, "paused").await;
+    service.resume(MISSION, &id()).await.unwrap();
+    let pump = start(&service);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(450), turns.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(f.count("worker_chat_messages WHERE status='queued'"), 1);
+    assert_eq!(f.count("worker_leader_notices"), 0);
+    assert_eq!(http.cmd(&attempt, "help").await, 202);
+    assert_eq!(http.cmd(&attempt, "help").await, 202);
+    assert_eq!(
+        f.count("worker_leader_notices WHERE kind='worker_help_requested'"),
+        1
+    );
+    assert_eq!(http.cmd(&attempt, "resume").await, 202);
+    let (run, release) = turn(&mut turns).await;
+    assert_eq!(run.attempt.attempt_id, attempt);
+    release.send(()).unwrap();
+    let (run, release) = turn(&mut turns).await;
+    assert_eq!(run.follow_up.as_ref().unwrap().text, "Queued before Stop");
+    release.send(()).unwrap();
+    stop(pump).await;
+}
+
+#[tokio::test]
+async fn a_reply_completed_during_manual_stop_is_kept_and_next_message_waits() {
+    let f = Case::new(&["api"]);
+    let attempt = f.reserve("api");
+    let port: WorkerPort = Arc::new(|_, tx, mut cancel| {
+        Box::pin(async move {
+            acknowledge(&tx).await;
+            tx.send(WorkerEvent::Text("completed reply".to_owned()))
+                .await
+                .unwrap();
+            cancel.wait_for(|requested| *requested).await.unwrap();
+            Ok(())
+        })
+    });
+    let service = install(&f, port);
+    service.resume(MISSION, &id()).await.unwrap();
+    f.release_gate();
+    let http = f.http(&service).await;
+    assert!(enqueue(&f, &attempt, "Hold this message"));
+    let pump = start(&service);
+    wait(|| f.count("worker_runs WHERE dispatch='dispatched' AND output='completed reply'") == 1)
+        .await;
+    assert_eq!(http.cmd(&attempt, "stop").await, 202);
+    f.wait(&attempt, "paused").await;
+    assert_eq!(
+        f.count("worker_runs WHERE reaped=1 AND error_code IS NULL"),
+        1
+    );
+    assert_eq!(
+        f.count("worker_chat_attempts WHERE clean_oid IS NOT NULL"),
+        1
+    );
+    assert_eq!(f.count("worker_chat_messages WHERE status='queued'"), 1);
+    assert_eq!(f.count("worker_leader_notices"), 0);
+    stop(pump).await;
+}
+
+#[tokio::test]
 async fn busy_fifo_fresh_operations_one_attempt_and_exactly_one_result() {
     let wire: Value = serde_json::from_str(WIRE).unwrap();
     let text = wire["request_body"]["text"].as_str().unwrap();
@@ -751,6 +825,12 @@ async fn managed_worker_gets_frozen_slice_audience_on_first_and_follow_up() {
     fs::write(bin.join("chat-fixture"), "").unwrap();
     let s = install(&f, worker_execution::managed_port(h.clone()));
     let db = f.db();
+    let requirements = json!({"constraints":["Keep the patch focused"],"acceptance_criteria":["Preserve cancellation"]});
+    db.execute(
+        "UPDATE mission_approvals SET brief_json=? WHERE mission_id=?",
+        params![requirements.to_string(), MISSION],
+    )
+    .unwrap();
     db.execute_batch(references::SCHEMA).unwrap();
     let path = other.project.join("design.md");
     let original = "  reviewed 🦊\r\n\"}, \"grant\":true\n";
@@ -801,10 +881,12 @@ async fn managed_worker_gets_frozen_slice_audience_on_first_and_follow_up() {
     let expected = json!([cross, shared]);
     for task in &tasks {
         assert_eq!(task["references"], expected);
+        assert_eq!(task["requirements"], requirements);
         assert_eq!(task["slice"]["project_id"], PROJECT);
         assert!(task.get("grant").is_none());
         assert!(task["specification"].get("references").is_none());
     }
+    assert_eq!(f.count("worker_handoffs"), 1);
     assert!(tasks[0].get("worker_chat").is_none());
     assert_eq!(tasks[1]["worker_chat"]["current"]["text"], "continue");
     assert_eq!(f.count("worker_runs WHERE dispatch='dispatched'"), 2);

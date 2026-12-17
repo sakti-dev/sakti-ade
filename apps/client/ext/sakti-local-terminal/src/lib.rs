@@ -48,17 +48,17 @@ pub struct LocalTerminal {
 
 #[class]
 impl LocalTerminal {
-    /// Start the user's shell in their home directory.
-    pub fn new(cols: u16, rows: u16) -> Result<Self, String> {
+    /// Start the user's shell in a selected working directory, or in their home.
+    pub fn new(cols: u16, rows: u16, cwd: Option<String>) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
-            linux::Session::open(cols, rows)
+            linux::Session::open(cols, rows, cwd.as_deref().map(std::path::Path::new))
                 .map(|session| Self { session })
                 .map_err(|error| error.to_string())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (cols, rows);
+            let _ = (cols, rows, cwd);
             Err("The local terminal is available on Linux.".into())
         }
     }

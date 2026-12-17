@@ -33,9 +33,17 @@ export function CompactProposal(props: {
         <Text class="min-w-0 shrink truncate text-xs font-semibold text-foreground">
           {props.proposal.brief.title}
         </Text>
-        <Text class="shrink-0 text-[11px] text-muted-foreground">
-          {props.proposal.status === "approved" ? "Proposal approved" : "Mission proposal"}
-        </Text>
+        <If
+          when={props.proposal.status === "approved"}
+          else={<Text class="shrink-0 text-[11px] text-muted-foreground">Mission proposal</Text>}
+        >
+          <View class="shrink-0 flex-row items-center gap-1" testID="proposal-approved-status">
+            <Text accessible={false} class="text-xs font-semibold text-connected">
+              ✓
+            </Text>
+            <Text class="text-[11px] font-medium text-connected">Proposal approved</Text>
+          </View>
+        </If>
         <View class="min-w-0 flex-1" />
         <Text class="max-w-40 truncate rounded border border-border bg-secondary px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
           {branchLabel()}

@@ -1,4 +1,4 @@
-use super::{ADJUST, CREATE, READ_REVIEW, REFERENCES, REQUEST};
+use super::{ADJUST, CREATE, READ_REVIEW, REFERENCES, REQUEST, RETRY_PREPARATION};
 use serde_json::{Value, json};
 
 pub(super) fn create_mission() -> Value {
@@ -205,6 +205,13 @@ pub(super) fn catalog(role: &super::Role) -> Vec<Value> {
                 ),
             )];
         }
+        BuildRecovery { .. } => {
+            return vec![tool(
+                RETRY_PREPARATION,
+                "Queue a single retry of remaining worktrees using this Build's existing approvals and pins.",
+                object(json!({}), &[]),
+            )];
+        }
         Verify(_) => {
             return vec![tool(
                 READ_REVIEW,
@@ -281,6 +288,16 @@ pub(super) fn catalog(role: &super::Role) -> Vec<Value> {
             ),
         ],
     };
+    if matches!(role, Build { .. } | Worker { .. }) {
+        tools.push(tool(
+            "manage_script",
+            "List Mission scripts and run states, or run, restart, or stop one script in its Project's Mission worktree. Status accepts an optional script_id. Other actions require an ID returned by status.",
+            object(
+                json!({"action":{"enum":["status","run","restart","stop"]},"script_id":text(133)}),
+                &["action"],
+            ),
+        ));
+    }
     let names: Vec<_> = tools.iter().map(|t| t["name"].clone()).collect();
     tools.push(tool(
         "tool_search",

@@ -114,7 +114,12 @@ pub(crate) struct Running {
 
 impl Tree {
     pub fn spawn(cmd: Command) -> Result<Self, Code> {
-        Self::launch(cmd, None, None)
+        Self::launch(cmd, None, None, false)
+    }
+
+    pub(crate) fn script(cmd: Command, root: &Path, operation: &str) -> Result<Self, Code> {
+        let scope = Scope::begin(root, Some(operation), false).map_err(|_| Code::Cancelled)?;
+        Self::launch(cmd, scope, None, true)
     }
 
     pub(crate) fn managed(
@@ -126,7 +131,7 @@ impl Tree {
         // Cancelled is already a non-retryable result on both existing ports.
         match Scope::begin(root, operation, false) {
             Ok(None) => Self::spawn(cmd),
-            Ok(Some(scope)) => Self::launch(cmd, Some(scope), None),
+            Ok(Some(scope)) => Self::launch(cmd, Some(scope), None, false),
             Err(_) => {
                 tracing::error!(event = "worker_containment_recovery_required");
                 Err(Code::Cancelled)
@@ -166,19 +171,24 @@ impl Tree {
         mut cmd: Command,
         mut scope: Option<Scope>,
         cleanup: Option<cleanup::Owner>,
+        capture_output: bool,
     ) -> Result<Self, Code> {
         let required = cleanup.is_some();
         if required && scope.is_none() {
             return Err(Code::PolicyUnsupported);
         }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if required {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .kill_on_drop(true);
+        cmd.stdin(if capture_output {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stdout(Stdio::piped())
+        .stderr(if required || capture_output {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .kill_on_drop(true);
         let spawned = contain(&mut cmd, required).and_then(|()| match &mut scope {
             Some(active) => gate::spawn(cmd, active),
             None => cmd.spawn(),

@@ -6,6 +6,9 @@ mod files;
 mod git;
 mod identity;
 mod report;
+mod worktree_files;
+
+pub use worktree_files::{WorktreeFiles, read_worktree_files};
 
 use std::{path::PathBuf, time::Duration};
 
