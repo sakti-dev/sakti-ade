@@ -149,6 +149,10 @@ nix develop -c env -u CARGO cargo test --locked -p sakti-host --test agent_toolk
 
 For a production session, start the standalone `sakti-host` and open the packaged Client. They keep production state and logs under `~/.sakti/`. [Production data paths](architecture/data.md#host-data-directory)
 
+Run `./scripts/dev.sh --prod` to use the same Host database and Client state with a Forge debug build and the NSH development host. Stop the installed app first. This mode writes to your live data, uses `~/.sakti/logs/host.ndjson` through the Host's production logger, and captures NSH dev output in `~/.sakti/logs/client/dev.log`.
+
+The x86-64 Linux flake package builds the Host from the workspace lockfile and the NSH release runner from [its separate lockfile](../nix/client-Cargo.lock). When changing the NSH version or a native extension dependency, regenerate the runner with NSH in the default development shell and copy `apps/client/.nsh/rust/Cargo.lock` to `nix/client-Cargo.lock`. Run `nix build .#sakti` to check both production binaries.
+
 Watch the current log while the Host runs.
 
 ```sh

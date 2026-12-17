@@ -23,9 +23,9 @@ const BODY_LIMIT: usize = 64 * 1024;
 const TEXT_LIMIT: usize = 8 * 1024;
 
 pub(crate) fn router(plan: Plan) -> Router {
-    // A dev launcher verifies the listener belongs to its own child before
+    // A desktop launcher verifies the listener belongs to its own child before
     // opening the Client. Standalone Hosts omit this marker.
-    let dev_launch = std::env::var("SAKTI_DEV_LAUNCH_ID")
+    let launch_id = std::env::var("SAKTI_HOST_LAUNCH_ID")
         .ok()
         .and_then(|value| HeaderValue::from_str(&value).ok());
     Router::new()
@@ -33,8 +33,8 @@ pub(crate) fn router(plan: Plan) -> Router {
             HEALTH_PATH,
             get(move || async move {
                 let mut response = Json(HealthResponse::ready()).into_response();
-                if let Some(launch) = dev_launch {
-                    response.headers_mut().insert("x-sakti-dev-launch", launch);
+                if let Some(launch) = launch_id {
+                    response.headers_mut().insert("x-sakti-host-launch", launch);
                 }
                 response
             }),

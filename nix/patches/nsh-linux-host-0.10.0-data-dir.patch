@@ -1,0 +1,12 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -38,6 +38,9 @@
+     // As the release runner runs the app: on its own.
+     let mut options = AppOptions {
+         limits: Limits::standalone(),
++        data_dir: env::var_os("SAKTI_DEV_CLIENT_DATA_DIR")
++            .map(PathBuf::from)
++            .filter(|path| path.is_absolute()),
+         ..AppOptions::default()
+     };
+     let mut args = env::args().skip(1);

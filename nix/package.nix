@@ -1,0 +1,138 @@
+{ pkgs, nshRuntimeLibraries, nshCore, nshBase, nshLinux }:
+let
+  inherit (pkgs) lib;
+  version = (lib.importTOML ../Cargo.toml).workspace.package.version;
+  runtimeTools = with pkgs; [ git uv nodejs bubblewrap ];
+
+  host = pkgs.rustPlatform.buildRustPackage {
+    pname = "sakti-host";
+    inherit version;
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../apps/host ../contracts ../crates ];
+    };
+    cargoLock.lockFile = ../Cargo.lock;
+    cargoBuildFlags = [ "-p" "sakti-host" ];
+    # Host CI covers the subprocess integration tests.
+    doCheck = false;
+    nativeBuildInputs = [ pkgs.makeWrapper pkgs.pkg-config ];
+    buildInputs = [ pkgs.sqlite ];
+    postFixup = ''
+      wrapProgram "$out/bin/sakti-host" --suffix PATH : ${lib.makeBinPath runtimeTools}
+    '';
+    meta.mainProgram = "sakti-host";
+  };
+
+  nsh = pkgs.stdenvNoCC.mkDerivation {
+    pname = "nsh-build-cli";
+    version = "0.10.0";
+    src = pkgs.fetchurl {
+      url = "https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-linux-x86_64.tar.gz";
+      sha256 = "e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01";
+    };
+    dontUnpack = true;
+    nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+    buildInputs = [ pkgs.stdenv.cc.cc.lib ];
+    installPhase = ''
+      mkdir -p "$out/bin"
+      tar -xzf "$src" -C "$out" --strip-components=1 nsh/bin/nsh
+    '';
+  };
+
+  # NSH resolves the generated runner and inspects the extensions separately.
+  clientLock = ./client-Cargo.lock;
+  vendor = pkgs.symlinkJoin {
+    name = "sakti-client-vendor";
+    paths = map (lockFile: pkgs.rustPlatform.importCargoLock { inherit lockFile; }) [
+      clientLock
+      ../apps/client/ext/sakti-composer/Cargo.lock
+      ../apps/client/ext/sakti-folder-picker/Cargo.lock
+      ../apps/client/ext/sakti-local-terminal/Cargo.lock
+    ];
+  };
+  nshCargo = pkgs.writeShellScript "sakti-release-cargo" ''
+    for argument do
+      case "$argument" in
+        */apps/client/.nsh/rust/Cargo.toml|*/apps/client/.nsh/rust-describe/Cargo.toml)
+          lock="''${argument%/*}/Cargo.lock"
+          if [ ! -e "$lock" ]; then
+            cp ${clientLock} "$lock"
+          fi
+          exec ${pkgs.cargo}/bin/cargo \
+            --config "patch.crates-io.nsh-core.path='${nshCore}'" \
+            --config "patch.crates-io.nsh-base.path='${nshBase}'" \
+            --config "patch.crates-io.nsh-platform-linux.path='${nshLinux}'" \
+            "$@" --locked
+          ;;
+      esac
+    done
+    exec ${pkgs.cargo}/bin/cargo "$@"
+  '';
+  client = pkgs.stdenv.mkDerivation {
+    pname = "sakti-client";
+    inherit version;
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [ ../apps/client ../contracts ../tests/fixtures ];
+    };
+    strictDeps = true;
+    nativeBuildInputs = with pkgs; [ nsh cargo rustc pkg-config wrapGAppsHook4 ];
+    buildInputs = nshRuntimeLibraries ++ (with pkgs; [ zstd aws-lc ]);
+    dontWrapGApps = true;
+    buildPhase = ''
+      runHook preBuild
+      export HOME="$TMPDIR/home" CARGO_HOME="$TMPDIR/cargo" CARGO_TARGET_DIR="$TMPDIR/target"
+      export CARGO="${nshCargo}" CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
+      mkdir -p "$HOME" "$CARGO_HOME" "$TMPDIR/vendor"
+      # QuickJS copies source modes into OUT_DIR before applying its patches.
+      # Keep its vendored sources writable for that build script.
+      for crate in ${vendor}/*; do
+        case "$crate" in
+          */quickjs-jit-sys-*)
+            cp -rL "$crate" "$TMPDIR/vendor/"
+            chmod -R u+w "$TMPDIR/vendor/$(basename "$crate")"
+            ;;
+          *) ln -s "$crate" "$TMPDIR/vendor/" ;;
+        esac
+      done
+      cat > "$CARGO_HOME/config.toml" <<CONFIG
+      [source.crates-io]
+      replace-with = "vendor"
+      [source.vendor]
+      directory = "$TMPDIR/vendor"
+      CONFIG
+      nsh package apps/client --target linux --app-version ${version} --out package
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/libexec/sakti"
+      cp -r package/Sakti/. "$out/libexec/sakti/"
+      runHook postInstall
+    '';
+    postFixup = ''
+      wrapGApp "$out/libexec/sakti/Sakti"
+    '';
+  };
+
+  launcher = pkgs.writeShellApplication {
+    name = "sakti";
+    runtimeInputs = with pkgs; [ curl coreutils ];
+    text = ''
+      host=${lib.getExe host}
+      client=${client}/libexec/sakti/Sakti
+      ${builtins.readFile ./launch-sakti.sh}
+    '';
+  };
+  sakti = pkgs.runCommand "sakti-${version}" { meta.mainProgram = "sakti"; } ''
+    mkdir -p "$out/bin" "$out/share/applications"
+    ln -s ${lib.getExe launcher} "$out/bin/sakti"
+    ln -s ${lib.getExe host} "$out/bin/sakti-host"
+    substitute ${client}/libexec/sakti/dev.sakti.code.desktop \
+      "$out/share/applications/dev.sakti.code.desktop" \
+      --replace-fail 'Exec=Sakti' "Exec=$out/bin/sakti"
+  '';
+in
+{
+  inherit sakti host;
+}

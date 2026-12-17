@@ -1,47 +1,50 @@
-# Sakti Code
+# Sakti
 
-Sakti Code is a native coding-agent workspace. The scaffold pairs a Native Shell TSX Client with a separately launched Rust Host and checks their connection over loopback. The product direction includes a global Plan, Missions that span Projects, and execution on additional machines. [Product direction](PRODUCT.md)
+Sakti is a native desktop workspace for planning, supervising, and reviewing coding-agent work across Git repositories. A local Rust Host runs agents and persists work. The Native Shell Client is where you talk to agents, approve plans, and review changes.
 
-## Quick start
+## How it works
 
-To start Host and open the Client together from a graphical Linux session, install NSH 0.10.0 and run:
+1. **Plan with Captain.** Start a conversation, give it Project context, and turn a proposal into a Mission when you’re ready.
+2. **Specify with the Mission Leader.** Agree on the approach and review the specification and its referenced files before approving Build.
+3. **Follow implementation and verification.** Track Work Slices, open Worker conversations, and inspect changes across the Mission’s Projects. Review the result before merging.
 
-```sh
-./scripts/dev.sh
-```
+## Install on Linux x86-64
 
-The launcher enters the Nix development shell and reuses a compatible local Host when one is running. It stops a Host it started when the NSH dev session exits. Set `SAKTI_NSH` to the executable path if NSH is outside `PATH`.
-
-Open Inbox with the mockup’s sample Missions using `./scripts/dev.sh --preview-inbox`. The preview runs without a Host.
-
-### Separate terminals
-
-From the repository root, enter the development shell with `nix develop`. If you use direnv, run `direnv allow .` in a trusted checkout to load the same shell automatically. The `nix develop .#cargo` shell is available for Host-only development. [Environment setup](docs/development.md#development-environment)
-
-In one terminal, start Host.
+The production package requires a graphical Linux session and Nix with flakes enabled. The first build compiles the Host and native Client from source.
 
 ```sh
-cargo run --locked -p sakti-host
+nix profile add github:sakti-dev/sakti-ade#sakti
+sakti
 ```
 
-Install the NSH 0.10.0 CLI, then open Client from a Linux graphical session. [Client setup](docs/development.md#client-setup)
+You can also launch the same package without adding it to a profile.
 
 ```sh
-nsh run apps/client --target linux
+nix run github:sakti-dev/sakti-ade#sakti
 ```
 
-The status bar shows **Local Host**. If you open Client first, start Host and select **Check again**. Closing Client leaves the independently launched Host running. Stop Host with Ctrl+C in its terminal.
+The package provides a **Sakti** desktop entry and a standalone `sakti-host` command. The desktop launcher starts its own local Host on port 47735 and stops it when the window closes. Production data and logs live under `~/.sakti/`. [Data paths](docs/architecture/data.md#host-data-directory)
 
-## Workspace
+## Develop from a checkout
+
+Install the NSH 0.10.0 CLI and run `./scripts/dev.sh` from the repository root. The script enters the pinned Nix shell, builds the Host with Forge, and opens the Client with hot reload. If NSH is outside your `PATH`, set `SAKTI_NSH` to its executable path. [Development setup](docs/development.md#development-environment)
+
+| Command | What it runs |
+| --- | --- |
+| `./scripts/dev.sh` | Development Host and Client with separate local state |
+| `./scripts/dev.sh --prod` | Development build and hot reload using your live `~/.sakti/` state |
+| `./scripts/dev.sh --preview-release` | Interactive workspace with fixture data and temporary storage |
+| `nix run .#sakti` | Production Host and Client built from the current checkout |
+
+Close the installed app or stop any standalone Host before starting a local Host on the same port. In `--prod` mode, the Host appends to `~/.sakti/logs/host.ndjson` and NSH output is captured in `~/.sakti/logs/client/dev.log`. [Builds, tests, and logs](docs/development.md)
+
+## Repository
 
 | Path | Responsibility |
 | --- | --- |
-| [apps/client](apps/client) | Native Shell TSX entry and Client tests |
-| [apps/host](apps/host) | Headless Host process and health route |
-| [crates/protocol](crates/protocol) | Rust wire types and contract tests |
+| [apps/client](apps/client) | Native Shell desktop Client and its tests |
+| [apps/host](apps/host) | Rust Host, persistence, and agent execution |
+| [crates/protocol](crates/protocol) | Shared wire types and contract tests |
+| [nix](nix) | Linux release packaging and NSH build patches |
 
-- Build, test, and inspect logs. [Development guide](docs/development.md)
-- Read the process and dependency boundaries. [Architecture overview](docs/architecture/overview.md)
-- Understand the Plan and Mission workflow. [Product model](docs/architecture/product-model.md)
-- Review the interface direction and domain terms. [Design](DESIGN.md) · [Glossary](GLOSSARY.md)
-- Consult the previous Electron implementation in branch `old`.
+See the [architecture overview](docs/architecture/overview.md), [product model](docs/architecture/product-model.md), and [design guide](DESIGN.md). The previous Electron implementation is preserved in the local archive branch `old`.

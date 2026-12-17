@@ -1,5 +1,5 @@
 {
-  description = "Sakti Rust and Native Shell development environment";
+  description = "Sakti desktop and Rust development environment";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -53,14 +53,22 @@
         nshLinux = patchNshCrate "nsh-platform-linux"
           "fc0685b642b834bca957727c199a140ec4c5a13d0bc18e804f039554ae353ba4"
           ./nix/patches/nsh-platform-linux-0.10.0-popup-chrome.patch;
+        nshLinuxHost = patchNshCrate "nsh-linux-host"
+          "656b45e8d8f03beeb43bf81e933a244563c0cc4acb650d4c60a89bf2d0155e6d"
+          ./nix/patches/nsh-linux-host-0.10.0-data-dir.patch;
         nshCargo = pkgs.writeShellScript "sakti-nsh-cargo" ''
           for argument do
             case "$argument" in
               */apps/client/.nsh/rust/*)
+                devHostPatch=()
+                if [ -n "''${SAKTI_DEV_CLIENT_DATA_DIR:-}" ]; then
+                  devHostPatch=(--config "patch.crates-io.nsh-linux-host.path='${nshLinuxHost}'")
+                fi
                 exec ${pkgs.forge}/bin/forge \
                   --config "patch.crates-io.nsh-core.path='${nshCore}'" \
                   --config "patch.crates-io.nsh-base.path='${nshBase}'" \
-                  --config "patch.crates-io.nsh-platform-linux.path='${nshLinux}'" "$@"
+                  --config "patch.crates-io.nsh-platform-linux.path='${nshLinux}'" \
+                  "''${devHostPatch[@]}" "$@"
                 ;;
             esac
           done
@@ -71,6 +79,9 @@
             rustc cargo rustfmt clippy git pkg-config clang curl jq python3 bubblewrap
           ]) ++ extras;
         } // extraAttrs);
+        production = import ./nix/package.nix {
+          inherit pkgs nshRuntimeLibraries nshCore nshBase nshLinux;
+        };
       in {
         devShells.default = shell [ pkgs.forge pkgs.uv pkgs.oxfmt pkgs.oxlint pkgs.util-linux ] {
           CARGO = "${nshCargo}";
@@ -84,5 +95,11 @@
           '';
         };
         devShells.cargo = shell [] {};
+      } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        packages = {
+          default = production.sakti;
+          sakti = production.sakti;
+          sakti-host = production.host;
+        };
       });
 }
