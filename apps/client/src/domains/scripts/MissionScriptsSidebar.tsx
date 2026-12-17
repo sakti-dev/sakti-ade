@@ -1,5 +1,6 @@
 import { Text, View } from "nsh";
-import { Button, Tooltip } from "nsh/base";
+import { Button } from "nsh/base";
+import { Tooltip } from "~/shared/ui/Tooltip";
 import type { Script, ScriptProject, ScriptSplit, useMissionScripts } from "./useMissionScripts";
 
 type Scripts = ReturnType<typeof useMissionScripts>;
@@ -11,17 +12,16 @@ function ControlButton(props: {
   onPress: () => void;
 }) {
   return (
-    <Button
-      accessibilityLabel={props.label}
-      disabled={props.disabled}
-      onPress={props.onPress}
-      class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-    >
-      <Text class="text-xs text-foreground">{props.glyph}</Text>
-      <Tooltip placement="right">
-        <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">{props.label}</Text>
-      </Tooltip>
-    </Button>
+    <Tooltip placement="right" label={props.label}>
+      <Button
+        accessibilityLabel={props.label}
+        disabled={props.disabled}
+        onPress={props.onPress}
+        class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+      >
+        <Text class="text-xs text-foreground">{props.glyph}</Text>
+      </Button>
+    </Tooltip>
   );
 }
 

@@ -354,7 +354,7 @@ test("replaces the Mission hover preview when moving between rows", async () => 
   expect(app.shows("id:mission-preview >> text:API · Desktop")).toBe(true);
   await app.hover("label:" + nextMission.title);
   await app.waitFor("id:mission-preview >> text:Client");
-  expect(app.shows("id:mission-preview >> text:API · Desktop")).toBe(false);
+  expect(app.count("id:mission-preview")).toBe(1);
   await app.hover("label:" + mission.title);
   await app.waitFor("id:mission-preview >> text:API · Desktop");
   expect(app.shows("id:mission-preview >> text:Client")).toBe(false);

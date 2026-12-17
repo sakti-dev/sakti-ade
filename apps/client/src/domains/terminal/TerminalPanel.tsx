@@ -1,12 +1,6 @@
 import { colorScheme, effect, Image, keymap, Scroll, signal, Text, untracked, View } from "nsh";
-import {
-  Button,
-  ResizablePanel,
-  ResizablePanelGroup,
-  Terminal,
-  Tooltip,
-  type TerminalRef,
-} from "nsh/base";
+import { Button, ResizablePanel, ResizablePanelGroup, Terminal, type TerminalRef } from "nsh/base";
+import { Tooltip } from "~/shared/ui/Tooltip";
 import theme from "~/theme.json";
 import { useLocalShell } from "./useLocalShell";
 import { ManagedTerminal } from "./ManagedTerminal";
@@ -26,25 +20,22 @@ export function TerminalToggle(props: { panel: Panel; open: boolean }) {
   const panel = props.panel;
   const label = () => (props.open ? "Hide terminal" : "Show terminal");
   return (
-    <Button
-      ref={panel.setTrigger}
-      accessibilityLabel={label()}
-      expanded={props.open}
-      onPress={panel.toggle}
-      class="size-8 shrink-0 items-center justify-center rounded-md hover:bg-muted aria-expanded:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <Image
-        testID="terminal-toggle-icon"
-        src={terminalIcon(props.open)}
-        fadeDuration={0}
-        class="size-5"
-      />
-      <Tooltip placement="bottom">
-        <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">
-          {label() + " · " + keymap.label(terminalShortcut)}
-        </Text>
-      </Tooltip>
-    </Button>
+    <Tooltip placement="bottom" label={label() + " · " + keymap.label(terminalShortcut)}>
+      <Button
+        ref={panel.setTrigger}
+        accessibilityLabel={label()}
+        expanded={props.open}
+        onPress={panel.toggle}
+        class="size-8 shrink-0 items-center justify-center rounded-md hover:bg-muted aria-expanded:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <Image
+          testID="terminal-toggle-icon"
+          src={terminalIcon(props.open)}
+          fadeDuration={0}
+          class="size-5"
+        />
+      </Button>
+    </Tooltip>
   );
 }
 

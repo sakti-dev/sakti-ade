@@ -1,5 +1,6 @@
 import { colorScheme, Image, Scroll, Text, View } from "nsh";
-import { Button, Tooltip, Tree, type TreeRef } from "nsh/base";
+import { Button, Tree, type TreeRef } from "nsh/base";
+import { Tooltip } from "~/shared/ui/Tooltip";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import { workspaceSidebarWidth } from "~/domains/workspace/workspace-layout";
 import theme from "~/theme.json";
@@ -65,18 +66,15 @@ export function ScriptsSidebar(props: {
                     when={script}
                     else={
                       <>
-                        <Button
-                          accessibilityLabel="Preview app and logs split"
-                          class="h-7 w-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                          onPress={props.onPreview}
-                        >
-                          <Image src={scriptIcon("split")} fadeDuration={0} class="size-4" />
-                          <Tooltip placement="right">
-                            <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">
-                              Preview split
-                            </Text>
-                          </Tooltip>
-                        </Button>
+                        <Tooltip placement="right" label="Preview split">
+                          <Button
+                            accessibilityLabel="Preview app and logs split"
+                            class="h-7 w-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                            onPress={props.onPreview}
+                          >
+                            <Image src={scriptIcon("split")} fadeDuration={0} class="size-4" />
+                          </Button>
+                        </Tooltip>
                         <Text class="min-w-0 flex-1 truncate text-sm text-foreground">
                           {entry.label}
                         </Text>

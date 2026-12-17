@@ -1,12 +1,10 @@
-import { effect, Overlay, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { effect, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { inboxInset, workspaceSidebarWidth } from "~/domains/workspace/workspace-layout";
 import { inboxColumns, type InboxColumn, type InboxMission } from "./inbox-model";
 import { useMissionInbox } from "./useMissionInbox";
 import { CaptainButton } from "./CaptainButton";
 import { SearchField } from "~/shared/ui/SearchField";
 import { MissionGroup } from "./MissionGroup";
-import { MissionPreviewCard } from "./MissionPreviewCard";
-import { useMissionPreview } from "./useMissionPreview";
 
 const [archiveKey, archiveTitle] = inboxColumns[inboxColumns.length - 1];
 const activeColumns = inboxColumns.slice(0, -1);
@@ -20,9 +18,12 @@ export function MissionInbox(props: {
   visible?: boolean;
 }) {
   const inbox = useMissionInbox(props.sampleMissions);
-  const preview = useMissionPreview();
+  const preview = signal<string | null>(null);
+  const closePreview = () => {
+    if (preview() !== null) preview.set(null);
+  };
   effect(() => {
-    if (props.visible === false) untracked(preview.close);
+    if (props.visible === false) untracked(closePreview);
   });
   const collapsed = signal<ReadonlySet<InboxColumn>>(new Set(["done", "archived"]));
   const filtering = () => !!inbox.query().trim();
@@ -73,7 +74,7 @@ export function MissionInbox(props: {
         value={inbox.query()}
         onChange={inbox.query.set}
       />
-      <Scroll class="mt-[9px] min-h-0 flex-1" onScroll={preview.close}>
+      <Scroll class="mt-[9px] min-h-0 flex-1" onScroll={closePreview}>
         <View>
           <Each of={activeColumns} key={([key]) => key}>
             {(column) =>
@@ -91,30 +92,12 @@ export function MissionInbox(props: {
         </View>
       </Scroll>
       <If when={missionsFor(archiveKey).length > 0}>
-        <Scroll class="shrink-0" style={{ maxHeight: "35%" }} onScroll={preview.close}>
+        <Scroll class="shrink-0" style={{ maxHeight: "35%" }} onScroll={closePreview}>
           {group(
             () => archiveKey,
             () => archiveTitle,
           )}
         </Scroll>
-      </If>
-      <If when={preview.active()}>
-        {(entry) => (
-          <Overlay
-            style={preview.position(entry().point)}
-            onPressOutside={preview.close}
-            onCancel={preview.close}
-          >
-            <View
-              class="rounded-[9px] border border-captain-border bg-popover px-3.5 py-3"
-              onLayout={({ bounds }) => preview.height.set(bounds.size.height)}
-              onMouseEnter={preview.cancelClose}
-              onMouseLeave={() => preview.scheduleClose(entry().row)}
-            >
-              <MissionPreviewCard mission={entry().mission()} />
-            </View>
-          </Overlay>
-        )}
       </If>
       <If when={inbox.status() !== "online"}>
         <Text class="px-1 text-xs text-muted-foreground">

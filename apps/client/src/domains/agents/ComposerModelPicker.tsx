@@ -1,15 +1,6 @@
 import { colorScheme, computed, Image, Scroll, Text, View, windowSize } from "nsh";
-import {
-  Button,
-  Command,
-  Radio,
-  RadioGroup,
-  Tab,
-  Tabs,
-  Toggle,
-  ToggleGroup,
-  Tooltip,
-} from "nsh/base";
+import { Button, Command, Radio, RadioGroup, Tab, Tabs, Toggle, ToggleGroup } from "nsh/base";
+import { Tooltip } from "~/shared/ui/Tooltip";
 import theme from "~/theme.json";
 import { InWindowPopover } from "~/shared/ui/InWindowPopover";
 import { optionLabel, useModelPicker } from "./useModelPicker";
@@ -57,17 +48,16 @@ function Icon(props: { name: string; filled?: boolean }) {
 
 function RuntimeTab(props: { picker: Picker; id: string; label: string }) {
   return (
-    <Tab
-      accessibilityLabel={props.label}
-      selected={props.picker.filter() === props.id}
-      class="h-8 w-8 shrink-0 items-center justify-center rounded-md hover:bg-muted selected:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
-      onPress={() => props.picker.chooseFilter(props.id)}
-    >
-      <Icon name={props.id} />
-      <Tooltip placement="right">
-        <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">{props.label}</Text>
-      </Tooltip>
-    </Tab>
+    <Tooltip placement="right" label={props.label}>
+      <Tab
+        accessibilityLabel={props.label}
+        selected={props.picker.filter() === props.id}
+        class="h-8 w-8 shrink-0 items-center justify-center rounded-md hover:bg-muted selected:bg-selected focus-visible:ring-2 focus-visible:ring-ring"
+        onPress={() => props.picker.chooseFilter(props.id)}
+      >
+        <Icon name={props.id} />
+      </Tab>
+    </Tooltip>
   );
 }
 

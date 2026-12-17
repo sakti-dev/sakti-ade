@@ -471,6 +471,7 @@ test("explicit scope is sorted on send and provenance stays in the global transc
 
 test("registered Project tabs stay in the upper-right header when switching workspace sections", async () => {
   const app = await open("../App.tsx", {
+    platform: "linux",
     width: 1120,
     height: 760,
     network: {
@@ -489,6 +490,18 @@ test("registered Project tabs stay in the upper-right header when switching work
   expect(tabs.x).toBeGreaterThan(header.x + header.width / 2);
   expect(header.x + header.width - tabs.x - tabs.width).toBeLessThan(60);
   expect(tabs.width).toBeGreaterThan(110);
+  const apiPath = "text:/^/src/api$/";
+  const desktopPath = "text:/^/src/desktop$/";
+  const tooltipSelector = "id:app-tooltip";
+  await app.hover(apiTab);
+  await app.waitFor(tooltipSelector + " >> " + apiPath);
+  const tooltip = app.layout(tooltipSelector)!;
+  const label = app.layout(tooltipSelector + " >> " + apiPath)!;
+  expect(Math.abs(tooltip.width - label.width - 16)).toBeLessThan(1);
+  expect(Math.abs(tooltip.height - label.height - 8)).toBeLessThan(1);
+  await app.hover(desktopTab);
+  await app.waitFor(tooltipSelector + " >> " + desktopPath);
+  expect(app.shows(apiPath)).toBe(false);
   await app.press(desktopTab);
   expect(app.accessibility(desktopTab)?.selected).toBe(true);
   await app.press("label:Files");

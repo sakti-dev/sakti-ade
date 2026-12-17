@@ -1,5 +1,6 @@
 import { Scroll, Text, View, type ViewRef } from "nsh";
-import { Button, Tab, Tabs, Tooltip } from "nsh/base";
+import { Button, Tab, Tabs } from "nsh/base";
+import { Tooltip } from "~/shared/ui/Tooltip";
 
 type Item = { id: string; label: string; description: string; closable?: boolean };
 
@@ -38,24 +39,21 @@ export function WorkspaceTabs(props: {
               <If when={props.selected === item().id}>
                 <View class="pointer-events-none absolute inset-x-1 top-0 h-0.5 bg-linear-to-r from-transparent via-primary/35 to-transparent" />
               </If>
-              <Tab
-                ref={(node) => triggers.set(item().id, node)}
-                accessibilityLabel={item().description}
-                selected={props.selected === item().id}
-                class="h-full max-w-48 justify-center px-3 focus-visible:ring-2 focus-visible:ring-ring"
-                onPress={() => props.onSelect(item().id)}
-              >
-                <Text
-                  class={`truncate text-xs ${props.selected === item().id ? "text-foreground" : "text-muted-foreground"}`}
+              <Tooltip placement="bottom" label={item().description}>
+                <Tab
+                  ref={(node) => triggers.set(item().id, node)}
+                  accessibilityLabel={item().description}
+                  selected={props.selected === item().id}
+                  class="h-full max-w-48 justify-center px-3 focus-visible:ring-2 focus-visible:ring-ring"
+                  onPress={() => props.onSelect(item().id)}
                 >
-                  {item().label}
-                </Text>
-                <Tooltip placement="bottom">
-                  <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">
-                    {item().description}
+                  <Text
+                    class={`truncate text-xs ${props.selected === item().id ? "text-foreground" : "text-muted-foreground"}`}
+                  >
+                    {item().label}
                   </Text>
-                </Tooltip>
-              </Tab>
+                </Tab>
+              </Tooltip>
               <If when={item().closable !== false}>
                 <Button
                   accessibilityLabel={"Close " + item().description}

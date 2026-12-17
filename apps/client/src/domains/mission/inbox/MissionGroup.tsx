@@ -1,11 +1,9 @@
-import { cleanup, colorScheme, Image, Text, View, windowSize, type ViewRef } from "nsh";
-import { Button } from "nsh/base";
+import { cleanup, colorScheme, Image, Text, View, windowSize, type Signal } from "nsh";
+import { Button, HoverCard } from "nsh/base";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import theme from "~/theme.json";
 import type { InboxMission } from "./inbox-model";
-import type { useMissionPreview } from "./useMissionPreview";
-
-type Preview = ReturnType<typeof useMissionPreview>;
+import { MissionPreviewCard } from "./MissionPreviewCard";
 
 const glyphs = {
   todo: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Z",
@@ -35,7 +33,7 @@ export function MissionGroup(props: {
   expanded: boolean;
   filtering: boolean;
   selected: string;
-  preview: Preview;
+  preview: Signal<string | null>;
   onToggle: () => void;
   onMission: (id: string) => void;
 }) {
@@ -80,82 +78,87 @@ export function MissionGroup(props: {
 function MissionRow(props: {
   card: InboxMission;
   selected: boolean;
-  preview: Preview;
+  preview: Signal<string | null>;
   onPress: () => void;
 }) {
   const titleSize = () => (windowSize().width <= 990 ? 12.5 : 13);
   const preview = props.preview;
-  let row: ViewRef | undefined;
-  const show = (fromKeyboard: boolean) => {
-    if (row) preview.show(row, () => props.card, fromKeyboard);
-  };
-  const leave = () => {
-    if (row) preview.scheduleClose(row);
-  };
-  cleanup(() => {
-    if (row) preview.removeRow(row);
-  });
+  const id = props.card.mission_id;
+  const open = () => preview() === id;
+  function setOpen(next: boolean) {
+    if (next) preview.set(id);
+    else if (open()) preview.set(null);
+  }
+  cleanup(() => setOpen(false));
 
   return (
-    <View
-      ref={(view) => {
-        row = view;
-      }}
-      onMouseEnter={() => show(false)}
-      onMouseLeave={leave}
-      onFocusIn={() => show(true)}
-      onFocusOut={leave}
-    >
-      <Button
-        selected={props.selected}
-        accessibilityLabel={props.card.title}
-        class={
-          "min-w-0 flex-row items-start gap-[9px] rounded-[7px] pl-[11px] pr-2.5 focus-visible:ring-2 focus-visible:ring-ring " +
-          "motion-safe:transition-colors motion-safe:duration-[120ms] " +
-          (props.selected ? "bg-captain-selected" : "hover:bg-muted")
-        }
-        style={{ paddingVertical: windowSize().height <= 830 ? 6 : 8 }}
-        onPress={() => {
-          preview.close();
-          props.onPress();
-        }}
-      >
-        <Image
-          src={iconSource(props.card.column)}
-          fadeDuration={0}
-          class="mt-0.5 size-[15px] shrink-0"
-        />
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text
-            class="text-foreground"
-            style={{
-              fontSize: titleSize(),
-              lineHeight: titleSize() * 1.45,
-              fontWeight: props.selected ? 560 : 450,
-              numberOfLines: 1,
+    <HoverCard
+      open={open()}
+      onOpenChange={({ open }) => setOpen(open)}
+      placement="right"
+      align="start"
+      offset={18}
+      margin={8}
+      openDelay={100}
+      closeDelay={150}
+      popupClass="rounded-[9px] border border-captain-border bg-popover px-3.5 py-3"
+      popupStyle={{ width: Math.max(0, Math.min(320, windowSize().width - 16)) }}
+      trigger={
+        <View onFocusIn={() => setOpen(true)} onFocusOut={() => setOpen(false)}>
+          <Button
+            selected={props.selected}
+            accessibilityLabel={props.card.title}
+            class={
+              "min-w-0 flex-row items-start gap-[9px] rounded-[7px] pl-[11px] pr-2.5 focus-visible:ring-2 focus-visible:ring-ring " +
+              "motion-safe:transition-colors motion-safe:duration-[120ms] " +
+              (props.selected ? "bg-captain-selected" : "hover:bg-muted")
+            }
+            style={{ paddingVertical: windowSize().height <= 830 ? 6 : 8 }}
+            onPress={() => {
+              setOpen(false);
+              props.onPress();
             }}
           >
-            {props.card.title}
-          </Text>
-          <If when={props.card.projects.length > 1}>
-            <Text
-              class={
-                props.selected
-                  ? "text-[11.5px] text-foreground"
-                  : "text-[11.5px] text-muted-foreground"
-              }
-              style={{ lineHeight: 16.675, numberOfLines: 1 }}
-            >
-              {props.card.projects.map((project) => project.name).join(" · ")}
-            </Text>
-          </If>
-          <If when={props.card.needs_attention}>
-            <Text class="text-[11.5px] text-warning" style={{ lineHeight: 16.675 }}>
-              {props.card.attentionLabel ?? "Needs attention"}
-            </Text>
-          </If>
+            <Image
+              src={iconSource(props.card.column)}
+              fadeDuration={0}
+              class="mt-0.5 size-[15px] shrink-0"
+            />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text
+                class="text-foreground"
+                style={{
+                  fontSize: titleSize(),
+                  lineHeight: titleSize() * 1.45,
+                  fontWeight: props.selected ? 560 : 450,
+                  numberOfLines: 1,
+                }}
+              >
+                {props.card.title}
+              </Text>
+              <If when={props.card.projects.length > 1}>
+                <Text
+                  class={
+                    props.selected
+                      ? "text-[11.5px] text-foreground"
+                      : "text-[11.5px] text-muted-foreground"
+                  }
+                  style={{ lineHeight: 16.675, numberOfLines: 1 }}
+                >
+                  {props.card.projects.map((project) => project.name).join(" · ")}
+                </Text>
+              </If>
+              <If when={props.card.needs_attention}>
+                <Text class="text-[11.5px] text-warning" style={{ lineHeight: 16.675 }}>
+                  {props.card.attentionLabel ?? "Needs attention"}
+                </Text>
+              </If>
+            </View>
+          </Button>
         </View>
-      </Button>
-    </View>
+      }
+    >
+      <MissionPreviewCard mission={props.card} />
+    </HoverCard>
   );
 }

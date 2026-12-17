@@ -85,7 +85,7 @@ nix develop -c oxlint -c apps/client/.oxlintrc.json apps/client/src
 
 The Client entry is `apps/client/src/App.tsx`. NSH 0.10.0 looks for `tsconfig.json` beside the entry. NSH applies TSX edits while its development session is open. The vendored NSH skills come from Longbridge's upstream revision `9f19f61b3acbdfb0b7d1dc03e4458b3e6a6400c5`. Check the generated declarations from NSH 0.10.0 when following skill examples. [Upstream skills](https://github.com/longbridge/nsh/tree/9f19f61b3acbdfb0b7d1dc03e4458b3e6a6400c5/skills) · [Upstream license](../.agents/skills/LICENSE-APACHE)
 
-The Nix shell applies two NSH 0.10.0 patches when Forge builds the generated Client runtime. They keep internal computed values out of the signal-write diagnostic, publish tab, panel, and diff state in the owning scope, and allow the Rustls deprecation at NSH's connection-local Ring fallback. Recheck the patches when updating NSH. [Runtime patches](../nix/patches)
+The Nix shell applies NSH 0.10.0 patches when Forge builds the generated Client runtime. They keep internal computed values out of the signal-write diagnostic, publish tab, panel, and diff state in the owning scope, and allow the Rustls deprecation at NSH's connection-local Ring fallback. The Linux patch keeps GTK user themes from adding chrome around NSH-drawn popup surfaces. Recheck the patches when updating NSH. [Runtime patches](../nix/patches)
 
 On Linux, the terminal button or Ctrl+Backtick starts the default shell in a local Client PTY. Open the panel and run `pwd` or `stty size` to try it. Restart `scripts/dev.sh` after adding a native extension so NSH builds and links a fresh development host.
 

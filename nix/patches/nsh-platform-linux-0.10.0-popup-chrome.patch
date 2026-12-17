@@ -1,0 +1,23 @@
+--- a/src/popup.rs
++++ b/src/popup.rs
+@@ -536,7 +536,7 @@
+         gtk::style_context_add_provider_for_display(
+             &popover.display(),
+             &provider,
+-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 3,
++            gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
+         );
+     }
+     popover.add_css_class(&class);
+@@ -795,8 +795,10 @@
+     gtk::style_context_add_provider_for_display(
+         &root.display(),
+         &provider,
+-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
++        // NSH draws the popup surface itself. GTK user styles must not
++        // add a second background, border, or inset around that drawing.
++        gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+     );
+ }
+
+ /// A popup's content: the render node of the overlay its root view

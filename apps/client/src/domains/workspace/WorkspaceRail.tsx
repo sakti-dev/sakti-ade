@@ -1,5 +1,6 @@
 import { colorScheme, Image, Text, View, type ViewRef } from "nsh";
-import { Button, Tooltip } from "nsh/base";
+import { Button } from "nsh/base";
+import { Tooltip } from "~/shared/ui/Tooltip";
 import theme from "~/theme.json";
 import type { WorkspaceSection } from "./useWorkspaceNavigation";
 import { railInset, railWidth } from "./workspace-layout";
@@ -33,27 +34,26 @@ function RailButton(props: {
 }) {
   const label = () => (props.onPress ? props.label : `${props.label} · Not available yet`);
   return (
-    <Button
-      ref={props.buttonRef}
-      accessibilityLabel={label()}
-      selected={props.selected}
-      disabled={!props.onPress}
-      class={
-        "size-8 shrink-0 items-center justify-center rounded-[10px] focus-visible:ring-2 focus-visible:ring-ring " +
-        "disabled:opacity-[.54] motion-safe:transition-colors motion-safe:duration-[120ms] " +
-        (props.selected ? "bg-primary" : "hover:bg-muted")
-      }
-      onPress={props.onPress}
-    >
-      <Image
-        src={iconSource(props.label, props.selected ?? false)}
-        fadeDuration={0}
-        style={{ width: props.size ?? 19, height: props.size ?? 19 }}
-      />
-      <Tooltip placement="right">
-        <Text class="rounded-md bg-popover px-2 py-1 text-xs text-foreground">{label()}</Text>
-      </Tooltip>
-    </Button>
+    <Tooltip placement="right" label={label()}>
+      <Button
+        ref={props.buttonRef}
+        accessibilityLabel={label()}
+        selected={props.selected}
+        disabled={!props.onPress}
+        class={
+          "size-8 shrink-0 items-center justify-center rounded-[10px] focus-visible:ring-2 focus-visible:ring-ring " +
+          "disabled:opacity-[.54] motion-safe:transition-colors motion-safe:duration-[120ms] " +
+          (props.selected ? "bg-primary" : "hover:bg-muted")
+        }
+        onPress={props.onPress}
+      >
+        <Image
+          src={iconSource(props.label, props.selected ?? false)}
+          fadeDuration={0}
+          style={{ width: props.size ?? 19, height: props.size ?? 19 }}
+        />
+      </Button>
+    </Tooltip>
   );
 }
 

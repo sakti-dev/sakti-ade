@@ -50,13 +50,17 @@
         nshBase = patchNshCrate "nsh-base"
           "d5e582977347326a1ef67b09d8311a6fe4473e10c4163370d74d6add97eb5867"
           ./nix/patches/nsh-base-0.10.0-state-publication.patch;
+        nshLinux = patchNshCrate "nsh-platform-linux"
+          "fc0685b642b834bca957727c199a140ec4c5a13d0bc18e804f039554ae353ba4"
+          ./nix/patches/nsh-platform-linux-0.10.0-popup-chrome.patch;
         nshCargo = pkgs.writeShellScript "sakti-nsh-cargo" ''
           for argument do
             case "$argument" in
               */apps/client/.nsh/rust/*)
                 exec ${pkgs.forge}/bin/forge \
                   --config "patch.crates-io.nsh-core.path='${nshCore}'" \
-                  --config "patch.crates-io.nsh-base.path='${nshBase}'" "$@"
+                  --config "patch.crates-io.nsh-base.path='${nshBase}'" \
+                  --config "patch.crates-io.nsh-platform-linux.path='${nshLinux}'" "$@"
                 ;;
             esac
           done
