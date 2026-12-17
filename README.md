@@ -4,7 +4,7 @@ Sakti Code is a native coding-agent workspace. The scaffold pairs a Native Shell
 
 ## Quick start
 
-To start Host and open the Client together from a graphical Linux session, install NSH 0.9.0 and run:
+To start Host and open the Client together from a graphical Linux session, install NSH 0.10.0 and run:
 
 ```sh
 ./scripts/dev.sh
@@ -24,7 +24,7 @@ In one terminal, start Host.
 cargo run --locked -p sakti-host
 ```
 
-Install the NSH 0.9.0 CLI, then open Client from a Linux graphical session. [Client setup](docs/development.md#client-setup)
+Install the NSH 0.10.0 CLI, then open Client from a Linux graphical session. [Client setup](docs/development.md#client-setup)
 
 ```sh
 nsh run apps/client --target linux

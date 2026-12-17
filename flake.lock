@@ -26,17 +26,17 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1796983778,
-        "narHash": "sha256-9G8sUulcvvSROpAW3hmrBwQ18vxpemdqBiVw8weieM0=",
+        "lastModified": 1797400174,
+        "narHash": "sha256-TsAPpHG2oxmnERbPuZttUIUjkhPAOWK5VwB5ul38FKk=",
         "owner": "0xtlt",
         "repo": "forge",
-        "rev": "3d67651fed3d7c99d6664f549d66b2c7a3504063",
+        "rev": "a0458e3e42dde5c560ee73daf07a3cab49e8cc38",
         "type": "github"
       },
       "original": {
         "owner": "0xtlt",
         "repo": "forge",
-        "rev": "3d67651fed3d7c99d6664f549d66b2c7a3504063",
+        "rev": "a0458e3e42dde5c560ee73daf07a3cab49e8cc38",
         "type": "github"
       }
     },

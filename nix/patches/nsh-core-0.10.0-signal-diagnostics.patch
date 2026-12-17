@@ -1,0 +1,43 @@
+--- a/src/reactive.rs
++++ b/src/reactive.rs
+@@ -1488,12 +1488,12 @@
+
+ /// Solid's `writeSignal`: takes `next` (owned).
+ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
+-    #[cfg(debug_assertions)]
+-    warn_write(h, id);
+     if !changed(h, id, &next) {
+         h.free(next);
+         return;
+     }
++    #[cfg(debug_assertions)]
++    warn_write(h, id);
+     let (old, observed) = {
+         let graph = g(h);
+         let old = graph.replace_value(id, next);
+@@ -1815,6 +1815,10 @@
+     let Some(node) = graph.slot(id) else {
+         return;
+     };
++    // Publishing a computed value is part of running the reactive graph.
++    if node.kind != Kind::Signal {
++        return;
++    }
+     let in_effect = graph
+         .slot(graph.listener)
+         .is_some_and(|n| matches!(n.kind, Kind::Effect | Kind::UserEffect));
+--- a/src/runtime/websocket/native.rs
++++ b/src/runtime/websocket/native.rs
+@@ -342,8 +342,12 @@
+
+ /// Respect the embedding host's provider; otherwise ring is local to this
+ /// connection. Selecting a fallback must not configure the host's other TLS clients.
+ fn tls_config() -> Result<rustls::ClientConfig, JsError> {
++    #[allow(
++        deprecated,
++        reason = "NSH 0.10.0 enables ring for the connection-local fallback"
++    )]
+     let provider = rustls::crypto::CryptoProvider::get_default()
+         .cloned()
+         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+     let failed = |error: rustls::Error| {

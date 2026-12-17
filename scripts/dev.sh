@@ -20,11 +20,11 @@ if [ -z "$nsh_binary" ]; then
         nsh_binary="$repo_root/target/dev-tools/nsh"
     fi
 fi
-[ -n "$nsh_binary" ] || fail "Install NSH 0.9.0 on PATH or set SAKTI_NSH to its executable path."
+[ -n "$nsh_binary" ] || fail "Install NSH 0.10.0 on PATH or set SAKTI_NSH to its executable path."
 nsh_version=$("$nsh_binary" --version) || fail "Could not run NSH at $nsh_binary"
 case "$nsh_version" in
-    'nsh 0.9.0'|'nsh 0.9.0 '*) ;;
-    *) fail "Expected NSH 0.9.0, found $nsh_version" ;;
+    'nsh 0.10.0'|'nsh 0.10.0 '*) ;;
+    *) fail "Expected NSH 0.10.0, found $nsh_version" ;;
 esac
 
 case "$#:${1:-}" in

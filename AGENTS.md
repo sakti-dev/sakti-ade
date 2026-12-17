@@ -50,7 +50,7 @@ forge build --locked -p sakti-host
 SAKTI_SMOKE_HOST_BIN="$PWD/target/debug/sakti-host" scripts/smoke-host.sh
 ```
 
-For Client changes, run the checks from the repository root inside the pinned Nix shell, with NSH 0.9.0 on that shell's `PATH`. Verify `nsh --version` there first.
+For Client changes, run the checks from the repository root inside the pinned Nix shell, with NSH 0.10.0 on that shell's `PATH`. Verify `nsh --version` there first.
 
 ```sh
 nix develop -c nsh check apps/client

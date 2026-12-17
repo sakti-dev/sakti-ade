@@ -2,7 +2,7 @@
 
 ## Development environment
 
-The default flake shell provides Cargo, Rust, the pinned Forge wrapper, and the shared libraries for the upstream NSH 0.9.0 Linux host. On NixOS, the prebuilt host uses `nix-ld` with the libraries provided by this shell. Use a Wayland or X11 graphical session to open the native Client.
+The default flake shell provides Cargo, Rust, the pinned Forge wrapper, and the shared libraries for the upstream NSH 0.10.0 Linux host. On NixOS, the prebuilt host uses `nix-ld` with the libraries provided by this shell. Use a Wayland or X11 graphical session to open the native Client.
 
 ```sh
 nix develop
@@ -21,7 +21,7 @@ nix develop -c forge build --locked -p sakti-host
 
 The default shell sets `CARGO` to the pinned Forge executable so NSH uses it for its generated Rust runners. Use `nix develop .#cargo` for the plain Host and protocol toolchain.
 
-Without Nix, install Rust at or above the version specified in [Cargo.toml](../Cargo.toml) and a C toolchain for the Host. Install `curl` and `jq` for the Host smoke script. On Linux, the upstream NSH 0.9.0 host needs GTK 4.14 or later and WebKitGTK 6.0 runtime libraries. [Native Shell installation](https://nsh.dev/docs/installation/#linux)
+Without Nix, install Rust at or above the version specified in [Cargo.toml](../Cargo.toml) and a C toolchain for the Host. Install `curl` and `jq` for the Host smoke script. On Linux, the upstream NSH 0.10.0 host needs GTK 4.14 or later and WebKitGTK 6.0 runtime libraries. [Native Shell installation](https://nsh.dev/docs/installation/#linux)
 
 ### Approved Independent Verify check
 
@@ -44,7 +44,7 @@ forge build --workspace --locked
 forge test --fast --workspace --locked
 ```
 
-Use `-p sakti-host` or `-p sakti-protocol` in place of `--workspace` to iterate in one package. The pinned Forge package supplies a matching compiler and codegen backend. Forge reports LLVM fallback for crates that need it. [Forge CLI reference](https://github.com/0xtlt/forge/blob/3d67651fed3d7c99d6664f549d66b2c7a3504063/docs/cli.md#forge-flags)
+Use `-p sakti-host` or `-p sakti-protocol` in place of `--workspace` to iterate in one package. The pinned Forge package supplies a matching compiler and codegen backend. Forge reports LLVM fallback for crates that need it. [Forge CLI reference](https://github.com/0xtlt/forge/blob/a0458e3e42dde5c560ee73daf07a3cab49e8cc38/docs/cli.md#forge-flags)
 
 Forge shares its artifact store across worktrees on the same machine. Keep each worktree's Cargo target directory separate. In two clean worktrees at the same commit, run the following in the first worktree and repeat in the second. The store path should match and the second build should report units from the store. If user settings choose different stores for the two paths, point both commands at the same writable store using `FORGE_STORE`.
 
@@ -67,7 +67,7 @@ The smoke script starts Host on an OS-assigned loopback port with a temporary da
 
 ## Client setup
 
-Install the upstream NSH 0.9.0 CLI and put it on `PATH`. Run the following from the repository root. `nsh check` generates the editor declarations under `apps/client/.nsh/`. `nsh test` uses NSH's headless runtime. [NSH installation](https://nsh.dev/docs/installation/)
+Install the upstream NSH 0.10.0 CLI and put it on `PATH`. Run the following from the repository root. `nsh check` generates the editor declarations under `apps/client/.nsh/`. `nsh test` uses NSH's headless runtime. [NSH installation](https://nsh.dev/docs/installation/)
 
 ```sh
 nsh --version
@@ -83,7 +83,9 @@ nix develop -c oxfmt -c apps/client/.oxfmtrc.json --check apps/client/src
 nix develop -c oxlint -c apps/client/.oxlintrc.json apps/client/src
 ```
 
-The Client entry is `apps/client/src/App.tsx`. NSH 0.9.0 looks for `tsconfig.json` beside the entry. NSH applies TSX edits while its development session is open. The vendored NSH skills come from Longbridge's upstream revision `9f19f61b3acbdfb0b7d1dc03e4458b3e6a6400c5`. Check the generated declarations from NSH 0.9.0 when following skill examples. [Upstream skills](https://github.com/longbridge/nsh/tree/9f19f61b3acbdfb0b7d1dc03e4458b3e6a6400c5/skills) · [Upstream license](../.agents/skills/LICENSE-APACHE)
+The Client entry is `apps/client/src/App.tsx`. NSH 0.10.0 looks for `tsconfig.json` beside the entry. NSH applies TSX edits while its development session is open. The vendored NSH skills come from Longbridge's upstream revision `9f19f61b3acbdfb0b7d1dc03e4458b3e6a6400c5`. Check the generated declarations from NSH 0.10.0 when following skill examples. [Upstream skills](https://github.com/longbridge/nsh/tree/9f19f61b3acbdfb0b7d1dc03e4458b3e6a6400c5/skills) · [Upstream license](../.agents/skills/LICENSE-APACHE)
+
+The Nix shell applies two NSH 0.10.0 patches when Forge builds the generated Client runtime. They keep internal computed values out of the signal-write diagnostic, publish tab, panel, and diff state in the owning scope, and allow the Rustls deprecation at NSH's connection-local Ring fallback. Recheck the patches when updating NSH. [Runtime patches](../nix/patches)
 
 On Linux, the terminal button or Ctrl+Backtick starts the default shell in a local Client PTY. Open the panel and run `pwd` or `stty size` to try it. Restart `scripts/dev.sh` after adding a native extension so NSH builds and links a fresh development host.
 
@@ -176,7 +178,7 @@ jq -c --arg id '<mission-id>' 'select((.fields.mission_id // .span.mission_id) =
 
 ## Android follow-up
 
-The Android check will use the same TSX entry on an emulator or device connected over `adb`. Install a JDK and the Android SDK with API 35, Build Tools, and Platform Tools. Follow upstream's runtime setup for the NSH 0.9.0 CLI, including the NDK and Rust target for the device ABI if you build the Android runtime from source. [NSH installation](https://nsh.dev/docs/installation/#building-the-android-runtime) · [NSH Android](https://nsh.dev/docs/android/)
+The Android check will use the same TSX entry on an emulator or device connected over `adb`. Install a JDK and the Android SDK with API 35, Build Tools, and Platform Tools. Follow upstream's runtime setup for the NSH 0.10.0 CLI, including the NDK and Rust target for the device ABI if you build the Android runtime from source. [NSH installation](https://nsh.dev/docs/installation/#building-the-android-runtime) · [NSH Android](https://nsh.dev/docs/android/)
 
 The first validation should confirm the native screen renders. For a local development connection test, start Host on the default desktop port and try forwarding the device port back over USB.
 
@@ -191,7 +193,7 @@ Verify that the debug runtime permits loopback HTTP and that **Host connected** 
 
 ### Native Project folder chooser (Linux)
 
-The Client is a mixed NSH 0.9.0 app: NSH builds the custom host with the local `sakti-folder-picker` crate declared in `apps/client/nsh.json`. Its first check or run can take longer than the prebuilt TSX-only host. Use the default Nix dev shell (with GTK 4.14+ and WebKitGTK development inputs). In a graphical Linux session use `nsh run apps/client --target linux`; no separate picker daemon, folder-reading capability or terminal path entry is needed. Headless tests stub the module method, not a fake GTK window. Verify actual chooser cancellation, selection of a valid checkout, rejection of a non-checkout, and registration retry on Linux.
+The Client is a mixed NSH 0.10.0 app: NSH builds the custom host with the local `sakti-folder-picker` crate declared in `apps/client/nsh.json`. Its first check or run can take longer than the prebuilt TSX-only host. Use the default Nix dev shell (with GTK 4.14+ and WebKitGTK development inputs). In a graphical Linux session use `nsh run apps/client --target linux`; no separate picker daemon, folder-reading capability or terminal path entry is needed. Headless tests stub the module method, not a fake GTK window. Verify actual chooser cancellation, selection of a valid checkout, rejection of a non-checkout, and registration retry on Linux.
 
 ## Integrated Plan services
 

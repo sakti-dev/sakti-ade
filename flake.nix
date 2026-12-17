@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     forge = {
-      url = "github:0xtlt/forge/3d67651fed3d7c99d6664f549d66b2c7a3504063";
+      url = "github:0xtlt/forge/a0458e3e42dde5c560ee73daf07a3cab49e8cc38";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -32,6 +32,36 @@
         nshRuntimeLibraries = with pkgs; [
           cairo fontconfig glib graphene gtk4 harfbuzz libsoup_3 pango webkitgtk_6_0
         ];
+        patchNshCrate = name: sha256: patchFile:
+          let
+            package = "${name}-0.10.0";
+            archive = pkgs.fetchurl {
+              url = "https://static.crates.io/crates/${name}/${package}.crate";
+              inherit sha256;
+            };
+          in pkgs.runCommand package { nativeBuildInputs = [ pkgs.patch ]; } ''
+            mkdir -p "$out"
+            tar -xzf ${archive} -C "$out" --strip-components=1
+            patch -d "$out" -p1 --batch --fuzz=0 < ${patchFile}
+          '';
+        nshCore = patchNshCrate "nsh-core"
+          "e2a258a017920ed63a90526a589d1e6623241469dc7a0820b21a0141696b1252"
+          ./nix/patches/nsh-core-0.10.0-signal-diagnostics.patch;
+        nshBase = patchNshCrate "nsh-base"
+          "d5e582977347326a1ef67b09d8311a6fe4473e10c4163370d74d6add97eb5867"
+          ./nix/patches/nsh-base-0.10.0-state-publication.patch;
+        nshCargo = pkgs.writeShellScript "sakti-nsh-cargo" ''
+          for argument do
+            case "$argument" in
+              */apps/client/.nsh/rust/*)
+                exec ${pkgs.forge}/bin/forge \
+                  --config "patch.crates-io.nsh-core.path='${nshCore}'" \
+                  --config "patch.crates-io.nsh-base.path='${nshBase}'" "$@"
+                ;;
+            esac
+          done
+          exec ${pkgs.forge}/bin/forge "$@"
+        '';
         shell = extras: extraAttrs: pkgs.mkShell ({
           packages = (with pkgs; [
             rustc cargo rustfmt clippy git pkg-config clang curl jq python3 bubblewrap
@@ -39,8 +69,7 @@
         } // extraAttrs);
       in {
         devShells.default = shell [ pkgs.forge pkgs.uv pkgs.oxfmt pkgs.oxlint pkgs.util-linux ] {
-          # NSH uses CARGO for the Rust builds it starts internally.
-          CARGO = "${pkgs.forge}/bin/forge";
+          CARGO = "${nshCargo}";
           # pkg-config inputs for the custom NSH Linux host and its GTK picker.
           buildInputs = nshRuntimeLibraries;
           shellHook = ''

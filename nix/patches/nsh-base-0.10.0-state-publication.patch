@@ -1,0 +1,125 @@
+--- a/src/roving.rs
++++ b/src/roving.rs
+@@ -150,6 +150,7 @@
+ pub(crate) struct Roving(Rc<Inner>);
+
+ struct Inner {
++    owner: Owner,
+     items: Rc<RefCell<Vec<Item>>>,
+     next_key: Cell<u64>,
+     /// Bumped as items come and go.
+@@ -265,6 +266,7 @@
+             )
+         };
+         let group = Self(Rc::new(Inner {
++            owner: Owner::current(),
+             items,
+             next_key: Cell::new(1),
+             changed,
+@@ -325,8 +327,9 @@
+             is_stop,
+             activate: Rc::new(activate),
+         });
+-        self.0.changed.update(|n| *n += 1);
+         self.0.order.invalidate();
++        // Publish the new registry after releasing its borrow, in the group that owns it.
++        self.0.owner.run(|| self.0.changed.update(|n| *n += 1));
+         let inner = self.0.clone();
+         cleanup(move || {
+             inner.items.borrow_mut().retain(|i| i.key != key);
+--- a/src/resizable/panel.rs
++++ b/src/resizable/panel.rs
+@@ -430,6 +430,7 @@
+ /// that tells them it changed.
+ #[derive(Clone)]
+ struct GroupContext {
++    owner: Owner,
+     model: Rc<RefCell<Model>>,
+     tick: Signal<u64>,
+     next: Rc<std::cell::Cell<u64>>,
+@@ -438,6 +439,7 @@
+ impl GroupContext {
+     fn new(axis: Axis) -> Self {
+         Self {
++            owner: Owner::current(),
+             model: Rc::new(RefCell::new(Model {
+                 axis,
+                 ..Model::default()
+@@ -458,7 +460,8 @@
+     /// borrowed: a binding reading it may run at once).
+     fn edit<R>(&self, f: impl FnOnce(&mut Model) -> R) -> R {
+         let out = f(&mut self.model.borrow_mut());
+-        self.tick.update(|t| *t = t.wrapping_add(1));
++        // Publish the layout revision in the owner of the shared model.
++        self.owner.run(|| self.tick.update(|t| *t = t.wrapping_add(1)));
+         out
+     }
+
+--- a/src/diff/controller.rs
++++ b/src/diff/controller.rs
+@@ -1399,7 +1399,7 @@
+                 st.wrap_columns = wrap_columns(soft_wrap, st.text_box, st.column);
+                 st.measure_rows();
+             }
+-            dv.bump();
++            untracked(|| dv.bump());
+         });
+         let dv = self.clone();
+         effect(move || {
+@@ -1413,7 +1413,7 @@
+                 st.action_rows = rows;
+                 st.place();
+             }
+-            dv.bump();
++            untracked(|| dv.bump());
+         });
+         let dv = self.clone();
+         effect(move || {
+@@ -1454,10 +1454,10 @@
+                 (model_changed, syntax_changed)
+             };
+             if model_changed {
+-                dv.bump();
++                untracked(|| dv.bump());
+                 untracked(|| dv.texts_changed());
+             } else if syntax_changed {
+-                dv.hl_rev.update(|r| *r += 1);
++                untracked(|| dv.hl_rev.update(|r| *r += 1));
+             }
+             if model_changed || dv.reported.get().is_none() {
+                 dv.report_stats();
+@@ -1474,13 +1474,13 @@
+             dv.props.soft_wrap.get();
+             dv.props.render_file_header.get();
+             dv.st.borrow_mut().relayout(&dv.props);
+-            dv.bump();
++            untracked(|| dv.bump());
+         });
+         let dv = self.clone();
+         effect(move || {
+             let decorations = dv.props.decorations.get();
+             if dv.st.borrow_mut().set_decorations(decorations) {
+-                dv.hl_rev.update(|r| *r += 1);
++                untracked(|| dv.hl_rev.update(|r| *r += 1));
+             }
+         });
+         let dv = self.clone();
+@@ -1493,7 +1493,7 @@
+                 changed
+             };
+             if changed {
+-                dv.hl_rev.update(|r| *r += 1);
++                untracked(|| dv.hl_rev.update(|r| *r += 1));
+                 untracked(|| dv.load_syntaxes());
+             }
+         });
+@@ -1505,7 +1505,7 @@
+                 st.annotations = annotations;
+                 st.place();
+             }
+-            dv.bump();
++            untracked(|| dv.bump());
+         });
+     }
+
+--
