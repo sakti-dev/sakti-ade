@@ -807,10 +807,19 @@ export function createReleasePreview(scenario: Scenario) {
       };
       receipts.set(body.request_id, { payload, turn });
       seed.turns.push(turn);
+      const canRetry = recovery && seed.build.error_code === "host_interrupted";
       setTimeout(() => {
         turn.status = "completed";
+        if (canRetry) {
+          prepare(seed);
+          setTimeout(() => ready(seed), 1800);
+          turn.assistant_text = "I restarted Build preparation.";
+          return;
+        }
         turn.assistant_text = recovery
-          ? "Restore the registered API checkout, then I can retry preparation."
+          ? seed.build.error_code === "project_unavailable"
+            ? "Restore the registered API checkout, then I can retry preparation."
+            : "Resolve the API worktree issue shown above, then ask me to check again."
           : mission.phase === "specify"
             ? "I added that requirement to the conversation. The saved specification is available for review."
             : "Your feedback is in our conversation. The approved Build has not changed.";
@@ -847,7 +856,7 @@ export function createReleasePreview(scenario: Scenario) {
         specification: specification.current,
         projects: repos,
       });
-    if (suffix === "build/retry" || (suffix === "build" && method === "POST")) {
+    if (suffix === "build" && method === "POST") {
       if (mission.phase === "specify") {
         mission.phase = "build";
         seed.version++;

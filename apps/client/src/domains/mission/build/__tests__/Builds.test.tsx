@@ -5,7 +5,6 @@ import changed from "~/fixtures/protocol/build/base-changed.json";
 import preparing from "~/fixtures/protocol/build/preparing.json";
 import failed from "~/fixtures/protocol/build/partial-failure.json";
 import ready from "~/fixtures/protocol/build/ready.json";
-import retry from "~/fixtures/protocol/build/retry.json";
 import stale from "~/fixtures/protocol/specify/stale-spec.json";
 import { preparation, preview, specification } from "../wire";
 import { uuid } from "~/domains/mission/wire";
@@ -13,8 +12,7 @@ import { uuid } from "~/domains/mission/wire";
 const entry = "../testing/FixtureApp.tsx",
   id = viewed.mission_id;
 const build = "http://127.0.0.1:47735/v1/missions/" + id + "/build",
-  write = "POST " + build,
-  repin = write + "/retry";
+  write = "POST " + build;
 const previewURL = build + "-preview",
   button = "Approve Build for revision 1";
 const missing = { status: 404, body: { code: "build_not_found" } };
@@ -220,33 +218,14 @@ test("a lost reply reuses the same approval bytes; a malformed success cannot au
   expect(writes[1]).toBe(writes[0]);
 });
 
-test("partial failure keeps a ready member; retry and replay address the same Build", async () => {
-  const writes: string[] = [];
-  const app = await open(entry, {
-    ...screen,
-    network: {
-      [build]: { body: failed },
-      [repin]: (req) => {
-        writes.push(req.body!);
-        return writes.length === 1 ? { error: "lost reply" } : { status: 200, body: ready };
-      },
-    },
-  });
+test("partial failure keeps a ready member visible without a direct retry", async () => {
+  const app = await open(entry, { ...screen, network: { [build]: { body: failed } } });
   await app.waitFor("Preparation failed");
   expect(app.texts()).toContain(failed.projects[0].path!);
   expect(app.texts()).toContain("Ready");
   expect(app.texts()).toContain("Git could not prepare the worktree.");
-  await app.press("Retry remaining worktrees");
-  await app.waitFor("Resend same request");
-  expect(app.enabled("Retry remaining worktrees")).toBe(false);
-  await app.press("Resend same request");
-  await app.waitFor("Worktrees ready");
-  expect(writes.length).toBe(2);
-  expect(writes[1]).toBe(writes[0]);
-  const body = JSON.parse(writes[0]);
-  expect(uuid(body.request_id)).toBe(true);
-  expect(body).toEqual({ ...retry, request_id: body.request_id });
-  expect(app.requests().some((r) => r.url === previewURL)).toBe(false);
+  expect(app.shows("Retry remaining worktrees")).toBe(false);
+  expect(app.requests().filter((r) => r.method !== "GET").length).toBe(0);
 });
 
 test("an interrupted or changed worktree remains visible without any destructive action", async () => {
@@ -272,7 +251,7 @@ test("an interrupted or changed worktree remains visible without any destructive
     "Inspect this worktree before retrying. Nothing will be reset or deleted here.",
   );
   expect(app.texts()).toContain(ready.projects[1].path);
-  expect(app.texts()).toContain("Retry remaining worktrees");
+  expect(app.shows("Retry remaining worktrees")).toBe(false);
   expect(app.requests().filter((r) => r.method !== "GET").length).toBe(0);
 });
 

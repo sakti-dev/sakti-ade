@@ -1,20 +1,8 @@
-import type {
-  ApproveBuild,
-  BuildPreparation,
-  BuildPreview,
-  RetryBuildPreparation,
-} from "~/contracts/build";
+import type { ApproveBuild, BuildPreparation, BuildPreview } from "~/contracts/build";
 import type { MissionSpecification } from "~/contracts/specify";
 import { hostOrigin } from "~/shared/host/host-connection";
 import { bytes, record, uuid } from "../wire";
-import {
-  matchesReview,
-  preparation,
-  preview,
-  sameBuild,
-  consistentReview,
-  specification,
-} from "./wire";
+import { matchesReview, preparation, preview, consistentReview, specification } from "./wire";
 
 const codes: Record<number, string[]> = {
   400: ["invalid_request"],
@@ -44,9 +32,9 @@ export class BuildIssue extends Error {
 const invalid = () => new Error("Invalid Build response");
 async function request(
   id: string,
-  route: "build" | "build-preview" | "build/retry",
+  route: "build" | "build-preview",
   signal: AbortSignal,
-  op?: ApproveBuild | RetryBuildPreparation,
+  op?: ApproveBuild,
   reviewed?: BuildPreview,
 ): Promise<unknown> {
   if (!uuid(id) || (op && !uuid(op.request_id))) throw new BuildIssue("invalid_request");
@@ -119,32 +107,5 @@ export async function approveBuild(
     p,
   );
   if (!preparation(x, p.mission_id) || !matchesReview(p, x)) throw invalid();
-  return x;
-}
-export async function retryBuild(
-  b: BuildPreparation,
-  requestId: string,
-  signal: AbortSignal,
-): Promise<BuildPreparation> {
-  if (!preparation(b, b.mission_id) || (b.status !== "failed" && b.status !== "interrupted"))
-    throw new BuildIssue("invalid_request");
-  const x = await request(b.mission_id, "build/retry", signal, {
-    request_id: requestId,
-    expected_build_id: b.build_id,
-  });
-  if (
-    !preparation(x, b.mission_id) ||
-    !sameBuild(b, x) ||
-    b.projects.some(
-      (previous) =>
-        previous.status === "ready" &&
-        !x.projects.some(
-          (p) =>
-            p.project_id === previous.project_id &&
-            (p.status === "ready" || p.status === "needs_attention"),
-        ),
-    )
-  )
-    throw invalid();
   return x;
 }

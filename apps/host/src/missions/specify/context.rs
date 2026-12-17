@@ -153,7 +153,13 @@ pub(super) fn delivery(
 ) -> ResultOf<String> {
     let authority = if adjustment && matches!(build.preparation.as_str(), "failed" | "interrupted")
     {
-        "If retry_build_preparation is offered, diagnose the recorded Project preparation errors. +         Retry only where a retry can reasonably help, and report the actual tool receipt. +         For an unavailable checkout or changed base, tell the human what to restore first. +         Never edit files, replace registrations, update pins or claim approval."
+        "Diagnose the recorded Project preparation errors. They describe a previous attempt. \
+         If retry_build_preparation is offered, use it once for a recoverable interruption \
+         or to check a blocker that may have been resolved since the failure. \
+         If a blocker is known to persist, explain what the human must restore first. \
+         A queued receipt means preparation will run again with the same approved inputs. \
+         Report the receipt accurately. Never edit files, replace registrations, update pins \
+         or claim approval."
     } else if adjustment {
         "Only if the Host actually provides propose_leader_adjustment, use it for a scoped \
          change requested in the current human message. Never edit files, mutate pins or \

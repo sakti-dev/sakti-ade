@@ -225,9 +225,10 @@ test("release fixture shows Build preparation failure and recovery in the conver
   await app.waitFor("The registered checkout is unavailable.");
   expect(app.shows("Technical details")).toBe(true);
   const details = app.layout("label:Technical details")!;
-  const retry = app.layout("Retry remaining worktrees")!;
-  expect(retry.x).toBeGreaterThan(details.x + details.width);
-  expect(Math.abs(retry.y - details.y)).toBeLessThan(10);
+  const diagnose = app.layout("Diagnose with Leader")!;
+  expect(diagnose.x).toBeGreaterThan(details.x + details.width);
+  expect(Math.abs(diagnose.y - details.y)).toBeLessThan(10);
+  expect(app.shows("Retry remaining worktrees")).toBe(false);
   await app.press("label:Technical details");
   await app.waitFor("refs/heads/main");
   await app.press("label:Hide technical details");
@@ -235,14 +236,29 @@ test("release fixture shows Build preparation failure and recovery in the conver
   expect(app.shows("Could not sync the Mission. Retrying…")).toBe(false);
   expect(app.shows("Refresh worktree status")).toBe(false);
   await app.type("label:Message Leader", "Keep this draft");
-  await app.press("Ask Leader");
+  await app.press("Diagnose with Leader");
   await app.waitFor("Restore the registered API checkout, then I can retry preparation.");
   expect(app.shows("Keep this draft")).toBe(true);
-  await app.press("Retry remaining worktrees");
-  await app.waitUntil(() => !app.shows("Build preparation failed"));
+  expect(app.shows("Build preparation failed")).toBe(true);
   expect(app.shows("Worktrees ready")).toBe(false);
   expect(app.shows("View worktrees")).toBe(false);
   expect(app.shows("id:mission-transcript")).toBe(true);
+});
+
+test("release fixture lets the Leader recover interrupted Build preparation", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 900,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Build · Preparation interrupted");
+  await app.waitFor("Build preparation interrupted");
+  await app.press("Diagnose with Leader");
+  await app.waitFor("I restarted Build preparation.");
+  await app.waitUntil(() => !app.shows("Build preparation interrupted"));
+  expect(app.shows("Retry remaining worktrees")).toBe(false);
 });
 
 test("release fixture shows activity details and the hover timestamp", async () => {

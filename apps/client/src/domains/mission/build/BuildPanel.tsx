@@ -13,7 +13,7 @@ import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import { references } from "../specify/api";
 import { useSpecificationReferences } from "../specify/references";
 import { SpecificationDocuments } from "../specify/SpecificationDocuments";
-import { approveBuild, BuildIssue, getBuild, getPreview, retryBuild } from "./api";
+import { approveBuild, BuildIssue, getBuild, getPreview } from "./api";
 import { consistentReview, sameBuild } from "./wire";
 
 const reason: Record<BuildPreparationError, string> = {
@@ -57,9 +57,7 @@ const titles: Record<BuildPreparation["status"], string> = {
   failed: "Preparation failed",
   interrupted: "Preparation interrupted",
 };
-type Operation =
-  | { kind: "approve"; id: string; reviewed: BuildPreview }
-  | { kind: "retry"; id: string; previous: BuildPreparation };
+type ApprovalRequest = { id: string; reviewed: BuildPreview };
 const retryable = (b: BuildPreparation) => b.status === "failed" || b.status === "interrupted";
 function Review(props: { p: BuildPreview }) {
   return (
@@ -95,7 +93,7 @@ function Progress(props: {
   review: BuildPreview | null;
   compact?: boolean;
   projectName?: (id: string) => string;
-  retryAction?: JSX.Element;
+  recoveryAction?: JSX.Element;
 }) {
   const technical = signal(false);
   const blocked = (status: WorktreePreparationStatus) =>
@@ -196,7 +194,7 @@ function Progress(props: {
             <DisclosureChevron expanded={technical()} />
             <Text class="text-xs font-medium text-muted-foreground">Technical details</Text>
           </Button>
-          {props.retryAction}
+          {props.recoveryAction}
         </View>
       </If>
       <If when={props.b.status === "ready"}>
@@ -227,7 +225,7 @@ function BuildSession(props: Props) {
   const build = signal<BuildPreparation | null>(null),
     reviewed = signal<BuildPreview | null>(null);
   const changed = signal<BuildPreview | null>(null),
-    uncertain = signal<Operation | null>(null);
+    uncertain = signal<ApprovalRequest | null>(null);
   const files = useSpecificationReferences(references, s);
   effect(() => {
     const preview = reviewed();
@@ -279,7 +277,7 @@ function BuildSession(props: Props) {
       if (s.aborted) return;
       if (next) {
         accept(next);
-        if (uncertain()?.kind === "approve" || !retryable(next)) uncertain.set(null);
+        uncertain.set(null);
       } else {
         if (build() || props.buildId) throw new Error("Recorded Build disappeared");
         if (!uncertain()) {
@@ -313,17 +311,14 @@ function BuildSession(props: Props) {
       }
     }
   }
-  async function submit(op: Operation) {
+  async function submit(op: ApprovalRequest) {
     if (s.aborted || busy() || props.readOnly) return;
     stop();
     busy.set(true);
     allowed.set(false);
-    notice.set(op.kind === "approve" ? "Sending approval…" : "Requesting preparation retry…");
+    notice.set("Sending approval…");
     try {
-      const b =
-        op.kind === "approve"
-          ? await approveBuild(op.reviewed, op.id, s)
-          : await retryBuild(op.previous, op.id, s);
+      const b = await approveBuild(op.reviewed, op.id, s);
       if (s.aborted) return;
       accept(b);
       uncertain.set(null);
@@ -366,21 +361,15 @@ function BuildSession(props: Props) {
   function approve() {
     const p = reviewed();
     if (p && allowed() && !props.buildId && !build() && !uncertain() && !changed())
-      void submit({ kind: "approve", id: crypto.randomUUID(), reviewed: p });
-  }
-  function retry() {
-    const b = build();
-    if (b && retryable(b) && allowed() && !uncertain())
-      void submit({ kind: "retry", id: crypto.randomUUID(), previous: b });
+      void submit({ id: crypto.randomUUID(), reviewed: p });
   }
   void load();
-  const retryAction = () => (
+  const recoveryAction = () => (
     <If when={!props.readOnly && retryableStatus()}>
       <If when={props.onAskLeader}>
         {(ask) => (
           <ActionButton
-            label="Ask Leader"
-            variant="secondary"
+            label="Diagnose with Leader"
             size="compact"
             disabled={busy() || !!uncertain() || !props.canAskLeader?.()}
             onPress={() => {
@@ -399,7 +388,7 @@ function BuildSession(props: Props) {
               ask()(
                 current.build_id,
                 [
-                  "Help recover Build preparation. Retry the remaining worktrees if a retry can help.",
+                  "Diagnose what is blocking Build preparation. If preparation can succeed now, use the Build recovery tool to retry it. Otherwise, explain what I need to fix before asking you again.",
                   ...failures.map((failure) => "- " + failure),
                 ].join("\n"),
               );
@@ -407,12 +396,6 @@ function BuildSession(props: Props) {
           />
         )}
       </If>
-      <ActionButton
-        label="Retry remaining worktrees"
-        size={props.compact ? "compact" : undefined}
-        disabled={busy() || !allowed() || !!uncertain()}
-        onPress={retry}
-      />
     </If>
   );
   const details = () => (
@@ -465,9 +448,9 @@ function BuildSession(props: Props) {
               review={reviewed()}
               compact={props.compact}
               projectName={props.projectName}
-              retryAction={props.compact ? retryAction() : undefined}
+              recoveryAction={props.compact ? recoveryAction() : undefined}
             />
-            <If when={!props.compact}>{retryAction()}</If>
+            <If when={!props.compact}>{recoveryAction()}</If>
           </View>
         )}
       </If>
