@@ -85,6 +85,9 @@ pub struct MissionConversation {
     pub mission_id: String,
     /// Same existing shared conversation identity.
     pub conversation_id: String,
+    /// Phase permission for new human messages, independent of turn occupancy.
+    #[serde(default)]
+    pub can_message_leader: bool,
     /// Last accepted explicit turn selection, initially the approved Leader.
     pub default_selection: AgentSelection,
     /// Durable chronological turns, including the initial turn exactly once.

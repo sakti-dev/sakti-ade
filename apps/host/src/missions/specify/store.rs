@@ -46,6 +46,142 @@ pub(super) fn editable(c: &Connection, m: &str) -> ResultOf<u32> {
     }
 }
 
+// A Mission has at most one immutable Build. Its gate is set in the same
+// transaction as authorization; lifecycle_state may follow later (Build, round 1).
+// Never substitute a cached Mission.phase for this snapshot.
+pub(super) enum Channel {
+    Specify(u32),
+    Delivery(Delivery),
+    Unbound,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct Delivery {
+    build_id: String,
+    revision: u32,
+    preparation: String,
+    pub(super) phase: MissionPhase,
+    round: u32,
+    review_id: Option<String>,
+    blocker: Option<String>,
+    resume_required: bool,
+}
+
+impl Channel {
+    pub(super) fn message_revision(&self) -> ResultOf<u32> {
+        match self {
+            Self::Specify(rev) => Ok(*rev),
+            Self::Delivery(d) if matches!(d.phase, MissionPhase::Build | MissionPhase::Verify) => {
+                Ok(d.revision)
+            }
+            Self::Delivery(_) => Err(Fault::Code("leader_messaging_closed")),
+            Self::Unbound => Err(Fault::Code("mission_not_in_specify")),
+        }
+    }
+}
+
+pub(super) fn channel(c: &Connection, mission: &str) -> ResultOf<Channel> {
+    let Some(g) = gate(c, mission)? else {
+        return Ok(Channel::Specify(0));
+    };
+    let Some(build) = g.build else {
+        return Ok(Channel::Specify(g.current));
+    };
+    if g.approved != Some(g.current) || context::uuid(&build).ok().as_ref() != Some(&build) {
+        return Ok(Channel::Unbound);
+    }
+    let row = c
+        .query_row(
+            "SELECT b.state,COALESCE(s.phase,'build'),COALESCE(s.round,1),
+                    s.review_id,s.blocker,COALESCE(s.resume_required,0)
+             FROM build_authorizations b JOIN specify_approvals a USING(mission_id,revision)
+             LEFT JOIN lifecycle_state s USING(build_id)
+             WHERE b.mission_id=? AND b.build_id=? AND b.revision=?",
+            params![mission, build, g.current],
+            |r| {
+                Ok(Delivery {
+                    build_id: build.clone(),
+                    revision: g.current,
+                    preparation: r.get(0)?,
+                    phase: decode(1, &r.get::<_, String>(1)?, true)?,
+                    round: r.get(2)?,
+                    review_id: r.get(3)?,
+                    blocker: r.get(4)?,
+                    resume_required: r.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row.map_or(Channel::Unbound, Channel::Delivery))
+}
+
+pub(super) fn delivery_context(
+    c: &Connection,
+    m: &Mission,
+    d: &Delivery,
+    ports: &super::Ports,
+    adjustment: bool,
+) -> ResultOf<String> {
+    let raw: String = c.query_row(
+        "SELECT specification FROM build_authorizations
+         WHERE mission_id=? AND build_id=? AND revision=?",
+        params![m.mission_id, d.build_id, d.revision],
+        |r| r.get(0),
+    )?;
+    let frozen: SpecificationRevision = serde_json::from_str(&raw)?;
+    if frozen != revision(c, &m.mission_id, d.revision)? {
+        return Err(STORE);
+    }
+    // Proposal base commits can differ from the reviewed Build. Do not
+    // send locations, worktree paths or proposal pins as current evidence.
+    let mut members = c.prepare(
+        "SELECT project_id,base_branch,base_commit FROM build_members
+         WHERE build_id=? ORDER BY project_id LIMIT 9",
+    )?;
+    let pins = members
+        .query_map([&d.build_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if pins.len() != m.projects.len() || !(1..=8).contains(&pins.len()) {
+        return Err(STORE);
+    }
+    let mut projects = Vec::new();
+    for (id, branch, commit) in pins {
+        let member = m
+            .projects
+            .iter()
+            .find(|p| p.project_id == id)
+            .ok_or(STORE)?;
+        projects.push(serde_json::json!({
+            "project_id": id, "name": member.name, "base_branch": branch, "base_commit": commit,
+        }));
+    }
+    let graph = (ports.graph)(c, &m.mission_id, &d.build_id)?;
+    // The latest completed review may belong to an earlier round. Label it;
+    // never splice an active review's private input or running output into chat.
+    let review = c
+        .query_row(
+            "SELECT review_id,round,verdict_json FROM lifecycle_reviews
+             WHERE build_id=? AND round<=? AND verdict_json IS NOT NULL
+             ORDER BY round DESC,rowid DESC LIMIT 1",
+            params![d.build_id, d.round],
+            |r| {
+                let verdict: serde_json::Value = decode(2, &r.get::<_, String>(2)?, false)?;
+                Ok(serde_json::json!({
+                    "review_id": r.get::<_, String>(0)?, "round": r.get::<_, u32>(1)?,
+                    "verdict": verdict,
+                }))
+            },
+        )
+        .optional()?;
+    context::delivery(d, &frozen, &projects, &graph, review.as_ref(), adjustment)
+}
+
 #[derive(Clone)]
 pub(super) struct Op {
     pub id: String,
@@ -82,6 +218,47 @@ fn decode<T: DeserializeOwned>(col: usize, s: &str, quoted: bool) -> rusqlite::R
         rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
     })
 }
+fn adjustments_installed(c: &Connection) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+         WHERE type='table' AND name='leader_adjustment_messages')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+fn intervention_reply(c: &Connection, id: &str, mut reply: String) -> rusqlite::Result<String> {
+    if !adjustments_installed(c)? {
+        return Ok(reply);
+    }
+    let receipt = c
+        .query_row(
+            "SELECT state,published_round FROM leader_adjustments WHERE turn_id=?",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<u32>>(1)?)),
+        )
+        .optional()?;
+    let note = match receipt {
+        Some((state, _)) if state == "holding" =>
+            "Affected Work Slices are held. Replacement work has not been published.".to_owned(),
+        Some((state, Some(round))) if state == "applied" =>
+            format!("Supplemental work was published in Build round {round}. It still needs to run and pass Verify."),
+        Some((state, _)) if state == "approval_required" =>
+            "Human approval is required to change pinned inputs. The approved revision is unchanged; resolve the scope change before delivery can proceed.".to_owned(),
+        Some((state, _)) if state == "stale" =>
+            "The adjustment no longer matches the Build or Worker attempts. The hold remains; inspect the current Work Slices before recovery.".to_owned(),
+        _ => return Ok(reply),
+    };
+    let suffix = format!("\n\nHost adjustment {id}: {note}");
+    let mut limit = (32768 - suffix.len()).min(reply.len());
+    while !reply.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    reply.truncate(limit);
+    reply.push_str(&suffix);
+    Ok(reply)
+}
+
 const COLUMNS: &str = "turn_id,request_id,prompt,reply,state,error,selection";
 fn map_turn(c: &Connection, r: &Row<'_>, observed: bool) -> rusqlite::Result<MissionTurn> {
     let turn_id: String = r.get(0)?;
@@ -96,12 +273,13 @@ fn map_turn(c: &Connection, r: &Row<'_>, observed: bool) -> rusqlite::Result<Mis
     } else {
         None
     };
+    let assistant_text = intervention_reply(c, &turn_id, r.get(3)?)?;
     Ok(MissionTurn {
         turn_id,
         request_id: Some(r.get(1)?),
         origin: MissionTurnOrigin::Message,
         user_text: r.get(2)?,
-        assistant_text: r.get(3)?,
+        assistant_text,
         status,
         activity,
         error_code: r
@@ -155,6 +333,7 @@ pub(super) fn conversation(c: &Connection, m: &Mission) -> ResultOf<MissionConve
     Ok(MissionConversation {
         mission_id: m.mission_id.clone(),
         conversation_id: m.conversation_id.clone(),
+        can_message_leader: channel(c, &m.mission_id)?.message_revision().is_ok(),
         default_selection,
         turns,
     })
@@ -220,11 +399,30 @@ pub(super) fn accept(
     if let Some(id) = op.replay(c)? {
         return Ok((false, turn(c, &op.mission, &id)?));
     }
-    let rev = editable(c, &op.mission)?;
+    // BEGIN IMMEDIATE covers replay, both gate reads, idle, append and receipt.
+    let rev = channel(c, &op.mission)?.message_revision()?;
     idle(c, m)?;
     let id = uuid::Uuid::new_v4().to_string();
     c.execute("INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state) VALUES(?,?,?,?,?,?,'queued')",params![id,op.mission,op.id,req.text,serde_json::to_string(selection)?,rev])?;
     op.record(c, &id)?;
+    if adjustments_installed(c)? {
+        // Capture eligibility at human submit, not by classifying later prose
+        // or silently upgrading a queued Specify turn when Build starts.
+        c.execute(
+            "INSERT INTO leader_adjustment_messages
+             SELECT ?1,b.mission_id,a.conversation_id,?2,b.build_id,b.revision,
+                    l.phase,l.round,l.version,l.review_id
+               FROM mission_approvals a JOIN build_authorizations b USING(mission_id)
+               JOIN mission_delivery_gate g USING(build_id,mission_id)
+               JOIN lifecycle_state l USING(build_id)
+              WHERE a.mission_id=?3 AND a.conversation_id=?4 AND b.revision=?5
+                AND b.state='ready' AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+                AND l.resume_required=0 AND l.blocker IS NULL
+                AND ((l.phase='build' AND l.review_id IS NULL)
+                     OR (l.phase='verify' AND l.review_id IS NOT NULL))",
+            params![id, op.id, op.mission, m.conversation_id, rev],
+        )?;
+    }
     Ok((true, turn(c, &op.mission, &id)?))
 }
 pub(super) fn cancel(c: &Connection, op: &Op, id: &str, legacy: &str) -> ResultOf<MissionTurn> {

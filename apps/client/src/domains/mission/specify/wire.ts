@@ -85,11 +85,17 @@ export function isTurn(x: unknown): x is MissionTurn {
       return false;
   }
 }
-export function isConversation(x: unknown, scope: Scope): x is MissionConversation {
+// Older Hosts omit the phase capability. Only an unlocked Specify panel
+// may use that legacy fallback; the current shared contract requires it.
+export type ConversationSnapshot = Omit<MissionConversation, "can_message_leader"> & {
+  can_message_leader?: boolean;
+};
+export function isConversation(x: unknown, scope: Scope): x is ConversationSnapshot {
   if (
     !record(x) ||
     x.mission_id !== scope.mission_id ||
     x.conversation_id !== scope.conversation_id ||
+    (x.can_message_leader !== undefined && typeof x.can_message_leader !== "boolean") ||
     !selection(x.default_selection) ||
     !Array.isArray(x.turns) ||
     x.turns.length < 1 ||

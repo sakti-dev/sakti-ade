@@ -274,12 +274,15 @@ async fn resume(
             {
                 return Err(Error::Stale);
             }
-            tx.execute(
+            let unparked = tx.execute(
                 "UPDATE lifecycle_state SET resume_required=0,version=version+1
              WHERE build_id=? AND version=? AND phase IN ('build','verify')
                AND round=? AND resume_required=1",
                 params![build, state.version, state.round],
             )?;
+            if unparked == 1 {
+                crate::work_slices::adjustment::resumed(&tx, &build, state.version)?;
+            }
             tx.execute(
                 "UPDATE mission_resumes SET completed=1 WHERE mission_id=? AND request_id=?",
                 params![mission, r],

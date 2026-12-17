@@ -2,8 +2,8 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path, State,
-        rejection::{BytesRejection, PathRejection},
+        DefaultBodyLimit, Path, Query, RawQuery, State,
+        rejection::{BytesRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -12,7 +12,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Action, Fault, INVALID, RequestId, Res, Service, id, store};
+use super::{Action, Fault, INVALID, RequestId, Res, Service, chat, id, store};
 
 pub(crate) fn router(service: Service) -> Router {
     Router::new()
@@ -29,6 +29,16 @@ pub(crate) fn router(service: Service) -> Router {
             post(rework).fallback(method),
         )
         .layer(DefaultBodyLimit::max(32 * 1024))
+        .route(
+            "/v1/missions/{id}/verify/reviews/{review_id}/runs/{run_id}/chat",
+            get(transcript).head(method).fallback(method),
+        )
+        .route(
+            "/v1/missions/{id}/verify/reviews/{review_id}/runs/{run_id}/chat/messages",
+            post(send_message)
+                .fallback(method)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .with_state(service)
 }
 
@@ -159,4 +169,37 @@ async fn ack(s: Service, mission: String, request_id: String, action: Action) ->
         StatusCode::OK
     };
     Ok(response(status, json!(req)))
+}
+
+type ChatRoute = Result<Path<chat::Target>, PathRejection>;
+
+async fn transcript(
+    State(s): State<Service>,
+    path: ChatRoute,
+    query: Result<Query<chat::Page>, QueryRejection>,
+) -> Res<Response> {
+    let Path(target) = path.map_err(|_| INVALID)?;
+    let Query(page) = query.map_err(|_| INVALID)?;
+    let data = s.transcript(target, page).await?;
+    Ok(response(StatusCode::OK, json!(data)))
+}
+
+async fn send_message(
+    State(s): State<Service>,
+    path: ChatRoute,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    input: Input,
+) -> Res<Response> {
+    let Path(target) = path.map_err(|_| INVALID)?;
+    if query.is_some() {
+        return Err(INVALID);
+    }
+    let (fresh, message) = s.send_message(target, body(&headers, input)?).await?;
+    let status = if fresh {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok(response(status, json!(message)))
 }

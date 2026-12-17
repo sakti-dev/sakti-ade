@@ -1,11 +1,11 @@
 import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from "nsh";
 import { Button, Input } from "nsh/base";
 import type {
-  MissionConversation,
   MissionSpecification,
   MissionTurn,
   SpecificationContent,
   SpecificationRevision,
+  SubmitMissionTurn,
 } from "~/contracts/specify";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
@@ -13,14 +13,25 @@ import { SpecifyConversation, type ConversationTurn } from "./SpecifyConversatio
 import type { Mission } from "../wire";
 import { useModelPicker } from "~/domains/agents/useModelPicker";
 import { MissionProjectsPopover } from "~/domains/project/ProjectsPopover";
-import { nonblank } from "../wire";
+import { bytes, nonblank, sameSelection } from "../wire";
+import { draftKey, readDraft, saveDraft } from "./leaderDraft";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import * as api from "./api";
-import { active, isContent, KiB, sameContent, sameRevision, type Scope } from "./wire";
+import {
+  active,
+  isContent,
+  KiB,
+  sameContent,
+  sameRevision,
+  type ConversationSnapshot,
+  type Scope,
+} from "./wire";
 
 type Props = {
   missionId: string;
   readOnly: boolean;
+  phaseUnavailable?: boolean;
+  onPhaseConflict?: () => void;
   showLeaderComposer?: boolean;
   mission?: Mission | null;
   retryLeader?: () => void;
@@ -31,7 +42,11 @@ type Props = {
   onReviewBuild?: () => void;
   workSlices?: () => JSX.Element;
 };
-type Job = { label: string; perform: () => Promise<() => void> };
+type Job = {
+  label: string;
+  kind: "spec" | "message" | "cancel";
+  perform: () => Promise<() => void>;
+};
 const blank = (): SpecificationContent => ({ markdown: "", projects: [] });
 
 function MarkdownField(p: {
@@ -80,7 +95,7 @@ function Panel(p: Props) {
   const id = p.missionId,
     life = new AbortController();
   const scope = signal<Scope | null>(null),
-    chat = signal<MissionConversation | null>(null),
+    chat = signal<ConversationSnapshot | null>(null),
     spec = signal<MissionSpecification | null>(null);
   const tab = signal<"chat" | "spec">("chat"),
     pending = signal(""),
@@ -88,6 +103,9 @@ function Panel(p: Props) {
     issue = signal(""),
     loadError = signal("");
   const text = signal("");
+  const localKey = signal("");
+  const submitting = signal<SubmitMissionTurn | null>(null);
+  const storageIssue = signal("");
   const picker = useModelPicker();
   const edit = signal<SpecificationContent | null>(null),
     base = signal(0),
@@ -102,9 +120,20 @@ function Panel(p: Props) {
   const cur = () => spec()?.current ?? null;
   const head = () => cur()?.revision ?? 0;
   const locked = () => p.readOnly || scope()?.phase !== "specify";
-  const blocked = () => locked() || !!pending() || uncertain() || !scope() || !chat() || !spec();
+  const occupied = () => !!pending() || uncertain() || !scope() || !chat() || !spec();
+  const blocked = () => locked() || occupied();
+  const retryBlocked = () => !!pending() || (job?.kind === "spec" && locked());
+  const canConverse = () =>
+    !p.phaseUnavailable &&
+    !loadError() &&
+    !!localKey() &&
+    (!!p.showLeaderComposer || !locked()) &&
+    scope()?.phase !== "in_review" &&
+    scope()?.phase !== "done" &&
+    (chat()?.can_message_leader ?? (!p.showLeaderComposer && !locked()));
+  const messageBlocked = () => !canConverse() || occupied();
   const activeTurn = () => chat()?.turns.find(active);
-  const canSend = () => !blocked() && !activeTurn() && nonblank(text(), 8 * KiB);
+  const canSend = () => !messageBlocked() && !activeTurn() && nonblank(text(), 8 * KiB);
   const changed = () => !!edit() && !sameContent(edit()!, cur()?.content ?? blank());
   function stopTimer() {
     if (timer !== undefined) clearTimeout(timer);
@@ -139,6 +168,56 @@ function Panel(p: Props) {
     spec.set(next);
     p.onBuildReviewAvailable?.(!!next.current && next.approved_revision === next.current.revision);
   }
+  async function restore(m: Scope, c: ConversationSnapshot, alive: () => boolean) {
+    if (localKey()) return;
+    const key = draftKey(m);
+    const draft = await readDraft(key).catch(() => undefined);
+    if (!alive()) return;
+    if (draft === undefined) {
+      storageIssue.set("Could not recover saved feedback on this device. Retrying…");
+      return;
+    }
+    storageIssue.set("");
+    if (draft) {
+      const accepted =
+        draft.request_id !== null &&
+        c.turns.some(
+          (turn) =>
+            turn.request_id === draft.request_id &&
+            turn.user_text === draft.text &&
+            (draft.selection === null || sameSelection(turn.selection, draft.selection)),
+        );
+      if (!accepted) {
+        text.set(draft.text);
+        picker.selection.set(draft.selection);
+        if (draft.request_id !== null) {
+          const payload = { ...draft, request_id: draft.request_id };
+          submitting.set(payload);
+          job = messageJob(m, payload);
+          uncertain.set(true);
+          issue.set("Delivery not confirmed. Retry only the same request.");
+        }
+      }
+    }
+    localKey.set(key);
+  }
+  effect(() => {
+    const key = localKey();
+    if (!key || submitting()) return;
+    const draft = { request_id: null, text: text(), selection: picker.selection() };
+    if (bytes(draft.text) > 8 * KiB) {
+      storageIssue.set("Messages are limited to 8 KiB. The longer draft is not saved.");
+      return;
+    }
+    void saveDraft(key, draft).then(
+      () => {
+        if (!life.signal.aborted && !submitting() && text() === draft.text) storageIssue.set("");
+      },
+      () => {
+        if (!life.signal.aborted) storageIssue.set("Could not save this draft on this device.");
+      },
+    );
+  });
   async function refresh() {
     if (p.canLoadConversation === false || pending() || life.signal.aborted) return;
     stopTimer();
@@ -153,6 +232,8 @@ function Panel(p: Props) {
         api.specification(m, life.signal),
       ]);
       if (!alive()) return;
+      await restore(m, c, alive);
+      if (!alive()) return;
       scope.set(m);
       adopt(v);
       chat.set(c);
@@ -163,7 +244,9 @@ function Panel(p: Props) {
       loadError.set(
         e instanceof api.SpecifyError
           ? "Cannot refresh: " + e.code
-          : "Could not sync Specify. Retrying…",
+          : p.showLeaderComposer
+            ? "Could not refresh the Mission conversation. Retrying…"
+            : "Could not sync Specify. Retrying…",
       );
       backoff = Math.min(10000, backoff * 2);
     } finally {
@@ -172,7 +255,10 @@ function Panel(p: Props) {
   }
   async function attempt() {
     const op = job;
-    if (!op || life.signal.aborted || pending() || locked()) return;
+    if (!op || life.signal.aborted || pending()) return;
+    // An uncertain message can be explicitly replayed after the gate closes.
+    // The Host resolves its receipt before checking the current phase.
+    if (op.kind === "spec" ? locked() : !uncertain() && !canConverse()) return;
     stopTimer();
     ++generation;
     uncertain.set(false);
@@ -187,6 +273,17 @@ function Panel(p: Props) {
       if (life.signal.aborted) return;
       if (e instanceof api.SpecifyError && e.code !== "store_unavailable") {
         job = null;
+        if (op.kind === "message") submitting.set(null);
+        if (
+          op.kind === "message" &&
+          (e.code === "leader_messaging_closed" || e.code === "mission_not_in_specify")
+        ) {
+          const c = chat();
+          if (c) chat.set({ ...c, can_message_leader: false });
+          issue.set("The Mission phase changed. The Host did not accept this request.");
+          p.onPhaseConflict?.();
+          return;
+        }
         if (e.current) {
           adopt(e.current);
           conflict.set(true);
@@ -210,7 +307,7 @@ function Panel(p: Props) {
   }
   function start(label: string, perform: Job["perform"]) {
     if (blocked() || job) return;
-    job = { label, perform };
+    job = { label, perform, kind: "spec" };
     void attempt();
   }
   function confirmTurn(t: MissionTurn) {
@@ -221,28 +318,60 @@ function Panel(p: Props) {
       : [...c.turns, t];
     chat.set({ ...c, turns, default_selection: turns[turns.length - 1].selection });
   }
+  function messageJob(m: Scope, payload: SubmitMissionTurn): Job {
+    return {
+      kind: "message",
+      label: "Sending message…",
+      perform: async () => {
+        // Commit the immutable retry envelope before the network can see it.
+        try {
+          await saveDraft(localKey(), payload);
+          if (!life.signal.aborted) storageIssue.set("");
+        } catch {
+          if (!life.signal.aborted)
+            storageIssue.set("Could not save the request. Retry when local storage is available.");
+          throw new Error("Request not sent");
+        }
+        if (life.signal.aborted) throw new Error("Closed");
+        const turn = await api.submit(m, payload, life.signal);
+        return () => {
+          confirmTurn(turn);
+          text.set("");
+          picker.selection.set(null);
+          submitting.set(null);
+        };
+      },
+    };
+  }
   function send() {
-    if (!canSend()) return;
-    const m = scope()!,
-      payload = { request_id: crypto.randomUUID(), text: text(), selection: picker.selection() };
-    start("Sending message…", async () => {
-      const turn = await api.submit(m, payload, life.signal);
-      return () => {
-        confirmTurn(turn);
-        text.set("");
-        picker.selection.set(null);
-      };
-    });
+    if (!canSend() || job) return;
+    const payload = {
+      request_id: crypto.randomUUID(),
+      text: text(),
+      selection: picker.selection(),
+    };
+    if (bytes(JSON.stringify(payload)) > 64 * KiB) {
+      issue.set("This message and runtime selection exceed the 64 KiB request limit.");
+      return;
+    }
+    submitting.set(payload);
+    job = messageJob(scope()!, payload);
+    void attempt();
   }
   function cancel() {
     const target = activeTurn(),
       m = scope();
-    if (!target || target.origin !== "message" || !m) return;
+    if (!target || target.origin !== "message" || !m || messageBlocked() || job) return;
     const payload = { request_id: crypto.randomUUID(), expected_turn_id: target.turn_id };
-    start("Cancelling turn…", async () => {
-      const t = await api.cancel(m, payload, life.signal);
-      return () => confirmTurn(t);
-    });
+    job = {
+      kind: "cancel",
+      label: "Cancelling turn…",
+      perform: async () => {
+        const t = await api.cancel(m, payload, life.signal);
+        return () => confirmTurn(t);
+      },
+    };
+    void attempt();
   }
   function beginEdit() {
     if (blocked()) return;
@@ -344,16 +473,16 @@ function Panel(p: Props) {
     "motion-safe:transition-colors motion-safe:duration-150 " +
     (selected ? "bg-card border-t border-primary" : "");
   effect(() => {
-    if (p.canLoadConversation !== false) untracked(() => void refresh());
+    // Phase changes and reconnection also refresh the conversation capability.
+    if (p.canLoadConversation === false) return;
+    const available = !p.phaseUnavailable;
+    if (p.showLeaderComposer || available) untracked(() => void refresh());
   });
   effect(() => {
-    if (blocked()) untracked(() => picker.setOpen(false));
+    if (messageBlocked()) untracked(() => picker.setOpen(false));
   });
   effect(() => {
-    if (p.workSlices) {
-      tab.set("chat");
-      issue.set("");
-    }
+    if (p.workSlices) tab.set("chat");
   });
   return (
     <View class="min-h-0 flex-1">
@@ -376,7 +505,7 @@ function Panel(p: Props) {
       <If when={!scope() && !loadError() && !p.mission}>
         <Text class="px-4 pt-3 text-sm text-muted-foreground">Loading Specify…</Text>
       </If>
-      <If when={loadError() || pending() || issue()}>
+      <If when={loadError() || storageIssue() || pending() || issue()}>
         {(msg) => <Text class="px-4 pt-2 text-xs text-muted-foreground">{msg()}</Text>}
       </If>
       <If when={uncertain()}>
@@ -384,7 +513,7 @@ function Panel(p: Props) {
           <ActionButton
             variant="secondary"
             label="Retry same request"
-            disabled={locked() || !!pending()}
+            disabled={retryBlocked()}
             onPress={() => void attempt()}
           />
         </View>
@@ -393,6 +522,9 @@ function Panel(p: Props) {
         <Text class="px-4 pt-2 text-xs text-muted-foreground">
           Read-only · Specify changes are unavailable.
         </Text>
+        <If when={text()}>
+          <Text class="px-4 pt-2 text-sm text-foreground">{"Draft: " + text()}</Text>
+        </If>
       </If>
       <View class={tab() === "chat" ? "min-h-0 flex-1" : "hidden"}>
         <SpecifyConversation
@@ -430,9 +562,9 @@ function Panel(p: Props) {
           showComposer={!!p.showLeaderComposer || (!!chat() && !locked())}
           composer={
             <View class="gap-2">
-              <If when={p.showLeaderComposer}>
+              <If when={p.showLeaderComposer && chat() && !chat()?.can_message_leader}>
                 <Text class="text-xs text-muted-foreground">
-                  Leader messaging is unavailable during this phase.
+                  The Host isn’t accepting new Leader messages.
                 </Text>
               </If>
               <If when={activeTurn()?.origin === "message"}>
@@ -440,7 +572,7 @@ function Panel(p: Props) {
                   <ActionButton
                     variant="secondary"
                     label="Cancel active turn"
-                    disabled={blocked()}
+                    disabled={messageBlocked()}
                     onPress={cancel}
                   />
                 </View>
@@ -452,7 +584,7 @@ function Panel(p: Props) {
                       <ActionButton
                         variant="secondary"
                         label="Copy last message to composer"
-                        disabled={blocked() || !!text()}
+                        disabled={messageBlocked() || !!text()}
                         onPress={() => {
                           text.set(last().user_text);
                           picker.selection.set(last().selection);
@@ -465,7 +597,7 @@ function Panel(p: Props) {
               <ChatComposer
                 inputId="specify-message"
                 label={p.showLeaderComposer ? "Message Leader" : "Message Specify"}
-                disabled={blocked()}
+                disabled={messageBlocked()}
                 value={text()}
                 canSend={canSend()}
                 onChange={text.set}
@@ -654,6 +786,8 @@ export function SpecifyPanel(p: Props): JSX.Element {
         <Panel
           missionId={id()}
           readOnly={p.readOnly}
+          phaseUnavailable={p.phaseUnavailable}
+          onPhaseConflict={p.onPhaseConflict}
           showLeaderComposer={p.showLeaderComposer}
           onBuildReviewAvailable={p.onBuildReviewAvailable}
           onReviewBuild={p.onReviewBuild}

@@ -105,6 +105,11 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         tx.prepare("SELECT run_id,selection_json FROM verify_reviewer_bindings")?;
         tx.execute_batch(verify::CHECK_SCHEMA)?;
         tx.prepare("SELECT run_id,receipt_json FROM verify_check_receipts")?;
+        tx.execute_batch(verify::CHAT_SCHEMA)?;
+        tx.prepare(
+            "SELECT ordinal,run_id,sequence,request_id,text,seal,selection_json FROM verify_chat_messages",
+        )?;
+        tx.prepare("SELECT id,run_id,root_run_id,ordinal,prior_json FROM verify_chat_attempts")?;
         tx.execute_batch(worker_execution::native_resume::TIMEOUT_SCHEMA)?;
         tx.prepare("SELECT operation_id,clean_oid FROM worker_native_timeout_recoveries")?;
         tx.execute_batch(include_str!(
@@ -112,6 +117,19 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         ))?;
         tx.prepare("SELECT operation_id,started_ms,ended_ms FROM worker_activity_runs")?;
         tx.prepare("SELECT operation_id,ordinal,kind,path,status FROM worker_activity_tools")?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-leader-adjustments.sql"
+        ))?;
+        tx.prepare("SELECT turn_id,mission_id,conversation_id,request_id,build_id,revision,phase,round,version,review_id FROM leader_adjustment_messages")?;
+        tx.prepare("SELECT turn_id,build_id,arguments,bindings,expected_version,state,published_round FROM leader_adjustments")?;
+        tx.prepare("SELECT turn_id,slice_id FROM leader_adjustment_fences")?;
+        tx.execute(
+            "UPDATE lifecycle_state SET resume_required=1,version=version+1
+              WHERE phase='build' AND resume_required=0 AND EXISTS(
+                SELECT 1 FROM leader_adjustments j WHERE j.build_id=lifecycle_state.build_id
+                  AND j.state='holding' AND j.expected_version=lifecycle_state.version)",
+            [],
+        )?;
         activity::install(&tx)?;
         // IF NOT EXISTS must not hide a table-name collision on upgrade.
         tx.prepare("SELECT request_id,proposal FROM toolkit_plan_decisions")?;

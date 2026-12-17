@@ -167,8 +167,10 @@ pub(crate) fn candidate(c: &Connection, skip: &Skipped) -> Result<Option<Candida
         let ready = store::ledger(c, &snapshot.build_id)?.is_some()
             && store::enabled(c, &snapshot.build_id)?;
         let mut slices = Vec::new();
+        let held = super::adjustment::held(c, &snapshot.build_id)?;
         for s in snapshot.slices {
             let eligible = ready
+                && !held.contains(&s.declaration.id)
                 && !skip.contains(&(snapshot.build_id.clone(), s.declaration.project_id.clone()));
             let state = state(c, &snapshot.build_id, &s, eligible)?;
             slices.push(s.declaration.scheduled(state));
@@ -342,7 +344,19 @@ fn outstanding(db: &mut Connection, audit: bool) -> Result<Vec<Job>> {
 
 impl Scheduler {
     async fn pass(&self, audit: bool, stop: &git::Stop) -> Result<()> {
-        let jobs = self.store.db(move |db| outstanding(db, audit)).await?;
+        let signal = stop.clone();
+        let jobs = self
+            .store
+            .db(move |db| {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if stopping(&signal) {
+                    return Ok(Vec::new());
+                }
+                super::adjustment::advance(&tx)?;
+                tx.commit()?;
+                outstanding(db, audit)
+            })
+            .await?;
         for job in jobs {
             if stopping(stop) {
                 return Ok(());

@@ -109,6 +109,19 @@ for the precise rejection cases and
 [the runtime plan](../plans/scoped-exploration-record.md) for the storage and UI
 behavior still to be implemented.
 
+## Verify reviewer chat
+
+`GET /v1/missions/{id}/verify` exposes the public reviewer `run_id` (null before a review) alongside `review.review_id`. Use these IDs for the following JSON routes. All responses include `Cache-Control: no-store`.
+
+- `GET /v1/missions/{id}/verify/reviews/{review_id}/runs/{run_id}/chat?after_sequence=<u64>&limit=<u32>` returns `{mission_id, build_id, review_id, run_id, can_send, messages, next_cursor}`. The default cursor is 0 and the default limit is 25. The limit must be positive and is capped at 100. Messages are in ascending run-local sequence order, strictly after the cursor. When more rows exist, pass the numeric `next_cursor` as `after_sequence`. Otherwise it is null. Re-read an open page for changes to an existing message.
+- `POST /v1/missions/{id}/verify/reviews/{review_id}/runs/{run_id}/chat/messages` takes `{"request_id":"<uuid-v4>","text":"also check an expired token"}`. Send canonical lowercase UUIDv4 IDs and 1–8192 bytes of nonblank UTF-8, preserved exactly. A new write returns the message with 202. Retrying the same Verify chat request ID, target and text returns its current state with 200, even after the review closes. Changing text or target gives 409 `idempotency_conflict`.
+- Each message has `sequence`, `request_id`, `text`, `status` (`queued`, `running`, `completed`, `failed`, `interrupted`), `reply_text` and nullable `error_code`. Reply text is the latest bounded reviewer transcript, including committed partial text. Verify's normal redaction rules apply. A completed check may report findings, not necessarily a pass.
+- Errors use `{"code":"…"}`: 400 `invalid_request`, 413 `request_too_large` (text over 8 KiB or body over 64 KiB), 404 `mission_not_found` or `review_not_found` for unknown or mismatched IDs, 409 `stale_state` for ineligible or stale targets, 503 `store_unavailable`. Historical reviewer chats remain readable. Private supplemental IDs and Leader repair runs are not chat targets.
+
+Only a current, unparked queued or running reviewer can accept a message. The Host rechecks its pinned inputs and serializes acceptance with verdict publication. Each accepted question gets a separate FIFO check on the same snapshot with the frozen reviewer. New checks cannot erase findings. A failed approved baseline script still produces immediate findings without model dispatch. A superseded review cannot approve a replacement.
+
+A failed check blocks a pass. Use Verify Retry to authorize another attempt. After restart, inspect the interrupted message before explicitly authorizing Resume All. Both paths use a new execution ID and preserve the original chat association. Reading or replaying a POST never dispatches work. Neither messages nor replies authorize Merge.
+
 ## Mission board
 
 `GET /v1/missions?view=board` returns `cards` in Mission creation order and a nullable `next_cursor`. It uses the existing Mission list pagination with `limit` (1–100, default 50) and `after`. The regular Mission list response is available without the `view` parameter.
@@ -122,6 +135,25 @@ On `GET /v1/missions/{id}/work-slices/{slice}/chat`, a Pi Worker reply can inclu
 Each call contains a stable turn-local `ordinal`, a `kind`, an optional worktree-relative `path` represented as a string or null, and a `status`. Kinds are `read`, `edit`, `write`, `search`, `command`, and `other`. Status is `running`, `completed`, `failed`, or `interrupted`. The Host projects bounded metadata. It omits raw tool arguments, tool results, and provider reasoning. Text-only replies omit `activity`.
 
 Plan and Specify turns use the same optional `activity` on `GET /v1/plan` and `GET /v1/missions/{id}/conversation`. For calls observed by the Sakti toolkit gateway, `name` is the catalog tool name and `path` is null. A completed call means the toolkit returned successfully. Any approval requested by that call still has its own lifecycle.
+
+## Mission Leader messages
+
+`GET /v1/missions/{id}/conversation` returns one chronological transcript across phases. `can_message_leader` is a Host-derived **phase** permission, not an idle flag. It is true in Specify and for the authorized Build in Build or Verify, false in In Review and Done. A Client talking to an older Host may fall back to an editable Specify conversation only. A queued or running Leader turn separately blocks another send.
+
+`POST /v1/missions/{id}/turns` accepts `{request_id, text, selection}` (UUIDv4, exact nonblank UTF-8 text up to 8 KiB, explicit selection or null to inherit the last selection; 64 KiB request). The Host checks the delivery gate, Build identity and lifecycle in the append transaction. A new turn returns 202. The same request returns its existing turn with 200 even after a phase change. Conflicting reuse, overlap and closed phases return 409 with `request_id_conflict`, `conversation_busy` and `leader_messaging_closed` respectively. Cancellation at `/turns/cancel` requires its own request ID and the expected turn ID.
+
+The Client saves drafts and unconfirmed requests locally by Mission and conversation. A retry reuses the original envelope; reopening never posts automatically. The Host resumes queued work, interrupts running turns without replay and keeps partial text. Once Build is authorized, even an earlier queued turn uses a read-only Leader snapshot. An accepted reply may finish after Verify closes. Prose never changes state. A turn accepted in an eligible delivery phase can receive the optional intervention capability below; older Specify turns, provider-generated prose, Worker messages and independent review never receive its authority.
+
+### Leader-directed adjustments
+
+On a tool-capable Leader transport, the Host may expose only `propose_leader_adjustment` for an accepted delivery message. Its exact object is `{affected_slice_ids, explanation, outcome}`; `outcome` is either `{kind:"supplemental", slices:SliceDeclaration[]}` or `{kind:"approval_required"}`. Affected IDs are unique (up to 64); a supplemental proposal needs at least one. Explanation is nonblank (2 KiB UTF-8), with at most 32 KiB for the whole object. IDs for the authorizing turn, Build or Worker attempts are not tool inputs. Messages remain conversational if this capability is unavailable.
+
+`operation_id` is the durable Leader turn ID; the Host binds it to the exact original human request, conversation, pinned Build revision, phase, round, lifecycle version and affected attempt identities. An identical typed payload returns the existing receipt with its current state and nullable `published_round`; a changed proposal on the same operation conflicts. HTTP message replay still reuses the same turn, never a second invocation. Successful toolkit activity means a receipt was returned, not that work has shipped.
+
+- `holding`: affected unfinished slices and dependents cannot dispatch or retry. Host cancellation waits for recorded stop/reap evidence. Integrated history stays in place. New declarations must preserve prerequisites and use only the affected, unmerged Projects. Unrelated work remains eligible; graph publication waits until it will not revoke an existing live Worker or integration lease. Already-completed output awaiting integration must settle normally before a new request can target it.
+- `applied`: the supplemental graph entered the next Build round and uses normal scheduling, integration and Verify. During Verify the old run loses eligibility atomically, including any queued Verifier follow-up; its original conversation and evidence remain historical. The subsequent review needs its own pass and the user still decides whether to Merge.
+- `approval_required`: the Host records a delivery hold without changing the approved revision, scope, pins or Merge authority. Resume All cannot approve it. Changing those inputs requires a human decision; this path does not implement revision and reapproval.
+- `stale`: the retained hold no longer matches the Build or attempt identities. The scheduler will not silently retarget it. The Leader transcript shows the Host’s current receipt alongside any model text. After a Host restart, a parked adjustment crosses only the existing explicit Resume All barrier; no Leader prompt is replayed.
 
 ## Reconnect direction
 

@@ -44,6 +44,9 @@ test("validates frozen identities, one initial turn, state, explicit nulls, scop
   if (!isScope(m, running.mission_id)) throw new Error("bad scope");
   expect(isScope({ ...m, phase: "build" }, running.mission_id)).toBe(true);
   expect(isConversation(running, m) && isTurn(interrupted) && isTurn(stopped)).toBe(true);
+  expect(isConversation({ ...running, can_message_leader: "true" }, m)).toBe(false);
+  expect(isConversation({ ...running, can_message_leader: null }, m)).toBe(false);
+  expect(isConversation({ ...running, can_message_leader: undefined }, m)).toBe(true);
   expect(isSpecification(empty, m) && isSpecification(original, m)).toBe(true);
   expect(isTurn({ ...stopped, error_code: null })).toBe(false);
   expect(isTurn({ ...interrupted, assistant_text: "界".repeat(11000) })).toBe(false);

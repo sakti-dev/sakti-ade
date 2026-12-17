@@ -256,11 +256,12 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
             }
         }
         Action::Control(id, op) => {
+            let held = crate::work_slices::adjustment::held(c, build)?;
             if let Lookup::Found(graph) = slices::lookup(c, mid)?
-                && graph
-                    .slices
-                    .iter()
-                    .any(|s| s.retired && s.attempt.as_ref().is_some_and(|a| a.attempt_id == id))
+                && graph.slices.iter().any(|s| {
+                    (s.retired || held.contains(&s.slice().id))
+                        && s.attempt.as_ref().is_some_and(|a| a.attempt_id == id)
+                })
             {
                 return Ok(Err(STALE));
             }

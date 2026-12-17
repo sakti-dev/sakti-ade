@@ -143,6 +143,8 @@ function MissionContent(props: Props) {
           <SpecifyPanel
             missionId={props.missionId}
             readOnly={!!lifecycle.state() || lifecycle.unavailable()}
+            phaseUnavailable={lifecycle.unavailable()}
+            onPhaseConflict={() => void lifecycle.refresh()}
             showLeaderComposer={inProgress()}
             onBuildReviewAvailable={approved.set}
             onReviewBuild={

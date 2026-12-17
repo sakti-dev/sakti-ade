@@ -66,6 +66,9 @@ struct Peer {
     reaped: AtomicBool,
     draft_ready: Notify,
     draft_gate: Mutex<Option<Arc<Semaphore>>>,
+    validation_pause: Mutex<Option<Arc<Notify>>>,
+    validating: Notify,
+    finish_late: Notify,
     candidate: Mutex<Option<String>>,
 }
 impl Peer {
@@ -93,6 +96,13 @@ impl Peer {
                     tx.send(RunEvent::TextDelta(candidate)).await.unwrap();
                 } else {
                     match req.prompt.as_str() {
+                        "late" => {
+                            tx.send(RunEvent::TextDelta("partial".into()))
+                                .await
+                                .unwrap();
+                            peer.finish_late.notified().await;
+                            tx.send(RunEvent::TextDelta(" reply".into())).await.unwrap();
+                        }
                         "hold" => {
                             tx.send(RunEvent::TextDelta("durable partial".into()))
                                 .await
@@ -180,6 +190,12 @@ impl Fixture {
             "../sql/migrations/startup-specify-references.sql"
         ))
         .unwrap();
+        conn.execute_batch(include_str!("../sql/migrations/007-build.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../sql/migrations/008-work-slices.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../sql/migrations/010a-lifecycle.sql"))
+            .unwrap();
         conn.execute_batch(
             "CREATE TABLE mission_members(mission_id TEXT,project_id TEXT,PRIMARY KEY(mission_id,project_id));
              CREATE TABLE projects(project_id TEXT PRIMARY KEY,root_path TEXT,common_dir TEXT UNIQUE);",
@@ -196,6 +212,7 @@ impl Fixture {
         let m = Arc::new(Mutex::new(m));
         let m2 = m.clone();
         let peer = Arc::new(Peer::default());
+        let validation = peer.clone();
         let ports = Ports {
             mission: Arc::new(move |id| {
                 let m = m2.lock().unwrap().clone();
@@ -207,8 +224,14 @@ impl Fixture {
                     }
                 })
             }),
-            validate_agent: Arc::new(|s| {
+            validate_agent: Arc::new(move |s| {
+                let peer = validation.clone();
                 Box::pin(async move {
+                    let pause = peer.validation_pause.lock().unwrap().take();
+                    if let Some(release) = pause {
+                        peer.validating.notify_one();
+                        release.notified().await;
+                    }
                     match s.configuration.agent_id.as_str() {
                         "codex" | "pi" | "mistral-vibe" => Ok(s),
                         "unavailable" => Err("agent_unavailable".into()),
@@ -216,6 +239,14 @@ impl Fixture {
                     }
                 })
             }),
+            graph: |db, mission, build| {
+                db.query_row(
+                    "SELECT graph FROM slice_generations JOIN build_authorizations USING(build_id)
+                     WHERE mission_id=? AND build_id=?",
+                    params![mission, build],
+                    |row| Ok(serde_json::from_str(&row.get::<_, String>(0)?).unwrap()),
+                )
+            },
             build_preparation: Arc::new(|_| Box::pin(async { Ok(None) })),
             run: peer.port(),
         };
@@ -270,7 +301,7 @@ impl Fixture {
     }
     async fn get(&self, path: &str) -> Value {
         let (s, v) = self.http(Method::GET, path, None).await;
-        assert_eq!(s, 200);
+        assert_eq!(s, 200, "{path}: {v}");
         v
     }
     async fn wait_turn(&self, id: &str, want: &str, partial: Option<&str>) -> Value {
@@ -532,6 +563,314 @@ async fn restart_dispatches_only_queued_and_keeps_partial() {
             .any(|r| r.prompt == "crashed"
                 || r.history.iter().any(|e| e.assistant == "before crash"))
     );
+}
+
+impl Fixture {
+    async fn pin(&self) -> Value {
+        let body = draft(0, "Keep the signed API stable");
+        assert_eq!(self.save(&body).await.0, 201);
+        let (status, revision) = self.post(APPROVE, &approval(1)).await;
+        assert_eq!(status, 200);
+        revision
+    }
+
+    // Mirror the atomic authorization boundary. Leave the Mission port's
+    // earlier Specify phase stale throughout; only the persisted ledger counts.
+    fn authorize(&self, build: &str, revision: &Value) {
+        let mut db = self.db();
+        let tx = db.transaction().unwrap();
+        let mid = revision["mission_id"].as_str().unwrap();
+        tx.execute(
+            "UPDATE mission_delivery_gate SET build_id=? WHERE mission_id=?",
+            params![build, mid],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO build_authorizations VALUES(?,?,1,?,'ready',NULL)",
+            params![build, mid, revision.to_string()],
+        )
+        .unwrap();
+        for (project, pin) in [(API, "c"), (DESKTOP, "d")] {
+            tx.execute(
+                "INSERT INTO build_members(build_id,project_id,base_branch,base_commit,branch,
+                 location,directory_id,path,state)
+                 VALUES(?,?,'refs/heads/main',?,'mission','{}','dir','/private','ready')",
+                params![build, project, pin.repeat(40)],
+            )
+            .unwrap();
+        }
+        let graph = json!({"slices":[{
+            "id":"api", "project_id":API, "title":"Check signatures",
+            "objective":"Keep signatures compatible", "depends_on":[]
+        }]});
+        tx.execute(
+            "INSERT INTO slice_generations VALUES(?,?,'ready',NULL,?)",
+            params![build, uid(), graph.to_string()],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn verifying(&self, build: &str) {
+        let mut db = self.db();
+        let tx = db.transaction().unwrap();
+        let review = uid();
+        tx.execute(
+            "INSERT INTO lifecycle_state(build_id,phase,round,version,review_id)
+             VALUES(?,'verify',2,3,?)",
+            params![build, review],
+        )
+        .unwrap();
+        let previous = json!({"verdict":"findings","findings":[{
+            "project_id":API,"summary":"Header mismatch","evidence":"missing signature"
+        }]});
+        tx.execute(
+            "INSERT INTO lifecycle_reviews VALUES(?,?,1,'{}',?)",
+            params![uid(), build, previous.to_string()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO lifecycle_reviews VALUES(?,?,2,'private review evidence',NULL)",
+            params![review, build],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn passed(&self) {
+        let mut db = self.db();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE lifecycle_reviews SET verdict_json=? WHERE round=2",
+            [json!({"verdict":"passed","summary":"accepted"}).to_string()],
+        )
+        .unwrap();
+        tx.execute("UPDATE lifecycle_state SET phase='in_review',version=4", [])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    async fn during_validation(&self, q: &Value, transition: impl FnOnce()) -> (u16, Value) {
+        let release = Arc::new(Notify::new());
+        *self.peer.validation_pause.lock().unwrap() = Some(release.clone());
+        let (result, ()) = tokio::join!(self.post("/turns", q), async {
+            tokio::time::timeout(Duration::from_secs(4), self.peer.validating.notified())
+                .await
+                .unwrap();
+            transition();
+            release.notify_one();
+        });
+        result
+    }
+
+    async fn restart(&mut self) {
+        self.server.abort();
+        self.service = specify::open(&self.root, self.ports.clone()).unwrap();
+        let mid = self.mission.lock().unwrap().mission_id.clone();
+        (self.base, self.server) = Self::serve(&self.service, &mid).await;
+    }
+}
+
+#[tokio::test]
+async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_build() {
+    let mut f = Fixture::start().await;
+    let pinned = f.pin().await;
+    let build = uid();
+    let mut first = submit("  Preserve these bytes.\n");
+    first["selection"] = json!({
+        "configuration":{"agent_id":"pi","model":"test/model","options":{}},
+        "profile_id":uid()
+    });
+    let (status, queued) = f
+        .during_validation(&first, || f.authorize(&build, &pinned))
+        .await;
+    assert_eq!(status, 202);
+    assert_eq!(f.get("/conversation").await["can_message_leader"], true);
+    assert_eq!(
+        f.post("/turns", &submit("other")).await.1["code"],
+        "conversation_busy"
+    );
+    assert_eq!(f.save(&draft(1, "replacement")).await.0, 409);
+    assert_eq!(f.post(APPROVE, &approval(1)).await.0, 409);
+    f.restart().await;
+    f.db()
+        .execute_batch(include_str!("../sql/migrations/startup-toolkits.sql"))
+        .unwrap();
+    f.service
+        .install_tools(Arc::new(|_, _, _, _, _| panic!("draft tools after Build")))
+        .unwrap();
+    let (stop, driver) = f.pump();
+    let first_id = queued["turn_id"].as_str().unwrap();
+    let finished = f
+        .wait_turn(
+            first_id,
+            "completed",
+            Some("reply:  Preserve these bytes.\n"),
+        )
+        .await;
+    assert_eq!(f.post("/turns", &first).await, (200, finished.clone()));
+
+    f.verifying(&build);
+    let feedback = submit("late");
+    let (a, b) = tokio::join!(f.post("/turns", &feedback), f.post("/turns", &feedback));
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [200, 202]);
+    assert_eq!(a.1["turn_id"], b.1["turn_id"]);
+    let id = a.1["turn_id"].as_str().unwrap();
+    let partial = f.wait_turn(id, "running", Some("partial")).await;
+    assert_eq!(partial["selection"], first["selection"]);
+    assert_eq!(f.get("/conversation").await["can_message_leader"], true);
+    assert_eq!(
+        f.post("/turns", &submit("racer")).await.1["code"],
+        "conversation_busy"
+    );
+
+    f.passed();
+    assert_eq!(f.get("/conversation").await["can_message_leader"], false);
+    assert_eq!(
+        f.post("/turns", &submit("closed")).await.1["code"],
+        "leader_messaging_closed"
+    );
+    f.peer.finish_late.notify_one();
+    let last = f.wait_turn(id, "completed", Some("partial reply")).await;
+    stop.send_replace(true);
+    driver.await.unwrap().unwrap();
+    let db = f.db();
+    let protected: (String, String, String, String, String, u32) = db
+        .query_row(
+            "SELECT b.specification,p.base_commit,g.graph,s.phase,r.verdict_json,s.version
+             FROM build_authorizations b JOIN build_members p USING(build_id)
+             JOIN slice_generations g USING(build_id) JOIN lifecycle_state s USING(build_id)
+             JOIN lifecycle_reviews r USING(build_id,round,review_id)
+             WHERE b.build_id=? AND p.project_id=?",
+            params![build, API],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&protected.0).unwrap(), pinned);
+    assert_eq!(protected.1, "c".repeat(40));
+    assert!(protected.2.contains("Check signatures"));
+    assert_eq!(protected.3, "in_review");
+    assert!(protected.4.contains("accepted"));
+    assert_eq!(protected.5, 4);
+    assert_eq!(f.get("/specification").await["current"], pinned);
+    db.execute("UPDATE lifecycle_state SET phase='done',version=5", [])
+        .unwrap();
+    drop(db);
+    f.restart().await;
+    let c = f.get("/conversation").await;
+    assert_eq!(c["can_message_leader"], false);
+    assert_eq!(c["turns"].as_array().unwrap().len(), 3);
+    assert_eq!(c["turns"][1], finished);
+    assert_eq!(c["turns"][2], last);
+    assert_eq!(f.post("/turns", &feedback).await, (200, last));
+    assert_eq!(f.post("/turns", &submit("new")).await.0, 409);
+    let mut changed = feedback.clone();
+    changed["text"] = json!("different");
+    assert_eq!(
+        f.post("/turns", &changed).await.1["code"],
+        "request_id_conflict"
+    );
+    let calls = f.peer.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].attempt_id, first_id);
+    assert_eq!(calls[0].prompt, "  Preserve these bytes.\n");
+    assert!(calls[0].instructions.contains("\"phase\":\"build\""));
+    assert_eq!(calls[1].attempt_id, id);
+    assert_eq!(calls[1].prompt, "late");
+    assert!(calls[1].instructions.contains("\"phase\":\"verify\""));
+    assert!(calls[1].instructions.contains("\"round\":2"));
+    assert!(calls[1].instructions.contains("Header mismatch"));
+    assert_eq!(calls[1].history.last().unwrap().user, calls[0].prompt);
+    assert_eq!(
+        calls[1].history.last().unwrap().assistant,
+        "reply:  Preserve these bytes.\n"
+    );
+    for call in calls.iter() {
+        assert_eq!(call.purpose, RunPurpose::Specify);
+        assert_eq!(
+            call.selection.configuration.model.as_deref(),
+            Some("test/model")
+        );
+        assert!(call.instructions.contains(&build));
+        assert!(call.instructions.contains("Keep the signed API stable"));
+        assert!(call.instructions.contains(&"c".repeat(40)));
+        assert!(!call.instructions.contains(&"a".repeat(40)));
+        assert!(call.instructions.contains("Check signatures"));
+        assert!(!call.instructions.contains("private review evidence"));
+        assert!(!call.instructions.contains("/private"));
+    }
+}
+
+#[tokio::test]
+async fn verify_completion_wins_before_acceptance_and_does_not_consume_the_request() {
+    let f = Fixture::start().await;
+    let build = uid();
+    f.authorize(&build, &f.pin().await);
+    f.verifying(&build);
+    let q = submit("too late");
+    let (status, err) = f.during_validation(&q, || f.passed()).await;
+    assert_eq!(status, 409);
+    assert_eq!(err["code"], "leader_messaging_closed");
+    let chat = f.get("/conversation").await;
+    assert_eq!(chat["turns"].as_array().unwrap().len(), 1);
+    let count: u32 = f
+        .db()
+        .query_row(
+            "SELECT count(*) FROM specify_operations WHERE request_id=?",
+            [q["request_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn interrupted_delivery_keeps_partial_and_queued_feedback_finishes_after_verify() {
+    let mut f = Fixture::start().await;
+    let build = uid();
+    f.authorize(&build, &f.pin().await);
+    f.verifying(&build);
+    let held = submit("hold");
+    let (_, queued) = f.post("/turns", &held).await;
+    let id = queued["turn_id"].as_str().unwrap();
+    let (_stop, driver) = f.pump();
+    f.wait_turn(id, "running", Some("durable partial")).await;
+    driver.abort();
+    assert!(driver.await.unwrap_err().is_cancelled());
+    f.restart().await;
+    let interrupted = f
+        .wait_turn(id, "interrupted", Some("durable partial"))
+        .await;
+    assert_eq!(f.post("/turns", &held).await, (200, interrupted));
+
+    let q = submit("queued before completion");
+    let (status, queued) = f.post("/turns", &q).await;
+    assert_eq!(status, 202);
+    f.passed();
+    f.restart().await;
+    let (stop, driver) = f.pump();
+    f.wait_turn(
+        queued["turn_id"].as_str().unwrap(),
+        "completed",
+        Some("reply:queued before completion"),
+    )
+    .await;
+    stop.send_replace(true);
+    driver.await.unwrap().unwrap();
+    let calls = f.peer.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].instructions.contains("\"phase\":\"in_review\""));
 }
 
 #[tokio::test]

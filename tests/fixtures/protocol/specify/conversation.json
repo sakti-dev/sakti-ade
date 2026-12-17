@@ -1,6 +1,7 @@
 {
   "mission_id": "00000003-1111-4111-8111-111111111111",
   "conversation_id": "00000004-1111-4111-8111-111111111111",
+  "can_message_leader": true,
   "default_selection": {
     "configuration": {
       "agent_id": "mistral-vibe",

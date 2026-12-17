@@ -67,7 +67,7 @@ pub(super) fn apply_round(
         .ok_or(Error::InvalidQuery)
 }
 
-fn valid_graph(graph: &[Declaration], retired: &Retired) -> bool {
+pub(super) fn valid_graph(graph: &[Declaration], retired: &Retired) -> bool {
     let ids = graph.iter().map(|s| s.id.as_str()).collect::<BTreeSet<_>>();
     if ids.len() != graph.len() || graph.len() > 512 {
         return false;
@@ -148,7 +148,7 @@ fn split_graph(
     valid_graph(graph, retired).then_some(())
 }
 
-fn descendants(snapshot: &Snapshot, id: &str) -> BTreeSet<String> {
+pub(super) fn descendants(snapshot: &Snapshot, id: &str) -> BTreeSet<String> {
     let mut affected = BTreeSet::from([id.to_owned()]);
     loop {
         let len = affected.len();
@@ -170,32 +170,32 @@ fn descendants(snapshot: &Snapshot, id: &str) -> BTreeSet<String> {
 }
 
 #[derive(Default)]
-struct Observed {
-    attempt: Option<String>,
-    state: Option<String>,
-    version: Option<u64>,
-    intent: Option<String>,
+pub(super) struct Observed {
+    pub(super) attempt: Option<String>,
+    pub(super) state: Option<String>,
+    pub(super) version: Option<u64>,
+    pub(super) intent: Option<String>,
     safe: bool,
-    integrated: bool,
-    integration: bool,
-    unreaped: bool,
-    uncertain: bool,
+    pub(super) integrated: bool,
+    pub(super) integration: bool,
+    pub(super) unreaped: bool,
+    pub(super) uncertain: bool,
 }
 
 impl Observed {
-    fn live(&self) -> bool {
+    pub(super) fn live(&self) -> bool {
         matches!(
             self.state.as_deref(),
             Some("starting" | "running" | "pausing")
         )
     }
 
-    fn unsettled(&self) -> bool {
+    pub(super) fn unsettled(&self) -> bool {
         self.live() || self.unreaped || self.integration || self.uncertain
     }
 }
 
-fn observe(db: &Connection, build: &str, slice: &Published) -> Result<Observed> {
+pub(super) fn observe(db: &Connection, build: &str, slice: &Published) -> Result<Observed> {
     let key = params![build, slice.declaration.id, slice.declaration.project_id];
     let mut value = db
         .query_row(
@@ -354,6 +354,9 @@ pub(crate) fn manage(
     };
     if !installed(tx)? || snapshot.build_id != build || snapshot.graph_state != "ready" {
         return Ok(json!({"error":"stale"}));
+    }
+    if super::adjustment::pending(tx, build)? {
+        return Ok(json!({"error":"blocked","reason":"leader_adjustment_pending"}));
     }
     let id = &request.slice_id;
     let Some(slice) = snapshot

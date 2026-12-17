@@ -1,4 +1,4 @@
-use super::{CREATE, READ_REVIEW, REFERENCES, REQUEST};
+use super::{ADJUST, CREATE, READ_REVIEW, REFERENCES, REQUEST};
 use serde_json::{Value, json};
 
 pub(super) fn create_mission() -> Value {
@@ -189,6 +189,22 @@ pub(super) fn catalog(role: &super::Role) -> Vec<Value> {
         ],
         // Return before adding tool_search and tool_call. Discovery and
         // execution both expose this exact one-operation capability.
+        Adjustment(_) => {
+            return vec![tool(
+                ADJUST,
+                "Record one adjustment for this exact human turn. Use approval_required for changes to pinned inputs. A holding receipt is not a publication.",
+                object(
+                    json!({"affected_slice_ids":{"type":"array","uniqueItems":true,"maxItems":64,"items":text(64)},
+                    "explanation":text(2048),
+                    "outcome":{"oneOf":[
+                        object(json!({"kind":{"const":"approval_required"}}), &["kind"]),
+                        object(json!({"kind":{"const":"supplemental"},"slices":slices()}),
+                            &["kind","slices"])
+                    ]}}),
+                    &["affected_slice_ids", "explanation", "outcome"],
+                ),
+            )];
+        }
         Verify(_) => {
             return vec![tool(
                 READ_REVIEW,

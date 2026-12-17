@@ -413,6 +413,7 @@ export function createReleasePreview(scenario: Scenario) {
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   const missing = (code: string) => respond({ code }, 404);
 
+  const receipts = new Map<string, { payload: string; turn: MissionTurn }>();
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const address = String(input);
     if (!address.startsWith(hostOrigin + "/v1/")) return missing("preview_route_unavailable");
@@ -510,6 +511,7 @@ export function createReleasePreview(scenario: Scenario) {
       return respond({
         mission_id: mission.mission_id,
         conversation_id: mission.conversation_id,
+        can_message_leader: mission.phase !== "in_review" && mission.phase !== "done",
         default_selection: seed.turns.at(-1)?.selection ?? mission.leader_selection,
         turns: [
           {
@@ -526,6 +528,16 @@ export function createReleasePreview(scenario: Scenario) {
         ],
       });
     if (suffix === "turns" && method === "POST") {
+      const payload = JSON.stringify([mission.mission_id, body]);
+      const previous = receipts.get(body.request_id);
+      if (previous)
+        return previous.payload === payload
+          ? respond(previous.turn)
+          : respond({ code: "request_id_conflict" }, 409);
+      if (mission.phase === "in_review" || mission.phase === "done")
+        return respond({ code: "leader_messaging_closed" }, 409);
+      if (seed.turns.some((t) => t.status === "queued" || t.status === "running"))
+        return respond({ code: "conversation_busy" }, 409);
       const turn: MissionTurn = {
         turn_id: crypto.randomUUID(),
         request_id: body.request_id,
@@ -534,13 +546,16 @@ export function createReleasePreview(scenario: Scenario) {
         assistant_text: "",
         status: "queued",
         error_code: null,
-        selection: body.selection ?? mission.leader_selection,
+        selection: body.selection ?? seed.turns.at(-1)?.selection ?? mission.leader_selection,
       };
+      receipts.set(body.request_id, { payload, turn });
       seed.turns.push(turn);
       setTimeout(() => {
         turn.status = "completed";
         turn.assistant_text =
-          "I added that requirement to the conversation. The saved specification is available for review.";
+          mission.phase === "specify"
+            ? "I added that requirement to the conversation. The saved specification is available for review."
+            : "Your feedback is in our conversation. The approved Build has not changed.";
       }, 1000);
       return respond(turn, 202);
     }

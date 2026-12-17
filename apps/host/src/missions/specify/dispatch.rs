@@ -105,21 +105,59 @@ impl Specify {
         .await
     }
 
-    async fn prepare(&self, job: &Job) -> ResultOf<(Mission, RunRequest)> {
-        let m = self.mission(&job.mission).await?;
+    async fn prepare(&self, job: &Job) -> ResultOf<(Mission, RunRequest, Option<RunPort>)> {
+        let mut m = self.mission(&job.mission).await?;
         let m2 = m.clone();
         let id = job.id.clone();
         let n = job.revision;
-        let (history, revision) = self
+        let ports = self.0.ports.clone();
+        let adjusted = self.0.adjustments.get().cloned();
+        let turn = job.turn.clone();
+        let (history, phase, instructions, intervention) = self
             .read(move |c| {
-                let rev = if n == 0 {
-                    None
-                } else {
-                    Some(store::revision(c, &m2.mission_id, n)?)
+                // Re-evaluate the one-way Build gate even for a recovered queue.
+                // A previously accepted message can still finish after Verify,
+                // but a pinned Build can never regain the draft grant.
+                let (phase, instructions, intervention) = match store::channel(c, &m2.mission_id)? {
+                    store::Channel::Specify(_) => {
+                        let rev = (n != 0)
+                            .then(|| store::revision(c, &m2.mission_id, n))
+                            .transpose()?;
+                        (
+                            MissionPhase::Specify,
+                            context::instructions(&m2, rev.as_ref(), false)?,
+                            None,
+                        )
+                    }
+                    store::Channel::Delivery(d) => {
+                        let intervention = match adjusted {
+                            Some(install)
+                                if matches!(
+                                    d.phase,
+                                    MissionPhase::Build | MissionPhase::Verify
+                                ) =>
+                            {
+                                install(c, &m2, &turn)?
+                            }
+                            _ => None,
+                        };
+                        (
+                            d.phase,
+                            store::delivery_context(c, &m2, &d, &ports, intervention.is_some())?,
+                            intervention,
+                        )
+                    }
+                    store::Channel::Unbound => return Err(STORE),
                 };
-                Ok((store::history(c, &m2, &id)?, rev))
+                Ok((
+                    store::history(c, &m2, &id)?,
+                    phase,
+                    instructions,
+                    intervention,
+                ))
             })
             .await?;
+        m.phase = phase;
         let root = self.0.root.clone();
         let cwd = tokio::task::spawn_blocking(move || artifacts::runtime_dir(&root))
             .await
@@ -130,11 +168,11 @@ impl Specify {
             data_dir: self.0.root.clone(),
             cwd,
             purpose: RunPurpose::Specify,
-            instructions: context::instructions(&m, revision.as_ref(), false)?,
+            instructions,
             history,
             prompt: job.turn.user_text.clone(),
         };
-        Ok((m, req))
+        Ok((m, req, intervention))
     }
 
     async fn execute(&self, job: Job, stop: watch::Receiver<bool>) -> ResultOf<()> {
@@ -147,7 +185,7 @@ impl Specify {
             End::HostStop
         } else if self.cancelled(&job.id).await? {
             End::Cancelled
-        } else if let Ok((mission, mut req)) = context {
+        } else if let Ok((mission, mut req, intervention)) = context {
             // Revision zero has no delivery gate yet. It can propose files,
             // but never request Build approval. No private draft pass gets tools.
             let selections = PendingReferences::default();
@@ -166,12 +204,17 @@ impl Specify {
                         references::validator(&mission),
                     )
                 }
-                _ => (self.0.ports.run.clone(), PendingReview::default()),
+                _ => (
+                    intervention.unwrap_or_else(|| self.0.ports.run.clone()),
+                    PendingReview::default(),
+                ),
             };
             let (outcome, reply) = self
                 .invoke(&job.id, req.clone(), stop.clone(), Some(run))
                 .await?;
-            if matches!(outcome, End::Success) {
+            // Only the typed, Host-bound intervention tool can affect delivery.
+            // A structured-looking chat reply is still transcript text, never a draft.
+            if matches!(outcome, End::Success) && mission.phase == MissionPhase::Specify {
                 review = pending.get().copied();
                 if let Some(proposal) = selections.get() {
                     // The peer has exited successfully. No checkout read was

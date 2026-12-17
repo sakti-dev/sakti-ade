@@ -171,12 +171,11 @@ async fn submit(
         return Ok((StatusCode::OK, Json(t)));
     }
     let m = s.mission(&id).await?;
-    s.writable_hint(&m).await?;
     let check = m.clone();
     let requested = q.selection.clone();
     let selection = s
         .read(move |c| {
-            store::editable(c, &check.mission_id)?;
+            store::channel(c, &check.mission_id)?.message_revision()?;
             store::idle(c, &check)?;
             match requested {
                 Some(v) => Ok(v),

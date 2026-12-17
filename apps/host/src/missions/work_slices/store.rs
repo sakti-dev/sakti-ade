@@ -374,7 +374,7 @@ pub(crate) fn enabled(c: &Connection, build: &str) -> Result<bool> {
     }
     c.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM lifecycle_state WHERE build_id=?
-         AND (phase!='build' OR resume_required=1))",
+         AND (phase!='build' OR resume_required=1 OR blocker='leader_approval_required'))",
         [build],
         |r| r.get(0),
     )

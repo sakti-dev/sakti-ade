@@ -33,7 +33,10 @@ function FixtureApp() {
     !isTurn(interrupted)
   )
     throw new Error("Invalid fixture");
-  const seed: MissionConversation = running;
+  const seed: MissionConversation = {
+    ...running,
+    can_message_leader: running.can_message_leader ?? false,
+  };
   const fixture: SpecificationRevision = original.current,
     stream = seed.turns[1];
   const done: MissionTurn = finished,

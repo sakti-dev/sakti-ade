@@ -24,7 +24,7 @@ use crate::{
 const UNAVAILABLE: &str = "verification_check_unavailable";
 const OUTPUT_LIMIT: u64 = 1024;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct Receipt {
     project_id: String,
     script: String,
@@ -38,6 +38,22 @@ pub(super) struct Receipt {
 impl Receipt {
     pub(super) fn passed(&self) -> bool {
         self.exit_code == 0
+    }
+
+    pub(super) fn passed_for(
+        &self,
+        check: &VerificationCheck,
+        member: &Member,
+        pin: &ReviewedProject,
+    ) -> bool {
+        self.passed()
+            && check.is_valid()
+            && self.project_id == member.id
+            && self.project_id == pin.project_id
+            && self.script == check.script
+            && self.script_commit == member.base
+            && self.checked_commit == pin.mission_commit
+            && pin.merged_commit.is_none()
     }
 
     pub(super) fn failure_identity(&self) -> Option<(&str, &str, &str, i32)> {

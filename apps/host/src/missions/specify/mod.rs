@@ -28,6 +28,8 @@ pub(crate) struct Ports {
     pub mission: Port<String, Mission>,
     pub validate_agent: Port<AgentSelection, AgentSelection>,
     pub run: RunPort,
+    // Project the effective DAG on the same read snapshot as the pinned Build.
+    pub graph: fn(&Connection, &str, &str) -> rusqlite::Result<serde_json::Value>,
     pub build_preparation: Port<String, Option<BuildPreparation>>,
 }
 
@@ -50,10 +52,19 @@ type LeaderTools = Arc<
         + Sync,
 >;
 
+// Installed only by production composition. Standalone Specify fixtures do not
+// need a scheduler or a toolkit harness.
+type AdjustmentTools = Arc<
+    dyn Fn(&Connection, &Mission, &sakti_protocol::MissionTurn) -> rusqlite::Result<Option<RunPort>>
+        + Send
+        + Sync,
+>;
+
 struct Inner {
     root: PathBuf,
     ports: Ports,
     tools: OnceLock<LeaderTools>,
+    adjustments: OnceLock<AdjustmentTools>,
     wake: Notify,
     // Serializes default resolution across awaits. SQLite remains the gate authority.
     accepting: Mutex<()>,
@@ -115,6 +126,7 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
         root,
         ports,
         tools: OnceLock::new(),
+        adjustments: OnceLock::new(),
         wake: Notify::new(),
         accepting: Mutex::new(()),
         resolving: Mutex::new(()),
@@ -136,6 +148,14 @@ impl Specify {
             .tools
             .set(tools)
             .map_err(|_| "Specify tools already set".to_owned())
+    }
+
+    #[allow(dead_code, reason = "Standalone Specify tests have no managed harness")]
+    pub(crate) fn install_adjustments(&self, tools: AdjustmentTools) -> Result<(), String> {
+        self.0
+            .adjustments
+            .set(tools)
+            .map_err(|_| "Adjustment tools already set".to_owned())
     }
 
     async fn read<T: Send + 'static>(

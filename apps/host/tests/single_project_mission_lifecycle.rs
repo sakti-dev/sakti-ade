@@ -15,6 +15,205 @@ const INITIAL: &str = "{\"items\": []}\n";
 const FIXED: &str = "{\"items\": [], \"total\": 0}\n";
 const TARGET: &str = "{\"items\":[],\"total\":0}\n";
 
+async fn leader_adjustment(m: &Mission, text: &str) -> (Value, Value) {
+    let message = json!({"request_id":id(),"text":text,"selection":null});
+    let route = format!("{}/turns", m.path);
+    let turn = m.host.post(&route, &message, 202).await;
+    m.host
+        .poll(&format!("{}/conversation", m.path), |_| {
+            m.host
+                .case
+                .events()
+                .iter()
+                .any(|e| e["label"] == "adjustment")
+        })
+        .await;
+    let event = m
+        .host
+        .case
+        .events()
+        .into_iter()
+        .find(|e| e["label"] == "adjustment")
+        .unwrap();
+    assert_eq!(event["receipt"]["operation_id"], turn["turn_id"]);
+    assert_eq!(event["replay"]["operation_id"], turn["turn_id"]);
+    let transcript = m
+        .host
+        .poll(&format!("{}/conversation", m.path), |v| {
+            v["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["turn_id"] == turn["turn_id"] && t["status"] == "completed")
+        })
+        .await;
+    let replay = m.host.post(&route, &message, 200).await;
+    assert_eq!(replay["turn_id"], turn["turn_id"]);
+    assert!(transcript["turns"].as_array().unwrap().iter().any(|t| {
+        t["turn_id"] == turn["turn_id"]
+            && t["assistant_text"]
+                .as_str()
+                .unwrap()
+                .contains("Host adjustment")
+    }));
+    (turn, event["receipt"].clone())
+}
+
+#[tokio::test]
+async fn leader_adjustment_holds_only_affected_branch_and_keeps_late_output_out() {
+    let m = Mission::build_mode("adjust-build").await;
+    let alpha = m.shared_worker("alpha").await;
+    let beta = m.shared_worker("beta").await;
+    let aid = alpha.attempt["attempt_id"].as_str().unwrap();
+    let (turn, receipt) =
+        leader_adjustment(&m, "Replace alpha and its dependent work. Keep beta.").await;
+    assert_eq!(receipt["state"], "holding");
+    m.host
+        .poll(&format!("{}/workers", m.path), |v| {
+            v["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["attempt"] == alpha.attempt && w["state"] == "cancelled")
+        })
+        .await;
+    let retry = m
+        .host
+        .post(
+            &format!("{}/workers/{aid}/retry", m.path),
+            &json!({"request_id":id()}),
+            409,
+        )
+        .await;
+    assert_eq!(retry["code"], "stale_state");
+    m.phase("build", 1, &Value::Null).await;
+    let graph = m.get("work-slices").await;
+    assert_eq!(graph["slices"].as_array().unwrap().len(), 3);
+    assert!(graph["slices"][1]["attempt"].is_null());
+    assert_eq!(head(&m.tree), m.base);
+    // The affected peer had already committed to its own tree. Keeping that
+    // tree must not make its otherwise-valid late result integrable.
+    let dir = m
+        .host
+        .case
+        .0
+        .join("data/missions")
+        .join(m.key["mission_id"].as_str().unwrap())
+        .join("workers")
+        .join(aid);
+    assert_eq!(head(&dir), alpha.commit);
+    m.finish(&beta, &m.base).await;
+    let corrected = m.shared_worker("corrected").await;
+    let new_tree = m
+        .host
+        .case
+        .0
+        .join("data/missions")
+        .join(m.key["mission_id"].as_str().unwrap())
+        .join("workers")
+        .join(corrected.attempt["attempt_id"].as_str().unwrap());
+    assert_eq!(
+        git(&new_tree, &["show", "-s", "--format=%P", "HEAD"]),
+        beta.commit
+    );
+    m.finish(&corrected, &beta.commit).await;
+    m.gate("verify-2", "verify").await;
+    m.host.case.release("verify-2");
+    let passed = m.wait("verify", "passed").await;
+    assert_eq!(
+        passed["review"]["projects"][0]["mission_commit"],
+        corrected.commit
+    );
+    assert!(!m.tree.join("alpha.txt").exists() && !m.tree.join("gamma.txt").exists());
+    assert_eq!(head(&m.repo), m.base);
+    let db = Connection::open_with_flags(m.host.case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let saved: (String, u32, u32) = db.query_row(
+        "SELECT state,published_round,(SELECT count(*) FROM leader_adjustment_fences f WHERE f.turn_id=j.turn_id)
+         FROM leader_adjustments j WHERE turn_id=?",
+        [turn["turn_id"].as_str().unwrap()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!(saved, ("applied".to_owned(), 2, 2));
+    m.stop().await;
+}
+
+#[tokio::test]
+async fn leader_adjustment_invalidates_exact_verify_run_and_preserves_question_history() {
+    let m = Mission::build_mode("adjust-verify").await;
+    let first = m.worker(1, "items", &m.base, INITIAL).await;
+    m.finish(&first, &m.base).await;
+    m.gate("verify-1", "verify").await;
+    let old = m.get("verify").await;
+    let rid = old["review"]["review_id"].as_str().unwrap();
+    let run = old["run_id"].as_str().unwrap();
+    let chat = format!("{}/verify/reviews/{rid}/runs/{run}/chat", m.path);
+    let question = json!({"request_id":id(),"text":"Check the original result."});
+    m.host
+        .post(&format!("{chat}/messages"), &question, 202)
+        .await;
+    let (_, receipt) =
+        leader_adjustment(&m, "Add the missing zero total to the approved response.").await;
+    assert_eq!(receipt["state"], "applied");
+    m.phase("build", 2, &Value::Null).await;
+    m.host.case.release("verify-1");
+    let corrected = m.worker(2, "total", &first.commit, FIXED).await;
+    m.finish(&corrected, &first.commit).await;
+    m.gate("verify-2", "verify").await;
+    let transcript = m.host.get(&chat).await;
+    assert_eq!(transcript["can_send"], false);
+    assert_eq!(transcript["messages"][0]["status"], "interrupted");
+    assert_eq!(
+        transcript["messages"][0]["request_id"],
+        question["request_id"]
+    );
+    m.host
+        .post(&format!("{chat}/messages"), &question, 200)
+        .await;
+    m.host.case.release("verify-2");
+    let new = m.wait("verify", "passed").await;
+    assert_ne!(new["review"]["review_id"], old["review"]["review_id"]);
+    assert_eq!(
+        new["review"]["projects"][0]["mission_commit"],
+        corrected.commit
+    );
+    m.reject_merge(&old["review"]).await;
+    assert_eq!(head(&m.repo), m.base);
+    m.stop().await;
+}
+
+#[tokio::test]
+async fn leader_adjustment_scope_hold_never_approves_or_restarts_verify() {
+    let m = Mission::build_mode("adjust-approval").await;
+    let first = m.worker(1, "items", &m.base, INITIAL).await;
+    m.finish(&first, &m.base).await;
+    m.gate("verify-1", "verify").await;
+    let old = m.get("verify").await;
+    let (_, receipt) =
+        leader_adjustment(&m, "Change our approved scope to include another Project.").await;
+    assert_eq!(receipt["state"], "approval_required");
+    m.host.case.release("verify-1");
+    m.wait("verify", "interrupted").await;
+    assert_eq!(
+        m.get("specification").await["approved_revision"],
+        m.spec["revision"]
+    );
+    assert_eq!(
+        m.get("lifecycle").await["blocker"],
+        "leader_approval_required"
+    );
+    m.command("resume-all", &json!({"request_id":id()}), 202)
+        .await;
+    assert_eq!(
+        m.get("lifecycle").await["blocker"],
+        "leader_approval_required"
+    );
+    assert_eq!(m.get("lifecycle").await["build"], m.key);
+    m.reject_merge(&old["review"]).await;
+    assert_eq!(head(&m.repo), m.base);
+    m.stop().await;
+}
+
 #[tokio::test]
 async fn two_missions_share_worker_capacity_and_reverify_after_target_moves() {
     let first = Mission::build_mode("shared").await;
@@ -466,6 +665,11 @@ impl Mission {
         fs::write(case.0.join("toolkit-case"), mode).unwrap();
         if mode == "build" {
             case.hold("leader-reply");
+        }
+        if mode == "adjust-build" {
+            for label in ["alpha", "beta", "corrected"] {
+                case.hold(label);
+            }
         }
         if mode == "shared" {
             for label in ["alpha-start", "alpha", "beta", "gamma"] {

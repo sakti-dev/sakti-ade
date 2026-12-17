@@ -693,10 +693,8 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
         save(&host, &save_request(1), 409).await["code"],
         "mission_not_in_specify"
     );
-    let late = host
-        .post(&format!("{MISSION}/turns"), &turn("too late"), 409)
-        .await;
-    assert_eq!(late["code"], "mission_not_in_specify");
+    let conversation = host.get(&format!("{MISSION}/conversation")).await;
+    assert_eq!(conversation["can_message_leader"], true);
     assert_retry_blocked(&host).await;
     let mut retry = fixture("build/retry");
     retry["expected_build_id"] = bid.clone();

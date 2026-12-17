@@ -91,6 +91,7 @@ impl Fixture {
         }
         db.execute_batch(verify::SCHEMA).unwrap();
         db.execute_batch(verify::CHECK_SCHEMA).unwrap();
+        db.execute_batch(verify::CHAT_SCHEMA).unwrap();
         assert_eq!(cases()["build"]["mission_id"], M);
         db.execute_batch(
             "INSERT INTO mission_proposals VALUES(1,'p','o',1);

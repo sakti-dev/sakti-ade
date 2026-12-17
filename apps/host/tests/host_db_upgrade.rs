@@ -145,6 +145,9 @@ async fn verify_boot(case: &Case, original: &History) {
         "table:plan_answer_selections",
         "table:agent_role_preferences",
         "table:verify_reviewer_bindings",
+        "table:verify_chat_messages",
+        "table:verify_chat_attempts",
+        "index:verify_chat_history",
         "index:worker_native_run_key",
         "index:worker_native_owner",
         "trigger:worker_native_dispatch_guard",
@@ -308,4 +311,35 @@ async fn same_named_reference_columns_without_constraints_abort_services_upgrade
     assert_eq!(schema(&db)[key], before);
     assert!(!schema(&db).contains_key("table:worker_recovery_notices"));
     unchanged(&db, &original);
+}
+
+#[tokio::test]
+async fn verify_chat_installs_on_current_database_and_rejects_a_collision_atomically() {
+    let case = Case::v13();
+    let original = history(&case.db());
+    verify_boot(&case, &original).await;
+    let db = case.db();
+    db.execute_batch(
+        "DROP TABLE verify_chat_attempts;
+         DROP TABLE verify_chat_messages;
+         CREATE TABLE verify_chat_attempts(sentinel TEXT);
+         INSERT INTO verify_chat_attempts VALUES('keep');",
+    )
+    .unwrap();
+    drop(db);
+    case.launch().expect_migration_failure().await;
+    let db = case.db();
+    assert_eq!(version(&db), 15);
+    assert!(!schema(&db).contains_key("table:verify_chat_messages"));
+    let sentinel: String = db
+        .query_row("SELECT sentinel FROM verify_chat_attempts", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(sentinel, "keep");
+    unchanged(&db, &original);
+    db.execute_batch("DROP TABLE verify_chat_attempts").unwrap();
+    drop(db);
+    verify_boot(&case, &original).await;
+    verify_boot(&case, &original).await;
 }

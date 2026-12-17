@@ -1,4 +1,5 @@
 //! Verify service, including real Git worktrees, HTTP routes, and the local ACP peer.
+mod chat;
 mod fixtures;
 #[cfg(all(
     target_os = "linux",
@@ -28,7 +29,7 @@ async fn http(s: &Service, suffix: &str, payload: Value, expected: u16) -> Value
     let app = router(s.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let request = if suffix.is_empty() {
+    let request = if suffix.is_empty() || (suffix.contains("/chat") && payload.is_null()) {
         client.get(url)
     } else {
         client

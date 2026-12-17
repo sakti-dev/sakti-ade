@@ -7,7 +7,7 @@ use sakti_protocol::{AgentSelection, ProposalProject, SpecificationOrigin, Speci
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Action, DB, Fault, Res, STALE, git, id, review, uuid};
+use super::{Action, DB, Fault, Res, STALE, chat, git, id, review, uuid};
 #[cfg(test)]
 use crate::builds::db;
 #[cfg(not(test))]
@@ -113,6 +113,9 @@ struct Original {
 
 fn ledger(db: &Connection, m: &str, g: &Gate) -> Res<Option<Ledger>> {
     let b = &g.build;
+    if crate::work_slices::adjustment::pending(db, b)? {
+        return Ok(None);
+    }
     let Some((revision, frozen, selection, origin, source, content, graph, count)) = db.query_row(
         "SELECT b.revision,b.specification,a.selection_json,r.origin,r.source_turn_id,
                 r.content,s.graph,(SELECT count(*) FROM mission_members WHERE mission_id=b.mission_id)
@@ -371,6 +374,7 @@ pub(super) struct Run {
     pub state: String,
     pub direction: Option<String>,
     pub reviewer: Option<AgentSelection>,
+    pub follow_up: Option<chat::FollowUp>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -381,7 +385,7 @@ pub(super) struct Snapshot {
     pub run: Option<Run>,
     pub input: Option<ReviewInput>,
     pub verdict: Option<ReviewVerdict>,
-    seal: Option<String>,
+    pub seal: Option<String>,
 }
 
 impl Snapshot {
@@ -392,7 +396,15 @@ impl Snapshot {
             && !self.gate.parked
     }
 
-    fn owns(&self, run: &Run) -> bool {
+    pub fn reviewer(&self) -> Res<&AgentSelection> {
+        let run = self.run.as_ref().ok_or(STALE)?;
+        Ok(run
+            .reviewer
+            .as_ref()
+            .unwrap_or(&self.ledger.as_ref().ok_or(STALE)?.leader))
+    }
+
+    pub fn owns(&self, run: &Run) -> bool {
         if run.leader {
             self.gate.phase == "build" && self.gate.blocker.as_deref() == Some("verify_rework")
         } else {
@@ -409,7 +421,13 @@ impl Snapshot {
     }
 
     pub fn matches(&self, p: &git::Pins) -> bool {
-        self.input.as_ref() == Some(&p.input) && self.seal.as_ref() == Some(&p.seal)
+        self.input.as_ref() == Some(&p.input)
+            && self.seal.as_ref() == Some(&p.seal)
+            && self
+                .run
+                .as_ref()
+                .and_then(|r| r.follow_up.as_ref())
+                .is_none_or(|question| question.authorized)
     }
 
     fn check(&self, db: &Connection) -> Res<()> {
@@ -471,6 +489,7 @@ pub(super) fn load(db: &Connection, mission: &str) -> Res<Option<Snapshot>> {
                         state: r.get(2)?,
                         direction: r.get(3)?,
                         reviewer: None,
+                        follow_up: None,
                     })
                 },
             )
@@ -489,7 +508,7 @@ pub(super) fn load(db: &Connection, mission: &str) -> Res<Option<Snapshot>> {
             run.reviewer = binding.as_deref().map(serde_json::from_str).transpose()?;
         }
     }
-    Ok(Some(Snapshot {
+    let mut snapshot = Snapshot {
         mission: mission.into(),
         gate,
         ledger,
@@ -497,7 +516,12 @@ pub(super) fn load(db: &Connection, mission: &str) -> Res<Option<Snapshot>> {
         verdict,
         seal,
         run,
-    }))
+    };
+    if snapshot.run.as_ref().is_some_and(|r| !r.leader) {
+        let assigned = chat::assigned(db, &snapshot)?;
+        snapshot.run.as_mut().ok_or(DB)?.follow_up = assigned;
+    }
+    Ok(Some(snapshot))
 }
 
 pub(super) fn pending(db: &Connection) -> Res<Vec<String>> {
@@ -527,7 +551,7 @@ fn enqueue(
     leader: bool,
     direction: Option<&str>,
     reviewer: Option<&AgentSelection>,
-) -> Res<()> {
+) -> Res<String> {
     let run = uuid();
     db.execute(
         "INSERT INTO verify_runs(run_id,review_id,kind,direction,state) VALUES(?,?,?,?,'queued')",
@@ -547,7 +571,7 @@ fn enqueue(
             params![run, serde_json::to_string(selection)?],
         )?;
     }
-    Ok(())
+    Ok(run)
 }
 
 pub(super) fn queue(
@@ -595,6 +619,11 @@ pub(super) fn queue(
         )?;
     }
     g.change(db, "verify", g.round, Some(&p.input.review_id), None)?;
+    // If invalidation temporarily hid this very seal, re-expose the failed
+    // attempt. Only explicit Retry may authorize its unresolved questions.
+    if chat::next(db, &p.input.review_id)?.is_some() {
+        return Ok(());
+    }
     let ledger = s.ledger.as_ref().ok_or(STALE)?;
     let selected = crate::agents::role_selection(db, "verify")?;
     enqueue(
@@ -603,7 +632,8 @@ pub(super) fn queue(
         false,
         None,
         Some(selected.as_ref().unwrap_or(&ledger.leader)),
-    )
+    )?;
+    Ok(())
 }
 
 pub(super) fn claim(db: &Connection, s: &Snapshot) -> Res<()> {
@@ -823,8 +853,13 @@ pub(super) fn finish(
 ) -> Res<()> {
     let run = s.run.as_ref().ok_or(DB)?;
     let now = load(db, &s.mission)?.ok_or(STALE)?;
-    if now.run != s.run || run.state != "running" || !s.owns(run) {
+    if run.state != "running" || !s.owns(run) {
         return Err(STALE);
+    }
+    if now.run != s.run {
+        // Release only our own still-running journal entry. The replacement
+        // gate, claim and verdict belong to a different invocation.
+        return terminal(db, run, "interrupted", Some("stale_state"), true);
     }
     if shutdown || now.gate != s.gate {
         return terminal(db, run, "interrupted", Some("host_interrupted"), true);
@@ -839,11 +874,37 @@ pub(super) fn finish(
         review::Outcome::Graph(graph) if run.leader => accept_graph(db, s, run, graph),
         review::Outcome::Verdict(v, receipt) if !run.leader => {
             let reviewer_dispatched = receipt.as_ref().is_none_or(super::check::Receipt::passed);
-            if let Some(receipt) = receipt {
+            if let Some(receipt) = receipt
+                && run.follow_up.is_none()
+            {
                 db.execute(
                     "INSERT INTO verify_check_receipts VALUES(?,?)",
                     params![run.id, serde_json::to_string(&receipt)?],
                 )?;
+            }
+            if !reviewer_dispatched && matches!(&v, ReviewVerdict::Passed { .. }) {
+                return terminal(db, run, "failed", Some("invalid_response"), false);
+            }
+            let Some(v) = chat::combine(run, v) else {
+                return terminal(
+                    db,
+                    run,
+                    "failed",
+                    Some("reply_too_large"),
+                    reviewer_dispatched,
+                );
+            };
+            // A check failure from the approved baseline script remains an
+            // immediate finding, not permission to contact a model. Otherwise
+            // settle this leg and serialize the FIFO fence with publication.
+            let state = match &v {
+                ReviewVerdict::Passed { .. } => "passed",
+                ReviewVerdict::Findings { .. } => "findings",
+            };
+            terminal(db, run, state, None, reviewer_dispatched)?;
+            if reviewer_dispatched && let Some(ordinal) = chat::next(db, rid)? {
+                let attempt = enqueue(db, rid, false, None, Some(s.reviewer()?))?;
+                return chat::bind(db, &attempt, chat::root(run), ordinal, &v);
             }
             if db.execute(
                 "UPDATE lifecycle_reviews SET verdict_json=? WHERE review_id=? AND build_id=?
@@ -854,18 +915,15 @@ pub(super) fn finish(
                 return Err(STALE);
             }
             match v {
-                ReviewVerdict::Passed { .. } => {
-                    terminal(db, run, "passed", None, true)?;
-                    g.change(db, "in_review", g.round, Some(rid), None)
-                }
+                ReviewVerdict::Passed { .. } => g.change(db, "in_review", g.round, Some(rid), None),
                 ReviewVerdict::Findings { .. } => {
-                    terminal(db, run, "findings", None, reviewer_dispatched)?;
                     let (start, budget, direction) = window(db, &g.build)?;
                     if g.round.checked_sub(start).is_none_or(|n| n >= budget) {
                         return g.change(db, "build", g.round, Some(rid), Some("verify_budget"));
                     }
                     g.change(db, "build", g.round, Some(rid), Some("verify_rework"))?;
-                    enqueue(db, rid, true, direction.as_deref(), None)
+                    enqueue(db, rid, true, direction.as_deref(), None)?;
+                    Ok(())
                 }
             }
         }
@@ -1002,7 +1060,10 @@ impl Intent {
                             .unwrap_or(&s.ledger.as_ref().ok_or(STALE)?.leader),
                     )
                 };
-                enqueue(db, rid, run.leader, run.direction.as_deref(), reviewer)?;
+                let attempt = enqueue(db, rid, run.leader, run.direction.as_deref(), reviewer)?;
+                if let Some(check) = &run.follow_up {
+                    chat::bind(db, &attempt, &check.root, check.ordinal, &check.prior)?;
+                }
             }
         }
         db.execute(
@@ -1017,7 +1078,7 @@ impl Intent {
     }
 }
 
-fn mission_exists(db: &Connection, m: &str) -> Res<()> {
+pub(super) fn mission_exists(db: &Connection, m: &str) -> Res<()> {
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM mission_approvals WHERE mission_id=?)",
         [m],
@@ -1031,19 +1092,21 @@ fn mission_exists(db: &Connection, m: &str) -> Res<()> {
 pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
     mission_exists(db, m)?;
     let mut out = json!({
-        "review":null, "state":"waiting", "verdict":null,
+        "review":null, "run_id":null, "state":"waiting", "verdict":null,
         "partial_text":"", "error_code":null, "blocking_project_id":null
     });
     let mut q = db.prepare(
         "SELECT v.input_json,v.verdict_json,r.state,r.partial_text,r.error_code,w.error_code,
-                w.project_id,s.blocker,s.review_id,v.review_id,l.error_code,c.receipt_json
+                w.project_id,s.blocker,s.review_id,v.review_id,l.error_code,c.receipt_json,
+                coalesce(a.root_run_id,r.run_id)
          FROM build_authorizations b JOIN lifecycle_state s USING(build_id)
          LEFT JOIN verify_waiting w USING(build_id)
          LEFT JOIN lifecycle_reviews v ON v.build_id=b.build_id
          LEFT JOIN verify_runs r ON r.review_id=v.review_id AND r.kind='review'
-         LEFT JOIN verify_check_receipts c ON c.run_id=r.run_id
+         LEFT JOIN verify_chat_attempts a ON a.run_id=r.run_id
+         LEFT JOIN verify_check_receipts c ON c.run_id=coalesce(a.root_run_id,r.run_id)
          LEFT JOIN verify_runs l ON l.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id)
-         WHERE b.mission_id=? ORDER BY r.seq DESC LIMIT 1",
+         WHERE b.mission_id=? ORDER BY (v.review_id=s.review_id) DESC,r.seq DESC LIMIT 1",
     )?;
     let mut rows = q.query([m])?;
     if let Some(r) = rows.next()? {
@@ -1071,6 +1134,7 @@ pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
                 error = error.or(r.get(4)?);
             }
             out["review"] = json!(input);
+            out["run_id"] = json!(r.get::<_, String>(12)?);
             out["state"] = json!(if stale { "failed" } else { &state });
             out["partial_text"] = json!(if review::safe(&text) {
                 &text

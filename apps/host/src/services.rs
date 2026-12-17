@@ -106,6 +106,7 @@ impl Services {
         let build_missions = missions.clone();
         let ports = specify_ports(missions.clone(), agents.clone(), plan.harness.run.clone());
         let specify_runtime = runtime.clone();
+        let adjustment_runtime = runtime.clone();
         let (specify, builds) = tokio::task::spawn_blocking(move || {
             // The hint reads only the durable Build ledger. A weak reference
             // breaks ownership, and approved_revision never calls the hint.
@@ -124,6 +125,10 @@ impl Services {
                     )
                 },
             ))?;
+            specify.install_adjustments(Arc::new(move |db, mission, turn| {
+                let access = crate::work_slices::adjustment::capture(db, mission, turn)?;
+                Ok(access.map(|a| toolkits::adjustment_port(&adjustment_runtime, turn, a)))
+            }))?;
             let builds = Arc::new(builds::open(
                 &data,
                 build_ports(data.clone(), specify.clone(), build_missions),
@@ -369,6 +374,28 @@ fn specify_ports(
             Box::pin(async move { service.validate(selection, true).await })
         }),
         run,
+        graph: |db, mission, build| {
+            use crate::missions::work_slices::store::{Lookup, lookup};
+            let Lookup::Found(graph) = lookup(db, mission)? else {
+                return Err(rusqlite::Error::InvalidQuery);
+            };
+            if graph.build_id != build {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            // Include recent repairs first. Never export attempt paths or private settings.
+            let mut slices = Vec::new();
+            for item in graph.slices.iter().rev().filter(|s| !s.retired).take(64) {
+                let slice = item.slice();
+                slices.push(serde_json::json!({
+                    "id": slice.id, "project_id": slice.project_id, "title": slice.title,
+                    "depends_on": slice.depends_on, "preparation": item.state,
+                }));
+            }
+            Ok(serde_json::json!({
+                "graph_state": graph.graph_state, "recent_active_slices": slices,
+                "active_count": graph.slices.iter().filter(|s| !s.retired).count(),
+            }))
+        },
         build_preparation: Arc::new(move |id| {
             let service = hint.get().and_then(Weak::upgrade);
             Box::pin(async move { service.ok_or("store_unavailable")?.current(id).await })

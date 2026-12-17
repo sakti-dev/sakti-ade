@@ -29,6 +29,7 @@ const errors: Record<number, string[]> = {
     "request_id_conflict",
     "conversation_busy",
     "turn_conflict",
+    "leader_messaging_closed",
     "mission_not_in_specify",
     "revision_exhausted",
   ],

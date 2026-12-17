@@ -20,6 +20,7 @@ export interface MissionTurn {
 export interface MissionConversation {
   mission_id: string;
   conversation_id: string;
+  can_message_leader: boolean;
   default_selection: AgentSelection;
   turns: (MissionTurn)[];
 }

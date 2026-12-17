@@ -458,8 +458,12 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
             continue;
         }
         let (_, approved) = slices::approved_selection(c, &ledger.mission)?;
+        if !slices::enabled(c, build)? {
+            continue;
+        }
+        let held = crate::work_slices::adjustment::held(c, build)?;
         for item in snapshot.slices {
-            if item.retired {
+            if item.retired || held.contains(&item.slice().id) {
                 continue;
             }
             let slice = item.slice();
@@ -645,8 +649,10 @@ pub(super) fn current_selection(
     if graph.build_id != build {
         return Ok(None);
     }
+    let held = crate::work_slices::adjustment::held(c, build)?;
     let Some(item) = graph.slices.iter().find(|item| {
         !item.retired
+            && !held.contains(&item.slice().id)
             && item.state == "prepared"
             && item
                 .attempt

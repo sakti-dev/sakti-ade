@@ -1,4 +1,6 @@
 import { expect, open, test } from "nsh/test";
+import type { MissionTurn, SubmitMissionTurn } from "~/contracts/specify";
+import catalog from "~/fixtures/protocol/agent/catalog.json";
 import preview from "~/fixtures/protocol/build/preview.json";
 import ready from "~/fixtures/protocol/build/ready.json";
 import mission from "~/fixtures/protocol/mission/mission.json";
@@ -191,6 +193,169 @@ test("reopens in Verify and retains that phase through a stale Host response", a
   await app.waitFor("Could not refresh the Mission phase.");
   expect(app.shows("Mission · Verify")).toBe(true);
   expect(app.shows("Mission · Specify")).toBe(false);
+});
+
+test("Mission Leader messaging in Build and Verify", async () => {
+  let current: "build" | "verify" = "build";
+  const submitted: string[] = [];
+  const messages: MissionTurn[] = [];
+  let lag = false;
+  const input = "label:Message Leader";
+  const key = "sakti.leader." + mission.mission_id + "." + conversation.conversation_id;
+  const launch = (storage: Record<string, string>) =>
+    open("../App.tsx", {
+      ...desktop,
+      storage,
+      network: {
+        ...network,
+        [origin + "/v1/agents"]: { body: catalog },
+        [url]: () => ({ body: { ...mission, phase: current } }),
+        [url + "/lifecycle"]: () => phase(current, current === "build" ? 1 : 2),
+        [url + "/specification"]: { body: approvedSpec },
+        [url + "/build"]: { body: ready },
+        [url + "/work-slices"]: {
+          body: { build_id: ready.build_id, graph_state: "planning", slices: [] },
+        },
+        [url + "/conversation"]: () => ({
+          body: {
+            ...conversation,
+            turns: [conversation.turns[0], ...(lag ? messages.slice(0, 1) : messages)],
+          },
+        }),
+        ["POST " + url + "/turns"]: (request) => {
+          submitted.push(request.body!);
+          const body: SubmitMissionTurn = JSON.parse(request.body!);
+          const existing = messages.find((turn) => turn.request_id === body.request_id);
+          if (existing) {
+            lag = false;
+            return { status: 200, body: existing };
+          }
+          const build = current === "build";
+          const turn: MissionTurn = {
+            origin: "message",
+            turn_id: build
+              ? "00000020-1111-4111-8111-111111111111"
+              : "00000021-1111-4111-8111-111111111111",
+            request_id: body.request_id,
+            user_text: body.text,
+            selection: body.selection ?? conversation.default_selection,
+            assistant_text: build ? "Build partial" : "**Verify response**",
+            status: build ? "running" : "completed",
+            error_code: null,
+          };
+          messages.push(turn);
+          if (build) return { status: 202, body: turn };
+          lag = true;
+          return { error: "Lost Verify response" };
+        },
+      },
+    });
+
+  const app = await launch(saved);
+  await app.waitFor("Mission · Build");
+  await app.waitFor("Specify is ready.");
+  await app.waitFor("Orchestration");
+  expect(app.shows("Leader messaging is unavailable during this phase.")).toBe(false);
+  await app.type(input, "  Preserve API signatures  ");
+  await app.press("id:composer-send");
+  await app.waitFor("Build partial");
+  expect(app.enabled("id:composer-send")).toBe(false);
+  expect(JSON.parse(submitted[0]).selection).toBe(null);
+  expect(JSON.parse(submitted[0]).text).toBe("  Preserve API signatures  ");
+  messages[0] = { ...messages[0], status: "completed", assistant_text: "**Build response**" };
+  await app.wait(800);
+  await app.waitFor("Build response");
+  current = "verify";
+  await app.wait(5100);
+  await app.waitFor("Mission · Verify");
+  expect(app.shows("Leader messaging is unavailable during this phase.")).toBe(false);
+  await app.press("label:Model and runtime: Mistral Vibe");
+  await app.waitFor("label:Search models");
+  await app.press("role:option[Runtime default model]");
+  await app.keyboard.press("escape");
+  await app.type(input, "  Check the headers  ");
+  await app.press("id:composer-send");
+  await app.waitFor("Retry same request");
+  expect(app.value(input)).toBe("  Check the headers  ");
+  expect(JSON.parse(submitted[1]).selection).toEqual(mission.leader_selection);
+  const pending = { ...app.storage() };
+  expect(pending[key]).toBe(submitted[1]);
+  app.dispose();
+
+  const reopened = await launch({ ...pending });
+  await reopened.waitFor("Retry same request");
+  expect(reopened.value(input)).toBe("  Check the headers  ");
+  expect(submitted.length).toBe(2);
+  await reopened.press("Retry same request");
+  await reopened.waitFor("Verify response");
+  await reopened.waitFor("Build response");
+  await reopened.waitFor("Orchestration");
+  expect(submitted.length).toBe(3);
+  expect(submitted[2]).toBe(submitted[1]);
+  expect(messages.length).toBe(2);
+  await reopened.waitUntil(() => reopened.storage()[key] === "");
+  await reopened.press("Specification");
+  await reopened.waitFor("Approved · revision 1");
+  expect(reopened.shows("Edit specification")).toBe(false);
+  expect(reopened.requests().filter(({ method }) => method === "POST").length).toBe(1);
+  reopened.dispose();
+
+  // A crash between Host acceptance and clearing local storage also must not resend.
+  const recovered = await launch(pending);
+  await recovered.waitFor("Verify response");
+  expect(recovered.shows("Retry same request")).toBe(false);
+  expect(recovered.value(input)).toBe("");
+  expect(submitted.length).toBe(3);
+});
+
+test("Leader capability fails closed on older Hosts and follows reconnect and review", async () => {
+  let capability: boolean | undefined;
+  let online = true;
+  let closed = false;
+  const app = await open("../App.tsx", {
+    ...desktop,
+    storage: saved,
+    network: {
+      ...network,
+      [url + "/lifecycle"]: () => (closed ? phase("in_review", 2) : phase("verify", 1)),
+      [url + "/specification"]: { body: approvedSpec },
+      [url + "/build"]: { body: ready },
+      [url + "/conversation"]: () =>
+        online
+          ? {
+              body: {
+                ...conversation,
+                can_message_leader: capability,
+                turns: [conversation.turns[0]],
+              },
+            }
+          : { error: "Host unavailable" },
+      ["POST " + url + "/turns"]: () => {
+        closed = true;
+        capability = false;
+        return { status: 409, body: { code: "leader_messaging_closed" } };
+      },
+    },
+  });
+  await app.waitFor("The Host isn’t accepting new Leader messages.");
+  expect(app.enabled("id:specify-message")).toBe(false);
+  capability = true;
+  await app.wait(5100);
+  await app.waitUntil(() => app.enabled("id:specify-message"));
+  await app.type("label:Message Leader", "Keep this feedback");
+  online = false;
+  await app.wait(5100);
+  await app.waitFor("Could not refresh the Mission conversation. Retrying…");
+  expect(app.enabled("id:composer-send")).toBe(false);
+  online = true;
+  await app.wait(2100);
+  await app.waitUntil(() => app.enabled("id:composer-send"));
+  await app.press("id:composer-send");
+  await app.waitFor("Mission · In Review");
+  await app.waitFor("The Mission phase changed. The Host did not accept this request.");
+  await app.waitFor("Draft: Keep this feedback");
+  expect(app.shows("label:Message Leader")).toBe(false);
+  expect(app.requests().filter(({ method }) => method === "POST").length).toBe(1);
 });
 
 test("Work Slice clicks open one tab per attempt and Worker writes preserve their request identity", async () => {

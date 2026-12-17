@@ -61,8 +61,8 @@ def implement(text):
     assert git("branch", "--show-current") == f"sakti/w/{mid}/{aid}"
     assert git("status", "--porcelain") == ""
     assert task["slice"]["id"] == sid
-    if MODE == "shared":
-        assert sid in ("alpha", "beta", "gamma")
+    if MODE in ("shared", "adjust-build"):
+        assert sid in ("alpha", "beta", "gamma", "corrected")
         name = sid + ".txt"
         (CWD / name).write_text(sid + "\n")
         git("add", "--", name)
@@ -107,6 +107,43 @@ def lifecycle(p):
     call("complete_task", {"report":"should not run"}, True)
     call("tool_call", {"name":"request_build_approval","arguments":{"revision":1}}, True)
     return names, call
+
+
+def adjust(text, p):
+    names, call = lifecycle(p)
+    tool = "propose_leader_adjustment"
+    assert names == {tool}
+    assert "propose_leader_adjustment" in text
+    project, = json.JSONDecoder().raw_decode(text.split("\nProjects: ", 1)[1])[0]
+    project = project["project_id"]
+    src = "alpha" if MODE == "adjust-build" else "items"
+    dst = "corrected" if MODE == "adjust-build" else "total"
+    deps = ["beta"] if MODE == "adjust-build" else [src]
+    slice_ = {"id": dst, "project_id":project, "title":"Correction",
+              "objective":"Implement the requested correction within the pinned spec.",
+              "depends_on":deps}
+    args = {"affected_slice_ids":[src], "explanation":"Follow the human's correction.",
+            "outcome":{"kind":"supplemental", "slices":[slice_]}}
+    if MODE == "adjust-approval":
+        args["outcome"] = {"kind":"approval_required"}
+    else:
+        unsafe = dict(args, outcome={"kind":"supplemental",
+                      "slices":[dict(slice_, depends_on=[dst])]})
+        assert call(tool, unsafe)["error"] == "invalid_adjustment_graph"
+        foreign = dict(args, outcome={"kind":"supplemental",
+                       "slices":[dict(slice_, project_id="foreign")]})
+        assert call(tool, foreign)["error"] == "invalid_adjustment_graph"
+    assert call(tool, dict(args, build_id="other"))["error"] == "invalid_adjustment"
+    receipt = call(tool, args)
+    expected = {"adjust-build":"holding", "adjust-verify":"applied",
+                "adjust-approval":"approval_required"}[MODE]
+    assert receipt["state"] == expected, receipt
+    replay = call(tool, args)
+    assert replay["operation_id"] == receipt["operation_id"]
+    conflict = call(tool, dict(args, explanation="A different adjustment."))
+    assert conflict["error"] == "idempotency_conflict"
+    record("adjustment", receipt=receipt, replay=replay)
+    return "I received the Host adjustment receipt."
 
 
 def coordinate(p):
@@ -172,6 +209,10 @@ def worker_message():
 def readonly(text, p):
     assert "worktrees" not in CWD.parts and "workers" not in CWD.parts
     assert CWD.is_relative_to(ROOT / "data")
+    if text.startswith("You are the Mission Leader answering human feedback"):
+        if MODE.startswith("adjust-") and "saktiTools" in p.get("_meta", {}):
+            return adjust(text, p)
+        return "This conversation has no adjustment authority."
     if text.startswith("You are the frozen Build Leader."):
         return coordinate(p)
     if not text.startswith("You are the frozen Mission Leader. Plan supplemental work"):
@@ -198,6 +239,11 @@ def readonly(text, p):
         context = json.loads(text.split("\nApproved context: ", 1)[1])
         project, = context["projects"]
         record("graph")
+        if MODE == "adjust-build":
+            return json.dumps({"slices": [{
+                "id":lane, "project_id":project["project_id"], "title":lane,
+                "objective":f"Add {lane}.txt", "depends_on":deps,
+            } for lane, deps in [("alpha", []), ("gamma", ["alpha"]), ("beta", [])]]})
         if MODE == "shared":
             lanes = {"": ["alpha"], "second": ["beta", "gamma"]}
             # The first Mission uses the existing non-empty specification.
@@ -230,6 +276,13 @@ def readonly(text, p):
             record("shared-review", input=review)
             return json.dumps({"verdict": "passed", "summary": "The Mission changes are present."})
         n = review["round"]
+        if MODE == "adjust-build":
+            assert n == 2
+            assert {c["path"] for c in context["evidence"][0]["changes"]} == {
+                "beta.txt", "corrected.txt",
+            }
+            record("verify-2", input=review)
+            return json.dumps({"verdict":"passed","summary":"Only the corrected graph landed."})
         assert n in (1, 2)
         base = context["evidence"][0]
         if MODE == "check":
@@ -237,6 +290,8 @@ def readonly(text, p):
             assert context["check_receipt"]["exit_code"] == 0
             assert context["check_receipt"]["checked_commit"] == project["mission_commit"]
             attachments = [base]
+        elif MODE in ("adjust-verify", "adjust-approval"):
+            attachments = [base] if len(context["evidence"]) == 1 else context["evidence"]
         else:
             base, target = context["evidence"]
             assert target["comparison_base"] != base["comparison_base"]
@@ -252,6 +307,8 @@ def readonly(text, p):
             assert "+" + expected in change["patch"].splitlines()
         record(f"verify-{n}", input=review, specification=context["specification"],
                model=STATE["model"])
+        if n == 1 and MODE.startswith("adjust-"):
+            return json.dumps({"verdict":"passed","summary":"This old review cannot advance the adjusted Build."})
         if n == 1:
             return json.dumps({"verdict": "findings", "findings": [{
                 "project_id": project["project_id"], "summary": "Missing total",
@@ -314,7 +371,8 @@ def run():
             assert p["clientCapabilities"] == {}
             result = dict(protocolVersion=1,
                           agentInfo=dict(name="@mistralai/mistral-vibe", version="3.2.1"))
-            if MODE and CWD.name.startswith(("verify-","build-leader-")):
+            if ((MODE and CWD.name.startswith(("verify-","build-leader-"))) or
+                    (MODE.startswith("adjust-") and CWD.name == "specify-runtime")):
                 result["agentCapabilities"] = {"_meta":{"saktiTools":1}}
         elif method == "_auth/status":
             result = dict(authenticated=True, configError=None)

@@ -1,4 +1,5 @@
 //! A single structured Leader submission and durable Worker reservations. No Worker launch.
+pub(crate) mod adjustment;
 pub(crate) mod claims;
 mod graph;
 #[cfg(test)]
