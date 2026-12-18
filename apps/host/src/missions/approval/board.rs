@@ -1,8 +1,8 @@
 //! Read-only board projection. Commands continue to use the lifecycle routes.
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use sakti_protocol::{
     LeaderAttemptStatus, MissionCard, MissionCardProject, MissionCardStatus as Status,
-    MissionColumn as Column, MissionPhase as Phase,
+    MissionColumn as Column, MissionPhase as Phase, OnboardingMission, OnboardingWorkflow,
 };
 
 use super::{Res, store};
@@ -10,6 +10,7 @@ use super::{Res, store};
 pub(super) fn card(db: &Connection, id: &str) -> Res<MissionCard> {
     let mission = store::mission(db, id)?;
     let (column, status) = match mission.phase {
+        Phase::Onboarding => return Err(super::Code("store_unavailable")),
         Phase::Specify => (
             Column::Todo,
             if matches!(
@@ -128,4 +129,82 @@ fn merge_status(db: &Connection, id: &str) -> Res<Status> {
             _ => Status::ReadyToMerge,
         },
     )
+}
+
+pub(crate) fn installed(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='onboarding_missions')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn detail(db: &Connection, id: &str) -> rusqlite::Result<Option<OnboardingMission>> {
+    if !installed(db)? {
+        return Ok(None);
+    }
+    Ok(
+        projection(db, id)?.map(|(project, state)| OnboardingMission {
+            mission_id: id.into(),
+            workflow: OnboardingWorkflow::Onboarding,
+            phase: if state.as_deref() == Some("done") {
+                Phase::Done
+            } else {
+                Phase::Onboarding
+            },
+            title: "Project Onboarding".into(),
+            project,
+        }),
+    )
+}
+
+fn projection(
+    db: &Connection,
+    id: &str,
+) -> rusqlite::Result<Option<(MissionCardProject, Option<String>)>> {
+    db.query_row(
+        "SELECT p.project_id,p.name,json_extract(s.document,'$.state')
+         FROM onboarding_missions m JOIN projects p USING(project_id)
+         LEFT JOIN project_onboarding s USING(project_id) WHERE m.mission_id=?",
+        [id],
+        |row| {
+            Ok((
+                MissionCardProject {
+                    project_id: row.get(0)?,
+                    name: row.get(1)?,
+                },
+                row.get(2)?,
+            ))
+        },
+    )
+    .optional()
+}
+
+pub(crate) fn onboarding_card(db: &Connection, id: &str) -> rusqlite::Result<MissionCard> {
+    let (project, state) = projection(db, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let (phase, column, status, needs_attention) = match state.as_deref() {
+        Some("done") => (Phase::Done, Column::Done, Status::Done, false),
+        Some("ready") => (
+            Phase::Onboarding,
+            Column::InProgress,
+            Status::AwaitingOnboardingApproval,
+            true,
+        ),
+        Some("failed") => (Phase::Onboarding, Column::InProgress, Status::Blocked, true),
+        other => (
+            Phase::Onboarding,
+            Column::InProgress,
+            Status::Onboarding,
+            other != Some("running"),
+        ),
+    };
+    Ok(MissionCard {
+        mission_id: id.into(),
+        title: "Project Onboarding".into(),
+        projects: vec![project],
+        phase,
+        column,
+        status,
+        needs_attention,
+    })
 }

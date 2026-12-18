@@ -22,7 +22,6 @@ import { SettingsPage } from "./SettingsPage";
 import { MissionInbox } from "../domains/mission/inbox/MissionInbox";
 import { ProjectTabs } from "../domains/project/ProjectTabs";
 import { AddProjectView } from "~/domains/project/AddProjectView";
-import { ProjectOnboarding } from "~/domains/project/ProjectOnboarding";
 import { ProjectOnboardingCard } from "~/domains/project/ProjectOnboardingCard";
 import { ProjectsPopover } from "~/domains/project/ProjectsPopover";
 import { useAddProject } from "~/domains/project/hooks/useAddProject";
@@ -62,7 +61,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
   );
   const recent = useRecentProjects();
   const activeProject = signal<string | null>(null);
-  const onboarding = signal<Project | null>(null);
+  const boardRevision = signal(0);
   const dismissedOnboarding = signal<ReadonlySet<string>>(new Set());
   const selectedProject = () =>
     projects.projects().find((project) => project.project_id === activeProject()) ??
@@ -81,7 +80,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
   let addProjectButton: ViewRef | undefined;
   let firstProjectAction: ViewRef | undefined;
   function openProject(project: Project, replacing?: string) {
-    onboarding.set(null);
     activeProject.set(project.project_id);
     recent.opened(project, replacing);
     if (addingProject()) {
@@ -95,7 +93,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
     queueMicrotask(() => addProjectButton?.focus());
   }
   function openAddProject() {
-    onboarding.set(null);
     addingProject.set(true);
     queueMicrotask(() => firstProjectAction?.focus());
   }
@@ -114,7 +111,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
     if (
       preview ||
       addingProject() ||
-      onboarding() ||
       navigation.missionId() ||
       navigation.settingsOpen() ||
       !(inboxOpen() || scriptsOpen())
@@ -244,12 +240,11 @@ export function WorkspacePage(props: { previewMission?: string }) {
           <MissionInbox
             visible={inboxOpen() && sidebarOpen()}
             selected={navigation.missionId()}
+            revision={boardRevision}
             onCaptain={() => {
-              onboarding.set(null);
               navigation.openCaptain();
             }}
             onMission={(id) => {
-              onboarding.set(null);
               navigation.openMission(id);
             }}
             searchRef={(node) => {
@@ -285,16 +280,11 @@ export function WorkspacePage(props: { previewMission?: string }) {
             class="mb-[7px] mr-[7px] min-h-0 min-w-0 flex-1 overflow-hidden border border-workspace-outline bg-background"
             style={{ borderRadius: workspacePaneRadius }}
           >
-            <Each of={onboarding() ? [onboarding()!] : []} key={(project) => project.project_id}>
-              {(project) => (
-                <ProjectOnboarding project={project()} onClose={() => onboarding.set(null)} />
-              )}
-            </Each>
             <ResizablePanelGroup
               axis="vertical"
               handleAccessibilityLabel="Resize terminal panel"
               handleClass="bg-border group-hover:bg-primary group-active:bg-primary"
-              class={onboarding() ? "hidden" : "min-h-0 flex-1"}
+              class="min-h-0 flex-1"
             >
               <ResizablePanel minSize={150} class="min-h-0 min-w-0">
                 <View
@@ -313,7 +303,10 @@ export function WorkspacePage(props: { previewMission?: string }) {
                         {(project) => (
                           <ProjectOnboardingCard
                             project={project()}
-                            onOpen={() => onboarding.set(project())}
+                            onOpen={(id) => {
+                              navigation.openMission(id);
+                              boardRevision.update((revision) => revision + 1);
+                            }}
                             onDismiss={() =>
                               dismissedOnboarding.update(
                                 (ids) => new Set([...ids, project().project_id]),
@@ -325,7 +318,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
                     }
                     settingsOpen={navigation.settingsOpen()}
                     onOpenMission={(id) => {
-                      onboarding.set(null);
                       navigation.openMission(id);
                     }}
                   />
@@ -338,6 +330,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
                         files={files}
                         mountHeader={mountMissionHeader}
                         onMissing={navigation.missionMissing}
+                        onBoardChanged={() => boardRevision.update((revision) => revision + 1)}
                       />
                     )}
                   </If>

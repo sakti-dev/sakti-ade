@@ -14,17 +14,19 @@ import { WorkerChatPanel } from "~/domains/workers/chat/WorkerChatPanel";
 import { missionTab, useWorkerTabs } from "~/domains/workers/chat/useWorkerTabs";
 import { phaseLabel, useMissionLifecycle } from "./useMissionLifecycle";
 import { useMissionBrief } from "./useMissionBrief";
+import { OnboardingConversation } from "./onboarding/OnboardingConversation";
 
 type Props = {
   missionId: string;
   files?: ReturnType<typeof useRepositoryFiles>;
   mountHeader?: (render: () => JSX.Element) => () => void;
   onMissing?(id: string): void;
+  onBoardChanged?(): void;
 };
 const specificationTab = "specification";
 
-function MissionContent(props: Props) {
-  const { value, notice, busy, uncertain, retry } = useMissionBrief(props);
+function MissionContent(props: Props & { brief: ReturnType<typeof useMissionBrief> }) {
+  const { value, notice, busy, uncertain, retry } = props.brief;
   const lifecycle = useMissionLifecycle(props.missionId, () => props.onMissing?.(props.missionId));
   const buildId = () => lifecycle.state()?.build.build_id;
   const work = useWorkSlices(props.missionId, buildId);
@@ -351,14 +353,59 @@ export function MissionScreen(props: Props): JSX.Element {
     <Each of={[props.missionId]} key={(id) => id}>
       {(id) => {
         const contextOpen = signal(false);
+        const brief = useMissionBrief({ missionId: id(), onMissing: props.onMissing });
+        const onboardingHeader = () => (
+          <View testID="mission-header" class="min-h-10 min-w-0 flex-row items-center gap-2 pr-2">
+            <Text
+              testID="mission-header-title"
+              class="min-w-0 shrink truncate text-sm font-semibold text-foreground"
+            >
+              {brief.onboarding()?.title}
+            </Text>
+            <Text class="shrink-0 rounded-md bg-card px-2 py-1 text-xs text-muted-foreground">
+              {brief.onboarding()?.phase === "done" ? "Mission · Done" : "Mission · Onboarding"}
+            </Text>
+          </View>
+        );
         return (
           <ChatContextMode.Provider value={contextOpen}>
-            <MissionContent
-              missionId={id()}
-              files={props.files}
-              mountHeader={props.mountHeader}
-              onMissing={props.onMissing}
-            />
+            <If when={!!brief.onboarding()}>
+              {() => {
+                let mounted = true;
+                let removeHeader: (() => void) | undefined;
+                queueMicrotask(() => {
+                  if (mounted) removeHeader = props.mountHeader?.(onboardingHeader);
+                });
+                cleanup(() => {
+                  mounted = false;
+                  removeHeader?.();
+                });
+                return (
+                  <>
+                    <If when={!props.mountHeader}>{onboardingHeader()}</If>
+                    <OnboardingConversation
+                      missionId={id()}
+                      onChanged={() => {
+                        void brief.refresh();
+                        props.onBoardChanged?.();
+                      }}
+                    />
+                  </>
+                );
+              }}
+            </If>
+            <If when={brief.value()}>
+              <MissionContent
+                brief={brief}
+                missionId={id()}
+                files={props.files}
+                mountHeader={props.mountHeader}
+                onMissing={props.onMissing}
+              />
+            </If>
+            <If when={!brief.value() && !brief.onboarding()}>
+              <Text class="p-4 text-sm text-muted-foreground">{brief.notice()}</Text>
+            </If>
           </ChatContextMode.Provider>
         );
       }}

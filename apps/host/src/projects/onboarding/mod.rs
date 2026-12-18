@@ -144,6 +144,7 @@ struct Reply {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Prepare,
     Start {
         token: String,
         commit_existing: bool,
@@ -157,6 +158,7 @@ enum Action {
 }
 
 enum Next {
+    Prepared,
     Complete,
     Discuss,
     Run(Box<RunRequest>, bool, bool),
@@ -177,12 +179,57 @@ pub(crate) fn router(
             "/v1/projects/{project}/onboarding",
             get(status).post(mutate),
         )
+        .route(
+            "/v1/missions/{id}/onboarding",
+            get(mission_status).post(mission_mutate),
+        )
         .with_state(Service {
             root: Arc::new(root),
             agents,
             run,
             stop,
         })
+}
+
+fn mission_id(conn: &Connection, project: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT mission_id FROM onboarding_missions WHERE project_id=?",
+        [project],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+async fn mission_project(service: &Service, id: String) -> Result<String> {
+    let root = service.root.clone();
+    blocking(move || {
+        let conn = db::open(root.join("host.sqlite3"), db::Policy::Observation)?;
+        conn.query_row(
+            "SELECT project_id FROM onboarding_missions WHERE mission_id=?",
+            [&id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Unknown)
+    })
+    .await
+}
+
+async fn mission_status(
+    State(service): State<Service>,
+    RoutePath(id): RoutePath<String>,
+) -> Result<Json<Value>> {
+    let project = mission_project(&service, id).await?;
+    status(State(service), RoutePath(project)).await
+}
+
+async fn mission_mutate(
+    State(service): State<Service>,
+    RoutePath(id): RoutePath<String>,
+    Json(action): Json<Action>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let project = mission_project(&service, id).await?;
+    mutate(State(service), RoutePath(project), Json(action)).await
 }
 
 fn checkout(conn: &Connection, project: &str) -> Result<GitCheckout> {
@@ -231,6 +278,7 @@ async fn status(
     blocking(move || {
         let conn = db::open(service.root.join("host.sqlite3"), db::Policy::Observation)?;
         let session = load(&conn, &project)?;
+        let mission_id = mission_id(&conn, &project)?;
         if let Some(session) = session {
             let mut visible = serde_json::to_value(&session)?;
             if let Some(fields) = visible.as_object_mut() {
@@ -238,13 +286,13 @@ async fn status(
                 fields.remove("workflow");
             }
             visible["workflow_summary"] = json!(session.workflow.as_ref().map(|w| w.notes()));
-            return Ok(Json(json!({"session":visible})));
+            return Ok(Json(json!({"mission_id":mission_id,"session":visible})));
         }
         let repo = checkout(&conn, &project)?;
         let (agents, config, _) = git::evidence(&repo.root)?;
         let changes = git::changes(&repo)?;
         Ok(Json(
-            json!({"session":null,"changes":changes,"has_agents":agents,"has_config":config}),
+            json!({"mission_id":mission_id,"session":null,"changes":changes,"has_agents":agents,"has_config":config}),
         ))
     })
     .await
@@ -261,7 +309,7 @@ async fn mutate(
     RoutePath(project): RoutePath<String>,
     Json(action): Json<Action>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let selection = if matches!(action, Action::Complete { .. }) {
+    let selection = if matches!(action, Action::Prepare | Action::Complete { .. }) {
         None
     } else {
         let preferences = service
@@ -290,11 +338,23 @@ async fn mutate(
         let saved = load(&tx, &key)?;
         let current_branch = git::branch(&repo)?;
         let (agents, config, evidence) = git::evidence(&repo.root)?;
+        if matches!(action, Action::Prepare | Action::Start { .. }) {
+            tx.execute(
+                "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)
+                 ON CONFLICT(project_id) DO NOTHING",
+                (Uuid::new_v4().to_string(), &key),
+            )?;
+        }
+        let id = mission_id(&tx,&key)?.ok_or(Error::Unknown)?;
         let (mut session, prompt) = match action {
+            Action::Prepare => {
+                tx.commit()?;
+                return Ok((id,Next::Prepared));
+            }
             Action::Complete { attempt } => {
                 let mut session = saved.ok_or(Error::Conflict)?;
                 if session.attempt == attempt && session.state == Phase::Done {
-                    return Ok(Next::Complete);
+                    return Ok((id,Next::Complete));
                 }
                 if session.attempt != attempt || session.state != Phase::Ready {
                     return Err(Error::Conflict);
@@ -304,7 +364,7 @@ async fn mutate(
                 session.state = Phase::Done;
                 save(&tx, &key, &session)?;
                 tx.commit()?;
-                return Ok(Next::Complete);
+                return Ok((id,Next::Complete));
             }
             Action::Start { token, commit_existing } => {
                 if saved.is_some() {
@@ -339,7 +399,7 @@ async fn mutate(
                     });
                     save(&tx, &key, &session)?;
                     tx.commit()?;
-                    return Ok(Next::Discuss);
+                    return Ok((id,Next::Discuss));
                 }
                 (session, INITIAL.to_owned())
             }
@@ -356,7 +416,7 @@ async fn mutate(
                         session.notice = Some("Answer Q1 through Q4 with yes, none, or listed skill names. You can also reply skip.".into());
                         save(&tx, &key, &session)?;
                         tx.commit()?;
-                        return Ok(Next::Discuss);
+                        return Ok((id,Next::Discuss));
                     };
                     session.workflow = Some(workflow);
                     session.workflow_round = None;
@@ -410,15 +470,29 @@ async fn mutate(
             history,
             prompt,
         };
-        Ok(Next::Run(Box::new(request), agents, config))
+        Ok((id,Next::Run(Box::new(request), agents, config)))
     }).await?;
+    let (mission_id, request) = request;
     match request {
-        Next::Complete => Ok((StatusCode::OK, Json(json!({"status":"complete"})))),
-        Next::Discuss => Ok((StatusCode::ACCEPTED, Json(json!({"status":"discussing"})))),
+        Next::Prepared => Ok((
+            StatusCode::OK,
+            Json(json!({"status":"prepared","mission_id":mission_id})),
+        )),
+        Next::Complete => Ok((
+            StatusCode::OK,
+            Json(json!({"status":"complete","mission_id":mission_id})),
+        )),
+        Next::Discuss => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"status":"discussing","mission_id":mission_id})),
+        )),
         Next::Run(request, agents, config) => {
             let attempt = request.attempt_id.clone();
             tokio::spawn(run(service, project, *request, agents, config, attempt));
-            Ok((StatusCode::ACCEPTED, Json(json!({"status":"running"}))))
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({"status":"running","mission_id":mission_id})),
+            ))
         }
     }
 }

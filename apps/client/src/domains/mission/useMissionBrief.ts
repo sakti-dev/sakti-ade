@@ -1,5 +1,11 @@
 import { cleanup, signal } from "nsh";
-import { getMission, retryLeader, sameMission, ServiceError } from "./api";
+import {
+  getMissionDetail,
+  retryLeader,
+  sameMission,
+  ServiceError,
+  type OnboardingMission,
+} from "./api";
 import type { Mission } from "./wire";
 
 function retryable(m: Mission) {
@@ -12,6 +18,7 @@ function pollDelay(m: Mission) {
 export function useMissionBrief(props: { missionId: string; onMissing?(id: string): void }) {
   const id = props.missionId,
     value = signal<Mission | null>(null),
+    onboarding = signal<OnboardingMission | null>(null),
     notice = signal("Loading Mission…"),
     busy = signal(false);
   const uncertain = signal<{ m: Mission; request: string } | null>(null),
@@ -35,8 +42,14 @@ export function useMissionBrief(props: { missionId: string; onMissing?(id: strin
     stopTimer();
     busy.set(true);
     try {
-      const next = await getMission(id, scope.signal);
+      const next = await getMissionDetail(id, scope.signal);
       if (scope.signal.aborted) return;
+      if ("workflow" in next) {
+        onboarding.set(next);
+        delay = 5000;
+        notice.set("");
+        return;
+      }
       const old = value();
       if (old && !sameMission(old, next)) throw new Error();
       value.set(next);
@@ -99,5 +112,5 @@ export function useMissionBrief(props: { missionId: string; onMissing?(id: strin
     }
   }
   void load();
-  return { value, notice, busy, uncertain, retry };
+  return { value, onboarding, notice, busy, uncertain, retry, refresh: load };
 }

@@ -9,7 +9,7 @@ use axum::{
 };
 use rusqlite::{Connection, params};
 use sakti_protocol::{
-    ApproveMissionProposal, CreateMissionProposal, MissionBoard, MissionProposals,
+    ApproveMissionProposal, CreateMissionProposal, MissionBoard, MissionDetail, MissionProposals,
     Missions as MissionList, RetryMissionLeader, ReviseMissionProposal,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -166,8 +166,15 @@ async fn mission(State(s): State<Missions>, path: Key) -> Res<Response> {
     let id = key(path)?;
     Ok(json(
         StatusCode::OK,
-        s.read(move |c| store::mission(c, &id)).await?,
+        s.read(move |c| mission_detail(c, &id)).await?,
     ))
+}
+
+fn mission_detail(c: &Connection, id: &str) -> Res<MissionDetail> {
+    if let Some(mission) = board::detail(c, id)? {
+        return Ok(MissionDetail::Onboarding(mission));
+    }
+    Ok(MissionDetail::Delivery(Box::new(store::mission(c, id)?)))
 }
 
 async fn retry(State(s): State<Missions>, path: Key, request: Request) -> Res<Response> {
@@ -199,8 +206,71 @@ enum MissionView {
     Board,
 }
 type Paging = Result<Query<Page>, axum::extract::rejection::QueryRejection>;
+type MissionKeys = (Vec<(String, bool)>, Option<String>);
 
 impl Page {
+    fn mission_keys(&self, c: &Connection) -> Res<MissionKeys> {
+        if !board::installed(c)? {
+            let (keys, cursor) = self.keys(c, false)?;
+            return Ok((keys.into_iter().map(|id| (id, false)).collect(), cursor));
+        }
+        let limit = self.limit.unwrap_or(50);
+        if !(1..=100).contains(&limit) || self.origin_request_id.is_some() {
+            return Err(INVALID);
+        }
+        // Separate cursor partitions preserve existing delivery cursors.
+        let (kind, after) = match self.after.as_deref() {
+            None => (0, 0),
+            Some(cursor) => {
+                let (prefix, tail) = cursor.split_once(':').ok_or(INVALID)?;
+                let (kind, table) = match prefix {
+                    "m" => (0, "mission_approvals"),
+                    "o" => (1, "onboarding_missions"),
+                    _ => return Err(INVALID),
+                };
+                let seq = tail.parse::<i64>().map_err(|_| INVALID)?;
+                if seq <= 0 || seq.to_string() != tail {
+                    return Err(INVALID);
+                }
+                if !c.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE sequence=?)"),
+                    [seq],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    return Err(INVALID);
+                }
+                (kind, seq)
+            }
+        };
+        let mut stmt = c.prepare(
+            "SELECT kind,sequence,mission_id FROM (
+               SELECT 0 AS kind,sequence,mission_id FROM mission_approvals
+               UNION ALL SELECT 1,sequence,mission_id FROM onboarding_missions
+             ) WHERE (kind,sequence)>(?1,?2) ORDER BY kind,sequence LIMIT ?3",
+        )?;
+        let mut rows = stmt
+            .query_map(params![kind, after, limit + 1], |row| {
+                Ok((
+                    row.get::<_, bool>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let cursor = if rows.len() > limit as usize {
+            rows.pop();
+            rows.last().map(|(onboarding, seq, _)| {
+                format!("{}:{seq}", if *onboarding { "o" } else { "m" })
+            })
+        } else {
+            None
+        };
+        Ok((
+            rows.into_iter().map(|(kind, _, id)| (id, kind)).collect(),
+            cursor,
+        ))
+    }
+
     fn keys(&self, c: &Connection, proposals: bool) -> Res<(Vec<String>, Option<String>)> {
         let limit = self.limit.unwrap_or(50);
         if !(1..=100).contains(&limit) {
@@ -297,11 +367,17 @@ async fn missions(State(s): State<Missions>, q: Paging) -> Res<Response> {
     if let Some(MissionView::Board) = page.view {
         let result = s
             .read(move |c| {
-                let (keys, next_cursor) = page.keys(c, false)?;
+                let (keys, next_cursor) = page.mission_keys(c)?;
                 Ok(MissionBoard {
                     cards: keys
                         .iter()
-                        .map(|id| board::card(c, id))
+                        .map(|(id, setup)| {
+                            if *setup {
+                                board::onboarding_card(c, id).map_err(Into::into)
+                            } else {
+                                board::card(c, id)
+                            }
+                        })
                         .collect::<Res<_>>()?,
                     next_cursor,
                 })
@@ -311,12 +387,13 @@ async fn missions(State(s): State<Missions>, q: Paging) -> Res<Response> {
     }
     let result = s
         .read(move |c| {
-            let (keys, next_cursor) = page.keys(c, false)?;
+            let (keys, next_cursor) = page.mission_keys(c)?;
+            let missions = keys
+                .into_iter()
+                .map(|(id, _)| mission_detail(c, &id))
+                .collect::<Res<Vec<_>>>()?;
             Ok(MissionList {
-                missions: keys
-                    .into_iter()
-                    .map(|id| store::mission(c, &id))
-                    .collect::<Res<_>>()?,
+                missions,
                 next_cursor,
             })
         })

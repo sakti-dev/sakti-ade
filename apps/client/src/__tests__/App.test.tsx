@@ -19,6 +19,9 @@ const onboardingDescription =
 test("Project onboarding asks what to do with existing changes and completes the reviewed draft", async () => {
   const project = { project_id: id, name: "API", root_path: "/repo/api" };
   const url = `${projectsUrl}/${project.project_id}/onboarding`;
+  const missionId = "bc7afa0f-ba0a-47d0-99ce-ad902caec0de";
+  const missionUrl = "http://127.0.0.1:47735/v1/missions/" + missionId;
+  let prepared = false;
   const preflight = {
     session: null,
     changes: { token: "snapshot", entries: ["M  existing.txt"], can_commit: true },
@@ -34,11 +37,46 @@ test("Project onboarding asks what to do with existing changes and completes the
   };
   const submitted: unknown[] = [];
   const app = await open("../App.tsx", {
+    width: 1120,
+    height: 900,
     network: {
       [healthUrl]: healthy,
       [planUrl]: empty,
       [projectsUrl]: { body: { projects: [project] } },
       [url]: () => ({
+        body: {
+          ...preflight,
+          mission_id: prepared ? missionId : null,
+          session: submitted.length === 3 ? { ...review, state: "done" } : null,
+        },
+      }),
+      [boardUrl]: () => ({
+        body: {
+          cards: prepared
+            ? [
+                {
+                  mission_id: missionId,
+                  title: "Project Onboarding",
+                  projects: [project],
+                  phase: submitted.length === 3 ? "done" : "onboarding",
+                  column: submitted.length === 3 ? "done" : "in_progress",
+                  needs_attention: false,
+                },
+              ]
+            : [],
+          next_cursor: null,
+        },
+      }),
+      [missionUrl]: () => ({
+        body: {
+          mission_id: missionId,
+          workflow: "onboarding",
+          title: "Project Onboarding",
+          project,
+          phase: submitted.length === 3 ? "done" : "onboarding",
+        },
+      }),
+      [missionUrl + "/onboarding"]: () => ({
         body:
           submitted.length === 0
             ? preflight
@@ -55,9 +93,14 @@ test("Project onboarding asks what to do with existing changes and completes the
                 },
               },
       }),
-      [`POST ${url}`]: (request) => {
+      ["POST " + url]: (request) => {
+        expect(JSON.parse(request.body!)).toEqual({ action: "prepare" });
+        prepared = true;
+        return { status: 200, body: { mission_id: missionId } };
+      },
+      ["POST " + missionUrl + "/onboarding"]: (request) => {
         submitted.push(JSON.parse(request.body!));
-        return { status: submitted.length < 3 ? 202 : 200, body: {} };
+        return { status: submitted.length < 3 ? 202 : 200, body: { mission_id: missionId } };
       },
     },
   });
@@ -67,11 +110,13 @@ test("Project onboarding asks what to do with existing changes and completes the
   expect(app.shows("Set up Project")).toBe(false);
   expect(submitted).toEqual([]);
   await app.press(runOnboarding);
+  await app.waitFor("Mission · Onboarding");
+  await app.waitFor("label:Project Onboarding");
   await app.waitFor("Commit existing changes first");
   expect(app.shows("M  existing.txt")).toBe(true);
-  await app.press("Cancel");
+  await app.press("label:Captain");
   expect(submitted).toEqual([]);
-  await app.press(runOnboarding);
+  await app.press("label:Project Onboarding");
   await app.waitFor("Keep changes as-is");
   await app.press("Keep changes as-is");
   await app.waitFor("Message Onboarding agent");
@@ -81,8 +126,9 @@ test("Project onboarding asks what to do with existing changes and completes the
   await app.waitFor("AGENTS.md");
   await app.waitFor("Required workflow skills");
   await app.press("Complete");
-  await app.waitFor("✓ Project setup complete");
-  await app.press("Back");
+  await app.waitFor("Project setup complete");
+  await app.waitFor("Mission · Done");
+  await app.press("label:Captain");
   await app.waitFor("label:Message Captain");
   expect(app.shows(runOnboarding)).toBe(false);
   expect(submitted).toEqual([

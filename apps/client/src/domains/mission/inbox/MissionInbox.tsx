@@ -16,8 +16,9 @@ export function MissionInbox(props: {
   searchRef: (node: ViewRef) => void;
   sampleMissions?: readonly InboxMission[];
   visible?: boolean;
+  revision?: () => number;
 }) {
-  const inbox = useMissionInbox(props.sampleMissions);
+  const inbox = useMissionInbox(props.sampleMissions, props.revision);
   const preview = signal<string | null>(null);
   const closePreview = () => {
     if (preview() !== null) preview.set(null);

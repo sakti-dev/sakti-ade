@@ -23,6 +23,8 @@ pub enum ProposalStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissionPhase {
+    /// Set up a Project before regular delivery Missions.
+    Onboarding,
     /// Leader and user clarify the technical specification.
     Specify,
     /// Explicit Build approval has authorized worktree preparation.
@@ -187,11 +189,34 @@ pub struct Mission {
     pub leader_attempt: LeaderAttempt,
 }
 
+/// Project setup Mission, independent of proposal approval and delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingMission {
+    pub mission_id: String,
+    pub workflow: OnboardingWorkflow,
+    pub phase: MissionPhase,
+    pub title: String,
+    pub project: MissionCardProject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingWorkflow {
+    Onboarding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MissionDetail {
+    Delivery(Box<Mission>),
+    Onboarding(OnboardingMission),
+}
+
 /// Wire representation of Missions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Missions {
-    /// Results in creation order.
-    pub missions: Vec<Mission>,
+    /// Delivery and Onboarding Missions, ordered within each workflow.
+    pub missions: Vec<MissionDetail>,
     /// Opaque pagination cursor or null.
     pub next_cursor: Option<String>,
 }
@@ -232,6 +257,8 @@ pub enum MissionColumn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissionCardStatus {
+    Onboarding,
+    AwaitingOnboardingApproval,
     Specifying,
     AwaitingSpecApproval,
     ReadyToBuild,

@@ -39,13 +39,15 @@ Outside a Mission, the active Project tab determines the checkout for `GET /v1/p
 
 ### Project Onboarding
 
-Clients use `GET /v1/projects/{project_id}/onboarding` to load the durable setup conversation or, before the first turn, a preflight with the checkout's changed paths and a snapshot token. All setup actions use `POST` on the same endpoint.
+`GET /v1/projects/{project_id}/onboarding` looks up the Project's setup Mission and returns its conversation or a preflight with the checkout's changed paths and a snapshot token. The Captain card sends `{"action":"prepare"}` to that endpoint to create or reopen the same Mission. The response includes its `mission_id`. `GET /v1/missions/{id}` exposes `workflow: "onboarding"`, and clients use `GET` and `POST /v1/missions/{id}/onboarding` to read and act on its setup conversation.
 
 | Action | Result |
 | --- | --- |
 | `{"action":"start","token":"…","commit_existing":false}` | `202` after accepting a setup turn. Set `commit_existing` to `true` only after the user approves a separate commit for the changes in the snapshot. |
 | `{"action":"message","text":"…"}` | `202` after accepting a follow-up in the same conversation |
 | `{"action":"complete","attempt":"…"}` | `200` after committing missing reviewed setup files. A repeated completion for the same review is idempotent. |
+
+The Mission appears in the Inbox as Onboarding and moves directly to Done on completion. The same Mission ID retains its transcript across Client and Host restarts.
 
 A stale preflight, branch change, or conflict in a reviewed file returns `409` with a user-facing `message`. The agent uses the configured default selection, with the Plan preference as a fallback. It receives bounded project evidence in an isolated working directory. **Complete** can add root `AGENTS.md` and `.agents/sakti.json`. Existing setup files are kept. Scripts can read the config from a Mission worktree and fall back to the legacy `.agents/scripts.json` or package scripts.
 
@@ -167,7 +169,7 @@ A failed check blocks a pass. Use Verify Retry to authorize another attempt. Aft
 
 ## Mission board
 
-`GET /v1/missions?view=board` returns `cards` in Mission creation order and a nullable `next_cursor`. It uses the existing Mission list pagination with `limit` (1–100, default 50) and `after`. The regular Mission list response is available without the `view` parameter.
+`GET /v1/missions?view=board` returns `cards` and a nullable `next_cursor`. Results list delivery Missions first and setup Missions second, each in creation order. Pagination uses `limit` (1–100, default 50) and `after`. The regular Mission list response is available without the `view` parameter.
 
 Each card contains `mission_id`, `title`, `projects` (Project IDs and names), `phase`, `column`, `status`, and `needs_attention`. Specify maps to `todo`, Build and Verify map to `in_progress`, and In Review and Done map to `in_review` and `done`. A Mission spanning multiple Projects still has one card. Status comes from the current lifecycle and approval records, so a merge conflict remains in `in_review` with status `merge_conflict`. The board is read-only and uses the existing Mission routes for actions.
 

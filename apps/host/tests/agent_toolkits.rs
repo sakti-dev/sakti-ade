@@ -129,6 +129,22 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     );
     let start =
         json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":false});
+    let created = host.post(&route, &json!({"action":"prepare"}), 200).await;
+    let mission_id = created["mission_id"].as_str().unwrap();
+    assert_ne!(mission_id, project["project_id"].as_str().unwrap());
+    assert_eq!(
+        host.post(&route, &json!({"action":"prepare"}), 200).await,
+        created
+    );
+    let mission = format!("/v1/missions/{mission_id}");
+    let detail = host.get(&mission).await;
+    assert_eq!(detail["phase"], "onboarding");
+    assert_eq!(detail["workflow"], "onboarding");
+    assert_eq!(detail["project"]["project_id"], project["project_id"]);
+    let board = host.get("/v1/missions?view=board").await;
+    assert_eq!(board["cards"][0]["mission_id"], mission_id);
+    assert_eq!(board["cards"][0]["column"], "in_progress");
+    let route = format!("{mission}/onboarding");
     fs::write(checkout.join("notes.txt"), "changed after preflight").unwrap();
     host.post(&route, &start, 409).await;
     let preflight = host.get(&route).await;
@@ -203,6 +219,7 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     );
     let host = Host::start(&case).await;
     assert_eq!(host.get(&route).await, ready);
+    assert_eq!(host.get(&mission).await, detail);
     let complete = json!({"action":"complete","attempt":ready["session"]["attempt"]});
     host.post(&route, &complete, 200).await;
     assert_eq!(
@@ -228,6 +245,10 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     host.post(&route, &complete, 200).await;
     assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), head);
     assert_eq!(host.get(&route).await["session"]["state"], "done");
+    assert_eq!(host.get(&mission).await["phase"], "done");
+    let board = host.get("/v1/missions?view=board").await;
+    assert_eq!(board["cards"][0]["mission_id"], mission_id);
+    assert_eq!(board["cards"][0]["column"], "done");
 
     let desktop = case.0.join("Desktop");
     let project = host

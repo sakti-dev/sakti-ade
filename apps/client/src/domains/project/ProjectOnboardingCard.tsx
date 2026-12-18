@@ -1,3 +1,4 @@
+import { Text } from "nsh";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { useProjectOnboarding } from "./hooks/useProjectOnboarding";
@@ -5,10 +6,22 @@ import type { Project } from "./projects-api";
 
 export function ProjectOnboardingCard(props: {
   project: Project;
-  onOpen: () => void;
+  onOpen: (missionId: string) => void;
   onDismiss: () => void;
 }) {
-  const { preflight, session } = useProjectOnboarding(props.project.project_id);
+  const { current, preflight, session, busy, issue, submit, start } = useProjectOnboarding({
+    projectId: props.project.project_id,
+  });
+  async function open() {
+    if (busy()) return;
+    const existing = current()?.mission_id;
+    if (existing) return props.onOpen(existing);
+    const clean = preflight()?.changes?.entries.length === 0;
+    const id = await submit({ action: "prepare" });
+    if (!id) return;
+    if (clean) await start(false);
+    props.onOpen(id);
+  }
   const needsSetup = () => {
     const status = preflight();
     return status && (!status.has_agents || !status.has_config);
@@ -32,13 +45,20 @@ export function ProjectOnboardingCard(props: {
               onPress={props.onDismiss}
             />
             <ActionButton
-              label={inProgress() ? "Open onboarding" : "Run onboarding"}
+              label={current()?.mission_id ? "Open onboarding" : "Run onboarding"}
               size="compact"
-              onPress={props.onOpen}
+              disabled={busy()}
+              onPress={() => void open()}
             />
           </>
         }
-      />
+      >
+        <If when={issue()}>
+          <Text class="text-xs text-destructive" accessibilityLiveRegion="polite">
+            {issue()}
+          </Text>
+        </If>
+      </TransitionCard>
     </If>
   );
 }

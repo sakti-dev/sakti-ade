@@ -1,5 +1,6 @@
 import { cleanup, signal } from "nsh";
 import { hostOrigin } from "~/shared/host/host-connection";
+import { isProjectId } from "../projects-api";
 
 type Session = {
   attempt: string;
@@ -10,27 +11,33 @@ type Session = {
   workflow_summary?: string | null;
 };
 
-type Status =
+type Status = { mission_id?: string | null } & (
   | { session: Session }
   | {
       session: null;
       changes: { token: string; entries: string[]; can_commit: boolean };
       has_agents: boolean;
       has_config: boolean;
-    };
+    }
+);
 
 type Action =
+  | { action: "prepare" }
   | { action: "start"; token: string; commit_existing: boolean }
   | { action: "message"; text: string }
   | { action: "complete"; attempt: string };
 
-export function useProjectOnboarding(projectId: string) {
+export function useProjectOnboarding(target: { projectId: string } | { missionId: string }) {
   const current = signal<Status | null>(null);
   const busy = signal(false);
   const issue = signal("");
   const text = signal("");
   const life = new AbortController();
-  const url = hostOrigin + "/v1/projects/" + encodeURIComponent(projectId) + "/onboarding";
+  const path =
+    "projectId" in target
+      ? "/v1/projects/" + encodeURIComponent(target.projectId)
+      : "/v1/missions/" + encodeURIComponent(target.missionId);
+  const url = hostOrigin + path + "/onboarding";
   let timer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => {
     life.abort();
@@ -45,7 +52,10 @@ export function useProjectOnboarding(projectId: string) {
   async function refresh() {
     clearTimeout(timer);
     try {
-      const response = await fetch(url, { signal: life.signal, cache: "no-store" });
+      const response = await fetch(url, {
+        signal: AbortSignal.any([life.signal, AbortSignal.timeout(5000)]),
+        cache: "no-store",
+      });
       if (!response.ok) throw new Error((await response.json()).message);
       const status: Status = await response.json();
       if (life.signal.aborted) return;
@@ -69,10 +79,12 @@ export function useProjectOnboarding(projectId: string) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(action),
-        signal: life.signal,
+        signal: AbortSignal.any([life.signal, AbortSignal.timeout(30000)]),
       });
       if (!response.ok) throw new Error((await response.json()).message);
+      const result = await response.json();
       if (action.action === "message") text.set("");
+      return isProjectId(result.mission_id) ? result.mission_id : null;
     } catch (error) {
       if (!life.signal.aborted)
         issue.set(error instanceof Error ? error.message : "Could not update setup.");
@@ -87,7 +99,7 @@ export function useProjectOnboarding(projectId: string) {
   function start(commitExisting: boolean) {
     const status = preflight();
     if (status)
-      void submit({
+      return submit({
         action: "start",
         token: status.changes.token,
         commit_existing: commitExisting,

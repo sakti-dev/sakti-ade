@@ -49,7 +49,7 @@ The Electron design and full desktop prototype are available through the archive
 | Connection drops or recovers | Replace the indicator and label in the fixed status bar without moving the transcript | Same |
 | Empty history becomes a transcript | The first accepted row replaces empty guidance; no decorative motion on recycled rows | Same |
 | Project needs onboarding | Show a setup card above Captain’s composer. Keep the composer anchored when the card appears or is dismissed. | Same |
-| Open or leave Project onboarding | Swap the workspace pane in place and preserve the Captain draft. | Same |
+| Open or leave Project onboarding | Select the Onboarding Mission in Inbox and show its chat. Keep the Captain draft when switching back. | Same |
 
 ### Workspace and Settings motion
 

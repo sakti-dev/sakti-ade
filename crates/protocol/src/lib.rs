@@ -58,9 +58,9 @@ pub use mission::{
     ApprovalResult, ApproveMissionProposal, ChangedProposalProject, CreateMissionProposal,
     LeaderAttempt, LeaderAttemptStatus, MISSION_PROPOSALS_PATH, MISSIONS_PATH, Mission,
     MissionBoard, MissionBrief, MissionCard, MissionCardProject, MissionCardStatus, MissionColumn,
-    MissionPhase, MissionProposal, MissionProposals, Missions, ProposalConflict,
-    ProposalConflictCode, ProposalInput, ProposalProject, ProposalProjectInput, ProposalStatus,
-    RetryMissionLeader, ReviseMissionProposal,
+    MissionDetail, MissionPhase, MissionProposal, MissionProposals, Missions, OnboardingMission,
+    OnboardingWorkflow, ProposalConflict, ProposalConflictCode, ProposalInput, ProposalProject,
+    ProposalProjectInput, ProposalStatus, RetryMissionLeader, ReviseMissionProposal,
 };
 
 pub use agent::{ServiceError, ServiceErrorCode};

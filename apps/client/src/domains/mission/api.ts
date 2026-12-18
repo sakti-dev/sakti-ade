@@ -127,7 +127,7 @@ export async function listMissions(signal: AbortSignal, after?: string, limit = 
   const x = await request(missions + "?" + params(limit, after), signal, [200]);
   if (
     !record(x) ||
-    !list(x.missions, limit, mission) ||
+    !list(x.missions, limit, isMissionDetail) ||
     !cursor(x.next_cursor) ||
     x.next_cursor === after ||
     !unique(x.missions.map((m) => m.mission_id)) ||
@@ -142,9 +142,38 @@ export async function getProposal(id: string, signal: AbortSignal) {
   return x;
 }
 export async function getMission(id: string, signal: AbortSignal) {
-  const x = await request(missions + "/" + requireId(id), signal, [200]);
-  if (!mission(x) || x.mission_id !== id) throw invalid();
+  const x = await getMissionDetail(id, signal);
+  if (!mission(x)) throw invalid();
   return x;
+}
+export type OnboardingMission = {
+  mission_id: string;
+  workflow: "onboarding";
+  phase: "onboarding" | "done";
+  title: string;
+  project: { project_id: string; name: string };
+};
+
+function isOnboardingMission(x: unknown): x is OnboardingMission {
+  return (
+    record(x) &&
+    uuid(x.mission_id) &&
+    x.workflow === "onboarding" &&
+    (x.phase === "onboarding" || x.phase === "done") &&
+    typeof x.title === "string" &&
+    record(x.project) &&
+    uuid(x.project.project_id) &&
+    typeof x.project.name === "string"
+  );
+}
+
+export async function getMissionDetail(id: string, signal: AbortSignal) {
+  const x = await request(missions + "/" + requireId(id), signal, [200]);
+  if (!isMissionDetail(x) || x.mission_id !== id) throw invalid();
+  return x;
+}
+function isMissionDetail(x: unknown): x is Mission | OnboardingMission {
+  return mission(x) || isOnboardingMission(x);
 }
 export async function createProposal(
   origin: string,
