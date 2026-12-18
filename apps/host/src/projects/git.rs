@@ -41,7 +41,7 @@ pub(crate) struct GitError;
 // Resolve the executable using the Host's absolute search directories, not the repository's cwd.
 // Start with no inherited Git/environment overrides. These builtins do not invoke filters,
 // hooks, diff drivers or repository commands. Fail closed on Git without --no-lazy-fetch.
-fn command() -> Result<Command, GitError> {
+pub(crate) fn command() -> Result<Command, GitError> {
     let path = env::var_os("PATH").ok_or(GitError)?;
     let git = env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
@@ -104,7 +104,7 @@ fn wait(child: &mut Child, deadline: Instant) -> Result<ExitStatus, GitError> {
 
 // The one allowed partial response is an inventory prefix, cut at a NUL record boundary.
 // Object data and registration metadata must always be complete and from a successful command.
-fn run(
+pub(crate) fn run(
     cmd: &mut Command,
     input: &[u8],
     limit: usize,

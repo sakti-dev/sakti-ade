@@ -1,0 +1,101 @@
+import { cleanup, signal } from "nsh";
+import { hostOrigin } from "~/shared/host/host-connection";
+
+type Session = {
+  attempt: string;
+  state: "running" | "discussing" | "ready" | "failed" | "done";
+  history: { user: string; assistant: string }[];
+  draft: { agents_md: string | null; config: object | null } | null;
+  notice: string | null;
+};
+
+type Status =
+  | { session: Session }
+  | {
+      session: null;
+      changes: { token: string; entries: string[]; can_commit: boolean };
+      has_agents: boolean;
+      has_config: boolean;
+    };
+
+type Action =
+  | { action: "start"; token: string; commit_existing: boolean }
+  | { action: "message"; text: string }
+  | { action: "complete"; attempt: string };
+
+export function useProjectOnboarding(projectId: string) {
+  const current = signal<Status | null>(null);
+  const busy = signal(false);
+  const issue = signal("");
+  const text = signal("");
+  const life = new AbortController();
+  const url = hostOrigin + "/v1/projects/" + encodeURIComponent(projectId) + "/onboarding";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    life.abort();
+    clearTimeout(timer);
+  });
+  const session = () => current()?.session;
+  const preflight = () => {
+    const status = current();
+    return status?.session === null ? status : null;
+  };
+
+  async function refresh() {
+    clearTimeout(timer);
+    try {
+      const response = await fetch(url, { signal: life.signal, cache: "no-store" });
+      if (!response.ok) throw new Error((await response.json()).message);
+      const status: Status = await response.json();
+      if (life.signal.aborted) return;
+      current.set(status);
+    } catch (error) {
+      if (!life.signal.aborted)
+        issue.set(error instanceof Error ? error.message : "Could not check setup.");
+    } finally {
+      if (!life.signal.aborted && session()?.state === "running") {
+        timer = setTimeout(() => void refresh(), 1000);
+      }
+    }
+  }
+
+  async function submit(action: Action) {
+    if (busy() || life.signal.aborted) return;
+    busy.set(true);
+    issue.set("");
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(action),
+        signal: life.signal,
+      });
+      if (!response.ok) throw new Error((await response.json()).message);
+      if (action.action === "message") text.set("");
+    } catch (error) {
+      if (!life.signal.aborted)
+        issue.set(error instanceof Error ? error.message : "Could not update setup.");
+    } finally {
+      if (!life.signal.aborted) {
+        await refresh();
+        busy.set(false);
+      }
+    }
+  }
+
+  function start(commitExisting: boolean) {
+    const status = preflight();
+    if (status)
+      void submit({
+        action: "start",
+        token: status.changes.token,
+        commit_existing: commitExisting,
+      });
+  }
+  function send() {
+    if (text().trim()) void submit({ action: "message", text: text() });
+  }
+  void refresh();
+
+  return { current, busy, issue, text, session, preflight, refresh, submit, start, send };
+}

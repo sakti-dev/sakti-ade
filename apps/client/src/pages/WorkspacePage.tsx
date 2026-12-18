@@ -22,6 +22,8 @@ import { SettingsPage } from "./SettingsPage";
 import { MissionInbox } from "../domains/mission/inbox/MissionInbox";
 import { ProjectTabs } from "../domains/project/ProjectTabs";
 import { AddProjectView } from "~/domains/project/AddProjectView";
+import { ProjectOnboarding } from "~/domains/project/ProjectOnboarding";
+import { ActionButton } from "~/shared/ui/plan-controls";
 import { ProjectsPopover } from "~/domains/project/ProjectsPopover";
 import { useAddProject } from "~/domains/project/hooks/useAddProject";
 import { useRecentProjects } from "~/domains/project/hooks/useRecentProjects";
@@ -64,6 +66,10 @@ export function WorkspacePage(props: { previewMission?: string }) {
   );
   const recent = useRecentProjects();
   const activeProject = signal<string | null>(null);
+  const onboarding = signal<Project | null>(null);
+  const selectedProject = () =>
+    projects.projects().find((project) => project.project_id === activeProject()) ??
+    projects.projects()[0];
   const addingProject = signal(false);
   const sidebarOpen = signal(true);
   const missionHeader = signal<{ render: () => JSX.Element } | null>(null);
@@ -77,6 +83,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
   let addProjectButton: ViewRef | undefined;
   let firstProjectAction: ViewRef | undefined;
   function openProject(project: Project, replacing?: string) {
+    onboarding.set(null);
     activeProject.set(project.project_id);
     recent.opened(project, replacing);
     if (addingProject()) closeAddProject();
@@ -87,6 +94,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
     queueMicrotask(() => addProjectButton?.focus());
   }
   function openAddProject() {
+    onboarding.set(null);
     addingProject.set(true);
     queueMicrotask(() => firstProjectAction?.focus());
   }
@@ -224,8 +232,26 @@ export function WorkspacePage(props: { previewMission?: string }) {
           <MissionInbox
             visible={inboxOpen() && sidebarOpen()}
             selected={navigation.missionId()}
-            onCaptain={navigation.openCaptain}
-            onMission={navigation.openMission}
+            headerAction={
+              <If when={selectedProject()}>
+                {(project) => (
+                  <ActionButton
+                    label="Set up Project"
+                    variant="secondary"
+                    size="compact"
+                    onPress={() => onboarding.set(project())}
+                  />
+                )}
+              </If>
+            }
+            onCaptain={() => {
+              onboarding.set(null);
+              navigation.openCaptain();
+            }}
+            onMission={(id) => {
+              onboarding.set(null);
+              navigation.openMission(id);
+            }}
             searchRef={(node) => {
               inboxSearch = node;
             }}
@@ -267,11 +293,16 @@ export function WorkspacePage(props: { previewMission?: string }) {
             class="mb-[7px] mr-[7px] min-h-0 min-w-0 flex-1 overflow-hidden border border-workspace-outline bg-background"
             style={{ borderRadius: workspacePaneRadius }}
           >
+            <Each of={onboarding() ? [onboarding()!] : []} key={(project) => project.project_id}>
+              {(project) => (
+                <ProjectOnboarding project={project()} onClose={() => onboarding.set(null)} />
+              )}
+            </Each>
             <ResizablePanelGroup
               axis="vertical"
               handleAccessibilityLabel="Resize terminal panel"
               handleClass="bg-border group-hover:bg-primary group-active:bg-primary"
-              class="min-h-0 flex-1"
+              class={onboarding() ? "hidden" : "min-h-0 flex-1"}
             >
               <ResizablePanel minSize={150} class="min-h-0 min-w-0">
                 <View
@@ -286,7 +317,10 @@ export function WorkspacePage(props: { previewMission?: string }) {
                     picker={captainPicker}
                     projectScope={<ProjectsPopover registry={projects} />}
                     settingsOpen={navigation.settingsOpen()}
-                    onOpenMission={navigation.openMission}
+                    onOpenMission={(id) => {
+                      onboarding.set(null);
+                      navigation.openMission(id);
+                    }}
                   />
                 </View>
                 <View

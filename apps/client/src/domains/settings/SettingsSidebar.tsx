@@ -4,6 +4,7 @@ import { SearchField } from "~/shared/ui/SearchField";
 
 const sections = [
   { id: "providers", label: "Providers", terms: "agent runtime model install sign in default" },
+  { id: "skills", label: "Skills", terms: "catalog install discover enabled skills.sh" },
   { id: "terminal", label: "Terminal", terms: "appearance font family shell monospace" },
 ] as const;
 

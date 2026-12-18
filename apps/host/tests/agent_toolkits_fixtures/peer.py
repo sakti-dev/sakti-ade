@@ -221,7 +221,24 @@ for line in sys.stdin:
         probe()
         current = json.loads(p["prompt"][-1]["text"].split(": ", 1)[1])
         instructions = p["prompt"][0]["text"]
-        if role_case and Path.cwd().name == "plan-cwd":
+        if "Sakti's Project Onboarding agent" in instructions:
+            assert Path.cwd().name.startswith("onboarding-")
+            assert not any(Path.cwd().iterdir())
+            assert "saktiTools" not in p.get("_meta", {})
+            history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
+            if not history:
+                text = json.dumps({"message": "Which check command should I use?", "draft": None})
+            else:
+                assert history[-1]["assistant"] == "Which check command should I use?"
+                assert current == "Use make check"
+                text = json.dumps({
+                    "message": "Review the instructions and check command.",
+                    "draft": {
+                        "agents_md": "# Project instructions\n\nRun make check.\n",
+                        "config": {"scripts": [{"name": "check", "command": "make check", "mode": "task", "cwd": "."}]},
+                    },
+                })
+        elif role_case and Path.cwd().name == "plan-cwd":
             assert "saktiTools" in p["_meta"] and "Plan" in instructions
             meta = p["_meta"]["saktiTools"]
             listing = rpc(meta["list"], {"sessionId": session, "binding": meta["binding"]})
@@ -230,9 +247,24 @@ for line in sys.stdin:
             history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
             if current == "first":
                 assert history == [] and settings == {"model": "large", "thinking": "high"}
+                descriptor, = [tool for tool in listing["tools"] if tool["name"] == "read_skill"]
+                [metadata] = [json.loads(line) for line in descriptor["description"].splitlines() if line.startswith("{")]
+                assert metadata["name"] == "plan-fixture"
+                assert metadata["description"] == "Use for a plan fixture."
+                assert set(metadata) == {"name", "description"}
+                assert "name" in descriptor["inputSchema"]["properties"]
+                assert "skill_id" not in descriptor["inputSchema"]["properties"]
+                assert "# Example skill" not in descriptor["description"]
+                scope = {"sessionId": session, "binding": meta["binding"], "name": "read_skill"}
+                enabled, = rpc(meta["call"], dict(scope, arguments={}))["skills"]
+                assert enabled == metadata
+                data = rpc(meta["call"], dict(scope, arguments={"name": metadata["name"]}))
+                assert data["name"] == "plan-fixture" and "skill_id" not in data
+                assert data["content"].endswith("# Example skill\n")
             else:
                 assert current == "next" and settings == {"model": "small", "thinking": "low"}
                 assert history == [{"user": "first", "assistant": "large:high"}]
+                assert "read_skill" not in {tool["name"] for tool in listing["tools"]}
             text = settings["model"] + ":" + settings["thinking"]
         elif current == "recover-build":
             access = p["_meta"]["saktiTools"]

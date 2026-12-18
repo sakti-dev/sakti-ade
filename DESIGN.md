@@ -63,6 +63,9 @@ The main pane starts immediately beside Inbox and below the shared header. Use a
 | Open Settings | 150 ms fade on the incoming pane | Immediate |
 | Switch Project tabs | Keep the header fixed. Update the active fill and glow in place with a short background transition. | Update immediately. |
 | Search Settings or select a section | Apply the filter or selection in place. Keep the header and back action fixed. | Same |
+| Browse Skills, expand a source, or install | Shared buttons retain their hover and press feedback. Update results and install status in place, with stable rows during requests. | Immediate controls and status updates |
+| Toggle an installed skill source | Use the shared switch in a distinct source header. Update the enabled count and confirmed switches in place. | Immediate controls and status updates |
+| Local skills finish scanning or change enablement | Update the installed groups in place. Keep the shared switch thumb transition. | Immediate |
 | Open or close the Default agent picker | Open the composer’s picker below the Settings trigger and focus Search models. Save the changed selection on close. | Same |
 | Select a runtime | Transition the selected row's fill over 120 ms. Update its details and show status as the Host responds. | Immediate color change |
 | Turn a runtime on or off | Keep the switch Off during installation and readiness checks. Move it after Host confirmation and show progress or setup requirements in place. | Immediate after confirmation |
@@ -232,3 +235,9 @@ List every saved reference with its path and purpose in the Specify checkpoint a
 Use the native Mission conversation as the default view after Build starts. The Mission phase and conversation sync automatically. Show preparation failures and interruptions in a chat card above **Orchestration**, with affected Projects, reasons, and recovery actions. Expand Technical details in place to show Git references and paths. After recovery, remove the card in place. The graph scrolls with the conversation and opens the existing Worker tabs. The preview scenario picker switches the fixture and its Mission immediately.
 
 Use flat Project rows in the preparation card, with blocked Projects first. Put each reason under its Project name and align its status at the trailing edge. Keep the details disclosure, **Ask Leader**, and compact retry action on one row when space allows. Details open in place and the disclosure chevron updates immediately, including with reduced motion. **Ask Leader** sends the preparation errors into the conversation and keeps the composer draft in place.
+
+### Project Onboarding
+
+Open the selected Project's setup in the workspace pane. Replace the preflight,
+conversation, and review states in place. Use the existing button transitions and
+focus rings. State changes are immediate in reduced motion.

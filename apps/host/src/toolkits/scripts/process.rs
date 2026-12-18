@@ -13,8 +13,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{Error, Result, discovery::Script};
-use crate::harnesses::process::Tree;
+use super::{super::super::process::Tree, Error, Result, discovery::Script};
 
 const OUTPUT_LIMIT: usize = 24 * 1024;
 
@@ -57,11 +56,18 @@ pub(super) struct Run {
 impl Run {
     pub fn launch(root: &Path, cwd: &Path, manager: &str, script: Script) -> Result<Self> {
         let id = Uuid::new_v4();
-        let mut cmd = Command::new(manager);
-        cmd.current_dir(cwd)
-            .args(["run", &script.name])
-            .env("TERM", "dumb")
-            .env("NO_COLOR", "1");
+        let mut cmd = if let Some(configured_cwd) = &script.cwd {
+            let mut command = Command::new("/bin/sh");
+            command
+                .current_dir(configured_cwd)
+                .args(["-c", &script.command]);
+            command
+        } else {
+            let mut command = Command::new(manager);
+            command.current_dir(cwd).args(["run", &script.name]);
+            command
+        };
+        cmd.env("TERM", "dumb").env("NO_COLOR", "1");
         let mut tree = Tree::script(cmd, root, &id.to_string()).map_err(|_| Error::Launch)?;
         let output = Arc::new(Mutex::new(VecDeque::new()));
         let stdout = tree.child.stdout.take().ok_or(Error::Launch)?;

@@ -22,6 +22,8 @@ pub enum RunPurpose {
     Proposal,
     /// Interactive technical specification discussion.
     Specify,
+    /// Project onboarding proposal or follow-up using Host-supplied evidence.
+    Onboarding,
     /// Structured technical specification draft.
     SpecificationDraft,
     /// Independent Verify reviewer, separate from Leader rework.

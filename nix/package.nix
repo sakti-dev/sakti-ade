@@ -2,7 +2,7 @@
 let
   inherit (pkgs) lib;
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
-  runtimeTools = with pkgs; [ git uv nodejs bubblewrap ];
+  runtimeTools = with pkgs; [ git uv nodejs bubblewrap libsecret ];
 
   host = pkgs.rustPlatform.buildRustPackage {
     pname = "sakti-host";

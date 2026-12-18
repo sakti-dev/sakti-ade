@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sakti · Skills Settings</title>
+<style>
+:root {
+  color-scheme: dark;
+  --shell:#080808; --pane:#0b0b0b; --well:#101010; --raised:#181716;
+  --hover:#21201f; --line:#262321; --strong:#383430;
+  --text:#eee; --muted-text:#ada8a4; --quiet:#908a85;
+  --peach:#ffe0c2; --peach-ink:#26170d;
+}
+* { box-sizing:border-box }
+body { margin:0; color:var(--text); font:13px/1.45 var(--font-sans,system-ui,sans-serif) }
+button,input { font:inherit }
+button { cursor:pointer; color:inherit }
+:focus-visible { outline:2px solid var(--peach); outline-offset:2px }
+[hidden] { display:none !important }
+.window { background:var(--shell); border-radius:12px; overflow:hidden; }
+.header { display:flex; align-items:center; gap:12px; height:49px; padding:0 17px; border-bottom:1px solid var(--line); }
+.brand { display:inline-flex; align-items:center; gap:8px; font-size:15px; font-weight:700; }
+.mark { color:var(--peach); font-size:24px; line-height:1; }
+.pipe { width:1px; height:15px; background:var(--strong); }
+.header-title { color:var(--muted-text); font-weight:500 }
+.grid { display:grid; grid-template-columns:154px minmax(0,1fr); }
+.side { padding:15px 10px 17px; }
+.back { margin:0 7px 13px; color:var(--muted-text); font-size:12px; white-space:nowrap }
+.side-item { height:34px; display:flex; gap:9px; align-items:center; padding:0 9px; color:var(--muted-text); border-radius:6px; }
+.side-item + .side-item { margin-top:3px }
+.side-item[aria-current] { font-weight:650; color:var(--peach); background:#241e19; }
+.ico { width:15px; height:15px; flex:none; opacity:.85 }
+.pane { min-width:0; margin:7px 7px 7px 0; padding:24px 20px 25px; background:var(--pane); border:1px solid var(--line); border-radius:10px; min-height:555px; }
+.heading { display:flex; align-items:start; justify-content:space-between; gap:12px; margin-bottom:22px }
+h1 { margin:0; font-size:25px; line-height:1.16; letter-spacing:-.5px }
+.heading p { margin:6px 0 0; color:var(--muted-text); font-size:12px; }
+.rescan { display:flex; align-items:center; gap:6px; padding:6px 9px; background:var(--raised); border:1px solid var(--strong); border-radius:6px; white-space:nowrap; font-size:11px; }
+.rescan:hover { background:var(--hover) }
+.rescan:disabled { cursor:wait; opacity:.75 }
+.controls { display:flex; gap:8px; margin-bottom:12px }
+.search { display:flex; align-items:center; gap:8px; min-width:0; flex:1; padding:0 9px; color:var(--quiet); background:var(--well); border:1px solid var(--strong); border-radius:7px; }
+.search:focus-within { border-color:var(--peach) }
+.search input { width:100%; min-width:0; height:34px; padding:0; background:transparent; border:0; color:var(--text); font-size:12px; outline:none; }
+.search input::placeholder { color:var(--quiet) }
+.filters { display:flex; align-items:center; gap:2px; padding:3px; background:var(--well); border:1px solid var(--line); border-radius:7px; }
+.filters button { background:transparent; border:0; padding:5px 8px; border-radius:4px; color:var(--muted-text); font-size:11px; }
+.filters button[aria-pressed=true] { background:var(--raised); color:var(--text); font-weight:650 }
+.list { border:1px solid var(--line); border-radius:8px; background:var(--well); overflow:hidden }
+.section-title { display:flex; justify-content:space-between; align-items:center; gap:12px; margin:0 0 10px }
+.section-title h2 { margin:0; font-size:14px; font-weight:650 }
+.section-title span { color:var(--quiet); font-size:11px }
+.section + .section { margin-top:26px; padding-top:21px; border-top:1px solid var(--line) }
+.group-title { margin:0; padding:8px 12px; background:var(--raised); color:var(--muted-text); font:11px/1.4 var(--font-mono,monospace) }
+.group-title { cursor:pointer }
+.group-title:hover { color:var(--text) }
+.group + .group { border-top:1px solid var(--line) }
+.group .row { min-height:64px }
+.views { display:flex; gap:14px; border-bottom:1px solid var(--line); margin-bottom:10px; }
+.views button { background:transparent; border:0; border-bottom:2px solid transparent; padding:5px 1px 7px; color:var(--muted-text); font-size:12px; }
+.views button[aria-selected=true] { color:var(--text); border-bottom-color:var(--peach); font-weight:650 }
+.catalog .row { min-height:61px }
+.catalog .group-title { padding-block:9px; }
+.group-name { font-weight:650; color:var(--text); }
+.group-stats { display:flex; flex-wrap:wrap; gap:4px 12px; margin:5px 0 0 13px; color:var(--muted-text); font:11px/1.4 var(--font-sans,system-ui,sans-serif); }
+.catalog-action { display:flex; flex-direction:column; align-items:flex-end; gap:5px; }
+.installs { color:var(--muted-text); font-size:10px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.install { padding:5px 9px; border:1px solid var(--strong); border-radius:6px; background:var(--raised); font-size:11px; }
+.install:not(:disabled):hover { background:var(--hover) }
+.install:disabled { color:var(--quiet); cursor:default }
+.catalog-link { color:var(--muted-text); font-size:11px; text-decoration:none }
+.catalog-link:hover { color:var(--peach); text-decoration:underline }
+.row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:12px; padding:12px; min-height:78px }
+.row + .row { border-top:1px solid var(--line) }
+.row:hover { background:var(--raised) }
+.name { display:block; font-weight:650; overflow-wrap:anywhere }
+.description { margin:2px 0; color:var(--muted-text); font-size:12px; }
+.source { display:block; color:var(--quiet); font:10px/1.45 var(--font-mono,monospace); overflow-wrap:anywhere }
+.switch { position:relative; display:block; width:32px; height:18px; padding:0; border:1px solid #57514d; border-radius:20px; background:#302d2a; transition:background 120ms,border-color 120ms; }
+.switch::after { content:""; position:absolute; top:3px; left:3px; width:10px; height:10px; border-radius:50%; background:#d1cac4; transition:transform 120ms,background 120ms; }
+.switch[aria-checked=true] { background:var(--peach); border-color:var(--peach); }
+.switch[aria-checked=true]::after { transform:translateX(14px); background:var(--peach-ink) }
+.empty { padding:32px 16px; text-align:center; color:var(--muted-text) }
+.status { margin:10px 1px 0; color:var(--quiet); font-size:11px; min-height:16px; }
+@media(max-width:550px) {
+  .grid { display:block }
+  .side { display:flex; flex-wrap:wrap; gap:4px; padding:6px 7px 0; }
+  .side-item + .side-item { margin-top:0 }
+  .back { display:none }
+  .pane { margin:7px; padding:17px 12px; min-height:560px }
+}
+@media(prefers-reduced-motion:reduce) { *,*::after { transition:none !important } }
+</style>
+</head>
+<body>
+<div class="window">
+  <header class="header"><span class="brand"><span aria-hidden="true" class="mark">✧</span>Sakti</span><span class="pipe" aria-hidden="true"></span><span class="header-title">Settings</span></header>
+  <div class="grid">
+    <aside class="side" aria-label="Settings sections">
+      <div class="back">← &nbsp; Back to workspace</div>
+      <div class="side-item">Providers</div>
+      <div class="side-item" aria-current="page">Skills</div>
+      <div class="side-item">Terminal</div>
+    </aside>
+    <main class="pane">
+      <div class="heading">
+        <div><h1>Skills</h1><p>Enabled skills are available to Sakti agents.</p></div>
+        <button class="rescan" id="rescan"><span aria-hidden="true">↻</span> <span id="rescan-label">Rescan</span></button>
+      </div>
+      <section class="section" aria-labelledby="installed-title">
+        <div class="section-title"><h2 id="installed-title">Installed skills</h2><span id="status" role="status"></span></div>
+        <div class="controls">
+          <label class="search"><span aria-hidden="true">⌕</span><input id="search" aria-label="Search installed skills" placeholder="Search installed skills…" autocomplete="off"></label>
+          <div class="filters" role="group" aria-label="Filter installed skills"><button id="all" aria-pressed="true">All</button><button id="enabled" aria-pressed="false">Enabled</button></div>
+        </div>
+        <div class="list" id="skills" aria-label="Installed skills"></div>
+      </section>
+      <section class="section" aria-labelledby="catalog-title">
+        <div class="section-title"><h2 id="catalog-title">Discover on skills.sh</h2><a class="catalog-link" href="https://skills.sh" target="_blank" rel="noopener noreferrer">Open skills.sh ↗</a></div>
+        <div class="views" role="tablist" aria-label="skills.sh catalog view">
+          <button id="flat-view" role="tab" aria-controls="catalog" aria-selected="true">All skills</button>
+          <button id="group-view" role="tab" aria-controls="catalog" aria-selected="false" tabindex="-1">By source</button>
+        </div>
+        <div class="controls"><label class="search"><span aria-hidden="true">⌕</span><input id="catalog-search" aria-label="Search skills.sh" placeholder="Search skills.sh…" autocomplete="off"></label></div>
+        <div class="list catalog" id="catalog" role="tabpanel" aria-labelledby="flat-view"></div>
+      </section>
+    </main>
+  </div>
+</div>
+<script>
+const fixtures = [
+  ["grill-with-docs", "Clarify a design against the project’s documentation.", "mattpocock/skills"],
+  ["tdd", "Build features test-first, one behavior at a time.", "mattpocock/skills"],
+  ["nsh", "Build and test Native Shell apps.", "longbridge/nsh"],
+  ["rust-best-practices", "Write idiomatic, maintainable Rust.", "Local installs"],
+];
+const catalogFixtures = [
+  ["find-skills", "Find reusable skills for your workflow.", "vercel-labs/skills", 839000],
+  ["vercel-react-best-practices", "Performance guidance for React and Next.js.", "vercel-labs/agent-skills", 302000],
+  ["grill-with-docs", "Clarify a design against the project’s documentation.", "mattpocock/skills", 31600],
+  ["tdd", "Build features test-first, one behavior at a time.", "mattpocock/skills", 84200],
+  ["code-review", "Review changes against the specification and repo standards.", "mattpocock/skills", 12900],
+];
+// Illustrative repository metrics, independent of the currently visible search results.
+const sourceMetrics = {
+  "vercel-labs/skills": { skills: 4, installs: 915000, stars: 18200 },
+  "vercel-labs/agent-skills": { skills: 8, installs: 581000, stars: 23500 },
+  "mattpocock/skills": { skills: 28, installs: 217000, stars: 14600 },
+};
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+const fullCount = new Intl.NumberFormat("en");
+const list = document.querySelector("#skills");
+const search = document.querySelector("#search");
+const status = document.querySelector("#status");
+const all = document.querySelector("#all");
+const enabled = document.querySelector("#enabled");
+const rescan = document.querySelector("#rescan");
+const flatView = document.querySelector("#flat-view");
+const groupView = document.querySelector("#group-view");
+let enabledOnly = false;
+let grouped = false;
+let scanned = false;
+const rows = [];
+const groups = new Map();
+const catalog = document.querySelector("#catalog");
+const catalogSearch = document.querySelector("#catalog-search");
+const catalogRows = [];
+const catalogGroups = new Map();
+function textElement(tag, cls, value) {
+  const element = document.createElement(tag);
+  element.className = cls;
+  element.textContent = value;
+  return element;
+}
+function createRow([name, description, source]) {
+  const row = document.createElement("div");
+  row.className = "row";
+  const copy = document.createElement("div");
+  copy.append(textElement("span", "name", name), textElement("p", "description", description));
+  if (!groups.has(source)) {
+    const group = document.createElement("details");
+    group.className = "group";
+    group.open = true;
+    group.append(textElement("summary", "group-title", source));
+    groups.set(source, group);
+  }
+  const group = groups.get(source);
+  const toggle = document.createElement("button");
+  toggle.className = "switch";
+  toggle.setAttribute("role", "switch");
+  toggle.setAttribute("aria-label", "Enable " + name);
+  toggle.setAttribute("aria-checked", "false");
+  const entry = { name, source, group, row, toggle, text: [name, description, source].join(" ").toLowerCase(), on: false };
+  toggle.addEventListener("click", () => {
+    entry.on = !entry.on;
+    toggle.setAttribute("aria-checked", String(entry.on));
+    update();
+    if (row.hidden) enabled.focus();
+  });
+  row.append(copy, toggle);
+  rows.push(entry);
+  group.append(row);
+}
+function positionCatalogRows() {
+  for (const group of catalogGroups.values()) {
+    if (grouped) catalog.insertBefore(group, catalogEmpty);
+    else group.remove();
+  }
+  for (const entry of catalogRows) {
+    if (grouped) entry.group.append(entry.row);
+    else catalog.insertBefore(entry.row, catalogEmpty);
+    entry.sourceLabel.hidden = grouped;
+  }
+}
+function changeView(next, moveFocus = false) {
+  if (next === grouped) return;
+  grouped = next;
+  flatView.setAttribute("aria-selected", String(!grouped));
+  groupView.setAttribute("aria-selected", String(grouped));
+  flatView.tabIndex = grouped ? -1 : 0;
+  groupView.tabIndex = grouped ? 0 : -1;
+  const selected = grouped ? groupView : flatView;
+  catalog.setAttribute("aria-labelledby", selected.id);
+  positionCatalogRows();
+  update();
+  if (moveFocus) selected.focus();
+}
+const empty = document.createElement("div");
+empty.className = "empty";
+list.append(empty);
+fixtures.forEach(createRow);
+const catalogEmpty = textElement("div", "empty", "No matching skills on skills.sh.");
+catalog.append(catalogEmpty);
+for (const fixture of catalogFixtures) {
+  const [name, description, source, installs] = fixture;
+  const row = document.createElement("div");
+  row.className = "row";
+  const copy = document.createElement("div");
+  const sourceLabel = textElement("code", "source", source);
+  copy.append(textElement("span", "name", name), textElement("p", "description", description), sourceLabel);
+  const install = textElement("button", "install", "Install");
+  install.setAttribute("aria-label", "Install " + name);
+  install.addEventListener("click", () => { createRow(fixture); update(); });
+  const actions = document.createElement("div");
+  actions.className = "catalog-action";
+  const installCount = textElement("span", "installs", compact.format(installs) + " installs");
+  installCount.title = fullCount.format(installs) + " installs";
+  actions.append(install, installCount);
+  row.append(copy, actions);
+  if (!catalogGroups.has(source)) {
+    const group = document.createElement("details");
+    group.className = "group";
+    group.open = true;
+    const summary = document.createElement("summary");
+    summary.className = "group-title";
+    summary.append(textElement("span", "group-name", source));
+    const metrics = sourceMetrics[source];
+    if (metrics) {
+      const stats = document.createElement("span");
+      stats.className = "group-stats";
+      for (const [count, label] of [[metrics.skills,"skills"], [metrics.installs,"total installs"], [metrics.stars,"GitHub stars"]]) {
+        const stat = textElement("span", "", compact.format(count) + " " + label);
+        stat.title = fullCount.format(count) + " " + label;
+        stats.append(stat);
+      }
+      summary.append(stats);
+    }
+    group.append(summary);
+    catalogGroups.set(source, group);
+  }
+  catalogRows.push({ name, source, sourceLabel, group: catalogGroups.get(source), row, install, text: fixture.join(" ").toLowerCase() });
+}
+positionCatalogRows();
+function update(note = "") {
+  const query = search.value.trim().toLowerCase();
+  let visible = 0;
+  for (const group of groups.values()) group.hidden = true;
+  for (const entry of rows) {
+    entry.row.hidden = !entry.text.includes(query) || (enabledOnly && !entry.on);
+    if (!entry.row.hidden) {
+      entry.group.hidden = false;
+      visible++;
+    }
+  }
+  empty.hidden = visible > 0;
+  empty.textContent = query ? "No matching skills." : "No skills enabled.";
+  all.setAttribute("aria-pressed", String(!enabledOnly));
+  enabled.setAttribute("aria-pressed", String(enabledOnly));
+  status.textContent = note || rows.filter(entry => entry.on).length + " enabled · " + rows.length + " found";
+  const catalogQuery = catalogSearch.value.trim().toLowerCase();
+  let catalogVisible = 0;
+  for (const group of catalogGroups.values()) group.hidden = true;
+  for (const entry of catalogRows) {
+    entry.row.hidden = !entry.text.includes(catalogQuery);
+    if (!entry.row.hidden) {
+      entry.group.hidden = false;
+      catalogVisible++;
+    }
+    const installed = rows.some(row => row.name === entry.name && row.source === entry.source);
+    entry.install.disabled = installed;
+    entry.install.textContent = installed ? "Installed" : "Install";
+    entry.install.setAttribute("aria-label", installed ? entry.name + " installed" : "Install " + entry.name);
+  }
+  catalogEmpty.hidden = catalogVisible > 0;
+}
+all.addEventListener("click", () => { enabledOnly = false; update(); });
+enabled.addEventListener("click", () => { enabledOnly = true; update(); });
+flatView.addEventListener("click", () => changeView(false));
+groupView.addEventListener("click", () => changeView(true));
+for (const tab of [flatView, groupView]) {
+  tab.addEventListener("keydown", event => {
+    if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      changeView(event.key === "Home" ? false : event.key === "End" ? true : !grouped, true);
+    }
+  });
+}
+search.addEventListener("input", () => update());
+catalogSearch.addEventListener("input", () => update());
+rescan.addEventListener("click", () => {
+  rescan.disabled = true;
+  document.querySelector("#rescan-label").textContent = "Scanning…";
+  update("Scanning skill folders…");
+  setTimeout(() => {
+    if (!scanned) {
+      createRow(["writing-for-agents", "Write instructions and skills for coding agents.", "mattpocock/skills"]);
+      scanned = true;
+    }
+    rescan.disabled = false;
+    document.querySelector("#rescan-label").textContent = "Rescan";
+    update();
+  }, 450);
+});
+update();
+</script>
+</body>
+</html>

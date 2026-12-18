@@ -12,6 +12,132 @@ use support::{Case, MISSION, fixture, id, turn};
 const PLAN: &str = "/v1/plan/turns";
 
 #[tokio::test]
+async fn project_onboarding_review_survives_restart_and_commits_only_pending_setup() {
+    use std::fs;
+    use support::git;
+
+    let case = Case::new();
+    case.repositories();
+    fs::write(case.0.join("role-proof"), "").unwrap();
+    let checkout = case.0.join("API");
+    fs::write(
+        case.0.join(".gitconfig"),
+        "[user]\nname = Onboarding\nemail = setup@example.invalid\n",
+    )
+    .unwrap();
+    git(&checkout, &["add", "source.txt"]);
+    let host = Host::start(&case).await;
+    let project = host
+        .post("/v1/projects", &json!({"path":checkout}), 201)
+        .await;
+    let route = format!(
+        "/v1/projects/{}/onboarding",
+        project["project_id"].as_str().unwrap()
+    );
+    let prefs = "/v1/agent-preferences";
+    let revision = host.get(prefs).await["revision"].clone();
+    host.request(Method::PUT, prefs, &json!({
+        "request_id":id(),"expected_revision":revision,"pinned_agent_ids":[],
+        "default_selection":{"profile_id":null,"configuration":{"agent_id":"mistral-vibe","model":"large","options":{"thinking":"high"}}}
+    }), 200).await;
+    let preflight = host.get(&route).await;
+    assert_eq!(
+        preflight["changes"]["entries"],
+        json!(["M  source.txt", "?? notes.txt"])
+    );
+    let start =
+        json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":false});
+    fs::write(checkout.join("notes.txt"), "changed after preflight").unwrap();
+    host.post(&route, &start, 409).await;
+    let preflight = host.get(&route).await;
+    host.post(
+        &route,
+        &json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":false}),
+        202,
+    )
+    .await;
+    host.poll(&route, |value| value["session"]["state"] == "discussing")
+        .await;
+    host.post(
+        &route,
+        &json!({"action":"message","text":"Use make check"}),
+        202,
+    )
+    .await;
+    let ready = host
+        .poll(&route, |value| value["session"]["state"] == "ready")
+        .await;
+    assert!(!checkout.join("AGENTS.md").exists());
+    assert!(!checkout.join(".agents/sakti.json").exists());
+    host.stop().await;
+
+    fs::write(
+        checkout.join("AGENTS.md"),
+        ready["session"]["draft"]["agents_md"].as_str().unwrap(),
+    )
+    .unwrap();
+    git(&checkout, &["add", "AGENTS.md"]);
+    git(
+        &checkout,
+        &["commit", "--only", "-m", "Manual setup", "--", "AGENTS.md"],
+    );
+    let host = Host::start(&case).await;
+    assert_eq!(host.get(&route).await, ready);
+    let complete = json!({"action":"complete","attempt":ready["session"]["attempt"]});
+    host.post(&route, &complete, 200).await;
+    assert_eq!(
+        git(
+            &checkout,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
+        ),
+        ".agents/sakti.json"
+    );
+    assert_eq!(
+        git(&checkout, &["log", "-1", "--format=%ae"]),
+        "setup@example.invalid"
+    );
+    assert_eq!(
+        git(&checkout, &["diff", "--cached", "--name-only"]),
+        "source.txt"
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("notes.txt")).unwrap(),
+        "changed after preflight"
+    );
+    let head = git(&checkout, &["rev-parse", "HEAD"]);
+    host.post(&route, &complete, 200).await;
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), head);
+    assert_eq!(host.get(&route).await["session"]["state"], "done");
+
+    let desktop = case.0.join("Desktop");
+    let project = host
+        .post("/v1/projects", &json!({"path":desktop}), 201)
+        .await;
+    let route = format!(
+        "/v1/projects/{}/onboarding",
+        project["project_id"].as_str().unwrap()
+    );
+    let preflight = host.get(&route).await;
+    host.post(
+        &route,
+        &json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":true}),
+        202,
+    )
+    .await;
+    host.poll(&route, |value| value["session"]["state"] == "discussing")
+        .await;
+    assert_eq!(
+        git(
+            &desktop,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
+        ),
+        "notes.txt\nsource.txt"
+    );
+    assert!(!desktop.join("AGENTS.md").exists());
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn mission_scripts_run_restart_stop_and_keep_output() {
     use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
@@ -90,6 +216,37 @@ async fn mission_scripts_run_restart_stop_and_keep_output() {
     let saved = host.get(&status).await;
     assert_eq!(saved["runs"][0]["run_id"], restarted["run"]["run_id"]);
     assert!(saved["runs"][0]["output"].as_str().unwrap().contains(tree));
+    fs::create_dir(Path::new(tree).join(".agents")).unwrap();
+    fs::create_dir(Path::new(tree).join("nested")).unwrap();
+    fs::write(
+        Path::new(tree).join(".agents/sakti.json"),
+        json!({"scripts":{"check":{"command":"pwd","cwd":"nested"}}}).to_string(),
+    )
+    .unwrap();
+    let catalog = host.get(&status).await;
+    let found = catalog["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|project| project["id"] == member["project_id"])
+        .unwrap();
+    assert_eq!(found["scripts"][0]["name"], "check");
+    let run = host
+        .post(
+            &status,
+            &json!({"action":"run","script_id":found["scripts"][0]["id"]}),
+            200,
+        )
+        .await;
+    host.poll(&status, |value| {
+        value["runs"].as_array().unwrap().iter().any(|item| {
+            item["run_id"] == run["run"]["run_id"]
+                && item["output"]
+                    .as_str()
+                    .is_some_and(|output| output.contains(&format!("{tree}/nested")))
+        })
+    })
+    .await;
     host.stop().await;
 }
 
@@ -214,9 +371,29 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
     let models = &host.get("/v1/plan").await["models"];
     assert_eq!(models["scoped"], selection);
     assert_eq!(models["unscoped"], selection);
+    let skill = id();
+    let directory = case.0.join("data/skills").join(&skill);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("SKILL.md"),
+        "---\nname: plan-fixture\ndescription: >\n  Use for a plan\n  fixture.\n---\n# Example skill\n").unwrap();
+    Connection::open(case.database())
+        .unwrap()
+        .execute(
+            "INSERT INTO managed_skills (id,source,slug,name,enabled)
+         VALUES (?1,'owner/repo','plan-fixture','Plan fixture',1)",
+            [&skill],
+        )
+        .unwrap();
     let first = send_plan(&host, "first").await;
-    assert_eq!(first["status"], "completed");
+    assert_eq!(first["status"], "completed", "{first}");
     assert_eq!(first["assistant_text"], "large:high");
+    host.request(
+        Method::PUT,
+        &format!("/v1/skills/managed/{skill}"),
+        &json!({"enabled":false}),
+        200,
+    )
+    .await;
     let changed = json!({"profile_id":null,"configuration":{
         "agent_id":"mistral-vibe","model":"small","options":{"thinking":"low"}
     }});

@@ -15,6 +15,7 @@ use std::{
 pub(super) enum Route {
     Plan,
     Verify,
+    Onboarding,
 }
 
 impl Route {
@@ -35,6 +36,16 @@ impl Route {
             {
                 Self::Verify
             }
+            RunPurpose::Onboarding
+                if grant.is_none()
+                    && request.cwd
+                        == request
+                            .data_dir
+                            .join(format!("onboarding-{}", request.attempt_id)) =>
+            {
+                Self::Onboarding
+            }
+            RunPurpose::Onboarding => return Err(E::PolicyUnsupported),
             RunPurpose::Plan | RunPurpose::Verify => return Err(E::PolicyUnsupported),
             _ => return Ok(None),
         };

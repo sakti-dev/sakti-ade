@@ -14,6 +14,56 @@ const id = "eb03fdb1-9449-4e94-8808-21b6725767ad";
 const empty = { body: { turns: [] } };
 const healthy = { body: { protocol_version: 1, status: "ok" } };
 
+test("Project onboarding asks what to do with existing changes and completes the reviewed draft", async () => {
+  const project = { project_id: id, name: "API", root_path: "/repo/api" };
+  const url = `${projectsUrl}/${project.project_id}/onboarding`;
+  const preflight = {
+    session: null,
+    changes: { token: "snapshot", entries: ["M  existing.txt"], can_commit: true },
+    has_agents: false,
+    has_config: true,
+  };
+  const review = {
+    attempt: "review",
+    history: [{ user: "Inspect the Project", assistant: "Review the root instructions." }],
+    draft: { agents_md: "# Instructions", config: null },
+    notice: null,
+  };
+  const submitted: unknown[] = [];
+  const app = await open("../App.tsx", {
+    network: {
+      [healthUrl]: healthy,
+      [planUrl]: empty,
+      [projectsUrl]: { body: { projects: [project] } },
+      [url]: () => ({
+        body: submitted.length
+          ? { session: { ...review, state: submitted.length === 1 ? "ready" : "done" } }
+          : preflight,
+      }),
+      [`POST ${url}`]: (request) => {
+        submitted.push(JSON.parse(request.body!));
+        return { status: submitted.length === 1 ? 202 : 200, body: {} };
+      },
+    },
+  });
+  await app.waitFor("Set up Project");
+  await app.press("Set up Project");
+  await app.waitFor("Commit existing changes first");
+  expect(app.shows("M  existing.txt")).toBe(true);
+  await app.press("Cancel");
+  expect(submitted).toEqual([]);
+  await app.press("Set up Project");
+  await app.waitFor("Keep changes as-is");
+  await app.press("Keep changes as-is");
+  await app.waitFor("AGENTS.md");
+  await app.press("Complete");
+  await app.waitFor("✓ Project setup complete");
+  expect(submitted).toEqual([
+    { action: "start", token: "snapshot", commit_existing: false },
+    { action: "complete", attempt: "review" },
+  ]);
+});
+
 test("checks Host on open and retries after a connection failure", async () => {
   let hostOnline = false;
   const app = await open("../App.tsx", {

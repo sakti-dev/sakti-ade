@@ -5,9 +5,12 @@ mod harnesses;
 mod http;
 mod logging;
 mod missions;
+#[path = "projects/onboarding/mod.rs"]
+mod onboarding;
 mod plan;
 mod projects;
 mod services;
+mod skills;
 mod worker_credentials;
 mod worker_execution;
 #[allow(
@@ -105,12 +108,20 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
         }
     };
     let stop = host.stop.clone();
+    let onboarding = onboarding::router(
+        data_dir.clone(),
+        services.agents.clone(),
+        host.harnesses.run_port(),
+        stop.subscribe(),
+    );
     let router = http::router(host.plan.clone())
+        .merge(onboarding)
         .merge(harnesses::router(host.harnesses.clone()))
         .merge(harnesses::toolkits::scripts::router(
             host.harnesses.scripts(),
         ))
         .merge(agents::router(services.agents.clone()))
+        .merge(skills::router(data_dir.clone()))
         .merge(missions::approval::router(services.missions.clone()))
         .merge(missions::specify::router(services.specify.clone()))
         .merge(missions::build::router((*services.builds).clone()))

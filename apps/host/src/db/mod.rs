@@ -95,6 +95,10 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         // and validate them all before dispatch, or roll back the whole step.
         specify_references(&tx)?;
         tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-project-onboarding.sql"
+        ))?;
+        tx.execute("UPDATE project_onboarding SET document=json_set(document,'$.state','failed','$.notice','Host restarted. Send a message to continue.') WHERE json_extract(document,'$.state')='running'", [])?;
+        tx.execute_batch(include_str!(
             "../../sql/migrations/startup-build-recovery.sql"
         ))?;
         tx.execute_batch(include_str!("../../sql/migrations/startup-toolkits.sql"))?;
@@ -118,6 +122,9 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
             "../../sql/migrations/startup-agent-enablement.sql"
         ))?;
         tx.prepare("SELECT agent_id FROM agents_disabled")?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-managed-skills.sql"
+        ))?;
         tx.prepare("SELECT run_id,selection_json FROM verify_reviewer_bindings")?;
         tx.execute_batch(verify::CHECK_SCHEMA)?;
         tx.prepare("SELECT run_id,receipt_json FROM verify_check_receipts")?;

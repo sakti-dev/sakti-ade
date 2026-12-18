@@ -1,7 +1,7 @@
 //! A private MCP JSON-RPC stream. Bind a fresh socket for every launch, not a
 //! reusable TCP bearer. Linux SO_PEERCRED + the supervised, non-detachable
 //! process group identify the client; the socket pathname is not a credential.
-use super::{Grant, READ_REVIEW, Role, Session, exact, schema, strict};
+use super::{Grant, READ_REVIEW, Role, Session, exact, strict};
 use serde_json::json;
 use std::{
     fs,
@@ -88,7 +88,7 @@ impl Bridge {
             out.write_all(include_bytes!("../harnesses/providers/pi/lifecycle.mjs"))?;
             out.sync_all()?;
             if grant.is_snapshot() {
-                let tools = schema::catalog(&grant.role);
+                let tools = grant.catalog();
                 if tools.len() != 1 || tools[0]["name"] != READ_REVIEW {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
@@ -547,6 +547,10 @@ impl Drop for WorkerLink {
 }
 
 impl WorkerLink {
+    pub(crate) fn skill_hint(&self) -> Option<String> {
+        self.grant.command_skill_hint()
+    }
+
     pub(crate) async fn prepare(
         command: &mut Command,
         root: &Path,

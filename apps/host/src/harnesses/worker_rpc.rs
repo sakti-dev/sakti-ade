@@ -616,6 +616,10 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                     if lifecycle.is_some() {
                         worker_hints.push_str("\nOptional Sakti tools: pipe one JSON object to \"$SAKTI_LIFECYCLE\". Send {} to list tools. Never print your environment.\n");
                         worker_hints.push_str(&grant.guidance());
+                        if let Some(skills) = grant.command_skill_hint() {
+                            worker_hints.push('\n');
+                            worker_hints.push_str(&skills);
+                        }
                     }
                 }
             }

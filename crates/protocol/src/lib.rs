@@ -91,3 +91,9 @@ pub use build::BuildConflictCode;
 
 mod turn_activity;
 pub use turn_activity::{ToolActivity, ToolKind, ToolStatus, TurnActivity};
+
+mod skills;
+pub use skills::{
+    InstallSkill, LOCAL_SKILLS_PATH, LocalSkill, LocalSkills, MANAGED_SKILLS_PATH, ManagedSkill,
+    ManagedSkills, SetSkillEnabled,
+};

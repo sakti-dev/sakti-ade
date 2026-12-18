@@ -28,3 +28,6 @@ flate2 = "1"
 tar = "0.4"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 libc = "0.2"
+skill = { version = "=0.8.3", default-features = false, features = ["network"] }
+serde_yml = "0.0.12"
+tempfile = "3"

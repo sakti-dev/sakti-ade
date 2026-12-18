@@ -152,7 +152,7 @@ fn propose_references() -> Value {
     )
 }
 
-pub(super) fn catalog(role: &super::Role) -> Vec<Value> {
+pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
     use super::Role::*;
     let empty = || object(json!({}), &[]);
     let explore = || {
@@ -296,6 +296,13 @@ pub(super) fn catalog(role: &super::Role) -> Vec<Value> {
                 json!({"action":{"enum":["status","run","restart","stop"]},"script_id":text(133)}),
                 &["action"],
             ),
+        ));
+    }
+    if let Some(skills) = skills {
+        tools.push(tool(
+            super::skill_reader::NAME,
+            &format!("To load a relevant skill, pass its name and optionally a relative supporting file path. The default file is SKILL.md. List available skills with empty arguments or next_offset as offset.\n{skills}"),
+            object(json!({"name":text(256),"path":text(512),"offset":{"type":"integer","minimum":0,"maximum":8192}}), &[]),
         ));
     }
     let names: Vec<_> = tools.iter().map(|t| t["name"].clone()).collect();

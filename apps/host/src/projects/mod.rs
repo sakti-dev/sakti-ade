@@ -1,4 +1,9 @@
 pub(crate) mod git;
+#[allow(
+    dead_code,
+    reason = "Standalone Project fixtures do not expose configured scripts"
+)]
+pub(crate) mod settings;
 
 use std::path::PathBuf;
 

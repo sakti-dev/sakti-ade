@@ -612,7 +612,13 @@ pub(in super::super) async fn exchange_inner(
             params["prompt"][0]["text"] = Value::String(codedb_vibe::guided(text));
         }
         if !negotiated && worker.is_some() && lifecycle.is_some() {
-            let hint = r#"Optional Sakti tools: pipe one JSON object to "$SAKTI_LIFECYCLE" with no arguments. Send {} to list or {"name":"complete_task","arguments":{"report":"..."}} to call. Reports are unverified. Never print your environment."#;
+            let mut hint = String::from(
+                r#"Optional Sakti tools: pipe one JSON object to "$SAKTI_LIFECYCLE" with no arguments. Send {} to list or {"name":"complete_task","arguments":{"report":"..."}} to call. Reports are unverified. Never print your environment."#,
+            );
+            if let Some(skills) = tools.and_then(|grant| grant.command_skill_hint()) {
+                hint.push('\n');
+                hint.push_str(&skills);
+            }
             params["prompt"]
                 .as_array_mut()
                 .ok_or(E::Protocol)?
@@ -644,6 +650,10 @@ pub(in super::super) async fn exchange_inner(
             drop(lifecycle.take());
         }
         if negotiated && let Some(grant) = tools {
+            if let Some(hint) = grant.skill_hint() {
+                let text = params["prompt"][0]["text"].as_str().ok_or(E::Protocol)?;
+                params["prompt"][0]["text"] = json!(format!("{text}\n{hint}"));
+            }
             rpc.tools = Some(toolkits::Session::start(grant, &session, &mut params));
         } else if let Some(bridge) = &lifecycle
             && (worker.is_some() || bridge.ready())

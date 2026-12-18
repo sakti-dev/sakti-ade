@@ -33,6 +33,43 @@ The Client asks the Host to register a new local folder after native picker conf
 
 Errors use `{"code":"<error>"}`. Each Project contains `project_id` (a Host-issued UUID), `name` (checkout basename), and `root_path` (canonical checkout root). Nested folders normalize to their checkout root. Path aliases and linked worktrees deduplicate by the private canonical Git common directory; the first registration's root, ID, and name remain unchanged. Independent clones are separate Projects, even with the same remote.
 
+### Project Onboarding
+
+Clients use `GET /v1/projects/{project_id}/onboarding` to load the durable setup conversation or, before the first turn, a preflight with the checkout's changed paths and a snapshot token. All setup actions use `POST` on the same endpoint.
+
+| Action | Result |
+| --- | --- |
+| `{"action":"start","token":"…","commit_existing":false}` | `202` after accepting a setup turn. Set `commit_existing` to `true` only after the user approves a separate commit for the changes in the snapshot. |
+| `{"action":"message","text":"…"}` | `202` after accepting a follow-up in the same conversation |
+| `{"action":"complete","attempt":"…"}` | `200` after committing missing reviewed setup files. A repeated completion for the same review is idempotent. |
+
+A stale preflight, branch change, or conflict in a reviewed file returns `409` with a user-facing `message`. The agent uses the configured default selection, with the Plan preference as a fallback. It receives bounded project evidence in an isolated working directory. **Complete** can add root `AGENTS.md` and `.agents/sakti.json`. Existing setup files are kept. Scripts can read the config from a Mission worktree and fall back to the legacy `.agents/scripts.json` or package scripts.
+
+## Sakti-managed skills
+
+The loopback Host accepts explicit installs from a public GitHub repository. The request selects a skill by its catalog slug. Client responses include `id`, `source`, `slug`, `name`, and `enabled`. Managed files live in the Host data directory. Enablement is a local preference for later runtime delivery.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/skills/managed` | `200` with `{"skills":[...]}` |
+| `POST /v1/skills/managed` with `{"source":"owner/repo","slug":"skill-name"}` | `201` with the new skill disabled, or `200` with the existing install and its current enablement |
+| `PUT /v1/skills/managed/{id}` with `{"enabled":true}` | `200` with the updated skill |
+| `GET /v1/skills/local` | Local skill inventory, deduplicated by canonical directory. Entries have a nullable `source` and default to disabled. |
+| `PUT /v1/skills/local/{id}` with `{"enabled":true}` | `200` with the updated skill if it is still installed |
+| `GET /v1/skills/catalog?page=0` | Hosted skills leaderboard. Optional `q` searches the first page. |
+| `GET /v1/skills/catalog/sources?page=0` | Hosted repository index. Optional `q` filters by repository name. |
+| `GET /v1/skills/catalog/sources/{owner}/{repo}?page=0` | Hosted repository totals and a page of skills |
+
+The Host enrolls anonymously on first catalog access and stores the credential in the Linux Secret Service when available. Without a credential store, the Host keeps the token in memory for its lifetime. The Client receives catalog data and retry information, and credentials stay in the Host. Local installs and toggles work during a catalog outage.
+
+The local inventory scans the shared skill directories under `~/.agents` and `$XDG_CONFIG_HOME/agents` (defaulting to `~/.config/agents`). The Host uses lockfile source metadata for skills it finds on disk. SQLite stores Sakti enablement independently of the original files and lockfiles.
+
+Eligible lifecycle tool grants include `read_skill` when skills are enabled. Calling it with `{}` lists available skills, with `next_offset` available for paging. A call with `name` reads `SKILL.md` or a relative supporting text file selected by `path`. The Host checks the current grant and enablement on every read. It limits text to 12 KiB per file and rejects paths outside the selected skill and links within it. The independent Verify evidence reader and single-action recovery grants retain their existing tool contracts.
+
+The tool descriptor includes a compact catalog of skill names and descriptions from frontmatter. Command-based adapters include the same metadata in the turn instructions. A paginated `read_skill` listing covers skills beyond the advertised catalog. For duplicate names, Host-managed installations take precedence over imported skills. Within each group the Host uses a stable source and slug order. Each name stays bound to the same installation for the life of the grant. Disabling the selected installation makes that name unavailable until the next grant resolves the catalog again.
+
+The routes return JSON with `Cache-Control: no-store`. Errors use `{"code":"<error>"}`. Invalid input returns `400`. Missing skills return `404`, ambiguous matches and installs already in progress return `409`, invalid skill files return `422`, a failed GitHub download returns `502`, and unavailable local storage returns `503`.
+
 ## Global Plan
 
 Plan is local to one Host data directory. Opening or reading it never requires a Project. Each submission may explicitly select zero to eight registered Projects. The Plan routes are JSON and use `Cache-Control: no-store`. The health payload and version remain unchanged.

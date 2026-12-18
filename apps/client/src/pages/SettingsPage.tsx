@@ -1,6 +1,7 @@
 import { createMotion, Scroll, signal, Text, View } from "nsh";
 import { AgentsSettings } from "~/domains/agents/AgentPicker";
 import { SettingsSidebar, type SettingsSection } from "~/domains/settings/SettingsSidebar";
+import { SkillsSettings } from "~/domains/settings/skills/SkillsSettings";
 import { TerminalFontSettings } from "~/domains/terminal/TerminalFontSettings";
 import type { useTerminalFont } from "~/domains/terminal/useTerminalFont";
 import { WorkspaceHeader } from "~/domains/workspace/WorkspaceHeader";
@@ -24,6 +25,9 @@ export function SettingsPage(props: {
           <View class={section() === "providers" ? "min-h-0 flex-1" : "hidden"}>
             <AgentsSettings />
           </View>
+          <If when={section() === "skills"}>
+            <SkillsSettings />
+          </If>
           <View class={section() === "terminal" ? "min-h-0 flex-1" : "hidden"}>
             <Scroll class="flex-1">
               <View class="mx-auto w-full max-w-[1036px] gap-4 px-5 py-6">

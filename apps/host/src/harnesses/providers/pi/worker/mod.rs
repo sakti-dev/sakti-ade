@@ -385,12 +385,18 @@ async fn execute(
     } else {
         None
     };
-    if lifecycle.is_some() {
-        let note = "Optional Sakti tools: pipe an empty JSON object to sakti-lifecycle for discovery; send a JSON object with name and arguments to call message_leader, complete_task or update_todos. Reports do not approve delivery. ";
+    if let Some(link) = &lifecycle {
+        let mut note = String::from(
+            "Optional Sakti tools: pipe an empty JSON object to sakti-lifecycle to list granted tools. To call a listed tool, send a JSON object with name and arguments. Reports do not approve delivery.\n",
+        );
+        if let Some(skills) = link.skill_hint() {
+            note.push_str(&skills);
+            note.push_str("\n\n");
+        }
         if launch.prompt.len() + note.len() > 256 * 1024 {
             return Err(pre(E::UnsupportedConfiguration));
         }
-        launch.prompt.insert_str(0, note);
+        launch.prompt.insert_str(0, &note);
     }
     if *stop.borrow() || stop.has_changed().is_err() {
         return Err(pre(E::Cancelled));

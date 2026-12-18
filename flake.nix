@@ -76,7 +76,7 @@
         '';
         shell = extras: extraAttrs: pkgs.mkShell ({
           packages = (with pkgs; [
-            rustc cargo rustfmt clippy git pkg-config clang curl jq python3 bubblewrap
+            rustc cargo rustfmt clippy git pkg-config clang curl jq python3 bubblewrap libsecret
           ]) ++ extras;
         } // extraAttrs);
         production = import ./nix/package.nix {
