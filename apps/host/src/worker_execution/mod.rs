@@ -55,6 +55,7 @@ pub(crate) struct WorkerRun {
     pub operation_id: String,
     pub slice: SliceDeclaration,
     pub specification: SpecificationRevision,
+    pub required_skills: String,
     pub checkpoint: Option<String>,
     pub answer: Option<Answer>,
     pub(crate) follow_up: Option<FollowUp>,

@@ -623,6 +623,7 @@ pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
                 selection: selected_model,
                 native_epoch,
                 specification: parse(ledger.specification.clone())?,
+                required_skills: String::new(),
                 operation_id: operation,
                 permission_mode: parse(format!("\"{selected}\""))?,
                 checkpoint,

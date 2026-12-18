@@ -86,6 +86,9 @@ impl WorkerRun {
                 .map_err(|_| self.reject_context("reference_encoding_failed"))?;
             self.append_task_field(&mut base, "references", &evidence)?;
         }
+        if !self.required_skills.is_empty() {
+            base = format!("{}\n\n{base}", self.required_skills.trim_start());
+        }
         if !native {
             base = self.prompt_with_chat(base)?;
         }

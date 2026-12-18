@@ -99,6 +99,12 @@ export function ProjectOnboarding(props: { project: Project; onClose: () => void
               <If when={run().state === "ready"}>
                 <TransitionCard title="Onboarding Ready">
                   <View class="gap-3 p-3">
+                    <If when={run().workflow_summary}>
+                      <Text class="text-xs font-semibold text-foreground">
+                        Required workflow skills
+                      </Text>
+                      <ChatMarkdown markdown={run().workflow_summary ?? ""} streaming={false} />
+                    </If>
                     <If when={run().draft?.agents_md}>
                       <Text class="text-xs font-semibold text-foreground">AGENTS.md</Text>
                       <Text class="font-mono text-xs text-foreground">

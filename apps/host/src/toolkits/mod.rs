@@ -5,8 +5,7 @@ mod domain;
 pub(crate) mod mcp;
 mod schema;
 pub(crate) mod scripts;
-#[path = "../skills/inventory.rs"]
-pub(crate) mod skill_inventory;
+pub(crate) use crate::projects::skill_inventory;
 mod skill_reader;
 mod snapshot;
 mod strict;

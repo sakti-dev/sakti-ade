@@ -95,6 +95,20 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     assert_eq!(
         git(&checkout, &["log", "-1", "--format=%ae"]),
         "setup@example.invalid"
+    let skill_id = id();
+    let directory = case.0.join("data/skills").join(&skill_id);
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("SKILL.md"),
+        "---\nname: tdd\ndescription: Use for test-first development.\n---\nTest workflow fixture.\n",
+    ).unwrap();
+    Connection::open(case.0.join("data/host.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO managed_skills VALUES (?1,'example/workflow','tdd','TDD',1)",
+            [&skill_id],
+        )
+        .unwrap();
     );
     assert_eq!(
         git(&checkout, &["diff", "--cached", "--name-only"]),
@@ -124,8 +138,39 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
         202,
     )
     .await;
-    host.poll(&route, |value| value["session"]["state"] == "discussing")
+    let question = host
+        .poll(&route, |value| value["session"]["state"] == "discussing")
         .await;
+    let prompt = question["session"]["history"][0]["assistant"]
+        .as_str()
+        .unwrap();
+    for role in ["Captain", "Specify", "Build", "Verify"] {
+        assert!(prompt.contains(&format!("**{role}**")));
+    }
+    assert!(prompt.contains("**Recommended:** `tdd`"));
+    assert!(!question.to_string().contains(&skill_id));
+    host.post(
+        &route,
+        &json!({"action":"message","text":"Q3 imaginary"}),
+        202,
+    )
+    .await;
+    assert!(
+        host.get(&route).await["session"]["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Answer Q1 through Q4")
+    );
+    host.post(
+        &route,
+        &json!({"action":"message","text":"Q1 none, Q2 none, Q3 yes, Q4 none"}),
+        202,
+    )
+    .await;
+    host.poll(&route, |value| {
+        value["session"]["history"][1]["assistant"] == "Which check command should I use?"
+    })
+    .await;
     assert_eq!(
         git(
             &desktop,
@@ -135,6 +180,13 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     );
     assert!(!desktop.join("AGENTS.md").exists());
     host.stop().await;
+    assert_eq!(ready["session"]["workflow_summary"], "- Build: tdd\n");
+    assert!(
+        ready["session"]["draft"]["agents_md"]
+            .as_str()
+            .unwrap()
+            .contains("## Workflow Skills")
+    );
 }
 
 #[tokio::test]

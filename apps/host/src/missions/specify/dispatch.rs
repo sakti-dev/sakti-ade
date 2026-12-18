@@ -2,6 +2,7 @@ use super::{
     Fault, INVALID, PendingReferences, PendingReview, ResultOf, STORE, Specify, artifacts, context,
     references, store,
 };
+use crate::projects::workflow_skills::{self, Role};
 use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::{Mission, MissionPhase, MissionTurn, SpecificationContent};
 use sakti_runtime_contract::{
@@ -105,8 +106,12 @@ impl Specify {
         .await
     }
 
-    async fn prepare(&self, job: &Job) -> ResultOf<(Mission, RunRequest, Option<RunPort>)> {
-        let mut m = self.mission(&job.mission).await?;
+    async fn prepare(
+        &self,
+        job: &Job,
+        m: Mission,
+    ) -> ResultOf<(Mission, RunRequest, Option<RunPort>)> {
+        let mut m = m;
         let m2 = m.clone();
         let id = job.id.clone();
         let n = job.revision;
@@ -176,7 +181,22 @@ impl Specify {
     }
 
     async fn execute(&self, job: Job, stop: watch::Receiver<bool>) -> ResultOf<()> {
-        let context = self.prepare(&job).await;
+        let mission = self.mission(&job.mission).await;
+        let skills = match &mission {
+            Ok(mission) if mission.phase == MissionPhase::Specify => {
+                workflow_skills::load(
+                    &self.0.root,
+                    mission
+                        .projects
+                        .iter()
+                        .map(|p| p.project_id.clone())
+                        .collect(),
+                    Role::Specify,
+                )
+                .await
+            }
+            _ => Ok(String::new()),
+        };
         let mut draft = None;
         let mut review = None;
         let mut proposed = None;
@@ -185,7 +205,24 @@ impl Specify {
             End::HostStop
         } else if self.cancelled(&job.id).await? {
             End::Cancelled
-        } else if let Ok((mission, mut req, intervention)) = context {
+        } else if let Err(message) = &skills {
+            let id = job.id.clone();
+            let message = message.clone();
+            self.write(move |c| {
+                c.execute(
+                    "UPDATE specify_turns SET reply=? WHERE turn_id=? AND state='running'",
+                    params![message, id],
+                )?;
+                Ok(())
+            })
+            .await?;
+            End::Fail(E::UnsupportedConfiguration, DispatchState::NotDispatched)
+        } else if let Ok(mission) = mission
+            && let Ok((mission, mut req, intervention)) = self.prepare(&job, mission).await
+        {
+            if let Ok(skills) = &skills {
+                req.instructions.push_str(skills);
+            }
             // Revision zero has no delivery gate yet. It can propose files,
             // but never request Build approval. No private draft pass gets tools.
             let selections = PendingReferences::default();
@@ -337,6 +374,14 @@ impl Specify {
         req.purpose = RunPurpose::SpecificationDraft;
         req.attempt_id = uuid::Uuid::new_v4().to_string();
         req.instructions = context::instructions(&m, current.as_ref(), true)?;
+        let skills = workflow_skills::load(
+            &self.0.root,
+            m.projects.iter().map(|p| p.project_id.clone()).collect(),
+            Role::Specify,
+        )
+        .await
+        .map_err(|_| Fault::Code("draft_failed"))?;
+        req.instructions.push_str(&skills);
         // Keep the already completed exchange whole. No clipping JSON or splitting UTF-8.
         let exchange = sakti_runtime_contract::ContextExchange {
             user: req.prompt,

@@ -226,7 +226,7 @@ for line in sys.stdin:
             assert not any(Path.cwd().iterdir())
             assert "saktiTools" not in p.get("_meta", {})
             history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
-            if not history:
+            if not history or current.startswith("Q1 none, Q2 none, Q3 yes, Q4 none"):
                 text = json.dumps({"message": "Which check command should I use?", "draft": None})
             else:
                 assert history[-1]["assistant"] == "Which check command should I use?"

@@ -49,6 +49,8 @@ A stale preflight, branch change, or conflict in a reviewed file returns `409` w
 
 The loopback Host accepts explicit installs from a public GitHub repository. The request selects a skill by its catalog slug. Client responses include `id`, `source`, `slug`, `name`, and `enabled`. Managed files live in the Host data directory. Enablement is a local preference for later runtime delivery.
 
+When Sakti has enabled skills, onboarding starts with a Host-generated round for Captain, Specify, Build, and Verify. The user can accept each recommendation, name other listed skills, or skip the round. The review exposes `workflow_summary`. On completion, the Host saves the selected installations for that Project and includes their names in a newly drafted `AGENTS.md`. Runtime startup loads instructions for the selected role and its Project scope. An unavailable required installation blocks the affected turn before dispatch.
+
 | Request | Result |
 | --- | --- |
 | `GET /v1/skills/managed` | `200` with `{"skills":[...]}` |

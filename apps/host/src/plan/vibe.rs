@@ -39,7 +39,7 @@ type PlanTools = Arc<
 
 #[derive(Clone)]
 pub(crate) struct Harness {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     pub(crate) run: RunPort,
     pub(crate) plan_tools: Arc<OnceLock<PlanTools>>,
 }
@@ -174,6 +174,25 @@ async fn execute(
     if *stop.borrow() {
         return Err(Code::HostInterrupted.into());
     }
+    let skills = match crate::projects::workflow_skills::load(
+        &harness.root,
+        turn.project_scope
+            .iter()
+            .map(|p| p.project_id.clone())
+            .collect(),
+        crate::projects::workflow_skills::Role::Captain,
+    )
+    .await
+    {
+        Ok(skills) => skills,
+        Err(message) => {
+            store
+                .append(&turn.request_id, &message)
+                .await
+                .map_err(|_| Code::HarnessFailed)?;
+            return Err(Code::HarnessFailed.into());
+        }
+    };
     if let Some(end) = deadline {
         let mut repos = explore::inventory(store, turn, stop, end).await?;
         let inventory = explore::listing(&mut repos);
@@ -221,6 +240,7 @@ async fn execute(
     }
     // Only the final, visible answer gets a one-turn grant. The inventory
     // selector uses the same RunPurpose, but never this port.
+    request.instructions.push_str(&skills);
     request.selection = answer;
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
         native.previous = previous.map(Arc::new);

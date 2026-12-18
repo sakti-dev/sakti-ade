@@ -130,6 +130,7 @@ fn case(agent: &str) -> Case {
             objective: "No tools".into(),
             depends_on: vec![],
         },
+        required_skills: String::new(),
         specification: serde_json::from_value(json!({"mission_id":mission,"revision":1,
             "origin":"user","source_turn_id":null,"content":{"markdown":"test","projects":[]}}))
         .unwrap(),

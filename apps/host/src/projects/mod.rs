@@ -5,6 +5,11 @@ pub(crate) mod git;
 )]
 pub(crate) mod settings;
 
+#[path = "../skills/access.rs"]
+pub(crate) mod skill_access;
+#[path = "../skills/inventory.rs"]
+pub(crate) mod skill_inventory;
+pub(crate) mod workflow_skills;
 use std::path::PathBuf;
 
 use sakti_protocol::ProjectHttpErrorCode as Error;

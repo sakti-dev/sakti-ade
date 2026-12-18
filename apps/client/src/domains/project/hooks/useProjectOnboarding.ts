@@ -7,6 +7,7 @@ type Session = {
   history: { user: string; assistant: string }[];
   draft: { agents_md: string | null; config: object | null } | null;
   notice: string | null;
+  workflow_summary?: string | null;
 };
 
 type Status =

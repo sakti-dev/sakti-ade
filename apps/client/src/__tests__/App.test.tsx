@@ -28,6 +28,7 @@ test("Project onboarding asks what to do with existing changes and completes the
     history: [{ user: "Inspect the Project", assistant: "Review the root instructions." }],
     draft: { agents_md: "# Instructions", config: null },
     notice: null,
+    workflow_summary: "- Build: tdd",
   };
   const submitted: unknown[] = [];
   const app = await open("../App.tsx", {
@@ -36,13 +37,25 @@ test("Project onboarding asks what to do with existing changes and completes the
       [planUrl]: empty,
       [projectsUrl]: { body: { projects: [project] } },
       [url]: () => ({
-        body: submitted.length
-          ? { session: { ...review, state: submitted.length === 1 ? "ready" : "done" } }
-          : preflight,
+        body:
+          submitted.length === 0
+            ? preflight
+            : {
+                session: {
+                  ...review,
+                  state: ["discussing", "ready", "done"][submitted.length - 1],
+                  history: [
+                    {
+                      user: "Set up this Project.",
+                      assistant: "❓ **Q3** - **Build**\n\n➡️ **Recommended:** `tdd`.",
+                    },
+                  ],
+                },
+              },
       }),
       [`POST ${url}`]: (request) => {
         submitted.push(JSON.parse(request.body!));
-        return { status: submitted.length === 1 ? 202 : 200, body: {} };
+        return { status: submitted.length < 3 ? 202 : 200, body: {} };
       },
     },
   });
@@ -55,11 +68,17 @@ test("Project onboarding asks what to do with existing changes and completes the
   await app.press("Set up Project");
   await app.waitFor("Keep changes as-is");
   await app.press("Keep changes as-is");
+  await app.waitFor("Message Onboarding agent");
+  const answers = "Q1 none, Q2 none, Q3 yes, Q4 none";
+  await app.type("label:Message Onboarding agent", answers);
+  await app.press("Send");
   await app.waitFor("AGENTS.md");
+  await app.waitFor("Required workflow skills");
   await app.press("Complete");
   await app.waitFor("✓ Project setup complete");
   expect(submitted).toEqual([
     { action: "start", token: "snapshot", commit_existing: false },
+    { action: "message", text: answers },
     { action: "complete", attempt: "review" },
   ]);
 });

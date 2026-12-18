@@ -188,6 +188,7 @@ assert "DUMMY_OPENAI_ONLY" not in " ".join(args)"#)
                 "id":"api","project_id":PROJECT,"title":"test","objective":"test","depends_on":[]
             }))
             .unwrap(),
+            required_skills: String::new(),
             specification: serde_json::from_value(json!({
                 "mission_id":MISSION,"revision":1,"origin":"user","source_turn_id":null,
                 "content":{"markdown":"implement tests","projects":[]}

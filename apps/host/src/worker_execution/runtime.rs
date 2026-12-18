@@ -554,7 +554,7 @@ impl Service {
     pub(super) async fn drive(&self, job: &Job, host: &Stop, local: &Stop, exit: &mut Exit) {
         let (events, mut rx) = mpsc::channel(16);
         let (stop, signal) = watch::channel(false);
-        let (port, run) = if let Some(native) = &exit.native {
+        let (port, mut run) = if let Some(native) = &exit.native {
             // Never launch after a stop that raced blocking inventory checks.
             let selected = tokio::select! {
                 biased;
@@ -592,6 +592,28 @@ impl Service {
             }
         } else {
             (self.port.clone(), job.run.clone())
+        };
+        run.required_skills = match crate::projects::workflow_skills::load(
+            &run.data_root,
+            vec![run.slice.project_id.clone()],
+            crate::projects::workflow_skills::Role::Build,
+        )
+        .await
+        {
+            Ok(skills) => skills,
+            Err(message) => {
+                let operation = run.operation_id.clone();
+                let _ = self
+                    .write(move |c| {
+                        c.execute(
+                            "UPDATE worker_runs SET output=? WHERE operation_id=? AND reaped=0",
+                            params![message, operation],
+                        )
+                    })
+                    .await;
+                exit.error = Some("unsupported_configuration");
+                return;
+            }
         };
         if super::stopping(host) || super::stopping(local) {
             return;

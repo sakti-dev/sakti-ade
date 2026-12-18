@@ -153,11 +153,32 @@ impl Ports {
                     } else {
                         "Never invoke tools or request files."
                     };
-                    let purpose = if request.follow_up.is_some() {
+                    let mut purpose = if request.follow_up.is_some() {
                         format!("{REVIEW} {policy} {FOLLOW_UP} {VERDICT}")
                     } else {
                         format!("{REVIEW} {policy} {VERDICT}")
                     };
+                    let skills = crate::projects::workflow_skills::load(
+                        &adapter.root,
+                        request
+                            .input
+                            .projects
+                            .iter()
+                            .map(|p| p.project_id.clone())
+                            .collect(),
+                        crate::projects::workflow_skills::Role::Verify,
+                    )
+                    .await;
+                    match skills {
+                        Ok(skills) => purpose.push_str(&skills),
+                        Err(message) => {
+                            let _ = output.send(RunEvent::TextDelta(message)).await;
+                            return Err(failure(
+                                RunErrorCode::UnsupportedConfiguration,
+                                DispatchState::NotDispatched,
+                            ));
+                        }
+                    }
                     adapter
                         .invoke(
                             request.run_id,
