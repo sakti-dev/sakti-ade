@@ -238,6 +238,8 @@ mod tests {
 
         let grant = Arc::new(Grant {
             root: root.path().to_owned(),
+            host: None,
+            stop: OnceLock::new(),
             operation: "turn".into(),
             selection: AgentSelection {
                 profile_id: None,

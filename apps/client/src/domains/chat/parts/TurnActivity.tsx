@@ -52,6 +52,11 @@ export function TurnActivity(props: {
   running: boolean;
   onOpenExplore?: (run: ExploreRun) => void;
 }) {
+  const runs = computed(() =>
+    props.onOpenExplore ? props.activity.calls.flatMap((call) => call.explore_run ?? []) : [],
+  );
+  const completed = computed(() => runs().filter((run) => run.status === "completed").length);
+  const active = computed(() => runs().filter((run) => run.status === "running").length);
   return (
     <ActivityDisclosure
       label={title(props.activity, props.running)}
@@ -64,51 +69,61 @@ export function TurnActivity(props: {
           </ActivityDisclosure>
         )}
       </If>
-      <Each of={props.activity.calls} key={(tool) => tool.ordinal}>
+      <Each
+        of={props.activity.calls.filter((call) => !props.onOpenExplore || !call.explore_run)}
+        key={(tool) => tool.ordinal}
+      >
         {(tool) => {
           const failure = () => {
             const status = tool().status;
             return status === "failed" || status === "interrupted" ? status : undefined;
           };
           return (
-            <If
-              when={props.onOpenExplore ? tool().explore_run : undefined}
-              else={
-                <ActivityDisclosure
-                  label={
-                    (tool().name ?? labels[tool().kind]) + (tool().path ? " · " + tool().path : "")
-                  }
-                  failure={failure()}
-                  icon={
-                    <ActivityIcon
-                      name={namedToolIcons.get(tool().name ?? "") ?? tool().kind}
-                      failed={!!failure()}
-                    />
-                  }
-                >
-                  <View selectable class="min-w-0 rounded-md bg-dock p-2">
-                    <Text class="font-mono text-xs text-foreground">
-                      {JSON.stringify(
-                        {
-                          tool: tool().name ?? tool().kind,
-                          ...(tool().path ? { path: tool().path } : {}),
-                          status: tool().status,
-                        },
-                        null,
-                        2,
-                      )}
-                    </Text>
-                  </View>
-                </ActivityDisclosure>
+            <ActivityDisclosure
+              label={
+                (tool().name ?? labels[tool().kind]) + (tool().path ? " · " + tool().path : "")
+              }
+              failure={failure()}
+              icon={
+                <ActivityIcon
+                  name={namedToolIcons.get(tool().name ?? "") ?? tool().kind}
+                  failed={!!failure()}
+                />
               }
             >
-              {(run) => (
-                <ExploreRunRow run={run()} onOpen={(item) => props.onOpenExplore?.(item)} />
-              )}
-            </If>
+              <View selectable class="min-w-0 rounded-md bg-dock p-2">
+                <Text class="font-mono text-xs text-foreground">
+                  {JSON.stringify(
+                    {
+                      tool: tool().name ?? tool().kind,
+                      ...(tool().path ? { path: tool().path } : {}),
+                      status: tool().status,
+                    },
+                    null,
+                    2,
+                  )}
+                </Text>
+              </View>
+            </ActivityDisclosure>
           );
         }}
       </Each>
+      <If when={runs().length > 0}>
+        <ActivityDisclosure
+          label={runs().length === 1 ? "1 subagent" : `${runs().length} subagents`}
+          icon={<ActivityIcon name="explore" />}
+        >
+          <Text class="px-2 text-xs text-muted-foreground">
+            {completed()} done{active() > 0 ? ` · ${active()} running` : ""}
+            {runs().length > completed() + active()
+              ? ` · ${runs().length - completed() - active()} stopped`
+              : ""}
+          </Text>
+          <Each of={runs()} key={(run) => run.id}>
+            {(run) => <ExploreRunRow run={run()} onOpen={(item) => props.onOpenExplore?.(item)} />}
+          </Each>
+        </ActivityDisclosure>
+      </If>
       <If when={props.activity.truncated}>
         <Text class="px-2 text-xs text-muted-foreground">Showing the first 64 tool calls.</Text>
       </If>

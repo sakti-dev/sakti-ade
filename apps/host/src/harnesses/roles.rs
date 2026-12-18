@@ -16,6 +16,7 @@ pub(super) enum Route {
     Plan,
     Verify,
     Onboarding,
+    Subagent,
 }
 
 impl Route {
@@ -45,7 +46,17 @@ impl Route {
             {
                 Self::Onboarding
             }
-            RunPurpose::Onboarding => return Err(E::PolicyUnsupported),
+            RunPurpose::Subagent
+                if grant.is_some_and(super::toolkits::Grant::is_subagent)
+                    && request.history.is_empty()
+                    && request.cwd
+                        == request
+                            .data_dir
+                            .join(format!("subagent-{}", request.attempt_id)) =>
+            {
+                Self::Subagent
+            }
+            RunPurpose::Onboarding | RunPurpose::Subagent => return Err(E::PolicyUnsupported),
             RunPurpose::Plan | RunPurpose::Verify => return Err(E::PolicyUnsupported),
             _ => return Ok(None),
         };

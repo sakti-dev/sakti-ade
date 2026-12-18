@@ -471,6 +471,7 @@ test("release fixture opens a distinct Explore chat tab per subagent run", async
   expect(app.shows("View exploration")).toBe(false);
   await app.type("id:plan-message", "Keep this Captain draft");
   await app.press("Worked for 2m 9s");
+  await app.press("label:2 subagents");
   await app.press("label:Open Explore run: API release checks");
   await app.waitFor("Inspect the API release checklist and flag blockers for Captain.");
   expect(app.shows("id:plan-message")).toBe(false);

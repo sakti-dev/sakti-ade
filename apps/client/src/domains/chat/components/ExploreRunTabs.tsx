@@ -1,6 +1,7 @@
 import { computed, signal, View, type JSX } from "nsh";
 import type { ChatActivity, ExploreRun } from "~/contracts/chat";
 import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
+import { subagentLabel } from "../parts/ExploreRunRow";
 import { ChatTurn } from "./ChatTurn";
 import { ChatWindow } from "./ChatWindow";
 
@@ -78,8 +79,8 @@ export function ExploreRunTabs(props: {
                   }
                 : {
                     id: tab.id,
-                    label: "Explore · " + runFor(tab.run).title,
-                    description: "Explore: " + runFor(tab.run).title,
+                    label: subagentLabel(runFor(tab.run)) + " · " + runFor(tab.run).title,
+                    description: subagentLabel(runFor(tab.run)) + ": " + runFor(tab.run).title,
                   },
             ),
           ]}
@@ -120,7 +121,7 @@ export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }
       turns={[props.run]}
       keyOf={(item) => item.id}
       transcriptId={"explore-transcript-" + props.run.id}
-      label={"Explore transcript: " + props.run.title}
+      label={subagentLabel(props.run) + " transcript: " + props.run.title}
       composerId={"explore-composer-" + props.run.id}
       showComposer={false}
       renderTurn={(item) => (
@@ -128,7 +129,7 @@ export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }
           userLabel={"Assigned by " + props.assignedBy}
           turn={{
             id: item().id,
-            author: "Explore",
+            author: subagentLabel(item()),
             userText: item().task,
             reply: item().reply,
             status: item().status,

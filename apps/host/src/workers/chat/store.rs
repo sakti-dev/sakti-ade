@@ -622,6 +622,7 @@ fn activity(
                 name: None,
                 path: row.get(2)?,
                 status,
+                explore_run: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

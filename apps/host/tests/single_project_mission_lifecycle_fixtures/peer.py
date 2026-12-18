@@ -148,7 +148,7 @@ def adjust(text, p):
 
 def coordinate(p):
     names, call = lifecycle(p)
-    assert names == {"tool_search","tool_call","explore","orchestration_status","message_worker","manage_work_slice","manage_script"}
+    assert names == {"tool_search","tool_call","explore","delegate_subagent","orchestration_status","message_worker","manage_work_slice","manage_script"}
     scripts = call("manage_script", {"action": "status"})
     assert len(scripts["projects"]) == 1 and scripts["runs"] == []
     status = call("orchestration_status", {})

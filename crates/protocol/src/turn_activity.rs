@@ -33,6 +33,19 @@ pub enum ToolStatus {
     Interrupted,
 }
 
+/// A durable agent invocation delegated from a parent conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRun {
+    pub id: String,
+    pub preset: String,
+    pub title: String,
+    pub task: String,
+    pub reply: String,
+    pub status: ToolStatus,
+    pub started_ms: u64,
+    pub ended_ms: Option<u64>,
+}
+
 /// Public metadata for one observed tool call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolActivity {
@@ -42,6 +55,8 @@ pub struct ToolActivity {
     pub name: Option<String>,
     pub path: Option<String>,
     pub status: ToolStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explore_run: Option<SubagentRun>,
 }
 
 /// Bounded activity associated with one conversation turn.

@@ -6,7 +6,7 @@ use rusqlite::{
     Connection, Error, OptionalExtension, Result, Transaction, TransactionBehavior, params,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::atomic::Ordering};
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 impl Session {
@@ -38,17 +38,6 @@ fn valid(name: &str, a: &Value) -> bool {
     match name {
         "list_missions" | "orchestration_status" => exact(a, &[]),
         "get_mission" => exact(a, &["mission_id"]) && text("mission_id", 36),
-        "explore" => {
-            exact(a, &["project_ids", "question"])
-                && text("question", 2048)
-                && a["project_ids"].as_array().is_some_and(|ids| {
-                    let mut seen = BTreeSet::new();
-                    (1..=8).contains(&ids.len())
-                        && ids
-                            .iter()
-                            .all(|id| bounded(id, 36).is_some_and(|s| seen.insert(s)))
-                })
-        }
         "message_worker" => {
             exact(a, &["slice_id", "text"]) && text("slice_id", 64) && text("text", 4096)
         }
@@ -130,44 +119,12 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
         Role::Adjustment(_)
         | Role::BuildRecovery { .. }
         | Role::Verify(_)
+        | Role::Subagent(_)
         | Role::Rework { .. } => {
             return Err(Error::InvalidQuery);
         }
     };
     let key = json!({"scope":scope,"arguments":args}).to_string();
-    // Git evidence is resolved from the original Project pins, without
-    // holding a writer lock. Re-authorize before admitting the findings.
-    let evidence = if name == "explore" {
-        let tx = db.transaction()?;
-        if !g.current(&tx)? {
-            return Err(Error::InvalidQuery);
-        }
-        if let Some(saved) = receipt(&tx, &g.operation, name, &key)? {
-            return Ok(saved);
-        }
-        let ids = typed::<Vec<String>>(&args["project_ids"]).ok_or(Error::InvalidQuery)?;
-        let (explore, mission) = match &g.role {
-            Role::Plan {
-                projects, explore, ..
-            } if ids.iter().all(|id| projects.iter().any(|(p, _)| p == id)) => (*explore, None),
-            Role::Leader {
-                mission, explore, ..
-            } => (*explore, Some(mission.as_str())),
-            Role::Build { mission, ports, .. } => (ports.explore, Some(mission.as_str())),
-            _ => return Err(Error::InvalidQuery),
-        };
-        let result = explore(
-            &tx,
-            &g.operation,
-            mission,
-            &ids,
-            args["question"].as_str().ok_or(Error::InvalidQuery)?,
-        )?;
-        tx.commit()?;
-        Some((mission, result))
-    } else {
-        None
-    };
     let read = matches!(
         name,
         "orchestration_status" | "list_missions" | "get_mission"
@@ -204,71 +161,59 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
         return Ok(saved);
     }
     tx.execute_batch("SAVEPOINT toolkit_effect")?;
-    let value = if let Some((mission, mut result)) = evidence {
-        if result.get("error").is_none() {
-            let id = Uuid::new_v4().to_string();
-            tx.execute(
-                "INSERT INTO toolkit_explorations VALUES(?,?,?,?,?)",
-                params![id, g.operation, mission, key, result.to_string()],
-            )?;
-            result["exploration_id"] = json!(id);
-        }
-        result
-    } else {
-        match &g.role {
-            Role::Worker {
+    let value = match &g.role {
+        Role::Worker {
+            mission,
+            build,
+            attempt,
+            round,
+            ..
+        } => {
+            let scope = Worker {
                 mission,
                 build,
                 attempt,
-                round,
-                ..
-            } => {
-                let scope = Worker {
-                    mission,
-                    build,
-                    attempt,
-                    round: *round,
-                    op: &g.operation,
-                };
-                scope.mutate(&tx, name, args)?
-            }
-            Role::Build {
-                mission,
-                build,
-                ports,
-                ..
-            } => {
-                let mut now = (ports.status)(&tx, mission, build)?;
-                now["recent"] = Value::Array(recent(&tx, build)?);
-                if observed.as_ref() != Some(&now) {
-                    json!({"error":"stale","next":"orchestration_status"})
-                } else if name == "manage_work_slice" {
-                    (ports.manage)(&tx, mission, build, args)?
-                } else if name == "message_worker" {
-                    let target = now["slices"].as_array().and_then(|v| {
-                        v.iter().find(|s| {
-                            s["id"] == args["slice_id"]
-                                && s["retired"] == false
-                                && s["integrated"] == false
-                        })
-                    });
-                    if let Some(aid) = target.and_then(|s| s["attempt"]["attempt_id"].as_str()) {
-                        (ports.message)(
-                            &tx,
-                            mission,
-                            args["slice_id"].as_str().ok_or(Error::InvalidQuery)?,
-                            aid,
-                            args["text"].as_str().ok_or(Error::InvalidQuery)?,
-                        )?
-                    } else {
-                        json!({"error":"blocked","reason":"no_current_attempt"})
-                    }
-                } else {
-                    return Err(Error::InvalidQuery);
-                }
-            }
-            _ => return Err(Error::InvalidQuery),
+                round: *round,
+                op: &g.operation,
+            };
+            scope.mutate(&tx, name, args)?
         }
+        Role::Build {
+            mission,
+            build,
+            ports,
+            ..
+        } => {
+            let mut now = (ports.status)(&tx, mission, build)?;
+            now["recent"] = Value::Array(recent(&tx, build)?);
+            if observed.as_ref() != Some(&now) {
+                json!({"error":"stale","next":"orchestration_status"})
+            } else if name == "manage_work_slice" {
+                (ports.manage)(&tx, mission, build, args)?
+            } else if name == "message_worker" {
+                let target = now["slices"].as_array().and_then(|v| {
+                    v.iter().find(|s| {
+                        s["id"] == args["slice_id"]
+                            && s["retired"] == false
+                            && s["integrated"] == false
+                    })
+                });
+                if let Some(aid) = target.and_then(|s| s["attempt"]["attempt_id"].as_str()) {
+                    (ports.message)(
+                        &tx,
+                        mission,
+                        args["slice_id"].as_str().ok_or(Error::InvalidQuery)?,
+                        aid,
+                        args["text"].as_str().ok_or(Error::InvalidQuery)?,
+                    )?
+                } else {
+                    json!({"error":"blocked","reason":"no_current_attempt"})
+                }
+            } else {
+                return Err(Error::InvalidQuery);
+            }
+        }
+        _ => return Err(Error::InvalidQuery),
     };
     if value.get("error").is_some() {
         tx.execute_batch("ROLLBACK TO toolkit_effect")?;

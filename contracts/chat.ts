@@ -157,13 +157,18 @@ export interface ChatChanges {
 export type ChatReadError = {
   code: "invalid_request" | "conversation_not_found" | "cursor_expired" | "store_unavailable";
 };
-export interface ExploreRun {
+export interface SubagentRun {
   id: string;
+  preset?: string;
   title: string;
   task: string;
   reply: string;
   status: "running" | "completed" | "failed" | "interrupted";
+  started_ms?: number;
+  ended_ms?: number | null;
 }
+
+export type ExploreRun = SubagentRun;
 
 export interface ChatToolActivity {
   ordinal: number;

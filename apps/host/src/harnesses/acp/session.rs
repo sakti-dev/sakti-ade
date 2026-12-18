@@ -698,14 +698,14 @@ pub(in super::super) async fn exchange_inner(
             bridge.arm();
         }
         let id = rpc.start("session/prompt", params).await?;
-        // A Pi provider may be quiet while preparing a tool call or
-        // continuing after its result. The overall exchange still has a
-        // fixed deadline and remains cancellable during that wait.
-        let frame_timeout = if rec.key() == "pi" && tools.is_some() {
-            Duration::from_secs(180)
-        } else {
-            Duration::from_secs(45)
-        };
+        // Tool calls are handled inside rpc.next. Explore can wait for a
+        // child turn before the parent emits another frame.
+        let frame_timeout =
+            if tools.is_some_and(|grant| rec.key() == "pi" || grant.allows_tool("explore")) {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(45)
+            };
         let mut total = 0;
         let mut nonblank = false;
         loop {

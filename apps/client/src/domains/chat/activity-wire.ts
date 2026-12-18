@@ -10,12 +10,16 @@ function exploreRun(value: unknown): value is ExploreRun {
     record(value) &&
     typeof value.id === "string" &&
     /^[a-zA-Z0-9_-]{1,80}$/.test(value.id) &&
+    (value.preset === undefined ||
+      (typeof value.preset === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(value.preset))) &&
+    (value.started_ms === undefined || positive(value.started_ms)) &&
+    (value.ended_ms === undefined || value.ended_ms === null || positive(value.ended_ms)) &&
     typeof value.title === "string" &&
     !!value.title.trim() &&
     value.title.length <= 128 &&
     typeof value.task === "string" &&
     !!value.task.trim() &&
-    value.task.length <= 4096 &&
+    value.task.length <= 8192 &&
     typeof value.reply === "string" &&
     value.reply.length <= 32768 &&
     (value.status === "running" ||
@@ -33,7 +37,8 @@ function toolActivity(value: unknown): value is ChatToolActivity {
     (value.name === undefined ||
       (typeof value.name === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value.name))) &&
     (value.explore_run === undefined ||
-      (value.name === "explore" && exploreRun(value.explore_run))) &&
+      ((value.name === "explore" || value.name === "delegate_subagent") &&
+        exploreRun(value.explore_run))) &&
     (value.kind === "read" ||
       value.kind === "edit" ||
       value.kind === "write" ||

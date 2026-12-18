@@ -130,6 +130,9 @@ impl Harnesses {
                 if tools.as_ref().is_some_and(|t| !t.claim(&req)) {
                     return Err(pre(E::PolicyUnsupported));
                 }
+                if let Some(grant) = &tools {
+                    grant.bind_stop(stop.clone());
+                }
                 let lease = h.lease().map_err(pre)?;
                 let job = tokio::spawn(async move {
                     let _lease = lease;
@@ -164,6 +167,7 @@ impl Harnesses {
                         RunPurpose::Verify => Some("verify"),
                         RunPurpose::Proposal
                         | RunPurpose::SpecificationDraft
+                        | RunPurpose::Subagent
                         | RunPurpose::Onboarding => None,
                     };
                     let input = turn::Input {

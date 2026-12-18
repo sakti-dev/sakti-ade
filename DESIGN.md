@@ -227,7 +227,7 @@ Place the expandable activity tree below the agent heading and above the reply. 
 
 Put the summary chevron immediately after the elapsed time. Reveal the local completion time at the far right only while the pointer is over the summary row.
 
-When an Explore activity has a child run, its row opens that run in a chat tab titled for the assigned scope. Keep the parent conversation mounted while switching tabs. Opening the same run again selects its existing tab. Closing the active Explore tab returns to the parent conversation.
+Group subagents in the parent turn’s activity disclosure. Keep their rows in launch order and update each row in place as the run progresses. Selecting a row opens its transcript in a chat tab titled for the task. Keep the parent conversation and draft mounted while switching tabs. Opening the same run again selects its existing tab, and closing the active child tab returns to the parent.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |

@@ -26,6 +26,8 @@ pub enum RunPurpose {
     Specify,
     /// Project onboarding proposal or follow-up using Host-supplied evidence.
     Onboarding,
+    /// A Host-owned child turn using its preset's read-only tools.
+    Subagent,
     /// Structured technical specification draft.
     SpecificationDraft,
     /// Independent Verify reviewer, separate from Leader rework.

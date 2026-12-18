@@ -1,6 +1,6 @@
 //! Durable public receipts for calls made through the Host's toolkit gateway.
 use rusqlite::{Connection, OptionalExtension, Result, params};
-use sakti_protocol::{ToolActivity, ToolKind, ToolStatus, TurnActivity};
+use sakti_protocol::{SubagentRun, ToolActivity, ToolKind, ToolStatus, TurnActivity};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DISPLAY_LIMIT: usize = 64;
@@ -34,6 +34,12 @@ pub(crate) fn install(c: &Connection) -> Result<()> {
     c.prepare(
         "SELECT scope,turn_id,ordinal,name,started_ms,ended_ms,failed FROM conversation_tool_calls",
     )?;
+    c.execute_batch(include_str!("../../sql/migrations/startup-subagents.sql"))?;
+    c.prepare(
+        "SELECT id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,reply,status,started_ms,ended_ms,result_json
+         FROM subagent_runs",
+    )?;
+    c.execute("UPDATE subagent_runs SET status='interrupted',ended_ms=max(started_ms,?1) WHERE status='running'", [now()])?;
     Ok(())
 }
 
@@ -115,10 +121,17 @@ pub(crate) fn read(
             activity.truncated = true;
             break;
         }
+        let ordinal = row.get(0)?;
+        let name: String = row.get(1)?;
         activity.calls.push(ToolActivity {
-            ordinal: row.get(0)?,
+            ordinal,
             kind: ToolKind::Other,
-            name: Some(row.get(1)?),
+            explore_run: if matches!(name.as_str(), "explore" | "delegate_subagent") {
+                subagent(c, scope, id, ordinal)?
+            } else {
+                None
+            },
+            name: Some(name),
             path: None,
             status: match row.get(2)? {
                 Some(false) => ToolStatus::Completed,
@@ -129,4 +142,35 @@ pub(crate) fn read(
         });
     }
     Ok(activity)
+}
+
+fn subagent(
+    c: &Connection,
+    scope: Scope,
+    parent: &str,
+    ordinal: u32,
+) -> Result<Option<SubagentRun>> {
+    c.query_row(
+        "SELECT id,preset,title,task,reply,status,started_ms,ended_ms FROM subagent_runs
+         WHERE parent_scope=?1 AND parent_id=?2 AND parent_ordinal=?3",
+        params![scope.key(), parent, ordinal],
+        |r| {
+            Ok(SubagentRun {
+                id: r.get(0)?,
+                preset: r.get(1)?,
+                title: r.get(2)?,
+                task: r.get(3)?,
+                reply: r.get(4)?,
+                status: match r.get::<_, String>(5)?.as_str() {
+                    "running" => ToolStatus::Running,
+                    "completed" => ToolStatus::Completed,
+                    "failed" => ToolStatus::Failed,
+                    _ => ToolStatus::Interrupted,
+                },
+                started_ms: r.get(6)?,
+                ended_ms: r.get(7)?,
+            })
+        },
+    )
+    .optional()
 }

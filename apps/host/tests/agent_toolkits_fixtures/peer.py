@@ -55,7 +55,7 @@ def propose(current, tools, invoke):
     names = {tool["name"] for tool in tools}
     expected = {name, "tool_search", "tool_call"}
     if current == "refs-replace":
-        expected.update({"request_build_approval", "explore"})
+        expected.update({"request_build_approval", "explore", "delegate_subagent"})
     assert names == expected
     schema = next(t["inputSchema"] for t in tools if t["name"] == name)
     assert schema["required"] == ["references"] and not schema["additionalProperties"]
@@ -124,7 +124,7 @@ def staged(meta, current):
 
     if current.startswith("refs-"):
         return propose(current, listing["tools"], invoke)
-    expected = {"explore", "tool_search", "tool_call"}
+    expected = {"explore", "delegate_subagent", "tool_search", "tool_call"}
     expected.update({"create_mission", "list_missions", "get_mission"} if current.startswith("plan-")
                     else {"request_build_approval", "propose_mission_references"})
     assert {t["name"] for t in listing["tools"]} == expected
@@ -150,11 +150,21 @@ def staged(meta, current):
             args["brief"]["exploration_ids"] = [listing["exploration_id"]]
             excluded = (root / "excluded").read_text()
             invoke(dict(args, projects=[dict(args["projects"][0], project_id=excluded)]), -32602)
-            query = {"project_ids":[project["project_id"]],"question":"source"}
+            query = {"project_ids":[project["project_id"]],"question":"source",
+                     "title":"Trace source", "handoff":"Find the committed marker."}
             invoke(dict(query,project_ids=[excluded]), -32602, name="explore")
             evidence = invoke(query, name="explore")
-            assert evidence["exploration_id"] and evidence["projects"][0]["project_id"] == project["project_id"]
+            assert evidence["status"] == "completed", evidence
+            assert evidence["findings"] == "Found the committed source."
+            assert evidence["projects"][0]["project_id"] == project["project_id"]
             assert invoke(query, name="explore") == evidence
+            task = {"preset":"general", "project_ids":[], "question":"Compare these tradeoffs.",
+                    "title":"Independent assessment", "handoff":"Prefer a small change."}
+            invoke(dict(task, preset="unknown"), -32602, name="delegate_subagent")
+            invoke(dict(task, preset="explore"), -32602, name="delegate_subagent")
+            delegated = invoke(task, name="delegate_subagent")
+            assert delegated["preset"] == "general" and delegated["status"] == "completed", delegated
+            assert delegated["findings"] == "The smaller change is easier to review."
         invoke({"revision": 1}, -32602, name="request_build_approval")
         invoke(dict(args, origin_request_id=other), -32602)
         invoke(dict(args, projects=[dict(args["projects"][0], project_id=other)]), -32602)
@@ -240,6 +250,35 @@ for line in sys.stdin:
                         "config": {"scripts": [{"name": "check", "command": "make check", "mode": "task", "cwd": "."}]},
                     },
                 })
+        elif "You are a Sakti subagent" in instructions:
+            assert Path.cwd().name.startswith("subagent-")
+            assert json.loads(p["prompt"][1]["text"].split(": ", 1)[1]) == []
+            assert current == "Independent assessment\n\nCompare these tradeoffs.\n\nContext from parent:\nPrefer a small change."
+            assert json.loads(instructions.split("Pinned Project evidence (JSON): ", 1)[1])["projects"] == []
+            text = "The smaller change is easier to review."
+        elif "You are an Explore subagent" in instructions:
+            assert Path.cwd().name.startswith("subagent-") and not any(Path.cwd().iterdir())
+            assert json.loads(p["prompt"][1]["text"].split(": ", 1)[1]) == []
+            assert current == "Trace source\n\nsource\n\nContext from parent:\nFind the committed marker."
+            meta = p["_meta"]["saktiTools"]
+            auth = {"sessionId": session, "binding": meta["binding"]}
+            listing = rpc(meta["list"], auth)
+            assert {tool["name"] for tool in listing["tools"]} == {"find_explore_files", "read_explore_file"}
+            project, = json.loads(instructions.split("Pinned Project evidence (JSON): ", 1)[1])["projects"]
+            read = dict(auth, name="read_explore_file")
+            rpc(meta["call"], dict(auth, name="create_mission", arguments={}), -32602)
+            rpc(meta["call"], dict(read, arguments={"project_id": other, "path": "source.txt"}), -32602)
+            files = rpc(meta["call"], dict(auth, name="find_explore_files",
+                                           arguments={"project_id": project["project_id"], "query": "SOURCE"}))
+            assert files["paths"] == ["source.txt"]
+            reply = rpc(meta["call"], dict(read, arguments={"project_id": project["project_id"], "path": "source.txt"}))
+            assert reply["text"] and reply["commit"] == project["commit"]
+            (root / "reached-explore-child").touch()
+            deadline = time.monotonic() + 12
+            while (root / "hold-explore-child").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            text = "Found the committed source."
         elif role_case and Path.cwd().name == "plan-cwd":
             assert "saktiTools" in p["_meta"] and "Captain" in instructions
             meta = p["_meta"]["saktiTools"]

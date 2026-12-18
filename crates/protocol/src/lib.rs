@@ -90,7 +90,7 @@ pub use specify::SpecificationConflictCode;
 pub use build::BuildConflictCode;
 
 mod turn_activity;
-pub use turn_activity::{ToolActivity, ToolKind, ToolStatus, TurnActivity};
+pub use turn_activity::{SubagentRun, ToolActivity, ToolKind, ToolStatus, TurnActivity};
 
 mod skills;
 pub use skills::{

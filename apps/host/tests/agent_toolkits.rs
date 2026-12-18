@@ -575,7 +575,7 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
     assert!(adapter.contains("Scope: Captain. Granted Projects (data): []."));
     assert!(
         adapter.contains(
-            "Sakti tools: create_mission, list_missions, get_mission, explore, read_skill"
+            "Sakti tools: create_mission, list_missions, get_mission, explore, delegate_subagent, read_skill"
         )
     );
     assert_eq!(
@@ -674,11 +674,30 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
     )
     .unwrap();
     case.hold("plan-stage");
+    case.hold("explore-child");
     let origin = id();
     let request = json!({
         "request_id":origin,"text":"plan-stage","project_ids":[project["project_id"]]
     });
     host.post(PLAN, &request, 202).await;
+    case.reached("explore-child").await;
+    let plan = host.get("/v1/plan").await;
+    let exploring = plan["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|turn| turn["request_id"] == origin)
+        .unwrap();
+    let child = exploring["activity"]["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|call| call.get("explore_run"))
+        .unwrap();
+    assert_eq!(child["title"], "Trace source");
+    assert_eq!(child["status"], "running");
+    assert!(child["ended_ms"].is_null());
+    case.release("explore-child");
     case.reached("plan-stage").await;
     let plan_activity = host.get("/v1/plan").await;
     let running = plan_activity["turns"]
@@ -701,11 +720,21 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
                 .any(|call| call["name"] == name && call["status"] == status)
         );
     }
-    assert!(
-        calls
-            .iter()
-            .all(|call| call["path"].is_null() && call.as_object().unwrap().len() == 5)
+    assert!(calls.iter().all(|call| call["path"].is_null()));
+    let completed_child: Vec<_> = calls
+        .iter()
+        .filter_map(|call| call.get("explore_run"))
+        .collect();
+    assert_eq!(completed_child.len(), 2);
+    assert_eq!(completed_child[0]["id"], child["id"]);
+    assert_eq!(completed_child[0]["status"], "completed");
+    assert_eq!(completed_child[0]["reply"], "Found the committed source.");
+    assert_eq!(completed_child[1]["preset"], "general");
+    assert_eq!(
+        completed_child[1]["reply"],
+        "The smaller change is easier to review."
     );
+    assert_eq!(count(&case, "subagent_runs"), 2);
     let query = format!("/v1/mission-proposals?origin_request_id={origin}");
     assert_eq!(host.get(&query).await["proposals"], json!([]));
     assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
