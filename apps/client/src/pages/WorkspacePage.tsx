@@ -70,6 +70,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
   const selectedProject = () =>
     projects.projects().find((project) => project.project_id === activeProject()) ??
     projects.projects()[0];
+  const preview = props.previewMission !== undefined;
   const addingProject = signal(false);
   const sidebarOpen = signal(true);
   const missionHeader = signal<{ render: () => JSX.Element } | null>(null);
@@ -103,8 +104,10 @@ export function WorkspacePage(props: { previewMission?: string }) {
   const gitOpen = () => navigation.section() === "git";
   const files = useRepositoryFiles(
     navigation.missionId,
-    () => filesOpen() && sidebarOpen(),
+    () => filesOpen() && sidebarOpen() && !navigation.settingsOpen() && !addingProject(),
     () => gitOpen() && sidebarOpen() && !navigation.settingsOpen() && !addingProject(),
+    selectedProject,
+    preview,
   );
   const inboxOpen = () => navigation.section() === "inbox";
   const contextOpen = () => navigation.section() === "context";
@@ -113,7 +116,8 @@ export function WorkspacePage(props: { previewMission?: string }) {
     navigation.missionId,
     () => !navigation.settingsOpen() && ((scriptsOpen() && sidebarOpen()) || terminal.visible()),
     () => terminal.visible.set(true),
-    activeProject,
+    () => selectedProject()?.project_id ?? null,
+    () => (preview ? null : (selectedProject()?.project_id ?? null)),
   );
   const paneLeft = () => railColumnWidth + (sidebarOpen() ? workspaceSidebarWidth() : 0);
   const visibleMissionHeaders = () => {
@@ -265,6 +269,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
           />
           <GitSidebar
             files={files}
+            mission={navigation.missionId()}
             visible={gitOpen() && sidebarOpen()}
             searchRef={(node) => {
               gitSearch = node;
@@ -281,7 +286,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
           </View>
           <ScriptsSidebar
             visible={scriptsOpen() && sidebarOpen()}
-            mission={navigation.missionId()}
+            preview={preview && !navigation.missionId()}
             scripts={scripts}
             treeRef={(node) => {
               scriptsTree = node;
@@ -356,10 +361,14 @@ export function WorkspacePage(props: { previewMission?: string }) {
                       <ContextPane
                         snapshot={id() === "captain" ? captainContext : missionContext}
                         navigation={context}
-                        onFile={(reference) => {
-                          files.openSampleReference(reference.project, reference.path);
-                          openSection("files");
-                        }}
+                        onFile={
+                          preview
+                            ? (reference) => {
+                                files.openSampleReference(reference.project, reference.path);
+                                openSection("files");
+                              }
+                            : undefined
+                        }
                       />
                     )}
                   </Each>
@@ -377,7 +386,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
                   <TerminalPanel
                     panel={terminal}
                     fontFamily={terminalFont.family()}
-                    mission={navigation.missionId()}
                     scripts={scripts}
                   />
                 </View>

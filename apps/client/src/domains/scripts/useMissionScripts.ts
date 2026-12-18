@@ -35,7 +35,7 @@ interface Inventory {
 interface Manual {
   id: string;
   name: string;
-  mission: string;
+  scope: string;
   project?: ScriptProject;
 }
 type Managed =
@@ -93,8 +93,11 @@ export function useMissionScripts(
   visible: () => boolean,
   openTerminal: () => void,
   preferredProject: () => string | null,
+  checkout: () => string | null,
 ) {
-  const data = signal<{ mission: string; data: Inventory } | null>(null);
+  const scope = () =>
+    mission() ? "/v1/missions/" + mission() : checkout() ? "/v1/projects/" + checkout() : "";
+  const data = signal<{ scope: string; data: Inventory } | null>(null);
   const error = signal<string | null>(null);
   const selection = signal<Record<string, Selection | undefined>>({});
   const pending = signal<string[]>([]);
@@ -106,11 +109,11 @@ export function useMissionScripts(
 
   const current = (): Inventory => {
     const value = data();
-    return value?.mission === mission() ? value.data : empty;
+    return value?.scope === scope() ? value.data : empty;
   };
-  const selected = () => selection()[mission()];
-  const setSelected = (item?: Selection) => selection.set({ ...selection(), [mission()]: item });
-  const manuals = computed(() => manual().filter((entry) => entry.mission === mission()));
+  const selected = () => selection()[scope()];
+  const setSelected = (item?: Selection) => selection.set({ ...selection(), [scope()]: item });
+  const manuals = computed(() => manual().filter((entry) => entry.scope === scope()));
   const projectForScript = (id: string) =>
     current().projects.find((p) => id.startsWith(p.id + ":"));
   const findRun = (id: string) => current().runs.find((run) => run.script_id === id);
@@ -129,9 +132,9 @@ export function useMissionScripts(
   }
   async function refresh(id: string, controller: AbortController) {
     const generation = ++revision;
-    const accept = () => mission() === id && !controller.signal.aborted && generation === revision;
+    const accept = () => scope() === id && !controller.signal.aborted && generation === revision;
     try {
-      const response = await fetch(hostOrigin + "/v1/missions/" + id + "/scripts", {
+      const response = await fetch(hostOrigin + id + "/scripts", {
         cache: "no-store",
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
       });
@@ -139,19 +142,19 @@ export function useMissionScripts(
       const body: unknown = await response.json();
       if (!inventory(body)) throw new Error();
       if (accept()) {
-        data.set({ mission: id, data: body });
+        data.set({ scope: id, data: body });
         error.set(null);
       }
     } catch {
-      if (accept()) error.set("Could not load Mission scripts.");
+      if (accept()) error.set("Could not load scripts for this checkout.");
     }
   }
   effect(() => {
-    const id = mission();
+    const id = scope();
     const shown = visible();
     stopPolling();
-    if (!shown || !id) return;
     untracked(() => error.set(null));
+    if (!shown || !id) return;
     const controller = new AbortController();
     poll = controller;
     async function tick() {
@@ -163,13 +166,13 @@ export function useMissionScripts(
   cleanup(stopPolling);
 
   async function control(id: string, action: Control) {
-    const target = mission();
+    const target = scope();
     const key = target + ":" + id;
     if (!target || pending().includes(key)) return;
     pending.set([...pending(), key]);
     let message: string | null = null;
     try {
-      const response = await fetch(hostOrigin + "/v1/missions/" + target + "/scripts", {
+      const response = await fetch(hostOrigin + target + "/scripts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, script_id: id }),
@@ -186,9 +189,9 @@ export function useMissionScripts(
       message = "Could not " + action + " this script.";
     } finally {
       pending.set(pending().filter((request) => request !== key));
-      if (mission() === target && poll && !poll.signal.aborted) {
+      if (scope() === target && poll && !poll.signal.aborted) {
         await refresh(target, poll);
-        if (message && mission() === target) error.set(message);
+        if (message && scope() === target) error.set(message);
       }
     }
   }
@@ -233,12 +236,12 @@ export function useMissionScripts(
 
   function newTerminal() {
     const project = manualProject();
-    if (mission() && !project) return;
+    if (scope() && !project) return;
     const index = ++serial;
     const entry = {
       id: "terminal:" + index,
       name: index === 1 ? "Local shell" : "Shell " + index,
-      mission: mission(),
+      scope: scope(),
       project,
     };
     manual.set([...manual(), entry]);
@@ -257,6 +260,7 @@ export function useMissionScripts(
     else setSelected();
   }
   return {
+    scope,
     current,
     error,
     selected,
@@ -265,12 +269,12 @@ export function useMissionScripts(
     standaloneScripts,
     manuals,
     allManuals: manual,
-    busy: (id: string) => pending().includes(mission() + ":" + id),
+    busy: (id: string) => pending().includes(scope() + ":" + id),
     selectScript,
     selectSplit,
     selectTerminal,
     newTerminal,
     closeTerminal,
-    canOpenTerminal: () => !mission() || !!manualProject(),
+    canOpenTerminal: () => !scope() || !!manualProject(),
   };
 }

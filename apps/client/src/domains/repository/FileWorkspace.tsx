@@ -38,7 +38,7 @@ function SourceView(props: { path: string; project: string; source: string }) {
   );
 }
 
-function RepositoryDiff(props: { project: string; patch: string; path?: string }) {
+function RepositoryDiff(props: { project: string; patch: string; path?: string; notice?: string }) {
   let diff: DiffViewRef | undefined;
   return (
     <>
@@ -47,6 +47,9 @@ function RepositoryDiff(props: { project: string; patch: string; path?: string }
           {props.project + " / " + (props.path ?? "All changes")}
         </Text>
       </View>
+      <If when={props.notice}>
+        <Text class="px-4 py-2 text-xs text-muted-foreground">{props.notice}</Text>
+      </If>
       <DiffView
         ref={(node) => {
           diff = node;
@@ -118,7 +121,11 @@ export function FileWorkspace(props: {
       else={
         <View class="min-h-0 flex-1 items-center justify-center p-4">
           <Text class="text-sm text-muted-foreground">
-            {props.git ? "Open a change from the sidebar." : "Open a file from the sidebar."}
+            {!files.hasScope()
+              ? "No Project open."
+              : props.git
+                ? "Open a change from the sidebar."
+                : "Open a file from the sidebar."}
           </Text>
         </View>
       }
@@ -140,7 +147,11 @@ export function FileWorkspace(props: {
             return (
               <View class={tab.id === files.activeId() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
                 {tab.kind === "file" ? (
-                  <SourceView path={tab.file.path} project={project} source={tab.file.source} />
+                  <SourceView
+                    path={tab.file.path}
+                    project={project}
+                    source={activeSource(entry())}
+                  />
                 ) : tab.kind === "mission-diff" ? (
                   <MissionDiffView
                     changeId={tab.changeId}
@@ -149,7 +160,12 @@ export function FileWorkspace(props: {
                     projects={files.missionGit.current()?.projects ?? []}
                   />
                 ) : (
-                  <RepositoryDiff project={project} path={tab.change?.path} patch={tab.patch} />
+                  <RepositoryDiff
+                    project={project}
+                    path={tab.change?.path}
+                    patch={activePatch(entry())}
+                    notice={tab.notice}
+                  />
                 )}
               </View>
             );
@@ -158,4 +174,12 @@ export function FileWorkspace(props: {
       </View>
     </If>
   );
+}
+
+function activePatch(tab: ReturnType<ReturnType<typeof useRepositoryFiles>["tabs"]>[number]) {
+  return tab.kind === "diff" ? tab.patch : "";
+}
+
+function activeSource(tab: ReturnType<ReturnType<typeof useRepositoryFiles>["tabs"]>[number]) {
+  return tab.kind === "file" ? tab.file.source : "";
 }

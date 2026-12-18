@@ -10,6 +10,11 @@ import {
 import { useMissionWorktreeFiles } from "./useMissionWorktreeFiles";
 import { useMissionGit } from "./mission-git/useMissionGit";
 import type { MissionChange } from "./mission-git/changes";
+import type { checkoutChanges } from "./mission-git/changes";
+import type { Project } from "~/domains/project/projects-api";
+import { useProjectRepository } from "./useProjectRepository";
+
+export type RepositoryChange = Change | ReturnType<typeof checkoutChanges>["entries"][number];
 
 export function fileName(path: string) {
   return path.slice(path.lastIndexOf("/") + 1);
@@ -40,7 +45,7 @@ function makeTree(paths: readonly string[], query: string) {
 
 type RepositoryTab = { id: string; projectName: string; scope: string; mission?: string } & (
   | { kind: "file"; file: SampleFile }
-  | { kind: "diff"; change: Change | null; patch: string }
+  | { kind: "diff"; change: RepositoryChange | null; patch: string; notice?: string }
   | { kind: "mission-diff"; changeId: string | null; path?: string }
 );
 
@@ -48,9 +53,18 @@ export function useRepositoryFiles(
   missionId: () => string,
   visible: () => boolean,
   gitVisible: () => boolean,
+  project: () => Project | undefined,
+  preview: boolean,
 ) {
   const worktree = useMissionWorktreeFiles(missionId, visible);
   const missionGit = useMissionGit(missionId, gitVisible);
+  const local = useProjectRepository(
+    () => (!missionId() && !preview ? project() : undefined),
+    visible,
+    gitVisible,
+  );
+  const showingSamples = () => preview && !missionId();
+  const browsingProject = () => !missionId() && !preview && !!project();
   const projectId = signal<SampleProjectId>("api");
   const queries = signal<Record<SampleProjectId, string>>({ api: "", desktop: "" });
   const expandedFolders = signal<Record<SampleProjectId, string[]>>({
@@ -62,17 +76,28 @@ export function useRepositoryFiles(
   const treeSelection = signal<Record<string, string>>({});
   const allTabs = signal<RepositoryTab[]>([]);
   const selectedTab = signal<string | null>(null);
-  const tabs = () => allTabs().filter((tab) => (tab.mission ?? "") === missionId());
-  const activeId = () => (tabs().some((tab) => tab.id === selectedTab()) ? selectedTab() : null);
+  const tabs = () =>
+    allTabs().filter((tab) =>
+      missionId()
+        ? tab.mission === missionId()
+        : !tab.mission && (preview || tab.scope === project()?.project_id),
+    );
+  const activeId = () =>
+    tabs().some((tab) => tab.id === selectedTab()) ? selectedTab() : (tabs()[0]?.id ?? null);
   const lastOpened = signal<{ id: string } | null>(null);
 
   const query = () => queries()[projectId()];
-  const fileScope = () => (missionId() ? worktree.key() : projectId());
-  const fileQuery = () => (missionId() ? (worktreeQueries()[fileScope()] ?? "") : query());
+  const fileScope = () =>
+    missionId() ? worktree.key() : showingSamples() ? projectId() : (project()?.project_id ?? "");
+  const fileQuery = () => (showingSamples() ? query() : (worktreeQueries()[fileScope()] ?? ""));
   const fileFilter = () => fileQuery().trim().toLowerCase();
   const tree = computed(() =>
     makeTree(
-      missionId() ? worktree.paths() : repositories[projectId()].files.map(({ path }) => path),
+      missionId()
+        ? worktree.paths()
+        : showingSamples()
+          ? repositories[projectId()].files.map(({ path }) => path)
+          : local.paths(),
       fileFilter(),
     ),
   );
@@ -103,10 +128,26 @@ export function useRepositoryFiles(
       });
       return;
     }
-    openSampleReference(projectId(), path);
+    if (showingSamples()) {
+      openSampleReference(projectId(), path);
+    } else if (browsingProject()) {
+      void local.read(path).then((result) => {
+        if (!result || !browsingProject() || project()?.project_id !== result.project.project_id)
+          return;
+        const scope = result.project.project_id;
+        openTab({
+          id: "file:" + scope + ":" + path,
+          scope,
+          projectName: result.project.name,
+          kind: "file",
+          file: result.file,
+        });
+      });
+    }
   }
 
   function openSampleReference(project: SampleProjectId, path: string) {
+    if (!preview) return;
     const file = repositories[project].files.find((entry) => entry.path === path);
     if (!file) return;
     const mission = missionId();
@@ -120,20 +161,33 @@ export function useRepositoryFiles(
     });
   }
 
-  function diffTabId(change: Change | null) {
-    const key = change ? change.stage + ":" + change.path : "all";
-    return "diff:" + projectId() + ":" + key;
+  function diffTabId(change: RepositoryChange | null) {
+    const key = !change ? "all" : "key" in change ? change.key : change.stage + ":" + change.path;
+    return "diff:" + fileScope() + ":" + key;
   }
 
-  function openDiff(change: Change | null) {
-    const project = projectId();
+  const checkoutChanges = () =>
+    showingSamples() ? changes[projectId()] : (local.changes()?.entries ?? []);
+  function openDiff(change: RepositoryChange | null) {
+    if (!showingSamples() && !browsingProject()) return;
+    const patch =
+      change?.patch ??
+      checkoutChanges()
+        .map((entry) => entry.patch)
+        .join("");
     openTab({
       id: diffTabId(change),
-      scope: project,
-      projectName: repositories[project].name,
+      scope: fileScope(),
+      projectName: showingSamples() ? repositories[projectId()].name : (project()?.name ?? ""),
       kind: "diff",
       change,
-      patch: change?.patch ?? changes[project].map((entry) => entry.patch).join(""),
+      patch,
+      notice:
+        change && "notice" in change
+          ? change.notice
+          : !patch
+            ? "No text diffs available."
+            : undefined,
     });
   }
 
@@ -167,9 +221,10 @@ export function useRepositoryFiles(
   function closeTab(id: string) {
     const index = tabs().findIndex((tab) => tab.id === id);
     if (index < 0) return;
+    const wasActive = activeId() === id;
     const remaining = tabs().filter((tab) => tab.id !== id);
     allTabs.update((entries) => entries.filter((tab) => tab.id !== id));
-    if (selectedTab() !== id) return;
+    if (!wasActive) return;
     const next = remaining[index - 1] ?? remaining[index];
     if (next) selectTab(next.id);
     else selectedTab.set(null);
@@ -179,26 +234,41 @@ export function useRepositoryFiles(
     projectId,
     query,
     fileQuery,
-    showingSamples: () => !missionId(),
+    showingSamples,
+    browsingProject,
+    hasScope: () => !!missionId() || showingSamples() || browsingProject(),
+    checkoutChanges,
+    gitNotice: local.gitNotice,
+    gitIncomplete: () => !preview && !!local.changes()?.incomplete,
+    checkoutKey: fileScope,
     fileProjects: (): { id: string; name: string }[] =>
       missionId()
         ? worktree.projects()
-        : projectIds.map((id) => ({ id, name: repositories[id].name })),
-    fileProjectId: () => (missionId() ? worktree.currentProject()?.id : projectId()),
+        : showingSamples()
+          ? projectIds.map((id) => ({ id, name: repositories[id].name }))
+          : [],
+    fileProjectId: () => (missionId() ? worktree.currentProject()?.id : fileScope()),
     fileProjectName: () =>
-      missionId() ? worktree.currentProject()?.name : repositories[projectId()].name,
+      missionId()
+        ? worktree.currentProject()?.name
+        : showingSamples()
+          ? repositories[projectId()].name
+          : project()?.name,
     selectFileProject: (id: string) => {
       if (missionId()) worktree.selectProject(id);
       else if (id === "api" || id === "desktop") projectId.set(id);
     },
-    fileNotice: () => (missionId() ? worktree.notice() : null),
-    fileError: () => (missionId() ? worktree.openError() : null),
-    incomplete: () => !!missionId() && worktree.incomplete(),
+    fileNotice: () =>
+      missionId() ? worktree.notice() : showingSamples() ? null : local.fileNotice(),
+    fileError: () =>
+      missionId() ? worktree.openError() : showingSamples() ? null : local.openError(),
+    incomplete: () => (missionId() ? worktree.incomplete() : !preview && local.incomplete()),
     modified: (path: string) =>
-      !missionId() &&
-      repositories[projectId()].files.some(
-        (file) => file.path === path && "modified" in file && file.modified,
-      ),
+      showingSamples()
+        ? repositories[projectId()].files.some(
+            (file) => file.path === path && "modified" in file && file.modified,
+          )
+        : browsingProject() && checkoutChanges().some((change) => change.path === path),
     tree,
     tabs,
     activeId,
@@ -207,17 +277,17 @@ export function useRepositoryFiles(
     expanded: () =>
       fileFilter()
         ? tree().folders
-        : missionId()
-          ? (worktreeFolders()[fileScope()] ?? [])
-          : expandedFolders()[projectId()],
+        : showingSamples()
+          ? expandedFolders()[projectId()]
+          : (worktreeFolders()[fileScope()] ?? []),
     setQuery: (value: string) => queries.set({ ...queries(), [projectId()]: value }),
     setFileQuery: (value: string) => {
-      if (missionId()) worktreeQueries.set({ ...worktreeQueries(), [fileScope()]: value });
+      if (!showingSamples()) worktreeQueries.set({ ...worktreeQueries(), [fileScope()]: value });
       else queries.set({ ...queries(), [projectId()]: value });
     },
     setExpanded: (expanded: string[]) => {
       if (fileFilter()) return;
-      if (missionId()) worktreeFolders.set({ ...worktreeFolders(), [fileScope()]: expanded });
+      if (!showingSamples()) worktreeFolders.set({ ...worktreeFolders(), [fileScope()]: expanded });
       else expandedFolders.set({ ...expandedFolders(), [projectId()]: expanded });
     },
     selectPath: (path: string) => treeSelection.set({ ...treeSelection(), [fileScope()]: path }),

@@ -183,90 +183,114 @@ pub(super) fn catalog(root: &Path, mission: &str, project: Option<&str>) -> Resu
                         Some("Sakti couldn’t read scripts from this Mission’s working copy.");
                     return project;
                 };
-                let directory = &identity.canonical_root;
-                for config in [".agents/sakti.json", ".agents/scripts.json"] {
-                    let Ok(WorktreeFiles::Text(source)) =
-                        read_worktree_files(&identity, Some(config), deadline)
-                    else {
-                        continue;
-                    };
-                    let Some(settings) = crate::projects::settings::Settings::read(&source) else {
-                        continue;
-                    };
-                    project.directory = Some(directory.clone());
-                    project.scripts = settings
-                        .scripts
-                        .into_iter()
-                        .filter_map(|script| {
-                            let cwd = directory.join(&script.cwd).canonicalize().ok()?;
-                            if !cwd.starts_with(directory) || !cwd.is_dir() {
-                                return None;
-                            }
-                            Some(Script {
-                                id: format!("{}:{}", project.id, script.name),
-                                name: script.name,
-                                command: script.command,
-                                cwd: Some(cwd),
-                            })
-                        })
-                        .collect();
-                    if project.scripts.is_empty() {
-                        project.notice = Some("No runnable scripts in the Project configuration.");
-                    }
-                    return project;
-                }
-                let manifest = match read_worktree_files(&identity, Some("package.json"), deadline)
-                {
-                    Ok(WorktreeFiles::Text(source)) => serde_json::from_str(&source).ok(),
-                    Ok(WorktreeFiles::Unreadable) if !directory.join("package.json").exists() => {
-                        Some(Manifest::default())
-                    }
-                    _ => None,
-                };
-                let Some(manifest) = manifest else {
-                    project.notice =
-                        Some("Sakti couldn’t read scripts from this Mission’s working copy.");
-                    return project;
-                };
-                let package_manager = manager(directory, &manifest);
-                project.directory = Some(directory.clone());
-                let Some(package_manager) = package_manager else {
-                    project.notice = Some("This Project uses an unsupported package manager.");
-                    return project;
-                };
-                project.manager = package_manager;
-                project.scripts = manifest
-                    .scripts
-                    .into_keys()
-                    .filter(|name| valid_name(name))
-                    .take(128)
-                    .map(|name| Script {
-                        id: format!("{}:{name}", project.id),
-                        command: format!("{package_manager} run {name}"),
-                        cwd: None,
-                        name,
-                    })
-                    .collect();
-                for (name, [left, right]) in manifest.sakti.groups.into_iter().take(32) {
-                    if !name.trim().is_empty()
-                        && name.len() <= 96
-                        && left != right
-                        && let (Some(left), Some(right)) = (
-                            project.scripts.iter().find(|script| script.name == left),
-                            project.scripts.iter().find(|script| script.name == right),
-                        )
-                    {
-                        project.splits.push(Split {
-                            name,
-                            script_ids: [left.id.clone(), right.id.clone()],
-                        });
-                    }
-                }
-                if project.scripts.is_empty() {
-                    project.notice = Some("No package scripts in this Project.");
-                }
-                project
+                populate(project, &identity, deadline)
             },
         )
         .collect())
+}
+
+pub(super) fn project_catalog(root: &Path, project: &str) -> Result<Vec<Project>> {
+    if Uuid::parse_str(project).is_err() {
+        return Err(Error::Invalid);
+    }
+    let db = db::open(root.join("host.sqlite3"), db::Policy::Observation)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (name, identity) = crate::projects::repository::registered(&db, project, deadline)
+        .map_err(|error| match error {
+            crate::projects::repository::Error::Unknown => Error::Unknown,
+            crate::projects::repository::Error::Unavailable => Error::Unavailable,
+        })?;
+    let project = Project {
+        id: project.to_owned(),
+        name,
+        notice: None,
+        directory: None,
+        scripts: Vec::new(),
+        splits: Vec::new(),
+        manager: "npm",
+    };
+    Ok(vec![populate(project, &identity, deadline)])
+}
+
+fn populate(mut project: Project, identity: &WorktreeIdentity, deadline: Instant) -> Project {
+    let directory = &identity.canonical_root;
+    for config in [".agents/sakti.json", ".agents/scripts.json"] {
+        let Ok(WorktreeFiles::Text(source)) = read_worktree_files(identity, Some(config), deadline)
+        else {
+            continue;
+        };
+        let Some(settings) = crate::projects::settings::Settings::read(&source) else {
+            continue;
+        };
+        project.directory = Some(directory.clone());
+        project.scripts = settings
+            .scripts
+            .into_iter()
+            .filter_map(|script| {
+                let cwd = directory.join(&script.cwd).canonicalize().ok()?;
+                if !cwd.starts_with(directory) || !cwd.is_dir() {
+                    return None;
+                }
+                Some(Script {
+                    id: format!("{}:{}", project.id, script.name),
+                    name: script.name,
+                    command: script.command,
+                    cwd: Some(cwd),
+                })
+            })
+            .collect();
+        if project.scripts.is_empty() {
+            project.notice = Some("No runnable scripts in the Project configuration.");
+        }
+        return project;
+    }
+    let manifest = match read_worktree_files(identity, Some("package.json"), deadline) {
+        Ok(WorktreeFiles::Text(source)) => serde_json::from_str(&source).ok(),
+        Ok(WorktreeFiles::Unreadable) if !directory.join("package.json").exists() => {
+            Some(Manifest::default())
+        }
+        _ => None,
+    };
+    let Some(manifest) = manifest else {
+        project.notice = Some("Sakti could not read scripts from this checkout.");
+        return project;
+    };
+    let package_manager = manager(directory, &manifest);
+    project.directory = Some(directory.clone());
+    let Some(package_manager) = package_manager else {
+        project.notice = Some("This Project uses an unsupported package manager.");
+        return project;
+    };
+    project.manager = package_manager;
+    project.scripts = manifest
+        .scripts
+        .into_keys()
+        .filter(|name| valid_name(name))
+        .take(128)
+        .map(|name| Script {
+            id: format!("{}:{name}", project.id),
+            command: format!("{package_manager} run {name}"),
+            cwd: None,
+            name,
+        })
+        .collect();
+    for (name, [left, right]) in manifest.sakti.groups.into_iter().take(32) {
+        if !name.trim().is_empty()
+            && name.len() <= 96
+            && left != right
+            && let (Some(left), Some(right)) = (
+                project.scripts.iter().find(|script| script.name == left),
+                project.scripts.iter().find(|script| script.name == right),
+            )
+        {
+            project.splits.push(Split {
+                name,
+                script_ids: [left.id.clone(), right.id.clone()],
+            });
+        }
+    }
+    if project.scripts.is_empty() {
+        project.notice = Some("No package scripts in this Project.");
+    }
+    project
 }

@@ -52,7 +52,7 @@ function ExpandableDetail(props: { title: string; text: string; tool?: boolean }
 export function ContextPane(props: {
   snapshot: PromptSnapshot;
   navigation: ReturnType<typeof useContextNavigation>;
-  onFile: (reference: FileReference) => void;
+  onFile?: (reference: FileReference) => void;
 }) {
   const snapshot = props.snapshot;
   return (
@@ -142,16 +142,20 @@ export function ContextPane(props: {
               {(entry) => {
                 const reference = entry();
                 return "path" in reference ? (
-                  <Button
-                    accessibilityLabel={"Open reference: " + reference.title}
-                    onPress={() => props.onFile(reference)}
-                    class="min-h-8 flex-row items-center gap-2 rounded-md px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    <Text class="min-w-0 flex-1 truncate text-sm text-foreground">
-                      {reference.title}
-                    </Text>
-                    <Text class="text-sm text-muted-foreground">↗</Text>
-                  </Button>
+                  props.onFile ? (
+                    <Button
+                      accessibilityLabel={"Open reference: " + reference.title}
+                      onPress={() => props.onFile?.(reference)}
+                      class="min-h-8 flex-row items-center gap-2 rounded-md px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <Text class="min-w-0 flex-1 truncate text-sm text-foreground">
+                        {reference.title}
+                      </Text>
+                      <Text class="text-sm text-muted-foreground">↗</Text>
+                    </Button>
+                  ) : (
+                    <Text class="px-2 py-1 text-sm text-muted-foreground">{reference.title}</Text>
+                  )
                 ) : (
                   <ExpandableDetail title={reference.title} text={reference.body} />
                 );

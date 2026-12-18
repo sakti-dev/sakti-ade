@@ -26,7 +26,7 @@ export function ScriptsSidebar(props: {
   visible: boolean;
   treeRef: (node: TreeRef) => void;
   onPreview: () => void;
-  mission: string;
+  preview: boolean;
   scripts: ReturnType<typeof useMissionScripts>;
 }) {
   return (
@@ -36,12 +36,12 @@ export function ScriptsSidebar(props: {
     >
       <View class="h-9 flex-row items-center justify-between px-[3px]">
         <Text class="text-sm font-semibold text-foreground">Scripts</Text>
-        <If when={!props.mission}>
+        <If when={props.preview}>
           <Text class="text-xs text-muted-foreground">Sample scripts</Text>
         </If>
       </View>
       <If
-        when={props.mission}
+        when={!props.preview}
         else={
           <Tree
             ref={props.treeRef}
@@ -99,7 +99,16 @@ export function ScriptsSidebar(props: {
         }
       >
         <Scroll class="min-h-0 flex-1">
-          <MissionScriptsSidebar scripts={props.scripts} />
+          <If
+            when={props.scripts.scope()}
+            else={
+              <Text class="px-2 py-2 text-xs text-muted-foreground">
+                Open a Project to see scripts.
+              </Text>
+            }
+          >
+            <MissionScriptsSidebar scripts={props.scripts} />
+          </If>
         </Scroll>
       </If>
     </View>

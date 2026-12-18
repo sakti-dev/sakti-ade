@@ -1,6 +1,7 @@
 //! Read-only Mission diffs. Only incident bookkeeping may write, never Git.
 //! The Host owns the data-directory lock, migrations and wake delivery.
 mod mission;
+mod project;
 mod store;
 mod wire;
 
@@ -43,6 +44,7 @@ pub(crate) enum DiffServiceError {
     InvalidRequest,
     MissionNotFound,
     BuildNotFound,
+    ProjectNotFound,
     ProjectNotInMission,
     WorktreeNotReady,
     ChangedDuringRead,
@@ -74,9 +76,10 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match self {
             Self::InvalidRequest => StatusCode::BAD_REQUEST,
-            Self::MissionNotFound | Self::BuildNotFound | Self::ProjectNotInMission => {
-                StatusCode::NOT_FOUND
-            }
+            Self::MissionNotFound
+            | Self::BuildNotFound
+            | Self::ProjectNotFound
+            | Self::ProjectNotInMission => StatusCode::NOT_FOUND,
             Self::WorktreeNotReady | Self::ChangedDuringRead => StatusCode::CONFLICT,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         };
@@ -139,6 +142,8 @@ pub(super) fn with_reader(
             "/v1/missions/{id}/projects/{project_id}/files",
             get(files).head(method).fallback(method),
         )
+        .route("/v1/projects/{id}/files", get(project::files))
+        .route("/v1/projects/{id}/git", get(project::git))
         .with_state(Arc::new(Service {
             data,
             permits: Arc::new(Semaphore::new(READERS)),
@@ -230,25 +235,29 @@ async fn files(
             Err(Error::StoreUnavailable) => return Err(Error::StoreUnavailable),
             _ => return Err(Error::ChangedDuringRead),
         }
-        Ok(
-            match result.map_err(|error| match error {
-                DiffError::InvalidInput => Error::InvalidRequest,
-                other => other.into(),
-            })? {
-                WorktreeFiles::List { paths, incomplete } => response(
-                    StatusCode::OK,
-                    json!({"paths": paths, "incomplete": incomplete}),
-                ),
-                WorktreeFiles::Text(source) => response(StatusCode::OK, json!({"source": source})),
-                WorktreeFiles::Unreadable => response(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({"code": "file_unreadable"}),
-                ),
-            },
-        )
+        file_response(result)
     })
     .await
     .map_err(|_| Error::DiffFailed)?
+}
+
+fn file_response(result: std::result::Result<WorktreeFiles, DiffError>) -> Result<Response> {
+    Ok(
+        match result.map_err(|error| match error {
+            DiffError::InvalidInput => Error::InvalidRequest,
+            other => other.into(),
+        })? {
+            WorktreeFiles::List { paths, incomplete } => response(
+                StatusCode::OK,
+                json!({"paths": paths, "incomplete": incomplete}),
+            ),
+            WorktreeFiles::Text(source) => response(StatusCode::OK, json!({"source": source})),
+            WorktreeFiles::Unreadable => response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"code": "file_unreadable"}),
+            ),
+        },
+    )
 }
 
 // Private JSON written by builds::git::Location. The original checkout is

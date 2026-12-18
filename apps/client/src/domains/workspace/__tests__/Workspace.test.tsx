@@ -1,4 +1,6 @@
 import { expect, open, test } from "nsh/test";
+import { changes } from "~/domains/repository/testing/sample-changes";
+import { repositories } from "~/domains/repository/testing/sample-repositories";
 import savedMission from "~/fixtures/protocol/mission/mission.json";
 
 const origin = "http://127.0.0.1:47735";
@@ -11,6 +13,75 @@ const mission = {
   needs_attention: false,
 };
 
+const checkoutProjects = [
+  { project_id: "4f482f39-f045-4eee-aa46-f60c43b3dbc1", name: "API", root_path: "/repo/api" },
+  {
+    project_id: "4f482f39-f045-4eee-aa46-f60c43b3dbc2",
+    name: "Desktop",
+    root_path: "/repo/desktop",
+  },
+];
+const projectRoutes = [
+  "/v1/projects/" + checkoutProjects[0].project_id,
+  "/v1/projects/" + checkoutProjects[1].project_id,
+].map((path) => origin + path);
+const checkoutNetwork = Object.fromEntries(
+  (["api", "desktop"] as const).flatMap((key, index) => {
+    const base = projectRoutes[index];
+    const files = repositories[key].files;
+    const section = (stage: "staged" | "unstaged") => ({
+      incomplete: false,
+      entries: changes[key]
+        .filter((entry) => entry.stage === stage)
+        .map((entry, index) => ({
+          path: entry.path,
+          path_hex: (index + 1).toString(16).padStart(2, "0"),
+          kind: entry.status === "A" ? "added" : "modified",
+          content: { kind: "text", patch: entry.patch, truncated: false },
+        })),
+    });
+    return [
+      [base + "/files", { body: { paths: files.map(({ path }) => path), incomplete: false } }],
+      [
+        base + "/git",
+        {
+          body: {
+            staged: section("staged"),
+            unstaged: section("unstaged"),
+            integrated: { entries: [], incomplete: false },
+            untracked: { entries: [], incomplete: false },
+          },
+        },
+      ],
+      ...files.map((file) => [
+        base + "/files?path=" + encodeURIComponent(file.path),
+        { body: { source: file.source } },
+      ]),
+    ];
+  }),
+);
+
+test("Workspace rails show empty states without requesting a checkout", async () => {
+  const app = await open("../../../App.tsx", {
+    network: {
+      [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
+      [origin + "/v1/plan"]: { body: { turns: [] } },
+      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [board]: { body: { cards: [], next_cursor: null } },
+    },
+  });
+  for (const [rail, message, sample] of [
+    ["Files", "Open a Project to browse files.", "Sample files"],
+    ["Git", "Open a Project to see changes.", "Sample changes"],
+    ["Scripts", "Open a Project to see scripts.", "Sample scripts"],
+  ]) {
+    await app.press("label:" + rail);
+    await app.waitFor(message);
+    expect(app.shows(sample)).toBe(false);
+  }
+  expect(app.requests().filter(({ url }) => /\/v1\/projects\//.test(url))).toEqual([]);
+});
+
 test("Files uses native tree navigation and preserves open tabs and the Captain draft", async () => {
   const app = await open("../../../App.tsx", {
     width: 1120,
@@ -20,7 +91,8 @@ test("Files uses native tree navigation and preserves open tabs and the Captain 
     network: {
       [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
       [origin + "/v1/plan"]: { body: { turns: [] } },
-      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [origin + "/v1/projects"]: { body: { projects: checkoutProjects } },
+      ...checkoutNetwork,
       [board]: { body: { cards: [], next_cursor: null } },
     },
   });
@@ -32,6 +104,7 @@ test("Files uses native tree navigation and preserves open tabs and the Captain 
   await app.press("label:Files");
   await app.waitFor("role:tree[API files]");
   expect(app.shows(callback)).toBe(false);
+  await app.press("role:treeitem[src]");
   await app.press("role:treeitem[auth]");
   await app.press("text:callback.ts");
   await app.waitFor(callbackTab);
@@ -50,6 +123,7 @@ test("Files uses native tree navigation and preserves open tabs and the Captain 
   await app.clear("label:Search files");
   await app.waitFor(callback);
   await app.press("role:tab[Desktop]");
+  await app.waitFor("role:tree[Desktop files]");
   await app.type("label:Search files", "signin");
   await app.waitFor("role:treeitem[SignIn.tsx]");
   await app.press("text:SignIn.tsx");
@@ -60,6 +134,8 @@ test("Files uses native tree navigation and preserves open tabs and the Captain 
   await app.press("label:Files");
   expect(app.value("label:Search files")).toBe("signin");
   await app.press("label:Close Desktop / src/views/SignIn.tsx");
+  await app.press("role:tab[API]");
+  await app.press(callbackTab);
   await app.waitFor("text:API / src/auth/callback.ts");
   await app.press("label:Close API / src/auth/callback.ts");
   await app.waitFor("Open a file from the sidebar.");
@@ -74,7 +150,8 @@ test("Git opens read-only diffs by click and shares tabs with Files", async () =
     network: {
       [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
       [origin + "/v1/plan"]: { body: { turns: [] } },
-      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [origin + "/v1/projects"]: { body: { projects: checkoutProjects } },
+      ...checkoutNetwork,
       [board]: { body: { cards: [], next_cursor: null } },
     },
   });
@@ -112,6 +189,8 @@ test("Git opens read-only diffs by click and shares tabs with Files", async () =
   await app.press("role:button[tests/sso.test.ts]");
   await app.waitFor("text:-0,0 +1,1");
   await app.press("label:Files");
+  await app.waitFor("role:tree[API files]");
+  await app.press("role:treeitem[src]");
   await app.press("role:treeitem[auth]");
   await app.press("text:callback.ts");
   await app.waitFor(sourceTab);
@@ -168,41 +247,82 @@ test("Context shows prompt sections and expandable JSON while preserving the Inb
   await app.waitFor("Leader · Pi · GPT-6 Luna · API · Desktop");
   expect(app.shows("Mission · Specify")).toBe(false);
   await app.press("role:tab[References]");
-  await app.press("label:Open reference: API / src/auth/callback.ts");
-  await app.waitFor("role:tab[API / src/auth/callback.ts]");
+  await app.waitFor("API / src/auth/callback.ts");
+  expect(app.shows("label:Open reference: API / src/auth/callback.ts")).toBe(false);
   await app.press("label:Inbox");
   await app.waitFor("Mission · Specify");
   expect(app.requests().every((request) => request.method === "GET")).toBe(true);
 });
 
-test("Scripts expands the split group and previews both commands", async () => {
+test("Scripts uses the selected Project and runs only on explicit action", async () => {
+  const project = checkoutProjects[0];
+  const url = projectRoutes[0] + "/scripts";
+  const script = { id: project.project_id + ":dev", name: "dev", command: "bun run dev" };
+  let ran = false;
   const app = await open("../../../App.tsx", {
-    width: 1120,
-    height: 800,
-    platform: "linux",
-    reducedMotion: true,
     network: {
       [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
       [origin + "/v1/plan"]: { body: { turns: [] } },
-      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [origin + "/v1/projects"]: { body: { projects: checkoutProjects } },
       [board]: { body: { cards: [], next_cursor: null } },
+      [url]: () => ({
+        body: {
+          projects: [
+            {
+              id: project.project_id,
+              name: project.name,
+              directory: project.root_path,
+              notice: null,
+              scripts: [script],
+              splits: [],
+            },
+          ],
+          runs: ran
+            ? [
+                {
+                  run_id: "run",
+                  script_id: script.id,
+                  name: script.name,
+                  command: script.command,
+                  state: "finished",
+                  exit_code: 0,
+                  output: "Project script ran",
+                },
+              ]
+            : [],
+        },
+      }),
+      ["POST " + url]: (request) => {
+        expect(JSON.parse(request.body!)).toEqual({ action: "run", script_id: script.id });
+        ran = true;
+        return { body: {} };
+      },
+      [projectRoutes[1] + "/scripts"]: {
+        body: {
+          projects: [
+            {
+              id: checkoutProjects[1].project_id,
+              name: "Desktop",
+              directory: "/repo/desktop",
+              notice: "No package scripts in this Project.",
+              scripts: [],
+              splits: [],
+            },
+          ],
+          runs: [],
+        },
+      },
     },
   });
   await app.press("label:Scripts");
-  const group = "role:treeitem[app, logs]";
-  await app.waitFor("role:treeitem[logs]");
-  await app.press(group);
-  await app.waitFor("role:treeitem[logs]", { state: "gone" });
-  await app.keyboard.press("right");
-  await app.waitFor("role:treeitem[logs]");
-  await app.press("label:Preview app and logs split");
-  await app.waitFor("Script preview");
-  expect(app.shows("text:$ bun app:dev")).toBe(true);
-  expect(app.shows("text:$ bun app:log")).toBe(true);
-  expect(app.shows("label:Resize script panes")).toBe(true);
-  expect(app.shows("Local shell")).toBe(false);
-  await app.press("label:Close script preview");
-  await app.waitFor("Script preview", { state: "gone" });
+  await app.waitFor("label:Run dev");
+  expect(ran).toBe(false);
+  await app.press("label:Run dev");
+  await app.waitFor("label:Rerun dev");
+  expect(ran).toBe(true);
+  await app.press("role:tab[Desktop]");
+  await app.waitFor("No package scripts in this Project.");
+  expect(app.shows("label:Open script dev")).toBe(false);
 });
 
 test("Captain floats the composer over a full-height transcript and can jump to latest", async () => {

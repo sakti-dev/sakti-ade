@@ -143,6 +143,8 @@ Place the active Mission title, phase, and actions in the workspace header betwe
 
 ### Files
 
+With no Mission selected, Files, Git, and Scripts follow the active Project tab. With no Project open, keep the rail available and show a short empty state. Use sample content in the release preview.
+
 The Files rail uses the same sidebar width and search treatment as Inbox. With an active Mission, the tree browses that Mission's worktree for the selected Project. A Mission with multiple Projects shows compact text tabs with an underline on the selected Project. An unavailable worktree shows its state in place of the tree. Click a file once or press Enter on it to open its tab. Arrow keys move selection within the tree. File tabs attach to the main pane with a static warm highlight on the active tab. The read-only viewer keeps the Project and path above the source and separates line numbers from selectable text.
 
 | Change | Motion | Reduced motion |

@@ -8,6 +8,9 @@ mod db;
 mod mission_diff_fixtures;
 #[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
+#[allow(dead_code)]
+#[path = "../src/projects/mod.rs"]
+mod projects;
 
 use std::{
     ffi::OsStr,

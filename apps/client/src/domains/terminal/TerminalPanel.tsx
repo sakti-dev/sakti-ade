@@ -92,17 +92,16 @@ export function TerminalPanel(props: {
   panel: Panel;
   fontFamily: string | null;
   scripts: ReturnType<typeof useMissionScripts>;
-  mission: string;
 }) {
   const scripts = props.scripts;
   let openedHome = false;
   effect(() => {
-    if (props.mission || !props.panel.visible() || openedHome) return;
+    if (scripts.scope() || !props.panel.visible() || openedHome) return;
     openedHome = true;
     if (!scripts.manuals().length) untracked(scripts.newTerminal);
   });
   effect(() => {
-    if (!props.mission || !props.panel.visible() || scripts.selected()) return;
+    if (!scripts.scope() || !props.panel.visible() || scripts.selected()) return;
     const project = scripts.current().projects.find((item) => item.scripts.length > 0);
     if (!project) return;
     const group = project.splits[0];
@@ -183,7 +182,7 @@ export function TerminalPanel(props: {
                 panel={props.panel}
                 fontFamily={props.fontFamily}
                 cwd={entry().project?.directory ?? undefined}
-                visible={entry().mission === props.mission && isManual(entry().id)}
+                visible={entry().scope === scripts.scope() && isManual(entry().id)}
               />
             )}
           </Each>

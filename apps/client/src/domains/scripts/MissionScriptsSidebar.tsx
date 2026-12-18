@@ -123,7 +123,7 @@ export function MissionScriptsSidebar(props: { scripts: Scripts }) {
         {(message) => <Text class="px-1.5 text-xs text-warning">{message()}</Text>}
       </If>
       <If when={!props.scripts.current().projects.length && !props.scripts.error()}>
-        <Text class="px-1.5 text-xs text-muted-foreground">Loading Mission scripts…</Text>
+        <Text class="px-1.5 text-xs text-muted-foreground">Loading scripts…</Text>
       </If>
       <Each of={props.scripts.current().projects} key={(project) => project.id}>
         {(project) => (

@@ -33,6 +33,10 @@ The Client asks the Host to register a new local folder after native picker conf
 
 Errors use `{"code":"<error>"}`. Each Project contains `project_id` (a Host-issued UUID), `name` (checkout basename), and `root_path` (canonical checkout root). Nested folders normalize to their checkout root. Path aliases and linked worktrees deduplicate by the private canonical Git common directory; the first registration's root, ID, and name remain unchanged. Independent clones are separate Projects, even with the same remote.
 
+### Project checkout views
+
+Outside a Mission, the active Project tab determines the checkout for `GET /v1/projects/{id}/files` and `GET /v1/projects/{id}/git`. Files accepts an optional repository-relative `path` for a text preview. Git reports staged, unstaged, and untracked changes against the captured HEAD. Both read only from the registered checkout. `GET /v1/projects/{id}/scripts` discovers scripts and returns managed runs. `POST` on the same path accepts the existing script actions, with runs scoped to the registered checkout.
+
 ### Project Onboarding
 
 Clients use `GET /v1/projects/{project_id}/onboarding` to load the durable setup conversation or, before the first turn, a preflight with the checkout's changed paths and a snapshot token. All setup actions use `POST` on the same endpoint.
@@ -45,11 +49,11 @@ Clients use `GET /v1/projects/{project_id}/onboarding` to load the durable setup
 
 A stale preflight, branch change, or conflict in a reviewed file returns `409` with a user-facing `message`. The agent uses the configured default selection, with the Plan preference as a fallback. It receives bounded project evidence in an isolated working directory. **Complete** can add root `AGENTS.md` and `.agents/sakti.json`. Existing setup files are kept. Scripts can read the config from a Mission worktree and fall back to the legacy `.agents/scripts.json` or package scripts.
 
+When Sakti has enabled skills, onboarding starts with a Host-generated round for Captain, Specify, Build, and Verify. The user can accept each recommendation, name other listed skills, or skip the round. The review exposes `workflow_summary`. On completion, the Host saves the selected installations for that Project and includes their names in a newly drafted `AGENTS.md`. Runtime startup loads instructions for the selected role and its Project scope. An unavailable required installation blocks the affected turn before dispatch.
+
 ## Sakti-managed skills
 
 The loopback Host accepts explicit installs from a public GitHub repository. The request selects a skill by its catalog slug. Client responses include `id`, `source`, `slug`, `name`, and `enabled`. Managed files live in the Host data directory. Enablement is a local preference for later runtime delivery.
-
-When Sakti has enabled skills, onboarding starts with a Host-generated round for Captain, Specify, Build, and Verify. The user can accept each recommendation, name other listed skills, or skip the round. The review exposes `workflow_summary`. On completion, the Host saves the selected installations for that Project and includes their names in a newly drafted `AGENTS.md`. Runtime startup loads instructions for the selected role and its Project scope. An unavailable required installation blocks the affected turn before dispatch.
 
 | Request | Result |
 | --- | --- |

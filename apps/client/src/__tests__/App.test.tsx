@@ -547,6 +547,9 @@ test("registered Project tabs stay in the upper-right header when switching work
       [healthUrl]: healthy,
       [planUrl]: empty,
       [projectsUrl]: { body: { projects: [api, desktop] } },
+      [projectsUrl + "/" + desktop.project_id + "/files"]: {
+        body: { paths: ["desktop.txt"], incomplete: false },
+      },
     },
   });
   const strip = "id:project-tab-strip";
@@ -579,7 +582,8 @@ test("registered Project tabs stay in the upper-right header when switching work
   await app.waitFor("id:add-project-page");
   expect(app.shows("label:Files")).toBe(false);
   await app.press(desktopTab);
-  await app.waitFor("role:tree[API files]");
+  await app.waitFor("role:tree[Desktop files]");
+  await app.waitFor("role:treeitem[desktop.txt]");
 });
 
 test("changing only the scope after an ambiguous send creates a new request ID", async () => {

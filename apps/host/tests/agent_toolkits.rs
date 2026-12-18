@@ -12,6 +12,74 @@ use support::{Case, MISSION, fixture, id, turn};
 const PLAN: &str = "/v1/plan/turns";
 
 #[tokio::test]
+async fn registered_checkout_serves_files_git_and_controls_its_scripts() {
+    use std::fs;
+    use support::git;
+
+    let case = Case::new();
+    case.repositories();
+    let checkout = case.0.join("API");
+    fs::write(checkout.join("source.txt"), "staged source\n").unwrap();
+    git(&checkout, &["add", "source.txt"]);
+    fs::write(checkout.join("source.txt"), "working source\n").unwrap();
+    fs::create_dir_all(checkout.join(".agents")).unwrap();
+    fs::write(
+        checkout.join(".agents/sakti.json"),
+        r#"{"scripts":[{"name":"check","command":"printf project-check","mode":"task","cwd":"."}]}"#,
+    ).unwrap();
+    let host = Host::start(&case).await;
+    let project = host
+        .post("/v1/projects", &json!({"path":checkout}), 201)
+        .await;
+    let id = project["project_id"].as_str().unwrap();
+    let base = format!("/v1/projects/{id}");
+    let files = host.get(&format!("{base}/files")).await;
+    assert!(
+        files["paths"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("source.txt"))
+    );
+    assert_eq!(
+        host.get(&format!("{base}/files?path=source.txt")).await["source"],
+        "working source\n"
+    );
+    host.request(
+        Method::GET,
+        &format!("{base}/files?path=..%2Foutside"),
+        &Value::Null,
+        400,
+    )
+    .await;
+
+    let changes = host.get(&format!("{base}/git")).await;
+    assert_eq!(changes["staged"]["entries"][0]["path"], "source.txt");
+    assert_eq!(changes["unstaged"]["entries"][0]["path"], "source.txt");
+    assert_eq!(changes["integrated"]["entries"], json!([]));
+    git(&checkout, &["checkout", "--detach", "HEAD"]);
+    assert_eq!(
+        host.get(&format!("{base}/git")).await["unstaged"]["entries"][0]["path"],
+        "source.txt"
+    );
+
+    let url = format!("{base}/scripts");
+    let inventory = host.get(&url).await;
+    assert_eq!(inventory["projects"][0]["scripts"][0]["name"], "check");
+    assert_eq!(inventory["runs"], json!([]));
+    host.post(
+        &url,
+        &json!({"action":"run","script_id":format!("{id}:check")}),
+        200,
+    )
+    .await;
+    let result = host
+        .poll(&url, |value| value["runs"][0]["state"] == "finished")
+        .await;
+    assert_eq!(result["runs"][0]["output"], "project-check");
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn project_onboarding_review_survives_restart_and_commits_only_pending_setup() {
     use std::fs;
     use support::git;
@@ -27,6 +95,20 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     .unwrap();
     git(&checkout, &["add", "source.txt"]);
     let host = Host::start(&case).await;
+    let skill_id = id();
+    let directory = case.0.join("data/skills").join(&skill_id);
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("SKILL.md"),
+        "---\nname: tdd\ndescription: Use for test-first development.\n---\nTest workflow fixture.\n",
+    ).unwrap();
+    Connection::open(case.0.join("data/host.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO managed_skills VALUES (?1,'example/workflow','tdd','TDD',1)",
+            [&skill_id],
+        )
+        .unwrap();
     let project = host
         .post("/v1/projects", &json!({"path":checkout}), 201)
         .await;
@@ -53,88 +135,6 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     host.post(
         &route,
         &json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":false}),
-        202,
-    )
-    .await;
-    host.poll(&route, |value| value["session"]["state"] == "discussing")
-        .await;
-    host.post(
-        &route,
-        &json!({"action":"message","text":"Use make check"}),
-        202,
-    )
-    .await;
-    let ready = host
-        .poll(&route, |value| value["session"]["state"] == "ready")
-        .await;
-    assert!(!checkout.join("AGENTS.md").exists());
-    assert!(!checkout.join(".agents/sakti.json").exists());
-    host.stop().await;
-
-    fs::write(
-        checkout.join("AGENTS.md"),
-        ready["session"]["draft"]["agents_md"].as_str().unwrap(),
-    )
-    .unwrap();
-    git(&checkout, &["add", "AGENTS.md"]);
-    git(
-        &checkout,
-        &["commit", "--only", "-m", "Manual setup", "--", "AGENTS.md"],
-    );
-    let host = Host::start(&case).await;
-    assert_eq!(host.get(&route).await, ready);
-    let complete = json!({"action":"complete","attempt":ready["session"]["attempt"]});
-    host.post(&route, &complete, 200).await;
-    assert_eq!(
-        git(
-            &checkout,
-            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
-        ),
-        ".agents/sakti.json"
-    );
-    assert_eq!(
-        git(&checkout, &["log", "-1", "--format=%ae"]),
-        "setup@example.invalid"
-    let skill_id = id();
-    let directory = case.0.join("data/skills").join(&skill_id);
-    fs::create_dir_all(&directory).unwrap();
-    fs::write(
-        directory.join("SKILL.md"),
-        "---\nname: tdd\ndescription: Use for test-first development.\n---\nTest workflow fixture.\n",
-    ).unwrap();
-    Connection::open(case.0.join("data/host.sqlite3"))
-        .unwrap()
-        .execute(
-            "INSERT INTO managed_skills VALUES (?1,'example/workflow','tdd','TDD',1)",
-            [&skill_id],
-        )
-        .unwrap();
-    );
-    assert_eq!(
-        git(&checkout, &["diff", "--cached", "--name-only"]),
-        "source.txt"
-    );
-    assert_eq!(
-        fs::read_to_string(checkout.join("notes.txt")).unwrap(),
-        "changed after preflight"
-    );
-    let head = git(&checkout, &["rev-parse", "HEAD"]);
-    host.post(&route, &complete, 200).await;
-    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), head);
-    assert_eq!(host.get(&route).await["session"]["state"], "done");
-
-    let desktop = case.0.join("Desktop");
-    let project = host
-        .post("/v1/projects", &json!({"path":desktop}), 201)
-        .await;
-    let route = format!(
-        "/v1/projects/{}/onboarding",
-        project["project_id"].as_str().unwrap()
-    );
-    let preflight = host.get(&route).await;
-    host.post(
-        &route,
-        &json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":true}),
         202,
     )
     .await;
@@ -171,6 +171,81 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
         value["session"]["history"][1]["assistant"] == "Which check command should I use?"
     })
     .await;
+    host.post(
+        &route,
+        &json!({"action":"message","text":"Use make check"}),
+        202,
+    )
+    .await;
+    let ready = host
+        .poll(&route, |value| value["session"]["state"] == "ready")
+        .await;
+    assert_eq!(ready["session"]["workflow_summary"], "- Build: tdd\n");
+    assert!(
+        ready["session"]["draft"]["agents_md"]
+            .as_str()
+            .unwrap()
+            .contains("## Workflow Skills")
+    );
+    assert!(!checkout.join("AGENTS.md").exists());
+    assert!(!checkout.join(".agents/sakti.json").exists());
+    host.stop().await;
+
+    fs::write(
+        checkout.join("AGENTS.md"),
+        ready["session"]["draft"]["agents_md"].as_str().unwrap(),
+    )
+    .unwrap();
+    git(&checkout, &["add", "AGENTS.md"]);
+    git(
+        &checkout,
+        &["commit", "--only", "-m", "Manual setup", "--", "AGENTS.md"],
+    );
+    let host = Host::start(&case).await;
+    assert_eq!(host.get(&route).await, ready);
+    let complete = json!({"action":"complete","attempt":ready["session"]["attempt"]});
+    host.post(&route, &complete, 200).await;
+    assert_eq!(
+        git(
+            &checkout,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
+        ),
+        ".agents/sakti.json"
+    );
+    assert_eq!(
+        git(&checkout, &["log", "-1", "--format=%ae"]),
+        "setup@example.invalid"
+    );
+    assert_eq!(
+        git(&checkout, &["diff", "--cached", "--name-only"]),
+        "source.txt"
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("notes.txt")).unwrap(),
+        "changed after preflight"
+    );
+    let head = git(&checkout, &["rev-parse", "HEAD"]);
+    host.post(&route, &complete, 200).await;
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), head);
+    assert_eq!(host.get(&route).await["session"]["state"], "done");
+
+    let desktop = case.0.join("Desktop");
+    let project = host
+        .post("/v1/projects", &json!({"path":desktop}), 201)
+        .await;
+    let route = format!(
+        "/v1/projects/{}/onboarding",
+        project["project_id"].as_str().unwrap()
+    );
+    let preflight = host.get(&route).await;
+    host.post(
+        &route,
+        &json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":true}),
+        202,
+    )
+    .await;
+    host.poll(&route, |value| value["session"]["state"] == "discussing")
+        .await;
     assert_eq!(
         git(
             &desktop,
@@ -180,13 +255,6 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     );
     assert!(!desktop.join("AGENTS.md").exists());
     host.stop().await;
-    assert_eq!(ready["session"]["workflow_summary"], "- Build: tdd\n");
-    assert!(
-        ready["session"]["draft"]["agents_md"]
-            .as_str()
-            .unwrap()
-            .contains("## Workflow Skills")
-    );
 }
 
 #[tokio::test]

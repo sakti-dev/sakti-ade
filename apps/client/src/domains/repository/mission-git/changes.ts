@@ -90,6 +90,31 @@ function diff(x: unknown): x is Diff | null {
       }))
   );
 }
+
+export function checkoutChanges(value: unknown) {
+  if (!diff(value) || !value) throw new Error("Invalid Project changes");
+  const sections = ["staged", "unstaged", "untracked"] as const;
+  return {
+    incomplete: sections.some((stage) => value[stage].incomplete),
+    entries: sections.flatMap((stage) =>
+      value[stage].entries.map((entry) => ({
+        key: stage + ":" + entry.path_hex,
+        path: entry.path,
+        stage: stage === "staged" ? ("staged" as const) : ("unstaged" as const),
+        status: marks[entry.kind],
+        patch: entry.content.kind === "text" ? entry.content.patch : "",
+        notice:
+          entry.content.kind === "binary"
+            ? "Binary file."
+            : entry.content.kind === "unavailable"
+              ? "Diff preview unavailable."
+              : entry.content.kind === "text" && entry.content.truncated
+                ? "Diff preview truncated."
+                : undefined,
+      })),
+    ),
+  };
+}
 function project(x: unknown): x is Project {
   return (
     record(x) &&

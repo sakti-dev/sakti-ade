@@ -107,12 +107,14 @@ export function FilesSidebar(props: {
           </Each>
         </Tabs>
       </If>
-      <SearchField
-        label="Search files"
-        inputRef={props.searchRef}
-        value={files.fileQuery()}
-        onChange={files.setFileQuery}
-      />
+      <If when={files.hasScope()}>
+        <SearchField
+          label="Search files"
+          inputRef={props.searchRef}
+          value={files.fileQuery()}
+          onChange={files.setFileQuery}
+        />
+      </If>
       <If when={files.fileError()}>
         {(message) => <Text class="px-2 pt-2 text-xs text-destructive">{message()}</Text>}
       </If>

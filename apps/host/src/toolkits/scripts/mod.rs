@@ -26,6 +26,10 @@ use super::{Grant, Role};
 type Result<T> = std::result::Result<T, Error>;
 const MAX_SESSIONS: usize = 128;
 type RunKey = (String, String);
+enum Scope {
+    Mission(String),
+    Project(String),
+}
 static HOSTS: LazyLock<Mutex<BTreeMap<PathBuf, Weak<Scripts>>>> = LazyLock::new(Mutex::default);
 
 #[derive(Debug, Serialize)]
@@ -113,7 +117,7 @@ impl Scripts {
 
     async fn execute(
         &self,
-        mission: String,
+        scope: Scope,
         request: Request,
         worker: Option<String>,
         grant: Option<Arc<Grant>>,
@@ -151,10 +155,14 @@ impl Scripts {
             return Err(Error::Unauthorized);
         }
         let root = self.root.clone();
-        let scope = mission.clone();
+        let owner = match &scope {
+            Scope::Mission(id) => id.clone(),
+            Scope::Project(id) => format!("project:{id}"),
+        };
         let filter = project.clone();
-        let projects = tokio::task::spawn_blocking(move || {
-            discovery::catalog(&root, &scope, filter.as_deref())
+        let projects = tokio::task::spawn_blocking(move || match scope {
+            Scope::Mission(id) => discovery::catalog(&root, &id, filter.as_deref()),
+            Scope::Project(id) => discovery::project_catalog(&root, &id),
         })
         .await
         .map_err(|_| Error::Unavailable)??;
@@ -178,8 +186,8 @@ impl Scripts {
             }
             let runs: Vec<_> = runs
                 .iter()
-                .filter(|((owner, id), _)| {
-                    owner == &mission
+                .filter(|((scope, id), _)| {
+                    scope == &owner
                         && matching(id)
                         && project.as_ref().is_none_or(|project| {
                             id.split_once(':').is_some_and(|(id, _)| id == project)
@@ -212,7 +220,7 @@ impl Scripts {
             return Ok(value);
         }
         let selected = selected.ok_or(Error::Invalid)?;
-        let key = (mission, selected.to_owned());
+        let key = (owner, selected.to_owned());
         if request.action == Action::Stop {
             let run = runs.get(&key).ok_or(Error::Unknown)?;
             run.request_stop();
@@ -254,14 +262,14 @@ impl Scripts {
 
     async fn submit(
         self: Arc<Self>,
-        mission: String,
+        scope: Scope,
         request: Request,
         worker: Option<String>,
         grant: Option<Arc<Grant>>,
         output: bool,
     ) -> Result<Value> {
         // A disconnected Client must not cancel a restart between stop and start.
-        tokio::spawn(async move { self.execute(mission, request, worker, grant, output).await })
+        tokio::spawn(async move { self.execute(scope, request, worker, grant, output).await })
             .await
             .map_err(|_| Error::Unavailable)?
     }
@@ -270,13 +278,28 @@ impl Scripts {
 pub(crate) fn router(scripts: Arc<Scripts>) -> Router {
     Router::new()
         .route("/v1/missions/{id}/scripts", get(status).post(action))
+        .route(
+            "/v1/projects/{id}/scripts",
+            get(project_status).post(project_action),
+        )
         .with_state(scripts)
 }
 
 async fn status(State(scripts): State<Arc<Scripts>>, Route(id): Route<String>) -> Result<Response> {
+    status_for(scripts, Scope::Mission(id)).await
+}
+
+async fn project_status(
+    State(scripts): State<Arc<Scripts>>,
+    Route(id): Route<String>,
+) -> Result<Response> {
+    status_for(scripts, Scope::Project(id)).await
+}
+
+async fn status_for(scripts: Arc<Scripts>, scope: Scope) -> Result<Response> {
     let result = scripts
         .submit(
-            id,
+            scope,
             Request {
                 action: Action::Status,
                 script_id: None,
@@ -295,7 +318,18 @@ async fn action(
     Json(request): Json<Request>,
 ) -> Result<Json<Value>> {
     scripts
-        .submit(id, request, None, None, false)
+        .submit(Scope::Mission(id), request, None, None, false)
+        .await
+        .map(Json)
+}
+
+async fn project_action(
+    State(scripts): State<Arc<Scripts>>,
+    Route(id): Route<String>,
+    Json(request): Json<Request>,
+) -> Result<Json<Value>> {
+    scripts
+        .submit(Scope::Project(id), request, None, None, false)
         .await
         .map(Json)
 }
@@ -312,7 +346,7 @@ pub(super) async fn invoke(grant: Arc<Grant>, args: &Value) -> Option<Value> {
     let scripts = HOSTS.lock().ok()?.get(&grant.root)?.upgrade()?;
     Some(
         match scripts
-            .submit(mission, request, worker, Some(grant), false)
+            .submit(Scope::Mission(mission), request, worker, Some(grant), false)
             .await
         {
             Ok(result) => result,

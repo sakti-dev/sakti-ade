@@ -7,6 +7,9 @@ mod builds;
 mod lifecycle_contract;
 #[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
+#[allow(dead_code)]
+#[path = "../src/projects/mod.rs"]
+mod projects;
 #[path = "../src/missions/integration/mod.rs"]
 mod worker_integration;
 mod worker_integration_fixtures;

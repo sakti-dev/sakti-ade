@@ -12,8 +12,9 @@ pub use worktree_files::{WorktreeFiles, read_worktree_files};
 
 use std::{path::PathBuf, time::Duration};
 
-/// A prepared Project's recorded canonical directories, root identity, full
-/// refs/heads/... branch and pinned full commit ID (not a moving target ref).
+/// A checkout's recorded canonical directories, root identity and pinned full
+/// commit ID. Set `expected_ref` to its full branch ref, or `HEAD` for a
+/// detached checkout at the pinned commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeIdentity {
     pub canonical_root: PathBuf,

@@ -25,7 +25,7 @@ pub(crate) fn deadline(identity: &WorktreeIdentity, limits: Limits) -> Result<In
     if limits.timeout.is_zero()
         || !identity.canonical_root.is_absolute()
         || !identity.canonical_common_dir.is_absolute()
-        || !branch.starts_with("refs/heads/")
+        || (branch != "HEAD" && !branch.starts_with("refs/heads/"))
         || branch.len() > 4096
         || branch.contains('\0')
     {
@@ -77,10 +77,19 @@ pub(crate) fn verify_checkout(git: &Git<'_>, identity: &WorktreeIdentity) -> Res
     if root.as_os_str() != git.root.as_os_str() || common != identity.canonical_common_dir {
         return Err(WorktreeUnavailable);
     }
-    let branch = git
-        .probe(&["symbolic-ref", "--quiet", "HEAD"])?
-        .ok_or(WorktreeUnavailable)?;
-    if line(&branch)? != identity.expected_ref.as_bytes() {
+    let branch = git.probe(&["symbolic-ref", "--quiet", "HEAD"])?;
+    if identity.expected_ref == "HEAD" {
+        if branch.is_some()
+            || git
+                .probe(&["rev-parse", "--verify", "HEAD^{commit}"])?
+                .as_deref()
+                .map(line)
+                .transpose()?
+                != Some(identity.build_base_commit.as_bytes())
+        {
+            return Err(WorktreeUnavailable);
+        }
+    } else if branch.as_deref().map(line).transpose()? != Some(identity.expected_ref.as_bytes()) {
         return Err(WorktreeUnavailable);
     }
     Ok(())
