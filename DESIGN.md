@@ -48,6 +48,8 @@ The Electron design and full desktop prototype are available through the archive
 | Reply begins, grows, completes or fails | Keep the composer fixed; update transcript text in place without animating chunks | Same |
 | Connection drops or recovers | Replace the indicator and label in the fixed status bar without moving the transcript | Same |
 | Empty history becomes a transcript | The first accepted row replaces empty guidance; no decorative motion on recycled rows | Same |
+| Project needs onboarding | Show a setup card above Captain’s composer. Keep the composer anchored when the card appears or is dismissed. | Same |
+| Open or leave Project onboarding | Swap the workspace pane in place and preserve the Captain draft. | Same |
 
 ### Workspace and Settings motion
 

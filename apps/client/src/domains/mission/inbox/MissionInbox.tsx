@@ -1,4 +1,4 @@
-import { effect, Scroll, signal, Text, untracked, View, type JSX, type ViewRef } from "nsh";
+import { effect, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { inboxInset, workspaceSidebarWidth } from "~/domains/workspace/workspace-layout";
 import { inboxColumns, type InboxColumn, type InboxMission } from "./inbox-model";
 import { useMissionInbox } from "./useMissionInbox";
@@ -16,7 +16,6 @@ export function MissionInbox(props: {
   searchRef: (node: ViewRef) => void;
   sampleMissions?: readonly InboxMission[];
   visible?: boolean;
-  headerAction?: JSX.Element;
 }) {
   const inbox = useMissionInbox(props.sampleMissions);
   const preview = signal<string | null>(null);
@@ -65,7 +64,6 @@ export function MissionInbox(props: {
         >
           Inbox
         </Text>
-        {props.headerAction}
       </View>
       <View class="mb-3 mt-1">
         <CaptainButton selected={!props.selected} onPress={props.onCaptain} />

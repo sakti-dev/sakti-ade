@@ -33,6 +33,7 @@ export function CaptainScreen(props: {
   conversation: ReturnType<typeof useCaptainConversation>;
   picker: ReturnType<typeof useModelPicker>;
   projectScope?: JSX.Element;
+  onboardingCard?: JSX.Element;
   settingsOpen?: boolean;
   onOpenMission: (id: string) => void;
 }) {
@@ -133,6 +134,7 @@ export function CaptainScreen(props: {
                 <If when={!!notice()}>
                   <Text class="text-sm text-muted-foreground">{notice()}</Text>
                 </If>
+                {props.onboardingCard}
                 <ChatComposer
                   contextUsage={contextUsage}
                   inputId="plan-message"

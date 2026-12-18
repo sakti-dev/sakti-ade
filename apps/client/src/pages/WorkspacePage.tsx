@@ -23,7 +23,7 @@ import { MissionInbox } from "../domains/mission/inbox/MissionInbox";
 import { ProjectTabs } from "../domains/project/ProjectTabs";
 import { AddProjectView } from "~/domains/project/AddProjectView";
 import { ProjectOnboarding } from "~/domains/project/ProjectOnboarding";
-import { ActionButton } from "~/shared/ui/plan-controls";
+import { ProjectOnboardingCard } from "~/domains/project/ProjectOnboardingCard";
 import { ProjectsPopover } from "~/domains/project/ProjectsPopover";
 import { useAddProject } from "~/domains/project/hooks/useAddProject";
 import { useRecentProjects } from "~/domains/project/hooks/useRecentProjects";
@@ -63,6 +63,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
   const recent = useRecentProjects();
   const activeProject = signal<string | null>(null);
   const onboarding = signal<Project | null>(null);
+  const dismissedOnboarding = signal<ReadonlySet<string>>(new Set());
   const selectedProject = () =>
     projects.projects().find((project) => project.project_id === activeProject()) ??
     projects.projects()[0];
@@ -83,7 +84,10 @@ export function WorkspacePage(props: { previewMission?: string }) {
     onboarding.set(null);
     activeProject.set(project.project_id);
     recent.opened(project, replacing);
-    if (addingProject()) closeAddProject();
+    if (addingProject()) {
+      navigation.openCaptain();
+      closeAddProject();
+    }
   }
   const form = useAddProject(projects, openProject);
   function closeAddProject() {
@@ -106,6 +110,20 @@ export function WorkspacePage(props: { previewMission?: string }) {
   );
   const inboxOpen = () => navigation.section() === "inbox";
   const scriptsOpen = () => navigation.section() === "scripts";
+  const onboardingCandidate = () => {
+    if (
+      preview ||
+      addingProject() ||
+      onboarding() ||
+      navigation.missionId() ||
+      navigation.settingsOpen() ||
+      !(inboxOpen() || scriptsOpen())
+    ) {
+      return [];
+    }
+    const project = selectedProject();
+    return project && !dismissedOnboarding().has(project.project_id) ? [project] : [];
+  };
   const scripts = useMissionScripts(
     navigation.missionId,
     () => !navigation.settingsOpen() && ((scriptsOpen() && sidebarOpen()) || terminal.visible()),
@@ -226,18 +244,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
           <MissionInbox
             visible={inboxOpen() && sidebarOpen()}
             selected={navigation.missionId()}
-            headerAction={
-              <If when={selectedProject()}>
-                {(project) => (
-                  <ActionButton
-                    label="Set up Project"
-                    variant="secondary"
-                    size="compact"
-                    onPress={() => onboarding.set(project())}
-                  />
-                )}
-              </If>
-            }
             onCaptain={() => {
               onboarding.set(null);
               navigation.openCaptain();
@@ -302,6 +308,21 @@ export function WorkspacePage(props: { previewMission?: string }) {
                     conversation={captain}
                     picker={captainPicker}
                     projectScope={<ProjectsPopover registry={projects} />}
+                    onboardingCard={
+                      <Each of={onboardingCandidate()} key={(project) => project.project_id}>
+                        {(project) => (
+                          <ProjectOnboardingCard
+                            project={project()}
+                            onOpen={() => onboarding.set(project())}
+                            onDismiss={() =>
+                              dismissedOnboarding.update(
+                                (ids) => new Set([...ids, project().project_id]),
+                              )
+                            }
+                          />
+                        )}
+                      </Each>
+                    }
                     settingsOpen={navigation.settingsOpen()}
                     onOpenMission={(id) => {
                       onboarding.set(null);

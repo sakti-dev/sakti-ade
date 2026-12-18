@@ -13,6 +13,8 @@ const input = "id:plan-message";
 const id = "eb03fdb1-9449-4e94-8808-21b6725767ad";
 const empty = { body: { turns: [] } };
 const healthy = { body: { protocol_version: 1, status: "ok" } };
+const onboardingDescription =
+  "Set up your project for Sakti. Create or update AGENTS.md to guide coding agents, configure project scripts, and choose workflow skills. You’ll review the draft before Sakti saves it.";
 
 test("Project onboarding asks what to do with existing changes and completes the reviewed draft", async () => {
   const project = { project_id: id, name: "API", root_path: "/repo/api" };
@@ -59,13 +61,17 @@ test("Project onboarding asks what to do with existing changes and completes the
       },
     },
   });
-  await app.waitFor("Set up Project");
-  await app.press("Set up Project");
+  const runOnboarding = "id:captain-composer-dock >> role:button[Run onboarding]";
+  await app.waitFor(runOnboarding);
+  expect(app.texts()).toContain(onboardingDescription);
+  expect(app.shows("Set up Project")).toBe(false);
+  expect(submitted).toEqual([]);
+  await app.press(runOnboarding);
   await app.waitFor("Commit existing changes first");
   expect(app.shows("M  existing.txt")).toBe(true);
   await app.press("Cancel");
   expect(submitted).toEqual([]);
-  await app.press("Set up Project");
+  await app.press(runOnboarding);
   await app.waitFor("Keep changes as-is");
   await app.press("Keep changes as-is");
   await app.waitFor("Message Onboarding agent");
@@ -76,6 +82,9 @@ test("Project onboarding asks what to do with existing changes and completes the
   await app.waitFor("Required workflow skills");
   await app.press("Complete");
   await app.waitFor("✓ Project setup complete");
+  await app.press("Back");
+  await app.waitFor("label:Message Captain");
+  expect(app.shows(runOnboarding)).toBe(false);
   expect(submitted).toEqual([
     { action: "start", token: "snapshot", commit_existing: false },
     { action: "message", text: answers },
@@ -426,10 +435,18 @@ test("only a confirmed picker choice registers; cancel, invalid, retry and alias
 test("cloning keeps failed input and opens the registered Project from the welcome page", async () => {
   const clones: unknown[] = [];
   const app = await open("../App.tsx", {
+    width: 1120,
+    height: 800,
     network: {
       [healthUrl]: healthy,
       [planUrl]: empty,
       [projectsUrl]: { body: { projects: [desktop] } },
+      [`${projectsUrl}/${desktop.project_id}/onboarding`]: {
+        body: { session: null, has_agents: true, has_config: true },
+      },
+      [`${projectsUrl}/${api.project_id}/onboarding`]: {
+        body: { session: null, has_agents: true, has_config: false },
+      },
       [`POST ${projectsUrl}/clone`]: (request) => {
         clones.push(JSON.parse(request.body!));
         return clones.length === 1
@@ -438,6 +455,8 @@ test("cloning keeps failed input and opens the registered Project from the welco
       },
     },
   });
+  await app.waitFor("label:Message Captain");
+  expect(app.shows("Project onboarding")).toBe(false);
   await app.type(input, "Keep this draft");
   await app.press("label:Add Project");
   await app.press("Clone Git Repository");
@@ -451,6 +470,10 @@ test("cloning keeps failed input and opens the registered Project from the welco
   await app.press("Clone Repository");
   await app.waitFor("role:tab[API]");
   await app.waitUntil(() => !app.shows("id:add-project-page"));
+  await app.waitFor("id:captain-composer-dock >> role:button[Run onboarding]");
+  expect(app.texts()).toContain(onboardingDescription);
+  await app.press("Dismiss");
+  expect(app.shows("Project onboarding")).toBe(false);
   expect(app.value(input)).toBe("Keep this draft");
   expect(clones).toEqual([
     { url, destination: "/src" },
