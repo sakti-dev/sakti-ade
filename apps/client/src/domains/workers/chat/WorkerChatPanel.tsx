@@ -5,10 +5,11 @@ import { ChatWindow } from "~/domains/chat/components/ChatWindow";
 import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import type { ReferenceScope } from "~/domains/mission/specify/references";
 import { ActionButton } from "~/shared/ui/plan-controls";
+import { SpecificationDocuments } from "~/domains/mission/specify/SpecificationDocuments";
 import { useWorkerConversation } from "./useWorkerConversation";
 import { useWorkerModel } from "./useWorkerModel";
 import { WorkerModelMarker } from "./WorkerModelMarker";
-import { WorkerHandoff } from "./WorkerHandoff";
+import { useWorkerHandoff, WorkerHandoff } from "./WorkerHandoff";
 import type { WorkerTarget } from "./wire";
 
 export function WorkerChatPanel(props: {
@@ -27,7 +28,38 @@ export function WorkerChatPanel(props: {
   );
   const confirmFinish = signal(false);
   const model = useWorkerModel(chat, () => props.visible);
+  const handoff = useWorkerHandoff({
+    target: props.target,
+    get projects() {
+      return props.projects;
+    },
+    get visible() {
+      return props.visible;
+    },
+    get started() {
+      return (chat.data()?.replies.length ?? 0) > 0;
+    },
+  });
   const userState = () => chat.data()?.user_control?.state;
+  const status = () => {
+    if (!props.current) return "Previous attempt";
+    if (chat.data()?.chat_state === "closed") return "Chat finished";
+    if (chat.finished()) return "Closing chat";
+    switch (userState()) {
+      case "stopping":
+        return "Stopping…";
+      case "stop_unconfirmed":
+        return "Stop unconfirmed";
+      case "stopped":
+        return "Stopped by you";
+      default:
+        return "";
+    }
+  };
+  const helpAvailable = () => props.current && !!chat.data()?.user_control?.can_request_help;
+  const stoppable = () =>
+    props.current && !!chat.data()?.user_control?.can_stop && !chat.finished();
+  const action = () => (stoppable() ? (chat.draft().trim() ? "steer" : "stop") : "send");
   const unsentText = () => {
     const last = chat.data()?.messages.at(-1);
     return last?.selection && last.status === "undelivered" && !chat.draft()
@@ -36,53 +68,6 @@ export function WorkerChatPanel(props: {
   };
   return (
     <View class="min-h-0 flex-1">
-      <View class="min-h-10 flex-row flex-wrap items-center gap-2 border-b border-workspace-outline px-4 py-2">
-        <Text class="text-sm font-semibold text-foreground">{props.title}</Text>
-        <Text class="text-xs text-muted-foreground">{props.project}</Text>
-        <Text class="ml-auto text-xs text-muted-foreground" accessibilityLiveRegion="polite">
-          {!props.current
-            ? "Previous attempt"
-            : chat.data()?.chat_state === "closed"
-              ? "Chat finished"
-              : chat.finished()
-                ? "Closing chat"
-                : userState() === "stopping"
-                  ? "Stopping…"
-                  : userState() === "stop_unconfirmed"
-                    ? "Stop unconfirmed"
-                    : userState() === "stopped"
-                      ? "Stopped by you"
-                      : "Worker"}
-        </Text>
-        <If when={chat.canStop()}>
-          <ActionButton
-            label="Stop Worker"
-            variant="secondary"
-            size="compact"
-            onPress={() => void chat.control("stop")}
-          />
-        </If>
-        <If when={chat.canResume()}>
-          <ActionButton
-            label="Resume Worker"
-            variant="secondary"
-            size="compact"
-            onPress={() => void chat.control("resume")}
-          />
-        </If>
-        <If when={props.current && chat.data()?.user_control?.can_request_help}>
-          <ActionButton
-            label="Ask Leader for help"
-            variant="secondary"
-            size="compact"
-            disabled={chat.pending() || !!chat.uncertain()}
-            onPress={() => void chat.control("help")}
-          />
-        </If>
-        <If when={chat.data()?.user_control?.help_requested}>
-          <Text class="text-xs text-muted-foreground">Help requested</Text>
-        </If>
-      </View>
       <If when={chat.notice() || chat.uncertain()}>
         <View class="flex-row flex-wrap items-center gap-2 px-4 py-2">
           <Text class="text-xs text-muted-foreground" accessibilityLiveRegion="polite">
@@ -120,24 +105,130 @@ export function WorkerChatPanel(props: {
         transcriptId={"worker-transcript-" + props.target.attempt}
         composerId={"worker-composer-" + props.target.attempt}
         label={props.title + " conversation"}
+
+        context={{
+          visible: props.visible,
+          title: props.title,
+          workerAttempt: props.target.attempt,
+          scope:
+            props.project +
+            " · Attempt " +
+            props.target.attempt.slice(0, 8) +
+            (props.current ? "" : " · Previous attempt"),
+          turns: chat.turns().map((turn) => ({
+            ...turn,
+            selection: turn.modelChange?.to,
+          })),
+          assignment: (
+            <If when={handoff.assignment()}>
+              {(item) => (
+                <View class="gap-2">
+                  <Text class="text-xs font-semibold text-muted-foreground">Leader handoff</Text>
+                  <Text class="text-sm text-foreground">{item().objective}</Text>
+                  <Each
+                    of={[
+                      ...item().requirements.constraints,
+                      ...item().requirements.acceptance_criteria,
+                    ]}
+                    key={(_, index) => index}
+                  >
+                    {(line) => <Text class="text-sm text-foreground">{line()}</Text>}
+                  </Each>
+                  <If when={item().depends_on.length > 0}>
+                    <Text class="text-xs text-muted-foreground">
+                      {"Depends on " + item().depends_on.join(", ")}
+                    </Text>
+                  </If>
+                </View>
+              )}
+            </If>
+          ),
+          references: (
+            <If
+              when={handoff.assignment()}
+              else={
+                <Text class="text-xs text-muted-foreground">
+                  No saved Worker references are available.
+                </Text>
+              }
+            >
+              {(item) => (
+                <>
+                  <SpecificationDocuments
+                    revision={item().specification_revision}
+                    scope={{ mission_id: props.target.mission, projects: props.projects }}
+                    references={item().references}
+                    failed={false}
+                    onOpenDocument={props.onOpenDocument}
+                    referenceNamespace={"worker-handoff:" + props.target.attempt}
+                  />
+                  <If when={!item().references.length}>
+                    <Text class="text-xs text-muted-foreground">
+                      No additional references were saved for this attempt.
+                    </Text>
+                  </If>
+                </>
+              )}
+            </If>
+          ),
+        }}
+        checkpoint={
+          <If
+            when={
+              status() ||
+              chat.canResume() ||
+              helpAvailable() ||
+              chat.data()?.user_control?.help_requested
+            }
+          >
+            <View class="flex-row flex-wrap items-center gap-2">
+              <If when={status()}>
+                <Text class="text-xs text-muted-foreground" accessibilityLiveRegion="polite">
+                  {status()}
+                </Text>
+              </If>
+              <If when={chat.canResume()}>
+                <ActionButton
+                  label="Resume Worker"
+                  variant="secondary"
+                  size="compact"
+                  onPress={() => void chat.control("resume")}
+                />
+              </If>
+              <If when={helpAvailable()}>
+                <ActionButton
+                  label="Ask Leader for help"
+                  variant="secondary"
+                  size="compact"
+                  disabled={chat.pending() || !!chat.uncertain()}
+                  onPress={() => void chat.control("help")}
+                />
+              </If>
+              <If when={chat.data()?.user_control?.help_requested}>
+                <Text class="text-xs text-muted-foreground">Help requested</Text>
+              </If>
+            </View>
+          </If>
+        }
         introduction={
           <WorkerHandoff
             target={props.target}
             projects={props.projects}
-            visible={props.visible}
-            started={(chat.data()?.replies.length ?? 0) > 0}
+            handoff={handoff}
             onOpenDocument={props.onOpenDocument}
           />
         }
         showComposer={
-          chat.showComposer() || (props.current && userState() === "stopped" && !!model.current())
+          stoppable() ||
+          chat.showComposer() ||
+          (props.current && userState() === "stopped" && !!model.current())
         }
         empty={
           <Text class="text-sm text-muted-foreground">
             {chat.data() ? "No messages in this attempt." : "Loading Worker chat…"}
           </Text>
         }
-        composer={
+        composer={(contextUsage) => (
           <View class="gap-2">
             <If when={unsentText()}>
               {(text) => (
@@ -206,18 +297,22 @@ export function WorkerChatPanel(props: {
               </View>
             </If>
             <ChatComposer
+              contextUsage={contextUsage}
               inputId={"worker-message-" + props.target.attempt}
               label="Message Worker"
               disabled={chat.pending() || !!chat.uncertain()}
               value={chat.draft()}
+              action={action()}
               canSend={model.canSend()}
+              canStop={chat.canStop()}
+              onStop={() => void chat.control("stop")}
               picker={model.current() ? model.picker : undefined}
               defaultSelection={model.current()}
               onChange={chat.draft.set}
               onSend={() => model.send()}
             />
           </View>
-        }
+        )}
       />
     </View>
   );

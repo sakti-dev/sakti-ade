@@ -105,6 +105,114 @@ test("Files follows the selected Mission and keeps a ready project accessible", 
   expect(app.shows("role:tab[Desktop / status.txt]")).toBe(false);
 });
 
+test("Context shows the active session and preserves the Worker draft", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1000,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Fix the export crash");
+  await app.waitFor("Orchestration");
+  await app.press("label:Open Worker: API implementation");
+  await app.waitFor("label:Message Worker");
+  await app.type("label:Message Worker", "Keep this Worker draft.");
+  await app.hover("label:Context usage");
+  await app.waitFor("Context window");
+  await app.waitFor("4.2K / 200K");
+  await app.hover("View details");
+  await app.wait(300);
+  expect(app.shows("View details")).toBe(true);
+  expect(app.shows("API implementation context")).toBe(false);
+  await app.keyboard.press("escape");
+  expect(app.shows("View details")).toBe(false);
+  expect(app.value("label:Message Worker")).toBe("Keep this Worker draft.");
+  await app.press("label:Context usage");
+  await app.waitFor("View details");
+  await app.press("View details");
+  await app.waitFor("API implementation context");
+  await app.waitFor("Apply the export cancellation fix in the API worktree.");
+  await app.waitFor("Latest input tokens");
+  await app.press("label:Runtime input and tools");
+  await app.waitFor("label:read_file");
+  await app.press("label:read_file");
+  expect(app.texts().some((text) => text.includes('"path": "src/export.ts"'))).toBe(true);
+  await app.press("label:read_file");
+  await app.press("Load more tool calls");
+  await app.waitFor("label:verify_export");
+
+  await app.press("label:Prompt breakdown >> API / docs/export-cancellation.md");
+  await app.waitFor("Return the cancellation response after stopping the export job.");
+  await app.press("role:tab[Worker: API implementation]");
+  await app.waitFor("API implementation context");
+  await app.press("role:tab[Chat]");
+  await app.waitFor("Leader context");
+  await app.waitFor("Use the approved Mission brief to guide the Leader turn.");
+  expect(app.shows("Apply the export cancellation fix in the API worktree.")).toBe(false);
+  await app.press("Back to chat");
+  await app.press("role:tab[Worker: API implementation]");
+  expect(app.value("label:Message Worker")).toBe("Keep this Worker draft.");
+});
+
+test("In Review and Done can message the Leader from the shared composer", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1000,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  for (const [mission, phase] of [
+    ["Ship the CLI update", "In Review"],
+    ["Publish release notes", "Done"],
+  ]) {
+    if (phase === "Done") await app.press("label:Done");
+    await app.press("label:" + mission);
+    await app.waitFor("Mission · " + phase);
+    await app.waitUntil(() => app.enabled("label:Message Leader"));
+    await app.type("label:Message Leader", "Summarize what changed.");
+    await app.press("id:composer-send");
+    await app.waitFor("Your feedback is in our conversation. The approved Build has not changed.");
+    expect(app.shows("Mission · " + phase)).toBe(true);
+    await app.press("id:mission-composer-dock >> label:Context usage");
+    await app.waitFor("View details");
+    await app.press("View details");
+    await app.waitFor("Leader context");
+    await app.press("Back to chat");
+  }
+});
+
+test("Worker composer switches between Stop and queued Steer", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1000,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Fix the export crash");
+  await app.waitFor("Orchestration");
+  await app.press("label:Open Worker: API implementation");
+  const input = "label:Message Worker";
+  const action = "id:composer-send";
+  await app.waitFor("label:Stop Worker");
+  expect(app.accessibility(action)?.label).toBe("Stop Worker");
+  await app.submit(input);
+  expect(app.shows("Stopped by you")).toBe(false);
+
+  await app.type(input, "Check the cancellation path first.");
+  expect(app.accessibility(action)?.label).toBe("Steer Worker");
+  await app.clear(input);
+  expect(app.accessibility(action)?.label).toBe("Stop Worker");
+  await app.type(input, "Check the cancellation path first.");
+  await app.press("label:Steer Worker");
+  await app.waitFor("Check the cancellation path first.");
+  expect(app.shows("Stopped by you")).toBe(false);
+  await app.waitFor("label:Stop Worker");
+  await app.press("label:Stop Worker");
+  await app.waitFor("Stopped by you");
+  await app.press("Resume Worker");
+  await app.waitFor("label:Stop Worker");
+});
+
 test("Worker preview stops quietly and shows pending and applied model changes", async () => {
   const app = await open("./ReleasePreview.tsx", {
     width: 1120,
@@ -302,6 +410,14 @@ test("release fixture approves a Captain proposal through the native chat card",
   });
   await app.press("label:Captain");
   await app.waitFor("Open proposal");
+  await app.press("label:Context usage");
+  await app.press("View details");
+  await app.waitFor("Inspect the release checklist for API and Desktop.");
+  await app.press("label:Prompt breakdown >> label:User >> nth=0");
+  expect(
+    app.texts().some((text) => text.includes("Help me get API and Desktop ready to ship.")),
+  ).toBe(true);
+  await app.press("Back to chat");
   expect(app.shows("id:proposal-approved-status")).toBe(false);
   expect(app.shows("main")).toBe(true);
   expect(app.shows("Revision 1")).toBe(false);

@@ -18,7 +18,7 @@ use crate::{
 mod shared;
 #[cfg(test)]
 use crate::builds::db as shared;
-pub(crate) use shared::{Policy, activity, open, plan};
+pub(crate) use shared::{Policy, activity, conversation_context, open, plan};
 
 /// Within a version, preserve the individual execute_batch calls. A failure
 /// at any step rolls back every step (including earlier version writes).
@@ -140,9 +140,7 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         ))?;
         tx.prepare("SELECT operation_id,started_ms,ended_ms FROM worker_activity_runs")?;
         tx.prepare("SELECT operation_id,ordinal,kind,path,status FROM worker_activity_tools")?;
-        tx.execute_batch(include_str!(
-            "../../sql/migrations/startup-leader-adjustments.sql"
-        ))?;
+        leader_adjustments(&tx)?;
         tx.prepare("SELECT turn_id,mission_id,conversation_id,request_id,build_id,revision,phase,round,version,review_id FROM leader_adjustment_messages")?;
         tx.prepare("SELECT turn_id,build_id,arguments,bindings,expected_version,state,published_round FROM leader_adjustments")?;
         tx.prepare("SELECT turn_id,slice_id FROM leader_adjustment_fences")?;
@@ -154,12 +152,42 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
             [],
         )?;
         activity::install(&tx)?;
+        conversation_context::install(&tx)?;
         // IF NOT EXISTS must not hide a table-name collision on upgrade.
         tx.prepare("SELECT request_id,proposal FROM toolkit_plan_decisions")?;
         tx.prepare("SELECT mission_id,revision,turn_id FROM toolkit_build_requests")?;
         tx.commit()
     };
     apply().map_err(|_| "Could not migrate Plan services".to_owned())
+}
+
+fn leader_adjustments(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    const SCHEMA: &str = include_str!("../../sql/migrations/startup-leader-adjustments.sql");
+    tx.execute_batch(SCHEMA)?;
+    let old: bool = tx.query_row(
+        "SELECT instr(sql, ?1)=0 FROM sqlite_schema
+         WHERE type='table' AND name='leader_adjustment_messages'",
+        ["'in_review'"],
+        |row| row.get(0),
+    )?;
+    if old {
+        tx.execute_batch(
+            "DROP INDEX leader_adjustment_one_hold;
+             ALTER TABLE leader_adjustment_messages RENAME TO old_leader_adjustment_messages;
+             ALTER TABLE leader_adjustments RENAME TO old_leader_adjustments;
+             ALTER TABLE leader_adjustment_fences RENAME TO old_leader_adjustment_fences;",
+        )?;
+        tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(
+            "INSERT INTO leader_adjustment_messages SELECT * FROM old_leader_adjustment_messages;
+             INSERT INTO leader_adjustments SELECT * FROM old_leader_adjustments;
+             INSERT INTO leader_adjustment_fences SELECT * FROM old_leader_adjustment_fences;
+             DROP TABLE old_leader_adjustment_fences;
+             DROP TABLE old_leader_adjustments;
+             DROP TABLE old_leader_adjustment_messages;",
+        )?;
+    }
+    Ok(())
 }
 
 fn specify_references(tx: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -217,4 +245,64 @@ fn recover_preparations(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         [],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn review_adjustment_upgrade_preserves_receipts_and_fences() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE specify_turns(turn_id TEXT PRIMARY KEY);
+             CREATE TABLE specify_operations(request_id TEXT PRIMARY KEY);
+             CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY);
+             CREATE TABLE lifecycle_state(build_id TEXT PRIMARY KEY);
+             INSERT INTO specify_turns VALUES('turn');
+             INSERT INTO specify_operations VALUES('request');
+             INSERT INTO mission_approvals VALUES('mission');
+             INSERT INTO lifecycle_state VALUES('build');",
+        )
+        .unwrap();
+        let previous = include_str!("../../sql/migrations/startup-leader-adjustments.sql")
+            .replace(",'in_review'", "");
+        db.execute_batch(&previous).unwrap();
+        db.execute_batch(
+            "INSERT INTO leader_adjustment_messages
+                VALUES('turn','mission','conversation','request','build',1,'build',1,2,NULL);
+             INSERT INTO leader_adjustments VALUES('turn','build','{}','{}',2,'holding',NULL);
+             INSERT INTO leader_adjustment_fences VALUES('turn','slice');",
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            let tx = db.transaction().unwrap();
+            leader_adjustments(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let receipt: (String, String, String) = db
+            .query_row(
+                "SELECT m.phase,a.state,f.slice_id FROM leader_adjustment_messages m
+                 JOIN leader_adjustments a USING(turn_id) JOIN leader_adjustment_fences f USING(turn_id)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(receipt, ("build".into(), "holding".into(), "slice".into()));
+        db.execute(
+            "UPDATE leader_adjustment_messages SET phase='in_review'",
+            [],
+        )
+        .unwrap();
+        let violations: u32 = db
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(violations, 0);
+    }
 }

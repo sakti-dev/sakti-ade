@@ -205,12 +205,9 @@ test("a fresh launch reads an existing turn and never submits it again", async (
   const reopened = await open("../App.tsx", options);
   await reopened.waitFor("Stored Cedar.");
   expect(reopened.texts().filter((text) => text === "Remember Cedar").length).toBe(1);
-  expect(
-    reopened
-      .requests()
-      .filter(({ url }) => url !== boardUrl && !url.includes("/mission-proposals"))
-      .map(({ method }) => method),
-  ).toEqual(["GET", "GET", "GET"]);
+  const requests = reopened.requests();
+  expect(requests.filter(({ url }) => url === planUrl)).toHaveLength(1);
+  expect(requests.some(({ url }) => url.includes("/v1/conversation-context/"))).toBe(false);
   expect(reopened.requests().every(({ method }) => method === "GET")).toBe(true);
 });
 

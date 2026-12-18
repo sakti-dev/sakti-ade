@@ -204,7 +204,7 @@ test("Git opens read-only diffs by click and shares tabs with Files", async () =
   expect(app.requests().every((request) => request.method === "GET")).toBe(true);
 });
 
-test("Context shows prompt sections and expandable JSON while preserving the Inbox draft", async () => {
+test("Chat shows saved context in chronological order and preserves the Captain draft", async () => {
   const missionUrl = origin + "/v1/missions/" + savedMission.mission_id;
   const app = await open("../../../App.tsx", {
     width: 1120,
@@ -213,7 +213,44 @@ test("Context shows prompt sections and expandable JSON while preserving the Inb
     reducedMotion: true,
     network: {
       [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
-      [origin + "/v1/plan"]: { body: { turns: [] } },
+      [origin + "/v1/plan"]: {
+        body: {
+          turns: [
+            {
+              request_id: "4f482f39-f045-4eee-aa46-f60c43b3d001",
+              status: "completed",
+              user_text: "Compare sign-in approaches.",
+              assistant_text: "Approaches compared.",
+              error_code: null,
+            },
+            {
+              request_id: "4f482f39-f045-4eee-aa46-f60c43b3d002",
+              status: "completed",
+              user_text: "Keep email sign-in.",
+              assistant_text: "Email stays available.",
+              error_code: null,
+              activity: {
+                started_ms: 1000,
+                ended_ms: 2000,
+                truncated: false,
+                calls: [
+                  {
+                    ordinal: 1,
+                    kind: "other",
+                    name: "list_projects",
+                    path: null,
+                    status: "completed",
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+      [origin + "/v1/conversation-context/4f482f39-f045-4eee-aa46-f60c43b3d002"]: {
+        status: 404,
+        body: { code: "unknown_operation" },
+      },
       [origin + "/v1/projects"]: { body: { projects: [] } },
       [board]: {
         body: { cards: [{ ...mission, mission_id: savedMission.mission_id }], next_cursor: null },
@@ -223,34 +260,44 @@ test("Context shows prompt sections and expandable JSON while preserving the Inb
     },
   });
   await app.type("id:plan-message", "Keep this draft");
-  await app.press("label:Context");
-  await app.waitFor("Prompt breakdown");
-  await app.waitFor("Captain · Pi · GPT-6 Luna · Global");
+  expect(app.shows("label:Context")).toBe(false);
+  await app.press("label:Context usage");
+  await app.waitFor("Runtime hasn’t reported context usage.");
+  expect(app.shows("role:progressbar[Context window used]")).toBe(false);
+  await app.press("View details");
+  await app.waitFor("Captain context");
   expect(app.shows("id:plan-message")).toBe(false);
-  const tool = "role:button[list_projects JSON]";
-  const hasPayload = () => app.texts().some((text) => text.includes('"arguments": {}'));
-  await app.press("role:tab[History]");
-  expect(hasPayload()).toBe(false);
-  await app.press(tool);
-  expect(app.accessibility(tool)?.expanded).toBe(true);
-  expect(hasPayload()).toBe(true);
-  await app.press(tool);
-  expect(hasPayload()).toBe(false);
-  await app.press("role:tab[References]");
-  await app.waitFor("No references included.");
-  await app.press("label:Inbox");
+  expect(app.shows("label:Turn")).toBe(false);
+  for (const label of ["User", "Captain"]) {
+    for (const index of [0, 1]) {
+      await app.press(`label:Prompt breakdown >> label:${label} >> nth=${index}`);
+    }
+  }
+  const messages = [
+    "Compare sign-in approaches.",
+    "Approaches compared.",
+    "Keep email sign-in.",
+    "Email stays available.",
+  ];
+  expect(
+    app.texts().flatMap((text) => messages.filter((message) => text.includes(message))),
+  ).toEqual(messages);
+  await app.press("label:Runtime input and tools >> nth=1");
+  await app.waitFor("No runtime capture for this turn.");
+  await app.press("label:list_projects");
+  expect(app.texts().some((text) => text.includes('"name": "list_projects"'))).toBe(true);
+  await app.press("Back to chat");
   expect(app.value("id:plan-message")).toBe("Keep this draft");
 
   await app.press("label:" + mission.title);
   await app.waitFor("Mission · Specify");
-  await app.press("label:Context");
-  await app.waitFor("Leader · Pi · GPT-6 Luna · API · Desktop");
-  expect(app.shows("Mission · Specify")).toBe(false);
-  await app.press("role:tab[References]");
-  await app.waitFor("API / src/auth/callback.ts");
-  expect(app.shows("label:Open reference: API / src/auth/callback.ts")).toBe(false);
-  await app.press("label:Inbox");
-  await app.waitFor("Mission · Specify");
+  await app.press("label:Context usage");
+  await app.press("View details");
+  await app.waitFor("Leader context");
+  expect(app.shows("Mission · Specify")).toBe(true);
+  expect(app.shows("Captain context")).toBe(false);
+  await app.press("Back to chat");
+  await app.waitFor("id:mission-transcript");
   expect(app.requests().every((request) => request.method === "GET")).toBe(true);
 });
 
@@ -358,6 +405,12 @@ test("Captain floats the composer over a full-height transcript and can jump to 
   expect(app.layout(composer)).toEqual(dock);
   expect(app.layout(transcript)).toEqual(list);
   await app.type("id:plan-message", "A draft");
+  expect(app.value("id:plan-message")).toBe("A draft");
+  await app.press("label:Context usage");
+  await app.press("View details");
+  await app.waitFor("Captain context");
+  await app.press("Back to chat");
+  await app.waitUntil(() => (app.layout("Reply 120")?.y ?? Infinity) > reply.y);
   expect(app.value("id:plan-message")).toBe("A draft");
   await app.press("Jump to latest");
   await app.waitUntil(() => {

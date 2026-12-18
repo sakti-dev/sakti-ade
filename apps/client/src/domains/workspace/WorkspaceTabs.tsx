@@ -13,7 +13,9 @@ export function WorkspaceTabs(props: {
   onEmpty: () => void;
 }) {
   const triggers = new Map<string, ViewRef>();
-  function close(id: string) {
+  function close(item: Item) {
+    if (item.closable === false) return;
+    const { id } = item;
     triggers.delete(id);
     props.onClose(id);
     queueMicrotask(() => {
@@ -31,6 +33,9 @@ export function WorkspaceTabs(props: {
         <Each of={props.items} key={(item) => item.id}>
           {(item) => (
             <View
+              onMouseUp={({ button }) => {
+                if (button === "middle") close(item());
+              }}
               class={
                 "relative h-9 shrink-0 flex-row items-center overflow-hidden rounded-t-lg " +
                 (props.selected === item().id ? "bg-background" : "hover:bg-muted")
@@ -58,7 +63,7 @@ export function WorkspaceTabs(props: {
                 <Button
                   accessibilityLabel={"Close " + item().description}
                   class="mr-2 size-5 shrink-0 items-center justify-center rounded-full hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                  onPress={() => close(item().id)}
+                  onPress={() => close(item())}
                 >
                   <Text class="text-sm leading-none text-muted-foreground">×</Text>
                 </Button>

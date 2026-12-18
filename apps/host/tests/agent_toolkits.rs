@@ -530,9 +530,74 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
         reopened.get("/v1/plan").await["models"]["unscoped"],
         changed
     );
+    let context = |turn: &Value| {
+        format!(
+            "/v1/conversation-context/{}",
+            turn["request_id"].as_str().unwrap()
+        )
+    };
+    let saved = reopened.get(&context(&first)).await;
+    assert_eq!(saved["transcript"]["user"], "first");
+    assert_eq!(saved["transcript"]["assistant"], "large:high");
+    assert_eq!(saved["prepared_input"]["selection"], chosen);
+    assert_eq!(saved["prepared_input"]["effective_model"], "large");
+    assert!(
+        saved["prepared_input"]["host_instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Plan")
+    );
+    assert_eq!(
+        saved["prepared_input"]["adapter_input"][1]["text"],
+        "Completed Host exchanges (JSON): []"
+    );
+    let tools = saved["sakti_tool_calls"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["name"], "read_skill");
+    assert_eq!(tools[1]["arguments"], json!({"name":"plan-fixture"}));
+    assert_eq!(tools[1]["status"], "completed");
+    assert!(
+        tools[1]["result"]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("# Example skill\n")
+    );
+    let page = reopened
+        .get(&format!(
+            "{}?after_tool={}",
+            context(&first),
+            tools[0]["id"]
+        ))
+        .await;
+    assert_eq!(page["sakti_tool_calls"], json!([tools[1]]));
+    assert!(saved["prepared_input"]["usage"].is_null());
+    reopened
+        .request(
+            Method::GET,
+            &format!("/v1/conversation-context/{}", id()),
+            &Value::Null,
+            404,
+        )
+        .await;
     let next = send_plan(&reopened, "next").await;
     assert_eq!(next["status"], "completed");
     assert_eq!(next["assistant_text"], "small:low");
+    let saved = reopened.get(&context(&next)).await;
+    assert_eq!(saved["transcript"]["user"], "next");
+    assert_eq!(
+        saved["prepared_input"]["selection"],
+        changed["configuration"]
+    );
+    let history = saved["prepared_input"]["adapter_input"][1]["text"]
+        .as_str()
+        .unwrap();
+    let history: Value = serde_json::from_str(
+        history
+            .strip_prefix("Completed Host exchanges (JSON): ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(history, json!([{"user":"first","assistant":"large:high"}]));
     let db =
         Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     for (turn, selected) in [(first, selection), (next, changed)] {

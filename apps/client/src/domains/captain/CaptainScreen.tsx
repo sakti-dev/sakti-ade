@@ -65,6 +65,17 @@ export function CaptainScreen(props: {
             transcriptId="captain-transcript"
             composerId="captain-composer-dock"
             label="Captain conversation"
+            context={{
+              title: "Captain",
+              turns: turns().map((turn) => ({
+                id: turn.request_id,
+                userText: turn.user_text,
+                reply: turn.assistant_text,
+                activity: turn.activity,
+                status: turn.status,
+                selection: turn.agent_selection,
+              })),
+            }}
             showComposer
             empty={
               <If when={link() === "online"}>
@@ -112,7 +123,7 @@ export function CaptainScreen(props: {
                 }
               />
             )}
-            composer={
+            composer={(contextUsage) => (
               <View class="gap-2">
                 <If when={running() || sending()}>
                   <Text class="text-sm text-muted-foreground">
@@ -123,6 +134,7 @@ export function CaptainScreen(props: {
                   <Text class="text-sm text-muted-foreground">{notice()}</Text>
                 </If>
                 <ChatComposer
+                  contextUsage={contextUsage}
                   inputId="plan-message"
                   label="Message Captain"
                   value={draft()}
@@ -134,7 +146,7 @@ export function CaptainScreen(props: {
                   onSend={() => void send()}
                 />
               </View>
-            }
+            )}
           />
         )}
       />

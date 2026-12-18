@@ -657,13 +657,19 @@ async fn exchange_with_login(
             event = "codex_role_dispatch",
             sakti_tools = bridge.is_some()
         );
+        let items = Value::Array(items);
+        input.record(root, &items, opened["model"].as_str()).await;
         sent.store(true, Ordering::Release);
-        client.turn(&mut io, json!({
+        let outcome = client.turn(&mut io, json!({
             "threadId":opened["thread"]["id"], "cwd":cwd, "model":opened["model"],
             "effort":opened["reasoningEffort"], "approvalPolicy":"never",
             "approvalsReviewer":"user", "sandboxPolicy":{"type":"readOnly","networkAccess":false},
             "input":items
-        }), &mut cancel, Some(input.tx), || {}).await?;
+        }), &mut cancel, Some(input.tx), || {}).await;
+        if let (Some((operation, _)), Some(usage)) = (input.capture, client.usage.take()) {
+            crate::db::conversation_context::usage(root, operation, usage).await;
+        }
+        outcome?;
         if plan.is_some() {
             let (id, path) = client.rollout_path(&mut io).await?;
             let model = opened["model"].as_str().ok_or(E::Protocol)?.to_owned();
@@ -934,6 +940,7 @@ for line in sys.stdin:
         assert_eq!(probed.descriptor.models[0].model_id, "gpt-6-luna");
         let (tx, mut rx) = mpsc::channel(4);
         let input = Input {
+            capture: None,
             config: &config,
             role: Some(roles::Route::Verify),
             prompt: json!([{"type": "text", "text": "Reply ACK."}]),
@@ -972,6 +979,7 @@ for line in sys.stdin:
             fs::write(&mode_file, mode).unwrap();
             let (tx, _rx) = mpsc::channel(4);
             let input = Input {
+                capture: None,
                 config: &config,
                 role: Some(roles::Route::Plan),
                 prompt: json!([{"type": "text", "text": "Reply ACK."}]),

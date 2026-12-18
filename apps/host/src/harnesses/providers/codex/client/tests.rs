@@ -487,3 +487,45 @@ async fn pagination_cannot_repeat_or_silently_truncate() {
     );
     assert_eq!(client.models().len(), 2);
 }
+
+#[tokio::test]
+async fn context_usage_is_numeric_and_belongs_to_the_active_turn() {
+    let notice = |id: &str, total: u64| {
+        json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"thread","turnId":id,"tokenUsage":{
+                "last":{"inputTokens":10,"totalTokens":total,"unrelated":"private"},
+                "modelContextWindow":200000
+            }
+        }})
+    };
+    let data = encode(&[
+        start(),
+        notice("turn", 14),
+        notice("other", 37),
+        terminal("completed"),
+        account(2),
+    ]);
+    let mut output = data.as_slice();
+    let mut input = Vec::new();
+    let mut client = active(false);
+    client
+        .turn(
+            &mut Wire {
+                input: &mut input,
+                output: &mut output,
+            },
+            json!({"threadId":"thread"}),
+            &mut None,
+            None,
+            || {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client.usage,
+        Some(json!({
+            "source":"codex","last":{"inputTokens":10,"totalTokens":14},
+            "total":null,"context_limit":200000
+        }))
+    );
+}

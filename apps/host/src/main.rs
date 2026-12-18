@@ -1,5 +1,6 @@
 mod agents;
 mod config;
+mod context_http;
 mod db;
 mod harnesses;
 mod http;
@@ -128,6 +129,7 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
         .merge(missions::work_slices::router(services.slices.clone()))
         .merge(worker_credentials::router(data_dir.clone(), bound_address))
         .merge(workers::attempt_details::router(data_dir.clone()))
+        .merge(context_http::router(data_dir.clone()))
         .merge(workers::chat::router(data_dir.clone()))
         .merge(workers::recovery::router(data_dir.clone()))
         .merge(missions::diffs::router(data_dir))

@@ -57,8 +57,9 @@ struct Gate {
 }
 
 fn gate(c: &Connection, turn: &str, version: Option<u64>) -> Result<Option<Gate>> {
-    c.query_row(
-        "SELECT h.build_id,h.revision,h.phase,h.round,s.version,h.review_id
+    let gate = c
+        .query_row(
+            "SELECT h.build_id,h.revision,h.phase,h.round,s.version,h.review_id
          FROM leader_adjustment_messages h
          JOIN mission_delivery_gate g USING(build_id,mission_id)
          JOIN build_authorizations b USING(build_id,mission_id)
@@ -67,19 +68,37 @@ fn gate(c: &Connection, turn: &str, version: Option<u64>) -> Result<Option<Gate>
            AND g.spec_revision=h.revision AND g.approved_revision=h.revision
            AND s.phase=h.phase AND s.round=h.round AND s.review_id IS h.review_id
            AND s.version=coalesce(?2,h.version) AND s.resume_required=0 AND s.blocker IS NULL",
-        params![turn, version],
-        |r| {
-            Ok(Gate {
-                build: r.get(0)?,
-                revision: r.get(1)?,
-                phase: r.get(2)?,
-                round: r.get(3)?,
-                version: r.get(4)?,
-                review: r.get(5)?,
-            })
-        },
-    )
-    .optional()
+            params![turn, version],
+            |r| {
+                Ok(Gate {
+                    build: r.get(0)?,
+                    revision: r.get(1)?,
+                    phase: r.get(2)?,
+                    round: r.get(3)?,
+                    version: r.get(4)?,
+                    review: r.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(gate) = &gate
+        && gate.phase == "in_review"
+        && c.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM lifecycle_reviews
+                               WHERE build_id=?1 AND review_id=?2 AND round=?3
+                                 AND json_extract(verdict_json,'$.verdict')='passed')
+                 OR EXISTS(SELECT 1 FROM lifecycle_merged_projects WHERE build_id=?1)
+                 OR EXISTS(SELECT 1 FROM mission_merge_operations WHERE build_id=?1
+                           AND state IN ('queued','running','recovering'))
+                 OR EXISTS(SELECT 1 FROM mission_merge_steps JOIN mission_merge_operations USING(operation_id)
+                           WHERE build_id=?1 AND mission_merge_steps.state IN ('merging','repairing','uncertain'))",
+            params![gate.build, gate.review, gate.round],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(gate)
 }
 
 pub(crate) struct Access {
@@ -237,6 +256,9 @@ impl Access {
         }
         match &proposal.outcome {
             Outcome::ApprovalRequired => {
+                if g.phase == "in_review" {
+                    return Ok(error("adjustment_requires_approval"));
+                }
                 journal(tx, &self.turn, g, &raw, "{}", "approval_required")?;
                 if g.phase == "verify" {
                     interrupt_review(tx, g)?;
@@ -281,7 +303,7 @@ impl Access {
                         || (s.attempt.is_some()
                             && o.attempt.is_none()
                             && s.state != "needs_attention")
-                        || (g.phase == "verify" && (!o.integrated || o.unsettled()))
+                        || (g.phase != "build" && (!o.integrated || o.unsettled()))
                         || (o.integrated && o.state.as_deref() != Some("completed"))
                     {
                         return Ok(error("unsafe_slice_boundary"));
@@ -306,9 +328,9 @@ impl Access {
                         request_stop(tx, attempt)?;
                     }
                 }
-                if g.phase == "verify" {
-                    // Verify has no unsettled workers. Retire its eligibility
-                    // and publish the correction as one guarded transaction.
+                if g.phase != "build" {
+                    // Verify and unmerged In Review have no unsettled workers.
+                    // Retire the review and publish corrections in one transaction.
                     if publish(tx, &self.turn, &self.mission, g, &chosen, slices)? != Boundary::Safe
                     {
                         return Err(BAD);
@@ -398,6 +420,10 @@ fn journal(
 }
 
 fn budget(c: &Connection, g: &Gate) -> Result<bool> {
+    if g.phase == "in_review" {
+        // A new human request after a pass starts a new Verify window.
+        return Ok(true);
+    }
     let (start, allowance): (u32, u32) = c
         .query_row(
             "SELECT start_round,allowance FROM verify_windows WHERE build_id=?",
@@ -683,8 +709,21 @@ fn publish(
         return Ok(Boundary::Draining);
     }
     let next = g.round.checked_add(1).ok_or(BAD)?;
-    if g.phase == "verify" {
+    if g.phase != "build" {
         interrupt_review(tx, g)?;
+    }
+    if g.phase == "in_review" {
+        let (request, direction): (String, String) = tx.query_row(
+            "SELECT request_id,prompt FROM specify_turns WHERE turn_id=?1",
+            [turn],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        tx.execute(
+            "INSERT INTO verify_windows(build_id,start_round,allowance,direction,request_id)
+             VALUES(?1,?2,3,?3,?4) ON CONFLICT(build_id) DO UPDATE SET
+             start_round=excluded.start_round,direction=excluded.direction,request_id=excluded.request_id",
+            params![g.build, next, direction, request],
+        )?;
     }
     for (id, b) in selected {
         if !b.integrated {
@@ -764,7 +803,7 @@ mod tests {
     use std::{fs, path::PathBuf};
     use uuid::Uuid;
 
-    fn fixture(c: &mut Connection) -> (String, String, String) {
+    fn fixture(c: &mut Connection, record_hold: bool) -> (String, String, String) {
         c.execute_batch(concat!(
             "PRAGMA foreign_keys=ON;
              CREATE TABLE mission_approvals (
@@ -779,6 +818,7 @@ mod tests {
             include_str!("../../../sql/migrations/010b-workers.sql"),
             include_str!("../../../sql/migrations/010c-integration.sql"),
             include_str!("../../../sql/migrations/010d-verify.sql"),
+            include_str!("../../../sql/migrations/010e-merge.sql"),
             include_str!("../../../sql/migrations/startup-toolkit-lifecycle.sql"),
             include_str!("../../../sql/migrations/startup-leader-adjustments.sql"),
         ))
@@ -841,28 +881,168 @@ mod tests {
             params![turn, mission, conversation, request, build],
         )
         .unwrap();
-        let Lookup::Found(graph) = store::lookup(c, &mission).unwrap() else {
+        if record_hold {
+            let Lookup::Found(graph) = store::lookup(c, &mission).unwrap() else {
+                panic!()
+            };
+            let access = Access {
+                mission: mission.clone(),
+                conversation,
+                turn: turn.clone(),
+                request,
+                original: "Fix A".into(),
+                gate: gate(c, &turn, None).unwrap().unwrap(),
+                graph: bounds(c, &graph).unwrap(),
+            };
+            let args = json!({"affected_slice_ids":["a"],"explanation":"Fix A",
+            "outcome":{"kind":"supplemental","slices":[declaration("a2")]}});
+            let tx = c
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            assert!(access.current(&tx, "{}").unwrap());
+            assert!(!access.current(&tx, "other").unwrap());
+            assert_eq!(access.submit(&tx, &args).unwrap()["state"], "holding");
+            tx.commit().unwrap();
+        }
+        (mission, build, turn)
+    }
+
+    #[test]
+    fn review_feedback_keeps_integrated_work_and_requires_a_fresh_review() {
+        let mut c = Connection::open_in_memory().unwrap();
+        let (mission, build, turn) = fixture(&mut c, false);
+        let review = Uuid::new_v4().to_string();
+        let attempt = Uuid::new_v4().to_string();
+        let branch = format!("sakti/w/{mission}/{attempt}");
+        let base = "a".repeat(40);
+        let result = "b".repeat(40);
+        let project: String = c
+            .query_row(
+                "SELECT project_id FROM build_members WHERE build_id=?",
+                [&build],
+                |row| row.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "INSERT INTO slice_attempts VALUES(?1,'a',?2,?3,?4,?5,'/worker','dir','prepared',NULL)",
+            params![build, project, attempt, base, branch],
+        )
+        .unwrap();
+        c.execute_batch(
+            "INSERT INTO lifecycle_worker_attempts
+             SELECT attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,
+                    'completed',1,'full_access',NULL FROM slice_attempts;
+             INSERT INTO lifecycle_current_workers
+             SELECT build_id,slice_id,project_id,attempt_id FROM slice_attempts;
+             INSERT INTO worker_control(attempt_id,selection_json) SELECT attempt_id,'{}' FROM slice_attempts;",
+        ).unwrap();
+        c.execute(
+            "INSERT INTO lifecycle_completed_attempts VALUES(?,?)",
+            params![attempt, result],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO lifecycle_integrations VALUES(?1,'a',?2,?3,?4,?5)",
+            params![build, project, attempt, base, result],
+        )
+        .unwrap();
+        let verdict = json!({"verdict":"passed","summary":"accepted"}).to_string();
+        c.execute(
+            "INSERT INTO lifecycle_reviews VALUES(?,?,1,'{}',?)",
+            params![review, build, verdict],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE lifecycle_state SET phase='in_review',review_id=?1",
+            [&review],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE leader_adjustment_messages SET phase='in_review',review_id=?1",
+            [&review],
+        )
+        .unwrap();
+        let (conversation, request): (String, String) = c
+            .query_row(
+                "SELECT conversation_id,request_id FROM leader_adjustment_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let Lookup::Found(graph) = store::lookup(&c, &mission).unwrap() else {
             panic!()
         };
         let access = Access {
             mission: mission.clone(),
             conversation,
             turn: turn.clone(),
-            request,
+            request: request.clone(),
             original: "Fix A".into(),
-            gate: gate(c, &turn, None).unwrap().unwrap(),
-            graph: bounds(c, &graph).unwrap(),
+            gate: gate(&c, &turn, None).unwrap().unwrap(),
+            graph: bounds(&c, &graph).unwrap(),
         };
         let args = json!({"affected_slice_ids":["a"],"explanation":"Fix A",
-            "outcome":{"kind":"supplemental","slices":[declaration("a2")]}});
+        "outcome":{"kind":"supplemental","slices":[{
+            "id":"a2","project_id":project,"title":"Correction","objective":"Fix A","depends_on":["a"]
+        }]}});
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO mission_merge_operations
+             (operation_id,mission_id,request_id,build_id,review_id,authority,claimed_version,state)
+             VALUES('merge',?1,'merge-request',?2,?3,'{}',1,'queued')",
+            params![mission, build, review],
+        )
+        .unwrap();
+        assert_eq!(
+            access.submit(&tx, &args).unwrap()["error"],
+            "stale_adjustment"
+        );
+        tx.rollback().unwrap();
+
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         assert!(access.current(&tx, "{}").unwrap());
-        assert!(!access.current(&tx, "other").unwrap());
-        assert_eq!(access.submit(&tx, &args).unwrap()["state"], "holding");
+        assert_eq!(access.submit(&tx, &args).unwrap()["published_round"], 2);
         tx.commit().unwrap();
-        (mission, build, turn)
+
+        let state: (String, u32, u64, Option<String>) = c
+            .query_row(
+                "SELECT phase,round,version,review_id FROM lifecycle_state",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, ("build".into(), 2, 2, None));
+        let window: (u32, String, String) = c
+            .query_row(
+                "SELECT start_round,direction,request_id FROM verify_windows",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(window, (2, "Fix A".into(), request));
+        assert_eq!(
+            c.query_row(
+                "SELECT verdict_json FROM lifecycle_reviews WHERE review_id=?",
+                [&review],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+            verdict
+        );
+        let Lookup::Found(after) = store::lookup(&c, &mission).unwrap() else {
+            panic!()
+        };
+        assert!(!after.slices[0].retired);
+        assert_eq!(after.slices[2].declaration.depends_on, ["a"]);
+        assert!(
+            toolkit::observe(&c, &build, &after.slices[0])
+                .unwrap()
+                .integrated
+        );
     }
 
     fn pump(c: &mut Connection) {
@@ -887,7 +1067,7 @@ mod tests {
         fs::create_dir(&temp.0).unwrap();
         let path = temp.0.join("hold.sqlite3");
         let mut c = Connection::open(&path).unwrap();
-        let (mission, build, turn) = fixture(&mut c);
+        let (mission, build, turn) = fixture(&mut c, true);
         c.execute("UPDATE lifecycle_state SET resume_required=1,version=2", [])
             .unwrap();
         c.execute(
@@ -926,7 +1106,7 @@ mod tests {
     #[test]
     fn changed_reservation_keeps_fence_instead_of_retargeting() {
         let mut c = Connection::open_in_memory().unwrap();
-        let (mission, build, turn) = fixture(&mut c);
+        let (mission, build, turn) = fixture(&mut c, true);
         let attempt = Uuid::new_v4().to_string();
         let replacement = format!("sakti/w/{mission}/{attempt}");
         c.execute(

@@ -1,3 +1,4 @@
+import { ChatContextMode } from "~/domains/context/chat-context-mode";
 import { cleanup, effect, Scroll, signal, Text, untracked, View, type JSX } from "nsh";
 import type { ExploreRun } from "~/contracts/chat";
 import { ExploreTranscript, type ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
@@ -25,13 +26,10 @@ const specificationTab = "specification";
 function MissionContent(props: Props) {
   const { value, notice, busy, uncertain, retry } = useMissionBrief(props);
   const lifecycle = useMissionLifecycle(props.missionId, () => props.onMissing?.(props.missionId));
-  const inProgress = () => {
-    const phase = lifecycle.state()?.phase;
-    return phase === "build" || phase === "verify";
-  };
   const buildId = () => lifecycle.state()?.build.build_id;
   const work = useWorkSlices(props.missionId, buildId);
   const selected = signal(missionTab);
+
   const workers = useWorkerTabs(selected);
   const specificationOpen = signal(false);
   const documents = signal<ChatDocument[]>([]);
@@ -245,10 +243,11 @@ function MissionContent(props: Props) {
         >
           <SpecifyPanel
             missionId={props.missionId}
+
             readOnly={!!lifecycle.state() || lifecycle.unavailable()}
             phaseUnavailable={lifecycle.unavailable()}
             onPhaseConflict={() => void lifecycle.refresh()}
-            showLeaderComposer={inProgress()}
+            showLeaderComposer={!!lifecycle.state()}
             onBuildReviewAvailable={approved.set}
             onReviewBuild={
               lifecycle.state() === null && !lifecycle.unavailable() ? reviewBuild : undefined
@@ -327,6 +326,7 @@ function MissionContent(props: Props) {
                           <WorkerChatPanel
                             target={{ ...scope(), attempt: id() }}
                             title={tab().slice.title}
+
                             project={projectName(tab().slice.project_id)}
                             visible={active()}
                             current={currentAttempt() === id()}
@@ -349,14 +349,19 @@ function MissionContent(props: Props) {
 export function MissionScreen(props: Props): JSX.Element {
   return (
     <Each of={[props.missionId]} key={(id) => id}>
-      {(id) => (
-        <MissionContent
-          missionId={id()}
-          files={props.files}
-          mountHeader={props.mountHeader}
-          onMissing={props.onMissing}
-        />
-      )}
+      {(id) => {
+        const contextOpen = signal(false);
+        return (
+          <ChatContextMode.Provider value={contextOpen}>
+            <MissionContent
+              missionId={id()}
+              files={props.files}
+              mountHeader={props.mountHeader}
+              onMissing={props.onMissing}
+            />
+          </ChatContextMode.Provider>
+        );
+      }}
     </Each>
   );
 }

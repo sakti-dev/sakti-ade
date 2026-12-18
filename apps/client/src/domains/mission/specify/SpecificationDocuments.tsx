@@ -60,6 +60,7 @@ export function SpecificationDocuments(props: {
   onOpenSpecification?: () => void;
   onOpenDocument?: (document: ChatDocument) => void;
   onRetry?: () => void;
+  referenceNamespace?: string;
 }) {
   function open(reference: Reference) {
     const scope = props.scope;
@@ -67,7 +68,12 @@ export function SpecificationDocuments(props: {
     const revision = props.revision;
     const title = referenceTitle(reference, scope);
     props.onOpenDocument?.({
-      id: "specification-reference:" + revision + ":" + reference.id,
+      id:
+        (props.referenceNamespace ?? "specification-reference") +
+        ":" +
+        revision +
+        ":" +
+        reference.id,
       title,
       description: title + " · revision " + revision,
       render: () => <ReferenceDocument reference={reference} scope={scope} revision={revision} />,

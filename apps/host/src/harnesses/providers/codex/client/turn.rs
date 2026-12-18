@@ -170,6 +170,27 @@ fn check_item(item: &Value, restricted: bool) -> Result<(), E> {
     Ok(())
 }
 
+fn codex_usage(value: &Value) -> Option<Value> {
+    use crate::db::conversation_context::counters;
+    const FIELDS: &[&str] = &[
+        "inputTokens",
+        "cachedInputTokens",
+        "outputTokens",
+        "reasoningOutputTokens",
+        "totalTokens",
+    ];
+    let last = counters(&value["last"], FIELDS);
+    let total = counters(&value["total"], FIELDS);
+    let window = value["modelContextWindow"]
+        .as_u64()
+        .filter(|&size| size != 0);
+    (last.is_some() || total.is_some() || window.is_some()).then(|| {
+        json!({
+            "source": "codex", "last": last, "total": total, "context_limit": window,
+        })
+    })
+}
+
 impl Client {
     // Called once, only after the adapter's final dispatch barrier. A lost
     // reply never leads to another turn/start, even if a completion raced it.
@@ -185,6 +206,7 @@ impl Client {
         if params["threadId"] != thread || !self.authenticated {
             return Err(E::Protocol);
         }
+        self.usage = None;
         let id = self.issue(io, "turn/start", params).await?;
         sent();
         let mut active = Active {
@@ -220,7 +242,19 @@ impl Client {
                     *cancel = Some(json!({"id":id+1,"method":"turn/interrupt",
                         "params":{"threadId":thread,"turnId":active.id}}));
                 }
-                Frame::Notice(n) => active.notice(self, &n, tx).await?,
+                Frame::Notice(n) => {
+                    active.notice(self, &n, tx).await?;
+                    let params = &n["params"];
+                    if n["method"] == "thread/tokenUsage/updated"
+                        && active
+                            .id
+                            .as_deref()
+                            .is_some_and(|id| params["turnId"] == id)
+                        && let Some(usage) = codex_usage(&params["tokenUsage"])
+                    {
+                        self.usage = Some(usage);
+                    }
+                }
                 Frame::Request(_) => return Err(E::Protocol),
             }
             if active.complete && active.accepted {

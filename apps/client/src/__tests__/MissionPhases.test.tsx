@@ -254,7 +254,7 @@ test("reopens the recorded Build and follows later Host phases without submittin
     await app.wait(5100);
     await app.waitFor("Mission · " + phaseLabel[next]);
     expect(app.shows("Worktrees ready")).toBe(false);
-    expect(app.shows("label:Message Leader")).toBe(next === "verify");
+    expect(app.shows("label:Message Leader")).toBe(true);
   }
   expect(app.requests().every((request) => request.method === "GET")).toBe(true);
   expect(app.requests().some((request) => request.url === url + "/build-preview")).toBe(false);
@@ -439,8 +439,11 @@ test("Leader capability fails closed on older Hosts and follows reconnect and re
   await app.press("id:composer-send");
   await app.waitFor("Mission · In Review");
   await app.waitFor("The Mission phase changed. The Host did not accept this request.");
-  await app.waitFor("Draft: Keep this feedback");
-  expect(app.shows("label:Message Leader")).toBe(false);
+  await app.waitFor("The Host isn’t accepting new Leader messages.");
+  expect(app.value("label:Message Leader")).toBe("Keep this feedback");
+  expect(app.enabled("label:Message Leader")).toBe(false);
+  expect(app.enabled("id:composer-send")).toBe(false);
+  expect(app.shows("id:mission-composer-dock >> label:Context usage")).toBe(true);
   expect(app.requests().filter(({ method }) => method === "POST").length).toBe(1);
 });
 
@@ -622,7 +625,7 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
   await app.type("id:worker-message-" + ui, "Retain the Desktop draft");
   await app.press("role:tab[Chat]");
   await app.press("label:Open Worker: API contract");
-  expect(app.texts().filter((text) => text === "API contract").length).toBe(2);
+  expect(app.texts().filter((text) => text === "API contract").length).toBe(1);
   expect(app.shows("Attempts")).toBe(false);
   await app.press("Finish Worker chat");
   expect(finishes).toEqual([]);

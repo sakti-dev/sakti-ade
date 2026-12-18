@@ -73,6 +73,7 @@ pub(crate) struct Client {
     restricted: bool,
     pub(crate) thread: Option<String>,
     models: Vec<Value>,
+    pub(crate) usage: Option<Value>,
 }
 
 fn token(id: &Value) -> Result<&str, E> {
@@ -93,6 +94,7 @@ impl Client {
             authenticated: false,
             thread: None,
             models: Vec::new(),
+            usage: None,
         }
     }
 

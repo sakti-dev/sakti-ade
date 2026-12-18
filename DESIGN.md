@@ -153,6 +153,8 @@ The Files rail uses the same sidebar width and search treatment as Inbox. With a
 | Expand a folder or filter the tree | Update rows in place and preserve the folder expansion when search is cleared | Same |
 | Open, select, or close a file tab | Keep the strip fixed and update the selected fill and top-edge highlight | Same |
 
+Middle-click closes a closable workspace tab using the same action as its close button. Pinned chat tabs keep their position.
+
 ### Git
 
 Keep the Files sidebar width and search alignment. For an active Mission, list changes across its Projects below **View all changes**, grouped under **Integrated** and **In progress**. Use one row per Project and path. If several Workers touched a file, show the Worker count on that row and label each diff with its Worker and Git stage in the main pane. A file with both integrated and pending edits appears under **In progress** with both versions in the diff pane. File and aggregate diffs use the shared tab strip and render unified diffs with hunk ranges, line numbers, and added and removed lines.
@@ -164,12 +166,13 @@ Keep the Files sidebar width and search alignment. For an active Mission, list c
 
 ### Context
 
-Context replaces the conversation pane with a read-only prompt breakdown. Its sidebar links to Instructions, History, and References. Put the role, model, and scope beside the sample-data label so the preview is easy to identify. Tool calls and reference documents expand in place.
+Place a context indicator beside the composer’s model picker. Its hover card shows the latest reported token usage and opens the full breakdown with **View details**. Keep the Mission composer visible in In Review and Done. Review messages can request changes within the Mission, while Done chat discusses saved work in place. Context remains in the composer toolbar throughout. For conversations without a composer, anchor the same indicator at the bottom-right. The breakdown lists the active session’s model, reported usage, instructions, and references. Keep History in chronological order and reveal each message or tool payload in place. Identify missing captures and label usage with the scope reported by the runtime.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
-| Switch between Context and Inbox | Swap the visible pane and keep the conversation mounted | Same |
-| Jump to a section or expand a tool call | Move to the section immediately or reveal the payload in place | Same |
+| Open context usage | Reveal the card above the indicator and keep the composer in place | Immediate |
+| Open context details or return to chat | Close the hover card and switch panes while retaining the conversation and draft | Same |
+| Expand an item or load more tool calls | Reveal details below the row and keep its label in place | Immediate |
 
 ### Terminal
 
@@ -204,15 +207,16 @@ List standalone scripts and split groups on the right side as soon as the termin
 
 ### Worker conversations
 
-Use the mockup’s collapsible Work Slices graph and compact Worker banner. One click opens the current attempt in a Mission tab. Keep the shared transcript and composer geometry. Only enable sending when the Host confirms that attempt can accept a message.
+One click in the Work Slices graph opens the current attempt in a Mission tab. Use the tab as the conversation title. Show exceptional Worker states and recovery actions in the transcript. Only enable sending when the Host confirms that attempt can accept a message.
 
-Show the Worker’s pending model switch or runtime handoff as a muted line above the composer. Keep the composer anchored as the line appears and while the current reply streams. When the new turn dispatches, put a permanent from → to marker immediately above it. Update the Stop and Resume actions in place and show the confirmed stop in the Worker banner.
+Show the Worker’s pending model switch or runtime handoff as a muted line above the composer. Keep the composer anchored as the line appears and while the current reply streams. When the new turn dispatches, put a permanent from → to marker immediately above it. In the composer, show Stop for an active Worker with an empty draft. Typing switches the same control to Steer, which queues the message for the next Worker turn. Show Resume with the confirmed stop status in the transcript.
 
 | Change | Motion | Reduced motion |
 | --- | --- | --- |
 | Open a slice or switch attempts | Update the active tab’s fill and top highlight while the pane keeps its size | Immediate |
 | Expand the Leader handoff | Reveal the saved scope, acceptance criteria, dependencies, and references in place. Keep the composer anchored. | Immediate |
 | Expand or refresh Work Slices | Update the graph in place and keep its status header stable | Same |
+| Switch between Stop and Steer | Keep the composer action in place and transition its fill | Change the glyph and fill immediately |
 | Finish Worker chat | Keep the transcript mounted and disable sends while the Host drains the queue | Same |
 
 ### Turn activity

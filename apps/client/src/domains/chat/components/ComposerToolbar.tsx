@@ -1,6 +1,7 @@
 import { colorScheme, Image, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Button } from "nsh/base";
 import theme from "~/theme.json";
+import { Tooltip } from "~/shared/ui/Tooltip";
 import { InWindowPopover } from "~/shared/ui/InWindowPopover";
 
 const glyphs = {
@@ -10,6 +11,8 @@ const glyphs = {
   edit: "M11 20H5V4h10l3 3v3m-5 8 6-6 2 2-6 6h-2z",
   mic: "M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3ZM6 10v1a6 6 0 0 0 12 0v-1m-6 7v4m-3 0h6",
   send: "M12 19V5M5 12l7-7 7 7",
+  steer: "M19 19v-6a5 5 0 0 0-5-5H5m5-5L5 8l5 5",
+  stop: "M7 7h10v10H7z",
 };
 
 type IconName = keyof typeof glyphs;
@@ -17,7 +20,9 @@ type IconName = keyof typeof glyphs;
 function ComposerIcon(props: { name: IconName; emphasized?: boolean; size?: number }) {
   const source = () => {
     const colors = theme.cssVars[colorScheme()];
-    const stroke = props.emphasized ? colors["primary-foreground"] : colors["muted-foreground"];
+    const stroke = props.emphasized
+      ? colors[props.name === "stop" ? "foreground" : "primary-foreground"]
+      : colors["muted-foreground"];
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="${glyphs[props.name]}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     return "data:image/svg+xml," + encodeURIComponent(svg);
   };
@@ -72,15 +77,27 @@ function PermissionsMenu() {
 }
 
 export function ComposerToolbar(props: {
+  action: "send" | "steer" | "stop";
   canSend: boolean;
+  canStop?: boolean;
+  onStop?: () => void;
   onSend: () => void;
   modelPicker: JSX.Element;
   projectScope?: JSX.Element;
+  contextUsage?: JSX.Element;
 }) {
   const wide = () => windowSize().width >= 560;
+  const enabled = () => (props.action === "stop" ? !!props.canStop : props.canSend);
+  const labels = { send: "Send", stop: "Stop Worker", steer: "Steer Worker" } as const;
+  const steerHint = "Queues your message for the next Worker turn.";
+  const press = () => {
+    if (!enabled()) return;
+    if (props.action === "stop") props.onStop?.();
+    else props.onSend();
+  };
   return (
-    <View class="min-w-0 flex-row items-center justify-between gap-[5px]">
-      <View class="min-w-0 flex-1 flex-row items-center gap-[5px]">
+    <View class="min-w-0 flex-row flex-wrap items-center justify-between gap-[5px]">
+      <View class="min-w-0 grow flex-row items-center gap-[5px]">
         <If when={wide()}>
           <Button accessibilityLabel="Attach a file" disabled class={iconButton}>
             <ComposerIcon name="clip" />
@@ -89,22 +106,34 @@ export function ComposerToolbar(props: {
         </If>
         {props.projectScope}
       </View>
-      <View class="shrink-0 flex-row items-center gap-[5px]">
+      <View class="ml-auto shrink-0 flex-row items-center gap-[5px]">
         <If when={wide()}>{props.modelPicker}</If>
+        {props.contextUsage}
         <If when={wide()}>
           <Button accessibilityLabel="Voice input" disabled class={iconButton}>
             <ComposerIcon name="mic" size={15} />
           </Button>
         </If>
-        <Button
-          testID="composer-send"
-          accessibilityLabel="Send"
-          disabled={!props.canSend}
-          class="size-8 shrink-0 items-center justify-center rounded-full bg-primary hover:bg-primary/90 active:bg-primary/75 disabled:bg-input focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors motion-safe:duration-150"
-          onPress={props.onSend}
+        <Tooltip
+          placement="right"
+          label={props.action === "steer" ? "Steer Worker · " + steerHint : labels[props.action]}
         >
-          <ComposerIcon name="send" emphasized={props.canSend} />
-        </Button>
+          <Button
+            testID="composer-send"
+            accessibilityLabel={labels[props.action]}
+            accessibilityHint={props.action === "steer" ? steerHint : undefined}
+            disabled={!enabled()}
+            class={
+              "size-8 shrink-0 items-center justify-center rounded-full disabled:bg-input focus-visible:ring-2 focus-visible:ring-ring motion-safe:transition-colors motion-safe:duration-150 " +
+              (props.action === "stop"
+                ? "bg-muted hover:bg-accent active:bg-input"
+                : "bg-primary hover:bg-primary/90 active:bg-primary/75")
+            }
+            onPress={press}
+          >
+            <ComposerIcon name={props.action} emphasized={enabled()} />
+          </Button>
+        </Tooltip>
       </View>
     </View>
   );

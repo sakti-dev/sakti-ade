@@ -193,11 +193,16 @@ async fn turn(
             .map(|policy| login.as_ref().map_or(policy, |auth| auth.bind(policy)));
         prompt = wire.prompt(run, dir, tid, policy, prompt).await?;
     }
-    wire.codex_dispatch(&mut client, &run.cwd, json!({
+    run.record_context(&prompt, Some(selected)).await;
+    let outcome = wire.codex_dispatch(&mut client, &run.cwd, json!({
         "threadId":tid,"cwd":run.cwd,"model":selected,"effort":opened["reasoningEffort"],
         "approvalPolicy":"never","approvalsReviewer":"user","sandboxPolicy":{"type":"dangerFullAccess"},
         "input":[{"type":"text","text":prompt,"text_elements":[]}]
-    })).await
+    })).await;
+    if let Some(usage) = client.usage.take() {
+        crate::db::conversation_context::usage(&run.data_root, &run.operation_id, usage).await;
+    }
+    outcome
 }
 
 #[cfg(test)]

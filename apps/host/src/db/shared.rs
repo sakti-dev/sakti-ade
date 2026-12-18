@@ -9,6 +9,15 @@ use std::{path::Path, time::Duration};
     reason = "Standalone test binaries mount only the services they exercise"
 )]
 pub(crate) mod activity;
+#[path = "conversation_context.rs"]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "Standalone test binaries mount only the services they exercise"
+    )
+)]
+pub(crate) mod conversation_context;
 #[path = "plan.rs"]
 pub(crate) mod plan;
 

@@ -541,6 +541,63 @@ export function createReleasePreview(scenario: Scenario) {
       output: string;
     }
   >();
+  // Context uses the same operation identity and cursor shapes as the Host.
+  const previewWorkerOperation = (attempt: string, generation: number) =>
+    id(100_000 + Number(attempt.slice(-6)) * 100 + generation);
+  function contextRecord(
+    operation: string,
+    selection: AgentSelection,
+    user: string | null,
+    assistant: string,
+    status: string,
+    instructions: string,
+    after: number,
+  ) {
+    const captured = new Date(2026, 3, 24, 21, 4, 51).getTime();
+    const tools = [
+      { id: 1, name: "read_file", arguments: { path: "src/export.ts" }, result: { found: true } },
+      {
+        id: 2,
+        name: "verify_export",
+        arguments: { suite: "export cancellation" },
+        result: { passed: 3 },
+      },
+    ];
+    return respond({
+      operation_id: operation,
+      transcript: { user, assistant, state: status, error: null },
+      prepared_input: {
+        selection: selection.configuration,
+        captured_ms: captured,
+        effective_model: selection.configuration.model,
+        host_instructions: instructions,
+        adapter_input: [
+          { type: "text", text: instructions },
+          { type: "text", text: user },
+        ],
+        usage: {
+          source: "codex",
+          last: {
+            totalTokens: 4200,
+            inputTokens: 4100,
+            outputTokens: 100,
+            cachedInputTokens: 2048,
+          },
+          context_limit: 200000,
+        },
+      },
+      sakti_tool_calls: tools
+        .filter((tool) => tool.id > after)
+        .slice(0, 1)
+        .map((tool) => ({
+          ...tool,
+          started_ms: captured + 300,
+          ended_ms: captured + 500,
+          status: "completed",
+        })),
+      next_after_tool: after < 1 ? 1 : null,
+    });
+  }
   let scriptGeneration = 0;
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const address = String(input);
@@ -549,6 +606,70 @@ export function createReleasePreview(scenario: Scenario) {
     const method = init?.method ?? "GET";
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
     if (path === "/v1/health") return respond({ protocol_version: 1, status: "ok" });
+    const workerContext = path.match(/^\/v1\/conversation-context\/workers\/([^/]+)$/);
+    if (workerContext) {
+      const attempt = workerContext[1]!;
+      const snapshot = turnsByAttempt.get(attempt);
+      if (!snapshot) return missing("unknown_attempt");
+      const after = Number(new URLSearchParams(query).get("after_generation"));
+      return respond({
+        operations: snapshot.replies
+          .filter(({ generation }) => generation > after)
+          .map(({ generation }) => ({
+            operation_id: previewWorkerOperation(attempt, generation),
+            generation,
+          })),
+        next_after_generation: null,
+      });
+    }
+    const operationContext = path.match(/^\/v1\/conversation-context\/([^/]+)$/);
+    if (operationContext) {
+      const operation = operationContext[1]!;
+      const after = Number(new URLSearchParams(query).get("after_tool"));
+      const turn = plan.find(({ request_id }) => request_id === operation);
+      if (turn)
+        return contextRecord(
+          operation,
+          turn.agent_selection ?? leader,
+          turn.user_text,
+          turn.assistant_text,
+          turn.status,
+          "Inspect the release checklist for API and Desktop.",
+          after,
+        );
+      const missionTurn = seeds
+        .flatMap(({ turns }) => turns)
+        .find(({ turn_id }) => turn_id === operation);
+      if (missionTurn)
+        return contextRecord(
+          operation,
+          missionTurn.selection,
+          missionTurn.user_text,
+          missionTurn.assistant_text,
+          missionTurn.status,
+          "Use the approved Mission brief to guide the Leader turn.",
+          after,
+        );
+      for (const [attempt, chat] of turnsByAttempt) {
+        const reply = chat.replies.find(
+          ({ generation }) => previewWorkerOperation(attempt, generation) === operation,
+        );
+        if (reply) {
+          const user = chat.messages.find(({ sequence }) => sequence === reply.message_sequence);
+          return contextRecord(
+            operation,
+            reply.model_change?.to ?? chat.selection,
+            user?.text ?? null,
+            reply.text,
+            reply.running ? "running" : "completed",
+            "Apply the export cancellation fix in the API worktree.",
+            after,
+          );
+        }
+      }
+      return missing("unknown_operation");
+    }
+
     if (path === "/v1/plan" && method === "GET")
       return respond({ turns: plan, models: { scoped: leader, unscoped: leader } });
     if (path === "/v1/plan/turns" && method === "POST") {
@@ -761,7 +882,7 @@ export function createReleasePreview(scenario: Scenario) {
       return respond({
         mission_id: mission.mission_id,
         conversation_id: mission.conversation_id,
-        can_message_leader: mission.phase !== "in_review" && mission.phase !== "done",
+        can_message_leader: true,
         default_selection: seed.turns.at(-1)?.selection ?? mission.leader_selection,
         turns: [
           {
@@ -784,8 +905,6 @@ export function createReleasePreview(scenario: Scenario) {
         return previous.payload === payload
           ? respond(previous.turn)
           : respond({ code: "request_id_conflict" }, 409);
-      if (mission.phase === "in_review" || mission.phase === "done")
-        return respond({ code: "leader_messaging_closed" }, 409);
       if (seed.turns.some((t) => t.status === "queued" || t.status === "running"))
         return respond({ code: "conversation_busy" }, 409);
       const recovery = body.recovery_build_id;

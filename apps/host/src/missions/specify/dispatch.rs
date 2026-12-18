@@ -139,7 +139,9 @@ impl Specify {
                             Some(install)
                                 if matches!(
                                     d.phase,
-                                    MissionPhase::Build | MissionPhase::Verify
+                                    MissionPhase::Build
+                                        | MissionPhase::Verify
+                                        | MissionPhase::InReview
                                 ) =>
                             {
                                 install(c, &m2, &turn)?

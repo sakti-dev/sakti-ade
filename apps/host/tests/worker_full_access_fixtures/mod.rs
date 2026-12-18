@@ -161,6 +161,7 @@ impl Peer {
         };
         let run = WorkerRun {
             native_epoch: None,
+            required_skills: String::new(),
             build: BuildKey {
                 mission_id: MISSION.into(),
                 build_id: BUILD.into(),

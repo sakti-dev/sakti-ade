@@ -52,6 +52,7 @@ impl Rpc {
         state: &Value,
         prompt: String,
         tools: Option<&toolkits::Grant>,
+        usage: &mut Option<Value>,
     ) -> Result<(), E> {
         let response = self.call("prompt", json!({"message":prompt})).await?;
         let explicit_settle = match response["disposition"].as_str() {
@@ -94,6 +95,12 @@ impl Rpc {
                         || message["model"] != state["model"]["id"]
                     {
                         return Err(E::UnsupportedConfiguration);
+                    }
+                    if let Some(observed) = crate::db::conversation_context::pi_usage(
+                        message,
+                        state["model"]["contextWindow"].as_u64(),
+                    ) {
+                        *usage = Some(observed);
                     }
                     match message["stopReason"].as_str() {
                         Some("toolUse") if tools.is_some() => continue,
@@ -357,8 +364,15 @@ pub(in super::super::super) async fn exchange(
             if private_cwd {
                 roles::private_empty(cwd)?;
             }
+            let model = format!("{}/{}", required_string(&state["model"]["provider"])?, required_string(&state["model"]["id"])?);
+            input.record(root, &json!(prompt), Some(&model)).await;
             sent = true;
-            rpc.run(input, &state, prompt, active_grant.map(Arc::as_ref)).await?;
+            let mut usage = None;
+            let outcome = rpc.run(input, &state, prompt, active_grant.map(Arc::as_ref), &mut usage).await;
+            if let (Some((operation, _)), Some(usage)) = (input.capture, usage) {
+                crate::db::conversation_context::usage(root, operation, usage).await;
+            }
+            outcome?;
             if let Some(bridge) = &bridge {
                 bridge.finish().await;
             }

@@ -2,7 +2,7 @@ import { cleanup, keymap, signal, Storage } from "nsh";
 import { uuid } from "../mission/wire";
 
 const selectionKey = "sakti.workspace.conversation";
-export type WorkspaceSection = "inbox" | "files" | "git" | "context" | "scripts";
+export type WorkspaceSection = "inbox" | "files" | "git" | "scripts";
 
 export function useWorkspaceNavigation(previewMission?: string) {
   const settingsOpen = signal(false);

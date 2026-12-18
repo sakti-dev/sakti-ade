@@ -39,6 +39,8 @@ pub(super) struct Rpc {
     prior: usize,
     tools: Tools,
     codedb: bool,
+    pub(super) usage: Option<Value>,
+    context_limit: Option<u64>,
 }
 
 #[derive(PartialEq)]
@@ -50,6 +52,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn model(&self) -> String {
+        format!("{}/{}", self.provider, self.id)
+    }
+
     pub(super) fn policy(&self, run: &WorkerRun) -> Result<[u8; 32], E> {
         let model = format!("{}/{}", self.provider, self.id);
         let policy = evidence::policy(run, &model, Some(&self.thinking)).ok_or(CONFIG)?;
@@ -75,6 +81,8 @@ impl Rpc {
             prior: 0,
             tools: Tools::default(),
             codedb: false,
+            usage: None,
+            context_limit: None,
         }
     }
 
@@ -150,6 +158,7 @@ impl Rpc {
         if !launch::level(thinking) {
             return Err(CONFIG);
         }
+        self.context_limit = s["model"]["contextWindow"].as_u64();
         Ok(State {
             session: string(&s["sessionId"])?.to_owned(),
             provider: string(&s["model"]["provider"])?.to_owned(),
@@ -512,6 +521,10 @@ impl Rpc {
                 count = self.input_messages(launch, &state.session, prompt).await?;
             }
             let msg = self.assistant(&state).await?;
+            if let Some(usage) = crate::db::conversation_context::pi_usage(&msg, self.context_limit)
+            {
+                self.usage = Some(usage);
+            }
             let mut calls = BTreeMap::new();
             for part in msg["content"].as_array().ok_or(BAD)? {
                 match part["type"].as_str() {

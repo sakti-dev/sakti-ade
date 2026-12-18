@@ -109,8 +109,31 @@ pub(super) struct Ready {
     pub completion: Option<RunCompletion>,
 }
 pub(super) struct Input<'a> {
+    pub capture: Option<(&'a str, &'static str)>,
     pub config: &'a AgentConfiguration,
     pub role: Option<super::roles::Route>,
     pub prompt: Value,
     pub tx: &'a mpsc::Sender<RunEvent>,
+}
+
+impl Input<'_> {
+    pub(super) async fn record(&self, root: &Path, input: &Value, model: Option<&str>) {
+        if let Some((operation, purpose)) = self.capture {
+            let instructions = if purpose == "worker" {
+                None
+            } else {
+                self.prompt[0]["text"].as_str()
+            };
+            crate::db::conversation_context::input(
+                root,
+                operation,
+                purpose,
+                self.config,
+                model,
+                instructions,
+                input,
+            )
+            .await;
+        }
+    }
 }

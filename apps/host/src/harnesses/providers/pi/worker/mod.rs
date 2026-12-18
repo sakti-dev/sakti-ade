@@ -281,9 +281,19 @@ impl Session<'_> {
         if let Some(link) = &self.lifecycle {
             link.arm(pid);
         }
-        let mut text = rpc
+        self.run.record_context(&prompt, Some(&state.model())).await;
+        let outcome = rpc
             .turn(&self.launch, state, &prompt, self.events, &self.run.cwd)
-            .await?;
+            .await;
+        if let Some(usage) = rpc.usage.take() {
+            crate::db::conversation_context::usage(
+                &self.run.data_root,
+                &self.run.operation_id,
+                usage,
+            )
+            .await;
+        }
+        let mut text = outcome?;
         if let Some(link) = &self.lifecycle
             && let Some(report) = link.finish().await
         {

@@ -1,4 +1,5 @@
 import { View, type JSX } from "nsh";
+import type { ContextSession } from "~/domains/context/ContextPane";
 import type { ExploreRun } from "~/contracts/chat";
 import type { MissionTurn } from "~/contracts/specify";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
@@ -10,7 +11,7 @@ import { ActionButton } from "~/shared/ui/plan-controls";
 export type ConversationTurn = Pick<
   MissionTurn,
   "turn_id" | "origin" | "user_text" | "assistant_text" | "status" | "activity"
-> & { error_code: string | null };
+> & { error_code: string | null; selection?: MissionTurn["selection"] };
 
 const recovery: Record<string, string> = {
   host_interrupted: "The Host stopped before the turn finished. Partial text was kept.",
@@ -31,9 +32,10 @@ export function SpecifyConversation(props: {
   retryBusy?: boolean;
   checkpoint?: JSX.Element;
   proposalDocuments?: JSX.Element;
-  composer?: JSX.Element;
+  composer?: (contextUsage?: JSX.Element) => JSX.Element;
   showComposer: boolean;
   onOpenExplore?: (run: () => ExploreRun) => void;
+  context?: ContextSession;
 }) {
   const renderChat = (openRun: (run: ExploreRun) => void) => (
     <ChatWindow
@@ -45,6 +47,8 @@ export function SpecifyConversation(props: {
       showComposer={props.showComposer}
       checkpoint={props.checkpoint}
       composer={props.composer}
+      context={props.context}
+
       renderTurn={(turn) => (
         <ChatTurn
           onOpenExplore={openRun}

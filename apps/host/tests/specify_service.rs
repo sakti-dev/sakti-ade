@@ -177,11 +177,15 @@ impl Fixture {
         m.leader_attempt.assistant_text = "Specify is ready.".into();
         let conn = Connection::open(root.join("host.sqlite3")).unwrap();
         conn.execute_batch(
-            "PRAGMA foreign_keys=ON; CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY);",
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE mission_approvals(mission_id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL);",
         )
         .unwrap();
-        conn.execute("INSERT INTO mission_approvals VALUES(?)", [&m.mission_id])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO mission_approvals VALUES(?,?)",
+            params![m.mission_id, m.conversation_id],
+        )
+        .unwrap();
         conn.execute_batch(include_str!("../sql/migrations/005-delivery-gate.sql"))
             .unwrap();
         conn.execute_batch(include_str!("../sql/migrations/006-specify.sql"))
@@ -727,10 +731,10 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
     );
 
     f.passed();
-    assert_eq!(f.get("/conversation").await["can_message_leader"], false);
+    assert_eq!(f.get("/conversation").await["can_message_leader"], true);
     assert_eq!(
-        f.post("/turns", &submit("closed")).await.1["code"],
-        "leader_messaging_closed"
+        f.post("/turns", &submit("another turn")).await.1["code"],
+        "conversation_busy"
     );
     f.peer.finish_late.notify_one();
     let last = f.wait_turn(id, "completed", Some("partial reply")).await;
@@ -764,17 +768,43 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
     assert!(protected.4.contains("accepted"));
     assert_eq!(protected.5, 4);
     assert_eq!(f.get("/specification").await["current"], pinned);
+    db.execute(
+        "INSERT INTO lifecycle_merged_projects
+         SELECT build_id,?1,review_id,'refs/heads/main',?2,?3 FROM lifecycle_state",
+        params![API, "e".repeat(40), "f".repeat(40)],
+    )
+    .unwrap();
     db.execute("UPDATE lifecycle_state SET phase='done',version=5", [])
         .unwrap();
     drop(db);
     f.restart().await;
+    f.service
+        .install_adjustments(Arc::new(|_, _, _| panic!("adjustment grant after Done")))
+        .unwrap();
     let c = f.get("/conversation").await;
-    assert_eq!(c["can_message_leader"], false);
+    assert_eq!(c["can_message_leader"], true);
     assert_eq!(c["turns"].as_array().unwrap().len(), 3);
     assert_eq!(c["turns"][1], finished);
     assert_eq!(c["turns"][2], last);
     assert_eq!(f.post("/turns", &feedback).await, (200, last));
-    assert_eq!(f.post("/turns", &submit("new")).await.0, 409);
+    let (stop, driver) = f.pump();
+    let (status, recap) = f.post("/turns", &submit("What shipped?")).await;
+    assert_eq!(status, 202);
+    f.wait_turn(
+        recap["turn_id"].as_str().unwrap(),
+        "completed",
+        Some("reply:What shipped?"),
+    )
+    .await;
+    stop.send_replace(true);
+    driver.await.unwrap().unwrap();
+    assert_eq!(
+        f.db()
+            .query_row("SELECT phase FROM lifecycle_state", [], |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "done"
+    );
     let mut changed = feedback.clone();
     changed["text"] = json!("different");
     assert_eq!(
@@ -782,7 +812,10 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
         "request_id_conflict"
     );
     let calls = f.peer.calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2].instructions.contains("This Mission is complete."));
+    assert!(calls[2].instructions.contains("Confirmed merge results"));
+    assert!(calls[2].instructions.contains(&"f".repeat(40)));
     assert_eq!(calls[0].attempt_id, first_id);
     assert_eq!(calls[0].prompt, "  Preserve these bytes.\n");
     assert!(calls[0].instructions.contains("\"phase\":\"build\""));
@@ -796,7 +829,7 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
         calls[1].history.last().unwrap().assistant,
         "reply:  Preserve these bytes.\n"
     );
-    for call in calls.iter() {
+    for call in &calls[..2] {
         assert_eq!(call.purpose, RunPurpose::Specify);
         assert_eq!(
             call.selection.configuration.model.as_deref(),
@@ -813,26 +846,46 @@ async fn leader_feedback_crosses_authorization_and_verify_without_editing_the_bu
 }
 
 #[tokio::test]
-async fn verify_completion_wins_before_acceptance_and_does_not_consume_the_request() {
+async fn verify_completion_before_acceptance_keeps_the_same_leader_conversation() {
     let f = Fixture::start().await;
+    f.db()
+        .execute_batch(include_str!(
+            "../sql/migrations/startup-leader-adjustments.sql"
+        ))
+        .unwrap();
+    let peer = f.peer.clone();
+    f.service
+        .install_adjustments(Arc::new(move |db, _, turn| {
+            let admitted_phase: String = db.query_row(
+                "SELECT phase FROM leader_adjustment_messages WHERE turn_id=?",
+                [&turn.turn_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(admitted_phase, "in_review");
+            Ok(Some(peer.port()))
+        }))
+        .unwrap();
     let build = uid();
     f.authorize(&build, &f.pin().await);
     f.verifying(&build);
-    let q = submit("too late");
-    let (status, err) = f.during_validation(&q, || f.passed()).await;
-    assert_eq!(status, 409);
-    assert_eq!(err["code"], "leader_messaging_closed");
+    let q = submit("Please fix the export path before merging.");
+    let (status, accepted) = f.during_validation(&q, || f.passed()).await;
+    assert_eq!(status, 202);
     let chat = f.get("/conversation").await;
-    assert_eq!(chat["turns"].as_array().unwrap().len(), 1);
-    let count: u32 = f
-        .db()
-        .query_row(
-            "SELECT count(*) FROM specify_operations WHERE request_id=?",
-            [q["request_id"].as_str().unwrap()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(chat["turns"][1], accepted);
+    assert_eq!(chat["can_message_leader"], true);
+    assert_eq!(f.post("/turns", &q).await, (200, accepted.clone()));
+    let (stop, driver) = f.pump();
+    f.wait_turn(accepted["turn_id"].as_str().unwrap(), "completed", None)
+        .await;
+    stop.send_replace(true);
+    driver.await.unwrap().unwrap();
+    let calls = f.peer.calls.lock().unwrap();
+    assert!(
+        calls[0]
+            .instructions
+            .contains("explicitly requests an implementation change")
+    );
 }
 
 #[tokio::test]

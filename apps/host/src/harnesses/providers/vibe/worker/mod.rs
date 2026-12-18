@@ -441,6 +441,8 @@ async fn turn(
     if server.is_some() {
         prompt = codedb_vibe::guided(&prompt);
     }
+    run.record_context(&prompt, setting(&options, "model", None).ok())
+        .await;
     wire.dispatch(
         &json!({"jsonrpc":"2.0","id":8,"method":"session/prompt",
             "params":{"sessionId":sid,"prompt":[{"type":"text","text":prompt}]}}),
@@ -456,9 +458,14 @@ async fn turn(
     crate::worker_execution::conformance::sent();
     wire.cancel =
         Some(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}));
+    use crate::db::conversation_context;
+    let mut last_usage = None;
     loop {
         let frame = wire.next().await?;
         if frame.get("method").is_none() {
+            if let Some(usage) = last_usage {
+                conversation_context::usage(&run.data_root, &run.operation_id, usage).await;
+            }
             #[cfg(test)]
             tracing::info!(
                 event = "conformance_provider_rpc",
@@ -487,6 +494,11 @@ async fn turn(
                 has_turn_id = frame["params"].get("turnId").is_some()
             );
         })?;
+        if u["sessionUpdate"] == "usage_update"
+            && let Some(usage) = conversation_context::acp_usage(u)
+        {
+            last_usage = Some(usage);
+        }
         if metadata(run, u) {
             continue;
         }

@@ -11,6 +11,19 @@ use serde_json::json;
 const HISTORY: usize = 24 * 1024;
 
 impl WorkerRun {
+    pub(crate) async fn record_context(&self, prompt: &str, model: Option<&str>) {
+        crate::db::conversation_context::input(
+            &self.data_root,
+            &self.operation_id,
+            "worker",
+            &self.selection.configuration,
+            model,
+            None,
+            &json!(prompt),
+        )
+        .await;
+    }
+
     // Called only by the blocking launch preparations, never by capability
     // probes or inside the dispatch transaction. Do not hold the read snapshot
     // over a process launch, native negotiation or provider call.

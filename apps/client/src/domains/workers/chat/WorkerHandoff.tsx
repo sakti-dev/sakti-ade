@@ -14,17 +14,15 @@ const purpose = {
   context: "Supporting context",
 };
 
-export function WorkerHandoff(props: {
+export function useWorkerHandoff(props: {
   target: WorkerTarget;
   visible: boolean;
   started: boolean;
   projects: ReferenceScope["projects"];
-  onOpenDocument: (document: ChatDocument) => void;
 }) {
   const owner = new AbortController();
   cleanup(() => owner.abort());
   const state = signal<Assignment | "loading" | "failed" | null>("loading");
-  const expanded = signal(false);
   let loading = false;
 
   async function load() {
@@ -50,6 +48,21 @@ export function WorkerHandoff(props: {
     )
       void untracked(load);
   });
+  const assignment = () => {
+    const value = state();
+    return value && typeof value === "object" ? value : null;
+  };
+  return { state, assignment, load };
+}
+
+export function WorkerHandoff(props: {
+  target: WorkerTarget;
+  projects: ReferenceScope["projects"];
+  onOpenDocument: (document: ChatDocument) => void;
+  handoff: ReturnType<typeof useWorkerHandoff>;
+}) {
+  const { state, assignment, load } = props.handoff;
+  const expanded = signal(false);
 
   function projectName(id: string) {
     return props.projects.find(({ project_id }) => project_id === id)?.name ?? "Project";
@@ -95,10 +108,6 @@ export function WorkerHandoff(props: {
     );
   }
 
-  const assignment = () => {
-    const value = state();
-    return value && typeof value === "object" ? value : null;
-  };
   return (
     <View class="w-full max-w-[890px] self-center pb-3 pt-2">
       <If
@@ -200,7 +209,7 @@ export function WorkerHandoff(props: {
                             class="min-h-8 items-start justify-center rounded-md px-2 py-1 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
                             onPress={() =>
                               openDocument(
-                                "reference:" + read().id,
+                                item().specification_revision + ":" + read().id,
                                 title(),
                                 revision(),
                                 read().text,

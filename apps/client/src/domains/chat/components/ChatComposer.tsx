@@ -14,7 +14,11 @@ export function ChatComposer(props: {
   picker?: ReturnType<typeof useModelPicker>;
   defaultSelection?: AgentSelection | null;
   projectScope?: JSX.Element;
+  contextUsage?: JSX.Element;
   disabled?: boolean;
+  action?: "send" | "steer" | "stop";
+  onStop?: () => void;
+  canStop?: boolean;
   onChange: (value: string) => void;
   onSend: () => void;
 }) {
@@ -90,7 +94,10 @@ export function ChatComposer(props: {
         </If>
       </View>
       <ComposerToolbar
+        action={props.action ?? "send"}
         canSend={props.canSend}
+        canStop={props.canStop}
+        onStop={props.onStop}
         onSend={props.onSend}
         modelPicker={
           <If when={props.picker}>
@@ -104,6 +111,7 @@ export function ChatComposer(props: {
           </If>
         }
         projectScope={props.projectScope}
+        contextUsage={props.contextUsage}
       />
     </View>
   );

@@ -138,6 +138,15 @@ for line in sys.stdin:
         response(cmd)
     elif name == "get_available_models":
         response(cmd, {"models": [] if case == "auth" else [model]})
+    elif name == "set_model":
+        assert case == "model"
+        assert cmd["provider"] == model["provider"] and cmd["modelId"] == model["id"]
+        # Acknowledge the request but keep reporting the wrong model.
+        response(cmd)
+    elif name == "set_thinking_level":
+        assert case == "level" and cmd["level"] == "high"
+        # Acknowledge the request but keep reporting the wrong level.
+        response(cmd)
     elif name == "switch_session":
         assert case == "codedb-native" and not prompted and session_file is None
         session_file = cmd["sessionPath"]

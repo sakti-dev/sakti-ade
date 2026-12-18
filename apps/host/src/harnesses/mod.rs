@@ -37,7 +37,7 @@ pub(crate) use providers::pi::{
     WorkerRuntime, config as pi_configured, wire as pi_wire, worker_pi_runtime,
 };
 use sakti_protocol::AgentCatalog;
-use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunPort};
+use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunPort, RunPurpose};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -157,7 +157,17 @@ impl Harnesses {
                     }
                     let prompt = turn::text_input(&req, &h.0.root).map_err(pre)?;
                     let role = roles::Route::admit(&req, rec, tools.as_deref()).map_err(pre)?;
+                    let purpose = match req.purpose {
+                        RunPurpose::Plan if tools.is_none() => None,
+                        RunPurpose::Plan => Some("captain"),
+                        RunPurpose::Specify => Some("leader"),
+                        RunPurpose::Verify => Some("verify"),
+                        RunPurpose::Proposal
+                        | RunPurpose::SpecificationDraft
+                        | RunPurpose::Onboarding => None,
+                    };
                     let input = turn::Input {
+                        capture: purpose.map(|purpose| (req.attempt_id.as_str(), purpose)),
                         config: &req.selection.configuration,
                         role,
                         prompt,
@@ -304,6 +314,7 @@ impl Harnesses {
             .ok_or_else(|| pre(E::Unavailable))?;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let input = turn::Input {
+            capture: Some((operation_id, "worker")),
             config,
             role: None,
             prompt: serde_json::json!([{"type":"text","text":prompt}]),

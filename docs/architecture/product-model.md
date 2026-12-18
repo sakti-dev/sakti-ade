@@ -52,6 +52,8 @@ The Leader addresses actionable findings on each Build round. The loop pauses in
 
 One **Merge** action starts the displayed sequence. Sakti checks repository readiness before merging, records each outcome, and stops at the first failure. If API merges and desktop conflicts, the API merge remains recorded and the Mission stays **In Review**. The Leader repairs the affected worktree through Conflict Recovery. A behavior-preserving repair runs the relevant checks before the user retries the failed repository. Changes to behavior or a shared contract return the Mission to combined Adversarial Review. **Done** requires all required merges and satisfaction of the shared acceptance criteria.
 
+Before merging, a request for changes in Leader chat can add corrective Work Slices to the same Mission. An applied adjustment starts a new Build round and requires a fresh Verify pass before Merge. In **Done**, Leader chat stays available to answer questions from the saved Mission history and merge results. The Mission stays Done.
+
 If the Leader cannot establish that a repair preserves the reviewed behavior and shared contracts, it runs combined Verify. That review includes the recorded merge results for Projects already merged and the repaired commits for remaining Projects.
 
 The Host records merge intent before changing Git. If it stops before recording the outcome, it checks Git on restart, records a proven success once, and pauses any uncertain outcome for inspection. The user reviews the recovered state and approves before the Host starts any remaining merge.

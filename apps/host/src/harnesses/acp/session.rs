@@ -441,7 +441,7 @@ pub(in super::super) async fn exchange_inner(
     let sent = AtomicBool::new(false);
     let mut vibe_binding = None;
     let task = async {
-        let (session, d, negotiated) = timeout(Duration::from_secs(15), async {
+        let (session, d, negotiated, initial_model) = timeout(Duration::from_secs(15), async {
             tree.verify()?;
             if let Some(tx) = worker {
                 let (ack, accepted) = tokio::sync::oneshot::channel();
@@ -548,6 +548,7 @@ pub(in super::super) async fn exchange_inner(
             };
             rpc.session_id = Some(id.clone());
             rpc.options = new.get("configOptions").cloned();
+            let initial_model = short(&new["models"]["currentModelId"], 256).map(str::to_owned);
             if pi_guard
                 .as_ref()
                 .is_some_and(|g| !g.used(lifecycle.is_some()))
@@ -596,7 +597,7 @@ pub(in super::super) async fn exchange_inner(
             let negotiated = profile == providers::Profile::RestrictedVibe
                 && capability["saktiTools"] == 1
                 && (!reviewing || capability["saktiVerifySnapshot"] == 1);
-            Ok::<_, E>((id, d, negotiated))
+            Ok::<_, E>((id, d, negotiated, initial_model))
         })
         .await
         .map_err(|_| E::Timeout)??;
@@ -680,6 +681,15 @@ pub(in super::super) async fn exchange_inner(
         if role.is_some() {
             super::super::roles::private_empty(cwd)?;
         }
+        let model = options(rpc.options.as_ref().unwrap_or(&Value::Null))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|option| model_opt(option))
+            .and_then(|option| short(&option["currentValue"], 256))
+            .or(rpc.model.as_deref())
+            .or(initial_model.as_deref());
+        input.record(root, &params["prompt"], model).await;
+        rpc.usage = None;
         // Set BEFORE the first prompt byte can reach the process.
         sent.store(true, Ordering::Release);
         if let Some(bridge) = &lifecycle {
@@ -776,6 +786,12 @@ pub(in super::super) async fn exchange_inner(
     drop(lifecycle);
     if matches!(result, Err(E::Cancelled) | Err(E::Timeout)) {
         rpc.cancel().await;
+    }
+    if sent.load(Ordering::Acquire)
+        && let (Some((operation, _)), Some(usage)) =
+            (input.and_then(|input| input.capture), rpc.usage.take())
+    {
+        crate::db::conversation_context::usage(root, operation, usage).await;
     }
     drop(rpc);
     if let Some(grant) = command_grant {

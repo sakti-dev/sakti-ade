@@ -59,6 +59,7 @@
           "port": 47735,
           "schemes": ["http"],
           "paths": ["/v1/plan"],
+          "pathPrefixes": ["/v1/conversation-context/"],
           "methods": ["GET"]
         },
         {

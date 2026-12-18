@@ -15,6 +15,7 @@ pub(super) struct Rpc {
     next: u64,
     pub options: Option<Value>,
     pub model: Option<String>,
+    pub usage: Option<Value>,
     pub session_id: Option<String>,
     pub tools: Option<super::toolkits::Session>,
 }
@@ -26,6 +27,7 @@ impl Rpc {
             next: 0,
             options: None,
             model: None,
+            usage: None,
             session_id: None,
             tools: None,
         }
@@ -100,6 +102,11 @@ impl Rpc {
                     Some("config_option_update") => self.options = Some(u["configOptions"].clone()),
                     Some("current_model_update") => {
                         self.model = u["currentModelId"].as_str().map(str::to_owned)
+                    }
+                    Some("usage_update") => {
+                        if let Some(usage) = crate::db::conversation_context::acp_usage(u) {
+                            self.usage = Some(usage);
+                        }
                     }
                     Some("agent_message_chunk") if u["content"]["type"] == "text" => {
                         return Ok(Frame::Text(

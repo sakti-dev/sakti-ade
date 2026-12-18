@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS leader_adjustment_messages (
     request_id TEXT NOT NULL UNIQUE REFERENCES specify_operations(request_id),
     build_id TEXT NOT NULL REFERENCES lifecycle_state(build_id),
     revision INTEGER NOT NULL,
-    phase TEXT NOT NULL CHECK(phase IN ('build','verify')),
+    phase TEXT NOT NULL CHECK(phase IN ('build','verify','in_review')),
     round INTEGER NOT NULL,
     version INTEGER NOT NULL,
     review_id TEXT

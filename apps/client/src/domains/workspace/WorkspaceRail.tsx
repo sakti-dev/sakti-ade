@@ -9,7 +9,6 @@ const glyphs = {
   Inbox: "M5 4h14l3 9v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-6zm-3 9h6l2 3h4l2-3h6",
   Files: "M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z",
   Git: "M6 4v12M6 15c0-5 12-1 12-8M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM21 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z",
-  Context: "M3 8l9-5 9 5-9 5ZM3 12l9 5 9-5M3 16l9 5 9-5",
   Scripts: "m5 6 6 6-6 6M13 18h6",
   "First run": "M12 3 4 7v10l8 4 8-4V7ZM12 8v8M8 12h8",
   Settings:
@@ -62,7 +61,6 @@ export function WorkspaceRail(props: {
   onInbox: () => void;
   onFiles?: () => void;
   onGit?: () => void;
-  onContext?: () => void;
   onScripts?: () => void;
   onSettings?: () => void;
   settingsRef?: (node: ViewRef) => void;
@@ -80,11 +78,6 @@ export function WorkspaceRail(props: {
         />
         <RailButton label="Files" selected={props.section === "files"} onPress={props.onFiles} />
         <RailButton label="Git" selected={props.section === "git"} onPress={props.onGit} />
-        <RailButton
-          label="Context"
-          selected={props.section === "context"}
-          onPress={props.onContext}
-        />
         <RailButton
           label="Scripts"
           selected={props.section === "scripts"}

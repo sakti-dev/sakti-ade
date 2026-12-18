@@ -602,7 +602,16 @@ impl Session {
             if name != READ_REVIEW {
                 return None;
             }
-            return access.invoke(&self.grant, available, args).await;
+            let call = if available {
+                self.record_call(name, args).await
+            } else {
+                None
+            };
+            let result = access.invoke(&self.grant, available, args).await;
+            if let Some(call) = call {
+                call.finish(result.as_ref()).await;
+            }
+            return result;
         }
         if !available || !self.grant.active().await {
             return None;
@@ -641,7 +650,11 @@ impl Session {
             return None;
         }
         let activity = self.grant.start_activity(name).await;
+        let call = self.record_call(name, args).await;
         let result = self.invoke_tool(name, args).await;
+        if let Some(call) = call {
+            call.finish(result.as_ref()).await;
+        }
         if let Some((scope, ordinal)) = activity {
             self.grant
                 .settle_activity(
@@ -654,6 +667,20 @@ impl Session {
                 .await;
         }
         result
+    }
+
+    async fn record_call(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Option<crate::db::conversation_context::ToolCall> {
+        crate::db::conversation_context::ToolCall::start(
+            &self.grant.root,
+            &self.grant.operation,
+            name,
+            arguments,
+        )
+        .await
     }
 
     async fn invoke_tool(&mut self, name: &str, args: &Value) -> Option<Value> {

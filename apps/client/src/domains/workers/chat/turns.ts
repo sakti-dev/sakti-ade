@@ -16,7 +16,10 @@ const failures: Record<string, string> = {
   dirty_worktree: "The Worker is paused with uncommitted changes in its worktree.",
 };
 
-export type WorkerTurn = ChatTurnModel & { modelChange?: WorkerReply["model_change"] };
+export type WorkerTurn = ChatTurnModel & {
+  workerGeneration: number | null;
+  modelChange?: WorkerReply["model_change"];
+};
 
 export function workerTurns(chat: WorkerSnapshot): WorkerTurn[] {
   const linked = new Map(
@@ -35,6 +38,7 @@ export function workerTurns(chat: WorkerSnapshot): WorkerTurn[] {
       order: reply?.generation ?? message.reply_generation ?? Infinity,
       turn: {
         id: "message:" + message.sequence,
+        workerGeneration: reply?.generation ?? message.reply_generation,
         author: "Worker",
         userText: message.text,
         reply: reply?.text ?? "",
@@ -65,6 +69,7 @@ export function workerTurns(chat: WorkerSnapshot): WorkerTurn[] {
       order: reply.generation,
       turn: {
         id: "reply:" + reply.generation,
+        workerGeneration: reply.generation,
         author: "Worker",
         userText: null,
         reply: reply.text,

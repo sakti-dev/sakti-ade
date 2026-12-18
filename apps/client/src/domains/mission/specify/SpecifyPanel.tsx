@@ -146,8 +146,6 @@ function Panel(p: Props) {
     !loadError() &&
     !!localKey() &&
     (!!p.showLeaderComposer || !locked()) &&
-    scope()?.phase !== "in_review" &&
-    scope()?.phase !== "done" &&
     (chat()?.can_message_leader ?? (!p.showLeaderComposer && !locked()));
   const messageBlocked = () => !canConverse() || occupied();
   const activeTurn = () => chat()?.turns.find(active);
@@ -503,6 +501,7 @@ function Panel(p: Props) {
         turn_id: mission.leader_attempt.attempt_id,
         origin: "approval",
         user_text: mission.brief.objective,
+        selection: mission.leader_selection,
       },
     ];
   };
@@ -562,6 +561,45 @@ function Panel(p: Props) {
       <View class={!showingSpecification() ? "min-h-0 flex-1" : "hidden"}>
         <SpecifyConversation
           turns={turns()}
+
+          context={{
+            title: "Leader",
+            scope: p.mission?.projects.map(({ name }) => name).join(" · "),
+            turns: turns().map((turn) => ({
+              id: turn.turn_id,
+              userText: turn.user_text,
+              reply: turn.assistant_text,
+              activity: turn.activity,
+              status: turn.status,
+              selection: turn.selection,
+            })),
+            assignment: (
+              <If when={p.mission?.brief.objective}>
+                <Text class="text-xs font-semibold text-muted-foreground">Mission objective</Text>
+                <Text class="text-sm text-foreground">{p.mission?.brief.objective}</Text>
+              </If>
+            ),
+            references: (
+              <If
+                when={head()}
+                else={
+                  <Text class="text-xs text-muted-foreground">No specification is saved yet.</Text>
+                }
+              >
+                <Text class="text-xs text-muted-foreground">
+                  Saved specification references for the Mission.
+                </Text>
+                <SpecificationDocuments
+                  revision={head()}
+                  scope={scope()}
+                  references={currentReferences()?.items}
+                  failed={!!currentReferences()?.failed}
+                  onOpenSpecification={openSpecification}
+                  onOpenDocument={p.onOpenDocument}
+                />
+              </If>
+            ),
+          }}
           proposalDocuments={
             <SpecificationDocuments
               revision={head()}
@@ -618,7 +656,7 @@ function Panel(p: Props) {
             </>
           }
           showComposer={!!p.showLeaderComposer || (!!chat() && !locked())}
-          composer={
+          composer={(contextUsage) => (
             <View class="gap-2">
               <If when={p.showLeaderComposer && chat() && !chat()?.can_message_leader}>
                 <Text class="text-xs text-muted-foreground">
@@ -653,6 +691,7 @@ function Panel(p: Props) {
                 )}
               </If>
               <ChatComposer
+                contextUsage={contextUsage}
                 inputId="specify-message"
                 label={p.showLeaderComposer ? "Message Leader" : "Message Specify"}
                 disabled={messageBlocked()}
@@ -669,7 +708,7 @@ function Panel(p: Props) {
                 }
               />
             </View>
-          }
+          )}
         />
       </View>
       <If when={showingSpecification() ? spec() : null}>

@@ -33,10 +33,6 @@ import { FilesSidebar } from "../domains/repository/FilesSidebar";
 import { FileWorkspace } from "../domains/repository/FileWorkspace";
 import { GitSidebar } from "../domains/repository/GitSidebar";
 import { useRepositoryFiles } from "../domains/repository/useRepositoryFiles";
-import { ContextSidebar } from "../domains/context/ContextSidebar";
-import { ContextPane } from "../domains/context/ContextPane";
-import { useContextNavigation } from "../domains/context/useContextNavigation";
-import { captainContext, missionContext } from "../domains/context/testing/sample-context";
 
 import { TerminalPanel, TerminalToggle } from "~/domains/terminal/TerminalPanel";
 import { useTerminalFont } from "~/domains/terminal/useTerminalFont";
@@ -99,7 +95,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
     addingProject.set(true);
     queueMicrotask(() => firstProjectAction?.focus());
   }
-  const context = useContextNavigation(navigation.missionId);
   const filesOpen = () => navigation.section() === "files";
   const gitOpen = () => navigation.section() === "git";
   const files = useRepositoryFiles(
@@ -110,7 +105,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
     preview,
   );
   const inboxOpen = () => navigation.section() === "inbox";
-  const contextOpen = () => navigation.section() === "context";
   const scriptsOpen = () => navigation.section() === "scripts";
   const scripts = useMissionScripts(
     navigation.missionId,
@@ -122,15 +116,13 @@ export function WorkspacePage(props: { previewMission?: string }) {
   const paneLeft = () => railColumnWidth + (sidebarOpen() ? workspaceSidebarWidth() : 0);
   const visibleMissionHeaders = () => {
     const slot = missionHeader();
-    return slot && !addingProject() && !contextOpen() ? [slot] : [];
+    return slot && !addingProject() ? [slot] : [];
   };
   const bottomOpen = () => terminal.visible() || scriptPreview();
   const repositoryOpen = () => filesOpen() || gitOpen();
-  const contextSnapshot = () => (navigation.missionId() ? missionContext : captainContext);
   let inboxSearch: ViewRef | undefined;
   let filesSearch: ViewRef | undefined;
   let gitSearch: ViewRef | undefined;
-  let contextFirst: ViewRef | undefined;
   let scriptsTree: TreeRef | undefined;
   let settingsButton: ViewRef | undefined;
   const focusRepositorySearch = () => (gitOpen() ? gitSearch : filesSearch)?.focus();
@@ -147,7 +139,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
     sidebarOpen.set(true);
     queueMicrotask(() => {
       if (section === "inbox") inboxSearch?.focus();
-      else if (section === "context") contextFirst?.focus();
       else if (section === "scripts") scriptsTree?.focus();
       else focusRepositorySearch();
     });
@@ -226,7 +217,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
             onInbox={() => openSection("inbox")}
             onFiles={() => openSection("files")}
             onGit={() => openSection("git")}
-            onContext={() => openSection("context")}
             onScripts={() => openSection("scripts")}
             onSettings={navigation.openSettings}
             settingsRef={(node) => {
@@ -275,15 +265,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
               gitSearch = node;
             }}
           />
-          <View class={contextOpen() && sidebarOpen() ? "min-h-0 shrink-0" : "hidden"}>
-            <ContextSidebar
-              snapshot={contextSnapshot()}
-              navigation={context}
-              firstRef={(node) => {
-                contextFirst = node;
-              }}
-            />
-          </View>
           <ScriptsSidebar
             visible={scriptsOpen() && sidebarOpen()}
             preview={preview && !navigation.missionId()}
@@ -328,9 +309,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
                     }}
                   />
                 </View>
-                <View
-                  class={navigation.missionId() && !contextOpen() ? "min-h-0 flex-1" : "hidden"}
-                >
+                <View class={navigation.missionId() ? "min-h-0 flex-1" : "hidden"}>
                   <If when={navigation.missionId()}>
                     {(id) => (
                       <MissionScreen
@@ -354,24 +333,6 @@ export function WorkspacePage(props: { previewMission?: string }) {
                     focusSearch={focusRepositorySearch}
                     git={gitOpen()}
                   />
-                </View>
-                <View class={contextOpen() ? "min-h-0 min-w-0 flex-1" : "hidden"}>
-                  <Each of={[navigation.missionId() || "captain"]} key={(id) => id}>
-                    {(id) => (
-                      <ContextPane
-                        snapshot={id() === "captain" ? captainContext : missionContext}
-                        navigation={context}
-                        onFile={
-                          preview
-                            ? (reference) => {
-                                files.openSampleReference(reference.project, reference.path);
-                                openSection("files");
-                              }
-                            : undefined
-                        }
-                      />
-                    )}
-                  </Each>
                 </View>
               </ResizablePanel>
               <ResizablePanel

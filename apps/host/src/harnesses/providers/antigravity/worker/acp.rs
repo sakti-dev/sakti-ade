@@ -272,6 +272,8 @@ pub(super) async fn turn(
     // One fresh process and one outstanding prompt. Never reuse permission IDs.
     let mut requests = BTreeSet::new();
     let mut tools = BTreeSet::new();
+    run.record_context(&prompt, setting(&options, "model", None).ok())
+        .await;
     wire.dispatch(
         &json!({"jsonrpc":"2.0","id":5,"method":"session/prompt",
         "params":{"sessionId":sid,"prompt":[{"type":"text","text":prompt}]}}),
@@ -297,12 +299,17 @@ pub(super) async fn turn(
     crate::worker_execution::conformance::sent();
     wire.cancel =
         Some(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}));
+    use crate::db::conversation_context;
+    let mut last_usage = None;
     loop {
         let frame = wire.next().await?;
         if frame["jsonrpc"] != "2.0" {
             return Err(E::Protocol);
         }
         if frame.get("method").is_none() {
+            if let Some(usage) = last_usage {
+                conversation_context::usage(&run.data_root, &run.operation_id, usage).await;
+            }
             return if result(&frame, 5)?["stopReason"] == "end_turn" {
                 Ok(())
             } else {
@@ -341,6 +348,11 @@ pub(super) async fn turn(
             Some("agent_message_chunk") if update["content"]["type"] == "text" => {
                 wire.visible(&update["content"]["text"])?;
             }
+            Some("usage_update") => {
+                if let Some(usage) = conversation_context::acp_usage(update) {
+                    last_usage = Some(usage);
+                }
+            }
             Some("config_option_update") => verified(&update["configOptions"])?,
             Some("current_model_update") if update["currentModelId"] == model => {}
             Some("current_mode_update") if update["currentModeId"] == "default" => {}
@@ -357,7 +369,6 @@ pub(super) async fn turn(
                 "agent_thought_chunk"
                 | "available_commands_update"
                 | "plan"
-                | "usage_update"
                 | "session_info_update",
             ) => {}
             _ => return Err(E::Protocol),

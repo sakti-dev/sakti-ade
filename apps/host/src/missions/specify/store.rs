@@ -72,10 +72,7 @@ impl Channel {
     pub(super) fn message_revision(&self) -> ResultOf<u32> {
         match self {
             Self::Specify(rev) => Ok(*rev),
-            Self::Delivery(d) if matches!(d.phase, MissionPhase::Build | MissionPhase::Verify) => {
-                Ok(d.revision)
-            }
-            Self::Delivery(_) => Err(Fault::Code("leader_messaging_closed")),
+            Self::Delivery(d) => Ok(d.revision),
             Self::Unbound => Err(Fault::Code("mission_not_in_specify")),
         }
     }
@@ -184,7 +181,33 @@ pub(super) fn delivery_context(
             },
         )
         .optional()?;
-    context::delivery(d, &frozen, &projects, &graph, review.as_ref(), adjustment)
+    let merged = if d.phase == MissionPhase::Done {
+        let mut stmt = c.prepare(
+            "SELECT project_id,target_branch,reviewed_mission_commit,merged_commit,review_id
+             FROM lifecycle_merged_projects WHERE build_id=?1 ORDER BY project_id",
+        )?;
+        stmt.query_map([&d.build_id], |row| {
+            Ok(serde_json::json!({
+                "project_id": row.get::<_, String>(0)?,
+                "target_branch": row.get::<_, String>(1)?,
+                "reviewed_commit": row.get::<_, String>(2)?,
+                "merged_commit": row.get::<_, String>(3)?,
+                "review_id": row.get::<_, String>(4)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    context::delivery(
+        d,
+        &frozen,
+        &projects,
+        &graph,
+        review.as_ref(),
+        &merged,
+        adjustment,
+    )
 }
 
 #[derive(Clone)]
@@ -439,7 +462,7 @@ pub(super) fn accept(
                 AND b.state='ready' AND b.revision=g.spec_revision AND b.revision=g.approved_revision
                 AND l.resume_required=0 AND l.blocker IS NULL
                 AND ((l.phase='build' AND l.review_id IS NULL)
-                     OR (l.phase='verify' AND l.review_id IS NOT NULL))",
+                     OR (l.phase IN ('verify','in_review') AND l.review_id IS NOT NULL))",
             params![id, op.id, op.mission, m.conversation_id, rev],
         )?;
     }
