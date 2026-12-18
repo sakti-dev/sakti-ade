@@ -432,8 +432,8 @@ pub(super) fn accept(
     idle(c, m)?;
     let id = uuid::Uuid::new_v4().to_string();
     c.execute("INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state) VALUES(?,?,?,?,?,?,'queued')",params![id,op.mission,op.id,req.text,serde_json::to_string(selection)?,rev])?;
-    if let Some(build) = &req.recovery_build_id {
-        if c.execute(
+    if let Some(build) = &req.recovery_build_id
+        && c.execute(
             "INSERT INTO leader_build_recovery
              SELECT ?1,b.build_id,(SELECT count(*) FROM build_operations WHERE build_id=b.build_id)
              FROM build_authorizations b JOIN mission_delivery_gate g USING(build_id,mission_id)
@@ -443,9 +443,8 @@ pub(super) fn accept(
                AND coalesce(s.phase,'build')='build'",
             params![id, op.mission, build],
         )? != 1
-        {
-            return Err(Fault::Code("build_recovery_stale"));
-        }
+    {
+        return Err(Fault::Code("build_recovery_stale"));
     }
     op.record(c, &id)?;
     if adjustments_installed(c)? {

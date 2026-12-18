@@ -399,14 +399,21 @@ async fn execute(
         let mut note = String::from(
             "Optional Sakti tools: pipe an empty JSON object to sakti-lifecycle to list granted tools. To call a listed tool, send a JSON object with name and arguments. Reports do not approve delivery.\n",
         );
+        note.push_str(&link.capabilities());
+        note.push('\n');
         if let Some(skills) = link.skill_hint() {
             note.push_str(&skills);
             note.push_str("\n\n");
         }
-        if launch.prompt.len() + note.len() > 256 * 1024 {
-            return Err(pre(E::UnsupportedConfiguration));
-        }
         launch.prompt.insert_str(0, &note);
+    } else {
+        launch.prompt.insert_str(
+            0,
+            concat!("Capabilities for this turn\n", "Sakti tools: none.\n\n"),
+        );
+    }
+    if launch.prompt.len() > 256 * 1024 {
+        return Err(pre(E::UnsupportedConfiguration));
     }
     if *stop.borrow() || stop.has_changed().is_err() {
         return Err(pre(E::Cancelled));

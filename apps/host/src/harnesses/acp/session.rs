@@ -5,7 +5,7 @@ use super::super::{
     providers,
     registry::Record,
     toolkits,
-    turn::{Input, Ready, fail, stopped},
+    turn::{self, Input, Ready, fail, stopped},
     worker_rpc::codedb_vibe,
 };
 use sakti_protocol::{
@@ -651,10 +651,8 @@ pub(in super::super) async fn exchange_inner(
             drop(lifecycle.take());
         }
         if negotiated && let Some(grant) = tools {
-            if let Some(hint) = grant.skill_hint() {
-                let text = params["prompt"][0]["text"].as_str().ok_or(E::Protocol)?;
-                params["prompt"][0]["text"] = json!(format!("{text}\n{hint}"));
-            }
+            let text = params["prompt"][0]["text"].as_str().ok_or(E::Protocol)?;
+            params["prompt"][0]["text"] = json!(format!("{}\n\n{text}", grant.guidance()));
             rpc.tools = Some(toolkits::Session::start(grant, &session, &mut params));
         } else if let Some(bridge) = &lifecycle
             && (worker.is_some() || bridge.ready())
@@ -674,6 +672,10 @@ pub(in super::super) async fn exchange_inner(
                 provider = rec.key(),
                 fallback = "same_turn"
             );
+        }
+        if rpc.tools.is_none() && (lifecycle.is_none() || tools.is_none()) {
+            let text = params["prompt"][0]["text"].as_str().ok_or(E::Protocol)?;
+            params["prompt"][0]["text"] = json!(format!("{}\n\n{text}", turn::NO_SAKTI_TOOLS));
         }
         if serde_json::to_vec(&params).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
             return Err(E::ReplyTooLarge);

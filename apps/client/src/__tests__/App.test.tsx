@@ -35,6 +35,7 @@ test("Project onboarding asks what to do with existing changes and completes the
     notice: null,
     workflow_summary: "- Build: tdd",
   };
+  const answers = "Q1 none, Q2 none, Q3 yes, Q4 none";
   const submitted: unknown[] = [];
   const app = await open("../App.tsx", {
     width: 1120,
@@ -89,6 +90,9 @@ test("Project onboarding asks what to do with existing changes and completes the
                       user: "Set up this Project.",
                       assistant: "❓ **Q3** - **Build**\n\n➡️ **Recommended:** `tdd`.",
                     },
+                    ...(submitted.length >= 2
+                      ? [{ user: answers, assistant: "Review the root instructions." }]
+                      : []),
                   ],
                 },
               },
@@ -120,14 +124,17 @@ test("Project onboarding asks what to do with existing changes and completes the
   await app.waitFor("Keep changes as-is");
   await app.press("Keep changes as-is");
   await app.waitFor("Message Onboarding agent");
-  const answers = "Q1 none, Q2 none, Q3 yes, Q4 none";
+  await app.waitFor("Onboarding started");
+  expect(app.shows("Set up this Project.")).toBe(false);
   await app.type("label:Message Onboarding agent", answers);
   await app.press("Send");
   await app.waitFor("AGENTS.md");
   await app.waitFor("Required workflow skills");
+  await app.waitFor(answers);
   await app.press("Complete");
   await app.waitFor("Project setup complete");
   await app.waitFor("Mission · Done");
+  expect(app.shows("Onboarding started")).toBe(true);
   await app.press("label:Captain");
   await app.waitFor("label:Message Captain");
   expect(app.shows(runOnboarding)).toBe(false);

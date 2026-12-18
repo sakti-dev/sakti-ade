@@ -14,6 +14,8 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
     (session()?.history ?? []).map((entry, index, history) => ({
       ...entry,
       id: String(index),
+      // The Host creates the first exchange when onboarding starts.
+      kickoff: index === 0,
       status:
         index === history.length - 1 && session()?.state === "running"
           ? ("running" as const)
@@ -32,11 +34,20 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
         <ChatTurn
           turn={{
             id: turn().id,
-            userText: turn().user,
+            userText: turn().kickoff ? null : turn().user,
             author: "Onboarding agent",
             reply: turn().assistant,
             status: turn().status,
           }}
+          opening={
+            <If when={turn().kickoff}>
+              <TransitionCard
+                title="Onboarding started"
+                marker="✓"
+                description="The onboarding agent will review this Project and propose any missing setup."
+              />
+            </If>
+          }
         />
       )}
       checkpoint={

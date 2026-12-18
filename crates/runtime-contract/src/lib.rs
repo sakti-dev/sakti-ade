@@ -4,6 +4,8 @@ use sakti_protocol::AgentSelection;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::sync::{mpsc, watch};
 
+pub mod prompts;
+
 /// An exchange supplied by Host persistence; provider-local sessions are not authoritative.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextExchange {

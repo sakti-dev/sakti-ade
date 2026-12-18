@@ -547,6 +547,10 @@ impl Drop for WorkerLink {
 }
 
 impl WorkerLink {
+    pub(crate) fn capabilities(&self) -> String {
+        self.grant.capabilities()
+    }
+
     pub(crate) fn skill_hint(&self) -> Option<String> {
         self.grant.command_skill_hint()
     }

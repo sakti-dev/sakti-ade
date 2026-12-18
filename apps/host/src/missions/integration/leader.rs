@@ -8,6 +8,7 @@ use super::{
 use crate::{builds::directory::Dir, lifecycle_contract::BuildKey};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sakti_protocol::AgentSelection;
+use sakti_runtime_contract::prompts;
 use sakti_runtime_contract::{
     DispatchState, RunErrorCode, RunFailure, RunPort, RunPurpose, RunRequest,
 };
@@ -53,7 +54,7 @@ pub(crate) fn production(root: PathBuf, run: RunPort) -> LeaderPort {
                 data_dir,
                 cwd: cwd.clone(),
                 purpose: RunPurpose::Specify,
-                instructions: "You are the Mission Leader. Read-only notice; no tools.".into(),
+                instructions: prompts::with_common(prompts::INCIDENT),
                 history: Vec::new(),
                 prompt,
             };

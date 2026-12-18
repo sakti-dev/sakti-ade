@@ -356,6 +356,9 @@ pub(in super::super::super) async fn exchange(
                 prompt.push_str("\n\n");
                 prompt.push_str(&grant.guidance());
                 bridge.arm();
+            } else {
+                prompt.push_str("\n\n");
+                prompt.push_str(turn::NO_SAKTI_TOOLS);
             }
             if prompt.len() > 256 * 1024 {
                 return Err(E::ReplyTooLarge);

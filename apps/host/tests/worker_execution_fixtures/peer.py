@@ -45,7 +45,7 @@ for line in sys.stdin:
         assert selected == {"model": "large", "mode": "auto-approve"}
         if (base / "chat-fixture").exists():
             prompt = params["prompt"][0]["text"]
-            task = json.loads(prompt[prompt.index("{"):])
+            task = json.JSONDecoder().raw_decode(prompt.split("Approved Work Slice (JSON): ", 1)[1])[0]
             with (base / "tasks").open("a") as log:
                 print(json.dumps(task), file=log)
             if "worker_chat" not in task:

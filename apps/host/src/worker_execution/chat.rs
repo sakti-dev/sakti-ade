@@ -160,6 +160,14 @@ impl WorkerRun {
         {
             return Err(RunErrorCode::UnsupportedConfiguration);
         }
+        let base = if history.is_some() && base.contains(sakti_runtime_contract::prompts::WORKER) {
+            format!(
+                "{}\n\n{base}",
+                sakti_runtime_contract::prompts::WORKER_RESUME
+            )
+        } else {
+            base
+        };
         let prompt = self.render(base, history.as_deref())?;
         #[cfg(test)]
         let prompt = super::conformance::frame(self, prompt, history.is_some())?;
@@ -174,9 +182,15 @@ impl WorkerRun {
         if !crate::builds::git::oid(commit) || self.follow_up.is_some() {
             return Err(RunErrorCode::UnsupportedConfiguration);
         }
-        self.bounded_prompt(format!(
-            "Resume this Work Slice from the existing clean commit {commit}. The Host timed out +             before receiving your completion reply. Confirm the committed result and report it. +             Leave the worktree and commit unchanged.\n{base}"
-        ))
+        let role = sakti_runtime_contract::prompts::WORKER;
+        let recovery = sakti_runtime_contract::prompts::WORKER_RECOVERY;
+        let instructions = format!("{recovery}\nExisting clean commit: {commit}.");
+        let prompt = if base.contains(role) {
+            base.replacen(role, &instructions, 1)
+        } else {
+            format!("{instructions}\n\n{base}")
+        };
+        self.bounded_prompt(prompt)
     }
 
     fn render(

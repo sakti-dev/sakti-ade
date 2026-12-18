@@ -128,9 +128,14 @@ impl Specify {
                         let rev = (n != 0)
                             .then(|| store::revision(c, &m2.mission_id, n))
                             .transpose()?;
+                        let refs = if n == 0 {
+                            Vec::new()
+                        } else {
+                            references::load(c, &m2.mission_id, n)?
+                        };
                         (
                             MissionPhase::Specify,
-                            context::instructions(&m2, rev.as_ref(), false)?,
+                            context::instructions(&m2, rev.as_ref(), &refs, false)?,
                             None,
                         )
                     }
@@ -360,22 +365,26 @@ impl Specify {
     ) -> ResultOf<()> {
         let mission = job.mission.clone();
         let n = job.revision;
-        let current = self
+        let draft_mission = m.clone();
+        req.instructions = self
             .read(move |c| {
                 let cur = store::editable(c, &mission)?;
                 if cur != n {
                     return Err(Fault::Stale(Box::new(store::specification(c, &mission)?)));
                 }
-                if n == 0 {
-                    Ok(None)
+                let current = (n != 0)
+                    .then(|| store::revision(c, &mission, n))
+                    .transpose()?;
+                let refs = if n == 0 {
+                    Vec::new()
                 } else {
-                    Ok(Some(store::revision(c, &mission, n)?))
-                }
+                    references::load(c, &mission, n)?
+                };
+                context::instructions(&draft_mission, current.as_ref(), &refs, true)
             })
             .await?;
         req.purpose = RunPurpose::SpecificationDraft;
         req.attempt_id = uuid::Uuid::new_v4().to_string();
-        req.instructions = context::instructions(&m, current.as_ref(), true)?;
         let skills = workflow_skills::load(
             &self.0.root,
             m.projects.iter().map(|p| p.project_id.clone()).collect(),

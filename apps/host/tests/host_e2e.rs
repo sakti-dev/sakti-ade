@@ -768,9 +768,9 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
             .as_array()
             .unwrap()
             .iter()
-            .any(|block| block["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("Submit the Work Slice graph")))
+            .any(|block| block["text"].as_str().is_some_and(
+                |text| text.contains("You are the Build Leader planning the Work Slice graph.")
+            ))
     );
 }
 
@@ -808,7 +808,7 @@ async fn specify_restart_and_cancellation_locks_out_legacy_retry_only_while_busy
     );
     host.post(&retry_path, &retry, 200).await;
     assert_eq!(
-        case.messages("Start Specify for the approved Mission.")
+        case.messages(sakti_runtime_contract::prompts::SPECIFY_KICKOFF)
             .len(),
         1
     );

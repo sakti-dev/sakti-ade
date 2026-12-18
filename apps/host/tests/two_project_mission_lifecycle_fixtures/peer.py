@@ -52,7 +52,7 @@ def git(*args):
 
 def implement(text):
     assert STATE == {"model": "large", "mode": "auto-approve"}
-    task = json.loads(text[text.index("{"):])
+    task = json.loads(text.split("Approved Work Slice (JSON): ", 1)[1])
     assert "worker_chat" not in task
     assert_references(task)
     build, attempt = task["build"], task["attempt"]
@@ -93,10 +93,10 @@ def assert_references(context):
 def readonly(text):
     assert "worktrees" not in CWD.parts and "workers" not in CWD.parts
     assert CWD.is_relative_to(ROOT / "data")
-    if text.startswith("Answer the current Plan message"):
+    if "You are Captain, the global planning" in text:
         record("plan")
         return "Change both sides of the empty search response."
-    if text.startswith("Decide whether this completed Plan exchange"):
+    if "Classify the completed Captain exchange" in text:
         projects = json.JSONDecoder().raw_decode(text.split("\nProjects: ", 1)[1])[0]
         assert len(projects) == 2
         # Supply reverse UUID order. The Host owns the canonical order.
@@ -111,11 +111,12 @@ def readonly(text):
             "leader_selection": None,
         })
     assert STATE["model"] == "large"
-    if text.startswith("You are this Mission's Leader in Specify"):
+    if "You are the Mission Leader in Specify." in text:
         record("specify")
         return "Specify the same empty result for both Projects."
-    if text.startswith("You are the Mission Leader. Submit the Work Slice graph"):
+    if "You are the Build Leader planning the Work Slice graph." in text:
         context = json.loads(text.split("\nApproved context: ", 1)[1])
+        assert_references(context)
         a, b = context["projects"]
         assert a["project_id"] < b["project_id"]
         record("graph")
@@ -125,7 +126,7 @@ def readonly(text):
             {"id": "consume", "project_id": b["project_id"], "title": "Consumer",
              "objective": "Match the new empty response.", "depends_on": ["publish"]},
         ]})
-    if text.startswith("Assess the Mission merge conflict"):
+    if "Assess the recorded merge conflict" in text:
         context = json.loads(text.split("Evidence: ", 1)[1])
         assert context["conflict"]["paths"] == ["response.json"]
         assert context["project_id"] == context["review"]["projects"][1]["project_id"]
@@ -136,7 +137,7 @@ def readonly(text):
     assert CWD == ROOT / "data" / ("verify-" + context["run_id"])
     review = context["input"]
     a, b = review["projects"]
-    if text.startswith("You are the frozen Mission Leader. Plan supplemental work"):
+    if "You are the Leader planning corrective Work Slices" in text:
         assert review["round"] == 1
         assert [s["id"] for s in context["accepted"]] == ["publish", "consume"]
         findings = context["findings"]
@@ -150,7 +151,7 @@ def readonly(text):
              "depends_on": ["consume", "publish-proof"]},
         ])
 
-    assert text.startswith("You are an independent read-only Mission reviewer")
+    assert "You are the independent Verify reviewer" in text
     assert_references(context)
     assert review["round"] in (1, 2)
     repaired = review["round"] == 2

@@ -53,7 +53,7 @@ def git(*args):
 
 def implement(text):
     assert STATE == {"model": "large", "mode": "auto-approve"}
-    task = json.loads(text[text.index("{"):])
+    task = json.loads(text.split("Approved Work Slice (JSON): ", 1)[1])
     assert "worker_chat" not in task
     build, attempt = task["build"], task["attempt"]
     mid, aid, sid = build["mission_id"], attempt["attempt_id"], attempt["slice_id"]
@@ -211,18 +211,18 @@ def worker_message():
 def readonly(text, p):
     assert "worktrees" not in CWD.parts and "workers" not in CWD.parts
     assert CWD.is_relative_to(ROOT / "data")
-    if text.startswith("You are the Mission Leader answering human feedback"):
+    if "You are the Mission Leader during delivery." in text:
         if MODE.startswith("adjust-") and "saktiTools" in p.get("_meta", {}):
             return adjust(text, p)
         return "This conversation has no adjustment authority."
-    if text.startswith("You are the frozen Build Leader."):
+    if "You are the Build Leader coordinating an approved Build." in text:
         return coordinate(p)
-    if not text.startswith("You are the frozen Mission Leader. Plan supplemental work"):
+    if "You are the Leader planning corrective Work Slices" not in text:
         assert "saktiTools" not in p.get("_meta", {})
-    if text.startswith("Answer the current Plan message"):
+    if "You are Captain, the global planning" in text:
         record("plan")
         return "Update the empty search response."
-    if text.startswith("Decide whether this completed Plan exchange"):
+    if "Classify the completed Captain exchange" in text:
         project, = json.JSONDecoder().raw_decode(text.split("\nProjects: ", 1)[1])[0]
         record("proposal")
         return json.dumps({
@@ -232,12 +232,12 @@ def readonly(text, p):
             "projects": [{"project_id": project["project_id"], "base_branch": project["base_branch"]}],
             "leader_selection": None,
         })
-    independent = text.startswith("You are an independent read-only Mission reviewer")
+    independent = "You are the independent Verify reviewer" in text
     assert STATE["model"] == ("small" if MODE == "independent" and independent else "large")
-    if text.startswith("You are this Mission's Leader in Specify"):
+    if "You are the Mission Leader in Specify." in text:
         record("specify")
         return "Specify the empty result shape."
-    if text.startswith("You are the Mission Leader. Submit the Work Slice graph"):
+    if "You are the Build Leader planning the Work Slice graph." in text:
         context = json.loads(text.split("\nApproved context: ", 1)[1])
         project, = context["projects"]
         record("graph")
@@ -258,7 +258,7 @@ def readonly(text, p):
             "id": "items", "project_id": project["project_id"], "title": "Results array",
             "objective": "Represent empty results with an empty items array.", "depends_on": [],
         }]})
-    if text.startswith("Assess the Mission merge conflict"):
+    if "Assess the recorded merge conflict" in text:
         context = json.loads(text.split("Evidence: ", 1)[1])
         assert context["conflict"]["paths"] == ["response.json"]
         assert context["project_id"] == context["review"]["projects"][0]["project_id"]
@@ -317,7 +317,7 @@ def readonly(text, p):
                 "evidence": "response.json supplies items but not the required zero total.",
             }]})
         return json.dumps({"verdict": "passed", "summary": "The empty response includes both fields."})
-    assert text.startswith("You are the frozen Mission Leader. Plan supplemental work")
+    assert "You are the Leader planning corrective Work Slices" in text
     assert [d["id"] for d in context["accepted"]] == ["items"]
     assert context["direction"] is None and review["round"] == 1
     finding, = context["findings"]

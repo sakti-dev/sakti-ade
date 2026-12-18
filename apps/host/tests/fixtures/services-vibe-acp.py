@@ -68,11 +68,11 @@ for line in sys.stdin:
                 answer = json.dumps({"markdown": "Superseded Leader draft.", "projects": []})
         elif current.startswith("follow:"):
             answer = "Complete " + current
-        elif 'Decide whether this completed Plan exchange' in text:
+        elif 'Classify the completed Captain exchange' in text:
             projects = json.JSONDecoder().raw_decode(text.split('\nProjects: ', 1)[1])[0]
             selected = [{'project_id': p['project_id'], 'base_branch': p['base_branch']} for p in projects if p['base_branch']]
             answer = json.dumps({'brief': {'title': 'Service smoke Mission', 'objective': 'Implement a shared API and Client change.', 'constraints': [], 'acceptance_criteria': ['Both Projects pass the shared check.'], 'exploration_ids': []}, 'projects': selected, 'leader_selection': None}) if selected else 'null'
-        elif "You are this Mission's Leader in Specify" in text:
+        elif "You are the Mission Leader in Specify." in text:
             answer = 'Specify started with the approved brief. Which API response should the Client display?'
         else:
             answer = 'The requested shared feature is ready to scope into a Mission.'

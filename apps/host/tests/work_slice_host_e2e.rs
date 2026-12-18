@@ -497,7 +497,19 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
         fs::read_to_string(repo.join("notes.txt")).unwrap(),
         "private notes"
     );
-    let prompts = c.prompts();
+    // Failed Worker setup can independently queue an advisory Leader turn.
+    // Count only graph dispatches when checking the durable graph identity.
+    let graph_prompts = || {
+        c.prompts()
+            .into_iter()
+            .filter(|entry| {
+                entry["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("\nApproved context: "))
+            })
+            .collect::<Vec<_>>()
+    };
+    let prompts = graph_prompts();
     assert_eq!(prompts.len(), 1);
     assert_eq!(prompts[0]["model"], "large");
     assert!(
@@ -505,6 +517,14 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     );
     let context = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
     assert!(context.contains("Shared search") && context.contains(&pin) && context.contains(API));
+    assert!(context.contains("Sakti tools: none."));
+    assert_eq!(
+        prompts[0]["params"]["prompt"][2]["text"],
+        format!(
+            "Current user message (JSON string): {}",
+            json!(sakti_runtime_contract::prompts::BUILD_GRAPH_REQUEST)
+        )
+    );
     for term in ["worker", "mistral-vibe", "pi", "codex", "antigravity"] {
         assert!(context.contains(term));
     }
@@ -512,7 +532,7 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     host.exit(false).await;
     let host = Host::start(&c).await;
     assert_eq!(host.get("work-slices").await, s);
-    assert_eq!(c.prompts().len(), 1);
+    assert_eq!(graph_prompts().len(), 1);
     host.exit(false).await;
 }
 

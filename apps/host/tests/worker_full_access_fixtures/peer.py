@@ -85,7 +85,7 @@ def update(kind, **data):
 
 def dispatched(prompt):
     assert "Approved fixture only" in prompt
-    payload = json.loads(prompt[prompt.index("{"):])
+    payload = json.JSONDecoder().raw_decode(prompt.split("Approved Work Slice (JSON): ", 1)[1])[0]
     assert payload["attempt"]["attempt_id"] == Path.cwd().name
     (here / "cwd").write_text(str(Path.cwd()))
     (here / "op").write_text(payload["operation"])

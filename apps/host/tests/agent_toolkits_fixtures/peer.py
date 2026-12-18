@@ -222,6 +222,8 @@ for line in sys.stdin:
         current = json.loads(p["prompt"][-1]["text"].split(": ", 1)[1])
         instructions = p["prompt"][0]["text"]
         if "Sakti's Project Onboarding agent" in instructions:
+            assert "Scan before asking" in instructions and "Complete action" in instructions
+            assert '"draft":null' in instructions and '"scripts":[' in instructions
             assert Path.cwd().name.startswith("onboarding-")
             assert not any(Path.cwd().iterdir())
             assert "saktiTools" not in p.get("_meta", {})
@@ -239,7 +241,7 @@ for line in sys.stdin:
                     },
                 })
         elif role_case and Path.cwd().name == "plan-cwd":
-            assert "saktiTools" in p["_meta"] and "Plan" in instructions
+            assert "saktiTools" in p["_meta"] and "Captain" in instructions
             meta = p["_meta"]["saktiTools"]
             listing = rpc(meta["list"], {"sessionId": session, "binding": meta["binding"]})
             assert listing["projects"] == []
@@ -283,7 +285,7 @@ for line in sys.stdin:
         else:
             rpc("_sakti/tools/list", {"sessionId": session}, -32601)
             text = "null"
-            if "Decide whether this completed Plan exchange" in instructions:
+            if "Classify the completed Captain exchange" in instructions:
                 (root / "auto-proposal").touch()
                 project, = json.JSONDecoder().raw_decode(instructions.split("\nProjects: ", 1)[1])[0]
                 text = json.dumps({

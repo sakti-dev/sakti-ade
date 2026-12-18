@@ -9,7 +9,7 @@ use super::super::{
     registry::Record,
     roles,
     toolkits::{Grant, mcp::Bridge},
-    turn::{Input, Ready, fail, stopped},
+    turn::{Input, NO_SAKTI_TOOLS, Ready, fail, stopped},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
@@ -630,7 +630,7 @@ async fn exchange_with_login(
         if let Some(thread) = restore {
             client.history(&mut io, thread).await?;
         }
-        let items = input
+        let mut items = input
             .prompt
             .as_array()
             .ok_or(E::Protocol)?
@@ -652,6 +652,16 @@ async fn exchange_with_login(
                 return Err(E::PolicyUnsupported);
             }
             bridge.arm();
+        }
+        let capability = match (bridge.as_ref(), &tools) {
+            (Some(_), Tools::Native(Some(grant))) => grant.guidance(),
+            _ => NO_SAKTI_TOOLS.to_owned(),
+        };
+        let first = items.first_mut().ok_or(E::Protocol)?;
+        let text = first["text"].as_str().ok_or(E::Protocol)?;
+        first["text"] = json!(format!("{capability}\n\n{text}"));
+        if serde_json::to_vec(&items).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
+            return Err(E::ReplyTooLarge);
         }
         tracing::debug!(
             event = "codex_role_dispatch",

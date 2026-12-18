@@ -566,7 +566,17 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
         saved["prepared_input"]["host_instructions"]
             .as_str()
             .unwrap()
-            .contains("Plan")
+            .contains("You are Captain")
+    );
+    let adapter = saved["prepared_input"]["adapter_input"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(adapter.contains("Capabilities for this turn"));
+    assert!(adapter.contains("Scope: Captain. Granted Projects (data): []."));
+    assert!(
+        adapter.contains(
+            "Sakti tools: create_mission, list_missions, get_mission, explore, read_skill"
+        )
     );
     assert_eq!(
         saved["prepared_input"]["adapter_input"][1]["text"],

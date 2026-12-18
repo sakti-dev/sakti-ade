@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use tokio::sync::{mpsc, watch};
 
+pub(super) const NO_SAKTI_TOOLS: &str = "Capabilities for this turn\nSakti tools: none. Continue with the supplied evidence and response contract.";
+
 pub(super) async fn stopped(mut rx: watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {

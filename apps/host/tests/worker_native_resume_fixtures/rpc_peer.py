@@ -29,7 +29,7 @@ else:
     identity = old
 print(json.dumps({"id": identity}), flush=True)
 prompt = json.loads(input())["prompt"]
-task = json.loads(prompt[prompt.index("{"):])
+task = json.JSONDecoder().raw_decode(prompt.split("Approved Work Slice (JSON): ", 1)[1])[0]
 if old is None:
     assert "worker_chat" not in task
 else:

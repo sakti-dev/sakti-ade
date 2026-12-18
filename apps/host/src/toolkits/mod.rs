@@ -279,6 +279,41 @@ impl Grant {
         schema::catalog(&self.role, self.skill_catalog())
     }
 
+    pub(super) fn capabilities(&self) -> String {
+        let scope = match &self.role {
+            Role::Plan { projects, .. } => {
+                format!("Captain. Granted Projects (data): {}.", json!(projects))
+            }
+            Role::Leader {
+                mission, revision, ..
+            } => {
+                format!("Specify. Mission {mission}. Saved revision {revision}.")
+            }
+            Role::Adjustment(_) => "Delivery adjustment for the current human turn.".into(),
+            Role::BuildRecovery { .. } => "Build preparation recovery with existing pins.".into(),
+            Role::Verify(_) => "Verify. Pinned review evidence only.".into(),
+            Role::Rework { input, .. } => format!(
+                "Repair planning. Mission {}. Review round {}.",
+                input.build.mission_id, input.round
+            ),
+            Role::Build { mission, round, .. } => {
+                format!("Build Leader. Mission {mission}. Round {round}.")
+            }
+            Role::Worker { mission, round, .. } => {
+                format!("Build Worker. Mission {mission}. Round {round}.")
+            }
+        };
+        let catalog = self.catalog();
+        let names = catalog
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<Vec<_>>();
+        format!(
+            "Capabilities for this turn\nScope: {scope}\nSakti tools: {}. Use the registered tool schemas for arguments. The Host and user own phase transitions.",
+            names.join(", ")
+        )
+    }
+
     pub(super) fn skill_hint(&self) -> Option<&'static str> {
         self.skill_catalog().map(|_|
             "Use read_skill with the relevant skill name before following a skill. Call it with {} to browse the enabled skills.",
@@ -349,7 +384,7 @@ impl Grant {
             guidance.push(' ');
             guidance.push_str(hint);
         }
-        guidance
+        format!("{}\n{guidance}", self.capabilities())
     }
 
     fn current(&self, db: &rusqlite::Connection) -> rusqlite::Result<bool> {
