@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "bunVersion": "1.x",
+  "buildCommand": "bun run build",
+  "outputDirectory": ".",
+  "functions": {
+    "api/refresh-sources.ts": {
+      "maxDuration": 150,
+      "experimentalTriggers": [{ "type": "schedule/v1beta" }]
+    }
+  },
+  "schedules": {
+    "refresh-sources": { "schedule": "0 * * * *", "function": "api/refresh-sources" }
+  },
+  "routes": [{ "src": "/v1/.*", "dest": "/api/catalog" }]
+}
