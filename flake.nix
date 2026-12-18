@@ -60,15 +60,13 @@
           for argument do
             case "$argument" in
               */apps/client/.nsh/rust/*)
-                devHostPatch=()
-                if [ -n "''${SAKTI_DEV_CLIENT_DATA_DIR:-}" ]; then
-                  devHostPatch=(--config "patch.crates-io.nsh-linux-host.path='${nshLinuxHost}'")
-                fi
+                # NSH caches this binary across launches. Keep the patch
+                # independent of the data directory chosen at runtime.
                 exec ${pkgs.forge}/bin/forge \
                   --config "patch.crates-io.nsh-core.path='${nshCore}'" \
                   --config "patch.crates-io.nsh-base.path='${nshBase}'" \
                   --config "patch.crates-io.nsh-platform-linux.path='${nshLinux}'" \
-                  "''${devHostPatch[@]}" "$@"
+                  --config "patch.crates-io.nsh-linux-host.path='${nshLinuxHost}'" "$@"
                 ;;
             esac
           done
