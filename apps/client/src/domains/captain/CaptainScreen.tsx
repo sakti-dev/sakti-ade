@@ -1,4 +1,4 @@
-import { createMotion, effect, Text, View, type JSX } from "nsh";
+import { cleanup, computed, createMotion, effect, Text, View, type JSX } from "nsh";
 import type { PlanTurn } from "./plan-api";
 import { MissionProposalCard } from "~/domains/mission/proposals/MissionProposalCard";
 import type { useCaptainConversation } from "./hooks/useCaptainConversation";
@@ -41,6 +41,21 @@ export function CaptainScreen(props: {
   const picker = props.picker;
   const { turns, draft, link, sending, notice, running, canSend, send, defaultSelection, refresh } =
     props.conversation;
+  const defaultRuntime = computed(() => defaultSelection()?.configuration.agent_id);
+  const availableDefault = () => {
+    const agentId = defaultRuntime();
+    return !picker.failed() &&
+      picker
+        .agents()
+        .some((agent) => agent.agent_id === agentId && agent.availability === "available")
+      ? defaultSelection()
+      : null;
+  };
+  effect(() => {
+    if (props.settingsOpen || !defaultRuntime()) return;
+    const timer = setTimeout(() => void picker.load(), 0);
+    cleanup(() => clearTimeout(timer));
+  });
   let visitedSettings = false;
   effect(() => {
     if (props.settingsOpen) visitedSettings = true;
@@ -143,7 +158,7 @@ export function CaptainScreen(props: {
                   canSend={canSend()}
                   projectScope={props.projectScope}
                   picker={picker}
-                  defaultSelection={defaultSelection()}
+                  defaultSelection={availableDefault()}
                   onChange={(value) => draft.set(value)}
                   onSend={() => void send()}
                 />

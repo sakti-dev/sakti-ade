@@ -18,6 +18,48 @@ const agents = [
   { agent_id: "pi", name: "Pi", availability: "unavailable", models: [], options: [] },
 ];
 
+test("Captain shows Choose model when the Host fallback runtime is unavailable", async () => {
+  const fallback = {
+    profile_id: null,
+    configuration: { agent_id: "mistral-vibe", model: null, options: {} },
+  };
+  const catalogUrl = origin + "/v1/agents";
+  const app = await open("../../../App.tsx", {
+    platform: "linux",
+    width: 1120,
+    height: 760,
+    reducedMotion: true,
+    network: {
+      [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
+      [origin + "/v1/projects"]: { body: { projects: [] } },
+      [origin + "/v1/missions?view=board&limit=100"]: { body: { cards: [], next_cursor: null } },
+      [origin + "/v1/plan"]: {
+        body: { turns: [], models: { scoped: fallback, unscoped: fallback } },
+      },
+      [catalogUrl]: {
+        body: {
+          agents: [
+            {
+              agent_id: "mistral-vibe",
+              name: "Mistral Vibe",
+              availability: "unavailable",
+              models: [],
+              options: [],
+            },
+          ],
+        },
+      },
+    },
+  });
+  await app.waitUntil(() => app.requests().some(({ url }) => url === catalogUrl));
+  await app.waitFor("label:Model and runtime: Choose model");
+  await app.press("label:Model and runtime: Choose model");
+  await app.waitFor("role:tab[Mistral Vibe]");
+  await app.press("role:tab[Mistral Vibe]");
+  expect(app.enabled("role:option[Runtime default model]")).toBe(false);
+  expect(app.shows("label:Model and runtime: Choose model")).toBe(true);
+});
+
 test("Captain sends the selected model and options and keeps a rejected draft", async () => {
   const initial = {
     profile_id: null,

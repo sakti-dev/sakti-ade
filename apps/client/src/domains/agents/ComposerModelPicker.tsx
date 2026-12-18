@@ -6,14 +6,20 @@ import { InWindowPopover } from "~/shared/ui/InWindowPopover";
 import { optionLabel, useModelPicker } from "./useModelPicker";
 import type { AgentSelection } from "~/contracts/agent-selection";
 import type { AgentOption } from "./api";
+import antigravityLogo from "./icons/antigravity.svg";
+import codexLogo from "./icons/codex.svg";
+import mistralVibeLogo from "./icons/mistral-vibe.svg";
+import piLogo from "./icons/pi.svg";
 
 type Picker = ReturnType<typeof useModelPicker>;
-const icons: Record<string, string> = {
+const runtimeLogos = new Map([
+  ["antigravity", antigravityLogo],
+  ["codex", codexLogo],
+  ["mistral-vibe", mistralVibeLogo],
+  ["pi", piLogo],
+]);
+const utilityIcons: Record<string, string> = {
   favorites: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 16.3l-5.5 2.9 1-6.2-4.5-4.4 6.2-.9z",
-  codex: "m12 3 8 4.5v9L12 21l-8-4.5v-9ZM4 7.5l8 4.5 8-4.5M12 12v9",
-  pi: "M4 7h16M8 7v12m8-12v12",
-  antigravity: "m3 19 7-13a2.3 2.3 0 0 1 4 0l7 13m-14-5h10",
-  "mistral-vibe": "M3 19V5h4v4h3v4h4V9h3V5h4v14h-4v-5h-3v4h-4v-4H7v5Z",
   search: "M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0Zm-2 4 6 6",
 };
 const runtimeIcon = "M3 5h18v14H3zM7 9l3 3-3 3m6 0h4";
@@ -33,9 +39,11 @@ const isSpeedToggle = ({ option_id, values }: AgentOption) =>
 
 function Icon(props: { name: string; filled?: boolean }) {
   const src = () => {
+    const logo = runtimeLogos.get(props.name);
+    if (logo) return logo;
     const colors = theme.cssVars[colorScheme()];
     const stroke = props.filled ? colors.warning : colors["muted-foreground"];
-    const path = Object.hasOwn(icons, props.name) ? icons[props.name] : runtimeIcon;
+    const path = Object.hasOwn(utilityIcons, props.name) ? utilityIcons[props.name] : runtimeIcon;
     return (
       "data:image/svg+xml," +
       encodeURIComponent(
@@ -43,7 +51,19 @@ function Icon(props: { name: string; filled?: boolean }) {
       )
     );
   };
-  return <Image src={src()} fadeDuration={0} class="size-4 shrink-0" />;
+  const tint = () =>
+    props.name === "codex" || props.name === "pi"
+      ? theme.cssVars[colorScheme()].foreground
+      : undefined;
+  return (
+    <Image
+      src={src()}
+      fadeDuration={0}
+      accessible={false}
+      class="size-4 shrink-0 object-contain"
+      style={{ tintColor: tint() }}
+    />
+  );
 }
 
 function RuntimeTab(props: { picker: Picker; id: string; label: string }) {
