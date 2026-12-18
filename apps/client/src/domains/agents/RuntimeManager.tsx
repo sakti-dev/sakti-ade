@@ -233,7 +233,8 @@ export function RuntimeManager(props: {
         if (turnOn && result.status === "ready" && !isEnabled(id)) props.onEnablement?.(id, true);
         installMissing =
           turnOn &&
-          result.status === "unavailable" &&
+          (result.status === "unavailable" ||
+            (id === "mistral-vibe" && result.status === "incompatible")) &&
           state()?.active_version == null &&
           mayInstall();
       }

@@ -66,9 +66,9 @@ pub(in super::super::super) fn prepare(
     {
         return Ok(None);
     }
-    let parent = base.join("plan-homes");
-    disk::directory(&parent).map_err(|_| E::Unavailable)?;
-    let home = parent.join(Uuid::new_v4().to_string());
+    // Keep the temporary VIBE_HOME beside vibe-home so Vibe's project
+    // configuration search stops at the same Host data boundary.
+    let home = root.join(format!("vibe-plan-{}", Uuid::new_v4()));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&home)

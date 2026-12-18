@@ -576,17 +576,29 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
             .arg(&venv);
         tool(&h.0.root, c, stop.clone()).await?;
         let py = venv.join("bin/python");
-        // Resolve a reviewed exact top-level requirement to wheel hashes; reuse that lock offline.
+        // The Vibe 3.2.1 release requires ACP 1.0.0. Some system packages
+        // relax this dependency and ship an ACP API Vibe cannot import.
+        const VIBE_ACP_REQUIREMENT: &str = "agent-client-protocol==1.0.0";
+        // Resolve the requirements to wheel hashes and reuse the lock offline.
         let lock = cache.join(format!(
             "{}-{}.requirements.txt",
             std::env::consts::ARCH,
             r.version
         ));
         let input = dir.join("requirements.in");
-        disk::write(&input, format!("mistral-vibe=={}\n", r.version).as_bytes())
-            .map_err(|_| E::StoreUnavailable)?;
+        let requirement = format!("mistral-vibe=={}", r.version);
+        disk::write(
+            &input,
+            format!("{requirement}\n{VIBE_ACP_REQUIREMENT}\n").as_bytes(),
+        )
+        .map_err(|_| E::StoreUnavailable)?;
         let resolved = dir.join("requirements.txt");
-        if let Some(bytes) = cached(&lock, 4 * 1024 * 1024)? {
+        if let Some(bytes) = cached(&lock, 4 * 1024 * 1024)?
+            && std::str::from_utf8(&bytes).is_ok_and(|text| {
+                text.lines()
+                    .any(|line| line.split_ascii_whitespace().next() == Some(VIBE_ACP_REQUIREMENT))
+            })
+        {
             disk::write(&resolved, &bytes).map_err(|_| E::StoreUnavailable)?;
         } else {
             let mut c = tool_cmd("uv", &dir)?;
@@ -608,10 +620,13 @@ async fn prepare(h: &Harnesses, r: &Record, id: &str) -> Result<Active, E> {
         }
         let bytes = cached(&resolved, 4 * 1024 * 1024)?.ok_or(E::InvalidManifest)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| E::InvalidManifest)?;
-        if !text.lines().any(|s| {
-            s.split_ascii_whitespace().next()
-                == Some(format!("mistral-vibe=={}", r.version).as_str())
-        }) || !text.contains("--hash=sha256:")
+        if ![requirement.as_str(), VIBE_ACP_REQUIREMENT]
+            .iter()
+            .all(|requirement| {
+                text.lines()
+                    .any(|line| line.split_ascii_whitespace().next() == Some(*requirement))
+            })
+            || !text.contains("--hash=sha256:")
         {
             return Err(E::InvalidManifest);
         }

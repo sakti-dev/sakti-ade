@@ -21,17 +21,24 @@ use tokio::process::Command;
 pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
     static WRITE: Mutex<()> = Mutex::new(());
     let _guard = WRITE.lock().map_err(|_| Code::PolicyUnsupported)?;
-    // Vibe v3.2.1, vibe/core/config/default_orchestrator.py: project overrides
-    // user; VIBE_* overrides both. Never enter a project with local extensions.
     let cwd = command
         .as_std()
         .get_current_dir()
         .ok_or(Code::PolicyUnsupported)?;
-    if cwd.ancestors().any(|dir| {
-        [".vibe", ".agents"]
-            .iter()
-            .any(|name| present(&dir.join(name)))
-    }) {
+    let cwd = fs::canonicalize(cwd).map_err(|_| Code::PolicyUnsupported)?;
+    let host_root = fs::canonicalize(root).map_err(|_| Code::PolicyUnsupported)?;
+    // Vibe stops looking for project TOML at VIBE_HOME's parent.
+    // Our restricted profiles are direct children of the Host data directory.
+    // Reject local extensions within that boundary or along an external cwd.
+    if cwd
+        .ancestors()
+        .take_while(|dir| *dir != host_root || *dir == cwd)
+        .any(|dir| {
+            [".vibe", ".agents"]
+                .iter()
+                .any(|name| present(&dir.join(name)))
+        })
+    {
         return Err(Code::PolicyUnsupported);
     }
     let home = root.join("vibe-home");
@@ -321,6 +328,27 @@ pub(crate) fn worker_load(init: &Value, cwd: &Path, id: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricted_vibe_ignores_user_directories_above_host_data() {
+        let scratch = std::env::temp_dir().join(format!("sakti-vibe-cwd-{}", uuid::Uuid::new_v4()));
+        let root = scratch.join(".sakti/host");
+        let cwd = root.join("harnesses/probe-cwd");
+        disk::directory(&scratch.join(".agents")).unwrap();
+        disk::directory(&scratch.join(".vibe")).unwrap();
+        disk::directory(&cwd).unwrap();
+
+        let mut command = Command::new("vibe-acp");
+        command.current_dir(&cwd);
+        prepare(&mut command, &root).unwrap();
+
+        disk::directory(&cwd.join(".agents")).unwrap();
+        assert_eq!(prepare(&mut command, &root), Err(Code::PolicyUnsupported));
+
+        command.current_dir(&scratch);
+        assert_eq!(prepare(&mut command, &root), Err(Code::PolicyUnsupported));
+        fs::remove_dir_all(scratch).unwrap();
+    }
 
     #[test]
     fn imports_models_and_keyring_selection_without_cli_tools() {
