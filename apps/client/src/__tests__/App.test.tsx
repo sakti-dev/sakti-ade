@@ -16,6 +16,67 @@ const healthy = { body: { protocol_version: 1, status: "ok" } };
 const onboardingDescription =
   "Set up your project for Sakti. Create or update AGENTS.md to guide coding agents, configure project scripts, and choose workflow skills. You’ll review the draft before Sakti saves it.";
 
+test("opening a prepared clean onboarding Mission starts it with one click", async () => {
+  const project = { project_id: id, name: "API", root_path: "/repo/api" };
+  const projectUrl = `${projectsUrl}/${id}/onboarding`;
+  const missionId = "bc7afa0f-ba0a-47d0-99ce-ad902caec0de";
+  const missionUrl = "http://127.0.0.1:47735/v1/missions/" + missionId;
+  const actions: unknown[] = [];
+  const status = () => ({
+    mission_id: missionId,
+    has_agents: false,
+    has_config: true,
+    changes: { token: "clean-snapshot", entries: [], can_commit: false },
+    session: actions.length
+      ? {
+          attempt: "kickoff",
+          state: "discussing",
+          history: [
+            { user: "Set up this Project.", assistant: "Which scripts should I configure?" },
+          ],
+          draft: null,
+          notice: null,
+        }
+      : null,
+  });
+  const app = await open("../App.tsx", {
+    width: 1120,
+    height: 900,
+    network: {
+      [healthUrl]: healthy,
+      [planUrl]: empty,
+      [projectsUrl]: { body: { projects: [project] } },
+      [projectUrl]: () => ({ body: status() }),
+      [missionUrl]: {
+        body: {
+          mission_id: missionId,
+          workflow: "onboarding",
+          title: "Project Onboarding",
+          project,
+          phase: "onboarding",
+        },
+      },
+      [missionUrl + "/onboarding"]: () => ({ body: status() }),
+      ["POST " + projectUrl]: (request) => {
+        actions.push(JSON.parse(request.body!));
+        return { status: 202, body: { mission_id: missionId } };
+      },
+    },
+  });
+  const action = "id:captain-composer-dock >> role:button[Open onboarding]";
+  await app.waitFor(action);
+  await app.press(action);
+  await app.waitFor("Mission · Onboarding");
+  expect(app.shows("Run onboarding")).toBe(false);
+  await app.waitFor("Onboarding started");
+  expect(app.shows("Which scripts should I configure?")).toBe(true);
+  await app.press("label:Captain");
+  await app.waitFor(action);
+  await app.press(action);
+  await app.waitFor("Onboarding started");
+  expect(actions).toEqual([{ action: "start", token: "clean-snapshot", commit_existing: false }]);
+});
+
 test("Project onboarding asks what to do with existing changes and completes the reviewed draft", async () => {
   const project = { project_id: id, name: "API", root_path: "/repo/api" };
   const url = `${projectsUrl}/${project.project_id}/onboarding`;

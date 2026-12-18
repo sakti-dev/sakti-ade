@@ -14,12 +14,12 @@ export function ProjectOnboardingCard(props: {
   });
   async function open() {
     if (busy()) return;
-    const existing = current()?.mission_id;
-    if (existing) return props.onOpen(existing);
-    const clean = preflight()?.changes?.entries.length === 0;
-    const id = await submit({ action: "prepare" });
+    const id = current()?.mission_id ?? (await submit({ action: "prepare" }));
     if (!id) return;
-    if (clean) await start(false);
+    if (preflight()?.changes?.entries.length === 0) {
+      const started = await start(false);
+      if (!started && !session()) return;
+    }
     props.onOpen(id);
   }
   const needsSetup = () => {
