@@ -93,6 +93,7 @@ pub(in super::super::super) fn prepare(
         )
         .map_err(|_| E::Unavailable)?;
     }
+    super::seed_model_catalog(&profile, &guard.home);
     command.env("VIBE_HOME", &guard.home);
     Ok(Some(guard))
 }

@@ -109,6 +109,9 @@ pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
     if new != old {
         disk::write(&path, new.as_bytes()).map_err(|_| Code::PolicyUnsupported)?;
     }
+    if let Some(source) = profile_source() {
+        seed_model_catalog(&source, &home);
+    }
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy()
             .to_ascii_uppercase()
@@ -149,6 +152,35 @@ fn profile_source() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".vibe")))
         .filter(|path| path.is_absolute())
+}
+
+fn seed_model_catalog(source: &Path, home: &Path) {
+    // Vibe checks this cache against the signed-in account and its own TTL.
+    // It contains catalog data only. Credentials and executable config stay separate.
+    const FILE: &str = "model_catalog_cache.json";
+    let source = source.join(FILE);
+    let target = home.join(FILE);
+    if let Ok(target_time) = fs::metadata(&target).and_then(|m| m.modified())
+        && fs::metadata(&source)
+            .and_then(|m| m.modified())
+            .is_ok_and(|source_time| source_time <= target_time)
+    {
+        return;
+    }
+    if let Ok(Some(catalog)) = read_profile(&source, 4 * 1024 * 1024)
+        && serde_json::from_str::<Value>(&catalog).is_ok_and(|value| value.is_object())
+        && disk::write(&target, catalog.as_bytes()).is_err()
+    {
+        tracing::debug!(event = "vibe_model_catalog_seed_failed");
+    }
+}
+
+pub(crate) fn keyring_profile(home: &Path) -> Result<toml_edit::DocumentMut, Code> {
+    let config = keyring_config()?;
+    if let Some(source) = profile_source() {
+        seed_model_catalog(&source, home);
+    }
+    Ok(config)
 }
 
 pub(crate) fn keyring_config() -> Result<toml_edit::DocumentMut, Code> {
@@ -246,6 +278,7 @@ fn import_worker_profile(source: &Path, home: &Path) -> Result<(), Code> {
         )
         .map_err(|_| Code::Unavailable)?;
     }
+    seed_model_catalog(source, home);
     Ok(())
 }
 
@@ -377,8 +410,14 @@ api_base = "https://example.test"
             br#"{"mechanism":"oidc","source":"explicit"}"#,
         )
         .unwrap();
+        let catalog = br#"{"account-cache-key":{"value":{"models":[{"id":"hosted-model"}]}}}"#;
+        disk::write(&source.join("model_catalog_cache.json"), catalog).unwrap();
 
         import_worker_profile(&source, &home).unwrap();
+        assert_eq!(
+            fs::read(home.join("model_catalog_cache.json")).unwrap(),
+            catalog
+        );
         let config = fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(config.contains("active_model = \"custom\""));
         assert!(config.contains("name = \"local\""));

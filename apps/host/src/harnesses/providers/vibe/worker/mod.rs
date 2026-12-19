@@ -67,7 +67,7 @@ const NATIVE: NativeSpec = NativeSpec {
     base: &BASE,
     configure: |cmd, home, key, store| {
         let mut config = if key.is_empty() {
-            rpc::vibe_keyring_config()?
+            rpc::vibe_keyring_profile(home)?
         } else {
             cmd.env("MISTRAL_API_KEY", key);
             toml_edit::DocumentMut::new()

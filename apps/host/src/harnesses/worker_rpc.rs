@@ -239,7 +239,7 @@ fn vibe_keyring_pending(run: &WorkerRun, store: &Path, id: &str) -> bool {
     vibe_plan::worker_inventory(store, None)
 }
 
-pub(crate) use vibe::keyring_config as vibe_keyring_config;
+pub(crate) use vibe::keyring_profile as vibe_keyring_profile;
 
 pub(crate) fn vibe_principal(
     run: &WorkerRun,
