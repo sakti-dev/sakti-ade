@@ -18,6 +18,103 @@ use std::{
 };
 use tokio::process::Command;
 
+#[allow(
+    dead_code,
+    reason = "Explicit Code Mode profile; not a legacy role default"
+)]
+pub(crate) fn codemode_profile_toml(
+    native_tools: &super::native_tools::EffectiveNativeTools,
+) -> Result<String, Code> {
+    use super::native_tools::{OVERLAPS, valid_names};
+    let names = &native_tools.vibe_additive_tools;
+    if !valid_names(names) {
+        return Err(Code::PolicyUnsupported);
+    }
+    let mut allow = toml_edit::Array::new();
+    let mut deny = toml_edit::Array::new();
+    if names.is_empty() {
+        allow.push("re:^$");
+        deny.push("*");
+    } else {
+        for name in names {
+            allow.push(name.as_str());
+        }
+        for &name in OVERLAPS {
+            deny.push(name);
+        }
+    }
+    let mut doc = toml_edit::DocumentMut::new();
+    doc["enable_mcp"] = toml_edit::value(false);
+    doc["enable_connectors"] = toml_edit::value(false);
+    doc["enabled_tools"] = toml_edit::value(allow);
+    doc["disabled_tools"] = toml_edit::value(deny);
+    Ok(doc.to_string())
+}
+
+/// Call only after private profile preparation. Retain the returned process-bound
+/// bridge through the turn; arm it only after bind + successful ready handshake.
+#[allow(
+    dead_code,
+    reason = "Explicit Code Mode provider bridge for future role grants"
+)]
+pub(in super::super) fn codemode_bridge(
+    command: &mut Command,
+    grant: &std::sync::Arc<super::super::toolkits::Grant>,
+    native: &super::native_tools::EffectiveNativeTools,
+) -> Result<super::super::toolkits::mcp::Bridge, Code> {
+    use super::super::toolkits::mcp::Bridge;
+    if !grant.allows_tool("sakti_codemode") {
+        return Err(Code::PolicyUnsupported);
+    }
+    // WithConcatMerge means a preexisting '*' cannot be safely removed by a
+    // one-off environment override. Require a dedicated profile for additives.
+    let home = command
+        .as_std()
+        .get_envs()
+        .find_map(|(k, v)| {
+            if k == "VIBE_HOME" {
+                v.map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .filter(|p| p.is_absolute())
+        .ok_or(Code::PolicyUnsupported)?;
+    let expected = codemode_profile_toml(native)?
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| Code::PolicyUnsupported)?;
+    let actual = fs::read_to_string(home.join("config.toml"))
+        .map_err(|_| Code::PolicyUnsupported)?
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| Code::PolicyUnsupported)?;
+    for key in ["enabled_tools", "disabled_tools"] {
+        let values = |d: &toml_edit::DocumentMut| -> Option<Vec<String>> {
+            d.get(key)?
+                .as_array()?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+        let names = values(&expected).ok_or(Code::PolicyUnsupported)?;
+        if values(&actual).as_ref() != Some(&names) {
+            return Err(Code::PolicyUnsupported);
+        }
+        command.env(
+            format!("VIBE_{}", key.to_ascii_uppercase()),
+            json!(names).to_string(),
+        );
+    }
+    for key in ["enable_mcp", "enable_connectors"] {
+        if actual.get(key).and_then(toml_edit::Item::as_bool) != Some(false) {
+            return Err(Code::PolicyUnsupported);
+        }
+        command.env(format!("VIBE_{}", key.to_ascii_uppercase()), "false");
+    }
+    let bridge = Bridge::prepare_vibe(command, grant).map_err(|_| Code::PolicyUnsupported)?;
+    command.env("SAKTI_VIBE_CODEMODE_ONLY", "1");
+    Ok(bridge)
+}
+
 pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
     static WRITE: Mutex<()> = Mutex::new(());
     let _guard = WRITE.lock().map_err(|_| Code::PolicyUnsupported)?;
@@ -131,7 +228,8 @@ pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
         .env("VIBE_DISABLED_SKILLS", r#"["*"]"#)
         .env("VIBE_DEFAULT_AGENT", "default")
         .env("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "false")
-        .env_remove("SAKTI_VIBE_WORKFLOW_BRIDGE");
+        .env_remove("SAKTI_VIBE_WORKFLOW_BRIDGE")
+        .env_remove("SAKTI_VIBE_CODEMODE_ONLY");
     Ok(())
 }
 

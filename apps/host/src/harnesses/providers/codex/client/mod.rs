@@ -13,6 +13,30 @@ use tokio::time::timeout;
 use transport::Frame;
 pub(crate) use transport::Wire;
 
+#[allow(
+    dead_code,
+    reason = "Explicit Code Mode inventory; legacy native grants may expose other tools"
+)]
+pub(crate) fn verify_sakti_codemode_inventory(response: &Value) -> Result<(), E> {
+    let valid = response["nextCursor"].is_null() && response["data"].as_array().is_some_and(|rows|
+        matches!(rows.as_slice(), [row] if row["name"] == "sakti" && row["toolsError"].is_null()
+            && row["tools"].as_object().is_some_and(|tools| tools.len() == 1 &&
+                tools.get("sakti_codemode").is_some_and(|v| v.is_object() && v.get("name").is_none_or(|n| n == "sakti_codemode")))));
+    valid.then_some(()).ok_or(E::PolicyUnsupported)
+}
+
+#[allow(
+    dead_code,
+    reason = "Explicit Code Mode turn item guard; not the legacy Worker allowlist"
+)]
+pub(crate) fn admit_codemode_item(item: &Value, allow_web_search: bool) -> bool {
+    match item["type"].as_str() {
+        Some("mcpToolCall") => item["server"] == "sakti" && item["tool"] == "sakti_codemode",
+        Some("webSearch") => allow_web_search,
+        _ => turn::allowed_item_type(item),
+    }
+}
+
 pub(crate) enum Owner {
     Slot,
     Login { user: String, workspace: String },
@@ -357,6 +381,23 @@ impl Client {
             return Err(E::PolicyUnsupported);
         }
         Ok(())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "Strict inventory is opt-in, never silently weaken to legacy readiness"
+    )]
+    pub(crate) async fn codemode_ready(&mut self, io: &mut Wire<'_>) -> Result<(), E> {
+        let thread = self.thread.clone().ok_or(E::Protocol)?;
+        // Unfiltered: a second server or continuation page invalidates the proof.
+        let response = self
+            .call(
+                io,
+                "mcpServerStatus/list",
+                json!({"threadId":thread,"detail":"toolsAndAuthOnly","limit":2}),
+            )
+            .await?;
+        verify_sakti_codemode_inventory(&response)
     }
 
     pub(crate) async fn mcp_ready(&mut self, io: &mut Wire<'_>) -> Result<(), E> {

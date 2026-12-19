@@ -3,12 +3,14 @@
     reason = "Wave 1 Code Mode registry & core bindings; wired by Wave 2 supervisor"
 )]
 
+pub(crate) mod artifacts_http;
 mod catalog;
 #[path = "../codedb/binding.rs"]
 pub(crate) mod codedb_tools;
 pub(crate) mod declarations;
 pub(crate) mod formatter;
 pub(crate) mod roles;
+pub(crate) mod supervisor;
 #[cfg(test)]
 mod tests;
 
@@ -110,21 +112,56 @@ impl CodemodeRegistry {
         args: Value,
         index: &I,
     ) -> Result<Value> {
+        self.execute_core_guarded(
+            policy,
+            name,
+            args,
+            index,
+            tokio::sync::watch::channel(false).1,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_core_guarded<I: CodeDbInvoker>(
+        &self,
+        policy: &PathPolicy,
+        name: &str,
+        args: Value,
+        index: &I,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Value> {
         let doc = self
             .visible(policy.role)
             .find(|t| t.name == name && !t.is_mcp)
             .ok_or("not an authorized core binding")?;
         let args = fs_tools::normalize(name, args)?;
         check(&doc.input_schema, &args)?;
-        if doc.namespace.as_deref() == Some("codedb") {
-            return codedb_tools::call(index, policy, name, args).await;
+        let cancelled = async |stop: &mut tokio::sync::watch::Receiver<bool>| {
+            if stop.wait_for(|v| *v).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        if *stop.borrow() {
+            return Err("script stopped".into());
         }
-        let locks = self.locks.acquire(policy, name, &args).await?;
+        if doc.namespace.as_deref() == Some("codedb") {
+            return tokio::select! { biased;
+                _ = cancelled(&mut stop) => Err("script stopped".into()),
+                result = codedb_tools::call(index, policy, name, args) => result,
+            };
+        }
+        let locks = tokio::select! { biased;
+            _ = cancelled(&mut stop) => return Err("script stopped".into()),
+            held = self.locks.acquire(policy, name, &args) => held?,
+        };
         let policy = policy.clone();
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             // Own guards in the blocking job. A dropped caller must not unlock a mutation mid-write.
             let held = locks;
+            if *stop.borrow() {
+                return Err("script stopped".into());
+            }
             if name.starts_with("git_") {
                 git_tools::execute(&policy, &name, &args)
             } else {

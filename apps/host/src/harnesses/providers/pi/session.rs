@@ -17,9 +17,40 @@ use tokio::{
     time::timeout,
 };
 
+/// Call after private home/socket preparation; no other extensions or native tools.
+#[allow(dead_code, reason = "Opt-in Code Mode role bridge")]
+pub(crate) fn codemode_launch_args(cmd: &mut Command, lifecycle: &Path) -> Result<(), E> {
+    if !lifecycle.is_absolute()
+        || lifecycle.file_name() != Some(std::ffi::OsStr::new("lifecycle.mjs"))
+    {
+        return Err(E::PolicyUnsupported);
+    }
+    cmd.args([
+        "--no-builtin-tools",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
+        "--no-approve",
+        "--offline",
+        "--extension",
+    ])
+    .arg(lifecycle)
+    .env("SAKTI_PI_CODEMODE_ONLY", "1")
+    .env_remove("SAKTI_PI_REVIEW_SCHEMA")
+    .env_remove("SAKTI_PI_SUBMISSION_ONLY");
+    Ok(())
+}
+
+pub(crate) fn admit_codemode_event(event: &Value) -> bool {
+    event["toolName"] == "sakti_codemode" && event["parentToolCallId"].is_null()
+}
+
 const THINKING: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 struct Rpc {
+    code_only: bool,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     budget: pi_wire::Budget,
@@ -67,6 +98,20 @@ impl Rpc {
         let mut tool_executed = false;
         loop {
             let event = self.read().await?;
+            if self.code_only
+                && matches!(
+                    event["type"].as_str(),
+                    Some(
+                        "tool_call"
+                            | "tool_execution_start"
+                            | "tool_execution_update"
+                            | "tool_execution_end"
+                    )
+                )
+                && !admit_codemode_event(&event)
+            {
+                return Err(E::PolicyUnsupported);
+            }
             match event["type"].as_str() {
                 Some("message_start") if event["message"]["role"] == "assistant" => {
                     streamed.clear();
@@ -122,7 +167,9 @@ impl Rpc {
                 }
                 Some("tool_execution_start") => {
                     let name = event["toolName"].as_str().ok_or(E::Protocol)?;
-                    if !tools.is_some_and(|grant| grant.allows_tool(name)) {
+                    if !tools.is_some_and(|grant| grant.allows_tool(name))
+                        || (name == "sakti_codemode" && !admit_codemode_event(&event))
+                    {
                         return Err(E::PolicyUnsupported);
                     }
                     tool_executed = true;
@@ -246,6 +293,63 @@ pub(in super::super::super) async fn exchange(
     cancellation: (watch::Receiver<bool>, watch::Receiver<bool>),
     grant: Option<&Arc<toolkits::Grant>>,
 ) -> Result<Ready, RunFailure> {
+    exchange_inner(
+        root,
+        cwd,
+        record,
+        executable,
+        input,
+        cancellation,
+        grant,
+        false,
+    )
+    .await
+}
+
+/// Explicit singleton bridge. Never fall back to an unarmed/no-tools turn.
+#[allow(
+    dead_code,
+    reason = "Role migration selects this entry point explicitly"
+)]
+pub(in super::super::super) async fn exchange_codemode(
+    root: &Path,
+    cwd: &Path,
+    record: &Record,
+    executable: &Path,
+    input: &Input<'_>,
+    cancellation: (watch::Receiver<bool>, watch::Receiver<bool>),
+    grant: &Arc<toolkits::Grant>,
+) -> Result<Ready, RunFailure> {
+    if !grant.allows_tool("sakti_codemode") {
+        return Err(turn::fail(E::PolicyUnsupported, false));
+    }
+    exchange_inner(
+        root,
+        cwd,
+        record,
+        executable,
+        Some(input),
+        cancellation,
+        Some(grant),
+        true,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Common launch; caller explicitly chooses strict or legacy transport"
+)]
+async fn exchange_inner(
+    root: &Path,
+    cwd: &Path,
+    record: &Record,
+    executable: &Path,
+    input: Option<&Input<'_>>,
+    cancellation: (watch::Receiver<bool>, watch::Receiver<bool>),
+    grant: Option<&Arc<toolkits::Grant>>,
+    code_only: bool,
+) -> Result<Ready, RunFailure> {
     let pre = |error| turn::fail(error, false);
     if *cancellation.0.borrow() || *cancellation.1.borrow() {
         return Err(pre(E::Cancelled));
@@ -292,15 +396,17 @@ pub(in super::super::super) async fn exchange(
     {
         return Err(pre(E::PolicyUnsupported));
     }
-    command.args([
-        "--no-extensions",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--no-context-files",
-        "--no-approve",
-        "--offline",
-    ]);
+    if !code_only {
+        command.args([
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--no-context-files",
+            "--no-approve",
+            "--offline",
+        ]);
+    }
     if input.is_some_and(|input| matches!(input.role, Some(roles::Route::Onboarding))) {
         // Keep the role in Pi's system message, ahead of provider defaults.
         // Per-turn repository evidence and chat history remain in the RPC prompt.
@@ -325,15 +431,22 @@ pub(in super::super::super) async fn exchange(
                     .map(ToOwned::to_owned)
             })
             .ok_or_else(|| pre(E::PolicyUnsupported))?;
-        command
-            .arg("--extension")
-            .arg(extension)
-            .arg("--no-builtin-tools");
+        if code_only {
+            codemode_launch_args(&mut command, Path::new(&extension)).map_err(pre)?;
+        } else {
+            command
+                .arg("--extension")
+                .arg(extension)
+                .arg("--no-builtin-tools");
+        }
+    } else if code_only {
+        return Err(pre(E::PolicyUnsupported));
     } else {
         command.arg("--no-tools");
     }
     let mut tree = Tree::managed(command, root, None).map_err(pre)?;
     let mut rpc = Rpc {
+        code_only,
         input: tree.child.stdin.take().expect("piped stdin"),
         output: BufReader::new(tree.child.stdout.take().expect("piped stdout")),
         budget: pi_wire::Budget::default(),
@@ -346,7 +459,7 @@ pub(in super::super::super) async fn exchange(
         biased;
         _ = turn::stopped(cancellation.0) => Err(E::Cancelled),
         _ = turn::stopped(cancellation.1) => Err(E::Cancelled),
-        result = timeout(Duration::from_secs(180), async {
+        result = timeout(Duration::from_secs(if code_only { 660 } else { 180 }), async {
             tree.verify()?;
             let descriptor = timeout(Duration::from_secs(15), describe(&mut rpc, record))
                 .await.map_err(|_| E::Timeout)??;
@@ -363,6 +476,7 @@ pub(in super::super::super) async fn exchange(
                 .map(|block| block["text"].as_str().ok_or(E::Protocol))
                 .collect::<Result<Vec<_>, _>>()?.join("\n\n");
             let active_grant = grant.filter(|_| bridge.as_ref().is_some_and(|bridge| bridge.ready()));
+            if code_only && active_grant.is_none() { return Err(E::PolicyUnsupported); }
             tracing::debug!(
                 event = "pi_role_tool_transport",
                 offered = grant.is_some(),

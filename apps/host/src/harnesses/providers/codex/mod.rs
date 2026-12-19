@@ -300,7 +300,31 @@ fn short_token(value: &Value, limit: usize) -> Option<&str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control))
 }
 
-fn strip_model_catalog(mut catalog: Value) -> Result<Value, E> {
+#[allow(
+    dead_code,
+    reason = "Opt-in Code Mode launch, using only a Host-generated stripped catalog"
+)]
+pub(crate) fn codemode_startup_config(
+    catalog_path: &Path,
+    bridge: &Bridge,
+    native_tools: &super::native_tools::EffectiveNativeTools,
+) -> Value {
+    codemode_config(catalog_path, bridge.descriptor(), native_tools)
+}
+pub(crate) fn codemode_config(
+    catalog_path: &Path,
+    servers: Value,
+    native_tools: &super::native_tools::EffectiveNativeTools,
+) -> Value {
+    json!({"model_catalog_json":catalog_path, "approval_policy":"never", "sandbox_mode":"read-only",
+        "web_search":native_tools.codex_web_search.as_str(), "mcp_servers":servers,
+        "agents":{"enabled":false},
+        "features":{"shell_tool":false, "view_image":false, "multi_agent":false, "multi_agent_v2":false,
+            "hooks":false,"plugins":false,"apps":false,"goals":false,"code_mode":false},
+        "tools":{"update_plan":{"enabled":false},"experimental_request_user_input":{"enabled":false}}})
+}
+
+pub(crate) fn strip_model_catalog(mut catalog: Value) -> Result<Value, E> {
     let models = catalog
         .get_mut("models")
         .and_then(Value::as_array_mut)
@@ -316,6 +340,20 @@ fn strip_model_catalog(mut catalog: Value) -> Result<Value, E> {
         obj.insert("multi_agent_version".into(), json!("disabled"));
     }
     Ok(catalog)
+}
+
+#[allow(
+    dead_code,
+    reason = "Explicit Code Mode bridge requires the stripped private catalog"
+)]
+pub(crate) async fn prepare_codemode_startup(
+    exe: &Path,
+    private_home: &Path,
+    bridge: &Bridge,
+    tools: &super::native_tools::EffectiveNativeTools,
+) -> Result<Value, E> {
+    let catalog = prepare_stripped_catalog(exe, private_home).await?;
+    Ok(codemode_startup_config(&catalog, bridge, tools))
 }
 
 async fn prepare_stripped_catalog(exe: &Path, home: &Path) -> Result<PathBuf, E> {

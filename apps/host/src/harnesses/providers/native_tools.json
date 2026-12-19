@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "codex": { "web_search": "live" },
+  "pi": { "additive_extensions": [] },
+  "mistral_vibe": { "additive_tools": [] }
+}

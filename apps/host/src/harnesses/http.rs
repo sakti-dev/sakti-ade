@@ -34,10 +34,12 @@ fn error(code: &str) -> Response {
     reply(status, json!({"code":code}))
 }
 pub(crate) fn router(h: Harnesses) -> Router {
+    let artifacts = super::toolkits::codemode::artifacts_http::router(h.root());
     Router::new()
         .route("/v1/agents/{id}/installation", get(status).post(install))
         .route("/v1/agents/{id}/probe", axum::routing::post(probe))
         .with_state(h)
+        .merge(artifacts)
 }
 async fn status(State(h): State<Harnesses>, Path(id): Path<String>) -> Response {
     let Some(r) = registry::get(&id) else {

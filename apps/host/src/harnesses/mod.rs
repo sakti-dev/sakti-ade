@@ -14,9 +14,9 @@ mod installation;
 mod launch;
 mod preflight;
 pub(crate) mod process;
-mod providers;
+pub(crate) mod providers;
 mod registry;
-mod roles;
+pub(crate) mod roles;
 mod turn;
 use acp::session;
 #[cfg(test)]
@@ -33,6 +33,11 @@ pub(crate) use http::router;
     reason = "Standalone harness tests omit Pi Worker production wiring"
 )]
 pub(crate) use process::{Tree as ProcessTree, worker_scope_proven_empty};
+#[allow(
+    unused_imports,
+    reason = "Entry point for opt-in Code Mode role launch"
+)]
+pub(crate) use providers::pi::session::{admit_codemode_event, codemode_launch_args};
 #[cfg_attr(test, allow(unused_imports))]
 pub(crate) use providers::pi::{
     WorkerRuntime, config as pi_configured, wire as pi_wire, worker_pi_runtime,
@@ -93,6 +98,10 @@ impl Drop for Lease {
     }
 }
 impl Harnesses {
+    pub(crate) fn root(&self) -> PathBuf {
+        self.0.root.clone()
+    }
+
     pub(crate) fn scripts(&self) -> Arc<toolkits::scripts::Scripts> {
         self.0.scripts.clone()
     }

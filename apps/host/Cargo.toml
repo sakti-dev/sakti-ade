@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+sakti-codemode-helper = { path = "../../crates/codemode-helper" }
 sakti-protocol.workspace = true
 sakti-runtime-contract.workspace = true
 sakti-scheduler = { path = "../../crates/scheduler" }

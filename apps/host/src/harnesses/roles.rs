@@ -1,6 +1,14 @@
 //! Plan answers, inventory and independent verdicts do not inherit Worker
 //! authority. Do not infer a safe adapter from an ACP version, a read-only
 //! checkout, cancelled permission requests or a prompt instruction.
+#[allow(dead_code, reason = "Opt-in Code Mode role admission before launch")]
+pub(crate) fn codemode_ready(agent_id: &str) -> Result<(), sakti_runtime_contract::RunErrorCode> {
+    match agent_id {
+        "pi" | "codex" | "mistral-vibe" => Ok(()),
+        _ => Err(sakti_runtime_contract::RunErrorCode::PolicyUnsupported),
+    }
+}
+
 use super::{catalog::Observation, disk, launch, registry::Record};
 use sakti_protocol::AgentAvailability;
 use sakti_runtime_contract::{RunErrorCode as E, RunPurpose, RunRequest};

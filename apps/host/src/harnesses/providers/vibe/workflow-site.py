@@ -15,6 +15,7 @@ from vibe.app_server._client_provided_tools import (
 )
 from vibe.app_server.local import LocalHarnessHost
 
+CODEMODE_ONLY = os.environ.pop("SAKTI_VIBE_CODEMODE_ONLY", "") == "1"
 MAX_REPLY = 1024 * 1024
 
 
@@ -23,7 +24,7 @@ class SaktiTools:
         self.socket = socket
 
     async def request(self, method, params):
-        async with asyncio.timeout(175):
+        async with asyncio.timeout(630 if CODEMODE_ONLY and method == "tools/call" else 175):
             reader, writer = await asyncio.open_unix_connection(
                 self.socket, limit=MAX_REPLY
             )
@@ -53,6 +54,8 @@ class SaktiTools:
     async def call_tool(self, call):
         scope = call.caller
         namespace, _, name = call.name.partition(".")
+        if CODEMODE_ONLY and call.name != "sakti.sakti_codemode":
+            return ClientToolResult(error=ClientToolError("Invalid Code Mode grant"))
         if namespace != "sakti" or not name or not isinstance(call.input, dict) or (
             scope is None or scope.parent_session_id is not None
             or scope.session_id != scope.root_session_id
@@ -72,6 +75,11 @@ class SaktiTools:
 
 
 def install(socket, catalog):
+    if CODEMODE_ONLY and (
+        not isinstance(catalog, list) or len(catalog) != 1
+        or catalog[0].get("name") != "sakti_codemode"
+    ):
+        raise ValueError("An exact singleton Sakti Code Mode catalog is required")
     runner = SaktiTools(socket)
     tools = ClientTools(
         definitions=[
@@ -85,7 +93,7 @@ def install(socket, catalog):
             for tool in catalog
         ],
         runner=runner,
-        timeout=175,
+        timeout=630 if CODEMODE_ONLY else 175,
     )
     connect = LocalHarnessHost.connect
     start = LocalHarnessHost.start

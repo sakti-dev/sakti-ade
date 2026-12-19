@@ -1,7 +1,8 @@
 mod antigravity;
-pub(super) mod codex;
-pub(super) mod pi;
-pub(super) mod vibe;
+pub(crate) mod codex;
+pub(crate) mod native_tools;
+pub(crate) mod pi;
+pub(crate) mod vibe;
 use sakti_runtime_contract::RunErrorCode as Code;
 use std::path::Path;
 use tokio::process::Command;

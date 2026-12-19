@@ -13,6 +13,7 @@ mod projects;
 mod services;
 mod skills;
 mod workers;
+mod ws;
 
 use std::{future::Future, io, path::PathBuf, process::ExitCode};
 
@@ -110,7 +111,9 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
         host.harnesses.clone(),
         stop.subscribe(),
     );
+    let ws_hub = ws::WsHub::new();
     let router = http::router(host.plan.clone())
+        .merge(ws::router(ws_hub.clone()))
         .merge(onboarding)
         .merge(harnesses::router(host.harnesses.clone()))
         .merge(harnesses::toolkits::scripts::router(

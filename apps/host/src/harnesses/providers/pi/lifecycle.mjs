@@ -3,6 +3,8 @@ import {realpath} from "node:fs/promises";
 import {createConnection} from "node:net";
 import {isAbsolute, relative, resolve, sep} from "node:path";
 
+const codeOnly = process.env.SAKTI_PI_CODEMODE_ONLY === "1";
+delete process.env.SAKTI_PI_CODEMODE_ONLY;
 const address = process.env.SAKTI_LIFECYCLE_SOCKET;
 const review = process.env.SAKTI_PI_REVIEW_SCHEMA;
 const submissionOnly = process.env.SAKTI_PI_SUBMISSION_ONLY === "1";
@@ -21,7 +23,7 @@ function rpc(method, params) {
             reject(new Error("Sakti tool unavailable"));
         };
         const send = fields => socket.write(JSON.stringify({jsonrpc:"2.0", ...fields}) + "\n");
-        socket.setTimeout(30000, failed);
+        socket.setTimeout(codeOnly && method === "tools/call" ? 630000 : 30000, failed);
         socket.setEncoding("utf8");
         socket.on("error", failed);
         socket.on("connect", () => send({id:1, method:"initialize", params:{
@@ -50,10 +52,11 @@ function rpc(method, params) {
 
 export default function install(pi) {
     let ready = false;
-    const inspection = review === undefined && !submissionOnly ? ["read", "grep", "find", "ls"] : [];
+    const inspection = !codeOnly && review === undefined && !submissionOnly ? ["read", "grep", "find", "ls"] : [];
     const allowed = new Set();
     const denied = {block:true, reason:"Only this turn's Sakti tools are available"};
     pi.on("tool_call", async event => {
+        if (codeOnly && (event.toolName !== "sakti_codemode" || event.parentToolCallId != null)) return denied;
         if (!ready || !allowed.has(event.toolName) || event.parentToolCallId) return denied;
         if (inspection.includes(event.toolName)) {
             try {
@@ -70,6 +73,7 @@ export default function install(pi) {
         ready = false;
         allowed.clear();
         try {
+            if (codeOnly && (review !== undefined || submissionOnly || pi.getActiveTools().length !== 0)) throw new Error();
             pi.setActiveTools([]);
             for (const tool of pi.getAllTools()) {
                 if (inspection.includes(tool.name)) allowed.add(tool.name);
@@ -78,6 +82,7 @@ export default function install(pi) {
             // socket. Its descriptors come from the managed Host launch.
             const tools = review === undefined
                 ? (await rpc("tools/list", {})).tools : JSON.parse(review);
+            if (codeOnly && (!Array.isArray(tools) || tools.length !== 1 || tools[0]?.name !== "sakti_codemode")) throw new Error();
             if (review !== undefined && tools[0]?.name !== "read_review_file") throw new Error();
             const hostNames = [];
             for (const tool of tools) {
@@ -89,8 +94,9 @@ export default function install(pi) {
                     parameters: tool.inputSchema, exposure: "direct",
                     async execute(_id, args) {
                         if (!ready) throw new Error("Sakti tools not active");
-                        if (review !== undefined) {
+                        if (codeOnly || review !== undefined) {
                             const active = pi.getActiveTools();
+                            if (codeOnly && (active.length !== 1 || active[0] !== "sakti_codemode")) throw new Error("Invalid Code Mode grant");
                             if (!active.includes(tool.name) || active.some(name => !allowed.has(name))) throw new Error("Invalid review grant");
                         }
                         const reply = await rpc("tools/call", {name:tool.name, arguments:args});
@@ -102,6 +108,7 @@ export default function install(pi) {
             pi.setActiveTools(names);
             const active = pi.getActiveTools();
             if (active.length !== names.length || active.some(name => !allowed.has(name))) throw new Error();
+            if (codeOnly && (active.length !== 1 || active[0] !== "sakti_codemode")) throw new Error();
             await rpc("_sakti/ready", {names:hostNames});
             ready = true;
         } catch {
