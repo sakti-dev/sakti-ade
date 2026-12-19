@@ -457,12 +457,12 @@ fn dependencies(c: &Connection, build: &str, slice: &SliceDeclaration) -> Result
     Ok(true)
 }
 
-pub(super) fn claim(c: &Connection, slot: bool) -> Result<Option<Job>> {
+pub(super) fn claim(c: &Connection, slot: bool, paused: &[String]) -> Result<Option<Job>> {
     let chats = chat::installed(c)?;
     // A sealed, empty boundary owns no process. Two live Workers (or lost
     // reap evidence) must still block every *launch*, not this Git-only CAS.
     let launch = slot
-        && c.query_row("SELECT count(*) FROM worker_runs WHERE reaped=0", [], |r| {
+        && c.query_row("SELECT count(*) FROM worker_runs WHERE reaped=0 AND operation_id NOT IN (SELECT value FROM json_each(?1))", [serde_json::to_string(paused).map_err(|_|Error::InvalidQuery)?], |r| {
             r.get::<_, usize>(0)
         })? < 2;
     if chats {
@@ -742,10 +742,17 @@ pub(super) fn current_selection(
 
 pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
     let key = &job.run.attempt;
+    let effective = mode(c, &key.build_id)?;
+    let initial = mode_name(job.run.permission_mode);
+    let broadened = expected=="running" && matches!((initial,effective.as_str()),
+        ("ask_for_approval","accept_edits"|"full_access") | ("accept_edits","full_access"))
+        && c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='codemode_runs')",[],|r|r.get::<_,bool>(0))?
+        && c.query_row("SELECT EXISTS(SELECT 1 FROM codemode_runs WHERE scope='worker' AND conversation_id=?1 AND turn_id=?2)",
+             params![key.attempt_id,job.run.operation_id],|r|r.get::<_,bool>(0))?;
     if authorized(c, &job.ledger.mission)?.as_ref() != Some(&job.ledger)
         || phase(c, &key.build_id)? != Some(job.phase)
         || !dependencies(c, &key.build_id, &job.run.slice)?
-        || mode(c, &key.build_id)? != mode_name(job.run.permission_mode)
+        || (effective != initial && !broadened)
         || !chat::valid(c, job)?
     {
         return Ok(false);

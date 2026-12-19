@@ -323,17 +323,18 @@ pub(in super::super::super) async fn exchange_codemode(
     if !grant.allows_tool("sakti_codemode") {
         return Err(turn::fail(E::PolicyUnsupported, false));
     }
-    exchange_inner(
-        root,
-        cwd,
-        record,
-        executable,
-        Some(input),
-        cancellation,
-        Some(grant),
-        true,
-    )
-    .await
+    grant
+        .with_clock(exchange_inner(
+            root,
+            cwd,
+            record,
+            executable,
+            Some(input),
+            cancellation,
+            Some(grant),
+            true,
+        ))
+        .await
 }
 
 #[allow(
@@ -444,7 +445,15 @@ async fn exchange_inner(
     } else {
         command.arg("--no-tools");
     }
-    let mut tree = Tree::managed(command, root, None).map_err(pre)?;
+    let mut tree = if let Some(op) = grant.and_then(|g| g.worker_operation()) {
+        let (root, op) = (root.to_owned(), op.to_owned());
+        tokio::task::spawn_blocking(move || Tree::required_worker_scope(command, &root, &op))
+            .await
+            .map_err(|_| pre(E::Unavailable))?
+    } else {
+        Tree::managed(command, root, None)
+    }
+    .map_err(pre)?;
     let mut rpc = Rpc {
         code_only,
         input: tree.child.stdin.take().expect("piped stdin"),
@@ -459,8 +468,9 @@ async fn exchange_inner(
         biased;
         _ = turn::stopped(cancellation.0) => Err(E::Cancelled),
         _ = turn::stopped(cancellation.1) => Err(E::Cancelled),
-        result = timeout(Duration::from_secs(if code_only { 660 } else { 180 }), async {
+        result = toolkits::active_timeout(Duration::from_secs(if code_only { 660 } else { 180 }), async {
             tree.verify()?;
+            if let Some(g)=grant { g.worker_gate(Some(tree.child.id().ok_or(E::Protocol)?)).await?; }
             let descriptor = timeout(Duration::from_secs(15), describe(&mut rpc, record))
                 .await.map_err(|_| E::Timeout)??;
             let Some(input) = input else {
@@ -487,6 +497,7 @@ async fn exchange_inner(
                     prompt.push_str("\n\n");
                     prompt.push_str(&grant.guidance());
                 }
+                grant.worker_gate(None).await?;
                 bridge.arm();
             } else {
                 prompt.push_str("\n\n");
@@ -531,7 +542,12 @@ async fn exchange_inner(
         .await;
     }
     drop(rpc);
-    tree.reap().await.map_err(|error| turn::fail(error, sent))?;
+    if let Err(error) = tree.reap().await {
+        if let Some(grant) = grant {
+            grant.worker_reap_failed().await;
+        }
+        return Err(turn::fail(error, sent));
+    }
     let result = result.map_err(|error| turn::fail(error, sent))?;
     if let Some((selection, plan)) = native
         && let Some(id) = result

@@ -3,6 +3,7 @@
     reason = "Wave 1 Code Mode registry & core bindings; wired by Wave 2 supervisor"
 )]
 
+pub(crate) mod approvals;
 pub(crate) mod artifacts_http;
 pub(crate) mod catalog;
 #[path = "../codedb/binding.rs"]
@@ -99,6 +100,7 @@ impl CodemodeRegistry {
                 return false;
             }
             match t.name.as_str() {
+                "bash" => cap.allow_bash,
                 "edit" | "write" | "move" | "rm" => cap.allow_write_tools,
                 _ if t.namespace.as_deref() == Some("codedb") => !cap.commit_pinned_only,
                 _ => true,
@@ -157,6 +159,20 @@ impl CodemodeRegistry {
         };
         if *stop.borrow() {
             return Err("script stopped".into());
+        }
+        if name == "bash" {
+            let _lease = guard;
+            let remaining = supervisor::COMMAND_SCOPE
+                .try_with(|c| c.remaining)
+                .map_err(|_| ToolError::from("Missing supervised command context"))?;
+            return super::workspace::bash::execute(
+                &policy.host_data_dir,
+                policy,
+                &args,
+                remaining,
+                stop,
+            )
+            .await;
         }
         if doc.namespace.as_deref() == Some("codedb") {
             return tokio::select! { biased;

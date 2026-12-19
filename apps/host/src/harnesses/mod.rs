@@ -185,6 +185,7 @@ impl Harnesses {
                         RunPurpose::Plan if tools.is_none() => None,
                         RunPurpose::Plan => Some("captain"),
                         RunPurpose::Specify => Some("leader"),
+                        RunPurpose::Worker => Some("worker"),
                         RunPurpose::Verify => Some("verify"),
                         RunPurpose::Proposal
                         | RunPurpose::SpecificationDraft

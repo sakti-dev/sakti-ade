@@ -24,6 +24,7 @@ pub(super) enum Route {
     Verify,
     Onboarding,
     Subagent,
+    Worker,
 }
 
 impl Route {
@@ -63,7 +64,22 @@ impl Route {
             {
                 Self::Subagent
             }
-            RunPurpose::Onboarding | RunPurpose::Subagent => return Err(E::PolicyUnsupported),
+            RunPurpose::Worker
+                if grant.is_some_and(|g| g.is_codemode())
+                    && request.cwd
+                        == request
+                            .data_dir
+                            .join(format!("worker-{}", request.attempt_id))
+                    && matches!(
+                        (record.key(), record.version.as_str()),
+                        ("pi", "0.0.36") | ("codex", "2.14.0") | ("mistral-vibe", "3.2.1")
+                    ) =>
+            {
+                Self::Worker
+            }
+            RunPurpose::Worker | RunPurpose::Onboarding | RunPurpose::Subagent => {
+                return Err(E::PolicyUnsupported);
+            }
             RunPurpose::Plan | RunPurpose::Verify => return Err(E::PolicyUnsupported),
             _ => return Ok(None),
         };
@@ -114,7 +130,19 @@ pub(super) fn candidates(
         return Ok(launch::candidates(root, record));
     }
     let base = root.join("harnesses").join(record.key());
-    let mut paths = if record.key() == "pi" {
+    let mut paths = if matches!(role, Some(Route::Worker)) && record.key() == "mistral-vibe" {
+        // Read version and digest from one manifest instance. No ambient ACP/PATH
+        // candidate may replace the managed binary the Worker inventory admitted.
+        let active: super::installation::Active =
+            disk::read(&base.join("active.json"), 16384).map_err(|_| E::Unavailable)?;
+        if serde_json::to_value(&active)
+            .ok()
+            .is_none_or(|v| v["version"] != record.version.as_str())
+        {
+            return Err(E::PolicyUnsupported);
+        }
+        vec![active.checked(&base, record).ok_or(E::Unavailable)?]
+    } else if record.key() == "pi" {
         vec![super::providers::pi::rpc_program()?]
     } else if record.key() == "codex" {
         super::providers::codex::candidates(root, record)
@@ -163,4 +191,20 @@ pub(super) fn runtime(record: &Record, paths: &[&Path]) -> Result<String, E> {
         hash.update(serde_json::to_vec(&(path, stamp)).map_err(|_| E::Unavailable)?);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Reuse the strict launcher's installation/observation checks on the blocking inventory lane.
+pub(crate) fn worker_available(h: &super::Harnesses, id: &str) -> bool {
+    if !cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
+        return false;
+    }
+    let Some(rec) = super::registry::get(id) else {
+        return false;
+    };
+    let root = h.root();
+    matches!(id, "pi" | "codex" | "mistral-vibe")
+        && candidates(&root, rec, Some(Route::Worker)).is_ok_and(|paths| !paths.is_empty())
 }

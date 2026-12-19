@@ -29,10 +29,6 @@ pub(crate) use missions::{
 };
 pub(crate) use workers::{contract as worker_runtime_contract, execution as worker_execution};
 
-fn worker_pi_extension() -> &'static str {
-    worker_execution::restricted::pi::extension_source()
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     // Never acquire the HTTP listener or the Host store lock for a Worker tool.
@@ -89,11 +85,13 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
             return Err("Invalid Host data root".into());
         }
     };
+    let ws_hub = ws::WsHub::new();
     let services = match services::Services::start(
         data_dir.clone(),
         host.plan.clone(),
         host.harnesses.clone(),
         host.stop.subscribe(),
+        ws_hub.clone(),
     )
     .await
     {
@@ -111,9 +109,11 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
         host.harnesses.clone(),
         stop.subscribe(),
     );
-    let ws_hub = ws::WsHub::new();
     let router = http::router(host.plan.clone())
-        .merge(ws::router(ws_hub.clone()))
+        .merge(ws::router(ws_hub))
+        .merge(harnesses::toolkits::codemode::approvals::router(
+            data_dir.clone(),
+        ))
         .merge(onboarding)
         .merge(harnesses::router(host.harnesses.clone()))
         .merge(harnesses::toolkits::scripts::router(

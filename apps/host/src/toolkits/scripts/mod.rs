@@ -21,7 +21,13 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Grant, Role};
+use super::{
+    Grant, Role,
+    codemode::{
+        roles::CodemodeRole,
+        supervisor::{COMMAND_SCOPE, CommandScope},
+    },
+};
 
 type Result<T> = std::result::Result<T, Error>;
 const MAX_SESSIONS: usize = 128;
@@ -122,6 +128,7 @@ impl Scripts {
         worker: Option<String>,
         grant: Option<Arc<Grant>>,
         output: bool,
+        command: Option<CommandScope>,
     ) -> Result<Value> {
         let selected = request.script_id.as_deref();
         if selected.is_some_and(|id| id.len() > 133)
@@ -129,7 +136,15 @@ impl Scripts {
         {
             return Err(Error::Invalid);
         }
-        let project = if let Some(attempt) = worker.filter(|_| request.action != Action::Status) {
+        let project = if let Some(s) = command
+            .as_ref()
+            .filter(|s| s.policy.role == CodemodeRole::BuildWorker)
+        {
+            let [project] = s.policy.projects.as_slice() else {
+                return Err(Error::Unauthorized);
+            };
+            Some(project.project_id.clone())
+        } else if let Some(attempt) = worker.filter(|_| request.action != Action::Status) {
             let root = self.root.clone();
             Some(
                 tokio::task::spawn_blocking(move || -> Result<String> {
@@ -159,14 +174,29 @@ impl Scripts {
             Scope::Mission(id) => id.clone(),
             Scope::Project(id) => format!("project:{id}"),
         };
+        // Code Mode may not stop, restart or reuse an unconfined UI/legacy process.
+        let owner = command.as_ref().map_or(owner.clone(), |ctx| {
+            format!(
+                "codemode:{}:{}:{}",
+                owner,
+                ctx.scope.key(),
+                ctx.conversation
+            )
+        });
         let filter = project.clone();
-        let projects = tokio::task::spawn_blocking(move || match scope {
+        let mut projects = tokio::task::spawn_blocking(move || match scope {
             Scope::Mission(id) => discovery::catalog(&root, &id, filter.as_deref()),
             Scope::Project(id) => discovery::project_catalog(&root, &id),
         })
         .await
         .map_err(|_| Error::Unavailable)??;
+        if let Some(ctx) = &command {
+            projects.retain(|p| ctx.policy.projects.iter().any(|m| m.project_id == p.id));
+        }
         let mut runs = self.runs.lock().await;
+        if command.as_ref().is_some_and(|ctx| *ctx.stop.borrow()) {
+            return Err(Error::Unauthorized);
+        }
         if self.closing.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
         }
@@ -254,7 +284,36 @@ impl Scripts {
         {
             return Err(Error::Unauthorized);
         }
-        let run = process::Run::launch(&self.root, cwd, project.manager, script.clone())?;
+        let run = if let Some(ctx) = command {
+            if *ctx.stop.borrow() {
+                return Err(Error::Unauthorized);
+            }
+            let mount = ctx
+                .policy
+                .project(Some(&project.id))
+                .map_err(|_| Error::Unauthorized)?;
+            let sub = script
+                .cwd
+                .as_ref()
+                .map_or(Ok(std::path::Path::new("")), |d| d.strip_prefix(cwd))
+                .map_err(|_| Error::Unauthorized)?;
+            let sub = super::workspace::paths::relative(sub).map_err(|_| Error::Unauthorized)?;
+            let authorized = mount.worktree_root.clone();
+            let cwd = authorized.join(sub);
+            let manager = project.manager;
+            let script = script.clone();
+            let root = self.root.clone();
+            tokio::task::spawn_blocking(move || {
+                if *ctx.stop.borrow() {
+                    return Err(Error::Unauthorized);
+                }
+                process::Run::launch_scoped(&root, &authorized, &cwd, manager, script, ctx.stop)
+            })
+            .await
+            .map_err(|_| Error::Launch)??
+        } else {
+            process::Run::launch(&self.root, cwd, project.manager, script.clone())?
+        };
         let snapshot = run.snapshot(false);
         runs.insert(key, run);
         Ok(json!({"run":snapshot}))
@@ -269,9 +328,12 @@ impl Scripts {
         output: bool,
     ) -> Result<Value> {
         // A disconnected Client must not cancel a restart between stop and start.
-        tokio::spawn(async move { self.execute(scope, request, worker, grant, output).await })
-            .await
-            .map_err(|_| Error::Unavailable)?
+        tokio::spawn(async move {
+            self.execute(scope, request, worker, grant, output, None)
+                .await
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
     }
 }
 
@@ -353,4 +415,37 @@ pub(super) async fn invoke(grant: Arc<Grant>, args: &Value) -> Option<Value> {
             Err(error) => json!({"error":error}),
         },
     )
+}
+
+/// No legacy Grant or caller-provided checkout. The Supervisor supplies the
+/// immutable project mounts and live cancellation fence for this admission.
+pub(crate) async fn invoke_codemode(
+    root: PathBuf,
+    mission_id: &str,
+    args: &Value,
+) -> std::result::Result<Value, String> {
+    let scope = COMMAND_SCOPE
+        .try_with(Clone::clone)
+        .map_err(|_| "missing supervised script context")?;
+    if root != scope.policy.host_data_dir
+        || !matches!(
+            scope.policy.role,
+            CodemodeRole::BuildWorker | CodemodeRole::LeaderBuild
+        )
+        || *scope.stop.borrow()
+    {
+        return Err("script grant unavailable".into());
+    }
+    let request = serde_json::from_value(args.clone()).map_err(|_| "invalid script request")?;
+    Scripts::open(root)
+        .execute(
+            Scope::Mission(mission_id.to_owned()),
+            request,
+            None,
+            None,
+            false,
+            Some(scope),
+        )
+        .await
+        .map_err(|e| format!("configured script unavailable: {e:?}"))
 }

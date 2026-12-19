@@ -64,13 +64,12 @@ pub(super) fn text_input(r: &RunRequest, root: &Path) -> Result<Value, E> {
     {
         return Err(E::UnsupportedConfiguration);
     }
-    let lim = if matches!(
-        r.purpose,
-        RunPurpose::Proposal | RunPurpose::SpecificationDraft
-    ) {
-        32768
-    } else {
-        8192
+    let lim = match r.purpose {
+        // WorkerRun has already bounded the approved task, references and chat.
+        // Keep the serialized transport envelope cap below for every purpose.
+        RunPurpose::Worker => 256 * 1024,
+        RunPurpose::Proposal | RunPurpose::SpecificationDraft => 32768,
+        _ => 8192,
     };
     if r.instructions.len() > 128 * 1024
         || r.prompt.is_empty()

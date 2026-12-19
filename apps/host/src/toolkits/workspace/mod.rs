@@ -3,6 +3,7 @@
     reason = "Wave 1 workspace tool bindings; wired by Wave 2 Code Mode supervisor"
 )]
 
+pub(crate) mod bash;
 pub(crate) mod fs;
 pub(crate) mod git;
 pub(crate) mod paths;

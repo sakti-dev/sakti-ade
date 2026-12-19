@@ -485,18 +485,19 @@ pub(in super::super) async fn exchange_codemode(
         return Err(pre(E::PolicyUnsupported));
     }
     let login = Login::configured().map_err(pre)?;
-    exchange_with_login(
-        root,
-        cwd,
-        rec,
-        exe,
-        &login,
-        Some(input),
-        stop,
-        shutdown,
-        Tools::Codemode(grant),
-    )
-    .await
+    grant
+        .with_clock(exchange_with_login(
+            root,
+            cwd,
+            rec,
+            exe,
+            &login,
+            Some(input),
+            stop,
+            shutdown,
+            Tools::Codemode(grant),
+        ))
+        .await
 }
 
 #[allow(
@@ -653,9 +654,13 @@ async fn exchange_with_login(
     configure(&mut command, "", &cfg);
     let scope_root = root.to_owned();
     let needs_scope = native || codemode;
+    let operation = match tools {
+        Tools::Codemode(g) => g.worker_operation().map(str::to_owned),
+        _ => None,
+    };
     let mut tree = tokio::task::spawn_blocking(move || {
         if needs_scope {
-            Tree::required_scope(command, &scope_root, None)
+            Tree::required_scope(command, &scope_root, operation.as_deref())
         } else {
             Tree::managed(command, &scope_root, None)
         }
@@ -690,6 +695,10 @@ async fn exchange_with_login(
     });
     let task = async {
         tree.verify()?;
+        if let Tools::Codemode(g) = tools {
+            g.worker_gate(Some(tree.child.id().ok_or(E::Protocol)?))
+                .await?;
+        }
         let mut io = client::Wire {
             input: &mut stdin,
             output: &mut stdout,
@@ -770,6 +779,9 @@ async fn exchange_with_login(
             if !bridge.ready() {
                 return Err(E::PolicyUnsupported);
             }
+            if let Tools::Codemode(g) = tools {
+                g.worker_gate(None).await?;
+            }
             bridge.arm();
         }
         if !codemode {
@@ -842,7 +854,7 @@ async fn exchange_with_login(
         biased;
         _ = stopped(stop) => Err(E::Cancelled),
         _ = stopped(shutdown) => Err(E::Cancelled),
-        r = timeout(Duration::from_secs(if codemode { 660 } else { 180 }), task) => r.unwrap_or(Err(E::Timeout)),
+        r = super::super::toolkits::active_timeout(Duration::from_secs(if codemode { 660 } else { 180 }), task) => r.unwrap_or(Err(E::Timeout)),
     };
 
     let was_sent = sent.load(Ordering::Acquire);
@@ -866,7 +878,12 @@ async fn exchange_with_login(
     if let Some(task) = diagnostics {
         task.abort();
     }
-    reaped.map_err(|e| fail(e, was_sent))?;
+    if let Err(e) = reaped {
+        if let Tools::Codemode(g) = tools {
+            g.worker_reap_failed().await;
+        }
+        return Err(fail(e, was_sent));
+    }
     if let (Some(plan), Some((id, path, model))) = (plan, checkpoint)
         && result.is_ok()
     {

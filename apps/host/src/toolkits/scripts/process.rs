@@ -68,7 +68,44 @@ impl Run {
             command
         };
         cmd.env("TERM", "dumb").env("NO_COLOR", "1");
-        let mut tree = Tree::script(cmd, root, &id.to_string()).map_err(|_| Error::Launch)?;
+        let tree = Tree::script(cmd, root, &id.to_string()).map_err(|_| Error::Launch)?;
+        Self::track(id, script, tree)
+    }
+
+    pub(super) fn launch_scoped(
+        root: &Path,
+        mount: &Path,
+        cwd: &Path,
+        manager: &str,
+        script: Script,
+        stop: watch::Receiver<bool>,
+    ) -> Result<Self> {
+        use std::ffi::OsString;
+        let id = Uuid::new_v4();
+        let args = if script.cwd.is_some() {
+            vec![OsString::from("-c"), OsString::from(&script.command)]
+        } else {
+            vec![
+                OsString::from("-c"),
+                OsString::from("exec \"$1\" run \"$2\""),
+                OsString::from("script"),
+                OsString::from(manager),
+                OsString::from(&script.name),
+            ]
+        };
+        let cmd = super::super::workspace::bash::sandbox(mount, cwd, &args, None, true, || {
+            !*stop.borrow()
+        })
+        .map_err(|_| Error::Unavailable)?;
+        if *stop.borrow() {
+            return Err(Error::Unauthorized);
+        }
+        let tree =
+            Tree::required_scope(cmd, root, Some(&id.to_string())).map_err(|_| Error::Launch)?;
+        Self::track(id, script, tree)
+    }
+
+    fn track(id: Uuid, script: Script, mut tree: Tree) -> Result<Self> {
         let output = Arc::new(Mutex::new(VecDeque::new()));
         let stdout = tree.child.stdout.take().ok_or(Error::Launch)?;
         let stderr = tree.child.stderr.take().ok_or(Error::Launch)?;

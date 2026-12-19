@@ -3,6 +3,7 @@
 
 pub(crate) mod attempt_details;
 pub(crate) mod chat;
+pub(crate) mod codemode;
 #[allow(
     dead_code,
     reason = "Shared across independently applied Worker patches"

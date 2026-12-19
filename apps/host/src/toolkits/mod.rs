@@ -219,6 +219,7 @@ fn grant_for(
         selection,
         role,
         started_ms: db::activity::now(),
+        worker_channel: WORKER_BINDING.try_with(Clone::clone).ok(),
         claimed: AtomicBool::new(false),
         revoked: AtomicBool::new(false),
         skills: OnceLock::new(),
@@ -376,12 +377,82 @@ pub(super) struct Grant {
     selection: AgentSelection,
     role: Role,
     started_ms: u64,
+    worker_channel: Option<WorkerChannel>,
     claimed: AtomicBool,
     revoked: AtomicBool,
     skills: OnceLock<Option<skill_reader::Catalog>>,
     notifications: OnceLock<Vec<String>>,
 }
 
+/// Captured while constructing a particular operation's grant, never process-global.
+#[derive(Clone)]
+pub(crate) struct WorkerChannel {
+    pub(crate) events: tokio::sync::mpsc::Sender<super::WorkerSignal>,
+    pub(crate) pause: tokio::sync::watch::Receiver<bool>,
+}
+tokio::task_local! { pub(crate) static WORKER_BINDING: WorkerChannel; }
+tokio::task_local! { pub(crate) static APPROVAL_CLOCK: tokio::sync::watch::Receiver<bool>; }
+
+/// Time spent waiting for a human or scheduler slot is not provider execution time.
+pub(crate) async fn active_timeout<F: std::future::Future>(
+    mut left: std::time::Duration,
+    future: F,
+) -> Result<F::Output, ()> {
+    let Ok(mut pause) = APPROVAL_CLOCK.try_with(Clone::clone) else {
+        return tokio::time::timeout(left, future).await.map_err(|_| ());
+    };
+    tokio::pin!(future);
+    loop {
+        let paused = *pause.borrow_and_update();
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            biased;
+            v = &mut future => return Ok(v),
+            v = pause.changed() => if v.is_err() { return Err(()); },
+            _ = tokio::time::sleep(left), if !paused => return Err(()),
+        }
+        if !paused {
+            left = left.saturating_sub(start.elapsed());
+        }
+    }
+}
+
+impl Grant {
+    pub(super) fn worker_operation(&self) -> Option<&str> {
+        matches!(&self.role, Role::Codemode(c) if matches!(c.scope,db::activity::Scope::Worker))
+            .then_some(&self.operation)
+            .map(String::as_str)
+    }
+    pub(super) async fn with_clock<F: std::future::Future>(&self, future: F) -> F::Output {
+        match &self.worker_channel {
+            Some(ch) => APPROVAL_CLOCK.scope(ch.pause.clone(), future).await,
+            None => future.await,
+        }
+    }
+    pub(super) async fn worker_reap_failed(&self) {
+        if let Some(ch) = &self.worker_channel {
+            let _ = ch.events.send(super::WorkerSignal::ReapFailed).await;
+        }
+    }
+    pub(super) async fn worker_gate(
+        &self,
+        pid: Option<u32>,
+    ) -> Result<(), sakti_runtime_contract::RunErrorCode> {
+        use sakti_runtime_contract::RunErrorCode as E;
+        if self.worker_operation().is_none() {
+            return Ok(());
+        }
+        let ch = self.worker_channel.as_ref().ok_or(E::PolicyUnsupported)?;
+        let (ack, rx) = tokio::sync::oneshot::channel();
+        let event = match pid {
+            Some(id) if id > 1 => super::WorkerSignal::Launched(id, ack),
+            Some(_) => return Err(E::Protocol),
+            None => super::WorkerSignal::Dispatch(ack),
+        };
+        ch.events.send(event).await.map_err(|_| E::Cancelled)?;
+        rx.await.map_err(|_| E::Cancelled)
+    }
+}
 impl Grant {
     pub(super) async fn prepare_notifications(
         self: &Arc<Self>,
@@ -634,7 +705,14 @@ impl Grant {
                         AND cancel_requested=0 AND selection=?2)",params![self.operation,selection],|r|r.get(0)),
                     db::activity::Scope::Onboarding => db.query_row("SELECT EXISTS(SELECT 1 FROM project_onboarding WHERE json_extract(document,'$.attempt')=?1
                         AND json_extract(document,'$.state')='running')",[&self.operation],|r|r.get(0)),
-                    _ => Ok(false),
+                    db::activity::Scope::Worker => db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM worker_runs r JOIN worker_control k USING(attempt_id)
+                         JOIN lifecycle_current_workers w USING(attempt_id) JOIN lifecycle_worker_attempts a USING(attempt_id)
+                         LEFT JOIN worker_operation_models m ON m.operation_id=r.operation_id
+                         WHERE r.operation_id=?1 AND r.attempt_id=?2 AND coalesce(m.selection,k.selection_json)=?3
+                         AND a.state='running' AND a.version=r.generation AND k.intent IS NULL AND r.reaped=0)",
+                        params![self.operation,c.conversation_id,selection], |r|r.get(0)),
+
                 }
             }
             Role::Plan { .. } => db.query_row(
@@ -750,7 +828,7 @@ pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Gran
                 r.get::<_,String>(4)?)),
         ).ok()?;
         let selection = serde_json::from_str(&raw).ok()?;
-        Some(Arc::new(Grant { root,host:None,stop:OnceLock::new(),operation,selection,role,started_ms:0,
+        Some(Arc::new(Grant { root,host:None,stop:OnceLock::new(),operation,selection,role,started_ms:0,worker_channel:None,
             claimed:AtomicBool::new(true),revoked:AtomicBool::new(false),skills:OnceLock::new(),notifications:OnceLock::new() }))
     }).await.ok().flatten()
 }

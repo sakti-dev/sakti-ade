@@ -148,16 +148,48 @@ async fn command(s: Service, mid: String, request: String, action: Action) -> Re
         return error(INVALID);
     };
     let request = request_id.clone();
-    match s.write(move |c| issue(c, &mid, &request, action)).await {
-        Ok(Ok(new)) => response(
-            if new {
-                StatusCode::ACCEPTED
+    let changed_mission = mid.clone();
+    let outcome = s
+        .write(move |c| {
+            let transition = if let Action::Mode(new) = &action {
+                let build = c
+                    .query_row(
+                        "SELECT build_id FROM build_authorizations WHERE mission_id=?1",
+                        [&mid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                build
+                    .map(|build| {
+                        store::mode(c, &build)
+                            .and_then(|v| store::parse(format!("\"{v}\"")))
+                            .map(|old| (old, *new))
+                    })
+                    .transpose()?
             } else {
-                StatusCode::OK
-            },
-            RequestId { request_id },
-        ),
-        Ok(Err(code)) => error(code),
+                None
+            };
+            Ok((issue(c, &mid, &request, action)?, transition))
+        })
+        .await;
+    match outcome {
+        Ok((Ok(new), change)) => {
+            if new && let Some((old, next)) = change {
+                crate::harnesses::toolkits::codemode::approvals::ApprovalBroker::open(
+                    (*s.db.0).clone(),
+                )
+                .on_permission_mode_changed(&changed_mission, old, next);
+            }
+            response(
+                if new {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                },
+                RequestId { request_id },
+            )
+        }
+        Ok((Err(code), _)) => error(code),
         Err(_) => error("store_unavailable"),
     }
 }
@@ -193,6 +225,12 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
     match action {
         Action::Mode(mode) => {
             let mode = store::mode_name(mode);
+            let before = store::mode(c, build)?;
+            let narrowed = matches!(
+                (before.as_str(), mode),
+                ("full_access", "accept_edits" | "ask_for_approval")
+                    | ("accept_edits", "ask_for_approval")
+            );
             c.execute(
                 "INSERT INTO worker_modes VALUES(?,?)
                        ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",
@@ -203,13 +241,13 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
             c.execute(
                 "UPDATE worker_control SET intent='pause' WHERE intent IS NULL
                  AND attempt_id IN (SELECT attempt_id FROM lifecycle_worker_attempts
-                  WHERE build_id=? AND state IN ('starting','running') AND permission_mode!=?)",
-                params![build, mode],
+                  WHERE build_id=? AND state IN ('starting','running') AND (permission_mode!=? OR ?))",
+                params![build, mode, narrowed],
             )?;
             c.execute(
                 "UPDATE lifecycle_worker_attempts SET state='pausing'
-                 WHERE build_id=? AND state IN ('starting','running') AND permission_mode!=?",
-                params![build, mode],
+                 WHERE build_id=? AND state IN ('starting','running') AND (permission_mode!=? OR ?)",
+                params![build, mode, narrowed],
             )?;
             c.execute(
                 "UPDATE lifecycle_worker_attempts SET permission_mode=? WHERE build_id=?

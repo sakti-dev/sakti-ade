@@ -102,7 +102,9 @@ impl NativeToolsConfig {
         Ok(cfg)
     }
     pub(crate) fn effective_for_role(&self, role: CodemodeRole) -> EffectiveNativeTools {
-        let enabled = capabilities(role).allow_additive_native_tools;
+        // A Worker never exports a direct provider tool alongside its Host bridge.
+        let enabled =
+            capabilities(role).allow_additive_native_tools && role != CodemodeRole::BuildWorker;
         EffectiveNativeTools {
             codex_web_search: if enabled {
                 self.codex.web_search

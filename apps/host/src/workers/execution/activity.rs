@@ -64,31 +64,6 @@ pub(crate) fn relative_path(value: &str, root: &Path) -> Option<String> {
     (!relative.trim().is_empty() && relative.len() <= 256).then_some(relative)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::relative_path;
-    use std::path::Path;
-
-    #[test]
-    fn paths_reveal_only_bounded_repository_relative_names() {
-        let root = Path::new("/work/project");
-        assert_eq!(
-            relative_path("/work/project/src/main.rs", root).as_deref(),
-            Some("src/main.rs")
-        );
-        for private in [
-            "/work/project-other/token",
-            "../token",
-            ".git/config",
-            "x\\token",
-            "x\ntoken",
-            " ",
-        ] {
-            assert_eq!(relative_path(private, root), None, "{private:?}");
-        }
-    }
-}
-
 pub(super) fn record(
     c: &Connection,
     operation: &str,
@@ -140,4 +115,29 @@ pub(super) fn finish(c: &Connection, operation: &str) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relative_path;
+    use std::path::Path;
+
+    #[test]
+    fn paths_reveal_only_bounded_repository_relative_names() {
+        let root = Path::new("/work/project");
+        assert_eq!(
+            relative_path("/work/project/src/main.rs", root).as_deref(),
+            Some("src/main.rs")
+        );
+        for private in [
+            "/work/project-other/token",
+            "../token",
+            ".git/config",
+            "x\\token",
+            "x\ntoken",
+            " ",
+        ] {
+            assert_eq!(relative_path(private, root), None, "{private:?}");
+        }
+    }
 }

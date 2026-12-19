@@ -102,10 +102,7 @@ fn select(
         PermissionMode::FullAccess => Mode::FullAccess,
     };
     let rows = inventory.extra()?;
-    let (descriptor, port) = if id == VIBE {
-        if requested != Mode::FullAccess {
-            return Err(Code::PolicyUnsupported);
-        }
+    let (descriptor, port) = if id == VIBE && !rows.iter().any(|r| r.agent_id == VIBE) {
         (inventory.vibe()?, vibe)
     } else {
         let (index, info) = rows

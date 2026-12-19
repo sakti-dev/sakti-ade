@@ -356,7 +356,7 @@ async fn pi_switch_verifies_the_owned_file_and_each_mode_separately() {
         }
         fs::remove_file(c.dir.join("session")).unwrap();
     }
-    assert_eq!(policies.len(), 3);
+    assert_eq!(policies.len(), 1);
 }
 
 #[test]
@@ -374,57 +374,5 @@ fn foreign_or_ambiguous_store_never_means_missing() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!evidence::missing(&c.run, &c.dir, &sid));
         assert!(!evidence::session(&c.run, &c.dir, &sid));
-    }
-}
-
-#[tokio::test]
-async fn restricted_switch_requires_a_new_operation_and_exact_session_witness() {
-    let mut c = case("pi");
-    for mode in [PermissionMode::AskForApproval, PermissionMode::AcceptEdits] {
-        c.run.operation_id = id();
-        c.run.permission_mode = mode;
-        let dir = c.run.data_root.join("rp").join(&c.run.operation_id);
-        mkdir(&dir);
-        let sid = id();
-        let context = evidence::bridge_context(&c.run).unwrap();
-        fs::write(dir.join("context"), context).unwrap();
-        fs::write(dir.join("hook.mjs"), crate::worker_pi_extension()).unwrap();
-        let script = r#"
-            import { pathToFileURL } from 'node:url';
-            const [hook, id, file] = process.argv.slice(1);
-            const {default: install} = await import(pathToFileURL(hook));
-            const handlers = {};
-            install({on: (name, f) => {handlers[name] = f;}});
-            const ctx = {cwd:process.cwd(), sessionManager:{
-                getSessionId: () => id, getSessionFile: () => file
-            }};
-            handlers.session_start({reason:"startup"}, ctx);
-            const result = await handlers.tool_call({toolCallId:"before"}, ctx);
-            if (!result?.block) process.exit(2);
-            handlers.session_start({reason:"resume"}, ctx);
-        "#;
-        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|path| path.join("node"))
-            .find(|path| path.is_absolute() && path.is_file())
-            .unwrap();
-        assert!(!pi::controlled_proof(&c.run, &c.dir, &sid));
-        let result = Command::new(node)
-            .args(["--input-type=module", "-e", script])
-            .arg(dir.join("hook.mjs"))
-            .arg(&sid)
-            .arg(c.dir.join("session"))
-            .current_dir(&c.run.cwd)
-            .env_clear()
-            .env("SAKTI_PI_NATIVE", "1")
-            .env("SAKTI_PI_SOCKET", dir.join("s"))
-            .env("SAKTI_PI_SECRET", "a".repeat(64))
-            .status()
-            .await
-            .unwrap();
-        assert!(result.success());
-        assert!(pi::controlled_proof(&c.run, &c.dir, &sid));
-        assert!(!pi::controlled_proof(&c.run, &c.dir, &id()));
-        c.run.operation_id = id();
-        assert!(!pi::controlled_proof(&c.run, &c.dir, &sid));
     }
 }

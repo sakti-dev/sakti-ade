@@ -17,6 +17,8 @@ pub(crate) mod native_resume;
 #[allow(dead_code, reason = "Mounted by the joined Pi factory and migration")]
 pub(crate) mod restricted;
 mod runtime;
+mod slots;
+pub(crate) use slots::{Operation as WorkerSlot, SlotController};
 mod store;
 
 use crate::{
@@ -95,6 +97,7 @@ pub(crate) enum WorkerEvent {
     Dispatch(oneshot::Sender<()>),
     Text(String),
     Activity(activity::Event),
+    CompletionReport(String, oneshot::Sender<()>),
     Permission {
         permission_id: String,
         summary: String,
@@ -102,10 +105,6 @@ pub(crate) enum WorkerEvent {
     RequestAction {
         proof: PermissionProof,
         summary: String,
-        ack: oneshot::Sender<bool>,
-    },
-    RequestBuiltin {
-        verified: restricted::Builtin,
         ack: oneshot::Sender<bool>,
     },
     AuthorizeAction {
@@ -132,9 +131,22 @@ pub(crate) struct Service {
     port: WorkerPort,
     native: native_resume::Gate,
     pump: Arc<Mutex<()>>,
+    slots: Arc<SlotController>,
 }
 
+#[allow(
+    dead_code,
+    reason = "Standalone service owners allocate their own capacity"
+)]
 pub(crate) fn open(root: PathBuf, port: WorkerPort) -> Result<Service, String> {
+    open_with_slots(root, port, Arc::default())
+}
+
+pub(crate) fn open_with_slots(
+    root: PathBuf,
+    port: WorkerPort,
+    slots: Arc<SlotController>,
+) -> Result<Service, String> {
     if !root.is_absolute() || root.canonicalize().ok().as_ref() != Some(&root) {
         return Err("invalid_configuration".into());
     }
@@ -152,6 +164,7 @@ pub(crate) fn open(root: PathBuf, port: WorkerPort) -> Result<Service, String> {
         db: slices::Store(Arc::new(root)),
         port,
         pump: Arc::default(),
+        slots,
         native: native_resume::Gate::default(),
     })
 }
@@ -161,6 +174,9 @@ fn stopping(stop: &git::Stop) -> bool {
 }
 
 impl Service {
+    pub(crate) fn slots(&self) -> Arc<SlotController> {
+        self.slots.clone()
+    }
     async fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
@@ -195,7 +211,9 @@ impl Service {
         let mut failed = false;
         while !failed && !stopping(&stop) {
             {
-                let slot = active.len() < 2;
+                let permit = self.slots.reserve();
+                let slot = permit.is_some();
+                let paused = self.slots.paused();
                 let latched = stop.clone();
                 match self
                     .write(move |c| {
@@ -206,7 +224,7 @@ impl Service {
                         if conformance::held(c)? {
                             return Ok(None);
                         }
-                        store::claim(c, slot)
+                        store::claim(c, slot, &paused)
                     })
                     .await
                 {
@@ -234,7 +252,13 @@ impl Service {
                         let service = self.clone();
                         let cancel = stopped.clone();
                         let host = stop.clone();
-                        active.spawn(async move { service.execute(job, host, cancel).await });
+                        let owner = self
+                            .slots
+                            .bind(&job.run.operation_id, permit.ok_or("slot unavailable")?);
+                        active.spawn(async move {
+                            let _owner = owner;
+                            service.execute(job, host, cancel).await
+                        });
                         continue;
                     }
                     Ok(None) => {}

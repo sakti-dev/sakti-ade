@@ -151,7 +151,7 @@ pub(crate) async fn run(root: &Path, args: &[&str], stop: &Stop) -> G<Vec<u8>> {
     }
     Ok(out)
 }
-pub(super) async fn indexed(root: &Path, args: &[&str], stop: &Stop, index: &Path) -> G<Vec<u8>> {
+pub(crate) async fn indexed(root: &Path, args: &[&str], stop: &Stop, index: &Path) -> G<Vec<u8>> {
     let argv = args.iter().map(OsStr::new).collect::<Vec<_>>();
     let (code, bytes) = configured_process(
         root,

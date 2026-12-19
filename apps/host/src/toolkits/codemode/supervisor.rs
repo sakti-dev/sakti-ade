@@ -1,5 +1,7 @@
 //! One disposable VM per script. The run owner (not its caller) owns admission,
 //! the managed child, pending receipts, and the final transaction.
+use super::super::super::ProcessTree;
+use super::approvals::{self, ApprovalBroker, DecisionResult, Lease, Ticket};
 use super::{
     CodemodeRegistry,
     codedb_tools::{CodeDbError, CodeDbInvoker, unindexed_response},
@@ -7,13 +9,10 @@ use super::{
     paths::PathPolicy,
     roles::{CodemodeRole, capabilities},
 };
-use crate::{
-    db::{
-        self,
-        activity::{self, Scope},
-        codemode as receipts,
-    },
-    harnesses::ProcessTree,
+use crate::db::{
+    self,
+    activity::{self, Scope},
+    codemode as receipts,
 };
 use rusqlite::{Connection, params};
 use sakti_codemode_helper::ipc::{self, *};
@@ -50,6 +49,8 @@ pub(crate) type WriteLeaseFuture<'a> =
 type Reply<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
 
 pub(crate) trait SupervisorEvents: Send + Sync {
+    fn on_approval_pending(&self, _approval: sakti_protocol::PendingApprovalCard) {}
+    fn on_approval_resolved(&self, _approval_id: &str, _status: sakti_protocol::ApprovalStatus) {}
     fn on_script_updated(&self, _script: CodemodeScriptSummary) {}
     fn on_tool_started(&self, _tool: ToolActivity) {}
     fn on_tool_finished(&self, _tool: ToolActivity) {}
@@ -61,6 +62,12 @@ tokio::task_local! { pub(crate) static CALL_ORDINAL: u32; }
 tokio::task_local! { pub(crate) static PARENT_DOMAIN: Arc<dyn DomainDispatcher>; }
 /// Implementations receive only named grants; irreversible effects need an admission fence.
 pub(crate) trait DomainDispatcher: Send + Sync {
+    fn approval_context(&self) -> Option<Arc<approvals::ApprovalContext>> {
+        None
+    }
+    fn command_guard<'a>(&'a self, stop: watch::Receiver<bool>) -> WriteLeaseFuture<'a> {
+        self.core_write_guard(stop)
+    }
     fn core_write_guard<'a>(&'a self, _cancel: watch::Receiver<bool>) -> WriteLeaseFuture<'a> {
         Box::pin(async { Ok(Box::new(()) as Box<dyn Send>) })
     }
@@ -173,11 +180,69 @@ pub(crate) fn resolve_helper_bin(data_root: &Path) -> Result<PathBuf> {
     }
     Ok(bin)
 }
+#[derive(Clone, Copy)]
+struct ClockState {
+    end: Instant,
+    paused: Option<Instant>,
+}
+struct Clock(watch::Sender<ClockState>);
+impl Clock {
+    fn new(end: Instant) -> Self {
+        Self(watch::channel(ClockState { end, paused: None }).0)
+    }
+    fn remaining(&self) -> Duration {
+        let s = *self.0.borrow();
+        s.end
+            .saturating_duration_since(s.paused.unwrap_or_else(Instant::now))
+    }
+    fn pause(&self) {
+        self.0.send_modify(|s| {
+            s.paused.get_or_insert_with(Instant::now);
+        });
+    }
+    fn resume(&self) {
+        self.0.send_modify(|s| {
+            if let Some(start) = s.paused.take() {
+                s.end += start.elapsed()
+            }
+        });
+    }
+    async fn elapsed(&self) {
+        let mut rx = self.0.subscribe();
+        loop {
+            let s = *rx.borrow_and_update();
+            if s.paused.is_some() {
+                let _ = rx.changed().await;
+                continue;
+            }
+            tokio::select! {biased; _=rx.changed()=>(),_=sleep_until(s.end)=>{if self.remaining().is_zero(){return}}}
+        }
+    }
+}
+async fn interrupted(lease: Option<&Arc<Lease>>) {
+    if let Some(l) = lease {
+        stopping(&mut l.stop.subscribe()).await
+    } else {
+        std::future::pending::<()>().await
+    }
+}
+#[derive(Clone)]
+pub(in super::super) struct CommandScope {
+    pub(in super::super) scope: Scope,
+    pub(in super::super) conversation: String,
+    pub(in super::super) turn: String,
+    pub(in super::super) script: String,
+    pub(in super::super) policy: Arc<PathPolicy>,
+    pub(in super::super) remaining: Duration,
+    pub(in super::super) stop: watch::Receiver<bool>,
+}
+tokio::task_local! {pub(in super::super) static COMMAND_SCOPE: CommandScope;}
 struct Run {
     id: String,
     ctx: RunContext,
     start: Instant,
-    deadline: Instant,
+    clock: Clock,
+    approval: Option<Arc<Lease>>,
     began_ms: u64,
     input: Input,
     catalog: CatalogMeta,
@@ -265,7 +330,12 @@ impl Supervisor {
             namespaces: vec![],
         };
         let mut namespaces = BTreeSet::new();
-        for t in ctx.registry.visible(role).filter(|t| !t.is_mcp) {
+        let authority = ctx.domain.as_ref().and_then(|d| d.approval_context());
+        for t in ctx
+            .registry
+            .visible(role)
+            .filter(|t| !t.is_mcp && (t.name != "bash" || authority.is_some()))
+        {
             catalog.tools.push(t.name.clone());
             namespaces.extend(t.namespace.clone());
         }
@@ -301,6 +371,9 @@ impl Supervisor {
             namespaces: ctx.registry.namespaces.clone(),
             locks: Default::default(),
         };
+        if authority.is_none() {
+            discovery.tools.remove("bash");
+        }
         if let Some(d) = &ctx.domain {
             for doc in d.docs(role) {
                 if !domains.contains(&doc.name)
@@ -323,11 +396,25 @@ impl Supervisor {
             }
         }
         catalog.namespaces.extend(namespaces);
+        let id = Uuid::new_v4().to_string();
+        let approval = authority
+            .map(|a| {
+                ApprovalBroker::register(
+                    a,
+                    ctx.scope,
+                    &ctx.conversation_id,
+                    &ctx.turn_id,
+                    &id,
+                    ctx.events.clone(),
+                )
+            })
+            .transpose()?;
         let run = Arc::new(Run {
-            id: Uuid::new_v4().to_string(),
+            id,
+            approval,
             ctx,
             start,
-            deadline: start + Duration::from_millis(duration),
+            clock: Clock::new(start + Duration::from_millis(duration)),
             began_ms: activity::now(),
             input,
             catalog,
@@ -351,11 +438,27 @@ impl Supervisor {
     ) -> Result<SupervisorOutcome> {
         // Register with the fair semaphore before starting SQLite I/O.
         let permit = async {
+            // A suspended Worker releases one logical scheduler slot. Do not let a
+            // second helper for the same turn continue spending that slot.
+            let acquire = async {
+                let serial = match &run.approval {
+                    Some(l) => Some(l.script_turn().await),
+                    None => None,
+                };
+                (
+                    serial,
+                    SLOTS
+                        .acquire()
+                        .await
+                        .expect("static semaphore never closes"),
+                )
+            };
             tokio::select! { biased;
+                _ = interrupted(run.approval.as_ref()) => Err(FinishStatus::Aborted),
                 _ = &mut dropped => Err(FinishStatus::Aborted),
                 _ = stopping(&mut cancel) => Err(FinishStatus::Aborted),
-                _ = sleep_until(run.deadline) => Err(FinishStatus::TimedOut),
-                p = SLOTS.acquire() => Ok(p.expect("static semaphore never closes")),
+                _ = run.clock.elapsed() => Err(FinishStatus::TimedOut),
+                p = acquire => Ok(p),
             }
         };
         let root = self.0.root.clone();
@@ -383,10 +486,10 @@ impl Supervisor {
             {
                 terminal(FinishStatus::Aborted, "Cancelled before spawn")
             }
-            Ok(_permit) if Instant::now() >= run.deadline => {
+            Ok(_permit) if run.clock.remaining().is_zero() => {
                 terminal(FinishStatus::TimedOut, "Deadline expired before spawn")
             }
-            Ok(permit) => {
+            Ok((_serial, permit)) => {
                 let (stop, stopped) = watch::channel(None);
                 let (revoke, _) = watch::channel(false);
                 let cleanup_revoke = revoke.clone();
@@ -399,9 +502,10 @@ impl Supervisor {
                     runtime.block_on(launch(inner, r, permit, stopped, cleanup_revoke))
                 });
                 let status = tokio::select! { biased;
+                    _ = interrupted(run.approval.as_ref()) => Some(FinishStatus::Aborted),
                     _ = &mut dropped => Some(FinishStatus::Aborted),
                     _ = stopping(&mut cancel) => Some(FinishStatus::Aborted),
-                    _ = sleep_until(run.deadline) => Some(FinishStatus::TimedOut),
+                    _ = run.clock.elapsed() => Some(FinishStatus::TimedOut),
                     output = &mut job => return self.finish(run,output.map_err(err)?).await,
                 };
                 revoke.send_replace(true);
@@ -462,7 +566,7 @@ async fn launch(
     if let Some(cause) = stop.borrow().clone() {
         return terminal(cause, "Stopped before spawn");
     }
-    if Instant::now() >= r.deadline {
+    if r.clock.remaining().is_zero() {
         return terminal(FinishStatus::TimedOut, "Deadline expired before spawn");
     }
     let Ok(mut tree) = ProcessTree::managed(cmd, &inner.root, Some(&r.id)) else {
@@ -481,7 +585,7 @@ async fn launch(
             catalog_meta: r.catalog.clone(),
             store_snapshot: store,
             limits: RuntimeLimits {
-                timeout_ms: ms(r.deadline.saturating_duration_since(Instant::now())).max(1),
+                timeout_ms: ms(r.clock.remaining()).max(1),
                 ..Default::default()
             },
         };
@@ -490,8 +594,9 @@ async fn launch(
             calls.drive(&c, &r, &input, frames, cap).await
         };
         let result = tokio::select! { biased;
+            _ = interrupted(r.approval.as_ref()) => terminal(FinishStatus::Aborted,"Permission mode narrowed"),
             cause = stop.wait_for(Option::is_some) => terminal(cause.ok().and_then(|v|(*v).clone()).unwrap_or(FinishStatus::Aborted),"Host stopped the script"),
-            _ = sleep_until(r.deadline) => terminal(FinishStatus::TimedOut,"Host wall-clock limit"),
+            _ = r.clock.elapsed() => terminal(FinishStatus::TimedOut,"Host wall-clock limit"),
             v = task => v.unwrap_or_else(|_| failed("Helper protocol or receipt error")),
         };
         revoke.send_replace(true);
@@ -628,8 +733,11 @@ impl Calls {
                         self.active.insert(call_id,child);
                         let r = r.clone();
                         let cap = cap.clone();
+                        // Assign tickets at ordered IPC receipt, not first poll of a spawned task.
+                        let ticket=r.approval.as_ref().filter(|_|approvals::mutation(&name)).map(|l|l.ticket());
+                        let pipe=input.clone();
                         self.jobs.spawn(async move {
-                            let outcome = CALL_ORDINAL.scope(ordinal,dispatch(&r,&name,args,cap)).await;
+                            let outcome = CALL_ORDINAL.scope(ordinal,dispatch(&r,&name,args,cap,&pipe,ticket)).await;
                             (call_id,outcome)
                         });
                     }
@@ -780,8 +888,10 @@ async fn dispatch(
     name: &str,
     args: Value,
     mut stop: watch::Receiver<bool>,
+    pipe: &mpsc::Sender<HostToHelper>,
+    ticket: Option<Ticket>,
 ) -> ToolOutcome {
-    if *stop.borrow() || Instant::now() >= r.deadline {
+    if *stop.borrow() || r.clock.remaining().is_zero() {
         return denied("Script stopped");
     }
     if let Some(domain) = &r.ctx.domain
@@ -789,11 +899,181 @@ async fn dispatch(
     {
         return denied("Grant revoked");
     }
+    if name == "bash"
+        && args.get("command").and_then(Value::as_str).is_none_or(|c| {
+            c.trim().is_empty()
+                || c.len() > 16 * 1024
+                || c.chars()
+                    .any(|v| v.is_control() && !matches!(v, '\t' | '\n'))
+        })
+    {
+        return denied("Expected a nonempty shell command of at most 16 KiB");
+    }
+    if approvals::mutation(name)
+        && [
+            "project",
+            "cwd",
+            "path",
+            "from",
+            "to",
+            "script_id",
+            "action",
+        ]
+        .iter()
+        .any(|k| {
+            args.get(*k).is_some_and(|v| {
+                v.as_str()
+                    .is_none_or(|s| s.len() > 4096 || s.chars().any(char::is_control))
+            })
+        })
+    {
+        return denied("Invalid or oversized approval target");
+    }
+    let mut ticket = ticket;
+    if let Some(t) = ticket.as_mut() {
+        tokio::select! {biased;_=stopping(&mut stop)=>return denied("Script stopped"),_=interrupted(r.approval.as_ref())=>return denied("Grant revoked"),_=t.ready()=>()}
+    }
+    // Not a filesystem or Mission lock. Drain other executing Host calls before
+    // releasing this turn's scheduler slot. Concurrent read-only tools still share.
+    let _execution = if let Some(lease) = &r.approval {
+        tokio::select! {biased;_=stopping(&mut stop)=>return denied("Script stopped"),_=interrupted(Some(lease))=>return denied("Grant revoked"),g=lease.quiesce(ticket.is_some() && lease.will_pause(name))=>Some(g)}
+    } else {
+        None
+    };
+    if let (Some(lease), Some(_ticket)) = (&r.approval, ticket) {
+        loop {
+            let line = (r.input.code.lines().count() == 1).then_some(1);
+            let mut display = args.clone();
+            if let Some(o) = display.as_object_mut()
+                && !o.contains_key("project")
+                && let [p] = r.ctx.policy.projects.as_slice()
+            {
+                o.insert("project".into(), Value::String(p.project_id.clone()));
+            }
+            let offer = lease.offer(
+                name,
+                &display,
+                line,
+                CALL_ORDINAL.with(|o| *o),
+                stop.clone(),
+            );
+            let mut wait = match offer {
+                Ok(Some(w)) => w,
+                Ok(None) => break,
+                Err(e) => {
+                    lease.stop.send_replace(true);
+                    return denied(&e);
+                }
+            };
+            r.clock.pause();
+            if pipe.send(HostToHelper::PauseDeadline).await.is_err() {
+                lease.stop.send_replace(true);
+                return denied("Helper unavailable");
+            }
+            if let Some(slots) = &lease.ctx.slot_releaser {
+                slots.release_for_approval().await;
+            }
+            let decision = tokio::select! {biased;_=stopping(&mut stop)=>DecisionResult::Stopped,
+            _=interrupted(Some(lease))=>DecisionResult::Stopped,v=&mut wait.rx=>v.unwrap_or(DecisionResult::Stopped)};
+            let stopped = matches!(decision, DecisionResult::Stopped);
+            // Revoke the VM first. Its cleanup owner kills the child independently
+            // of this call's drain. If the *provider* still lives (e.g. an
+            // unawaited JS promise), do not return its tool result until it has
+            // capacity again. SlotReleaser observes the parent Worker stop signal.
+            if stopped {
+                lease.stop.send_replace(true);
+            }
+            if let Some(slots) = &lease.ctx.slot_releaser
+                && slots.reacquire_after_approval().await.is_err()
+            {
+                lease.stop.send_replace(true);
+                return denied("Scheduler lease lost");
+            }
+            if stopped || *stop.borrow() || *lease.stop.borrow() {
+                return denied("Script interrupted");
+            }
+            if pipe.send(HostToHelper::ResumeDeadline).await.is_err() {
+                lease.stop.send_replace(true);
+                return denied("Helper unavailable");
+            }
+            r.clock.resume();
+            match decision {
+                DecisionResult::Allow => break,
+                DecisionResult::Deny(note) => {
+                    return ToolOutcome::Err {
+                        code: "PermissionDenied".into(),
+                        message: note.clone().unwrap_or_else(|| "Permission denied".into()),
+                        details: note.map(|n| serde_json::json!({"note":n})),
+                    };
+                }
+                DecisionResult::Recheck => continue,
+                DecisionResult::Stopped => unreachable!(),
+            }
+        }
+    }
+    let command = matches!(name, "bash" | "manage_script");
+    if command && r.approval.is_none() {
+        return denied("No command approval authority");
+    }
+    if *stop.borrow() || r.approval.as_ref().is_some_and(|l| *l.stop.borrow()) {
+        return denied("Script stopped");
+    }
+    let command_guard = if command {
+        let Some(d) = &r.ctx.domain else {
+            return denied("No command grant");
+        };
+        match d.command_guard(stop.clone()).await {
+            Ok(lease) => Some(lease),
+            Err(e) => return denied(&e),
+        }
+    } else {
+        None
+    };
+    if *stop.borrow() || r.approval.as_ref().is_some_and(|l| *l.stop.borrow()) {
+        return denied("Script stopped");
+    }
+    if let Some(d) = &r.ctx.domain
+        && !d.current().await
+    {
+        return denied("Grant revoked");
+    }
+    if approvals::mutation(name) && r.approval.as_ref().is_some_and(|l| !l.still_allowed()) {
+        if let Some(l) = &r.approval {
+            l.stop.send_replace(true);
+        }
+        return denied("Permission mode changed");
+    }
+    let command_scope = CommandScope {
+        scope: r.ctx.scope,
+        conversation: r.ctx.conversation_id.clone(),
+        turn: r.ctx.turn_id.clone(),
+        script: r.id.clone(),
+        policy: r.ctx.policy.clone(),
+        remaining: r.clock.remaining(),
+        stop: stop.clone(),
+    };
     if r.domains.contains(name) {
         let Some(d) = &r.ctx.domain else {
             return denied("Missing domain grant");
         };
         let cancel = stop.clone();
+        if name == "manage_script" {
+            // Do not detach an admitted restart. Keep the Mission lock until the
+            // script manager has actually finished admission or observed cancel.
+            let _guard = command_guard;
+            let v = COMMAND_SCOPE
+                .scope(
+                    command_scope,
+                    PARENT_DOMAIN
+                        .scope(d.clone(), d.dispatch(r.ctx.policy.role, name, args, cancel)),
+                )
+                .await;
+            return match v {
+                Ok(value) if !*stop.borrow() && d.current().await => ToolOutcome::Ok { value },
+                Ok(_) => denied("Grant revoked"),
+                Err(e) => denied(&e),
+            };
+        }
         return tokio::select! {biased;
             _ = stopping(&mut stop) => denied("Script stopped"),
             v = PARENT_DOMAIN.scope(d.clone(),d.dispatch(r.ctx.policy.role,name,args,cancel)) => match v {
@@ -802,7 +1082,9 @@ async fn dispatch(
             }
         };
     }
-    let guard = if matches!(name, "edit" | "write" | "move" | "rm")
+    let guard = if command {
+        command_guard
+    } else if matches!(name, "edit" | "write" | "move" | "rm")
         && let Some(d) = &r.ctx.domain
     {
         match d.core_write_guard(stop.clone()).await {
@@ -812,16 +1094,25 @@ async fn dispatch(
     } else {
         None
     };
-    match r
-        .ctx
-        .registry
-        .execute_core_leased(
-            &r.ctx.policy,
-            name,
-            args.clone(),
-            &Index(r.ctx.index.clone()),
-            stop,
-            guard,
+    if *stop.borrow()
+        || approvals::mutation(name) && r.approval.as_ref().is_some_and(|l| !l.still_allowed())
+    {
+        if let Some(l) = &r.approval {
+            l.stop.send_replace(true);
+        }
+        return denied("Grant revoked");
+    }
+    match COMMAND_SCOPE
+        .scope(
+            command_scope,
+            r.ctx.registry.execute_core_leased(
+                &r.ctx.policy,
+                name,
+                args.clone(),
+                &Index(r.ctx.index.clone()),
+                stop,
+                guard,
+            ),
         )
         .await
     {

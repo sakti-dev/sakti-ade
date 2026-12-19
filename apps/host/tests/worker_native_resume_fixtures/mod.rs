@@ -18,7 +18,7 @@ use tokio::{
 use worker_execution::native_resume::{
     self, Negotiation, Registration, Request, Response, Verified,
 };
-use worker_runtime_contract::{PermissionProof, PiRestriction};
+use worker_runtime_contract::PermissionProof;
 
 fn worker_scope_proven_empty(root: &Path, operation: &str) -> io::Result<Option<bool>> {
     match fs::read(root.join(operation)) {
@@ -139,18 +139,31 @@ pub fn open(root: PathBuf, case: &str, native: bool) -> Service {
                 Enforcement, Mode, ModeCapability, ProviderCapability, Resume,
             };
             dispatch::Backend {
-                capability: Arc::new(move |_| {
-                    restricted::capabilities(ProviderCapability {
-                        agent_id: agent.into(),
-                        ready,
-                        blocker: (!ready).then(|| "runtime_unavailable".into()),
-                        modes: vec![ModeCapability {
+                capability: Arc::new(move |_| ProviderCapability {
+                    agent_id: agent.into(),
+                    ready,
+                    blocker: (!ready).then(|| "runtime_unavailable".into()),
+                    modes: if agent == "pi" {
+                        [Mode::AskForApproval, Mode::AcceptEdits, Mode::FullAccess]
+                            .map(|mode| ModeCapability {
+                                mode,
+                                enforcement: Enforcement::HostBridge,
+                                restart_on_change: true,
+                                pending_action_resume: if mode == Mode::FullAccess {
+                                    Resume::NoPendingAction
+                                } else {
+                                    Resume::RequiresFreshApproval
+                                },
+                            })
+                            .into()
+                    } else {
+                        vec![ModeCapability {
                             mode: Mode::FullAccess,
                             enforcement: Enforcement::Native,
                             restart_on_change: true,
                             pending_action_resume: Resume::NoPendingAction,
-                        }],
-                    })
+                        }]
+                    },
                 }),
                 port: port(
                     if case == "legacy" {
@@ -251,7 +264,7 @@ impl Peer {
         tx: &Tx,
         run: WorkerRun,
         capture: Option<&Path>,
-        bridge: Option<PiRestriction>,
+        historical: bool,
     ) -> Result<(), Code> {
         let [restore, create, prompt] = methods(&run.selection.configuration.agent_id);
         let (store, old) = if let Some(expected) = capture {
@@ -342,13 +355,11 @@ impl Peer {
             let ready = Request::Ready {
                 id: session.to_owned(),
                 policy,
-                bridge_context: bridge.as_ref().map(|pi| {
-                    let base = run.data_root.join("rp").join(&run.operation_id);
-                    assert_eq!(pi.socket_path, base.join("s"));
-                    assert_eq!(pi.extension_path, base.join("hook.mjs"));
-                    assert!(pi.socket_path.exists() && !pi.secret.is_empty());
-                    fs::read_to_string(base.join("context")).unwrap()
-                }),
+                bridge_context: if historical {
+                    native_resume::evidence::bridge_context(&run)
+                } else {
+                    None
+                },
             };
             match ask(tx, &run, ready).await? {
                 Response::Prompt { history } => run.prompt_with_native(base, history)?,
@@ -373,20 +384,14 @@ impl Peer {
         self.dispatched = true;
         self.send(json!({"method":prompt,"id":session,"chat":input["worker_chat"]}))
             .await?;
-        if bridge.is_some() {
+        if historical {
             // The approval is for a simulated action, never an actual tool.
             // Its proof is generated anew, even for the same action digest.
             let proof = PermissionProof {
                 attempt_id: run.attempt.attempt_id.clone(),
                 permission_id: id(),
                 action_sha256: "a".repeat(64),
-                context_sha256: fs::read_to_string(
-                    run.data_root
-                        .join("rp")
-                        .join(&run.operation_id)
-                        .join("context"),
-                )
-                .unwrap(),
+                context_sha256: native_resume::evidence::bridge_context(&run).unwrap(),
             };
             let (ack, committed) = oneshot::channel();
             tx.send(WorkerEvent::RequestAction {
@@ -440,7 +445,7 @@ async fn run_peer(
     tx: Tx,
     scenario: String,
     capture: Option<PathBuf>,
-    bridge: Option<PiRestriction>,
+    historical: bool,
 ) -> Result<(), RunFailure> {
     let receipt = run.data_root.join(&run.operation_id);
     let mut routes = fs::OpenOptions::new()
@@ -484,7 +489,10 @@ async fn run_peer(
         dispatched: false,
     };
     let outcome = match barrier(&tx, child.id()).await {
-        Ok(()) => peer.exchange(&tx, run, capture.as_deref(), bridge).await,
+        Ok(()) => {
+            peer.exchange(&tx, run, capture.as_deref(), historical)
+                .await
+        }
         Err(code) => Err(code),
     };
     drop(peer.input);
@@ -509,38 +517,26 @@ async fn run_peer(
 }
 
 fn port(scenario: &str, store: Option<PathBuf>) -> WorkerPort {
-    let restricted_store = store.clone();
     let case = scenario.to_owned();
-    let mode = case.clone();
-    restricted::wrap(
-        Arc::new(move |run, tx, mut stop| {
-            let stopping = case == "manual stop";
-            let scenario = if stopping {
-                "initial".into()
-            } else {
-                case.clone()
-            };
-            let store = store.clone();
-            Box::pin(async move {
-                run_peer(run, tx, scenario, store, None).await?;
-                if stopping {
-                    stop.wait_for(|requested| *requested).await.unwrap();
-                    return Err(RunFailure {
-                        code: Code::Cancelled,
-                        dispatch: DispatchState::Dispatched,
-                    });
-                }
-                Ok(())
-            })
-        }),
-        Arc::new(move |run, tx, _, pi| {
-            Box::pin(run_peer(
-                run,
-                tx,
-                mode.clone(),
-                restricted_store.clone(),
-                Some(pi),
-            ))
-        }),
-    )
+    Arc::new(move |run, tx, mut stop| {
+        let historical = run.permission_mode != PermissionMode::FullAccess;
+        let stopping = case == "manual stop";
+        let scenario = if stopping {
+            "initial".into()
+        } else {
+            case.clone()
+        };
+        let store = store.clone();
+        Box::pin(async move {
+            run_peer(run, tx, scenario, store, historical).await?;
+            if stopping {
+                stop.wait_for(|requested| *requested).await.unwrap();
+                return Err(RunFailure {
+                    code: Code::Cancelled,
+                    dispatch: DispatchState::Dispatched,
+                });
+            }
+            Ok(())
+        })
+    })
 }

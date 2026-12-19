@@ -57,11 +57,3 @@ pub struct PermissionProof {
     pub action_sha256: String,
     pub context_sha256: String,
 }
-
-/// One private local policy bridge, created by the Host for one Pi process.
-/// The secret is ephemeral and must never be serialized into logs or state.
-pub struct PiRestriction {
-    pub extension_path: std::path::PathBuf,
-    pub socket_path: std::path::PathBuf,
-    pub secret: String,
-}

@@ -85,14 +85,20 @@ impl Inventory {
 
     // Keep registration order here: each row indexes exactly one injected port.
     pub(super) fn extra(&self) -> Result<Vec<ProviderCapability>, Code> {
-        if self.probes.len() > 3 {
+        if self.probes.len() > 4 {
             return Err(Code::PolicyUnsupported);
         }
         let mut keys = Vec::new();
         let mut rows = Vec::new();
         for probe in &self.probes {
             let mut row = probe(&self.harnesses);
-            if !matches!(row.agent_id.as_str(), "pi" | "codex" | "antigravity")
+            if !matches!(row.agent_id.as_str(), "pi" | "codex" | "antigravity" | VIBE)
+                || (row.agent_id == VIBE
+                    && (row.modes.len() != 3
+                        || row
+                            .modes
+                            .iter()
+                            .any(|m| m.enforcement != Enforcement::HostBridge)))
                 || keys.contains(&row.agent_id)
                 || row.modes.len() > 3
             {
@@ -116,7 +122,9 @@ impl Inventory {
         {
             return Err(Code::Unavailable);
         }
-        providers.push(self.vibe()?);
+        if !providers.iter().any(|r| r.agent_id == VIBE) {
+            providers.push(self.vibe()?);
+        }
         providers.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
         Ok(CapabilityCatalog { providers })
     }
@@ -139,13 +147,13 @@ fn normalize(row: &mut ProviderCapability) -> Result<(), Code> {
             !m.restart_on_change
                 || match m.mode {
                     Mode::FullAccess => {
-                        m.enforcement == Enforcement::HostBridge
+                        (row.agent_id == "antigravity" && m.enforcement == Enforcement::HostBridge)
                             || m.pending_action_resume != Resume::NoPendingAction
                     }
                     Mode::AskForApproval | Mode::AcceptEdits => {
-                        row.agent_id != "pi"
-                            || m.enforcement == Enforcement::Native
-                            || m.pending_action_resume == Resume::NoPendingAction
+                        !matches!(row.agent_id.as_str(), "pi" | "codex" | VIBE)
+                            || m.enforcement != Enforcement::HostBridge
+                            || m.pending_action_resume != Resume::RequiresFreshApproval
                     }
                 }
         })

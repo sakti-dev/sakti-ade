@@ -60,7 +60,7 @@ async fn codedb_runs_with_the_private_profile_or_falls_back_without_a_retry() {
         if case == "codedb-nonutf8" {
             fs::write(t.base.join("nonutf8"), "").unwrap();
         }
-        assert_eq!(t.invoke("", None).await.unwrap(), "visible", "{case}");
+        assert_eq!(t.invoke("").await.unwrap(), "visible", "{case}");
         assert_eq!(t.commands().lines().filter(|s| *s == "prompt").count(), 1);
         assert!(!t.run.cwd.join("INJECTED").exists());
         let called = matches!(case, "codedb" | "codedb-core" | "codedb-stale");
@@ -74,8 +74,11 @@ async fn codedb_runs_with_the_private_profile_or_falls_back_without_a_retry() {
     }
 
     let mut restricted = fixture("ok");
-    let (hook, _socket) = restricted.bridge();
-    assert_eq!(restricted.invoke("", Some(hook)).await.unwrap(), "visible");
+    restricted.run.permission_mode = crate::lifecycle_contract::PermissionMode::AskForApproval;
+    assert_eq!(
+        restricted.invoke("").await.unwrap_err().dispatch,
+        DispatchState::NotDispatched
+    );
     assert!(!restricted.base.join("mcp-calls").exists());
 }
 
@@ -88,12 +91,12 @@ async fn codedb_does_not_open_an_arbitrary_rpc_or_execution_surface() {
         "codedb-unknown",
     ] {
         let t = fixture(case);
-        let err = t.invoke("", None).await.unwrap_err();
+        let err = t.invoke("").await.unwrap_err();
         assert_eq!(err.dispatch, DispatchState::Dispatched, "{case}");
         assert_eq!(t.commands().lines().filter(|s| *s == "prompt").count(), 1);
     }
     let t = fixture("codedb");
-    let err = t.invoke("dispatch", None).await.unwrap_err();
+    let err = t.invoke("dispatch").await.unwrap_err();
     assert_eq!(err.dispatch, DispatchState::NotDispatched);
     assert!(!t.base.join("mcp-calls").exists());
 }

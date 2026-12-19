@@ -1,0 +1,291 @@
+//! Only this Host operation can write Git metadata. Shell/file bindings may not.
+//! The explicit completion gate snapshots a linked Worker checkout, never a Project
+//! checkout, using a private index and a CAS on its exact Worker ref.
+use super::{WorkerRun, live};
+use crate::{
+    builds::{git, prepare},
+    db,
+};
+use rusqlite::params;
+use sakti_protocol::{BuildWorktree, WorktreePreparationStatus};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+use tokio::sync::watch;
+
+const BLOCK: &str = "Cannot checkpoint the assigned Worker worktree";
+fn identical(a: &Path, b: &Path) -> bool {
+    matches!((a.symlink_metadata(),b.symlink_metadata()),(Ok(a),Ok(b)) if a.is_file() && b.is_file() && a.ino()==b.ino() && a.dev()==b.dev())
+}
+struct Locks {
+    source: PathBuf,
+    index: PathBuf,
+    head: PathBuf,
+    uncertain: bool,
+}
+impl Drop for Locks {
+    fn drop(&mut self) {
+        if self.uncertain {
+            return;
+        }
+        for path in [&self.head, &self.index] {
+            if identical(&self.source, path) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+async fn ordinary(cwd: &Path, admin: &Path, stop: &watch::Receiver<bool>) -> Result<(), String> {
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "BISECT_START",
+        "MERGE_AUTOSTASH",
+        "AUTO_MERGE",
+    ] {
+        match admin.join(name).symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err("Resolve the current Git operation before completing the slice".into());
+            }
+        }
+    }
+    let staged = git::run(
+        cwd,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            "HEAD",
+            "--",
+        ],
+        stop,
+    )
+    .await
+    .map_err(|_| BLOCK)?;
+    let unresolved = git::run(cwd, &["ls-files", "-u", "-z"], stop)
+        .await
+        .map_err(|_| BLOCK)?;
+    if !staged.is_empty() || !unresolved.is_empty() {
+        return Err("Staged or conflicted index; not overwriting it".into());
+    }
+    Ok(())
+}
+async fn snapshot(
+    cwd: &Path,
+    index: &Path,
+    parent: &str,
+    stop: &watch::Receiver<bool>,
+) -> Result<String, String> {
+    git::indexed(cwd, &["read-tree", parent], stop, index)
+        .await
+        .map_err(|_| BLOCK)?;
+    git::indexed(cwd, &["add", "-A", "--", "."], stop, index)
+        .await
+        .map_err(|_| BLOCK)?;
+    let raw = git::indexed(
+        cwd,
+        &[
+            "diff",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            parent,
+            "--",
+        ],
+        stop,
+        index,
+    )
+    .await
+    .map_err(|_| BLOCK)?;
+    let mut fields = raw.split(|b| *b == 0);
+    for _ in 0..=1024 {
+        let Some(meta) = fields.next() else {
+            return Err(BLOCK.into());
+        };
+        if meta.is_empty() {
+            if fields.next().is_some() {
+                return Err(BLOCK.into());
+            }
+            let oid = git::indexed(cwd, &["write-tree"], stop, index)
+                .await
+                .map_err(|_| BLOCK)?;
+            let oid = std::str::from_utf8(&oid).map_err(|_| BLOCK)?.trim();
+            return git::oid(oid)
+                .then(|| oid.to_owned())
+                .ok_or_else(|| BLOCK.into());
+        }
+        let mut modes = meta.strip_prefix(b":").ok_or(BLOCK)?.split(|b| *b == b' ');
+        for _ in 0..2 {
+            if !matches!(modes.next(), Some(b"000000" | b"100644" | b"100755")) {
+                return Err("Changed symlinks or nested repositories require review".into());
+            }
+        }
+        let path = std::str::from_utf8(fields.next().ok_or(BLOCK)?).map_err(|_| BLOCK)?;
+        if path.is_empty()
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+            || !Path::new(path)
+                .components()
+                .all(|c| matches!(c,std::path::Component::Normal(p) if p!=".git"))
+        {
+            return Err(BLOCK.into());
+        }
+    }
+    Err("Worker change set is too large".into())
+}
+
+pub(super) async fn seal(
+    r: &WorkerRun,
+    stamp: &str,
+    stop: &watch::Receiver<bool>,
+) -> Result<(), String> {
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return Err(BLOCK.into());
+    }
+    let cwd = &r.cwd;
+    let (root, common, pin, branch, directory) = {
+        let c =
+            db::open(r.data_root.join("host.sqlite3"), db::Policy::Worker).map_err(|_| BLOCK)?;
+        if !live(&c, r).unwrap_or(false) {
+            return Err(BLOCK.into());
+        }
+        c.query_row("SELECT p.root_path,p.common_dir,a.base_commit,a.branch,a.directory_id FROM lifecycle_worker_attempts a
+            JOIN projects p USING(project_id) WHERE a.attempt_id=?1 AND a.project_id=?2 AND a.build_id=?3 AND a.path=?4",
+            params![r.attempt.attempt_id,r.attempt.project_id,r.build.build_id,cwd.to_str()],
+            |row|Ok((PathBuf::from(row.get::<_,String>(0)?),PathBuf::from(row.get::<_,String>(1)?),row.get::<_,String>(2)?,
+                row.get::<_,String>(3)?,row.get::<_,String>(4)?))).map_err(|_|BLOCK)?
+    };
+    if !git::oid(&pin)
+        || directory != stamp
+        || branch != format!("sakti/w/{}/{}", r.build.mission_id, r.attempt.attempt_id)
+    {
+        return Err(BLOCK.into());
+    }
+    let reference = format!("refs/heads/{branch}");
+    let loc = git::location(root.clone(), stop).await.map_err(|_| BLOCK)?;
+    if loc.common != common || root == *cwd {
+        return Err(BLOCK.into());
+    }
+    let parent = git::tip(&root, &reference, stop).await.map_err(|_| BLOCK)?;
+    git::run(&root, &["merge-base", "--is-ancestor", &pin, &parent], stop)
+        .await
+        .map_err(|_| BLOCK)?;
+    let tree = BuildWorktree {
+        project_id: r.attempt.project_id.clone(),
+        base_branch: String::new(),
+        base_commit: parent.clone(),
+        branch,
+        path: cwd.to_str().map(str::to_owned),
+        status: WorktreePreparationStatus::Ready,
+        error_code: None,
+    };
+    prepare::verify_identity(&loc, cwd, &tree, stamp, stop)
+        .await
+        .map_err(|_| BLOCK)?;
+    if !prepare::registration(&loc, cwd, &tree, stop)
+        .await
+        .map_err(|_| BLOCK)?
+    {
+        return Err(BLOCK.into());
+    }
+    let admin = PathBuf::from(
+        git::text(cwd, &["rev-parse", "--absolute-git-dir"], stop)
+            .await
+            .map_err(|_| BLOCK)?,
+    );
+    if admin.parent() != Some(common.join("worktrees").as_path()) || git::exact(&admin).is_err() {
+        return Err(BLOCK.into());
+    }
+    git::no_filters(cwd, stop).await.map_err(|_| BLOCK)?;
+    ordinary(cwd, &admin, stop).await?;
+    let temp = tempfile::TempDir::new_in(&admin).map_err(|_| BLOCK)?;
+    let index = temp.path().join("candidate");
+    let tree_id = snapshot(cwd, &index, &parent, stop).await?;
+    let base_tree = git::text(cwd, &["rev-parse", &format!("{parent}^{{tree}}")], stop)
+        .await
+        .map_err(|_| BLOCK)?;
+    if base_tree == tree_id {
+        return Ok(());
+    }
+    let target = git::indexed(
+        cwd,
+        &[
+            "-c",
+            "commit.gpgSign=false",
+            "commit-tree",
+            &tree_id,
+            "-p",
+            &parent,
+            "-m",
+            "Checkpoint assigned Worker slice",
+        ],
+        stop,
+        &index,
+    )
+    .await
+    .map_err(|_| BLOCK)?;
+    let target = std::str::from_utf8(&target).map_err(|_| BLOCK)?.trim();
+    if !git::oid(target) {
+        return Err(BLOCK.into());
+    }
+    let mut lock = Locks {
+        source: index.clone(),
+        head: admin.join("HEAD.lock"),
+        index: admin.join("index.lock"),
+        uncertain: false,
+    };
+    fs::hard_link(&index, &lock.index).map_err(|_| "Git index is busy")?;
+    fs::hard_link(&index, &lock.head).map_err(|_| "Git HEAD is busy")?;
+    ordinary(cwd, &admin, stop).await?;
+    prepare::verify_identity(&loc, cwd, &tree, stamp, stop)
+        .await
+        .map_err(|_| BLOCK)?;
+    if snapshot(cwd, &temp.path().join("verify"), &parent, stop).await? != tree_id {
+        return Err("Worker changed while checkpointing".into());
+    }
+    {
+        let c =
+            db::open(r.data_root.join("host.sqlite3"), db::Policy::Worker).map_err(|_| BLOCK)?;
+        if !live(&c, r).unwrap_or(false) || *stop.borrow() {
+            return Err(BLOCK.into());
+        }
+    }
+    // Hold the worktree's HEAD and index locks through publication. The main
+    // checkout is used only to address the exact ref; no checkout files are touched.
+    lock.uncertain = true;
+    let changed = git::run(
+        &root,
+        &["update-ref", "--no-deref", &reference, target, &parent],
+        stop,
+    )
+    .await;
+    if changed.is_err() {
+        // Unknown disposition keeps both locks rather than publishing/dropping
+        // a potentially stale index. An operator inspects the exact Worker ref.
+        let (_tx, probe) = watch::channel(false);
+        if git::tip(&root, &reference, &probe).await.ok().as_ref() == Some(&parent) {
+            lock.uncertain = false;
+        }
+        return Err("Worker ref changed or update was interrupted".into());
+    }
+    if !identical(&index, &lock.head) || !identical(&index, &lock.index) {
+        return Err(BLOCK.into());
+    }
+    fs::rename(&lock.index, admin.join("index")).map_err(|_| BLOCK)?;
+    lock.uncertain = false;
+    Ok(())
+}

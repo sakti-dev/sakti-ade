@@ -1,0 +1,745 @@
+//! The durable row is the receipt, not authority to resume. Only its original
+//! live owner may accept one decision. Nothing here reconstructs a waiter.
+use super::supervisor::SupervisorEvents;
+use crate::{
+    db::{
+        self,
+        activity::{self, Scope},
+        codemode,
+    },
+    lifecycle_contract::PermissionMode,
+};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State, rejection::PathRejection},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use sakti_protocol::{
+    ApprovalDecision as Decision, ApprovalDecisionRequest as DecisionRequest,
+    ApprovalDecisionResponse, ApprovalStatus as Status, PendingApprovalCard as Card,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::{
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{oneshot, watch};
+use uuid::Uuid;
+
+pub(crate) trait SlotReleaser: Send + Sync {
+    fn release_for_approval(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn reacquire_after_approval(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+}
+pub(crate) type ModeSwitcher = Arc<
+    dyn Fn(PermissionMode) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+#[derive(Clone)]
+pub(crate) struct ApprovalContext {
+    pub(crate) broker: Arc<ApprovalBroker>,
+    pub(crate) mission_id: String,
+    pub(crate) initial_mode: PermissionMode,
+    pub(crate) can_switch_mode: bool,
+    pub(crate) mode_switcher: Option<ModeSwitcher>,
+    pub(crate) slot_releaser: Option<Arc<dyn SlotReleaser>>,
+}
+pub(super) fn mutation(tool: &str) -> bool {
+    matches!(
+        tool,
+        "edit" | "write" | "move" | "rm" | "bash" | "manage_script"
+    )
+}
+pub(crate) fn needs_approval(mode: PermissionMode, tool: &str) -> bool {
+    match mode {
+        PermissionMode::AskForApproval => mutation(tool),
+        PermissionMode::AcceptEdits => matches!(tool, "bash" | "manage_script"),
+        PermissionMode::FullAccess => false,
+    }
+}
+pub(crate) fn mode_key(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::AskForApproval => "ask_for_approval",
+        PermissionMode::AcceptEdits => "accept_edits",
+        PermissionMode::FullAccess => "full_access",
+    }
+}
+pub(crate) fn parse_mode(mode: &str) -> Option<PermissionMode> {
+    match mode {
+        "ask_for_approval" => Some(PermissionMode::AskForApproval),
+        "accept_edits" => Some(PermissionMode::AcceptEdits),
+        "full_access" => Some(PermissionMode::FullAccess),
+        _ => None,
+    }
+}
+fn narrower(old: PermissionMode, new: PermissionMode) -> bool {
+    use PermissionMode::*;
+    matches!(
+        (old, new),
+        (FullAccess, AskForApproval | AcceptEdits) | (AcceptEdits, AskForApproval)
+    )
+}
+static HOSTS: LazyLock<Mutex<BTreeMap<PathBuf, Weak<ApprovalBroker>>>> =
+    LazyLock::new(Mutex::default);
+pub(crate) struct ApprovalBroker {
+    root: PathBuf,
+    state: Mutex<LiveState>,
+}
+#[derive(Default)]
+struct LiveState {
+    runs: BTreeMap<String, Weak<Lease>>,
+    pending: BTreeMap<String, Arc<Pending>>,
+    queues: BTreeMap<(&'static str, String), Weak<Queue>>,
+}
+#[derive(Default)]
+struct Queue {
+    tail: Mutex<Option<oneshot::Receiver<()>>>,
+    active: Arc<tokio::sync::RwLock<()>>,
+    script: Arc<tokio::sync::Mutex<()>>,
+}
+pub(super) struct Ticket {
+    prev: Option<oneshot::Receiver<()>>,
+    _next: oneshot::Sender<()>,
+}
+impl Ticket {
+    pub(super) async fn ready(&mut self) {
+        if let Some(rx) = self.prev.take() {
+            let _ = rx.await;
+        }
+    }
+}
+pub(super) struct Lease {
+    pub(super) ctx: Arc<ApprovalContext>,
+    scope: Scope,
+    cid: String,
+    turn: String,
+    script: String,
+    mode: Mutex<PermissionMode>,
+    pub(super) stop: watch::Sender<bool>,
+    queue: Arc<Queue>,
+    events: Arc<dyn SupervisorEvents>,
+}
+pub(super) enum DecisionResult {
+    Allow,
+    Deny(Option<String>),
+    Recheck,
+    Stopped,
+}
+struct Pending {
+    lease: Arc<Lease>,
+    ordinal: u32,
+    id: String,
+    issued_mode: PermissionMode,
+    answer: Mutex<Option<oneshot::Sender<DecisionResult>>>,
+    claimed: AtomicBool,
+    stop: watch::Receiver<bool>,
+}
+tokio::task_local! { static SWITCH: Arc<Pending>; }
+pub(super) struct Wait {
+    p: Arc<Pending>,
+    pub(super) rx: oneshot::Receiver<DecisionResult>,
+}
+impl Drop for Wait {
+    fn drop(&mut self) {
+        self.p.lease.ctx.broker.interrupt_id(&self.p.id);
+    }
+}
+fn db_err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn persisted(
+    c: &Connection,
+    mid: &str,
+    default: PermissionMode,
+) -> rusqlite::Result<PermissionMode> {
+    let raw:Option<Option<String>>=c.query_row(
+        "SELECT w.mode FROM mission_delivery_gate g LEFT JOIN worker_modes w USING(build_id) WHERE g.mission_id=? AND g.build_id IS NOT NULL",
+        [mid],|r|r.get(0)).optional()?;
+    match raw {
+        Some(Some(s)) => parse_mode(&s).ok_or(rusqlite::Error::InvalidQuery),
+        Some(None) => Ok(default),
+        None => Err(rusqlite::Error::QueryReturnedNoRows),
+    }
+}
+impl ApprovalBroker {
+    pub(crate) fn open(root: PathBuf) -> Arc<Self> {
+        let root = root.canonicalize().unwrap_or(root);
+        let mut map = HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = map.get(&root).and_then(Weak::upgrade) {
+            return b;
+        }
+        map.retain(|_, w| w.strong_count() > 0);
+        let b = Arc::new(Self {
+            root: root.clone(),
+            state: Mutex::default(),
+        });
+        map.insert(root, Arc::downgrade(&b));
+        b
+    }
+    fn conn(&self) -> rusqlite::Result<Connection> {
+        db::open(self.root.join("host.sqlite3"), db::Policy::Worker)
+    }
+    pub(super) fn register(
+        ctx: Arc<ApprovalContext>,
+        scope: Scope,
+        cid: &str,
+        turn: &str,
+        script: &str,
+        events: Arc<dyn SupervisorEvents>,
+    ) -> Result<Arc<Lease>, String> {
+        let broker = ctx.broker.clone();
+        let mut state = broker.state.lock().map_err(db_err)?;
+        state.runs.retain(|_, v| v.strong_count() > 0);
+        state.queues.retain(|_, v| v.strong_count() > 0);
+        let key = (scope.key(), turn.to_owned());
+        let queue = state
+            .queues
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .unwrap_or_default();
+        state.queues.insert(key, Arc::downgrade(&queue));
+        // Reconcile a mode PUT that committed after dispatch but before this
+        // script registered. A missing row retains the adapter's initial default.
+        let mode = persisted(
+            &broker.conn().map_err(db_err)?,
+            &ctx.mission_id,
+            ctx.initial_mode,
+        )
+        .map_err(db_err)?;
+        if narrower(ctx.initial_mode, mode) {
+            return Err("permission mode narrowed before dispatch".into());
+        }
+        let run = Arc::new(Lease {
+            scope,
+            cid: cid.into(),
+            turn: turn.into(),
+            script: script.into(),
+            ctx,
+            mode: Mutex::new(mode),
+            stop: watch::channel(false).0,
+            queue,
+            events,
+        });
+        state.runs.insert(script.to_owned(), Arc::downgrade(&run));
+        Ok(run)
+    }
+    pub(crate) fn on_permission_mode_changed(
+        &self,
+        mid: &str,
+        old: PermissionMode,
+        new: PermissionMode,
+    ) {
+        let (narrow, ids) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Several PUTs may commit before their notifications run. Never let an
+            // older broadening notification overwrite a later, stricter database value.
+            let observed = self.conn().and_then(|c| persisted(&c, mid, new)).ok();
+            let mode = observed.unwrap_or(PermissionMode::AskForApproval);
+            let narrow = narrower(old, new) || observed.is_none() || narrower(new, mode);
+            for r in state
+                .runs
+                .values()
+                .filter_map(Weak::upgrade)
+                .filter(|r| r.ctx.mission_id == mid)
+            {
+                *r.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+                if narrow {
+                    r.stop.send_replace(true);
+                }
+            }
+            let ids = state
+                .pending
+                .values()
+                .filter(|p| p.lease.ctx.mission_id == mid && (narrow || p.issued_mode != mode))
+                .map(|w| w.id.clone())
+                .collect::<Vec<_>>();
+            (narrow, ids)
+        };
+        for id in ids {
+            self.retire(&id, !narrow);
+        }
+    }
+    pub(crate) fn interrupt_conversation(&self, scope: Scope, cid: &str) {
+        let ids = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for r in state.runs.values().filter_map(Weak::upgrade) {
+                if r.scope.key() == scope.key() && r.cid == cid {
+                    r.stop.send_replace(true);
+                }
+            }
+            state
+                .pending
+                .values()
+                .filter(|p| p.lease.scope.key() == scope.key() && p.lease.cid == cid)
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>()
+        };
+        for id in ids {
+            self.interrupt_id(&id);
+        }
+    }
+    fn interrupt_id(&self, id: &str) {
+        self.retire(id, false)
+    }
+    fn retire(&self, id: &str, recheck: bool) {
+        let p = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = state.pending.remove(id) else {
+                return;
+            };
+            let update = || -> rusqlite::Result<()> {
+                let c = self.conn()?;
+                let tx = db::begin_immediate(&c)?;
+                tx.execute("UPDATE codemode_pending_approvals SET status='interrupted',resolved_ms=max(created_ms,?) WHERE approval_id=? AND status='pending'",params![activity::now(),id])?;
+                p.clear(&tx)?;
+                tx.commit()
+            };
+            if update().is_err() {
+                tracing::warn!(event = "codemode_approval_interrupt_persistence_failed");
+            }
+            p
+        };
+        p.complete(
+            Status::Interrupted,
+            if recheck {
+                DecisionResult::Recheck
+            } else {
+                DecisionResult::Stopped
+            },
+        );
+    }
+    // Called only by the approval endpoint's exact task-local decision. Both
+    // the durable mode and consumed approval are committed or neither is.
+    pub(crate) fn commit_switch(
+        &self,
+        mid: &str,
+        build: &str,
+        new: PermissionMode,
+        valid: impl FnOnce(&Connection) -> rusqlite::Result<bool>,
+    ) -> Result<(), String> {
+        let p = SWITCH
+            .try_with(Arc::clone)
+            .map_err(|_| "no live switch request")?;
+        let (old, status) = {
+            let mut state = self.state.lock().map_err(db_err)?;
+            if p.lease.ctx.mission_id != mid
+                || !state.pending.get(&p.id).is_some_and(|q| Arc::ptr_eq(q, &p))
+                || p.stopped()
+            {
+                return Err("stale approval".into());
+            }
+            let c = self.conn().map_err(db_err)?;
+            let tx = db::begin_immediate(&c).map_err(db_err)?;
+            let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM mission_delivery_gate WHERE mission_id=? AND build_id=?)",
+                params![mid,build],|r|r.get(0)).map_err(db_err)?;
+            if !exact || !valid(&tx).map_err(db_err)? {
+                return Err("stale mission mode".into());
+            }
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT mode FROM worker_modes WHERE build_id=?",
+                    [build],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let old = match raw {
+                Some(v) => parse_mode(&v).ok_or("invalid mode")?,
+                None => p.issued_mode,
+            };
+            if old != p.issued_mode {
+                return Err("mission permission mode changed".into());
+            }
+            let req = DecisionRequest {
+                decision: Decision::SwitchMode,
+                note: None,
+                mode: Some(mode_key(new).into()),
+            };
+            let status = if narrower(old, new) {
+                if tx.execute("UPDATE codemode_pending_approvals SET status='interrupted',switched_mode=?,resolved_ms=max(created_ms,?) WHERE approval_id=? AND status='pending'",params![mode_key(new),activity::now(),p.id]).map_err(db_err)?!=1{return Err("stale approval".into())}
+                Status::Interrupted
+            } else {
+                codemode::resolve_approval(&tx, &p.id, &req, activity::now())
+                    .map_err(db_err)?
+                    .ok_or("stale approval")?
+            };
+            tx.execute("INSERT INTO worker_modes(build_id,mode) VALUES(?,?) ON CONFLICT(build_id) DO UPDATE SET mode=excluded.mode",params![build,mode_key(new)]).map_err(db_err)?;
+            p.clear(&tx).map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            state.pending.remove(&p.id);
+            (old, status)
+        };
+        self.on_permission_mode_changed(mid, old, new);
+        p.complete(
+            status,
+            if status == Status::Interrupted {
+                DecisionResult::Stopped
+            } else {
+                DecisionResult::Recheck
+            },
+        );
+        Ok(())
+    }
+}
+impl Lease {
+    fn notify_script(&self, c: &Connection) {
+        if let Ok(rows) = codemode::list_runs_for_turn(c, self.scope, &self.turn)
+            && let Some(script) = rows.into_iter().find(|s| s.script_id == self.script)
+        {
+            self.events.on_script_updated(script);
+        }
+    }
+    pub(super) fn will_pause(&self, name: &str) -> bool {
+        needs_approval(*self.mode.lock().unwrap_or_else(|e| e.into_inner()), name)
+    }
+    pub(super) fn still_allowed(&self) -> bool {
+        if *self.stop.borrow() {
+            return false;
+        }
+        let old = *self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        self.ctx
+            .broker
+            .conn()
+            .and_then(|c| persisted(&c, &self.ctx.mission_id, self.ctx.initial_mode))
+            .is_ok_and(|now| !narrower(old, now))
+    }
+    pub(super) async fn script_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.queue.script.clone().lock_owned().await
+    }
+    pub(super) async fn quiesce(&self, write: bool) -> Box<dyn Send> {
+        if write {
+            Box::new(self.queue.active.clone().write_owned().await)
+        } else {
+            Box::new(self.queue.active.clone().read_owned().await)
+        }
+    }
+    pub(super) fn ticket(&self) -> Ticket {
+        let (send, rx) = oneshot::channel();
+        Ticket {
+            prev: self
+                .queue
+                .tail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(rx),
+            _next: send,
+        }
+    }
+    pub(super) fn offer(
+        self: &Arc<Self>,
+        name: &str,
+        args: &Value,
+        line: Option<u32>,
+        ordinal: u32,
+        stop: watch::Receiver<bool>,
+    ) -> Result<Option<Wait>, String> {
+        let broker = &self.ctx.broker;
+        let mut state = broker.state.lock().map_err(db_err)?;
+        let c = broker.conn().map_err(db_err)?;
+        let tx = db::begin_immediate(&c).map_err(db_err)?;
+        let prior = *self.mode.lock().map_err(db_err)?;
+        let mode = persisted(&tx, &self.ctx.mission_id, self.ctx.initial_mode).map_err(db_err)?;
+        if narrower(prior, mode) {
+            self.stop.send_replace(true);
+            return Err("mission permission mode narrowed".into());
+        }
+        *self.mode.lock().map_err(db_err)? = mode;
+        if *stop.borrow() || *self.stop.borrow() {
+            return Err("run interrupted".into());
+        }
+        if !needs_approval(mode, name) {
+            return Ok(None);
+        }
+        let id = Uuid::new_v4().to_string();
+        // Exact targets were bounded/validated by the supervisor. A preview of
+        // content is explicitly labelled; it is never the identity of the action.
+        let field = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_owned);
+        let excerpt = |s: String| {
+            let mut chars = s.chars();
+            let mut p: String = chars.by_ref().take(2048).collect();
+            if chars.next().is_some() {
+                p.push_str("… [preview truncated]");
+            }
+            p
+        };
+        let summary = match name {
+            "move" => format!(
+                "Move {} to {} (overwrite: {})",
+                field("from").unwrap_or_default(),
+                field("to").unwrap_or_default(),
+                args["overwrite"].as_bool().unwrap_or(false)
+            ),
+            "rm" => format!(
+                "Remove {} (recursive: {})",
+                field("path").unwrap_or_default(),
+                args["recursive"].as_bool().unwrap_or(false)
+            ),
+            "manage_script" => format!(
+                "{} {}",
+                field("action").unwrap_or_default(),
+                field("script_id").unwrap_or_default()
+            ),
+            _ => format!("One {name} call under {}", mode_key(mode)),
+        };
+        let diff_preview = match name {
+            "write" => field("content").map(|s| excerpt(Value::String(s).to_string())),
+            "edit" => Some(excerpt(args.get("edits").unwrap_or(args).to_string())),
+            _ => None,
+        };
+        let card = Card {
+            approval_id: id.clone(),
+            scope: self.scope.to_protocol(),
+            conversation_id: self.cid.clone(),
+            turn_id: self.turn.clone(),
+            script_id: self.script.clone(),
+            tool_name: name.into(),
+            title: format!("Allow {name}?"),
+            summary,
+            project: field("project"),
+            command: if name == "bash" {
+                field("command")
+            } else {
+                None
+            },
+            cwd: field("cwd"),
+            path: field("path"),
+            diff_preview,
+            paused_line: line,
+            current_mode: Some(mode_key(mode).into()),
+            can_switch_mode: self.ctx.can_switch_mode && self.ctx.mode_switcher.is_some(),
+            status: Status::Pending,
+            created_ms: activity::now(),
+        };
+        codemode::insert_pending_approval(&tx, &card).map_err(db_err)?;
+        if !codemode::set_run_paused_line(&tx, &self.script, line).map_err(db_err)? {
+            return Err("script no longer active".into());
+        }
+        activity::set_pending_approval(&tx, self.scope, &self.turn, ordinal, true)
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        let (answer, rx) = oneshot::channel();
+        let p = Arc::new(Pending {
+            lease: self.clone(),
+            ordinal,
+            id: id.clone(),
+            issued_mode: mode,
+            answer: Mutex::new(Some(answer)),
+            claimed: AtomicBool::new(false),
+            stop,
+        });
+        state.pending.insert(id, p.clone());
+        // Publish before allowing the competing HTTP decision to settle.
+        self.notify_script(&c);
+        self.events.on_approval_pending(card);
+        Ok(Some(Wait { p, rx }))
+    }
+}
+impl Pending {
+    fn stopped(&self) -> bool {
+        *self.stop.borrow() || *self.lease.stop.borrow()
+    }
+    fn clear(&self, tx: &Connection) -> rusqlite::Result<()> {
+        tx.execute(
+            "UPDATE codemode_runs SET paused_line=NULL WHERE script_id=?",
+            [&self.lease.script],
+        )?;
+        activity::set_pending_approval(tx, self.lease.scope, &self.lease.turn, self.ordinal, false)
+    }
+    fn complete(&self, s: Status, out: DecisionResult) {
+        self.lease.events.on_approval_resolved(&self.id, s);
+        if let Ok(c) = self.lease.ctx.broker.conn() {
+            self.lease.notify_script(&c);
+        }
+        if let Some(tx) = self.answer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(out);
+        }
+    }
+}
+pub(crate) fn router(root: PathBuf) -> Router {
+    Router::new()
+        .route(
+            &format!(
+                "{}/{{approval_id}}",
+                sakti_protocol::CODEMODE_APPROVALS_PATH
+            ),
+            post(decide),
+        )
+        .layer(DefaultBodyLimit::max(32 * 1024))
+        .with_state(ApprovalBroker::open(root))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictDecision {
+    decision: Decision,
+    note: Option<String>,
+    mode: Option<String>,
+}
+
+async fn decide(
+    State(broker): State<Arc<ApprovalBroker>>,
+    path: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    let no_store = [(header::CACHE_CONTROL, "no-store")];
+    let err = |s| (s, no_store.clone()).into_response();
+    let Ok(Path(id)) = path else {
+        return err(StatusCode::BAD_REQUEST);
+    };
+    if headers.get_all(header::CONTENT_TYPE).iter().count() != 1
+        || headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|s| s.to_str().ok())
+            .is_none_or(|s| !s.eq_ignore_ascii_case("application/json"))
+    {
+        return err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let Ok(raw) = body else {
+        return err(StatusCode::PAYLOAD_TOO_LARGE);
+    };
+    let Ok(req) = serde_json::from_slice::<StrictDecision>(&raw) else {
+        return err(StatusCode::BAD_REQUEST);
+    };
+    if Uuid::parse_str(&id).is_err() {
+        return err(StatusCode::BAD_REQUEST);
+    }
+    let req = DecisionRequest {
+        decision: req.decision,
+        note: req.note,
+        mode: req.mode,
+    };
+    if req
+        .note
+        .as_ref()
+        .is_some_and(|n| req.decision != Decision::Deny || n.len() > 4096)
+        || (req.decision == Decision::SwitchMode) != req.mode.is_some()
+        || req.mode.as_deref().is_some_and(|m| parse_mode(m).is_none())
+    {
+        return err(StatusCode::BAD_REQUEST);
+    }
+    let result = decide_inner(&broker, &id, &req).await;
+    match result {
+        Ok(status) => (
+            no_store,
+            Json(ApprovalDecisionResponse {
+                approval_id: id,
+                status,
+            }),
+        )
+            .into_response(),
+        Err(code) => err(code),
+    }
+}
+async fn decide_inner(
+    b: &ApprovalBroker,
+    id: &str,
+    req: &DecisionRequest,
+) -> Result<Status, StatusCode> {
+    let bad = StatusCode::INTERNAL_SERVER_ERROR;
+    let conflict = StatusCode::CONFLICT;
+    let p = {
+        let mut state = b.state.lock().map_err(|_| bad)?;
+        let c = b.conn().map_err(|_| bad)?;
+        let tx = db::begin_immediate(&c).map_err(|_| bad)?;
+        let card = codemode::get_approval(&tx, id)
+            .map_err(|_| bad)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if card.status != Status::Pending {
+            return Err(conflict);
+        }
+        let Some(p) = state.pending.get(id).cloned() else {
+            tx.execute("UPDATE codemode_pending_approvals SET status='interrupted',resolved_ms=max(created_ms,?) WHERE approval_id=? AND status='pending'",params![activity::now(),id]).map_err(|_|bad)?;
+            tx.execute(
+                "UPDATE codemode_runs SET paused_line=NULL WHERE script_id=?",
+                [&card.script_id],
+            )
+            .map_err(|_| bad)?;
+            tx.execute("UPDATE conversation_tool_calls SET pending_approval=0 WHERE scope=? AND turn_id=? AND parent_script_id=? AND pending_approval=1",
+                params![card.scope.as_str(),card.turn_id,card.script_id]).map_err(|_|bad)?;
+            tx.commit().map_err(|_| bad)?;
+            return Err(conflict);
+        };
+        let current = persisted(&tx, &p.lease.ctx.mission_id, p.lease.ctx.initial_mode)
+            .map_err(|_| conflict)?;
+        if p.stopped() || current != p.issued_mode {
+            if narrower(p.issued_mode, current) {
+                p.lease.stop.send_replace(true);
+            }
+            return Err(conflict);
+        }
+        if req.decision == Decision::SwitchMode && !card.can_switch_mode {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if req.decision == Decision::SwitchMode {
+            if p.claimed.swap(true, Ordering::AcqRel) {
+                return Err(conflict);
+            }
+        } else if p.claimed.load(Ordering::Acquire) {
+            return Err(conflict);
+        }
+        if req.decision != Decision::SwitchMode {
+            let status = codemode::resolve_approval(&tx, id, req, activity::now())
+                .map_err(|_| bad)?
+                .ok_or(conflict)?;
+            p.clear(&tx).map_err(|_| bad)?;
+            tx.commit().map_err(|_| bad)?;
+            state.pending.remove(id);
+            drop(state);
+            p.complete(
+                status,
+                if status == Status::Approved {
+                    DecisionResult::Allow
+                } else {
+                    DecisionResult::Deny(req.note.clone())
+                },
+            );
+            return Ok(status);
+        }
+        p
+    };
+    let callback = p
+        .lease
+        .ctx
+        .mode_switcher
+        .clone()
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let mode = req
+        .mode
+        .as_deref()
+        .and_then(parse_mode)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    // A disconnected browser must not cancel a partially accepted decision.
+    let waiter = p.clone();
+    let result = tokio::spawn(async move {
+        let r = SWITCH.scope(waiter.clone(), callback(mode)).await;
+        if r.is_err() {
+            waiter.claimed.store(false, Ordering::Release);
+        }
+        r
+    })
+    .await
+    .map_err(|_| bad)?;
+    result.map_err(|_| conflict)?;
+    let c = b.conn().map_err(|_| bad)?;
+    let status = codemode::get_approval(&c, id)
+        .map_err(|_| bad)?
+        .ok_or(conflict)?
+        .status;
+    match status {
+        Status::ModeSwitched | Status::Interrupted => Ok(status),
+        _ => Err(conflict),
+    }
+}

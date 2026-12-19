@@ -490,18 +490,34 @@ impl Service {
                     return Err("reply_too_large");
                 }
             }
+            WorkerEvent::CompletionReport(report, ack) => {
+                if !exit.sent
+                    || report.trim().is_empty()
+                    || report.len() > 32768
+                    || !self
+                        .write(move |c| {
+                            Ok(store::valid(c, &saved, "running")?
+                                && c.execute(
+                                    "UPDATE worker_runs SET output=?2
+                        WHERE operation_id=?1 AND reaped=0 AND dispatch='dispatched'
+                        AND EXISTS(SELECT 1 FROM toolkit_worker_reports f WHERE f.operation_id=?1
+                            AND json_extract(f.report,'$.report')=?2)",
+                                    params![id, report],
+                                )? == 1)
+                        })
+                        .await
+                        .map_err(|_| "store_unavailable")?
+                {
+                    return Err("stale_state");
+                }
+                ack.send(()).map_err(|_| "stale_state")?;
+            }
             WorkerEvent::RequestAction {
                 proof,
                 summary,
                 ack,
             } => {
                 self.record_action(job, proof, summary, false, ack).await?;
-            }
-            WorkerEvent::RequestBuiltin { verified, ack } => {
-                let (proof, summary) = verified
-                    .parts(job.run.permission_mode)
-                    .ok_or("invalid_permission")?;
-                self.record_action(job, proof, summary, true, ack).await?;
             }
             WorkerEvent::AuthorizeAction { proof, ack } => {
                 if !exit.sent || exit.pending.is_some() || exit.parked.is_some() {
@@ -613,11 +629,19 @@ impl Service {
         if super::stopping(host) || super::stopping(local) {
             return;
         }
+        let clock = self.slots().operation(&run.operation_id).map(|s| s.clock());
         let mut future = port(run, events, signal);
         let mut open = true;
         let mut deadline = Instant::now() + Duration::from_secs(210);
+        let mut last = Instant::now();
         let mut poll = tokio::time::interval(Duration::from_millis(80));
         loop {
+            let now = Instant::now();
+            let suspended = clock.as_ref().is_some_and(|c| *c.borrow()) && !*stop.borrow();
+            if suspended {
+                deadline += now - last;
+            }
+            last = now;
             let mut halt = false;
             tokio::select! {
                 result = &mut future => {
@@ -633,7 +657,7 @@ impl Service {
                     }
                     break;
                 }
-                () = sleep_until(deadline) => {
+                () = sleep_until(deadline), if !suspended => {
                     if *stop.borrow() {
                         // A misbehaving port must never give back its reservation.
                         exit.sent = true;

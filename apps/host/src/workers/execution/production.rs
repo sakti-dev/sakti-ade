@@ -15,14 +15,14 @@ pub(crate) use pi::configured_models;
 use crate::{
     harnesses::Harnesses,
     lifecycle_contract::PermissionMode,
-    worker_execution::{native_resume::Registration, restricted},
+    worker_execution::{SlotController, native_resume::Registration},
 };
 use std::sync::Arc;
 
 // The conformance matrix can select a managed candidate independently of
 // production enrollment.
-fn candidates() -> [Registration; 6] {
-    use PermissionMode::{AcceptEdits, AskForApproval, FullAccess};
+fn candidates() -> [Registration; 4] {
+    use PermissionMode::FullAccess;
     let pi = |mode| Registration {
         agent: "pi",
         mode,
@@ -49,8 +49,6 @@ fn candidates() -> [Registration; 6] {
             port: vibe::native_port,
         },
         pi(FullAccess),
-        pi(AskForApproval),
-        pi(AcceptEdits),
     ]
 }
 
@@ -70,6 +68,9 @@ pub(super) fn native_registrations() -> Vec<Registration> {
             .into_iter()
             .filter(|entry| entry.agent == case.agent.as_str() && entry.mode == case.mode)
             .collect();
+    }
+    if crate::harnesses::toolkits::codemode::port::roles_enabled() {
+        return Vec::new();
     }
     candidates()
         .into_iter()
@@ -103,24 +104,33 @@ fn vibe_keyring() -> Registration {
     }
 }
 
-pub(super) fn backends(runtime: &Harnesses) -> Vec<dispatch::Backend> {
+pub(super) fn backends(
+    runtime: &Harnesses,
+    slots: Arc<SlotController>,
+    ws: crate::ws::WsHub,
+) -> Vec<dispatch::Backend> {
     use dispatch::Backend;
 
-    let pi_runtime = runtime.clone();
-    let restricted_port: restricted::RestrictedPiPort =
-        Arc::new(move |run, events, stop, policy| {
-            Box::pin(pi::run_managed(
-                pi_runtime.clone(),
-                run,
-                events,
-                stop,
-                Some(policy),
-            ))
-        });
+    if crate::harnesses::toolkits::codemode::port::roles_enabled() {
+        let port = crate::workers::codemode::worker_port(runtime.clone(), slots, Some(ws));
+        let strict = |id: &'static str| Backend {
+            capability: Arc::new(move |h| crate::workers::codemode::capabilities(h, id)),
+            port: port.clone(),
+        };
+        return vec![
+            strict("pi"),
+            strict("codex"),
+            strict("mistral-vibe"),
+            Backend {
+                capability: Arc::new(antigravity::capabilities),
+                port: antigravity::managed(runtime.clone()),
+            },
+        ];
+    }
     vec![
         Backend {
-            capability: Arc::new(|h| restricted::capabilities(pi::capabilities(h))),
-            port: restricted::wrap(pi::managed(runtime.clone()), restricted_port),
+            capability: Arc::new(pi::capabilities),
+            port: pi::managed(runtime.clone()),
         },
         Backend {
             capability: Arc::new(codex::capabilities),

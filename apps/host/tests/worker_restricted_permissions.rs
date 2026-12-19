@@ -30,7 +30,7 @@ use builds::db;
 use harnesses::catalog;
 use mission_diff_fixtures::MISSION;
 use serde_json::json;
-use std::{fs, os::unix::fs::symlink, sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 use tokio::time::timeout;
 use worker_execution::restricted;
 use worker_execution_fixtures::*;
@@ -139,56 +139,6 @@ async fn command_decision_is_exact_single_use_and_not_a_completion() {
 }
 
 #[tokio::test]
-async fn only_verified_bounded_builtins_may_skip_the_human_gate() {
-    for (case, mode, auto) in [
-        ("read", "ask_for_approval", true),
-        ("write", "ask_for_approval", false),
-        ("edit", "ask_for_approval", false),
-        ("write", "accept_edits", true),
-        ("edit", "accept_edits", true),
-        ("custom", "accept_edits", false),
-        ("git", "accept_edits", false),
-        ("link", "accept_edits", false),
-        ("outside", "accept_edits", false),
-        ("command", "accept_edits", false),
-    ] {
-        let f = setup(&["api"]);
-        let attempt = f.reserve("api");
-        if case == "link" {
-            let tree = f.path(&attempt);
-            symlink("../tracked", tree.join("link.ignored")).unwrap();
-        }
-        let (s, mut seen) = service(&f, case);
-        let http = f.http(&s).await;
-        http.mode(mode).await;
-        let pump = start(&s);
-        if !auto {
-            let permission = pending(&http).await;
-            assert!(seen.try_recv().is_err());
-            assert_eq!(
-                http.post(
-                    &format!("{attempt}/permissions/{permission}"),
-                    json!({"request_id":id(),"decision":"deny"})
-                )
-                .await,
-                202
-            );
-        }
-        f.wait(&attempt, "completed").await;
-        stop(pump).await;
-        assert_eq!(
-            seen.try_recv().unwrap(),
-            if auto { "allow" } else { "deny" }
-        );
-        assert_eq!(f.count("worker_action_receipts"), 1);
-        assert_eq!(
-            fs::read(f.path(&attempt).join("tracked")).unwrap(),
-            b"base\n"
-        );
-    }
-}
-
-#[tokio::test]
 async fn cancel_and_mode_change_invalidate_the_live_action_and_reap() {
     for cancel in [true, false] {
         let f = setup(&["api"]);
@@ -258,7 +208,7 @@ async fn full_capacity_retains_exact_decision_and_reopening_never_replays_it() {
 
 #[tokio::test]
 async fn malformed_private_request_does_not_issue_authority() {
-    for case in ["bad-frame", "bad-secret", "bad-hash", "bad-context"] {
+    for case in ["bad-id", "bad-hash", "bad-context"] {
         let f = setup(&["api"]);
         f.reserve("api");
         let (s, mut seen) = service(&f, case);
@@ -270,37 +220,6 @@ async fn malformed_private_request_does_not_issue_authority() {
         assert_eq!(f.count("worker_action_requests"), 0);
         assert_eq!(f.count("lifecycle_completed_attempts"), 0);
     }
-}
-
-#[test]
-fn only_the_joined_pi_descriptor_gains_restricted_modes() {
-    use worker_runtime_contract::*;
-    let full = ModeCapability {
-        mode: Mode::FullAccess,
-        enforcement: Enforcement::Native,
-        restart_on_change: true,
-        pending_action_resume: Resume::NoPendingAction,
-    };
-    let mut base = ProviderCapability {
-        agent_id: "pi".into(),
-        ready: true,
-        modes: vec![full.clone()],
-        blocker: None,
-    };
-    let joined = restricted::capabilities(base.clone());
-    assert_eq!(joined.modes.len(), 3);
-    assert_eq!(joined.modes[0].mode, Mode::AskForApproval);
-    assert_eq!(joined.modes[1].mode, Mode::AcceptEdits);
-    assert_eq!(
-        joined.modes[0].pending_action_resume,
-        Resume::RequiresFreshApproval
-    );
-    assert_eq!(joined.modes[2], full);
-    base.agent_id = "other".into();
-    assert_eq!(restricted::capabilities(base.clone()), base);
-    base.agent_id = "pi".into();
-    base.modes.clear();
-    assert_eq!(restricted::capabilities(base.clone()), base);
 }
 
 #[tokio::test]
@@ -382,29 +301,26 @@ async fn replacing_the_projection_invalidates_a_pending_http_decision() {
 async fn no_full_access_interposition_or_legacy_permission_upgrade() {
     let f = setup(&["api"]);
     let attempt = f.reserve("api");
-    let s = f.service(restricted::wrap(
-        Arc::new(|run, events, _| {
-            Box::pin(async move {
-                assert_eq!(
-                    run.permission_mode,
-                    lifecycle_contract::PermissionMode::FullAccess
-                );
-                events
-                    .send(worker_execution::WorkerEvent::Permission {
-                        permission_id: PERMISSION.into(),
-                        summary: "old question".into(),
-                    })
-                    .await
-                    .unwrap();
-                events
-                    .send(worker_execution::WorkerEvent::Parked("old".into()))
-                    .await
-                    .unwrap();
-                Ok(())
-            })
-        }),
-        Arc::new(|_, _, _, _| panic!("Full Access entered the restricted bridge")),
-    ));
+    let s = f.service(Arc::new(|run, events, _| {
+        Box::pin(async move {
+            assert_eq!(
+                run.permission_mode,
+                lifecycle_contract::PermissionMode::FullAccess
+            );
+            events
+                .send(worker_execution::WorkerEvent::Permission {
+                    permission_id: PERMISSION.into(),
+                    summary: "old question".into(),
+                })
+                .await
+                .unwrap();
+            events
+                .send(worker_execution::WorkerEvent::Parked("old".into()))
+                .await
+                .unwrap();
+            Ok(())
+        })
+    }));
     let pump = start(&s);
     f.wait(&attempt, "waiting_permission").await;
     stop(pump).await;

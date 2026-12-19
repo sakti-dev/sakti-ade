@@ -62,6 +62,7 @@ impl Services {
         plan: Plan,
         runtime: Harnesses,
         stop: watch::Receiver<bool>,
+        ws_hub: crate::ws::WsHub,
     ) -> Result<Self, String> {
         let data = root.clone();
         let agents = tokio::task::spawn_blocking(move || {
@@ -194,7 +195,8 @@ impl Services {
         let recovery_runtime = runtime.clone();
         let recovery_root = root.clone();
         let repair = merge_repair(plan.clone(), runtime.clone());
-        let backends = worker_production::backends(&runtime);
+        let slots = Arc::new(worker_execution::SlotController::default());
+        let backends = worker_production::backends(&runtime, slots.clone(), ws_hub);
         let worker_capabilities = worker_production::dispatch::router(
             runtime.clone(),
             backends
@@ -226,13 +228,13 @@ impl Services {
                 backends,
                 worker_production::native_registrations(),
             )?;
-            let workers = worker_execution::open(data.clone(), legacy)?.with_native_gate(native);
+            let workers = worker_execution::open_with_slots(data.clone(), legacy, slots)?.with_native_gate(native);
             let integration = worker_integration::open(
                 data.clone(),
                 {
                     let legacy=worker_integration::production(data.clone(), run.clone());
                     Arc::new(move|notice,stop|{
-                        if !toolkits::codemode::port::roles_enabled() || notice.selection.configuration.agent_id!="pi"{return legacy(notice,stop)}
+                        if !toolkits::codemode::port::roles_enabled() || crate::harnesses::roles::codemode_ready(&notice.selection.configuration.agent_id).is_err(){return legacy(notice,stop)}
                         let specify=notice_specify.clone();let missions=notice_missions.clone();
                         Box::pin(async move{
                             let failure=|_|RunFailure{code:RunErrorCode::Unavailable,dispatch:DispatchState::NotDispatched};
@@ -254,7 +256,7 @@ impl Services {
                     data.clone(),
                     independent_review,
                     Some(Arc::new(move |request, validate| {
-                        if toolkits::codemode::port::roles_enabled() && request.leader.configuration.agent_id=="pi"{
+                        if toolkits::codemode::port::roles_enabled() && crate::harnesses::roles::codemode_ready(&request.leader.configuration.agent_id).is_ok(){
                             return leader_rework::bind(rework_map.clone(),repair_spec.clone(),repair_missions.clone(),request,validate);
                         }
                         toolkits::rework(
@@ -572,7 +574,10 @@ fn ports(
             let entry = entry.clone();
             Box::pin(async move {
                 if !toolkits::codemode::port::roles_enabled()
-                    || mission.leader_selection.configuration.agent_id != "pi"
+                    || crate::harnesses::roles::codemode_ready(
+                        &mission.leader_selection.configuration.agent_id,
+                    )
+                    .is_err()
                 {
                     return run_leader(p, a, mission, stop).await;
                 }

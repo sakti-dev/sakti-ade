@@ -22,8 +22,7 @@ mod projects;
 #[path = "../src/missions/work_slices/mod.rs"]
 mod work_slices;
 mod worker_credential_fixtures;
-#[path = "../src/harnesses/credentials/mod.rs"]
-mod worker_credentials;
+use base_harnesses::credentials as worker_credentials;
 #[path = "../src/workers/execution/mod.rs"]
 mod worker_execution;
 mod worker_execution_fixtures;

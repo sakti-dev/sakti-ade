@@ -56,7 +56,7 @@ impl CodemodePortConfig {
             Scope::Onboarding => format!("onboarding-{op}"),
             Scope::Verify => format!("verify-{op}"),
             Scope::Subagent => format!("subagent-{op}"),
-            Scope::Worker => return false,
+            Scope::Worker => format!("worker-{op}"),
         };
         self.turn_id == op
             && req.cwd == req.data_dir.join(subdir)
@@ -75,6 +75,7 @@ impl CodemodePortConfig {
                         SubagentExplore | SubagentGeneral,
                         RunPurpose::Subagent
                     )
+                    | (Scope::Worker, BuildWorker, RunPurpose::Worker)
                     | (Scope::Verify, Verify, RunPurpose::Verify)
             )
     }
@@ -153,6 +154,21 @@ struct Fenced {
 }
 
 impl DomainDispatcher for Fenced {
+    fn approval_context(&self) -> Option<Arc<super::approvals::ApprovalContext>> {
+        self.inner.as_ref().and_then(|d| d.approval_context())
+    }
+
+    fn command_guard<'a>(&'a self, cancel: watch::Receiver<bool>) -> WriteLeaseFuture<'a> {
+        Box::pin(async move {
+            if !self.grant.active().await {
+                return Err("Grant revoked".into());
+            }
+            match &self.inner {
+                Some(d) => d.command_guard(cancel).await,
+                None => Err("No command grant".into()),
+            }
+        })
+    }
     fn core_write_guard<'a>(&'a self, cancel: watch::Receiver<bool>) -> WriteLeaseFuture<'a> {
         Box::pin(async move {
             if !self.grant.active().await {

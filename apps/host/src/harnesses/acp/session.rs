@@ -329,7 +329,15 @@ pub(in super::super) async fn exchange_codemode(
         .env_remove("SAKTI_PI_SUBMISSION_ONLY");
     let bridge =
         providers::vibe::codemode_bridge(&mut command, grant, &native_tools).map_err(pre)?;
-    let mut tree = Tree::managed(command, root, None).map_err(pre)?;
+    let mut tree = if let Some(op) = grant.worker_operation() {
+        let (root, op) = (root.to_owned(), op.to_owned());
+        tokio::task::spawn_blocking(move || Tree::required_worker_scope(command, &root, &op))
+            .await
+            .map_err(|_| pre(E::Unavailable))?
+    } else {
+        Tree::managed(command, root, None)
+    }
+    .map_err(pre)?;
     let mut rpc = Rpc::new(
         tree.child.stdin.take().expect("piped stdin"),
         tree.child.stdout.take().expect("piped stdout"),
@@ -340,6 +348,9 @@ pub(in super::super) async fn exchange_codemode(
     let task = async {
         let (session, d, initial_model) = timeout(Duration::from_secs(15), async {
             tree.verify()?;
+            grant
+                .worker_gate(Some(tree.child.id().ok_or(E::Protocol)?))
+                .await?;
             let init = rpc.initialize().await?;
             let version = init["agentInfo"]["version"].as_str();
             let name = init["agentInfo"]["name"].as_str();
@@ -394,6 +405,7 @@ pub(in super::super) async fn exchange_codemode(
         }
         rpc.usage = None;
         // Set BEFORE the first prompt byte can reach the process.
+        grant.worker_gate(None).await?;
         sent.store(true, Ordering::Release);
         bridge.arm();
         let id = rpc.start("session/prompt", params).await?;
@@ -407,7 +419,7 @@ pub(in super::super) async fn exchange_codemode(
         let mut total = 0;
         let mut nonblank = false;
         loop {
-            match timeout(frame_timeout, rpc.next(id))
+            match toolkits::active_timeout(frame_timeout, rpc.next(id))
                 .await
                 .map_err(|_| E::Timeout)??
             {
@@ -457,7 +469,7 @@ pub(in super::super) async fn exchange_codemode(
         biased;
         _ = stopped(stop) => Err(E::Cancelled),
         _ = stopped(shutdown) => Err(E::Cancelled),
-        r = timeout(Duration::from_secs(660), task) => r.unwrap_or(Err(E::Timeout)),
+        r = grant.with_clock(toolkits::active_timeout(Duration::from_secs(660), task)) => r.unwrap_or(Err(E::Timeout)),
     };
     let was_sent = sent.load(Ordering::Acquire);
     if was_sent {
@@ -471,7 +483,10 @@ pub(in super::super) async fn exchange_codemode(
         crate::db::conversation_context::usage(root, operation, usage).await;
     }
     drop(rpc);
-    tree.reap().await.map_err(|e| fail(e, was_sent))?;
+    if let Err(e) = tree.reap().await {
+        grant.worker_reap_failed().await;
+        return Err(fail(e, was_sent));
+    }
     drop(_ephemeral_home);
     result.map_err(|e| fail(e, was_sent))
 }

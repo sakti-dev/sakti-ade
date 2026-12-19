@@ -183,7 +183,9 @@ mod unified_cases {
                 l.local_addr().unwrap(),
                 m.mission_id
             );
-            let router = builds::router((*builds).clone());
+            let router = builds::router((*builds).clone()).merge(
+                harnesses::toolkits::codemode::approvals::router(root.clone()),
+            );
             let server = tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
             let host = harnesses::open(&root).unwrap();
             let sup = Supervisor::with_helper_bin(&root, &helper()).unwrap();
@@ -508,6 +510,27 @@ mod unified_cases {
             let lock = h.builds.merge_lock(&h.m.mission_id).lock_owned().await;
             let write = h.js(&c, "return await tools.write({path:'held',content:'ok'})");
             tokio::pin!(write);
+            // A human can see and decide the card while another operation owns the
+            // Mission lock. Only AFTER approval may the write wait on that lock.
+            let card = tokio::select! {
+                _=&mut write=>panic!("write should be awaiting approval"),
+                card=tokio::time::timeout(Duration::from_secs(10),async{
+                    loop {
+                        if let Some(c)=db::codemode::active_pending_approval_for_turn(
+                            &h.db(),db::activity::Scope::Specify,&c.turn_id).unwrap(){break c}
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })=>card.unwrap()
+            };
+            let base = h.url.split("/v1/missions/").next().unwrap();
+            let accepted = reqwest::Client::new()
+                .post(format!("{base}/v1/codemode/approvals/{}", card.approval_id))
+                .header("content-type", "application/json")
+                .body(r#"{"decision":"approve_once"}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(accepted.status(), 200);
             assert!(
                 tokio::time::timeout(Duration::from_millis(120), &mut write)
                     .await
@@ -530,6 +553,42 @@ mod unified_cases {
                 "ready"
             );
         }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn script_status_uses_the_real_leader_grant_and_waits_for_approval_before_locking() {
+        let h = Case::new(1).await;
+        h.approve(false).await;
+        let (c, _) = h.turn("human", LeaderPhase::Build).await;
+        let lock = h.builds.merge_lock(&h.m.mission_id).lock_owned().await;
+        let run = h.js(
+            &c,
+            "const r=await tools.manage_script({action:'status'});return r.projects.map(p=>p.id)",
+        );
+        tokio::pin!(run);
+        let id = tokio::select! {
+            _=&mut run=>panic!("script status ran without approval"),
+            id=tokio::time::timeout(Duration::from_secs(15),async{
+                loop{if let Some(card)=db::codemode::active_pending_approval_for_turn(&h.db(),db::activity::Scope::Specify,&c.turn_id).unwrap(){
+                    assert_eq!(card.tool_name,"manage_script");break card.approval_id
+                } tokio::time::sleep(Duration::from_millis(10)).await;}
+            })=>id.unwrap()
+        };
+        let base = h.url.split("/v1/missions/").next().unwrap();
+        let res = reqwest::Client::new()
+            .post(format!("{base}/v1/codemode/approvals/{id}"))
+            .header("content-type", "application/json")
+            .body(r#"{"decision":"approve_once"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), &mut run)
+                .await
+                .is_err()
+        );
+        drop(lock);
+        assert!(run.await.model_text.contains(&h.m.projects[0].project_id));
     }
     #[tokio::test]
     async fn done_reads_only_and_stale_writer_loses_lease() {

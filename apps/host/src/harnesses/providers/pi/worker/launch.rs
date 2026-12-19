@@ -9,7 +9,6 @@ use crate::{
         WorkerRun,
         native_resume::{Verified, evidence, matches_store},
     },
-    worker_runtime_contract::PiRestriction,
 };
 pub(super) use configured::model;
 use sakti_runtime_contract::RunErrorCode as E;
@@ -17,7 +16,7 @@ use serde_json::json;
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
@@ -123,6 +122,9 @@ fn bind_profile(policy: [u8; 32], identity: &str) -> [u8; 32] {
 }
 
 pub(super) fn verified(h: &Harnesses, run: &WorkerRun, configured_only: bool) -> Option<Verified> {
+    if run.permission_mode != PermissionMode::FullAccess {
+        return None;
+    }
     let runtime = installed(h)?;
     let c = &run.selection.configuration;
     if run.data_root != runtime.root
@@ -163,32 +165,6 @@ pub(super) fn verified(h: &Harnesses, run: &WorkerRun, configured_only: bool) ->
     Some(proof)
 }
 
-// Registration of the initial ephemeral hook isn't evidence that the
-// switched runtime still has it. Require a second, operation-private proof.
-pub(super) fn switched(run: &WorkerRun, store: &Path, id: &str) -> Result<String, E> {
-    use sha2::{Digest, Sha256};
-    let context = evidence::bridge_context(run).ok_or(POLICY)?;
-    let marker = run
-        .data_root
-        .join("rp")
-        .join(&run.operation_id)
-        .join("switched");
-    let file = store.join("session");
-    let values = [
-        run.operation_id.as_str(),
-        context.as_str(),
-        id,
-        file.to_str().ok_or(POLICY)?,
-    ];
-    let expected = format!("{:x}", Sha256::digest(values.join("\0")));
-    if !protected(&marker, 0o600)?.is_file()
-        || read(&marker, 64).as_deref() != Some(expected.as_bytes())
-    {
-        return Err(POLICY);
-    }
-    Ok(context)
-}
-
 pub(super) fn protected(path: &Path, mode: u32) -> Result<fs::Metadata, E> {
     let m = fs::symlink_metadata(path).map_err(|_| POLICY)?;
     if m.uid() != unsafe { libc::geteuid() }
@@ -199,45 +175,6 @@ pub(super) fn protected(path: &Path, mode: u32) -> Result<fs::Metadata, E> {
         return Err(POLICY);
     }
     Ok(m)
-}
-
-fn bridge(run: &WorkerRun, policy: &PiRestriction, ready: bool) -> Result<(), E> {
-    let root = run.data_root.join("rp");
-    let dir = root.join(&run.operation_id);
-    let marker = dir.join("ready");
-    let source = crate::worker_pi_extension();
-    if policy.extension_path.as_os_str() != dir.join("hook.mjs").as_os_str()
-        || policy.socket_path.as_os_str() != dir.join("s").as_os_str()
-        || policy.socket_path.as_os_str().len() > 107
-        || policy.secret.len() != 64
-        || !policy
-            .secret
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        || !protected(&root, 0o700)?.is_dir()
-        || !protected(&dir, 0o700)?.is_dir()
-        || !protected(&policy.extension_path, 0o600)?.is_file()
-        || !protected(&policy.socket_path, 0o600)?
-            .file_type()
-            .is_socket()
-        || source.is_empty()
-        || read(&policy.extension_path, 256 * 1024).as_deref() != Some(source.as_bytes())
-    {
-        return Err(POLICY);
-    }
-    // The authenticated socket and durable action grants remain Task 4's
-    // authority. This marker proves only that the hook finished registering.
-    if ready {
-        if !protected(&marker, 0o600)?.is_file()
-            || read(&marker, 36).as_deref() != Some(run.operation_id.as_bytes())
-        {
-            return Err(POLICY);
-        }
-    } else if !matches!(fs::symlink_metadata(marker), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
-    {
-        return Err(POLICY);
-    }
-    Ok(())
 }
 
 pub(super) fn level(value: &str) -> bool {
@@ -311,14 +248,13 @@ impl Launch {
     pub(super) fn prepare(
         h: &Harnesses,
         run: &WorkerRun,
-        restriction: Option<&PiRestriction>,
         store: Option<&Path>,
     ) -> Result<(Self, Command), E> {
         let config = &run.selection.configuration;
         if config.agent_id != "pi"
             || run.checkpoint.is_some()
             || run.answer.is_some()
-            || (run.permission_mode == PermissionMode::FullAccess) == restriction.is_some()
+            || run.permission_mode != PermissionMode::FullAccess
         {
             return Err(POLICY);
         }
@@ -337,9 +273,6 @@ impl Launch {
             return Err(POLICY);
         }
         let prompt = run.task_prompt(base, store.is_some())?;
-        if let Some(r) = restriction {
-            bridge(run, r, false)?;
-        }
         let cwd_stamp = git::stamp(&run.cwd).map_err(|_| INVALID)?;
         let provider_home = run.data_root.join("harnesses/pi");
         match fs::DirBuilder::new().mode(0o700).create(&provider_home) {
@@ -454,20 +387,10 @@ impl Launch {
         if let Some(thinking) = config.options.get("thought_level") {
             cmd.arg("--thinking").arg(thinking);
         }
-        if let Some(r) = restriction {
-            cmd.arg("--extension")
-                .arg(&r.extension_path)
-                .env("SAKTI_PI_SOCKET", &r.socket_path)
-                .env("SAKTI_PI_SECRET", &r.secret);
-            sensitive.push(r.secret.clone());
-        }
         // Never adopt an implicit last session, even for the native route.
         // Only switch_session, after Open, may select an owned file.
         if store.is_some() {
             evidence::require_scope(&mut cmd, run)?;
-            if restriction.is_some() {
-                cmd.env("SAKTI_PI_NATIVE", "1");
-            }
         }
         let launch = Self {
             runtime,
@@ -487,12 +410,7 @@ impl Launch {
             .map_or(policy, |identity| bind_profile(policy, identity))
     }
 
-    pub(super) fn verify(
-        &self,
-        run: &WorkerRun,
-        restriction: Option<&PiRestriction>,
-        pid: u32,
-    ) -> Result<(), E> {
+    pub(super) fn verify(&self, run: &WorkerRun, pid: u32) -> Result<(), E> {
         if self
             .runtime
             .fingerprints
@@ -511,9 +429,6 @@ impl Launch {
         }
         if let Some(profile) = &self.codedb {
             profile.verify(&self.home.0)?;
-        }
-        if let Some(r) = restriction {
-            bridge(run, r, true)?;
         }
         Ok(())
     }

@@ -93,12 +93,21 @@ fn state(c: &Connection, build: &str, s: &store::Published, ready: bool) -> Resu
             )
             .optional()?;
         if let Some((status, intent, integrated, active)) = observed {
+            // A durable pause is not a spare process/reap receipt. It only lets
+            // the planner prepare another slice; the execution pump owns permits.
+            let paused=active && status=="running" && intent.is_none()
+                && c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='codemode_pending_approvals')",[],|r|r.get::<_,bool>(0))?
+                && c.query_row("SELECT EXISTS(SELECT 1 FROM codemode_pending_approvals p JOIN worker_runs r
+                    ON r.operation_id=p.turn_id AND r.attempt_id=p.conversation_id
+                    WHERE p.scope='worker' AND p.status='pending' AND r.reaped=0 AND r.attempt_id=?1)",
+                    [&a.attempt_id],|r|r.get::<_,bool>(0))?;
             let idle_chat = status == "prepared"
                 && intent.is_none()
                 && !integrated
                 && !active
                 && idle_worker_chat(c, &a.attempt_id)?;
             return Ok(match (status.as_str(), intent.as_deref()) {
+                _ if paused => WaitingForApproval,
                 _ if active => Running,
                 _ if s.retired => Cancelled,
                 _ if idle_chat => Paused,

@@ -10,6 +10,8 @@ use crate::{
         toolkits::{
             codemode::{
                 CodemodeRegistry,
+                approvals::{ApprovalBroker, ApprovalContext, parse_mode},
+                catalog::manage_script_doc,
                 declarations::ToolDoc,
                 port::{self, CodemodePortConfig},
                 roles::CodemodeRole,
@@ -116,6 +118,7 @@ impl Run {
                 if self.stamp.active {
                     names.extend([
                         "subagent",
+                        "manage_script",
                         "orchestration_status",
                         "message_worker",
                         "manage_work_slice",
@@ -469,6 +472,83 @@ fn description(name: &str) -> (&'static str, Value) {
     }
 }
 impl DomainDispatcher for Run {
+    fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
+        use crate::lifecycle_contract::PermissionMode::AskForApproval;
+        if self.policy.role != CodemodeRole::LeaderBuild
+            || !self.stamp.active
+            || !self.scope
+            || self.stamp.merge_fenced
+            || !matches!(
+                self.stamp.phase,
+                LeaderPhase::Build | LeaderPhase::ConflictRecovery
+            )
+        {
+            return None;
+        }
+        let bid = self.stamp.build.clone()?;
+        let mode = self
+            .db()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT mode FROM worker_modes WHERE build_id=?",
+                    [&bid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(parse_mode)
+            .unwrap_or(AskForApproval);
+        let broker = ApprovalBroker::open(self.root.clone());
+        let b = broker.clone();
+        let this = self.clone();
+        Some(Arc::new(ApprovalContext {
+            broker,
+            mission_id: self.turn.mission.mission_id.clone(),
+            initial_mode: mode,
+            can_switch_mode: true,
+            slot_releaser: None,
+            mode_switcher: Some(Arc::new(move |new| {
+                let this = this.clone();
+                let b = b.clone();
+                let bid = bid.clone();
+                Box::pin(async move {
+                    b.commit_switch(&this.turn.mission.mission_id, &bid, new, |tx| {
+                        this.current(tx)
+                    })
+                })
+            })),
+        }))
+    }
+    fn command_guard<'a>(&'a self, mut stop: watch::Receiver<bool>) -> Reply<'a, Box<dyn Send>> {
+        Box::pin(async move {
+            if !self.scope
+                || !self.stamp.active
+                || self.stamp.merge_fenced
+                || !matches!(
+                    self.stamp.phase,
+                    LeaderPhase::Build | LeaderPhase::ConflictRecovery
+                )
+            {
+                return Err("command_denied".into());
+            }
+            let lock = self
+                .builds
+                .upgrade()
+                .ok_or("host_stopped")?
+                .merge_lock(&self.turn.mission.mission_id);
+            let lock = tokio::select! {biased;_=stop.wait_for(|s|*s)=>return Err("cancelled".into()),l=lock.lock_owned()=>l};
+            if !self.db().and_then(|c| self.current(&c)).map_err(db_err)? {
+                return Err("stale_leader_turn".into());
+            }
+            // Unlike an atomic editor, a command can take minutes. Never pin SQLite's
+            // writer lock across it: a narrowing PUT must be able to revoke this run.
+            Ok(Box::new(lock) as Box<dyn Send>)
+        })
+    }
+
     fn names(&self, r: CodemodeRole) -> Vec<String> {
         if self.policy.role != r {
             return vec![];
@@ -479,6 +559,9 @@ impl DomainDispatcher for Run {
         <Self as DomainDispatcher>::names(self, r)
             .into_iter()
             .map(|name| {
+                if name == "manage_script" {
+                    return manage_script_doc();
+                }
                 let (summary, props) = description(&name);
                 ToolDoc {
                     name,
@@ -501,7 +584,12 @@ impl DomainDispatcher for Run {
     }
     fn core_write_guard<'a>(&'a self, mut stop: watch::Receiver<bool>) -> Reply<'a, Box<dyn Send>> {
         Box::pin(async move {
-            if !self.scope || !self.stamp.active || self.policy.role == CodemodeRole::LeaderDone {
+            if !self.scope
+                || !self.stamp.active
+                || self.stamp.merge_fenced
+                || self.stamp.phase == LeaderPhase::Done
+                || self.policy.role == CodemodeRole::LeaderDone
+            {
                 return Err("write_denied".into());
             }
             let lock = self
@@ -542,6 +630,14 @@ impl DomainDispatcher for Run {
             }
             if !self.db().and_then(|c| self.current(&c)).map_err(db_err)? {
                 return Err("stale_leader_turn".into());
+            }
+            if n == "manage_script" {
+                return crate::harnesses::toolkits::scripts::invoke_codemode(
+                    self.root.clone(),
+                    &self.turn.mission.mission_id,
+                    &a,
+                )
+                .await;
             }
             if n == "subagent" {
                 return port::run_codemode_subagent(

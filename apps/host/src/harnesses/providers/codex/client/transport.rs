@@ -128,7 +128,7 @@ impl Client {
     }
 
     async fn next_timeout(&mut self, io: &mut Wire<'_>, limit: Duration) -> Result<Frame, E> {
-        let frame = timeout(limit, io.frame())
+        let frame = super::super::super::super::toolkits::active_timeout(limit, io.frame())
             .await
             .map_err(|_| E::Timeout)??
             .ok_or(E::Protocol)?;

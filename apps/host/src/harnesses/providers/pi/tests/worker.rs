@@ -6,14 +6,14 @@ use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunFailure};
 use serde_json::json;
 use std::{
     fs,
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::sync::{mpsc, watch};
 use worker_execution::{WorkerEvent, WorkerRun};
 use worker_execution_fixtures::{Case, id, start, stop, wait};
-use worker_runtime_contract::{Mode, PiRestriction};
+use worker_runtime_contract::Mode;
 
 mod harnesses {
     pub(crate) use crate::base_harnesses::{
@@ -95,12 +95,8 @@ async fn installed_pi_runs_worker_without_acp() {
         "native-worker-proof",
     )
     .unwrap();
-    let output = fixture.invoke("", None).await.expect("native Pi Worker");
+    let output = fixture.invoke("").await.expect("native Pi Worker");
     assert!(!output.trim().is_empty());
-}
-
-fn worker_pi_extension() -> &'static str {
-    "// controlled hook"
 }
 
 fn private(p: &Path, mode: u32) {
@@ -202,29 +198,6 @@ assert "DUMMY_OPENAI_ONLY" not in " ".join(args)"#)
         Self { f, h, base, run }
     }
 
-    fn bridge(&mut self) -> (PiRestriction, UnixListener) {
-        self.run.permission_mode = PermissionMode::AskForApproval;
-        let parent = self.run.data_root.join("rp");
-        let dir = parent.join(&self.run.operation_id);
-        fs::create_dir_all(&dir).unwrap();
-        private(&parent, 0o700);
-        private(&dir, 0o700);
-        let socket_path = dir.join("s");
-        let listener = UnixListener::bind(&socket_path).unwrap();
-        private(&socket_path, 0o600);
-        let extension_path = dir.join("hook.mjs");
-        fs::write(&extension_path, worker_pi_extension()).unwrap();
-        private(&extension_path, 0o600);
-        (
-            PiRestriction {
-                socket_path,
-                extension_path,
-                secret: "a".repeat(64),
-            },
-            listener,
-        )
-    }
-
     fn commands(&self) -> String {
         fs::read_to_string(self.base.join("commands")).unwrap_or_default()
     }
@@ -232,11 +205,10 @@ assert "DUMMY_OPENAI_ONLY" not in " ".join(args)"#)
     async fn invoke(
         &self,
         deny: &str,
-        restriction: Option<PiRestriction>,
     ) -> Result<String, RunFailure> {
         let (tx, mut rx) = mpsc::channel(8);
         let (halt, signal) = watch::channel(false);
-        let run = pi::run_managed(self.h.clone(), self.run.clone(), tx, signal, restriction);
+        let run = pi::run_managed(self.h.clone(), self.run.clone(), tx, signal);
         let observe = async {
             let mut launched = false;
             let mut sent = false;
@@ -352,10 +324,10 @@ async fn visible_only_and_current_executable_required() {
     assert_eq!(cap.modes.len(), 1);
     assert_eq!(cap.modes[0].mode, Mode::FullAccess);
     assert!(!t.base.join("pid").exists());
-    assert_eq!(t.invoke("", None).await.unwrap(), "visible");
+    assert_eq!(t.invoke("").await.unwrap(), "visible");
     fs::remove_file(t.base.join("node")).unwrap();
     assert!(!pi::capabilities(&t.h).ready);
-    assert_eq!(t.invoke("", None).await.unwrap_err().code, E::Unavailable);
+    assert_eq!(t.invoke("").await.unwrap_err().code, E::Unavailable);
     assert_eq!(t.commands().lines().filter(|s| *s == "prompt").count(), 1);
 }
 
@@ -388,7 +360,7 @@ async fn invalid_settings_and_unproven_restart_never_launch() {
             "spec" => t.run.specification.revision += 1,
             _ => private(&t.base.join("node"), 0o777),
         }
-        let failure = t.invoke("", None).await.unwrap_err();
+        let failure = t.invoke("").await.unwrap_err();
         assert_eq!(failure.dispatch, DispatchState::NotDispatched, "{invalid}");
         assert!(!t.base.join("pid").exists());
     }
@@ -406,7 +378,7 @@ async fn idle_identity_auth_and_both_durable_acks_gate_prompt() {
         ("dispatch", E::Cancelled),
     ] {
         let t = Fixture::new(case);
-        let failure = t.invoke(case, None).await.unwrap_err();
+        let failure = t.invoke(case).await.unwrap_err();
         assert_eq!(failure.code, expected, "{case}");
         assert_eq!(failure.dispatch, DispatchState::NotDispatched);
         assert!(!t.commands().lines().any(|s| s == "prompt"));
@@ -431,7 +403,7 @@ async fn an_unknown_or_uncertain_outcome_is_never_replayed() {
         ("failure", E::AuthRequired),
     ] {
         let t = Fixture::new(case);
-        let failure = t.invoke("", None).await.unwrap_err();
+        let failure = t.invoke("").await.unwrap_err();
         assert_eq!(failure.code, code, "{case}");
         assert_eq!(failure.dispatch, DispatchState::Dispatched, "{case}");
         assert_eq!(
@@ -442,46 +414,14 @@ async fn an_unknown_or_uncertain_outcome_is_never_replayed() {
 }
 
 #[tokio::test]
-async fn restricted_launch_needs_exact_private_bridge_and_loaded_hook() {
-    for case in [
-        "ok",
-        "wrong-path",
-        "tamper",
-        "no-ready",
-        "leak",
-        "full",
-        "secret",
-        "symlink",
-        "stale",
-    ] {
-        let mut t = Fixture::new(case);
-        let (mut bridge, _listener) = t.bridge();
-        match case {
-            "wrong-path" => t.run.operation_id = id(),
-            "tamper" => fs::write(&bridge.extension_path, "other").unwrap(),
-            "full" => t.run.permission_mode = PermissionMode::FullAccess,
-            "secret" => bridge.secret.clear(),
-            "symlink" => {
-                let path = t.base.join("foreign");
-                fs::rename(&bridge.extension_path, &path).unwrap();
-                std::os::unix::fs::symlink(path, &bridge.extension_path).unwrap();
-            }
-            "stale" => {
-                let stale = bridge.extension_path.with_file_name("ready");
-                fs::write(&stale, &t.run.operation_id).unwrap();
-                private(&stale, 0o600);
-            }
-            _ => {}
-        }
-        let result = t.invoke("", Some(bridge)).await;
-        if case == "ok" {
-            assert_eq!(result.unwrap(), "visible");
-        } else if case == "leak" {
-            assert!(result.is_err());
-        } else {
-            assert_eq!(result.unwrap_err().code, E::PolicyUnsupported, "{case}");
-            assert!(!t.base.join("sent").exists());
-        }
+async fn legacy_pi_refuses_restricted_modes_without_dispatch() {
+    for mode in [PermissionMode::AskForApproval, PermissionMode::AcceptEdits] {
+        let mut t = Fixture::new("ok");
+        t.run.permission_mode = mode;
+        let failure = t.invoke("").await.unwrap_err();
+        assert_eq!(failure.code, E::PolicyUnsupported);
+        assert_eq!(failure.dispatch, DispatchState::NotDispatched);
+        assert!(!t.base.join("sent").exists());
     }
 }
 
@@ -489,7 +429,7 @@ async fn restricted_launch_needs_exact_private_bridge_and_loaded_hook() {
 async fn clear_before_abort_reaps_parent_and_descendant_even_on_closed_stop() {
     for reason in ["stop", "closed"] {
         let t = Fixture::new("stop");
-        let failure = t.invoke(reason, None).await.unwrap_err();
+        let failure = t.invoke(reason).await.unwrap_err();
         assert_eq!(failure.code, E::Cancelled);
         assert_eq!(failure.dispatch, DispatchState::Dispatched);
         assert!(t.commands().ends_with("clear_queue\nabort\n"));
@@ -510,7 +450,7 @@ async fn clear_before_abort_reaps_parent_and_descendant_even_on_closed_stop() {
 #[tokio::test]
 async fn timeout_precedes_prompt_and_reaps() {
     let t = Fixture::new("timeout");
-    let failure = t.invoke("", None).await.unwrap_err();
+    let failure = t.invoke("").await.unwrap_err();
     assert_eq!(failure.code, E::Timeout);
     assert_eq!(failure.dispatch, DispatchState::NotDispatched);
     assert!(!t.base.join("sent").exists());
@@ -533,7 +473,7 @@ async fn managed_key_resolution_never_uses_a_fallback_or_retargets() {
             }
             _ => private(&path, 0o644),
         }
-        let failure = t.invoke("", None).await.unwrap_err();
+        let failure = t.invoke("").await.unwrap_err();
         let expected = match bad {
             "ambiguous" => E::UnsupportedConfiguration,
             "unsafe" => E::Unavailable,
@@ -555,12 +495,12 @@ async fn managed_key_resolution_never_uses_a_fallback_or_retargets() {
     let other = explicit.base.join("worker-auth/google.json");
     fs::write(&other, r#"{"GEMINI_API_KEY":"DUMMY_GOOGLE_ONLY"}"#).unwrap();
     private(&other, 0o600);
-    assert_eq!(explicit.invoke("", None).await.unwrap(), "visible");
+    assert_eq!(explicit.invoke("").await.unwrap(), "visible");
     let mut single = Fixture::new("single");
     single.run.selection.configuration.model = None;
-    assert_eq!(single.invoke("", None).await.unwrap(), "visible");
+    assert_eq!(single.invoke("").await.unwrap(), "visible");
     let leak = Fixture::new("echo-key");
-    let failure = leak.invoke("", None).await.unwrap_err();
+    let failure = leak.invoke("").await.unwrap_err();
     assert_eq!(failure.dispatch, DispatchState::Dispatched);
 }
 
@@ -577,10 +517,10 @@ async fn follow_up_is_one_untrusted_task_with_the_same_policy_and_dispatch_barri
         }],
     });
     t.run.permission_mode = PermissionMode::AskForApproval;
-    let blocked = t.invoke("", None).await.unwrap_err();
+    let blocked = t.invoke("").await.unwrap_err();
     assert_eq!(blocked.dispatch, DispatchState::NotDispatched);
     assert!(!t.base.join("pid").exists());
     t.run.permission_mode = PermissionMode::FullAccess;
-    assert_eq!(t.invoke("", None).await.unwrap(), "visible");
+    assert_eq!(t.invoke("").await.unwrap(), "visible");
     assert_eq!(t.commands().lines().filter(|s| *s == "prompt").count(), 1);
 }

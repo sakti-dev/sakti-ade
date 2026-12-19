@@ -18,6 +18,8 @@ pub struct ContextExchange {
 /// Role turn purpose. The Host selects the workspace, evidence and tool grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunPurpose {
+    /// Build Worker turn in a single assigned slice worktree via Code Mode.
+    Worker,
     /// Global Plan answer.
     Plan,
     /// Structured Mission proposal preparation.

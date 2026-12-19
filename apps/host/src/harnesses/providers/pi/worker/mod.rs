@@ -13,11 +13,8 @@ use crate::{
     worker_execution::{
         WorkerEvent, WorkerPort, WorkerRun,
         native_resume::{Request, Response, Verified, evidence, matches_store},
-        restricted,
     },
-    worker_runtime_contract::{
-        Enforcement, Mode, ModeCapability, PiRestriction, ProviderCapability, Resume,
-    },
+    worker_runtime_contract::{Enforcement, Mode, ModeCapability, ProviderCapability, Resume},
 };
 use launch::Launch;
 use rpc::{Rpc, State};
@@ -67,9 +64,7 @@ pub(crate) async fn configured_models() -> Result<
 }
 
 pub(crate) fn managed(harnesses: Harnesses) -> WorkerPort {
-    Arc::new(move |run, events, stop| {
-        Box::pin(run_managed(harnesses.clone(), run, events, stop, None))
-    })
+    Arc::new(move |run, events, stop| Box::pin(run_managed(harnesses.clone(), run, events, stop)))
 }
 
 pub(crate) fn native_verified(harnesses: &Harnesses, run: &WorkerRun) -> Option<Verified> {
@@ -84,30 +79,15 @@ pub(super) fn configured_native_verified(
 }
 
 pub(crate) fn native_port(harnesses: Harnesses, store: PathBuf) -> WorkerPort {
-    let full = harnesses.clone();
-    let dir = store.clone();
-    let unrestricted: WorkerPort = Arc::new(move |run, events, stop| {
-        Box::pin(execute(
-            full.clone(),
-            run,
-            events,
-            stop,
-            None,
-            Some(dir.clone()),
-        ))
-    });
-    // wrap creates a new operation-bound socket/hook and rejects prior answers.
-    let bridge: restricted::RestrictedPiPort = Arc::new(move |run, events, stop, policy| {
+    Arc::new(move |run, events, stop| {
         Box::pin(execute(
             harnesses.clone(),
             run,
             events,
             stop,
-            Some(policy),
             Some(store.clone()),
         ))
-    });
-    restricted::wrap(unrestricted, bridge)
+    })
 }
 
 fn failure(code: E, uncertain: bool) -> RunFailure {
@@ -126,7 +106,6 @@ struct Session<'a> {
     run: WorkerRun,
     launch: Arc<Launch>,
     store: Option<PathBuf>,
-    restriction: Option<PiRestriction>,
     events: &'a mpsc::Sender<WorkerEvent>,
     stop: &'a watch::Receiver<bool>,
     lifecycle: Option<WorkerLink>,
@@ -158,10 +137,7 @@ impl Session<'_> {
         if !evidence::session(&self.run, dir, id) {
             return Err(E::PolicyUnsupported);
         }
-        self.restriction
-            .as_ref()
-            .map(|_| launch::switched(&self.run, dir, id))
-            .transpose()
+        Ok(None)
     }
 
     async fn native(
@@ -182,8 +158,7 @@ impl Session<'_> {
         }
         let bootstrap = rpc.configure(&self.run).await?;
         let policy = bootstrap.policy(&self.run)?;
-        self.launch
-            .verify(&self.run, self.restriction.as_ref(), pid)?;
+        self.launch.verify(&self.run, pid)?;
         let replacing = restore
             .as_deref()
             .is_some_and(|id| evidence::missing(&self.run, dir, id));
@@ -201,8 +176,7 @@ impl Session<'_> {
         let prior = restore.as_deref().filter(|_| !replacing);
         self.membership(tree)?;
         let state = rpc.switch(&self.run, dir, prior).await?;
-        self.launch
-            .verify(&self.run, self.restriction.as_ref(), pid)?;
+        self.launch.verify(&self.run, pid)?;
         if state.policy(&self.run)? != policy
             || restore
                 .as_deref()
@@ -239,7 +213,6 @@ impl Session<'_> {
         if pid <= 1 || unsafe { libc::getpgid(pid as i32) } != pid as i32 {
             return Err(E::PolicyUnsupported);
         }
-        let policy = self.restriction.as_ref();
         let (state, prompt) = timeout(Duration::from_secs(12), async {
             self.membership(tree)?;
             rpc.gate(self.events, Some(pid)).await?;
@@ -258,13 +231,13 @@ impl Session<'_> {
             {
                 return Err(E::Unavailable);
             }
-            self.launch.verify(&self.run, policy, pid)?;
+            self.launch.verify(&self.run, pid)?;
             if let Some(dir) = self.store.as_deref() {
                 self.confirm(dir, &state.session)?;
             }
             self.membership(tree)?;
             rpc.gate(self.events, None).await?;
-            self.launch.verify(&self.run, policy, pid)?;
+            self.launch.verify(&self.run, pid)?;
             if let Some(dir) = self.store.as_deref() {
                 self.confirm(dir, &state.session)?;
             }
@@ -349,9 +322,8 @@ pub(crate) async fn run_managed(
     run: WorkerRun,
     events: mpsc::Sender<WorkerEvent>,
     stop: watch::Receiver<bool>,
-    restriction: Option<PiRestriction>,
 ) -> Result<(), RunFailure> {
-    execute(harnesses, run, events, stop, restriction, None).await
+    execute(harnesses, run, events, stop, None).await
 }
 
 async fn execute(
@@ -359,17 +331,15 @@ async fn execute(
     run: WorkerRun,
     events: mpsc::Sender<WorkerEvent>,
     stop: watch::Receiver<bool>,
-    restriction: Option<PiRestriction>,
     store: Option<PathBuf>,
 ) -> Result<(), RunFailure> {
     let pre = |code| failure(code, false);
     let dir = store.clone();
     let prepare = move || {
-        let (launch, command) =
-            Launch::prepare(&harnesses, &run, restriction.as_ref(), dir.as_deref())?;
-        Ok::<_, E>((launch, command, harnesses, run, restriction))
+        let (launch, command) = Launch::prepare(&harnesses, &run, dir.as_deref())?;
+        Ok::<_, E>((launch, command, harnesses, run))
     };
-    let (launch, command, harnesses, run, restriction) = tokio::select! {
+    let (launch, command, harnesses, run) = tokio::select! {
         biased;
         () = git::stopped(stop.clone()) => return Err(pre(E::Cancelled)),
         () = events.closed() => return Err(pre(E::Cancelled)),
@@ -383,18 +353,14 @@ async fn execute(
     }
     let mut launch = launch;
     let mut command = command;
-    let lifecycle = if restriction.is_none() {
-        WorkerLink::prepare(
-            &mut command,
-            &run.data_root,
-            &run.cwd,
-            &run.operation_id,
-            &run.selection,
-        )
-        .await
-    } else {
-        None
-    };
+    let lifecycle = WorkerLink::prepare(
+        &mut command,
+        &run.data_root,
+        &run.cwd,
+        &run.operation_id,
+        &run.selection,
+    )
+    .await;
     if let Some(link) = &lifecycle {
         let mut note = String::from(
             "Optional Sakti tools: pipe an empty JSON object to sakti-lifecycle to list granted tools. To call a listed tool, send a JSON object with name and arguments. Reports do not approve delivery.\n",
@@ -424,7 +390,6 @@ async fn execute(
         run,
         launch: Arc::new(launch),
         store,
-        restriction,
         events: &events,
         stop: &stop,
     };
@@ -466,11 +431,6 @@ fn group_gone(pid: u32) -> bool {
     pid > 1
         && unsafe { libc::kill(-(pid as i32), 0) } < 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-
-#[cfg(test)]
-pub(super) fn controlled_proof(run: &WorkerRun, dir: &Path, id: &str) -> bool {
-    launch::switched(run, dir, id).is_ok()
 }
 
 #[cfg(test)]

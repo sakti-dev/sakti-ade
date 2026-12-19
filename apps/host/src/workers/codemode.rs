@@ -1,0 +1,626 @@
+//! One live Worker operation, one assigned checkout, one explicit provider tool.
+#[path = "codemode/checkpoint.rs"]
+mod checkpoint;
+use crate::{
+    builds::git,
+    db::{self, activity::Scope},
+    harnesses::{
+        self, Harnesses, WorkerSignal,
+        toolkits::{
+            self,
+            codemode::{
+                CodemodeRegistry,
+                approvals::{ApprovalBroker, ApprovalContext, SlotReleaser},
+                catalog::{self, doc, object},
+                declarations::ToolDoc,
+                paths::{PathPolicy, ProjectMount},
+                port::{self, CodemodePortConfig},
+                roles::CodemodeRole,
+                supervisor::{DomainDispatcher, Supervisor, SupervisorEvents, WriteLeaseFuture},
+            },
+        },
+    },
+    worker_execution::{SlotController, WorkerEvent, WorkerPort, WorkerRun, WorkerSlot, activity},
+    worker_runtime_contract::{Enforcement, Mode, ModeCapability, ProviderCapability, Resume},
+    ws::WsHub,
+};
+use rusqlite::{Connection, params};
+use sakti_protocol::{
+    ApprovalStatus, CodemodeScriptSummary, CodemodeWsEvent as Event, ConversationScope,
+    PendingApprovalCard, ToolActivity, ToolStatus,
+};
+use sakti_runtime_contract::{
+    DispatchState, RunErrorCode as E, RunEvent, RunFailure, RunPurpose, RunRequest,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    future::Future,
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+type Reply<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub(crate) fn capabilities(h: &Harnesses, id: &str) -> ProviderCapability {
+    let ok = harnesses::roles::codemode_ready(id).is_ok();
+    let ready = ok && harnesses::roles::worker_available(h, id);
+    let modes = if ok {
+        [Mode::AskForApproval, Mode::AcceptEdits, Mode::FullAccess]
+            .into_iter()
+            .map(|mode| ModeCapability {
+                mode,
+                enforcement: Enforcement::HostBridge,
+                restart_on_change: true,
+                pending_action_resume: if mode == Mode::FullAccess {
+                    Resume::NoPendingAction
+                } else {
+                    Resume::RequiresFreshApproval
+                },
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    ProviderCapability {
+        agent_id: id.to_owned(),
+        ready,
+        modes,
+        blocker: if !ok {
+            Some("policy_unsupported".into())
+        } else if !ready {
+            Some("runtime_unavailable".into())
+        } else {
+            None
+        },
+    }
+}
+
+struct PrivateDir(PathBuf, String);
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        if git::exact(&self.0).is_ok() && git::stamp(&self.0).ok().as_ref() == Some(&self.1) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+struct Pause {
+    slot: Arc<WorkerSlot>,
+    stop: watch::Receiver<bool>,
+}
+impl SlotReleaser for Pause {
+    fn release_for_approval(&self) -> Reply<'_, ()> {
+        Box::pin(async { self.slot.release() })
+    }
+    fn reacquire_after_approval(&self) -> Reply<'_, Result<(), String>> {
+        Box::pin(self.slot.reacquire(self.stop.clone()))
+    }
+}
+
+struct Events {
+    ws: Option<WsHub>,
+    id: String,
+    op: String,
+    events: mpsc::Sender<WorkerEvent>,
+}
+impl Events {
+    fn send(&self, event: Event) {
+        if let Some(ws) = &self.ws {
+            ws.publish(ConversationScope::Worker, &self.id, &self.op, event);
+        }
+    }
+}
+impl SupervisorEvents for Events {
+    fn on_script_updated(&self, script: CodemodeScriptSummary) {
+        self.send(Event::ScriptUpdated { script });
+    }
+    fn on_tool_started(&self, tool: ToolActivity) {
+        // The supervisor receipt is authoritative. Do not block its progress on an optional view.
+        let _ = self
+            .events
+            .try_send(WorkerEvent::Activity(activity::Event::Start {
+                ordinal: tool.ordinal,
+                kind: tool.kind.clone(),
+                path: tool.path.as_deref().and_then(|p| {
+                    activity::relative_path(p, std::path::Path::new("/__not_external__"))
+                }),
+            }));
+        self.send(Event::ToolStarted { tool });
+    }
+    fn on_tool_finished(&self, tool: ToolActivity) {
+        let _ = self
+            .events
+            .try_send(WorkerEvent::Activity(activity::Event::End {
+                ordinal: tool.ordinal,
+                failed: !matches!(tool.status, ToolStatus::Completed),
+            }));
+        self.send(Event::ToolFinished { tool });
+    }
+    fn on_approval_pending(&self, approval: PendingApprovalCard) {
+        self.send(Event::ApprovalPending { approval });
+    }
+    fn on_approval_resolved(&self, id: &str, status: ApprovalStatus) {
+        self.send(Event::ApprovalResolved {
+            approval_id: id.into(),
+            status,
+        });
+    }
+}
+
+// Capture the linked worktree's ordinary Git indirection and symbolic branch.
+struct Binding {
+    admin: PathBuf,
+    admin_stamp: String,
+    common: PathBuf,
+    common_stamp: String,
+}
+impl Binding {
+    fn line(path: &std::path::Path) -> Option<String> {
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let meta = handle.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 8192 {
+            return None;
+        }
+        let mut s = String::new();
+        handle.take(8193).read_to_string(&mut s).ok()?;
+        if s.len() > 8192 {
+            return None;
+        }
+        Some(s.strip_suffix('\n').unwrap_or(&s).to_owned())
+    }
+    fn path(parent: &std::path::Path, raw: &str) -> Option<PathBuf> {
+        if raw.is_empty() || raw.chars().any(char::is_control) {
+            return None;
+        }
+        parent.join(raw).canonicalize().ok()
+    }
+    fn capture(r: &WorkerRun, common: PathBuf) -> Option<Self> {
+        git::exact(&common).ok()?;
+        let pointer = Self::line(&r.cwd.join(".git"))?;
+        let admin = Self::path(&r.cwd, pointer.strip_prefix("gitdir: ")?)?;
+        if admin.parent() != Some(common.join("worktrees").as_path()) {
+            return None;
+        }
+        let this = Self {
+            admin_stamp: git::stamp(&admin).ok()?,
+            common_stamp: git::stamp(&common).ok()?,
+            admin,
+            common,
+        };
+        this.current(r).then_some(this)
+    }
+    fn current(&self, r: &WorkerRun) -> bool {
+        let branch = format!(
+            "ref: refs/heads/sakti/w/{}/{}",
+            r.build.mission_id, r.attempt.attempt_id
+        );
+        let forward = Self::line(&r.cwd.join(".git"))
+            .and_then(|p| Self::path(&r.cwd, p.strip_prefix("gitdir: ")?));
+        let back = Self::line(&self.admin.join("gitdir")).and_then(|p| Self::path(&self.admin, &p));
+        let common =
+            Self::line(&self.admin.join("commondir")).and_then(|p| Self::path(&self.admin, &p));
+        forward.as_ref() == Some(&self.admin)
+            && back == Some(r.cwd.join(".git"))
+            && common.as_ref() == Some(&self.common)
+            && git::stamp(&self.admin).ok().as_ref() == Some(&self.admin_stamp)
+            && git::stamp(&self.common).ok().as_ref() == Some(&self.common_stamp)
+            && Self::line(&self.admin.join("HEAD")).as_deref() == Some(branch.as_str())
+    }
+}
+
+struct WorkerDispatcher {
+    run: WorkerRun,
+    stamp: String,
+    binding: Binding,
+    approved: Arc<ApprovalContext>,
+    completed: OnceLock<String>,
+    write_lock: Arc<Mutex<()>>,
+}
+impl WorkerDispatcher {
+    fn db(&self) -> Result<Connection, String> {
+        db::open(self.run.data_root.join("host.sqlite3"), db::Policy::Worker)
+            .map_err(|_| "Worker data unavailable".into())
+    }
+    fn valid(&self) -> bool {
+        self.db()
+            .ok()
+            .is_some_and(|c| live(&c, &self.run).unwrap_or(false))
+            && git::exact(&self.run.cwd).is_ok()
+            && git::stamp(&self.run.cwd).ok().as_ref() == Some(&self.stamp)
+            && self.binding.current(&self.run)
+    }
+}
+fn live(c: &Connection, r: &WorkerRun) -> rusqlite::Result<bool> {
+    let selection =
+        serde_json::to_string(&r.selection).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    c.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs r JOIN worker_control k USING(attempt_id)
+      JOIN lifecycle_current_workers x USING(attempt_id) JOIN lifecycle_worker_attempts a USING(attempt_id,build_id,slice_id,project_id)
+      JOIN lifecycle_state s USING(build_id) JOIN build_authorizations b USING(build_id)
+      LEFT JOIN worker_operation_models m ON m.operation_id=r.operation_id
+      WHERE r.operation_id=?1 AND r.attempt_id=?2 AND x.build_id=?3 AND b.mission_id=?4 AND x.project_id=?5 AND x.slice_id=?6
+      AND a.state='running' AND r.generation=a.version AND r.reaped=0 AND r.dispatch='dispatched'
+      AND k.intent IS NULL AND s.phase='build' AND s.resume_required=0 AND coalesce(m.selection,k.selection_json)=?7
+      AND CASE coalesce((SELECT mode FROM worker_modes WHERE build_id=x.build_id),'full_access')
+          WHEN 'full_access' THEN 2 WHEN 'accept_edits' THEN 1 WHEN 'ask_for_approval' THEN 0 ELSE -1 END >= ?8)",
+      params![r.operation_id,r.attempt.attempt_id,r.build.build_id,r.build.mission_id,r.attempt.project_id,r.slice.id,selection,match r.permission_mode {
+          crate::lifecycle_contract::PermissionMode::FullAccess=>2,crate::lifecycle_contract::PermissionMode::AcceptEdits=>1,
+          crate::lifecycle_contract::PermissionMode::AskForApproval=>0}],|r|r.get(0))
+}
+
+fn field<'a>(a: &'a Value, k: &str, max: usize) -> Result<&'a str, String> {
+    a[k].as_str()
+        .filter(|v| !v.trim().is_empty() && v.len() <= max && !v.contains('\0'))
+        .ok_or_else(|| format!("Invalid {k}"))
+}
+fn exact(a: &Value, keys: &[&str]) -> bool {
+    a.as_object()
+        .is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
+}
+impl DomainDispatcher for WorkerDispatcher {
+    fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
+        Some(self.approved.clone())
+    }
+    fn current(&self) -> Reply<'_, bool> {
+        Box::pin(async { self.valid() })
+    }
+    fn core_write_guard<'a>(&'a self, mut cancel: watch::Receiver<bool>) -> WriteLeaseFuture<'a> {
+        Box::pin(async move {
+            let guard = tokio::select! {biased; _=cancel.wait_for(|v|*v)=>return Err("Worker stopped".into()),g=self.write_lock.clone().lock_owned()=>g};
+            if !self.valid() || self.completed.get().is_some() {
+                return Err("Worker grant closed".into());
+            }
+            Ok(Box::new(guard) as Box<dyn Send>)
+        })
+    }
+    fn names(&self, _: CodemodeRole) -> Vec<String> {
+        [
+            "read_skill",
+            "update_todos",
+            "message_leader",
+            "manage_script",
+            "complete_task",
+        ]
+        .map(str::to_owned)
+        .into()
+    }
+    fn docs(&self, _: CodemodeRole) -> Vec<ToolDoc> {
+        vec![
+            doc(
+                "read_skill",
+                None,
+                "Read an enabled skill.",
+                "Use its exact name.",
+                "{name:'lint'}",
+                object("name:s"),
+                json!({}),
+            ),
+            doc(
+                "update_todos",
+                None,
+                "Replace this attempt's checklist.",
+                "At most 32 items.",
+                "{todos:[{text:'Compile',done:false}]}",
+                json!({"type":"object","properties":{"todos":{"type":"array","items":object("text:s done:b"),"maxItems":32}},"required":["todos"],"additionalProperties":false}),
+                json!({}),
+            ),
+            doc(
+                "message_leader",
+                None,
+                "Queue a note for the Mission Leader.",
+                "kind: progress, blocker, or question.",
+                "{kind:'progress',text:'Ready'}",
+                object("kind:s text:s"),
+                json!({}),
+            ),
+            catalog::manage_script_doc(),
+            doc(
+                "complete_task",
+                None,
+                "Checkpoint this slice and submit one report.",
+                "Only a clean, identified slice or safe tracked changes may finish.",
+                "{report:'Finished tests'}",
+                object("report:s"),
+                json!({}),
+            ),
+        ]
+    }
+    fn dispatch<'a>(
+        &'a self,
+        role: CodemodeRole,
+        name: &'a str,
+        args: Value,
+        cancel: watch::Receiver<bool>,
+    ) -> Reply<'a, Result<Value, String>> {
+        Box::pin(async move {
+            if role != CodemodeRole::BuildWorker
+                || !self.valid()
+                || *cancel.borrow()
+                || self.completed.get().is_some()
+            {
+                return Err("Worker grant closed".into());
+            }
+            if name == "read_skill" {
+                return toolkits::codemode_skill(self.run.data_root.clone(), args).await;
+            }
+            if name == "manage_script" {
+                return toolkits::scripts::invoke_codemode(
+                    self.run.data_root.clone(),
+                    &self.run.build.mission_id,
+                    &args,
+                )
+                .await;
+            }
+            let _lock = self.write_lock.lock().await;
+            if self.completed.get().is_some() || *cancel.borrow() || !self.valid() {
+                return Err("Worker grant closed".into());
+            }
+            if name == "complete_task" {
+                if !exact(&args, &["report"]) {
+                    return Err("Expected report".into());
+                }
+                let Ok(report) = field(&args, "report", 32768) else {
+                    return Ok(
+                        json!({"code":"precondition_failed","reason":"A nonempty report of at most 32 KiB is required"}),
+                    );
+                };
+                if let Err(reason) = checkpoint::seal(&self.run, &self.stamp, &cancel).await {
+                    return Ok(json!({"code":"precondition_failed","reason":reason}));
+                }
+                if *cancel.borrow() || !self.valid() {
+                    return Err("Worker grant closed".into());
+                }
+                let conn = self.db()?;
+                let tx = db::begin_immediate(&conn).map_err(|_| "Worker store busy")?;
+                if !live(&tx, &self.run).unwrap_or(false) {
+                    return Err("Worker grant closed".into());
+                }
+                tx.execute("INSERT INTO toolkit_worker_reports(operation_id,attempt_id,report) VALUES(?,?,?)",
+                    params![self.run.operation_id,self.run.attempt.attempt_id,args.to_string()]).map_err(|_|"Report already submitted")?;
+                tx.commit().map_err(|_| "Cannot record report")?;
+                self.completed
+                    .set(report.into())
+                    .map_err(|_| "Report already submitted")?;
+                return Ok(json!({"recorded":true,"verificationRequired":true}));
+            }
+            let conn = self.db()?;
+            let tx = db::begin_immediate(&conn).map_err(|_| "Worker store busy")?;
+            if !live(&tx, &self.run).unwrap_or(false) {
+                return Err("Worker grant closed".into());
+            }
+            let result = match name {
+                "update_todos"
+                    if exact(&args, &["todos"])
+                        && args["todos"].as_array().is_some_and(|xs| {
+                            xs.len() <= 32
+                                && xs.iter().all(|x| {
+                                    exact(x, &["text", "done"])
+                                        && field(x, "text", 256).is_ok()
+                                        && x["done"].is_boolean()
+                                })
+                        }) =>
+                {
+                    tx.execute("INSERT INTO toolkit_worker_todos VALUES(?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET operation_id=excluded.operation_id,items=excluded.items",
+                        params![self.run.attempt.attempt_id,self.run.operation_id,args["todos"].to_string()]).map_err(|_|"Cannot save checklist")?;
+                    json!({"updated":true})
+                }
+                "message_leader"
+                    if exact(&args, &["kind", "text"])
+                        && field(&args, "text", 4096).is_ok()
+                        && matches!(
+                            args["kind"].as_str(),
+                            Some("progress" | "question" | "blocker")
+                        ) =>
+                {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    tx.execute("INSERT INTO toolkit_leader_turns(turn_id,mission_id,build_id,round,source_operation,attempt_id,message,state)
+                        SELECT ?1,?2,build_id,round,?3,?4,?5,'queued' FROM lifecycle_state WHERE build_id=?6",
+                        params![id,self.run.build.mission_id,self.run.operation_id,self.run.attempt.attempt_id,args.to_string(),self.run.build.build_id]).map_err(|_|"Cannot queue Leader note")?;
+                    json!({"queued":true,"delivered":false,"turn_id":id})
+                }
+                _ => return Err("Invalid Worker tool arguments".into()),
+            };
+            tx.commit().map_err(|_| "Cannot commit Worker action")?;
+            Ok(result)
+        })
+    }
+}
+
+type ProviderFactory = Arc<
+    dyn Fn(&Harnesses, &RunRequest, CodemodePortConfig) -> sakti_runtime_contract::RunPort
+        + Send
+        + Sync,
+>;
+pub(crate) fn worker_port(
+    harnesses: Harnesses,
+    slots: Arc<SlotController>,
+    ws: Option<WsHub>,
+) -> WorkerPort {
+    assembled(
+        harnesses,
+        slots,
+        ws,
+        Arc::new(|h, r, c| port::codemode_port(h, &r.attempt_id, r.selection.clone(), c)),
+        None,
+    )
+}
+fn assembled(
+    harnesses: Harnesses,
+    slots: Arc<SlotController>,
+    ws: Option<WsHub>,
+    factory: ProviderFactory,
+    helper: Option<PathBuf>,
+) -> WorkerPort {
+    Arc::new(move |run, events, stop| {
+        let (host, slots, ws) = (harnesses.clone(), slots.clone(), ws.clone());
+        let (factory, helper) = (factory.clone(), helper.clone());
+        Box::pin(async move {
+            let pre = |code| RunFailure {
+                code,
+                dispatch: DispatchState::NotDispatched,
+            };
+            let post = |code| RunFailure {
+                code,
+                dispatch: DispatchState::Dispatched,
+            };
+            harnesses::roles::codemode_ready(&run.selection.configuration.agent_id).map_err(pre)?;
+            if run.data_root != host.root()
+                || run.checkpoint.is_some()
+                || run.answer.is_some()
+                || crate::work_slices::store::uuid(&run.operation_id).as_ref()
+                    != Some(&run.operation_id)
+                || run.cwd
+                    != crate::work_slices::trees::path(
+                        &run.data_root,
+                        &run.build.mission_id,
+                        &run.attempt.attempt_id,
+                    )
+            {
+                return Err(pre(E::PolicyUnsupported));
+            }
+            let slot = slots
+                .operation(&run.operation_id)
+                .ok_or_else(|| pre(E::PolicyUnsupported))?;
+            let r = run.clone();
+            let (scratch,stamp,binding,prompt,roots,supervisor)=tokio::task::spawn_blocking(move||{
+                git::exact(&r.cwd).map_err(|_|E::PolicyUnsupported)?;
+                let db=db::open(r.data_root.join("host.sqlite3"),db::Policy::Worker).map_err(|_|E::Unavailable)?;
+                let stamp:String=db.query_row("SELECT directory_id FROM lifecycle_worker_attempts WHERE attempt_id=?1 AND build_id=?2 AND path=?3",
+                    params![r.attempt.attempt_id,r.build.build_id,r.cwd.to_str()],|r|r.get(0)).map_err(|_|E::PolicyUnsupported)?;
+                if git::stamp(&r.cwd).ok().as_ref()!=Some(&stamp){return Err(E::PolicyUnsupported)}
+                let common: String=db.query_row("SELECT common_dir FROM projects WHERE project_id=?",[&r.attempt.project_id],|row|row.get(0)).map_err(|_|E::PolicyUnsupported)?;
+                let binding=Binding::capture(&r,common.into()).ok_or(E::PolicyUnsupported)?;
+                let roots=db.prepare("SELECT root_path FROM projects UNION SELECT common_dir FROM projects").and_then(|mut s|s.query_map([],|r|r.get::<_,String>(0).map(PathBuf::from))?.collect::<rusqlite::Result<Vec<_>>>()).map_err(|_|E::Unavailable)?;
+                let supervisor=match helper {None=>Supervisor::new(&r.data_root),Some(bin)=>Supervisor::with_helper_bin(&r.data_root,&bin)}.map_err(|_|E::Unavailable)?;
+                let p=r.data_root.join(format!("worker-{}",r.operation_id));
+                fs::DirBuilder::new().mode(0o700).create(&p).map_err(|_|E::PolicyUnsupported)?;
+                let scratch=PrivateDir(p.clone(),git::stamp(&p).map_err(|_|E::PolicyUnsupported)?);
+                let prompt=r.task_prompt(sakti_runtime_contract::prompts::worker(&json!({"operation":r.operation_id,"build":r.build,
+                    "attempt":r.attempt,"slice":r.slice,"specification":r.specification})),false)?;
+                Ok((scratch,stamp,binding,prompt,roots,supervisor))
+            }).await.map_err(|_|pre(E::Unavailable))?.map_err(pre)?;
+            let ch = Arc::new(Events {
+                ws,
+                id: run.attempt.attempt_id.clone(),
+                op: run.operation_id.clone(),
+                events: events.clone(),
+            });
+            let broker = ApprovalBroker::open(run.data_root.clone());
+            let switch = broker.clone();
+            let sr = run.clone();
+            let approved = Arc::new(ApprovalContext {
+                broker: broker.clone(),
+                mission_id: run.build.mission_id.clone(),
+                initial_mode: run.permission_mode,
+                can_switch_mode: true,
+                mode_switcher: Some(Arc::new(move |mode| {
+                    let b = switch.clone();
+                    let r = sr.clone();
+                    Box::pin(async move {
+                        b.commit_switch(&r.build.mission_id, &r.build.build_id, mode, |tx| {
+                            live(tx, &r)
+                        })
+                    })
+                })),
+                slot_releaser: Some(Arc::new(Pause {
+                    slot: slot.clone(),
+                    stop: stop.clone(),
+                })),
+            });
+            let domain = Arc::new(WorkerDispatcher {
+                run: run.clone(),
+                stamp,
+                binding,
+                approved,
+                completed: OnceLock::new(),
+                write_lock: Arc::default(),
+            });
+            let policy = Arc::new(PathPolicy {
+                role: CodemodeRole::BuildWorker,
+                host_data_dir: run.data_root.clone(),
+                home_dir: std::env::var_os("HOME").map(PathBuf::from),
+                projects: vec![ProjectMount {
+                    project_id: run.attempt.project_id.clone(),
+                    name: run.slice.title.clone(),
+                    worktree_root: run.cwd.clone(),
+                    pinned_commit: None,
+                }],
+                other_registered_project_roots: roots,
+                allowed_external_roots: None,
+            });
+            let config = CodemodePortConfig {
+                scope: Scope::Worker,
+                conversation_id: ch.id.clone(),
+                turn_id: ch.op.clone(),
+                policy,
+                registry: Arc::new(CodemodeRegistry::default()),
+                domain: Some(domain.clone()),
+                index: None,
+                events: ch.clone(),
+                supervisor,
+            };
+            let req=RunRequest{attempt_id:ch.op.clone(),selection:run.selection.clone(),data_dir:run.data_root.clone(),
+                cwd:scratch.0.clone(),purpose:RunPurpose::Worker,history:vec![],prompt,
+                instructions:"Work only on the assigned slice. Use tools.complete_task({report}) when ready; the Host checkpoints the assigned Worker branch. No provider-local tools.".into()};
+            let (signals, mut sr) = mpsc::channel(8);
+            let provider = toolkits::WORKER_BINDING.sync_scope(
+                toolkits::WorkerChannel {
+                    events: signals,
+                    pause: slot.clock(),
+                },
+                || factory(&host, &req, config),
+            );
+            let (tx, mut rx) = mpsc::channel(16);
+            let relay = async {
+                let (mut open, mut texts) = (true, true);
+                while open || texts {
+                    let evt = tokio::select! {biased;
+                        s=sr.recv(),if open=>match s{Some(WorkerSignal::Launched(p,a))=>WorkerEvent::Launched(p,a),
+                            Some(WorkerSignal::Dispatch(a))=>WorkerEvent::Dispatch(a),Some(WorkerSignal::ReapFailed)=>WorkerEvent::ReapFailed,
+                            Some(WorkerSignal::Text(_))=>continue,None=>{open=false;continue}},
+                        s=rx.recv(),if texts=>match s{Some(RunEvent::TextDelta(delta))=>{
+                            ch.send(Event::TextDelta{delta:delta.clone()}); WorkerEvent::Text(delta)
+                        },None=>{texts=false;continue}},
+                    };
+                    if events.send(evt).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let invoke = async move { provider(req, tx, stop).await };
+            let (result, ()) = tokio::join!(invoke, relay);
+            broker.interrupt_conversation(Scope::Worker, &run.attempt.attempt_id);
+            result?;
+            if let Some(report) = domain.completed.get() {
+                let (tx, rx) = oneshot::channel();
+                events
+                    .send(WorkerEvent::CompletionReport(report.clone(), tx))
+                    .await
+                    .map_err(|_| post(E::Cancelled))?;
+                rx.await.map_err(|_| post(E::Protocol))?;
+            } else if run.follow_up.is_none() {
+                return Err(post(E::Protocol));
+            }
+            Ok(())
+        })
+    })
+}
+
+#[cfg(test)]
+#[allow(dead_code, reason = "Used by worker_codemode integration test")]
+pub(crate) fn fixture_port(
+    h: Harnesses,
+    slots: Arc<SlotController>,
+    ws: WsHub,
+    helper: PathBuf,
+    f: ProviderFactory,
+) -> WorkerPort {
+    assembled(h, slots, Some(ws), f, Some(helper))
+}

@@ -1,14 +1,10 @@
 use crate::{
-    worker_execution::{
-        Service, WorkerEvent, WorkerPort,
-        restricted::{self, RestrictedPiPort},
-    },
+    worker_execution::{Service, WorkerEvent, WorkerPort, restricted},
     worker_execution_fixtures::{Case, Http},
 };
 use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure};
-use std::{path::Path, process::Stdio, sync::Arc};
+use std::sync::Arc;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::{mpsc, oneshot},
 };
@@ -35,72 +31,82 @@ pub fn service(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>
 
 pub fn v11(f: &Case, case: &'static str) -> (Service, mpsc::Receiver<String>) {
     let (result, rx) = mpsc::channel(8);
-    let restricted: RestrictedPiPort = Arc::new(move |run, events, mut stop, policy| {
+    // Exercise the historical v11 HTTP/SQLite contract, not a provider hook.
+    let port: WorkerPort = Arc::new(move |run, events, mut stop| {
         let result = result.clone();
         Box::pin(async move {
-            assert_eq!(run.selection.configuration.agent_id, "pi");
-            assert!(run.answer.is_none() && run.checkpoint.is_none());
-            assert_eq!(
-                std::fs::read_to_string(&policy.extension_path).unwrap(),
-                restricted::pi::extension_source()
-            );
+            let error = || RunFailure {
+                code: RunErrorCode::Protocol,
+                dispatch: DispatchState::Dispatched,
+            };
             if run.attempt.slice_id != "api" {
                 let _ = stop.wait_for(|s| *s).await;
                 return Ok(());
             }
-            let mut child = Command::new("python3")
-                .arg(
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("tests/worker_restricted_fixtures/peer.py"),
-                )
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap())
-                .env("SAKTI_PI_SOCKET", policy.socket_path)
-                .env("SAKTI_PI_SECRET", policy.secret)
-                .env("CASE", case)
-                .current_dir(&run.cwd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+            let mut child = Command::new("sleep")
+                .arg("60")
                 .process_group(0)
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
-            let (tx, ack) = oneshot::channel();
-            events
-                .send(WorkerEvent::Launched(child.id().unwrap(), tx))
-                .await
-                .unwrap();
-            ack.await.unwrap();
-            let (tx, ack) = oneshot::channel();
-            events.send(WorkerEvent::Dispatch(tx)).await.unwrap();
-            ack.await.unwrap();
-            drop(child.stdin.take());
-            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-            loop {
-                tokio::select! {
-                    _ = async { stop.wait_for(|v| *v).await.map(|_| ()) } => {
-                        let _ = child.kill().await;
-                        break;
-                    }
-                    line = lines.next_line() => match line.unwrap() {
-                        Some(line) => result.send(line).await.unwrap(),
-                        None => break,
-                    }
+            let routine = async {
+                for pid in [child.id(), None] {
+                    let (ack, rx) = oneshot::channel();
+                    let event = match pid {
+                        Some(id) => WorkerEvent::Launched(id, ack),
+                        None => WorkerEvent::Dispatch(ack),
+                    };
+                    events.send(event).await.map_err(|_| error())?;
+                    rx.await.map_err(|_| error())?;
                 }
-            }
-            let status = child.wait().await.unwrap();
-            if status.success() {
-                Ok(())
-            } else {
-                Err(RunFailure {
-                    code: RunErrorCode::Protocol,
-                    dispatch: DispatchState::Dispatched,
-                })
-            }
+                for i in 0..(if case == "two" { 2 } else { 1 }) {
+                    let mut proof = crate::worker_runtime_contract::PermissionProof {
+                        attempt_id: run.attempt.attempt_id.clone(),
+                        permission_id: uuid::Uuid::new_v4().to_string(),
+                        action_sha256: format!("{:064x}", i + 1),
+                        context_sha256:
+                            crate::worker_execution::native_resume::evidence::bridge_context(&run)
+                                .unwrap(),
+                    };
+                    match case {
+                        "bad-id" => proof.permission_id = "invalid".into(),
+                        "bad-hash" => proof.action_sha256 = "bad".into(),
+                        "bad-context" => proof.context_sha256 = "f".repeat(64),
+                        _ => {}
+                    }
+                    let (ack, rx) = oneshot::channel();
+                    events
+                        .send(WorkerEvent::RequestAction {
+                            proof: proof.clone(),
+                            summary: "Historical action".into(),
+                            ack,
+                        })
+                        .await
+                        .map_err(|_| error())?;
+                    if !rx.await.map_err(|_| error())? {
+                        return Err(error());
+                    }
+                    let (ack, rx) = oneshot::channel();
+                    events
+                        .send(WorkerEvent::AuthorizeAction { proof, ack })
+                        .await
+                        .map_err(|_| error())?;
+                    let allowed = rx.await.map_err(|_| error())?;
+                    result
+                        .send(if allowed { "allow" } else { "deny" }.into())
+                        .await
+                        .unwrap();
+                }
+                if case == "loss" { Err(error()) } else { Ok(()) }
+            };
+            let outcome =
+                tokio::select! { biased; _=stop.wait_for(|s|*s)=>Err(error()), v=routine=>v};
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            outcome
         })
     });
-    let full: WorkerPort = Arc::new(|_, _, _| panic!("restricted request escalated"));
-    let s = f.service(restricted::wrap(full, restricted));
+    let s = f.service(port);
     f.db().execute_batch(restricted::SCHEMA).unwrap();
     (s, rx)
 }

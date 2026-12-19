@@ -137,6 +137,14 @@ pub(super) fn builtins() -> Vec<ToolDoc> {
             "path:s removed:b",
         ),
         (
+            "bash",
+            "Execute a shell command in the selected sandboxed worktree.",
+            "No network or host home. Nonzero exit is returned as data.",
+            "{command:'pwd'}",
+            "command:s cwd?:s timeout_ms?:n",
+            "output:s exit_code:n truncated:b wall_time_ms:n overflow_id?:nullable",
+        ),
+        (
             "git_status",
             "Summarize staged, unstaged and untracked paths.",
             "A pinned review has no mutable index.",
@@ -193,4 +201,16 @@ pub(super) fn builtins() -> Vec<ToolDoc> {
         .collect();
     tools.extend(super::codedb_tools::documents());
     tools
+}
+
+pub(crate) fn manage_script_doc() -> ToolDoc {
+    doc(
+        "manage_script",
+        None,
+        "Manage configured scripts in the authorized project.",
+        "Use an existing script ID for run, restart or stop.",
+        "{action:'status'}",
+        object("action:s script_id?:s"),
+        json!({}),
+    )
 }
