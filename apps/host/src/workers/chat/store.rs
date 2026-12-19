@@ -623,6 +623,12 @@ fn activity(
                 path: row.get(2)?,
                 status,
                 explore_run: None,
+                parent_script_id: None,
+                project: None,
+                target_summary: None,
+                detail_preview: None,
+                duration_ms: None,
+                parallel_group: None,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -633,6 +639,8 @@ fn activity(
         ended_ms,
         calls,
         truncated,
+        scripts: Vec::new(),
+        pending_approval: None,
     }))
 }
 

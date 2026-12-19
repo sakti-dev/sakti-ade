@@ -1,4 +1,5 @@
 mod agents;
+mod codemode;
 mod config;
 mod context_http;
 mod db;

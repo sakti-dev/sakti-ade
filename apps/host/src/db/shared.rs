@@ -9,6 +9,12 @@ use std::{path::Path, time::Duration};
     reason = "Standalone test binaries mount only the services they exercise"
 )]
 pub(crate) mod activity;
+#[path = "codemode.rs"]
+#[allow(
+    dead_code,
+    reason = "Wave 1 persistence layer; wired by Wave 2-4 services"
+)]
+pub(crate) mod codemode;
 #[path = "conversation_context.rs"]
 #[cfg_attr(
     test,

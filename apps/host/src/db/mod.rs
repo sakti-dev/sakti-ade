@@ -19,7 +19,7 @@ mod shared;
 #[cfg(test)]
 use crate::builds::db as shared;
 pub(crate) use shared::{
-    Policy, activity, begin_immediate, contended, conversation_context, open, plan,
+    Policy, activity, begin_immediate, codemode, contended, conversation_context, open, plan,
 };
 
 /// Within a version, preserve the individual execute_batch calls. A failure
@@ -158,6 +158,7 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
             [],
         )?;
         activity::install(&tx)?;
+        codemode::install(&tx)?;
         conversation_context::install(&tx)?;
         // IF NOT EXISTS must not hide a table-name collision on upgrade.
         tx.prepare("SELECT request_id,proposal FROM toolkit_plan_decisions")?;

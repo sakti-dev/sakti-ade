@@ -1,0 +1,204 @@
+#![allow(
+    dead_code,
+    reason = "Wave 1 Code Mode registry & core bindings; wired by Wave 2 supervisor"
+)]
+
+mod catalog;
+pub(crate) mod codedb_tools;
+pub(crate) mod declarations;
+pub(crate) mod formatter;
+mod fs_tools;
+mod git_tools;
+pub(crate) mod paths;
+pub(crate) mod roles;
+mod scan;
+#[cfg(test)]
+mod tests;
+
+use codedb_tools::CodeDbInvoker;
+use declarations::{NamespaceDoc, ToolDoc};
+use paths::PathPolicy;
+use roles::{CodemodeRole, capabilities};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, io};
+
+#[derive(Debug)]
+pub(crate) struct ToolError(pub Value);
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        Self(json!({"code":"tool_error","message":message}))
+    }
+}
+impl From<&str> for ToolError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+impl From<io::Error> for ToolError {
+    fn from(e: io::Error) -> Self {
+        format!("filesystem operation failed: {}", e.kind()).into()
+    }
+}
+type Result<T> = std::result::Result<T, ToolError>;
+
+pub(crate) struct CodemodeRegistry {
+    tools: BTreeMap<String, ToolDoc>,
+    namespaces: BTreeMap<String, NamespaceDoc>,
+    locks: fs_tools::FileLockMap,
+}
+
+impl Default for CodemodeRegistry {
+    fn default() -> Self {
+        let namespaces = [
+            catalog::ns(
+                "git",
+                "Read-only repository history and changes.",
+                "Select a Project. Verify uses only its pinned snapshot.",
+            ),
+            catalog::ns(
+                "codedb",
+                "Project-local semantic index.",
+                "Start with codedb_context. Fall back to grep, find and read when not indexed.",
+            ),
+        ];
+        Self {
+            tools: catalog::builtins()
+                .into_iter()
+                .map(|t| (t.name.clone(), t))
+                .collect(),
+            namespaces: namespaces
+                .into_iter()
+                .map(|n| (n.name.clone(), n))
+                .collect(),
+            locks: Default::default(),
+        }
+    }
+}
+
+impl CodemodeRegistry {
+    // Host-owned additive catalog. Discovery is not permission to dispatch MCP.
+    // Wave 2 must route these via its independent, per-call capability grant.
+    pub(crate) fn register_mcp(&mut self, ns: NamespaceDoc, tools: Vec<ToolDoc>) -> Result<()> {
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        if !ns.is_mcp
+            || !ns.name.starts_with("mcp_")
+            || !valid(&ns.name)
+            || self.namespaces.contains_key(&ns.name)
+            || tools.iter().any(|t| {
+                !t.is_mcp
+                    || t.namespace.as_ref() != Some(&ns.name)
+                    || !valid(&t.name)
+                    || !t.name.starts_with(&format!("{}_", ns.name))
+                    || self.tools.contains_key(&t.name)
+                    || !seen.insert(t.name.clone())
+            })
+        {
+            return Err("invalid or duplicate MCP catalog".into());
+        }
+        self.namespaces.insert(ns.name.clone(), ns);
+        self.tools
+            .extend(tools.into_iter().map(|t| (t.name.clone(), t)));
+        Ok(())
+    }
+
+    fn visible(&self, role: CodemodeRole) -> impl Iterator<Item = &ToolDoc> {
+        let cap = capabilities(role);
+        self.tools.values().filter(move |t| {
+            if t.is_mcp {
+                return cap.allow_additive_native_tools;
+            }
+            if !cap.allow_read_tools {
+                return false;
+            }
+            match t.name.as_str() {
+                "edit" | "write" | "move" | "rm" => cap.allow_write_tools,
+                _ if t.namespace.as_deref() == Some("codedb") => !cap.commit_pinned_only,
+                _ => true,
+            }
+        })
+    }
+
+    pub(crate) async fn execute_core_tool<I: CodeDbInvoker>(
+        &self,
+        policy: &PathPolicy,
+        name: &str,
+        args: Value,
+        index: &I,
+    ) -> Result<Value> {
+        let doc = self
+            .visible(policy.role)
+            .find(|t| t.name == name && !t.is_mcp)
+            .ok_or("not an authorized core binding")?;
+        let args = fs_tools::normalize(name, args)?;
+        check(&doc.input_schema, &args)?;
+        if doc.namespace.as_deref() == Some("codedb") {
+            return codedb_tools::call(index, policy, name, args).await;
+        }
+        let locks = self.locks.acquire(policy, name, &args).await?;
+        let policy = policy.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // Own guards in the blocking job. A dropped caller must not unlock a mutation mid-write.
+            let held = locks;
+            if name.starts_with("git_") {
+                git_tools::execute(&policy, &name, &args)
+            } else {
+                fs_tools::execute(&policy, &name, &args, &held)
+            }
+        })
+        .await
+        .map_err(|_| ToolError::from("Host binding interrupted"))?
+    }
+}
+
+// Closed schemas for built-in arguments only; reject unknown keys before IO.
+fn check(schema: &Value, v: &Value) -> Result<()> {
+    let valid = match schema["type"].as_str() {
+        Some("object") => {
+            let m = v.as_object().ok_or("expected an object")?;
+            let props = &schema["properties"];
+            if schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|k| !m.contains_key(k.as_str().unwrap_or("")))
+            {
+                return Err("missing required argument".into());
+            }
+            for (k, v) in m {
+                check(props.get(k).ok_or("unknown argument")?, v)?;
+            }
+            true
+        }
+        Some("array") => {
+            for val in v.as_array().ok_or("expected an array")? {
+                check(&schema["items"], val)?;
+            }
+            true
+        }
+        Some("string") => v.as_str().is_some_and(|s| {
+            s.chars().count() >= schema["minLength"].as_u64().unwrap_or(0) as usize
+                && s.chars().count() <= schema["maxLength"].as_u64().unwrap_or(u64::MAX) as usize
+                && schema["enum"]
+                    .as_array()
+                    .is_none_or(|vals| vals.contains(v))
+        }),
+        Some("integer") => v.as_u64().is_some_and(|n| {
+            n >= schema["minimum"].as_u64().unwrap_or(0)
+                && n <= schema["maximum"].as_u64().unwrap_or(u64::MAX)
+        }),
+        Some("boolean") => v.is_boolean(),
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err("invalid argument value".into())
+    }
+}

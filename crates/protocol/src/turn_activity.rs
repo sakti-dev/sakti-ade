@@ -28,6 +28,7 @@ impl ToolKind {
 #[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
     Running,
+    PendingApproval,
     Completed,
     Failed,
     Interrupted,
@@ -57,6 +58,18 @@ pub struct ToolActivity {
     pub status: ToolStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explore_run: Option<SubagentRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_script_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_group: Option<String>,
 }
 
 /// Bounded activity associated with one conversation turn.
@@ -66,4 +79,8 @@ pub struct TurnActivity {
     pub ended_ms: Option<u64>,
     pub calls: Vec<ToolActivity>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<crate::CodemodeScriptSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<crate::PendingApprovalCard>,
 }

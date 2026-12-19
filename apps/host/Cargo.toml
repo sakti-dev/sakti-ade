@@ -31,3 +31,7 @@ libc = "0.2"
 skill = { version = "=0.8.3", default-features = false, features = ["network"] }
 serde_yml = "0.0.12"
 tempfile = "3"
+globset = "0.4"
+ignore = "0.4"
+regex = "1"
+similar = "2"

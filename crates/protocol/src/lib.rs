@@ -27,6 +27,9 @@ impl HealthResponse {
     }
 }
 
+mod codemode;
+pub use codemode::*;
+
 mod exploration;
 mod plan;
 mod project;
