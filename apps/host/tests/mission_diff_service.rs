@@ -5,6 +5,9 @@
 )]
 #[path = "../src/db/shared.rs"]
 mod db;
+#[allow(dead_code)]
+#[path = "../src/missions/contract/mod.rs"]
+mod lifecycle_contract;
 mod mission_diff_fixtures;
 #[path = "../src/missions/diffs/mod.rs"]
 mod mission_diffs;
@@ -127,6 +130,56 @@ async fn mission_git_collects_current_workers_and_omits_integrated_attempts() {
     let workers = updated["projects"][0]["workers"].as_array().unwrap();
     assert_eq!(workers.len(), 1);
     assert_eq!(workers[0]["attempt_id"], two);
+    let historical = http
+        .mission_route(MISSION, &format!("git?attempt={one}"), 200)
+        .await;
+    let scoped = &historical["projects"][0];
+    assert!(scoped["changes"].is_null());
+    assert_eq!(scoped["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["workers"][0]["attempt_id"], one);
+    assert_eq!(
+        scoped["workers"][0]["changes"]["staged"]["entries"][0]["path"],
+        "tracked"
+    );
+
+    let review = "eed01234-0000-4000-8000-000000000003";
+    db.execute(
+        "INSERT INTO lifecycle_state VALUES(?,'in_review',1,1,?,0,NULL)",
+        params![BUILD, review],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO lifecycle_reviews VALUES(?,?,1,?,NULL)",
+        params![
+            review,
+            BUILD,
+            json!({
+              "build": {"mission_id":MISSION,"build_id":BUILD,"spec_revision":1},
+              "review_id":review,"round":1,"projects":[{
+               "project_id":PROJECT,"mission_commit":mission_tip,"target_branch":"refs/heads/main",
+               "target_commit":f.base,"merged_commit":null,
+              }],
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    fs::write(f.tree.join("unreviewed"), "local edit").unwrap();
+    let read_review = || async {
+        http.mission_route(MISSION, &format!("git?review={review}"), 200)
+            .await
+    };
+    let verified = read_review().await;
+    let verified = &verified["projects"][0];
+    assert_eq!(
+        verified["changes"]["integrated"]["entries"][0]["path"],
+        "integrated.txt"
+    );
+    assert_eq!(verified["changes"]["untracked"]["entries"], json!([]));
+    assert_eq!(verified["workers"], json!([]));
+    git(&f.tree, &["add", "unreviewed"]);
+    git(&f.tree, &["commit", "-qm", "unreviewed"]);
+    assert_eq!(read_review().await["projects"][0]["status"], "unavailable");
     assert!(f.wakes().await.is_empty());
 }
 

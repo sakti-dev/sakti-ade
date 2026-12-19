@@ -1,5 +1,4 @@
-//! Project-scoped setup conversation and human approval. The agent drafts
-//! configuration from bounded evidence; only the completion action writes Git.
+//! Conversational Project setup with a reviewed worktree and local integration.
 mod git;
 
 use axum::{
@@ -14,8 +13,13 @@ use sakti_runtime_contract::prompts;
 use sakti_runtime_contract::{ContextExchange, RunEvent, RunPurpose, RunRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Arc};
-use tokio::sync::{mpsc, watch};
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
+use tokio::sync::{Mutex, mpsc, watch};
 use uuid::Uuid;
 
 use crate::{
@@ -78,31 +82,66 @@ struct Service {
     agents: Agents,
     harnesses: crate::harnesses::Harnesses,
     stop: watch::Receiver<bool>,
+    mutations: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Files {
-    agents_md: Option<String>,
-    config: Option<crate::projects::settings::Settings>,
+struct Edit {
+    path: String,
+    #[serde(deserialize_with = "nullable_content")]
+    content: Option<String>,
 }
-impl Files {
-    fn entries(&self) -> Vec<(&'static str, String)> {
-        let mut files = Vec::with_capacity(2);
-        if let Some(text) = &self.agents_md {
-            files.push((git::AGENTS, text.clone()));
-        }
-        if let Some(config) = &self.config {
-            files.push((
-                git::CONFIG,
-                format!(
-                    "{}\n",
-                    serde_json::to_string_pretty(config).expect("typed setup config")
-                ),
-            ));
-        }
-        files
+fn nullable_content<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Option::deserialize(value)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Proposal {
+    summary: String,
+    edits: Vec<Edit>,
+    workflow: Option<[Vec<String>; 4]>,
+}
+
+impl Proposal {
+    fn valid(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        !self.summary.trim().is_empty()
+            && self.summary.len() <= 8192
+            && self.edits.len() <= 16
+            && self.edits.iter().all(|edit| {
+                let path = edit.path.as_str();
+                let reference = path
+                    .strip_prefix(".sakti/reference/")
+                    .is_some_and(|rest| !rest.contains('/'));
+                let markdown = path.ends_with(".md") && (!path.contains('/') || reference);
+                git::relative(path)
+                    && seen.insert(path)
+                    && (markdown || path == git::CONFIG)
+                    && edit
+                        .content
+                        .as_ref()
+                        .is_none_or(|text| !text.contains('\0') && text.len() <= 24 * 1024)
+                    && (path != git::CONFIG
+                        || edit.content.as_ref().is_some_and(|text| {
+                            serde_json::from_str::<crate::projects::settings::Settings>(text)
+                                .is_ok_and(|config| config.valid())
+                        }))
+            })
     }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Review {
+    id: String,
+    proposal: Proposal,
+    confirmed: bool,
+    diff: Option<Value>,
+    #[serde(default)]
+    workflow: Option<workflow_skills::Workflow>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -117,10 +156,11 @@ struct Session {
     attempt: String,
     state: Phase,
     history: Vec<Exchange>,
-    draft: Option<Files>,
-    notice: Option<String>,
     #[serde(default)]
-    workflow_round: Option<workflow_skills::Round>,
+    baseline: String,
+    #[serde(default)]
+    review: Option<Review>,
+    notice: Option<String>,
     #[serde(default)]
     workflow: Option<workflow_skills::Workflow>,
 }
@@ -146,6 +186,9 @@ enum Action {
     Message {
         text: String,
     },
+    Confirm {
+        proposal_id: String,
+    },
     Complete {
         attempt: String,
     },
@@ -154,11 +197,18 @@ enum Action {
 enum Next {
     Prepared,
     Complete,
-    Discuss,
-    Run(Box<RunRequest>, bool, bool),
+    Run(Box<RunRequest>, GitCheckout, Turn),
 }
 
-const INITIAL: &str = "Start the Project setup conversation. Review the attached Project evidence and ask me about any missing decision before staging a draft.";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Research,
+    Discuss,
+    Ready,
+}
+
+const INITIAL: &str = "Investigate this Project and tell me what you learned. Ask whether your understanding is correct.";
+const CONFIRMED: &str = "I confirm the exact setup proposal shown in chat. Check the prepared changes and call onboarding_ready.";
 
 pub(crate) fn router(
     root: PathBuf,
@@ -180,6 +230,7 @@ pub(crate) fn router(
             agents,
             harnesses,
             stop,
+            mutations: Arc::default(),
         })
 }
 
@@ -249,10 +300,19 @@ fn load(conn: &Connection, project: &str) -> Result<Option<Session>> {
             |r| r.get(0),
         )
         .optional()?;
-    raw.as_deref()
+    let mut session: Option<Session> = raw
+        .as_deref()
         .map(serde_json::from_str)
         .transpose()
-        .map_err(Into::into)
+        .map_err(Error::from)?;
+    if let Some(session) = &mut session
+        && session.state == Phase::Ready
+        && session.review.is_none()
+    {
+        session.state = Phase::Discussing;
+        session.notice = Some("Discuss the setup again to create a reviewable proposal.".into());
+    }
+    Ok(session)
 }
 
 fn save(conn: &Connection, project: &str, session: &Session) -> Result<()> {
@@ -274,14 +334,26 @@ async fn status(
         if let Some(session) = session {
             let mut visible = serde_json::to_value(&session)?;
             if let Some(fields) = visible.as_object_mut() {
-                fields.remove("workflow_round");
+                fields.remove("review");
+                fields.remove("baseline");
                 fields.remove("workflow");
             }
             visible["workflow_summary"] = json!(session.workflow.as_ref().map(|w| w.notes()));
+            visible["branch"] = json!(session.branch.trim_start_matches("refs/heads/"));
+            if let Some(review) = &session.review {
+                visible["proposal"] = json!({
+                    "id": review.id, "summary": review.proposal.summary, "confirmed": review.confirmed,
+                    "paths": review.proposal.edits.iter().map(|edit| &edit.path).collect::<Vec<_>>(),
+                    "workflow_summary": review.workflow.as_ref().map(|workflow| workflow.notes()),
+                });
+                if let Some(diff) = &review.diff {
+                    visible["changes"] = json!(diff);
+                }
+            }
             return Ok(Json(json!({"mission_id":mission_id,"session":visible})));
         }
         let repo = checkout(&conn, &project)?;
-        let (agents, config, _) = git::evidence(&repo.root)?;
+        let (agents, config) = git::existing_setup(&repo.root)?;
         let changes = git::changes(&repo)?;
         Ok(Json(
             json!({"mission_id":mission_id,"session":null,"changes":changes,"has_agents":agents,"has_config":config}),
@@ -294,6 +366,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|_| Error::Store)?
+}
+
+fn insert_mission(conn: &Connection, project: &str, mission: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)",
+        (mission, project),
+    )?;
+    Ok(())
 }
 
 async fn mutate(
@@ -322,26 +402,37 @@ async fn mutate(
                 .map_err(|_| Error::Runtime)?,
         )
     };
+    let lock = {
+        let mut mutations = service.mutations.lock().await;
+        mutations.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = mutations.get(&project).and_then(Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::new(Mutex::new(()));
+            mutations.insert(project.clone(), Arc::downgrade(&lock));
+            lock
+        }
+    };
+    let mutation = lock.lock_owned().await;
     let root = service.root.clone();
     let key = project.clone();
     let request = blocking(move || {
+        let _mutation = mutation;
         let mut conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let repo = checkout(&tx, &key)?;
-        let saved = load(&tx, &key)?;
+        let repo = checkout(&conn, &key)?;
+        let saved = load(&conn, &key)?;
         let current_branch = git::branch(&repo)?;
-        let (agents, config, evidence) = git::evidence(&repo.root)?;
-        if matches!(action, Action::Prepare | Action::Start { .. }) {
-            tx.execute(
-                "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)
-                 ON CONFLICT(project_id) DO NOTHING",
-                (Uuid::new_v4().to_string(), &key),
-            )?;
-        }
-        let id = mission_id(&tx,&key)?.ok_or(Error::Unknown)?;
-        let (mut session, prompt) = match action {
+        let existing = mission_id(&conn, &key)?;
+        let id = match &existing {
+            Some(id) => id.clone(),
+            None if matches!(action, Action::Prepare | Action::Start { .. }) => Uuid::new_v4().to_string(),
+            None => return Err(Error::Unknown),
+        };
+        let (mut session, prompt, turn) = match action {
             Action::Prepare => {
-                tx.commit()?;
+                if existing.is_none() {
+                    insert_mission(&conn, &key, &id)?;
+                }
                 return Ok((id,Next::Prepared));
             }
             Action::Complete { attempt } => {
@@ -352,11 +443,16 @@ async fn mutate(
                 if session.attempt != attempt || session.state != Phase::Ready {
                     return Err(Error::Conflict);
                 }
-                let draft = session.draft.as_ref().ok_or(Error::Conflict)?;
-                git::complete(&repo, &session.branch, draft)?;
+                let review = session.review.as_ref().filter(|review| review.confirmed).ok_or(Error::Conflict)?;
+                review.validate_skills(&conn, &root)?;
+                let diff = review.diff.as_ref().ok_or(Error::Conflict)?;
+                let tree = git::identify(&repo, &worktree_path(&root, &id, review))?;
+                git::complete(&repo, &tree, &session.branch, &session.baseline, &review.proposal.edits, diff)?;
+                if let Some(workflow) = session.review.as_mut().and_then(|review| review.workflow.take()) {
+                    session.workflow = Some(workflow);
+                }
                 session.state = Phase::Done;
-                save(&tx, &key, &session)?;
-                tx.commit()?;
+                save(&conn, &key, &session)?;
                 return Ok((id,Next::Complete));
             }
             Action::Start { token, commit_existing } => {
@@ -372,51 +468,59 @@ async fn mutate(
                 if commit_existing {
                     git::commit_existing(&repo.root)?;
                 }
-                let mut session = Session {
+                let session = Session {
                     branch: current_branch,
                     attempt: String::new(),
                     state: Phase::Running,
                     history: Vec::new(),
-                    draft: None,
+                    baseline: checkout(&conn, &key)?.commit,
+                    review: None,
                     notice: None,
-                    workflow_round: None,
                     workflow: None,
                 };
-                if let Some((round, question)) = workflow_skills::round(&tx, &root) {
-                    session.attempt = Uuid::new_v4().to_string();
-                    session.state = Phase::Discussing;
-                    session.workflow_round = Some(round);
-                    session.history.push(Exchange {
-                        user: "Set up this Project.".into(),
-                        assistant: question,
-                    });
-                    save(&tx, &key, &session)?;
-                    tx.commit()?;
-                    return Ok((id,Next::Discuss));
+                (session, INITIAL.to_owned(), Turn::Research)
+            }
+            Action::Confirm { proposal_id } => {
+                let mut session = saved.ok_or(Error::Conflict)?;
+                if session.branch != current_branch || session.baseline != repo.commit
+                    || !matches!(session.state, Phase::Discussing | Phase::Failed)
+                {
+                    return Err(Error::Conflict);
                 }
-                (session, INITIAL.to_owned())
+                let review = session.review.as_mut().filter(|review| review.id == proposal_id).ok_or(Error::Conflict)?;
+                review.validate_skills(&conn, &root)?;
+                let path = worktree_path(&root, &id, review);
+                if !review.confirmed {
+                    fs::create_dir_all(path.parent().ok_or(Error::Store)?).map_err(|_| Error::Store)?;
+                    git::worktree(&repo, &path)?;
+                    let tree = git::identify(&repo, &path)?;
+                    git::materialize(&tree, &session.baseline, &review.proposal.edits)?;
+                    review.confirmed = true;
+                }
+                (session, CONFIRMED.to_owned(), Turn::Ready)
             }
             Action::Message { text } => {
                 let mut session = saved.ok_or(Error::Conflict)?;
                 if session.branch != current_branch || matches!(session.state, Phase::Running | Phase::Done) {
                     return Err(Error::Conflict);
                 }
-                if text.trim().is_empty() || text.len() > 8192 || session.history.len() >= 16 {
+                if text.trim().is_empty() || text.len() > 8192 {
                     return Err(Error::Invalid);
                 }
-                if let Some(ref round) = session.workflow_round {
-                    let Some(workflow) = round.parse(&text) else {
-                        session.notice = Some("Answer Q1 through Q4 with yes, none, or listed skill names. You can also reply skip.".into());
-                        save(&tx, &key, &session)?;
-                        tx.commit()?;
-                        return Ok((id,Next::Discuss));
-                    };
-                    session.workflow = Some(workflow);
-                    session.workflow_round = None;
+                if session.baseline.is_empty() {
+                    session.baseline.clone_from(&repo.commit);
                 }
-                (session, text)
+                session.review = None;
+                let turn = if session.history.len() < 2 { Turn::Research } else { Turn::Discuss };
+                (session, text, turn)
             }
         };
+        let mut pinned = repo;
+        pinned.commit.clone_from(&session.baseline);
+        let skills = workflow_skills::round(&conn, &root).map_or_else(
+            || "No enabled managed skills are available.".to_owned(),
+            |(_, text)| text,
+        );
         let attempt = Uuid::new_v4().to_string();
         let cwd = root.join(format!("onboarding-{attempt}"));
         #[cfg(unix)]
@@ -447,10 +551,20 @@ async fn mutate(
             user: prompt.clone(),
             assistant: String::new(),
         });
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if existing.is_none() {
+            insert_mission(&tx, &key, &id)?;
+        }
         save(&tx, &key, &session)?;
         tx.commit()?;
+        let task = match turn {
+            Turn::Research if session.history.len() == 1 => "Use inspect_project to investigate actual source and docs. Explain your understanding and ask the user to confirm or correct it. Do not submit a proposal.",
+            Turn::Research => "Resolve the user's feedback on your understanding. Discuss AGENTS.md, scripts, project documentation and required skills per phase. Do not submit a proposal yet.",
+            Turn::Discuss => "Continue discussing outstanding choices. Once aligned, use propose_onboarding_setup with the user-visible summary and exact edits. Then ask for explicit confirmation.",
+            Turn::Ready => "Sakti already applied the exact confirmed edits to its onboarding worktree. Make no further changes. Call onboarding_ready with an empty object and tell the user to review Changes and select Complete.",
+        };
         let instructions = format!(
-            "{}\n\nAGENTS.md exists: {agents}. Configuration exists: {config}.\nEvidence: {evidence}",
+            "{}\n\n{task}\n\nAvailable workflow skills and suggested starting points:\n{skills}",
             prompts::with_common(prompts::ONBOARDING)
         );
         let request = RunRequest {
@@ -463,7 +577,7 @@ async fn mutate(
             history,
             prompt,
         };
-        Ok((id,Next::Run(Box::new(request), agents, config)))
+        Ok((id,Next::Run(Box::new(request), pinned, turn)))
     }).await?;
     let (mission_id, request) = request;
     match request {
@@ -475,13 +589,15 @@ async fn mutate(
             StatusCode::OK,
             Json(json!({"status":"complete","mission_id":mission_id})),
         )),
-        Next::Discuss => Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({"status":"discussing","mission_id":mission_id})),
-        )),
-        Next::Run(request, agents, config) => {
-            let attempt = request.attempt_id.clone();
-            tokio::spawn(run(service, project, *request, agents, config, attempt));
+        Next::Run(request, checkout, turn) => {
+            tokio::spawn(run(
+                service,
+                project,
+                mission_id.clone(),
+                *request,
+                checkout,
+                turn,
+            ));
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({"status":"running","mission_id":mission_id})),
@@ -490,67 +606,97 @@ async fn mutate(
     }
 }
 
+fn worktree_path(root: &std::path::Path, mission: &str, review: &Review) -> PathBuf {
+    root.join("onboarding-worktrees")
+        .join(format!("{mission}-{}", review.id))
+}
+
+impl Review {
+    fn validate_skills(&self, conn: &Connection, root: &std::path::Path) -> Result<()> {
+        if let Some(names) = &self.proposal.workflow
+            && workflow_skills::select(conn, root, names).as_ref() != self.workflow.as_ref()
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
+
 async fn run(
     service: Service,
     key: String,
-    request: RunRequest,
-    agents: bool,
-    config: bool,
-    attempt: String,
+    mission: String,
+    mut request: RunRequest,
+    pinned: GitCheckout,
+    turn: Turn,
 ) {
+    use crate::harnesses::toolkits::{self, RepositoryInspection, Submission};
     let cwd = request.cwd.clone();
+    let attempt = request.attempt_id.clone();
     let (send, mut receive) = mpsc::channel(16);
-    let staged = crate::harnesses::toolkits::Submitted::default();
-    let required: Vec<_> = [(agents, "agents_md"), (config, "config")]
-        .into_iter()
-        .filter_map(|(exists, name)| (!exists).then_some(name))
-        .collect();
-    let port = crate::harnesses::toolkits::submission(
+    let staged = toolkits::Submitted::default();
+    let ready = turn == Turn::Ready;
+    if !ready {
+        let repo = pinned.clone();
+        let evidence = tokio::task::spawn_blocking(move || git::research_context(&repo))
+            .await
+            .unwrap_or_default();
+        request.instructions.push_str("\n\nPinned Project evidence (JSON, read from Git by Sakti). Cite these paths or paths returned by inspect_project. Do not claim to have inspected a file without a real result. Do not invent files or use your own checkout.\n");
+        request.instructions.push_str(&evidence);
+    }
+    let port = toolkits::onboarding_submission(
         &service.harnesses,
         &request,
-        crate::harnesses::toolkits::Submission {
-            name: "propose_onboarding_draft",
-            description: "Stage missing Project setup files for human review. The Complete action applies reviewed files.",
-            schema: json!({
-                "type":"object","additionalProperties":false,"required":required,
-                "properties":{
-                    "agents_md":{"type":"string","maxLength":32768},
-                    "config":{"type":"object","additionalProperties":false,"required":["scripts"],
-                        "properties":{"scripts":{"type":"array","items":{"type":"object","additionalProperties":false,
-                            "required":["name","command","mode","cwd"],"properties":{
-                                "name":{"type":"string"},"command":{"type":"string"},
-                                "mode":{"enum":["task","service"]},"cwd":{"type":"string"}
-                            }}}}}
+        Submission {
+            name: if ready {
+                "onboarding_ready"
+            } else {
+                "propose_onboarding_setup"
+            },
+            description: if ready {
+                "Record that confirmed setup is ready for the user to review and complete."
+            } else {
+                "Present a setup proposal for explicit user confirmation. Include exact reviewed file contents, using null to delete a file. Choose managed skill names by role in Captain, Specify, Build, Verify order, or omit workflow to keep existing choices."
+            },
+            schema: if ready {
+                json!({"type":"object","additionalProperties":false,"properties":{}})
+            } else {
+                json!({
+                    "type":"object","additionalProperties":false,"required":["summary","edits"],
+                    "properties":{
+                        "summary":{"type":"string","maxLength":8192},
+                        "edits":{"type":"array","maxItems":16,"items":{
+                            "type":"object","additionalProperties":false,"required":["path","content"],
+                            "properties":{"path":{"type":"string","maxLength":512},"content":{"type":["string","null"],"maxLength":24576}}
+                        }},
+                        "workflow":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"array","maxItems":4,"items":{"type":"string","maxLength":80}}}
+                    }
+                })
+            },
+            validate: Arc::new(move |args| {
+                if ready {
+                    args.as_object().is_some_and(|object| object.is_empty())
+                } else {
+                    serde_json::from_value::<Proposal>(args.clone())
+                        .is_ok_and(|proposal| proposal.valid())
                 }
             }),
-            validate: Arc::new(move |args| {
-                serde_json::from_value::<Files>(args.clone()).is_ok_and(|draft| {
-                    (!agents
-                        || !args
-                            .as_object()
-                            .is_some_and(|o| o.contains_key("agents_md")))
-                        && (!config || !args.as_object().is_some_and(|o| o.contains_key("config")))
-                        && (agents
-                            || draft
-                                .agents_md
-                                .as_ref()
-                                .is_some_and(|md| !md.trim().is_empty()))
-                        && (config
-                            || draft
-                                .config
-                                .as_ref()
-                                .is_some_and(crate::projects::settings::Settings::valid))
-                })
-            }),
             result: staged.clone(),
-            human_approval: true,
+            human_approval: !ready,
+        },
+        RepositoryInspection {
+            checkout: pinned,
+            read: git::inspect,
+            allow_submission: turn != Turn::Research,
         },
     );
     let future = port(request, send, service.stop);
     let collect = async {
         let mut text = String::new();
-        while let Some(RunEvent::TextDelta(delta)) = receive.recv().await {
-            if text.len() <= 32 * 1024 {
+        while let Some(event) = receive.recv().await {
+            if let RunEvent::TextDelta(delta) = event
+                && text.len() <= 32 * 1024
+            {
                 text.push_str(&delta);
             }
         }
@@ -560,15 +706,13 @@ async fn run(
     let reply = result
         .map_err(|error| {
             tracing::warn!(event = "onboarding_runtime_failed", %attempt, code = ?error.code);
-            "The onboarding runtime failed. Check the selected runtime and send a message to retry."
+            "The onboarding runtime failed. Check the selected runtime and retry."
         })
         .and_then(|_| {
             if text.len() > 32 * 1024 {
                 return Err("The onboarding reply was too long. Ask for a shorter response.");
             }
-            Ok(staged
-                .get()
-                .and_then(|args| serde_json::from_value::<Files>(args.clone()).ok()))
+            Ok(staged.get().cloned())
         });
     let saved = blocking({
         let attempt = attempt.clone();
@@ -578,41 +722,55 @@ async fn run(
             if session.attempt != attempt || session.state != Phase::Running {
                 return Err(Error::Conflict);
             }
+            if let Some(last) = session.history.last_mut() {
+                last.assistant = text;
+            }
             match reply {
-                Ok(mut draft) => {
-                    if let Some(notes) = session.workflow.as_ref().map(|w| w.notes())
-                        && !notes.is_empty()
-                        && let Some(md) = draft.as_mut().and_then(|draft| draft.agents_md.as_mut())
-                    {
-                        md.push_str("\n\n## Workflow Skills\n\n");
-                        md.push_str(&notes);
+                Ok(submitted) => {
+                    session.state = Phase::Discussing;
+                    if ready {
+                        let result = submitted.ok_or(Error::Conflict).and_then(|_| {
+                            let review = session.review.as_mut().filter(|review| review.confirmed).ok_or(Error::Conflict)?;
+                            let repo = checkout(&conn, &key)?;
+                            let tree = git::identify(&repo, &worktree_path(&service.root, &mission, review))?;
+                            review.diff = Some(git::reviewed(&tree, &session.baseline, &review.proposal.edits)?);
+                            Ok(())
+                        });
+                        if result.is_ok() {
+                            session.state = Phase::Ready;
+                        } else {
+                            session.state = Phase::Failed;
+                            session.notice = Some("The confirmed setup is not ready. Check the worktree or retry the readiness step.".into());
+                        }
+                    } else if let Some(proposal) = submitted.and_then(|value| serde_json::from_value::<Proposal>(value).ok()) {
+                        let workflow = match &proposal.workflow {
+                            None => Some(None),
+                            Some(selection) => workflow_skills::select(&conn, &service.root, selection).map(Some),
+                        };
+                        if let Some(workflow) = workflow {
+                            session.review = Some(Review {
+                                id: attempt.clone(),
+                                proposal,
+                                confirmed: false,
+                                diff: None,
+                                workflow,
+                            });
+                        } else {
+                            session.notice = Some("The proposal includes an unavailable skill. Ask the agent to revise the choices.".into());
+                        }
                     }
-                    if let Some(last) = session.history.last_mut() {
-                        last.assistant = text;
-                    }
-                    if let Some(draft) = draft {
-                        session.draft = Some(draft);
-                    }
-                    session.state = if session.draft.is_some() {
-                        Phase::Ready
-                    } else {
-                        Phase::Discussing
-                    };
                 }
                 Err(notice) => {
-                    if let Some(last) = session.history.last_mut() {
-                        last.assistant = text;
-                    }
                     session.state = Phase::Failed;
                     session.notice = Some(notice.into());
                 }
             }
             save(&conn, &key, &session)?;
-            let _ = fs::remove_dir(cwd);
             Ok(())
         }
     })
     .await;
+    let _ = fs::remove_dir(cwd);
     if saved.is_err() {
         tracing::error!(event = "onboarding_save_failed", %attempt);
     }

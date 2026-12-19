@@ -15,6 +15,7 @@ import { missionTab, useWorkerTabs } from "~/domains/workers/chat/useWorkerTabs"
 import { phaseLabel, useMissionLifecycle } from "./useMissionLifecycle";
 import { useMissionBrief } from "./useMissionBrief";
 import { OnboardingConversation } from "./onboarding/OnboardingConversation";
+import { MissionReview } from "./review/MissionReview";
 
 type Props = {
   missionId: string;
@@ -260,6 +261,15 @@ function MissionContent(props: Props & { brief: ReturnType<typeof useMissionBrie
             retryBusy={busy()}
             retryUncertain={!!uncertain()}
             buildActivity={buildId() ? renderBuildActivity : undefined}
+            reviewActivity={
+              <If when={lifecycle.state()?.phase === "in_review"}>
+                <MissionReview
+                  missionId={props.missionId}
+                  onChanged={() => void lifecycle.refresh()}
+                  onOpenDocument={openDocument}
+                />
+              </If>
+            }
             showSpecification={selected() === specificationTab}
             onOpenSpecification={openSpecification}
             onOpenDocument={openDocument}

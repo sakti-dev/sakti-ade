@@ -238,81 +238,76 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     let question = host
         .poll(&route, |value| value["session"]["state"] == "discussing")
         .await;
-    let prompt = question["session"]["history"][0]["assistant"]
-        .as_str()
-        .unwrap();
-    for role in ["Captain", "Specify", "Build", "Verify"] {
-        assert!(prompt.contains(&format!("**{role}**")));
-    }
-    assert!(prompt.contains("**Recommended:** `tdd`"));
-    assert!(!question.to_string().contains(&skill_id));
-    host.post(
-        &route,
-        &json!({"action":"message","text":"Q3 imaginary"}),
-        202,
-    )
-    .await;
     assert!(
-        host.get(&route).await["session"]["notice"]
+        question["session"]["history"][0]["assistant"]
             .as_str()
             .unwrap()
-            .contains("Answer Q1 through Q4")
+            .contains("setup scope")
     );
+    assert!(question["session"]["proposal"].is_null());
+    assert!(!checkout.join("AGENTS.md").exists());
+    host.post(&route, &json!({"action":"confirm","proposal_id":id()}), 409)
+        .await;
     host.post(
         &route,
-        &json!({"action":"message","text":"Q1 none, Q2 none, Q3 yes, Q4 none"}),
+        &json!({"action":"message","text":"Yes, that is the project."}),
         202,
     )
     .await;
-    host.poll(&route, |value| {
-        value["session"]["history"][1]["assistant"] == "Which check command should I use?"
-    })
-    .await;
+    host.poll(&route, |value| value["session"]["state"] == "discussing")
+        .await;
     host.post(
         &route,
         &json!({"action":"message","text":"Use make check"}),
         202,
     )
     .await;
+    let proposal = host
+        .poll(&route, |value| {
+            value["session"]["proposal"]["id"].is_string()
+        })
+        .await;
+    assert_eq!(proposal["session"]["state"], "discussing");
+    assert!(!proposal.to_string().contains(&skill_id));
+    assert!(!checkout.join("AGENTS.md").exists());
+    let confirm = json!({"action":"confirm","proposal_id":proposal["session"]["proposal"]["id"]});
+    host.post(&route, &confirm, 202).await;
     let ready = host
         .poll(&route, |value| value["session"]["state"] == "ready")
         .await;
-    assert_eq!(ready["session"]["workflow_summary"], "- Build: tdd\n");
+    let path = case.0.join("data/onboarding-worktrees").join(format!(
+        "{mission_id}-{}",
+        proposal["session"]["proposal"]["id"].as_str().unwrap()
+    ));
     assert_eq!(
-        ready["session"]["history"][2]["assistant"],
-        "Review the instructions and check command.\n\n— Kei Inference · @KeiInferenceBot"
-    );
-    assert!(
-        ready["session"]["draft"]["agents_md"]
-            .as_str()
+        ready["session"]["changes"]["unstaged"]["entries"]
+            .as_array()
             .unwrap()
-            .contains("## Workflow Skills")
+            .len(),
+        2
     );
+    assert!(path.join("AGENTS.md").is_file());
     assert!(!checkout.join("AGENTS.md").exists());
     assert!(!checkout.join(".agents/sakti.json").exists());
     host.stop().await;
 
-    fs::write(
-        checkout.join("AGENTS.md"),
-        ready["session"]["draft"]["agents_md"].as_str().unwrap(),
-    )
-    .unwrap();
-    git(&checkout, &["add", "AGENTS.md"]);
-    git(
-        &checkout,
-        &["commit", "--only", "-m", "Manual setup", "--", "AGENTS.md"],
-    );
     let host = Host::start(&case).await;
     assert_eq!(host.get(&route).await, ready);
-    assert_eq!(host.get(&mission).await, detail);
     let complete = json!({"action":"complete","attempt":ready["session"]["attempt"]});
+    fs::write(path.join("AGENTS.md"), "Modified after review").unwrap();
+    host.post(&route, &complete, 409).await;
+    fs::write(
+        path.join("AGENTS.md"),
+        "# Project instructions\n\nRun make check.\n",
+    )
+    .unwrap();
     host.post(&route, &complete, 200).await;
     assert_eq!(
         git(
             &checkout,
             &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
         ),
-        ".agents/sakti.json"
+        ".agents/sakti.json\nAGENTS.md"
     );
     assert_eq!(
         git(&checkout, &["log", "-1", "--format=%ae"]),
@@ -325,6 +320,10 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     assert_eq!(
         fs::read_to_string(checkout.join("notes.txt")).unwrap(),
         "changed after preflight"
+    );
+    assert_eq!(
+        host.get(&route).await["session"]["workflow_summary"],
+        "- Build: tdd\n"
     );
     let head = git(&checkout, &["rev-parse", "HEAD"]);
     host.post(&route, &complete, 200).await;

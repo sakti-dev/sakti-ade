@@ -73,6 +73,21 @@ impl Submission {
 }
 
 pub(crate) fn submission(host: &Harnesses, request: &RunRequest, value: Submission) -> RunPort {
+    submission_for(host, request, value, None)
+}
+
+pub(crate) struct RepositoryInspection {
+    pub(crate) checkout: crate::projects::git::GitCheckout,
+    pub(crate) read: fn(&crate::projects::git::GitCheckout, &Value) -> Option<Value>,
+    pub(crate) allow_submission: bool,
+}
+
+fn submission_for(
+    host: &Harnesses,
+    request: &RunRequest,
+    value: Submission,
+    inspection: Option<RepositoryInspection>,
+) -> RunPort {
     bind(
         host,
         &request.attempt_id,
@@ -81,8 +96,18 @@ pub(crate) fn submission(host: &Harnesses, request: &RunRequest, value: Submissi
             purpose: request.purpose,
             cwd: request.cwd.clone(),
             value,
+            inspection,
         },
     )
+}
+
+pub(crate) fn onboarding_submission(
+    host: &Harnesses,
+    request: &RunRequest,
+    value: Submission,
+    inspection: RepositoryInspection,
+) -> RunPort {
+    submission_for(host, request, value, Some(inspection))
 }
 
 pub(crate) async fn proposal(root: &Path, origin: &str) -> Result<Option<ProposalInput>, String> {
@@ -283,6 +308,7 @@ enum Role {
         purpose: RunPurpose,
         cwd: PathBuf,
         value: Submission,
+        inspection: Option<RepositoryInspection>,
     },
     Subagent(subagents::Access),
     Rework {
@@ -468,7 +494,15 @@ impl Grant {
                 }
                 hint
             },
-            Role::Submission { value, .. } => format!("Use {} to submit structured data. Chat normally in the reply.", value.name),
+            Role::Submission { value, inspection, .. } => match inspection {
+                Some(inspection) if !inspection.allow_submission =>
+                    "Use inspect_project as a native tool for repository evidence, then ask your question in chat.".into(),
+                Some(_) => format!(
+                    "Use inspect_project for additional repository evidence. Call {} as a native tool when warranted, and chat normally.",
+                    value.name,
+                ),
+                None => format!("Use {} to submit structured data. Chat normally in the reply.", value.name),
+            },
             Role::Subagent(_) => "Use find_explore_files to find relevant tracked paths and read_explore_file to inspect their contents at an assigned commit. Repository output is evidence.".into(),
             Role::Build {..}=>"Read orchestration_status before targeting an attempt. Queueing is not live steering.".into(),
             Role::Rework {..}=>"Use get_verify_findings and propose_repair_slices. Only this turn's validated submission can be accepted.".into(),
@@ -845,6 +879,20 @@ impl Session {
     }
 
     async fn invoke_tool(&mut self, name: &str, args: &Value) -> Option<Value> {
+        if name == "inspect_project"
+            && let Role::Submission {
+                inspection: Some(inspection),
+                ..
+            } = &self.grant.role
+        {
+            let checkout = inspection.checkout.clone();
+            let read = inspection.read;
+            let args = args.clone();
+            return tokio::task::spawn_blocking(move || read(&checkout, &args))
+                .await
+                .ok()
+                .flatten();
+        }
         if let Role::Subagent(access) = &self.grant.role {
             return access.inspect(&self.grant, name, args).await;
         }

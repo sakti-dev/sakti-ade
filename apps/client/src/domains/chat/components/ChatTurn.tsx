@@ -11,6 +11,7 @@ export function ChatTurn(props: {
   opening?: JSX.Element;
   provenance?: JSX.Element;
   afterReply?: JSX.Element;
+  showFileActivity?: boolean;
 }) {
   const turn = () => props.turn;
   return (
@@ -54,7 +55,9 @@ export function ChatTurn(props: {
           <If when={turn().reply}>
             <ChatMarkdown markdown={turn().reply} streaming={turn().status === "running"} />
           </If>
-          <If when={turn().activity}>{(activity) => <TurnFileChanges activity={activity()} />}</If>
+          <If when={props.showFileActivity !== false ? turn().activity : undefined}>
+            {(activity) => <TurnFileChanges activity={activity()} />}
+          </If>
           <If
             when={
               turn().error ||

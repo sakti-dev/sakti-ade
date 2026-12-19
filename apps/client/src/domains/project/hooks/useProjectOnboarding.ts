@@ -6,7 +6,15 @@ type Session = {
   attempt: string;
   state: "running" | "discussing" | "ready" | "failed" | "done";
   history: { user: string; assistant: string }[];
-  draft: { agents_md: string | null; config: object | null } | null;
+  branch?: string;
+  changes?: unknown;
+  proposal?: {
+    id: string;
+    summary: string;
+    confirmed: boolean;
+    paths: string[];
+    workflow_summary?: string | null;
+  };
   notice: string | null;
   workflow_summary?: string | null;
 };
@@ -25,6 +33,7 @@ type Action =
   | { action: "prepare" }
   | { action: "start"; token: string; commit_existing: boolean }
   | { action: "message"; text: string }
+  | { action: "confirm"; proposal_id: string }
   | { action: "complete"; attempt: string };
 
 export function useProjectOnboarding(target: { projectId: string } | { missionId: string }) {

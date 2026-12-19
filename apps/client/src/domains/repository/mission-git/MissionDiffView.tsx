@@ -68,8 +68,8 @@ function Patches(props: { file: MissionChange }) {
   );
 }
 
-function FileChanges(props: { file: MissionChange }) {
-  const expanded = signal(false);
+function FileChanges(props: { file: MissionChange; expand?: boolean }) {
+  const expanded = signal(props.expand ?? false);
   return (
     <Collapsible
       open={expanded()}
@@ -101,6 +101,7 @@ export function MissionDiffView(props: {
   projects: ProjectChanges[];
   filePath?: string;
   projectName: string;
+  expandFiles?: boolean;
 }) {
   const file = () =>
     props.projects.flatMap((project) => project.files).find(({ id }) => id === props.changeId);
@@ -125,7 +126,7 @@ export function MissionDiffView(props: {
                         of={project().files.filter(({ group }) => group === section())}
                         key={(change) => change.id}
                       >
-                        {(change) => <FileChanges file={change()} />}
+                        {(change) => <FileChanges file={change()} expand={props.expandFiles} />}
                       </Each>
                     </If>
                   )}

@@ -6,13 +6,16 @@ use std::{
 };
 
 use axum::{
-    extract::{Path as Route, State, rejection::PathRejection},
+    extract::{Path as Route, Query, State, rejection::PathRejection},
     http::StatusCode,
     response::Response,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sakti_mission_diff::{Limits, WorktreeIdentity};
+use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::lifecycle_contract::{ReviewInput, ReviewedProject};
 
 use super::{
     Error, LIMITS, Location, Result, Service, id, response, same_common, stamp, store, wire,
@@ -55,7 +58,7 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn read(db: &Connection, mission: &str) -> Result<Self> {
+    fn read(db: &Connection, mission: &str, scope: &Scope) -> Result<Self> {
         let tx = db.unchecked_transaction()?;
         let build = tx
             .query_row(
@@ -96,11 +99,13 @@ impl Ledger {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut workers = build
-            .as_deref()
-            .map(|build| Self::workers(&tx, build))
-            .transpose()?
-            .unwrap_or_default();
+        let mut workers = match (build.as_deref(), scope) {
+            (Some(build), Scope::Mission) => Self::workers(&tx, build)?,
+            (Some(build), Scope::Worker(attempt)) => {
+                vec![Self::worker(&tx, build, attempt)?.ok_or(Error::WorktreeUnavailable)?]
+            }
+            _ => Vec::new(),
+        };
         let incomplete = workers.len() > MAX_WORKERS;
         workers.truncate(MAX_WORKERS);
         tx.commit()?;
@@ -110,6 +115,34 @@ impl Ledger {
             workers,
             incomplete,
         })
+    }
+
+    fn worker(db: &Connection, build: &str, attempt: &str) -> Result<Option<Worker>> {
+        let row = db
+            .query_row(
+                "SELECT project_id,slice_id,base_commit,branch,directory_id,path
+               FROM lifecycle_worker_attempts WHERE build_id=?1 AND attempt_id=?2
+              UNION ALL
+             SELECT project_id,slice_id,base_commit,branch,directory_id,path
+               FROM slice_attempts WHERE build_id=?1 AND attempt_id=?2 AND state='prepared'
+              LIMIT 1",
+                params![build, attempt],
+                |row| {
+                    Ok(Worker {
+                        attempt: attempt.to_owned(),
+                        project: row.get(0)?,
+                        title: row.get(1)?,
+                        tree: Tree {
+                            base: row.get(2)?,
+                            branch: row.get(3)?,
+                            directory: row.get(4)?,
+                            path: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
+                        },
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
     }
 
     fn workers(db: &Connection, build: &str) -> Result<Vec<Worker>> {
@@ -169,16 +202,32 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn project(&mut self, project: &Project, workers: &[Worker], root: &Path) -> Value {
+    fn project(
+        &mut self,
+        project: &Project,
+        workers: &[Worker],
+        root: &Path,
+        reviewed: Option<&ReviewedProject>,
+        worker_only: bool,
+    ) -> Value {
         let location = project.location.as_deref();
-        let changes = project
-            .tree
-            .as_ref()
-            .ok_or(Error::WorktreeNotReady)
-            .and_then(|tree| {
-                let project = id(&project.id)?;
-                self.tree(tree, &root.join("worktrees").join(project), location)
-            });
+        let changes = if worker_only {
+            Err(Error::WorktreeNotReady)
+        } else {
+            project
+                .tree
+                .as_ref()
+                .ok_or(Error::WorktreeNotReady)
+                .and_then(|tree| {
+                    let project = id(&project.id)?;
+                    self.tree(
+                        tree,
+                        &root.join("worktrees").join(project),
+                        location,
+                        reviewed,
+                    )
+                })
+        };
         let status = match &changes {
             Ok(_) => "ready",
             Err(Error::WorktreeNotReady) => "not_ready",
@@ -189,7 +238,12 @@ impl Reader<'_> {
             .filter(|worker| worker.project == project.id)
             .map(|worker| {
                 let changes = id(&worker.attempt).and_then(|attempt| {
-                    self.tree(&worker.tree, &root.join("workers").join(attempt), location)
+                    self.tree(
+                        &worker.tree,
+                        &root.join("workers").join(attempt),
+                        location,
+                        None,
+                    )
                 });
                 json!({
                     "attempt_id": worker.attempt,
@@ -207,7 +261,13 @@ impl Reader<'_> {
         })
     }
 
-    fn tree(&mut self, tree: &Tree, expected: &Path, location: Option<&str>) -> Result<Value> {
+    fn tree(
+        &mut self,
+        tree: &Tree,
+        expected: &Path,
+        location: Option<&str>,
+        reviewed: Option<&ReviewedProject>,
+    ) -> Result<Value> {
         let path = tree
             .path
             .as_deref()
@@ -227,7 +287,9 @@ impl Reader<'_> {
             device,
             inode,
             expected_ref: format!("refs/heads/{}", tree.branch),
-            build_base_commit: tree.base.clone(),
+            build_base_commit: reviewed
+                .map_or(&tree.base, |review| &review.target_commit)
+                .clone(),
         };
         let timeout = self.deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() || self.entries == 0 {
@@ -236,7 +298,7 @@ impl Reader<'_> {
         if !same_common(&identity, common_id) {
             return Err(Error::WorktreeUnavailable);
         }
-        let diff = (self.service.reader)(
+        let mut diff = (self.service.reader)(
             &identity,
             Limits {
                 timeout,
@@ -247,6 +309,15 @@ impl Reader<'_> {
         )?;
         if !same_common(&identity, common_id) {
             return Err(Error::ChangedDuringRead);
+        }
+        if let Some(review) = reviewed {
+            if diff.head_commit != review.mission_commit {
+                return Err(Error::ChangedDuringRead);
+            }
+            for changes in [&mut diff.staged, &mut diff.unstaged, &mut diff.untracked] {
+                changes.entries.clear();
+                changes.incomplete = false;
+            }
         }
         for set in [
             &diff.integrated,
@@ -265,12 +336,55 @@ impl Reader<'_> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Selection {
+    attempt: Option<String>,
+    review: Option<String>,
+}
+
+enum Scope {
+    Mission,
+    Worker(String),
+    Review(String),
+}
+
+fn review_input(
+    db: &Connection,
+    scope: &Scope,
+    build: Option<&str>,
+) -> Result<Option<ReviewInput>> {
+    let Scope::Review(review) = scope else {
+        return Ok(None);
+    };
+    let bytes: String = db
+        .query_row(
+            "SELECT r.input_json FROM lifecycle_state s
+           JOIN lifecycle_reviews r USING(build_id,review_id)
+          WHERE s.build_id=?1 AND s.review_id=?2 AND s.phase='in_review'",
+            params![build, review],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::ChangedDuringRead)?;
+    serde_json::from_str(&bytes)
+        .map(Some)
+        .map_err(|_| Error::DiffFailed)
+}
+
 pub(super) async fn snapshot(
     State(service): State<Arc<Service>>,
     path: std::result::Result<Route<String>, PathRejection>,
+    Query(selection): Query<Selection>,
 ) -> Result<Response> {
     let Route(mission) = path.map_err(|_| Error::InvalidRequest)?;
     let mission = id(&mission)?;
+    let scope = match (selection.attempt, selection.review) {
+        (None, None) => Scope::Mission,
+        (Some(attempt), None) => Scope::Worker(id(&attempt)?),
+        (None, Some(review)) => Scope::Review(id(&review)?),
+        _ => return Err(Error::InvalidRequest),
+    };
     let deadline = Instant::now() + LIMITS.timeout;
     let permit = tokio::time::timeout(LIMITS.timeout, service.permits.clone().acquire_owned())
         .await
@@ -279,7 +393,20 @@ pub(super) async fn snapshot(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let db = store::connect(&service.data)?;
-        let before = Ledger::read(&db, &mission)?;
+        let before = Ledger::read(&db, &mission, &scope)?;
+        let review = review_input(&db, &scope, before.build.as_deref())?;
+        if let Some(review) = &review
+            && (review.build.mission_id != mission
+                || review.projects.len() != before.projects.len()
+                || before.projects.iter().any(|project| {
+                    !review
+                        .projects
+                        .iter()
+                        .any(|reviewed| reviewed.project_id == project.id)
+                }))
+        {
+            return Err(Error::ChangedDuringRead);
+        }
         let root = service.data.join("missions").join(&mission);
         let mut reader = Reader {
             service: &service,
@@ -290,9 +417,36 @@ pub(super) async fn snapshot(
         let projects: Vec<_> = before
             .projects
             .iter()
-            .map(|project| reader.project(project, &before.workers, &root))
+            .filter(|project| {
+                !matches!(scope, Scope::Worker(_))
+                    || before
+                        .workers
+                        .iter()
+                        .any(|worker| worker.project == project.id)
+            })
+            .filter_map(|project| {
+                let reviewed = if let Some(review) = &review {
+                    Some(
+                        review
+                            .projects
+                            .iter()
+                            .find(|entry| entry.project_id == project.id)?,
+                    )
+                } else {
+                    None
+                };
+                Some(reader.project(
+                    project,
+                    &before.workers,
+                    &root,
+                    reviewed,
+                    matches!(scope, Scope::Worker(_)),
+                ))
+            })
             .collect();
-        if before != Ledger::read(&db, &mission)? {
+        if before != Ledger::read(&db, &mission, &scope)?
+            || review != review_input(&db, &scope, before.build.as_deref())?
+        {
             return Err(Error::ChangedDuringRead);
         }
         Ok(response(

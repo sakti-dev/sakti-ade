@@ -142,6 +142,19 @@ export function missionChanges(x: unknown, mission: string) {
   return { projects: x.projects.map(projectChanges), incomplete: x.incomplete };
 }
 
+export function onboardingChanges(value: unknown, mission: string): ProjectChanges[] {
+  if (!diff(value) || !value) return [];
+  return [
+    projectChanges({
+      project_id: mission,
+      name: "Project setup",
+      status: "ready",
+      changes: value,
+      workers: [],
+    }),
+  ];
+}
+
 function projectChanges(project: Project): ProjectChanges {
   const files = new Map<string, MissionChange>();
   const sources = [

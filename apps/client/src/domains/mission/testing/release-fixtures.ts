@@ -168,6 +168,8 @@ export const scenarios = [
   { value: "partial", title: "Review · partial merge", mission: 4 },
   { value: "merged-cli", title: "Done · CLI merge recovered", mission: 4 },
   { value: "unavailable", title: "Captain · runtime unavailable", mission: -1 },
+  { value: "onboarding-ready", title: "Onboarding · reviewed files", mission: -1 },
+  { value: "onboarding-no-changes", title: "Onboarding · no file changes", mission: -1 },
 ] as const;
 
 export type Scenario = (typeof scenarios)[number];
@@ -297,6 +299,23 @@ function ready(seed: Seed) {
 
 export function createReleasePreview(scenario: Scenario) {
   const seeds = missionSeeds.map(makeMission);
+  const onboardingId = id(199);
+  const reviewId = id(198);
+  const onboardingProject = {
+    project_id: repos[0].project_id,
+    name: repos[0].name,
+    root_path: "/demo/api",
+  };
+  const onboarding = scenario.value.startsWith("onboarding-");
+  const noOnboardingChanges = scenario.value === "onboarding-no-changes";
+  let onboardingDone = false;
+  const onboardingMission = () => ({
+    mission_id: onboardingId,
+    workflow: "onboarding",
+    title: "Project Onboarding",
+    project: onboardingProject,
+    phase: onboardingDone ? "done" : "onboarding",
+  });
   const audit = seeds[0];
   const status = seeds[2];
   markPreparation(status, "project_unavailable");
@@ -716,26 +735,121 @@ export function createReleasePreview(scenario: Scenario) {
         done: "done",
       };
       return respond({
-        cards: seeds.map(({ mission, build }) => ({
-          mission_id: mission.mission_id,
-          title: mission.brief.title,
-          column: boards[mission.phase],
-          phase: mission.phase,
-          projects: mission.projects,
-          needs_attention:
-            !!build.error_code ||
-            (mission === seeds[4].mission &&
-              ["partial", "merge-conflict"].includes(scenario.value)),
-        })),
+        cards: [
+          ...(onboarding
+            ? [
+                {
+                  ...onboardingMission(),
+                  column: onboardingDone ? "done" : "in_progress",
+                  projects: [onboardingProject],
+                  needs_attention: false,
+                },
+              ]
+            : []),
+          ...seeds.map(({ mission, build }) => ({
+            mission_id: mission.mission_id,
+            title: mission.brief.title,
+            column: boards[mission.phase],
+            phase: mission.phase,
+            projects: mission.projects,
+            needs_attention:
+              !!build.error_code ||
+              (mission === seeds[4].mission &&
+                ["partial", "merge-conflict"].includes(scenario.value)),
+          })),
+        ],
         next_cursor: null,
       });
     }
     const match = path.match(/^\/v1\/missions\/([^/]+)(?:\/(.*))?$/);
+    if (onboarding && match?.[1] === onboardingId) {
+      if (!match[2]) return respond(onboardingMission());
+      if (match[2] === "onboarding") {
+        if (method === "POST" && body.action === "complete") {
+          onboardingDone = true;
+          return respond({ mission_id: onboardingId, status: "complete" });
+        }
+        const empty = { entries: [], incomplete: false };
+        return respond({
+          mission_id: onboardingId,
+          session: {
+            attempt: onboardingId,
+            state: onboardingDone ? "done" : "ready",
+            branch: "main",
+            notice: null,
+            history: [
+              {
+                user: "Investigate this project.",
+                assistant: noOnboardingChanges
+                  ? "We agreed the existing instructions and scripts already match the Project."
+                  : "I updated the agreed instructions and added the check script in the onboarding worktree.",
+              },
+            ],
+            changes: {
+              integrated: empty,
+              staged: empty,
+              unstaged: {
+                incomplete: false,
+                entries: noOnboardingChanges
+                  ? []
+                  : [
+                      {
+                        path: "AGENTS.md",
+                        path_hex: "4147454e54532e6d64",
+                        kind: "modified",
+                        content: {
+                          kind: "text",
+                          truncated: false,
+                          patch:
+                            "diff --git a/AGENTS.md b/AGENTS.md\n--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-Run npm test.\n+Run make check.\n",
+                        },
+                      },
+                    ],
+              },
+              untracked: {
+                incomplete: false,
+                entries: noOnboardingChanges
+                  ? []
+                  : [
+                      {
+                        path: ".agents/sakti.json",
+                        path_hex: "2e6167656e74732f73616b74692e6a736f6e",
+                        kind: "added",
+                        content: {
+                          kind: "text",
+                          truncated: false,
+                          patch:
+                            'diff --git a/.agents/sakti.json b/.agents/sakti.json\nnew file mode 100644\n--- /dev/null\n+++ b/.agents/sakti.json\n@@ -0,0 +1 @@\n+{"scripts": []}\n',
+                        },
+                      },
+                    ],
+              },
+            },
+          },
+        });
+      }
+    }
     const seed = seeds.find(({ mission }) => mission.mission_id === match?.[1]);
     if (!seed) return missing("preview_route_unavailable");
     const { mission, specification } = seed;
     const suffix = match?.[2] ?? "";
     if (!suffix) return respond(mission);
+    if (suffix === "merge") {
+      if (method === "POST" && mission.phase === "in_review" && body.review_id === reviewId) {
+        mission.phase = "done";
+        seed.version++;
+        return respond({ request_id: body.request_id }, 202);
+      }
+      return respond({
+        review_id: reviewId,
+        state:
+          mission.phase === "done"
+            ? "done"
+            : ["merge-conflict", "partial"].includes(scenario.value)
+              ? "needs_attention"
+              : "awaiting_approval",
+      });
+    }
     if (suffix === "scripts") {
       const projects = mission.projects.map((project) => {
         const member = seed.build.projects.find((p) => p.project_id === project.project_id);
@@ -790,6 +904,9 @@ export function createReleasePreview(scenario: Scenario) {
       });
     }
     if (suffix === "git") {
+      const selection = new URLSearchParams(query);
+      const attempt = selection.get("attempt");
+      const review = selection.get("review");
       const empty = { entries: [], incomplete: false };
       function changes(stage: "staged" | "unstaged" | "integrated", path: string, source: string) {
         const hex = Array.from(new TextEncoder().encode(path), (byte) =>
@@ -841,10 +958,14 @@ export function createReleasePreview(scenario: Scenario) {
             project_id: project.project_id,
             name: project.name,
             status: ready ? "ready" : "not_ready",
-            changes: ready
-              ? changes("integrated", index === 0 ? "README.md" : "status.txt", "v2")
-              : null,
-            workers: seed === status && index === 1 && ready ? attempts : [],
+            changes:
+              ready && !attempt
+                ? changes("integrated", index === 0 ? "README.md" : "status.txt", "v2")
+                : null,
+            workers:
+              !review && ready && seed === status && index === 1
+                ? attempts.filter((item) => !attempt || item.attempt_id === attempt)
+                : [],
           };
         }),
       });
@@ -966,7 +1087,22 @@ export function createReleasePreview(scenario: Scenario) {
     if (referenceRevision && method === "GET") {
       if (Number(referenceRevision[1]) > (specification.current?.revision ?? 0))
         return missing("specification_not_found");
-      return respond({ references: seed === audit ? auditReferences : [] });
+      return respond({
+        references:
+          seed === audit
+            ? [
+                ...auditReferences,
+                {
+                  id: "retention",
+                  source: { kind: "mission", name: "Audit retention notes.md" },
+                  purpose: "context",
+                  text: "# Retention\n\nKeep this fixture's audit events for 90 days.",
+                  audience_project_ids: [],
+                  version: { kind: "snapshot", sha256: "a".repeat(64) },
+                },
+              ]
+            : [],
+      });
     }
     if (suffix.startsWith("specification/revisions/")) return respond(specification.current);
     if (suffix === "build-preview")
@@ -1171,7 +1307,7 @@ export function createReleasePreview(scenario: Scenario) {
   };
   return {
     fetch,
-    initialMission: seeds[scenario.mission]?.mission.mission_id ?? "",
+    initialMission: onboarding ? onboardingId : (seeds[scenario.mission]?.mission.mission_id ?? ""),
     permissionPending,
     changePermission(allowed: boolean) {
       permissionPending = false;

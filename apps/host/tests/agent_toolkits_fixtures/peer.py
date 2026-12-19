@@ -6,9 +6,16 @@ import sys
 import socket
 import time
 import tomllib
+import traceback
 
 home = Path(os.environ["VIBE_HOME"])
 root = home.parent.parent
+def record_failure(kind, error, frames):
+    with (root / "peer-error").open("a") as log:
+        traceback.print_exception(kind, error, frames, file=log)
+    sys.__excepthook__(kind, error, frames)
+
+sys.excepthook = record_failure
 config = tomllib.loads((home / "config.toml").read_text())
 assert config["disabled_tools"] == ["*"] and config["enabled_tools"] == ["re:^$"]
 assert not config["enable_mcp"] and not config["enable_connectors"]
@@ -221,7 +228,7 @@ def workflow_rpc(method, params, rejected=False):
 
 
 onboarding = Path.cwd().name.startswith("onboarding-")
-draft_tool = "propose_onboarding_draft"
+draft_tool = "propose_onboarding_setup"
 
 
 for line in sys.stdin:
@@ -246,10 +253,10 @@ for line in sys.stdin:
         if onboarding:
             assert os.environ["SAKTI_VIBE_WORKFLOW_BRIDGE"] == "1"
             tools = json.loads((Path(os.environ["PYTHONPATH"]) / "tools.json").read_text())
-            assert [tool["name"] for tool in tools] == [draft_tool]
-            draft = {"agents_md": "# Premature", "config": {"scripts": []}}
-            workflow_rpc("tools/call", {"name": draft_tool, "arguments": draft}, rejected=True)
-            workflow_rpc("_sakti/ready", {"names": [draft_tool]})
+            onboarding_tools = [tool["name"] for tool in tools]
+            assert onboarding_tools[0] == "inspect_project"
+            assert len(onboarding_tools) in [1, 2]
+            workflow_rpc("_sakti/ready", {"names": onboarding_tools})
         if role_case:
             assert not any(Path.cwd().iterdir())
             result["configOptions"] = options()
@@ -263,26 +270,35 @@ for line in sys.stdin:
         current = json.loads(p["prompt"][-1]["text"].split(": ", 1)[1])
         instructions = p["prompt"][0]["text"]
         if "Sakti's Project Onboarding agent" in instructions:
-            assert "Scan before asking" in instructions and "select Complete" in instructions
-            assert "propose_onboarding_draft" in instructions
+            assert "Research first" in instructions
             assert Path.cwd().name.startswith("onboarding-")
             assert not any(Path.cwd().iterdir())
-            assert "saktiTools" not in p.get("_meta", {})
             assert "Sakti tools: none" not in instructions
-            history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
-            if not history or current.startswith("Q1 none, Q2 none, Q3 yes, Q4 none"):
-                workflow_rpc("tools/call", {"name": draft_tool, "arguments": {"agents_md": "# Incomplete"}}, rejected=True)
-                text = 'Which check command should I use?'
+            if current.startswith("Investigate"):
+                listing = workflow_rpc("tools/call", {"name": "inspect_project", "arguments": {}})["structuredContent"]
+                assert any(entry["name"] == "source.txt" for entry in listing["entries"])
+                workflow_rpc("tools/call", {"name": "onboarding_ready", "arguments": {}}, rejected=True)
+                text = "The Project has a source.txt file. Is that the setup scope?"
+            elif current == "Yes, that is the project.":
+                assert onboarding_tools == ["inspect_project"]
+                text = "Which check command should I use? I recommend tdd for Build."
+            elif current.startswith("I confirm"):
+                assert onboarding_tools == ["inspect_project", "onboarding_ready"]
+                workflow_rpc("tools/call", {"name": "onboarding_ready", "arguments": {}})
+                text = "Review Changes and select Complete."
             else:
-                assert history[-1]["assistant"] == "Which check command should I use?"
                 assert current == "Use make check"
                 draft = {
-                    "agents_md": "# Project instructions\n\nRun make check.\n",
-                    "config": {"scripts": [{"name": "check", "command": "make check", "mode": "task", "cwd": "."}]},
+                    "summary": "Add concise instructions and configure make check. Require tdd in Build.",
+                    "edits": [
+                        {"path": "AGENTS.md", "content": "# Project instructions\n\nRun make check.\n"},
+                        {"path": ".agents/sakti.json", "content": json.dumps({"scripts": [{"name":"check","command":"make check","mode":"task","cwd":"."}]}) + "\n"},
+                    ],
+                    "workflow": [[], [], ["tdd"], []],
                 }
                 result = workflow_rpc("tools/call", {"name": draft_tool, "arguments": draft})["structuredContent"]
                 assert result == {"pendingTurnCompletion": True, "requiresHumanApproval": True}
-                text = "Review the instructions and check command.\n\n— Kei Inference · @KeiInferenceBot"
+                text = "Confirm the proposed instructions and check command."
         elif "You are a Sakti subagent" in instructions:
             assert Path.cwd().name.startswith("subagent-")
             assert json.loads(p["prompt"][1]["text"].split(": ", 1)[1]) == []

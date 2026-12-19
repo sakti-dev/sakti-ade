@@ -3,7 +3,7 @@
 mod mission;
 mod project;
 mod store;
-mod wire;
+pub(crate) mod wire;
 
 use std::{
     os::unix::fs::MetadataExt,

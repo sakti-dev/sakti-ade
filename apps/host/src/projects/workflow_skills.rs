@@ -52,13 +52,13 @@ impl Role {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Selection {
     id: String,
     name: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Workflow([Vec<Selection>; 4]);
 
 impl Workflow {
@@ -80,7 +80,6 @@ impl Workflow {
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Round {
     options: Vec<Selection>,
-    recommended: [Option<Selection>; 4],
 }
 
 pub(crate) fn round(db: &Connection, root: &Path) -> Option<(Round, String)> {
@@ -114,8 +113,7 @@ pub(crate) fn round(db: &Connection, root: &Path) -> Option<(Round, String)> {
     options.truncate(24);
 
     let mut text = String::new();
-    let recommended = std::array::from_fn(|index| {
-        let phase = ROLES[index];
+    for (index, phase) in ROLES.into_iter().enumerate() {
         let mut relevant = phase.candidates().iter().filter_map(|name| {
             options
                 .iter()
@@ -158,8 +156,7 @@ pub(crate) fn round(db: &Connection, root: &Path) -> Option<(Round, String)> {
         if !alternatives.is_empty() {
             let _ = writeln!(text, "\nOther options: {}.", alternatives.join(", "));
         }
-        first.map(|(skill, _)| skill.clone())
-    });
+    }
     text.push_str("\n**Other enabled skills you can choose**\n\n");
     for (skill, description) in &options {
         let _ = writeln!(
@@ -176,60 +173,35 @@ pub(crate) fn round(db: &Connection, root: &Path) -> Option<(Round, String)> {
                 .into_iter()
                 .map(|(skill, _)| skill.clone())
                 .collect(),
-            recommended,
         },
         text,
     ))
 }
 
-impl Round {
-    pub(crate) fn parse(&self, text: &str) -> Option<Workflow> {
-        if text.trim().eq_ignore_ascii_case("skip") {
-            return Some(Workflow(Default::default()));
-        }
-        let mut answers: [Option<Vec<&str>>; 4] = Default::default();
-        let mut active: Option<usize> = None;
-        for token in text
-            .split(|c: char| c.is_whitespace() || ",:;`".contains(c))
-            .filter(|token| !token.is_empty())
-        {
-            if let Some(index) = ["q1", "q2", "q3", "q4"]
-                .iter()
-                .position(|q| token.eq_ignore_ascii_case(q))
-            {
-                if answers[index].replace(Vec::new()).is_some() {
-                    return None;
-                }
-                active = Some(index);
-            } else {
-                answers[active?].as_mut()?.push(token);
-            }
-        }
-        let mut result: [Vec<Selection>; 4] = Default::default();
-        for (index, answer) in answers.into_iter().enumerate() {
-            match answer?.as_slice() {
-                [word] if word.eq_ignore_ascii_case("yes") => {
-                    result[index].extend(self.recommended[index].clone())
-                }
-                [word] if word.eq_ignore_ascii_case("none") => {}
-                names if (1..=4).contains(&names.len()) => {
-                    let mut seen = HashSet::new();
-                    for name in names {
-                        if seen.insert(*name) {
-                            result[index].push(
-                                self.options
-                                    .iter()
-                                    .find(|skill| skill.name == *name)?
-                                    .clone(),
-                            );
-                        }
-                    }
-                }
-                _ => return None,
-            }
-        }
-        Some(Workflow(result))
+pub(crate) fn select(db: &Connection, root: &Path, names: &[Vec<String>; 4]) -> Option<Workflow> {
+    if names.iter().all(Vec::is_empty) {
+        return Some(Workflow(Default::default()));
     }
+    let (round, _) = round(db, root)?;
+    let mut selected: [Vec<Selection>; 4] = Default::default();
+    for (selection, names) in selected.iter_mut().zip(names) {
+        if names.len() > 4 {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        for name in names {
+            if seen.insert(name) {
+                selection.push(
+                    round
+                        .options
+                        .iter()
+                        .find(|skill| skill.name == *name)?
+                        .clone(),
+                );
+            }
+        }
+    }
+    Some(Workflow(selected))
 }
 
 /// Load only the exact approved installations for the role and Project scope.
@@ -326,7 +298,7 @@ pub(crate) async fn load(root: &Path, projects: Vec<String>, role: Role) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{Role, instructions, round};
+    use super::{Role, instructions, round, select};
     use rusqlite::Connection;
     use std::fs;
 
@@ -353,11 +325,22 @@ mod tests {
             [&id],
         )
         .unwrap();
-        let (round, question) = round(&db, root.path()).unwrap();
+        let (_, question) = round(&db, root.path()).unwrap();
         assert!(question.contains("**Recommended:** `tdd`"));
-        assert!(round.parse("Q3 yes").is_none());
-        assert!(round.parse("Q1 none Q2 none Q3 invented Q4 none").is_none());
-        let workflow = round.parse("Q1 none, Q2 none, Q3 yes, Q4 none").unwrap();
+        assert!(
+            select(
+                &db,
+                root.path(),
+                &[vec![], vec![], vec!["invented".into()], vec![]]
+            )
+            .is_none()
+        );
+        let workflow = select(
+            &db,
+            root.path(),
+            &[vec![], vec![], vec!["tdd".into()], vec![]],
+        )
+        .unwrap();
         let save = |state| {
             let document = serde_json::json!({"state":state,"workflow":workflow}).to_string();
             db.execute(

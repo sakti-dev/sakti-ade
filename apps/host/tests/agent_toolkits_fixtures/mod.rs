@@ -168,7 +168,13 @@ impl Host {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("Timed out: {path}"))
+        .unwrap_or_else(|_| {
+            panic!(
+                "Timed out: {path}\n{}\n{}",
+                fs::read_to_string(&self.log).unwrap_or_default(),
+                fs::read_to_string(self.log.with_file_name("peer-error")).unwrap_or_default()
+            )
+        })
     }
 
     pub async fn stop(mut self) {

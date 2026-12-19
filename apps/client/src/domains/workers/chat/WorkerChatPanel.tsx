@@ -6,6 +6,8 @@ import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import type { ReferenceScope } from "~/domains/mission/specify/references";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { SpecificationDocuments } from "~/domains/mission/specify/SpecificationDocuments";
+import { ChangesCard } from "~/domains/repository/changes/ChangesCard";
+import { useMissionGit } from "~/domains/repository/mission-git/useMissionGit";
 import { useWorkerConversation } from "./useWorkerConversation";
 import { useWorkerModel } from "./useWorkerModel";
 import { WorkerModelMarker } from "./WorkerModelMarker";
@@ -26,6 +28,19 @@ export function WorkerChatPanel(props: {
     () => props.visible,
     () => props.current,
   );
+  const git = useMissionGit(
+    () => props.target.mission,
+    () => props.visible && !!chat.data()?.replies.length,
+    () => ({ key: "attempt", id: props.target.attempt }),
+  );
+  const changes = () =>
+    (git.current()?.projects ?? []).map((project) => ({
+      ...project,
+      files: project.files.map((file) => ({
+        ...file,
+        variants: file.variants.map((variant) => ({ ...variant, title: props.title })),
+      })),
+    }));
   const confirmFinish = signal(false);
   const model = useWorkerModel(chat, () => props.visible);
   const handoff = useWorkerHandoff({
@@ -95,6 +110,7 @@ export function WorkerChatPanel(props: {
         renderTurn={(turn) => (
           <ChatTurn
             turn={turn()}
+            showFileActivity={false}
             opening={
               <If when={turn().modelChange}>
                 {(change) => <WorkerModelMarker {...change()} agents={model.picker.agents()} />}
@@ -173,42 +189,54 @@ export function WorkerChatPanel(props: {
           ),
         }}
         checkpoint={
-          <If
-            when={
-              status() ||
-              chat.canResume() ||
-              helpAvailable() ||
-              chat.data()?.user_control?.help_requested
-            }
-          >
-            <View class="flex-row flex-wrap items-center gap-2">
-              <If when={status()}>
-                <Text class="text-xs text-muted-foreground" accessibilityLiveRegion="polite">
-                  {status()}
-                </Text>
-              </If>
-              <If when={chat.canResume()}>
-                <ActionButton
-                  label="Resume Worker"
-                  variant="secondary"
-                  size="compact"
-                  onPress={() => void chat.control("resume")}
-                />
-              </If>
-              <If when={helpAvailable()}>
-                <ActionButton
-                  label="Ask Leader for help"
-                  variant="secondary"
-                  size="compact"
-                  disabled={chat.pending() || !!chat.uncertain()}
-                  onPress={() => void chat.control("help")}
-                />
-              </If>
-              <If when={chat.data()?.user_control?.help_requested}>
-                <Text class="text-xs text-muted-foreground">Help requested</Text>
-              </If>
-            </View>
-          </If>
+          <>
+            <ChangesCard
+              id={"worker-changes:" + props.target.attempt}
+              projects={changes()}
+              incomplete={
+                !!git.error() ||
+                git.current()?.incomplete ||
+                git.current()?.projects.some((project) => project.incomplete)
+              }
+              onOpenDocument={props.onOpenDocument}
+            />
+            <If
+              when={
+                status() ||
+                chat.canResume() ||
+                helpAvailable() ||
+                chat.data()?.user_control?.help_requested
+              }
+            >
+              <View class="flex-row flex-wrap items-center gap-2">
+                <If when={status()}>
+                  <Text class="text-xs text-muted-foreground" accessibilityLiveRegion="polite">
+                    {status()}
+                  </Text>
+                </If>
+                <If when={chat.canResume()}>
+                  <ActionButton
+                    label="Resume Worker"
+                    variant="secondary"
+                    size="compact"
+                    onPress={() => void chat.control("resume")}
+                  />
+                </If>
+                <If when={helpAvailable()}>
+                  <ActionButton
+                    label="Ask Leader for help"
+                    variant="secondary"
+                    size="compact"
+                    disabled={chat.pending() || !!chat.uncertain()}
+                    onPress={() => void chat.control("help")}
+                  />
+                </If>
+                <If when={chat.data()?.user_control?.help_requested}>
+                  <Text class="text-xs text-muted-foreground">Help requested</Text>
+                </If>
+              </View>
+            </If>
+          </>
         }
         introduction={
           <WorkerHandoff

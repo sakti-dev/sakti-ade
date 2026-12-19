@@ -20,6 +20,8 @@ import { MissionProjectsPopover } from "~/domains/project/ProjectsPopover";
 import { bytes, nonblank, sameSelection } from "../wire";
 import { draftKey, readDraft, saveDraft } from "./leaderDraft";
 import { ActionButton } from "~/shared/ui/plan-controls";
+import { ChangesCard } from "~/domains/repository/changes/ChangesCard";
+import { textChanges } from "~/domains/repository/changes/text-changes";
 import * as api from "./api";
 import {
   active,
@@ -48,6 +50,7 @@ type Props = {
     ask: (build: string, text: string) => void,
     canAsk: () => boolean,
   ) => JSX.Element;
+  reviewActivity?: JSX.Element;
   showSpecification?: boolean;
   onOpenSpecification?: () => void;
   onOpenExplore?: (run: () => ExploreRun) => void;
@@ -106,6 +109,7 @@ function Panel(p: Props) {
   const id = p.missionId,
     life = new AbortController();
   const references = useSpecificationReferences(api.references, life.signal);
+  const previousReferences = useSpecificationReferences(api.references, life.signal);
   const scope = signal<Scope | null>(null),
     chat = signal<ConversationSnapshot | null>(null),
     spec = signal<MissionSpecification | null>(null);
@@ -136,6 +140,37 @@ function Panel(p: Props) {
   const currentReferences = () => {
     const state = references.state();
     return state?.revision === head() ? state : null;
+  };
+  effect(() => {
+    const projectScope = scope();
+    const revision = head();
+    if (projectScope && revision > 1 && !p.readOnly) {
+      untracked(() => void previousReferences.load(projectScope, revision - 1));
+    }
+  });
+  const documentChanges = () => {
+    const saved = currentReferences()?.items;
+    const previous = previousReferences.state();
+    const revision = head();
+    if (!saved || (revision > 1 && (previous?.revision !== revision - 1 || !previous.items))) {
+      return [];
+    }
+    const documents = (items: typeof saved) =>
+      new Map(
+        items.flatMap(({ source, text }) =>
+          source.kind === "mission" ? [[source.name, text] as const] : [],
+        ),
+      );
+    const before = documents(revision === 1 ? [] : (previous?.items ?? []));
+    const after = documents(saved);
+    return textChanges(
+      "Specification documents",
+      [...new Set([...before.keys(), ...after.keys()])].map((path) => ({
+        path,
+        before: before.get(path),
+        after: after.get(path),
+      })),
+    );
   };
   const locked = () => p.readOnly || scope()?.phase !== "specify";
   const occupied = () => !!pending() || uncertain() || !scope() || !chat() || !spec();
@@ -617,6 +652,15 @@ function Panel(p: Props) {
           checkpoint={
             <>
               <If when={cur() && !locked()}>
+                <If when={p.onOpenDocument}>
+                  {(open) => (
+                    <ChangesCard
+                      id={"specification-changes:" + head()}
+                      projects={documentChanges()}
+                      onOpenDocument={open()}
+                    />
+                  )}
+                </If>
                 <TransitionCard
                   title={
                     spec()?.approved_revision === head()
@@ -653,6 +697,7 @@ function Panel(p: Props) {
               <If when={p.buildActivity}>
                 {(render) => render()(askBuildRecovery, canAskBuildRecovery)}
               </If>
+              {p.reviewActivity}
             </>
           }
           showComposer={!!p.showLeaderComposer || (!!chat() && !locked())}

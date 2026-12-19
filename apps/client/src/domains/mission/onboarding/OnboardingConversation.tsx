@@ -1,15 +1,30 @@
-import { Text, View } from "nsh";
+import { signal, Text, View } from "nsh";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
 import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
+import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import { useProjectOnboarding } from "~/domains/project/hooks/useProjectOnboarding";
+import { ChangesCard } from "~/domains/repository/changes/ChangesCard";
+import { onboardingChanges } from "~/domains/repository/mission-git/changes";
+import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
 import { ActionButton } from "~/shared/ui/plan-controls";
 
 export function OnboardingConversation(props: { missionId: string; onChanged?: () => void }) {
   const { current, busy, issue, text, session, preflight, refresh, submit, start, send } =
     useProjectOnboarding({ missionId: props.missionId });
+  const tabs = signal<ChatDocument[]>([]);
+  const selected = signal("chat");
+  function open(document: ChatDocument) {
+    tabs.update((items) => [...items.filter((tab) => tab.id !== document.id), document]);
+    selected.set(document.id);
+  }
+  const changes = () => onboardingChanges(session()?.changes, props.missionId);
+  const confirmable = () => {
+    const run = session();
+    return run && (run.state === "discussing" || run.state === "failed") ? run.proposal : null;
+  };
   const turns = () =>
     (session()?.history ?? []).map((entry, index, history) => ({
       ...entry,
@@ -23,154 +38,217 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
     }));
 
   return (
-    <ChatWindow
-      turns={turns()}
-      keyOf={(turn) => turn.id}
-      transcriptId="onboarding-transcript"
-      composerId="onboarding-composer-dock"
-      label="Project Onboarding conversation"
-      showComposer={!!session() && session()?.state !== "done"}
-      renderTurn={(turn) => (
-        <ChatTurn
-          turn={{
-            id: turn().id,
-            userText: turn().kickoff ? null : turn().user,
-            author: "Onboarding agent",
-            reply: turn().assistant,
-            status: turn().status,
+    <View class="min-h-0 flex-1">
+      <If when={tabs().length > 0}>
+        <WorkspaceTabs
+          label="Onboarding tabs"
+          items={[
+            { id: "chat", label: "Chat", description: "Chat", closable: false },
+            ...tabs().map((tab) => ({
+              id: tab.id,
+              label: tab.title,
+              description: tab.description ?? tab.title,
+            })),
+          ]}
+          selected={selected()}
+          onSelect={selected.set}
+          onClose={(id) => {
+            tabs.update((items) => items.filter((tab) => tab.id !== id));
+            if (selected() === id) selected.set("chat");
           }}
-          opening={
-            <If when={turn().kickoff}>
-              <TransitionCard
-                title="Onboarding started"
-                marker="✓"
-                description="The onboarding agent will review this Project and propose any missing setup."
-              />
-            </If>
-          }
+          onEmpty={() => selected.set("chat")}
         />
-      )}
-      checkpoint={
-        <>
-          <If when={preflight()}>
-            {(status) => (
-              <If
-                when={status().changes.entries.length > 0}
-                else={
+      </If>
+      <View class={selected() === "chat" ? "min-h-0 flex-1" : "hidden"}>
+        <ChatWindow
+          turns={turns()}
+          keyOf={(turn) => turn.id}
+          transcriptId="onboarding-transcript"
+          composerId="onboarding-composer-dock"
+          label="Project Onboarding conversation"
+          showComposer={!!session() && session()?.state !== "done"}
+          renderTurn={(turn) => (
+            <ChatTurn
+              turn={{
+                id: turn().id,
+                userText: turn().kickoff ? null : turn().user,
+                author: "Onboarding agent",
+                reply: turn().assistant,
+                status: turn().status,
+              }}
+              opening={
+                <If when={turn().kickoff}>
                   <TransitionCard
-                    title="Start onboarding"
-                    actions={
-                      <ActionButton
-                        label="Run onboarding"
-                        disabled={busy()}
-                        onPress={() => void start(false)}
+                    title="Onboarding started"
+                    marker="✓"
+                    description="The onboarding agent will review this Project and propose any missing setup."
+                  />
+                </If>
+              }
+            />
+          )}
+          checkpoint={
+            <>
+              <If when={preflight()}>
+                {(status) => (
+                  <If
+                    when={status().changes.entries.length > 0}
+                    else={
+                      <TransitionCard
+                        title="Start onboarding"
+                        actions={
+                          <ActionButton
+                            label="Run onboarding"
+                            disabled={busy()}
+                            onPress={() => void start(false)}
+                          />
+                        }
                       />
                     }
-                  />
-                }
-              >
-                <TransitionCard
-                  title="Existing changes"
-                  description="Choose whether to commit your existing changes separately before onboarding starts."
-                  actions={
-                    <>
-                      <ActionButton
-                        label="Keep changes as-is"
-                        variant="secondary"
-                        disabled={busy()}
-                        onPress={() => void start(false)}
-                      />
-                      <ActionButton
-                        label="Commit existing changes first"
-                        disabled={busy() || !status().changes.can_commit}
-                        onPress={() => void start(true)}
-                      />
-                    </>
-                  }
-                >
-                  <Each of={status().changes.entries} key={(entry) => entry}>
-                    {(entry) => <Text class="font-mono text-xs text-foreground">{entry()}</Text>}
-                  </Each>
-                </TransitionCard>
+                  >
+                    <TransitionCard
+                      title="Existing changes"
+                      description="Choose whether to commit your existing changes separately before onboarding starts."
+                      actions={
+                        <>
+                          <ActionButton
+                            label="Keep changes as-is"
+                            variant="secondary"
+                            disabled={busy()}
+                            onPress={() => void start(false)}
+                          />
+                          <ActionButton
+                            label="Commit existing changes first"
+                            disabled={busy() || !status().changes.can_commit}
+                            onPress={() => void start(true)}
+                          />
+                        </>
+                      }
+                    >
+                      <Each of={status().changes.entries} key={(entry) => entry}>
+                        {(entry) => (
+                          <Text class="font-mono text-xs text-foreground">{entry()}</Text>
+                        )}
+                      </Each>
+                    </TransitionCard>
+                  </If>
+                )}
               </If>
-            )}
-          </If>
-          <If when={preflight() && issue()}>
-            <Text class="text-sm text-destructive" accessibilityLiveRegion="polite">
-              {issue()}
-            </Text>
-          </If>
-          <If when={session()?.state === "ready" ? session() : null}>
-            {(run) => (
-              <TransitionCard
-                title="Onboarding Ready"
-                description="Complete saves and commits any reviewed setup still pending."
-                actions={
-                  <ActionButton
-                    label="Complete"
-                    disabled={busy()}
-                    onPress={async () => {
-                      if (await submit({ action: "complete", attempt: run().attempt }))
-                        props.onChanged?.();
-                    }}
-                  />
-                }
-              >
-                <If when={run().workflow_summary}>
-                  <Text class="text-xs font-semibold text-foreground">
-                    Required workflow skills
-                  </Text>
-                  <ChatMarkdown markdown={run().workflow_summary ?? ""} streaming={false} />
-                </If>
-                <If when={run().draft?.agents_md}>
-                  <Text class="text-xs font-semibold text-foreground">AGENTS.md</Text>
-                  <ChatMarkdown markdown={run().draft?.agents_md ?? ""} streaming={false} />
-                </If>
-                <If when={run().draft?.config}>
-                  <Text class="text-xs font-semibold text-foreground">.agents/sakti.json</Text>
-                  <Text class="font-mono text-xs text-foreground">
-                    {JSON.stringify(run().draft?.config, null, 2)}
-                  </Text>
-                </If>
-              </TransitionCard>
-            )}
-          </If>
-          <If when={session()?.state === "done"}>
-            <TransitionCard title="Project setup complete" marker="✓" />
-          </If>
-        </>
-      }
-      empty={
-        <If when={!current()}>
-          <Text class="text-sm text-muted-foreground">{issue() || "Checking Project…"}</Text>
-          <If when={issue()}>
-            <ActionButton
-              label="Check again"
-              variant="secondary"
-              onPress={() => {
-                issue.set("");
-                void refresh();
-              }}
-            />
-          </If>
-        </If>
-      }
-      composer={() => (
-        <View class="gap-2">
-          <If when={issue() || session()?.notice}>
-            <Text class="text-sm text-destructive">{issue() || session()?.notice}</Text>
-          </If>
-          <ChatComposer
-            inputId="onboarding-message"
-            label="Message Onboarding agent"
-            value={text()}
-            disabled={busy() || session()?.state === "running"}
-            canSend={!busy() && session()?.state !== "running" && !!text().trim()}
-            onChange={text.set}
-            onSend={send}
-          />
-        </View>
-      )}
-    />
+              <If when={preflight() && issue()}>
+                <Text class="text-sm text-destructive" accessibilityLiveRegion="polite">
+                  {issue()}
+                </Text>
+              </If>
+              <If when={confirmable()}>
+                {(proposal) => (
+                  <TransitionCard
+                    title="Onboarding proposal"
+                    actions={
+                      <ActionButton
+                        label={proposal().confirmed ? "Retry readiness check" : "Confirm setup"}
+                        disabled={busy()}
+                        onPress={() =>
+                          void submit({ action: "confirm", proposal_id: proposal().id })
+                        }
+                      />
+                    }
+                  >
+                    <ChatMarkdown markdown={proposal().summary} streaming={false} />
+                    <If when={proposal().workflow_summary}>
+                      {(notes) => <ChatMarkdown markdown={notes()} streaming={false} />}
+                    </If>
+                    <Each of={proposal().paths} key={(path) => path}>
+                      {(path) => (
+                        <Text class="text-xs font-mono text-muted-foreground">{path()}</Text>
+                      )}
+                    </Each>
+                  </TransitionCard>
+                )}
+              </If>
+              <If when={session()?.state === "ready" || session()?.state === "done"}>
+                <ChangesCard
+                  id={"onboarding:" + session()?.attempt}
+                  projects={changes()}
+                  incomplete={changes().some((project) => project.incomplete)}
+                  onOpenDocument={open}
+                />
+              </If>
+              <If when={session()?.state === "ready" ? session() : null}>
+                {(run) => (
+                  <>
+                    <TransitionCard
+                      title="Onboarding Ready"
+                      description={
+                        run().branch
+                          ? "Complete commits and merges the reviewed setup into " +
+                            run().branch +
+                            "."
+                          : "Complete commits and merges the reviewed setup."
+                      }
+                      actions={
+                        <ActionButton
+                          label="Complete"
+                          disabled={busy()}
+                          onPress={async () => {
+                            if (await submit({ action: "complete", attempt: run().attempt }))
+                              props.onChanged?.();
+                          }}
+                        />
+                      }
+                    />
+                    <If when={issue()}>
+                      <Text class="text-sm text-destructive" accessibilityLiveRegion="polite">
+                        {issue()}
+                      </Text>
+                    </If>
+                  </>
+                )}
+              </If>
+              <If when={session()?.state === "done"}>
+                <TransitionCard title="Project setup complete" marker="✓" />
+              </If>
+            </>
+          }
+          empty={
+            <If when={!current()}>
+              <Text class="text-sm text-muted-foreground">{issue() || "Checking Project…"}</Text>
+              <If when={issue()}>
+                <ActionButton
+                  label="Check again"
+                  variant="secondary"
+                  onPress={() => {
+                    issue.set("");
+                    void refresh();
+                  }}
+                />
+              </If>
+            </If>
+          }
+          composer={() => (
+            <View class="gap-2">
+              <If when={issue() || session()?.notice}>
+                <Text class="text-sm text-destructive">{issue() || session()?.notice}</Text>
+              </If>
+              <ChatComposer
+                inputId="onboarding-message"
+                label="Message Onboarding agent"
+                value={text()}
+                disabled={busy() || session()?.state === "running"}
+                canSend={!busy() && session()?.state !== "running" && !!text().trim()}
+                onChange={text.set}
+                onSend={send}
+              />
+            </View>
+          )}
+        />
+      </View>
+      <Each of={tabs()} key={(tab) => tab.id}>
+        {(tab) => (
+          <View class={selected() === tab().id ? "min-h-0 flex-1" : "hidden"}>
+            {tab().render()}
+          </View>
+        )}
+      </Each>
+    </View>
   );
 }

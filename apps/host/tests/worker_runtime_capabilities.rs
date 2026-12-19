@@ -69,6 +69,7 @@ fn run(f: &Case, agent: &str) -> WorkerRun {
     let attempt_id = f.reserve("api");
     WorkerRun {
         native_epoch: None,
+        required_skills: String::new(),
         build: BuildKey {
             mission_id: MISSION.into(),
             build_id: BUILD.into(),

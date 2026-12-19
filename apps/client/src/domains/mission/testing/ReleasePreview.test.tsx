@@ -488,3 +488,26 @@ test("release fixture opens a distinct Explore chat tab per subagent run", async
   expect(app.value("id:plan-message")).toBe("Keep this Captain draft");
   expect(app.shows("role:tab[Explore: Desktop release checks]")).toBe(true);
 });
+
+test("Onboarding preview shows the approved Changes card and a separate completion gate", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 900,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Onboarding · reviewed files");
+  await app.waitFor("Onboarding Ready");
+  await app.waitFor("id:changes-card >> text:2 files");
+  expect(app.shows("id:changes-card >> text:Modified")).toBe(true);
+  expect(app.shows("id:changes-card >> text:Added")).toBe(true);
+  expect(app.shows("id:changes-card >> role:button[Complete]")).toBe(false);
+  await app.press("label:View diff for AGENTS.md");
+  await app.waitFor("Run make check.");
+
+  await app.press("label:Scenario");
+  await app.press("Onboarding · no file changes");
+  await app.waitFor("Onboarding Ready");
+  expect(app.shows("id:changes-card")).toBe(false);
+});

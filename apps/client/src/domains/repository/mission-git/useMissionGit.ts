@@ -2,8 +2,16 @@ import { cleanup, computed, effect, signal, untracked } from "nsh";
 import { hostOrigin } from "~/shared/host/host-connection";
 import { missionChanges } from "./changes";
 
-export function useMissionGit(missionId: () => string, visible: () => boolean) {
-  const mission = computed(() => ({ id: missionId() }));
+export function useMissionGit(
+  missionId: () => string,
+  visible: () => boolean,
+  selection?: () => { key: "attempt" | "review"; id: string } | undefined,
+) {
+  const key = computed(() => {
+    const value = selection?.();
+    return value ? "?" + value.key + "=" + encodeURIComponent(value.id) : "";
+  });
+  const mission = computed(() => ({ id: missionId(), query: key() }));
   const snapshot = signal<{
     mission: ReturnType<typeof mission>;
     value: ReturnType<typeof missionChanges>;
@@ -24,15 +32,16 @@ export function useMissionGit(missionId: () => string, visible: () => boolean) {
 
   effect(() => {
     const id = missionId();
+    const query = key();
     const shown = visible();
     stop();
-    if (!id || !shown) return;
+    if (!id || !shown || (selection && !query)) return;
     const controller = new AbortController();
     scope = controller;
     const requestMission = mission();
     async function load() {
       try {
-        const response = await fetch(hostOrigin + "/v1/missions/" + id + "/git", {
+        const response = await fetch(hostOrigin + "/v1/missions/" + id + "/git" + query, {
           cache: "no-store",
           redirect: "error",
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
@@ -44,7 +53,10 @@ export function useMissionGit(missionId: () => string, visible: () => boolean) {
           error.set(null);
         }
       } catch {
-        if (!controller.signal.aborted) error.set("Could not load the latest Mission changes.");
+        if (!controller.signal.aborted) {
+          if (selection) snapshot.set(null);
+          error.set("Could not load the latest Mission changes.");
+        }
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(() => void load(), 6000);
       }

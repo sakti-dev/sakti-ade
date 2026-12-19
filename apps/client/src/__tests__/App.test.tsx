@@ -77,7 +77,7 @@ test("opening a prepared clean onboarding Mission starts it with one click", asy
   expect(actions).toEqual([{ action: "start", token: "clean-snapshot", commit_existing: false }]);
 });
 
-test("Project onboarding asks what to do with existing changes and completes the reviewed draft", async () => {
+test("Project onboarding asks what to do with existing changes and confirms the proposal and opens the reviewed file diff", async () => {
   const project = { project_id: id, name: "API", root_path: "/repo/api" };
   const url = `${projectsUrl}/${project.project_id}/onboarding`;
   const missionId = "bc7afa0f-ba0a-47d0-99ce-ad902caec0de";
@@ -92,7 +92,34 @@ test("Project onboarding asks what to do with existing changes and completes the
   const review = {
     attempt: "review",
     history: [{ user: "Inspect the Project", assistant: "Review the root instructions." }],
-    draft: { agents_md: "# Instructions", config: null },
+    branch: "main",
+    proposal: {
+      id: "proposed",
+      summary: "Add instructions for contributing.",
+      confirmed: false,
+      paths: ["AGENTS.md"],
+    },
+    changes: {
+      integrated: { entries: [], incomplete: false },
+      staged: { entries: [], incomplete: false },
+      unstaged: { entries: [], incomplete: false },
+      untracked: {
+        entries: [
+          {
+            path: "AGENTS.md",
+            path_hex: "4147454e54532e6d64",
+            kind: "added",
+            content: {
+              kind: "text",
+              truncated: false,
+              patch:
+                "diff --git a/AGENTS.md b/AGENTS.md\nnew file mode 100644\n--- /dev/null\n+++ b/AGENTS.md\n@@ -0,0 +1 @@\n+# Instructions\n",
+            },
+          },
+        ],
+        incomplete: false,
+      },
+    },
     notice: null,
     workflow_summary: "- Build: tdd",
   };
@@ -109,7 +136,7 @@ test("Project onboarding asks what to do with existing changes and completes the
         body: {
           ...preflight,
           mission_id: prepared ? missionId : null,
-          session: submitted.length === 3 ? { ...review, state: "done" } : null,
+          session: submitted.length === 4 ? { ...review, state: "done" } : null,
         },
       }),
       [boardUrl]: () => ({
@@ -120,8 +147,8 @@ test("Project onboarding asks what to do with existing changes and completes the
                   mission_id: missionId,
                   title: "Project Onboarding",
                   projects: [project],
-                  phase: submitted.length === 3 ? "done" : "onboarding",
-                  column: submitted.length === 3 ? "done" : "in_progress",
+                  phase: submitted.length === 4 ? "done" : "onboarding",
+                  column: submitted.length === 4 ? "done" : "in_progress",
                   needs_attention: false,
                 },
               ]
@@ -135,7 +162,7 @@ test("Project onboarding asks what to do with existing changes and completes the
           workflow: "onboarding",
           title: "Project Onboarding",
           project,
-          phase: submitted.length === 3 ? "done" : "onboarding",
+          phase: submitted.length === 4 ? "done" : "onboarding",
         },
       }),
       [missionUrl + "/onboarding"]: () => ({
@@ -145,7 +172,11 @@ test("Project onboarding asks what to do with existing changes and completes the
             : {
                 session: {
                   ...review,
-                  state: ["discussing", "ready", "done"][submitted.length - 1],
+                  state: ["discussing", "discussing", "ready", "done"][submitted.length - 1],
+                  proposal:
+                    submitted.length === 1
+                      ? undefined
+                      : { ...review.proposal, confirmed: submitted.length >= 3 },
                   history: [
                     {
                       user: "Set up this Project.",
@@ -165,7 +196,7 @@ test("Project onboarding asks what to do with existing changes and completes the
       },
       ["POST " + missionUrl + "/onboarding"]: (request) => {
         submitted.push(JSON.parse(request.body!));
-        return { status: submitted.length < 3 ? 202 : 200, body: { mission_id: missionId } };
+        return { status: submitted.length < 4 ? 202 : 200, body: { mission_id: missionId } };
       },
     },
   });
@@ -189,8 +220,13 @@ test("Project onboarding asks what to do with existing changes and completes the
   expect(app.shows("Set up this Project.")).toBe(false);
   await app.type("label:Message Onboarding agent", answers);
   await app.press("Send");
-  await app.waitFor("AGENTS.md");
-  await app.waitFor("Required workflow skills");
+  await app.waitFor("Confirm setup");
+  expect(app.shows("Onboarding Ready")).toBe(false);
+  await app.press("Confirm setup");
+  await app.waitFor("Onboarding Ready");
+  await app.press("label:View diff for AGENTS.md");
+  await app.waitFor("# Instructions");
+  await app.press("label:Chat");
   await app.waitFor(answers);
   await app.press("Complete");
   await app.waitFor("Project setup complete");
@@ -202,6 +238,7 @@ test("Project onboarding asks what to do with existing changes and completes the
   expect(submitted).toEqual([
     { action: "start", token: "snapshot", commit_existing: false },
     { action: "message", text: answers },
+    { action: "confirm", proposal_id: "proposed" },
     { action: "complete", attempt: "review" },
   ]);
 });

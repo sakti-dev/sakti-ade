@@ -534,6 +534,42 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
           ],
         },
       },
+      [url + "/git?attempt=" + api]: {
+        body: {
+          mission_id: mission.mission_id,
+          incomplete: false,
+          projects: [
+            {
+              project_id: mission.projects[0].project_id,
+              name: mission.projects[0].name,
+              status: "not_ready",
+              changes: null,
+              workers: [
+                {
+                  attempt_id: api,
+                  title: "API contract",
+                  changes: {
+                    integrated: { entries: [], incomplete: false },
+                    staged: { entries: [], incomplete: false },
+                    unstaged: { entries: [], incomplete: false },
+                    untracked: {
+                      incomplete: false,
+                      entries: [
+                        {
+                          path: "tests/sign-in.test.ts",
+                          path_hex: "74657374732f7369676e2d696e2e746573742e7473",
+                          kind: "added",
+                          content: { kind: "unavailable" },
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      },
       [apiRoot + suffix(api)]: () => {
         const chat = response("api", api, !finished, "## API started");
         const first = {
@@ -602,8 +638,7 @@ test("Work Slice clicks open one tab per attempt and Worker writes preserve thei
   await app.press("Edit file · src/sign-in.ts");
   expect(app.texts().some((text) => text.includes('"path": "src/sign-in.ts"'))).toBe(true);
   await app.press("Worked for 8s");
-  await app.press("Wrote 1 file");
-  await app.waitFor("tests/sign-in.test.ts");
+  await app.waitFor("label:View diff for tests/sign-in.test.ts");
   expect(app.shows("API started")).toBe(true);
   const apiComposer = "id:worker-message-" + api;
   const apiDock = "id:worker-composer-" + api;

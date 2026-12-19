@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Error, Files, Result};
+use super::{Edit, Error, Result};
 
 pub(super) const AGENTS: &str = "AGENTS.md";
 pub(super) const CONFIG: &str = ".agents/sakti.json";
@@ -20,7 +20,23 @@ const CAP: usize = 1024 * 1024;
 
 fn git_command(root: &Path) -> Result<Command> {
     let mut cmd = command().map_err(|_| Error::Git)?;
-    cmd.arg("-C").arg(root).arg("--literal-pathspecs");
+    // Worktree creation and fast-forward merge invoke Git child commands.
+    let executable_dir = Path::new(cmd.get_program())
+        .parent()
+        .ok_or(Error::Git)?
+        .to_owned();
+    cmd.env("PATH", executable_dir)
+        .args([
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "core.attributesFile=/dev/null",
+        ])
+        .arg("-C")
+        .arg(root)
+        .arg("--literal-pathspecs");
     Ok(cmd)
 }
 
@@ -37,6 +53,19 @@ fn execute(cmd: &mut Command) -> Result<Vec<u8>> {
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     execute(git_command(root)?.args(args))
+}
+
+fn no_external_filters(root: &Path) -> Result<()> {
+    let config = git(root, &["config", "--name-only", "--list"])?;
+    if config.split(|byte| *byte == b'\n').any(|key| {
+        key.starts_with(b"filter.")
+            || key == b"core.alternaterefscommand"
+            || key == b"extensions.partialclone"
+            || key.starts_with(b"remote.") && key.ends_with(b".promisor")
+    }) {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }
 
 fn commit_command(root: &Path) -> Result<Command> {
@@ -80,6 +109,7 @@ pub(super) struct Changes {
 
 pub(super) fn changes(repo: &GitCheckout) -> Result<Changes> {
     let root = &repo.root;
+    no_external_filters(root)?;
     let status = git(
         root,
         &[
@@ -178,7 +208,7 @@ fn read(path: &Path, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-pub(super) fn evidence(root: &Path) -> Result<(bool, bool, String)> {
+pub(super) fn existing_setup(root: &Path) -> Result<(bool, bool)> {
     let exists = |path| -> Result<bool> {
         let path = safe_path(root, path)?;
         match fs::symlink_metadata(path) {
@@ -187,8 +217,129 @@ pub(super) fn evidence(root: &Path) -> Result<(bool, bool, String)> {
             _ => Err(Error::Conflict),
         }
     };
-    let mut data = std::collections::BTreeMap::new();
-    for file in [
+    Ok((
+        exists(AGENTS)?,
+        exists(CONFIG)? || exists(".agents/scripts.json")?,
+    ))
+}
+
+pub(super) fn worktree(repo: &GitCheckout, path: &Path) -> Result<()> {
+    no_external_filters(&repo.root)?;
+    let common = &repo.common_dir;
+    if !path.exists() {
+        execute(
+            git_command(&repo.root)?
+                .args(["worktree", "add", "--detach", "--"])
+                .arg(path)
+                .arg(&repo.commit),
+        )?;
+    }
+    let tree = crate::projects::git::checkout(path).map_err(|_| Error::Conflict)?;
+    if tree.root != path || tree.common_dir != *common || tree.commit != repo.commit {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+pub(super) fn identify(repo: &GitCheckout, path: &Path) -> Result<GitCheckout> {
+    let tree = crate::projects::git::checkout(path).map_err(|_| Error::Conflict)?;
+    if tree.root != path || tree.common_dir != repo.common_dir {
+        return Err(Error::Conflict);
+    }
+    Ok(tree)
+}
+
+pub(super) fn relative(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git"))
+}
+
+pub(super) fn inspect(repo: &GitCheckout, args: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let args = args.as_object()?;
+    let path = match (args.len(), args.get("path")) {
+        (0, _) => "",
+        (1, Some(path)) if relative(path.as_str()?) => path.as_str()?,
+        _ => return None,
+    };
+    let name = if path.is_empty() {
+        format!("{}^{{tree}}", repo.commit)
+    } else {
+        format!("{}:{path}", repo.commit)
+    };
+    let kind = git(&repo.root, &["cat-file", "-t", &name]).ok()?;
+    match kind.as_slice() {
+        b"tree\n" => {
+            let listing = git(&repo.root, &["ls-tree", "-z", &name]).ok()?;
+            let entries: Vec<_> = listing
+                .split(|byte| *byte == 0)
+                .filter(|entry| !entry.is_empty())
+                .filter_map(|entry| {
+                    let (meta, name) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+                    let kind = if meta.starts_with("040000 tree ") {
+                        "directory"
+                    } else if meta.starts_with("100") {
+                        "file"
+                    } else {
+                        return None;
+                    };
+                    relative(name).then(|| json!({"name":name,"kind":kind}))
+                })
+                .take(129)
+                .collect();
+            Some(
+                json!({"path":path,"commit":repo.commit,"entries":&entries[..entries.len().min(128)],"truncated":entries.len()>128}),
+            )
+        }
+        b"blob\n" => {
+            let size = git(&repo.root, &["cat-file", "-s", &name]).ok()?;
+            if std::str::from_utf8(&size)
+                .ok()?
+                .trim()
+                .parse::<usize>()
+                .ok()?
+                > 32 * 1024
+            {
+                return Some(
+                    json!({"path":path,"error":"File exceeds the 32 KiB inspection limit."}),
+                );
+            }
+            let bytes = git(&repo.root, &["cat-file", "blob", &name]).ok()?;
+            let text = std::str::from_utf8(&bytes).ok()?.trim_end();
+            (!text.contains('\0')).then(|| json!({"path":path,"commit":repo.commit,"text":text}))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn research_context(repo: &GitCheckout) -> String {
+    use serde_json::{Value, json};
+    let mut evidence = Vec::new();
+    let Some(root) = inspect(repo, &json!({})) else {
+        return "Project evidence is unavailable. Ask the user for the missing facts.".into();
+    };
+    let root_sources = root["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry["name"].as_str()?;
+            let extension = name.rsplit_once('.')?.1;
+            (entry["kind"] == "file"
+                && matches!(
+                    extension,
+                    "sh" | "rs" | "ts" | "js" | "py" | "go" | "rb" | "java"
+                ))
+            .then_some(name)
+        })
+        .take(3);
+    let sources = [
+        "AGENTS.md",
         "README.md",
         "package.json",
         "Cargo.toml",
@@ -196,101 +347,176 @@ pub(super) fn evidence(root: &Path) -> Result<(bool, bool, String)> {
         "go.mod",
         "Makefile",
         "flake.nix",
-        AGENTS,
-    ] {
-        if let Ok(Some(bytes)) = read(&root.join(file), 8192)
-            && let Ok(text) = String::from_utf8(bytes)
+        CONFIG,
+        ".agents/scripts.json",
+    ];
+    let nested = git(
+        &repo.root,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            &repo.commit,
+            "--",
+            "src",
+            "app",
+            "apps",
+            "crates",
+            "test",
+            "tests",
+            ".github/workflows",
+        ],
+    )
+    .unwrap_or_default();
+    let mut sampled_dirs = std::collections::HashSet::new();
+    let nested = nested
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let path = std::str::from_utf8(entry).ok()?;
+            let (top, _) = path.split_once('/')?;
+            let file = path.rsplit('/').next()?;
+            let entry_point =
+                file.starts_with("main.") || file.starts_with("lib.") || file.starts_with("index.");
+            let test_or_ci =
+                path.starts_with(".github/workflows/") || top == "tests" || top == "test";
+            (relative(path) && (entry_point || test_or_ci) && sampled_dirs.insert(top))
+                .then_some(path)
+        })
+        .take(5);
+    let mut used = 0;
+    for path in sources.into_iter().chain(root_sources).chain(nested) {
+        if let Some(mut item) = inspect(repo, &json!({"path":path}))
+            && let Some(text) = item["text"].as_str()
         {
-            data.insert(file, text);
+            let end = (8192 - used).min(text.len());
+            let end = text.floor_char_boundary(end);
+            let clipped = end < text.len();
+            item["text"] = Value::String(text[..end].into());
+            item["truncated"] = json!(clipped);
+            evidence.push(item);
+            used += end;
+            if used >= 8192 {
+                break;
+            }
         }
     }
-    let locks: Vec<_> = [
-        "bun.lock",
-        "bun.lockb",
-        "pnpm-lock.yaml",
-        "package-lock.json",
-        "yarn.lock",
-        "uv.lock",
-        "Cargo.lock",
-    ]
-    .into_iter()
-    .filter(|file| root.join(file).is_file())
-    .collect();
-    Ok((
-        exists(AGENTS)?,
-        exists(CONFIG)? || exists(".agents/scripts.json")?,
-        serde_json::json!({"files": data, "lockfiles": locks}).to_string(),
-    ))
+    json!({"root":root,"files":evidence}).to_string()
 }
 
-fn index_entry(root: &Path, path: &str) -> Result<Vec<u8>> {
-    git(root, &["ls-files", "--stage", "--", path])
+fn edit_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    let mut path = root.to_owned();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let directory = parts.peek().is_some();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if directory && meta.is_dir() || !directory && meta.is_file() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(Error::Conflict),
+        }
+    }
+    Ok(path)
 }
 
-pub(super) fn complete(repo: &GitCheckout, expected_branch: &str, files: &Files) -> Result<()> {
-    if branch(repo)? != expected_branch {
+fn approved_status(repo: &GitCheckout, edits: &[Edit], base: &str) -> Result<()> {
+    check_changed_paths(repo, edits, base)?;
+    verify_contents(&repo.root, edits)
+}
+
+fn check_changed_paths(repo: &GitCheckout, edits: &[Edit], base: &str) -> Result<()> {
+    no_external_filters(&repo.root)?;
+    let paths = edits
+        .iter()
+        .map(|edit| edit.path.as_bytes())
+        .collect::<Vec<_>>();
+    let mut changed = git(
+        &repo.root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base,
+            "--",
+        ],
+    )?;
+    changed.extend(git(
+        &repo.root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?);
+    changed.extend(git(
+        &repo.root,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base,
+            "--",
+        ],
+    )?);
+    if changed
+        .split(|byte| *byte == 0)
+        .any(|path| !path.is_empty() && !paths.contains(&path))
+    {
         return Err(Error::Conflict);
     }
-    let mut pending = Vec::new();
-    for (relative, content) in files.entries() {
-        let path = safe_path(&repo.root, relative)?;
-        let working = read(&path, CAP).map_err(|_| Error::Conflict)?;
-        let expected = content.as_bytes();
-        // A committed blob can be considered complete only if both worktree and
-        // index still agree. A staged replacement is the user's work.
-        let head = git(&repo.root, &["ls-tree", "HEAD", "--", relative])?;
-        let index = index_entry(&repo.root, relative)?;
-        if !head.is_empty() {
-            let blob = git(&repo.root, &["show", &format!("HEAD:{relative}")])?;
-            let staged = git(&repo.root, &["diff", "--cached", "--raw", "--", relative])?;
-            let same_content = blob == expected
-                || (relative == CONFIG
-                    && serde_json::from_slice::<serde_json::Value>(&blob).is_ok_and(|value| {
-                        serde_json::from_str::<serde_json::Value>(&content)
-                            .is_ok_and(|reviewed| value == reviewed)
-                    }));
-            if !head.starts_with(b"100644 blob ")
-                || !same_content
-                || working.as_deref() != Some(blob.as_slice())
-                || !staged.is_empty()
-            {
+    Ok(())
+}
+
+fn verify_contents(root: &Path, edits: &[Edit]) -> Result<()> {
+    for edit in edits {
+        let actual = read(&edit_path(root, &edit.path)?, CAP).map_err(|_| Error::Conflict)?;
+        if actual.as_deref() != edit.content.as_deref().map(str::as_bytes) {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}
+
+fn verify_committed(repo: &GitCheckout, base: &str, edits: &[Edit]) -> Result<()> {
+    for edit in edits {
+        let entry = git(&repo.root, &["ls-tree", &repo.commit, "--", &edit.path])?;
+        let Some(content) = &edit.content else {
+            if !entry.is_empty() {
                 return Err(Error::Conflict);
             }
             continue;
-        }
-        if working
-            .as_deref()
-            .is_some_and(|current| current != expected)
+        };
+        let original = git(&repo.root, &["ls-tree", base, "--", &edit.path])?;
+        let mode = if original.starts_with(b"100755 blob ") {
+            b"100755 blob "
+        } else {
+            b"100644 blob "
+        };
+        if !entry.starts_with(mode)
+            || git(
+                &repo.root,
+                &[
+                    "cat-file",
+                    "blob",
+                    &format!("{}:{}", repo.commit, edit.path),
+                ],
+            )? != content.as_bytes()
         {
             return Err(Error::Conflict);
         }
-        if !index.is_empty() {
-            let staged = git(&repo.root, &["show", &format!(":{relative}")])?;
-            let intent_to_add = staged.is_empty()
-                && working.as_deref() == Some(expected)
-                && git(
-                    &repo.root,
-                    &[
-                        "diff",
-                        "--cached",
-                        "--ita-invisible-in-index",
-                        "--raw",
-                        "--",
-                        relative,
-                    ],
-                )?
-                .is_empty();
-            if !index.starts_with(b"100644 ") || (staged != expected && !intent_to_add) {
-                return Err(Error::Conflict);
-            }
-        }
-        pending.push((relative, path, content, working.is_none()));
     }
-    if pending.is_empty() {
-        return Ok(());
+    Ok(())
+}
+
+pub(super) fn materialize(repo: &GitCheckout, base: &str, edits: &[Edit]) -> Result<()> {
+    if repo.commit != base {
+        return Err(Error::Conflict);
     }
-    let mut commit = commit_command(&repo.root)?;
-    for (relative, ..) in &pending {
+    check_changed_paths(repo, edits, base)?;
+    let mut additions = Vec::new();
+    for edit in edits {
+        let path = edit_path(&repo.root, &edit.path)?;
         let attributes = git(
             &repo.root,
             &[
@@ -299,7 +525,7 @@ pub(super) fn complete(repo: &GitCheckout, expected_branch: &str, files: &Files)
                 "filter",
                 "working-tree-encoding",
                 "--",
-                relative,
+                &edit.path,
             ],
         )?;
         if attributes
@@ -310,36 +536,159 @@ pub(super) fn complete(repo: &GitCheckout, expected_branch: &str, files: &Files)
         {
             return Err(Error::Conflict);
         }
-    }
-    for (_, path, content, missing) in &pending {
-        if *missing {
-            let parent = path.parent().ok_or(Error::Conflict)?;
-            fs::create_dir_all(parent).map_err(|_| Error::Conflict)?;
-            if !fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir() && !meta.is_symlink()) {
-                return Err(Error::Conflict);
+        let actual = read(&path, CAP).map_err(|_| Error::Conflict)?;
+        let tracked = git(&repo.root, &["ls-tree", base, "--", &edit.path])?;
+        let original = if tracked.is_empty() {
+            if edit.content.is_some() {
+                additions.push(edit.path.as_str());
             }
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(path)
-                .map_err(|_| Error::Conflict)?;
-            file.write_all(content.as_bytes()).map_err(|_| Error::Git)?;
+            None
+        } else if tracked.starts_with(b"100644 blob ") || tracked.starts_with(b"100755 blob ") {
+            Some(git(
+                &repo.root,
+                &["cat-file", "blob", &format!("{base}:{}", edit.path)],
+            )?)
+        } else {
+            return Err(Error::Conflict);
+        };
+        if actual != original && actual.as_deref() != edit.content.as_deref().map(str::as_bytes) {
+            return Err(Error::Conflict);
         }
     }
-    let names: Vec<_> = pending.iter().map(|(path, ..)| *path).collect();
-    let mut add = vec!["add", "-N", "--"];
-    add.extend_from_slice(&names);
-    git(&repo.root, &add)?;
-    execute(
-        commit
-            .args([
+    for edit in edits {
+        let path = edit_path(&repo.root, &edit.path)?;
+        if let Some(content) = &edit.content {
+            fs::create_dir_all(path.parent().ok_or(Error::Conflict)?).map_err(|_| Error::Git)?;
+            let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or(Error::Conflict)?)
+                .map_err(|_| Error::Git)?;
+            if let Ok(metadata) = fs::metadata(&path) {
+                temp.as_file()
+                    .set_permissions(metadata.permissions())
+                    .map_err(|_| Error::Git)?;
+            } else {
+                use std::os::unix::fs::PermissionsExt;
+                temp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o644))
+                    .map_err(|_| Error::Git)?;
+            }
+            temp.write_all(content.as_bytes()).map_err(|_| Error::Git)?;
+            temp.persist(path).map_err(|_| Error::Git)?;
+        } else if let Err(error) = fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(Error::Git);
+        }
+    }
+    if !additions.is_empty() {
+        execute(
+            git_command(&repo.root)?
+                .args(["add", "--intent-to-add", "--force", "--"])
+                .args(additions),
+        )?;
+    }
+    approved_status(repo, edits, base)
+}
+
+pub(super) fn reviewed(
+    tree: &GitCheckout,
+    base: &str,
+    edits: &[Edit],
+) -> Result<serde_json::Value> {
+    use sakti_mission_diff::{Limits, WorktreeIdentity};
+    use std::os::unix::fs::MetadataExt;
+    if tree.commit != base {
+        return Err(Error::Conflict);
+    }
+    approved_status(tree, edits, base)?;
+    let meta = fs::metadata(&tree.root).map_err(|_| Error::Conflict)?;
+    let diff = sakti_mission_diff::read_diff(
+        &WorktreeIdentity {
+            canonical_root: tree.root.clone(),
+            canonical_common_dir: tree.common_dir.clone(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            expected_ref: "HEAD".into(),
+            build_base_commit: base.into(),
+        },
+        Limits {
+            max_entries: 64,
+            max_patch_bytes_per_file: 32768,
+            max_total_patch_bytes: 128 * 1024,
+            timeout: Duration::from_secs(8),
+        },
+    )
+    .map_err(|_| Error::Git)?;
+    Ok(crate::missions::diffs::wire::snapshot(diff))
+}
+
+pub(super) fn complete(
+    repo: &GitCheckout,
+    tree: &GitCheckout,
+    branch_name: &str,
+    base: &str,
+    edits: &[Edit],
+    review: &serde_json::Value,
+) -> Result<()> {
+    no_external_filters(&repo.root)?;
+    if branch(repo)? != branch_name {
+        return Err(Error::Conflict);
+    }
+    approved_status(tree, edits, base)?;
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<_> = edits.iter().map(|edit| edit.path.as_str()).collect();
+    if tree.commit == base {
+        if reviewed(tree, base, edits)? != *review {
+            return Err(Error::Conflict);
+        }
+        if !git(
+            &tree.root,
+            &["status", "--porcelain", "--untracked-files=all"],
+        )?
+        .is_empty()
+        {
+            execute(
+                git_command(&tree.root)?
+                    .args(["add", "-A", "--"])
+                    .args(&paths),
+            )?;
+            execute(commit_command(&tree.root)?.args([
                 "commit",
-                "--only",
                 "-m",
                 "chore: configure Sakti onboarding",
-                "--",
-            ])
-            .args(names),
+            ]))?;
+        }
+    }
+    let candidate = identify(repo, &tree.root)?;
+    approved_status(&candidate, edits, base)?;
+    verify_committed(&candidate, base, edits)?;
+    if !git(
+        &tree.root,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )?
+    .is_empty()
+    {
+        return Err(Error::Conflict);
+    }
+    // An existing user commit counts only when both the target tree and checkout match.
+    let target_status = execute(
+        git_command(&repo.root)?
+            .args(["status", "--porcelain", "--untracked-files=all", "--"])
+            .args(&paths),
+    )?;
+    if target_status.is_empty()
+        && verify_contents(&repo.root, edits).is_ok()
+        && verify_committed(repo, base, edits).is_ok()
+    {
+        return Ok(());
+    }
+    if repo.commit != base || !target_status.is_empty() {
+        return Err(Error::Conflict);
+    }
+    git(
+        &repo.root,
+        &["merge", "--ff-only", "--no-edit", &candidate.commit],
     )?;
     Ok(())
 }

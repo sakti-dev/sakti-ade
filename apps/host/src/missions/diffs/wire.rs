@@ -5,7 +5,7 @@ use std::{fmt::Write, os::unix::ffi::OsStrExt};
 use sakti_mission_diff::{ChangeContent, ChangeKind, Changes, FileChange, MissionDiff};
 use serde_json::{Value, json};
 
-pub(super) fn snapshot(diff: MissionDiff) -> Value {
+pub(crate) fn snapshot(diff: MissionDiff) -> Value {
     json!({
         "base_commit": diff.base_commit,
         "head_commit": diff.head_commit,
