@@ -20,12 +20,12 @@ mod projects;
 #[path = "../src/missions/work_slices/mod.rs"]
 mod work_slices;
 mod worker_credential_fixtures;
-#[path = "../src/worker_credentials/mod.rs"]
+#[path = "../src/harnesses/credentials/mod.rs"]
 mod worker_credentials;
-#[path = "../src/worker_execution/mod.rs"]
+#[path = "../src/workers/execution/mod.rs"]
 mod worker_execution;
 mod worker_execution_fixtures;
-#[path = "../src/worker_runtime_contract.rs"]
+#[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
 
 include!("../src/harnesses/providers/codex/tests/worker.rs");

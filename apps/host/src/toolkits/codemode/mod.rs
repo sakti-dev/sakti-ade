@@ -4,42 +4,21 @@
 )]
 
 mod catalog;
+#[path = "../codedb/binding.rs"]
 pub(crate) mod codedb_tools;
 pub(crate) mod declarations;
 pub(crate) mod formatter;
-mod fs_tools;
-mod git_tools;
-pub(crate) mod paths;
 pub(crate) mod roles;
-mod scan;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use super::workspace::{Result, ToolError, fs as fs_tools, git as git_tools, paths};
 use codedb_tools::CodeDbInvoker;
 use declarations::{NamespaceDoc, ToolDoc};
 use paths::PathPolicy;
 use roles::{CodemodeRole, capabilities};
-use serde_json::{Value, json};
-use std::{collections::BTreeMap, io};
-
-#[derive(Debug)]
-pub(crate) struct ToolError(pub Value);
-impl From<String> for ToolError {
-    fn from(message: String) -> Self {
-        Self(json!({"code":"tool_error","message":message}))
-    }
-}
-impl From<&str> for ToolError {
-    fn from(message: &str) -> Self {
-        message.to_owned().into()
-    }
-}
-impl From<io::Error> for ToolError {
-    fn from(e: io::Error) -> Self {
-        format!("filesystem operation failed: {}", e.kind()).into()
-    }
-}
-type Result<T> = std::result::Result<T, ToolError>;
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub(crate) struct CodemodeRegistry {
     tools: BTreeMap<String, ToolDoc>,

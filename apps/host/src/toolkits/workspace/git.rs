@@ -1,10 +1,10 @@
 //! Only plumbing runs in the original repository. Commands that inspect a worktree
 //! run with a private Git directory, copied index, and no repository config,
 //! so attributes cannot select a configured clean/process/diff driver.
+use super::super::codemode::roles::capabilities;
 use super::{
     Result, ToolError,
     paths::{PathPolicy, full_oid, relative},
-    roles::capabilities,
 };
 use crate::projects::git;
 use serde_json::{Value, json};
@@ -341,7 +341,7 @@ fn split_records(b: &[u8]) -> impl Iterator<Item = &[u8]> {
     b.split(|c| *c == 0).filter(|v| !v.is_empty())
 }
 
-pub(super) fn execute(policy: &PathPolicy, name: &str, a: &Value) -> Result<Value> {
+pub(crate) fn execute(policy: &PathPolicy, name: &str, a: &Value) -> Result<Value> {
     let p = policy.project(a["project"].as_str())?;
     let root = p.worktree_root.as_path();
     let pin = if capabilities(policy.role).commit_pinned_only {

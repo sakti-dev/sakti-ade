@@ -1,4 +1,4 @@
-use super::roles::{CodemodeRole, capabilities};
+use super::super::codemode::roles::{CodemodeRole, capabilities};
 use serde::Serialize;
 use std::{
     ffi::CString,
@@ -76,7 +76,7 @@ pub(crate) struct ResolvedWriteTarget {
     pub rel_path: String,
 }
 
-pub(super) fn relative(path: &Path) -> Result<PathBuf, PathError> {
+pub(crate) fn relative(path: &Path) -> Result<PathBuf, PathError> {
     let mut clean = PathBuf::new();
     for part in path.components() {
         match part {

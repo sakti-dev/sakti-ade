@@ -2,7 +2,7 @@
 
 #[path = "toolkits/leader.rs"]
 mod toolkit_leader;
-#[path = "worker_execution/production.rs"]
+#[path = "workers/execution/production.rs"]
 mod worker_production;
 
 pub(crate) use worker_production::configured_models as pi_worker_models;

@@ -38,9 +38,9 @@ use tokio::{
 };
 
 pub(crate) const SCHEMA: &str = concat!(
-    include_str!("../../sql/migrations/010b-workers.sql"),
-    include_str!("../../sql/migrations/startup-worker-user-controls.sql"),
-    include_str!("../../sql/migrations/startup-worker-handoffs.sql"),
+    include_str!("../../../sql/migrations/010b-workers.sql"),
+    include_str!("../../../sql/migrations/startup-worker-user-controls.sql"),
+    include_str!("../../../sql/migrations/startup-worker-handoffs.sql"),
 );
 
 #[derive(Clone)]

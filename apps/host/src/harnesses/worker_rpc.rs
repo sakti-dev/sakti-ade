@@ -1309,5 +1309,5 @@ fn worker_key(home: &Path, field: &str) -> Result<String, E> {
     dead_code,
     reason = "Only the joined Worker tests provision pinned peers"
 )]
-#[path = "../worker_execution/native_install_fixture.rs"]
+#[path = "../workers/execution/native_install_fixture.rs"]
 pub(crate) mod fixture;

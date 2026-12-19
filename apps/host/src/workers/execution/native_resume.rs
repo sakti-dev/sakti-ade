@@ -18,13 +18,13 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-#[path = "../harnesses/providers/antigravity/worker/resume.rs"]
+#[path = "../../harnesses/providers/antigravity/worker/resume.rs"]
 pub(crate) mod antigravity;
-#[path = "../harnesses/providers/codex/worker/resume.rs"]
+#[path = "../../harnesses/providers/codex/worker/resume.rs"]
 pub(crate) mod codex;
 #[path = "native_evidence.rs"]
 pub(crate) mod evidence;
-#[path = "../harnesses/providers/pi/worker/resume.rs"]
+#[path = "../../harnesses/providers/pi/worker/resume.rs"]
 pub(crate) mod pi;
 
 type Checked<T> = Result<T, &'static str>;
@@ -148,7 +148,7 @@ pub(super) struct Binding {
 }
 
 pub(crate) const TIMEOUT_SCHEMA: &str =
-    include_str!("../../sql/migrations/startup-worker-timeout-resume.sql");
+    include_str!("../../../sql/migrations/startup-worker-timeout-resume.sql");
 
 pub(super) fn timeout_installed(c: &Connection) -> DbResult<bool> {
     c.query_row(

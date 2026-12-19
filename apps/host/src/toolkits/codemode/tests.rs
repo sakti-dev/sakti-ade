@@ -6,6 +6,7 @@ use super::{
     roles::CodemodeRole::*,
     *,
 };
+use serde_json::json;
 use std::{
     fs,
     os::unix::fs::symlink,

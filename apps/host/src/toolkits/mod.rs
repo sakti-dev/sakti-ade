@@ -1,6 +1,7 @@
 //! One Host-owned catalog, validator and grant across private ACP and MCP.
 mod activity;
 mod adjustment;
+pub(crate) mod codemode;
 mod domain;
 pub(crate) mod mcp;
 mod schema;
@@ -10,6 +11,7 @@ mod skill_reader;
 mod snapshot;
 mod strict;
 mod subagents;
+pub(crate) mod workspace;
 
 pub(crate) use adjustment::{adjustment_port, build_recovery_port};
 #[allow(unused_imports)]

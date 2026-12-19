@@ -1,13 +1,13 @@
 //! Production composition for the independently tested Worker adapters.
-#[path = "../harnesses/providers/antigravity/worker/mod.rs"]
+#[path = "../../harnesses/providers/antigravity/worker/mod.rs"]
 mod antigravity;
-#[path = "../harnesses/providers/codex/worker/mod.rs"]
+#[path = "../../harnesses/providers/codex/worker/mod.rs"]
 mod codex;
 #[path = "dispatch.rs"]
 pub(super) mod dispatch;
-#[path = "../harnesses/providers/pi/worker/mod.rs"]
+#[path = "../../harnesses/providers/pi/worker/mod.rs"]
 mod pi;
-#[path = "../harnesses/providers/vibe/worker/mod.rs"]
+#[path = "../../harnesses/providers/vibe/worker/mod.rs"]
 mod vibe;
 
 pub(crate) use pi::configured_models;

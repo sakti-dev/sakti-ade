@@ -5,7 +5,7 @@ mod support;
     dead_code,
     reason = "Production Pi launch is covered by pi_worker_adapter"
 )]
-#[path = "../src/worker_credentials/mod.rs"]
+#[path = "../src/harnesses/credentials/mod.rs"]
 mod worker_credentials;
 
 use axum::{

@@ -1,5 +1,5 @@
 use super::{
-    Result, git_tools,
+    Result, git as git_tools,
     paths::{PathPolicy, ResolvedReadTarget, fd_path, open_object},
 };
 use globset::{GlobBuilder, GlobMatcher};

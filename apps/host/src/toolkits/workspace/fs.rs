@@ -24,13 +24,13 @@ pub(crate) enum EditMode {
 #[derive(Default)]
 pub(crate) struct FileLockMap(Mutex<BTreeMap<PathBuf, Weak<AsyncMutex<()>>>>);
 
-pub(super) struct Mutation {
+pub(crate) struct Mutation {
     _guards: Vec<OwnedMutexGuard<()>>,
     targets: Vec<ResolvedWriteTarget>,
 }
 
 impl FileLockMap {
-    pub(super) async fn acquire(
+    pub(crate) async fn acquire(
         &self,
         policy: &PathPolicy,
         name: &str,
@@ -92,7 +92,7 @@ fn alias(a: &mut Value, legacy: &str, canonical: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn normalize(name: &str, mut a: Value) -> Result<Value> {
+pub(crate) fn normalize(name: &str, mut a: Value) -> Result<Value> {
     if name == "grep" {
         alias(&mut a, "ignoreCase", "ignore_case")?;
     }
@@ -293,7 +293,7 @@ fn visit(
     Ok(())
 }
 
-pub(super) fn execute(
+pub(crate) fn execute(
     policy: &PathPolicy,
     name: &str,
     a: &Value,

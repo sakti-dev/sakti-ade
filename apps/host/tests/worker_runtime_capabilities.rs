@@ -4,7 +4,7 @@
 mod agents;
 #[path = "../src/missions/build/mod.rs"]
 mod builds;
-#[path = "../src/worker_execution/dispatch.rs"]
+#[path = "../src/workers/execution/dispatch.rs"]
 mod dispatch;
 #[path = "../src/harnesses/mod.rs"]
 mod harnesses;
@@ -19,10 +19,10 @@ mod plan;
 mod projects;
 #[path = "../src/missions/work_slices/mod.rs"]
 mod work_slices;
-#[path = "../src/worker_execution/mod.rs"]
+#[path = "../src/workers/execution/mod.rs"]
 mod worker_execution;
 mod worker_execution_fixtures;
-#[path = "../src/worker_runtime_contract.rs"]
+#[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
 
 use builds::db;
@@ -48,10 +48,7 @@ use worker_execution_fixtures::{Case, id, start, stop};
 use worker_runtime_contract::{Enforcement, Mode, ModeCapability, ProviderCapability, Resume};
 
 fn fixture() -> Value {
-    serde_json::from_str(include_str!(
-        "../src/worker_runtime_contract/fixtures/cases.json"
-    ))
-    .unwrap()
+    serde_json::from_str(include_str!("../src/workers/contract/fixtures/cases.json")).unwrap()
 }
 
 fn provider(agent: &str) -> ProviderCapability {

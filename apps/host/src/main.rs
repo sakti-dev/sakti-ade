@@ -1,5 +1,4 @@
 mod agents;
-mod codemode;
 mod config;
 mod context_http;
 mod db;
@@ -13,13 +12,6 @@ mod plan;
 mod projects;
 mod services;
 mod skills;
-mod worker_credentials;
-mod worker_execution;
-#[allow(
-    dead_code,
-    reason = "Shared across independently applied Worker patches"
-)]
-mod worker_runtime_contract;
 mod workers;
 
 use std::{future::Future, io, path::PathBuf, process::ExitCode};
@@ -29,10 +21,12 @@ use tokio::net::TcpListener;
 use harnesses::catalog;
 // Standalone service tests mount selected modules at crate root. Share those
 // dependency names without compiling a second copy in the Host.
+pub(crate) use harnesses::credentials as worker_credentials;
 pub(crate) use missions::{
     build as builds, contract as lifecycle_contract, integration as worker_integration,
     verify as mission_verify, work_slices,
 };
+pub(crate) use workers::{contract as worker_runtime_contract, execution as worker_execution};
 
 fn worker_pi_extension() -> &'static str {
     worker_execution::restricted::pi::extension_source()

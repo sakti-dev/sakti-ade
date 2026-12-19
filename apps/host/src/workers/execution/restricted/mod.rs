@@ -1,7 +1,7 @@
 //! Only the integrator's tested Pi composition may opt into the bridge.
 //! A provider session cannot resume a suspended Pi tool. Never pass an old
 //! answer to a newly started session, even when the next call looks identical.
-#[path = "../../harnesses/providers/pi/worker/permissions.rs"]
+#[path = "../../../harnesses/providers/pi/worker/permissions.rs"]
 pub(crate) mod pi;
 
 use super::{WorkerEvent, WorkerPort, WorkerRun};
@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::{mpsc, watch};
 
-pub(crate) const SCHEMA: &str = include_str!("../../../sql/migrations/011-permissions.sql");
+pub(crate) const SCHEMA: &str = include_str!("../../../../sql/migrations/011-permissions.sql");
 
 pub(crate) type RestrictedPiPort = Arc<
     dyn Fn(

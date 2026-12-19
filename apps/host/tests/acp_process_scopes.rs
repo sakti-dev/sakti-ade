@@ -16,11 +16,11 @@ mod plan;
 mod projects;
 #[path = "../src/missions/work_slices/mod.rs"]
 mod work_slices;
-#[path = "../src/worker_execution/mod.rs"]
+#[path = "../src/workers/execution/mod.rs"]
 mod worker_execution;
 mod worker_execution_fixtures;
 #[allow(dead_code, reason = "Shared by Worker adapter tests")]
-#[path = "../src/worker_runtime_contract.rs"]
+#[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
 
 use builds::db;

@@ -24,11 +24,11 @@ mod work_slices;
 #[path = "../src/workers/attempt_details/mod.rs"]
 mod worker_attempt_details;
 mod worker_attempt_details_fixtures;
-#[path = "../src/worker_execution/mod.rs"]
+#[path = "../src/workers/execution/mod.rs"]
 mod worker_execution;
 #[path = "../src/missions/integration/mod.rs"]
 mod worker_integration;
-#[path = "../src/worker_runtime_contract.rs"]
+#[path = "../src/workers/contract/mod.rs"]
 mod worker_runtime_contract;
 
 use builds::db;

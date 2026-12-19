@@ -7,6 +7,7 @@ pub(crate) mod catalog;
     allow(dead_code, reason = "Test crates mount subsets of the Host")
 )]
 pub(crate) mod codedb;
+pub(crate) mod credentials;
 mod disk;
 mod http;
 mod installation;
