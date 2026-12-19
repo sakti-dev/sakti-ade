@@ -207,7 +207,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
   function start(job: Job) {
     if (pending || busy()) return;
     pending = job;
-    void attempt();
+    return attempt();
   }
   function persist(
     selection: AgentSelection | null,
@@ -218,7 +218,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
     if (!d || locked()) return;
     const revision = d.preferences.revision,
       id = crypto.randomUUID();
-    start(async (signal) => {
+    return start(async (signal) => {
       const prefs = await savePreferences(id, revision, selection, pins, signal, enablement);
       return () => {
         writePrefs(prefs);

@@ -34,6 +34,9 @@ function FixtureApp() {
     running: AgentInstallation = { ...installing, agent_id: managedId },
     failure: AgentInstallation = { ...failed, agent_id: managedId };
   let installation = blank;
+  const polling = signal(false);
+  let finishPoll: (() => void) | undefined;
+  let holdPoll = false;
   let probe: unknown = auth,
     failOnRead = false,
     installOnRead = false,
@@ -71,6 +74,14 @@ function FixtureApp() {
     const path = url.slice(hostOrigin.length);
     if (method === "GET") {
       if (path === installPath) {
+        if (holdPoll && installation.state === "installing") {
+          holdPoll = false;
+          await new Promise<void>((resolve) => {
+            finishPoll = resolve;
+            polling.set(true);
+          });
+          polling.set(false);
+        }
         if (installOnRead && installation.state === "installing") {
           installOnRead = false;
           installation = {
@@ -97,6 +108,25 @@ function FixtureApp() {
       if (init?.body != null) throw new Error("Probe must not submit config or a prompt");
       writes.update((log) => [...log, { path, body: "" }]);
       return response(probe);
+    }
+    if (method === "POST" && path === "/v1/agents/" + managedId + "/probe") {
+      writes.update((log) => [...log, { path, body: "" }]);
+      const ready = installation.state === "installed";
+      return response({
+        agent_id: managedId,
+        status: ready ? "ready" : "unavailable",
+        protocol_version: ready ? 1 : null,
+        sign_in_hint: null,
+        catalog: ready
+          ? {
+              agent_id: managedId,
+              name: "Managed fixture",
+              availability: "available",
+              models: [],
+              options: [],
+            }
+          : null,
+      });
     }
     if (method === "POST" && path === "/v1/agents/mistral-vibe/probe") {
       if (init?.body != null) throw new Error("Probe must not submit config or a prompt");
@@ -237,6 +267,15 @@ function FixtureApp() {
         <AgentsSettings />
       </If>
       <If when={adapterFixtures()}>
+        <ActionButton
+          label="Fixture: hold next install poll"
+          onPress={() => {
+            holdPoll = true;
+          }}
+        />
+        <If when={polling()}>
+          <ActionButton label="Fixture: release install poll" onPress={() => finishPoll?.()} />
+        </If>
         <ActionButton
           label="Fixture: managed prior version"
           onPress={() => {

@@ -70,7 +70,7 @@ The main pane starts immediately beside Inbox and below the shared header. Use a
 | Local skills finish scanning or change enablement | Update the installed groups in place. Keep the shared switch thumb transition. | Immediate |
 | Open or close the Default agent picker | Open the composer’s picker below the Settings trigger and focus Search models. Save the changed selection on close. | Same |
 | Select a runtime | Transition the selected row's fill over 120 ms. Update its details and show status as the Host responds. | Immediate color change |
-| Turn a runtime on or off | Keep the switch Off during installation and readiness checks. Move it after Host confirmation and show progress or setup requirements in place. | Immediate after confirmation |
+| Turn a runtime on or off | The switch moves when enablement begins. Show one progress message during setup, update installation details in place, and restore the confirmed switch position on failure. Background status polls leave the panel steady. | Immediate switch and status updates |
 | Switch conversation, return from Settings, or reconnect | Keep geometry stable and update visible content or status together | Same |
 
 ### Shared chat window
