@@ -5,7 +5,7 @@ use crate::{
     builds::git::{branch, oid},
     lifecycle_contract::{AttemptKey, BuildKey, CompletedAttempt, IntegrationReceipt},
 };
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use sakti_protocol::{AgentSelection, SpecificationContent, SpecificationRevision};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -125,7 +125,7 @@ pub(super) fn seed(c: &Connection, build: &str) -> Res<()> {
 }
 
 pub(super) fn resume(db: &mut Connection, mission: &str, request: &str) -> Res<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_immediate(db)?;
     if tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM wi_resumes WHERE mission_id=? AND request_id=?)",
         [mission, request],
@@ -255,7 +255,7 @@ fn exact(c: &Connection, job: &Job) -> Res<bool> {
 }
 
 pub(super) fn claim(db: &mut Connection) -> Res<Option<Job>> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_immediate(db)?;
     let recovery = tx
         .query_row(
             "SELECT operation_id,evidence,before_oid,candidate FROM wi_operations
@@ -371,7 +371,7 @@ fn mark(c: &Connection, job: &Job, state: &str, before: Option<&str>, code: &str
 }
 
 pub(super) fn block(db: &mut Connection, job: &Job, failure: git::Failure) -> Res<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_immediate(db)?;
     if !exact(&tx, job)? {
         mark(&tx, job, "needs_attention", None, "stale_state")?;
     } else if let git::Failure::Conflict(before) = failure {
@@ -391,7 +391,7 @@ pub(super) fn block(db: &mut Connection, job: &Job, failure: git::Failure) -> Re
 }
 
 pub(super) fn intent(db: &mut Connection, job: &Job) -> Res<bool> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_immediate(db)?;
     let p = job.plan.as_ref().ok_or(Error::Storage)?;
     let ok = exact(&tx, job)?;
     if ok {
@@ -415,7 +415,7 @@ pub(super) fn intent(db: &mut Connection, job: &Job) -> Res<bool> {
 }
 
 pub(super) fn finish(db: &mut Connection, job: &Job, proven: bool) -> Res<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_immediate(db)?;
     let p = job.plan.as_ref().ok_or(Error::Storage)?;
     let k = &job.evidence.completed.key;
     if !exact(&tx, job)? {
@@ -570,7 +570,7 @@ pub(super) fn probe(db: &mut Connection, m: &str, a: &str, r: &str) -> Res<Optio
 }
 
 pub(super) fn accept(db: &mut Connection, check: &Retry, request: &str, tip: &str) -> Res<bool> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_immediate(db)?;
     let mission = &check.evidence.build.key.mission_id;
     let attempt = &check.evidence.completed.key.attempt_id;
     let Some(now) = retry(&tx, mission, attempt, request)? else {
@@ -591,7 +591,7 @@ pub(super) fn accept(db: &mut Connection, check: &Retry, request: &str, tip: &st
 // Recheck just before each potentially visible Git write. The durable intent
 // remains the recovery boundary; neither transaction spans the Git command.
 pub(super) fn authorized(db: &mut Connection, job: &Job) -> Res<bool> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_immediate(db)?;
     let plan = job.plan.as_ref().ok_or(Error::Storage)?;
     let owner = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM wi_operations WHERE operation_id=? AND state='applying'

@@ -114,11 +114,11 @@ impl Service {
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
             let mut db = connect(&root)?;
-            let tx = db.transaction_with_behavior(if write {
-                TransactionBehavior::Immediate
+            let tx = if write {
+                crate::db::begin_immediate(&db)?
             } else {
-                TransactionBehavior::Deferred
-            })?;
+                db.transaction_with_behavior(TransactionBehavior::Deferred)?
+            };
             let result = op(&tx)?;
             tx.commit()?;
             Ok(result)

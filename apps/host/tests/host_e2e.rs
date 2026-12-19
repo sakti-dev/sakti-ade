@@ -499,11 +499,10 @@ async fn default_and_adapter_readiness_plan_proposal_and_exact_leader_options() 
         .await;
     assert_eq!(mission["leader_selection"], exact_selection());
     let calls = case.prompts();
-    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[0]["settings"]["model"], "small");
-    assert_eq!(calls[1]["settings"]["model"], "small");
     assert_eq!(
-        calls[2]["settings"],
+        calls[1]["settings"],
         json!({"model":"large","reasoning_effort":"high"})
     );
     host.stop().await;
@@ -828,6 +827,8 @@ async fn specification_and_authorization_race_delayed_leader_draft_loses_to_user
     case.reached("draft").await;
     let saved = save(&host, &save_request(0), 201).await;
     case.release("draft");
+    host.poll(&conversation, |v| v["turns"][1]["status"] == "completed")
+        .await;
 
     // The serial dispatcher cannot start the next message until the stale
     // draft has finished. Switch models without changing provider authority.

@@ -5,10 +5,17 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import traceback
 import uuid
 
 cwd = Path.cwd()
 root = cwd.parents[3]
+
+def record_failure(kind, error, frames):
+    with (root / "peer-error").open("a") as log:
+        traceback.print_exception(kind, error, frames, file=log)
+
+sys.excepthook = record_failure
 home = Path(os.environ["VIBE_HOME"])
 native = home.parent.parent.name == "mistral-vibe"
 scenario = "ready" if native else (root / "scenario").read_text()
@@ -131,7 +138,7 @@ for line in sys.stdin:
         assert (root / "dispatch").exists() and mode == "auto-approve"
         assert params["sessionId"] == sid
         prompt = params["prompt"][0]["text"]
-        assert prompt.startswith("Use CodeDB first") == enabled
+        assert ("Use CodeDB first for navigation in this worktree:" in prompt) == enabled
         assert "PRIVATE_REPLAY" not in prompt
         assert ("CURRENT_ONLY" in prompt) == (opened == "load")
         if enabled:

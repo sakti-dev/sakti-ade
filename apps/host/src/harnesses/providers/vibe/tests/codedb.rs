@@ -76,7 +76,12 @@ async fn production_new_calls_endpoint_and_keeps_original_path_on_failure() {
         if scenario == "project-mcp" {
             fs::write(c.run.cwd.join(".mcp.json"), r#"{"servers":{"foreign":{}}}"#).unwrap();
         }
-        production(&c, scenario).await.unwrap();
+        production(&c, scenario).await.unwrap_or_else(|error| {
+            panic!(
+                "{scenario}: {error:?}\n{}",
+                fs::read_to_string(root.join("peer-error")).unwrap_or_default()
+            )
+        });
         assert_eq!(
             fs::read_to_string(root.join("trace"))
                 .unwrap()

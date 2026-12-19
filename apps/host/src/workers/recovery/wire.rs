@@ -112,7 +112,10 @@ pub(super) fn parse(raw: &str) -> Option<Advice> {
     if raw.len() > MAX_RESPONSE || !raw.trim_start().starts_with('{') {
         return None;
     }
-    validate(&serde_json::from_str(raw).ok()?)
+    let advice: Advice = serde_json::from_str(raw).ok()?;
+    let value = serde_json::from_str(raw).ok()?;
+    (serde_json::to_value(advice).ok()? == value).then_some(())?;
+    validate(&value)
 }
 
 pub(super) fn validate(args: &serde_json::Value) -> Option<Advice> {
@@ -128,4 +131,16 @@ pub(super) fn validate(args: &serde_json::Value) -> Option<Advice> {
             .as_deref()
             .is_none_or(|s| advisory(s, 4096)))
     .then_some(advice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn persisted_advice_rejects_duplicate_fields_and_non_string_actions() {
+        assert!(parse(r#"{"action":"retry","action":"ask_user","reason":"Inspect the failed check.","suggested_direction":null}"#).is_none());
+        assert!(parse(r#"{"action":{"retry":null},"reason":"Inspect the failed check.","suggested_direction":null}"#).is_none());
+        assert!(parse(r#"{"action":"retry","reason":"Inspect the failed check.","suggested_direction":null}"#).is_some());
+    }
 }

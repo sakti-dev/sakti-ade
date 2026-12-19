@@ -18,7 +18,9 @@ use crate::{
 mod shared;
 #[cfg(test)]
 use crate::builds::db as shared;
-pub(crate) use shared::{Policy, activity, conversation_context, open, plan};
+pub(crate) use shared::{
+    Policy, activity, begin_immediate, contended, conversation_context, open, plan,
+};
 
 /// Within a version, preserve the individual execute_batch calls. A failure
 /// at any step rolls back every step (including earlier version writes).

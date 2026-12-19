@@ -6,7 +6,7 @@ use super::{
     valid,
 };
 use crate::{builds::directory::Dir, lifecycle_contract::BuildKey};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::prompts;
 use sakti_runtime_contract::{
@@ -137,7 +137,7 @@ fn ingest(tx: &Connection) -> Res<()> {
 }
 
 pub(super) fn claim(db: &mut Connection) -> Res<Option<Notice>> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_immediate(db)?;
     ingest(&tx)?;
     let next = tx
         .query_row(
@@ -279,7 +279,7 @@ fn reason(code: RunErrorCode) -> &'static str {
 }
 
 fn record(db: &mut Connection, n: &Notice, result: Result<(), RunFailure>) -> Res<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = crate::db::begin_immediate(db)?;
     if matches!(n.kind.as_str(), "worker_blocked" | "worker_help_requested") {
         let state = match result {
             Ok(()) => "handled",

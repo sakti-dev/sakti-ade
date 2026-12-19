@@ -1,6 +1,6 @@
 //! SQLite setup shared by the Host and standalone service test crates.
 //! The caller owns the blocking boundary, transactions, retries and error mapping.
-use rusqlite::{Connection, OpenFlags, Result};
+use rusqlite::{Connection, Error, ErrorCode, OpenFlags, Result, Transaction, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
 #[path = "activity.rs"]
@@ -22,6 +22,25 @@ pub(crate) mod conversation_context;
 pub(crate) mod plan;
 
 pub(crate) const CURRENT_VERSION: u32 = 15;
+
+pub(crate) fn contended(error: &Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+#[allow(
+    dead_code,
+    reason = "Standalone service tests mount different write paths"
+)]
+pub(crate) fn begin_immediate(db: &Connection) -> Result<Transaction<'_>> {
+    let begin = || Transaction::new_unchecked(db, TransactionBehavior::Immediate);
+    match begin() {
+        Err(error) if contended(&error) => begin(),
+        result => result,
+    }
+}
 
 /// Preserve the existing distinctions between service handles. In particular,
 /// an absent busy timeout or foreign-key pragma means "leave the default alone".

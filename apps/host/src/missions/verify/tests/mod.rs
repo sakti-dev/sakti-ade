@@ -530,13 +530,14 @@ async fn supplemental_worker_is_exact_or_the_entire_response_is_discarded() {
         f.root.clone(),
         Arc::new(move |req, tx, _| {
             assert_eq!(req.selection.configuration.agent_id, "vibe");
-            let text = if req.instructions.contains("frozen Mission Leader") {
+            let text = if req.purpose == sakti_runtime_contract::RunPurpose::Proposal {
                 assert!(
                     req.instructions
                         .contains(lifecycle_contract::WORKER_INSTRUCTIONS)
                 );
                 answer.clone()
             } else {
+                assert_eq!(req.purpose, sakti_runtime_contract::RunPurpose::Verify);
                 assert!(
                     !req.instructions
                         .contains(lifecycle_contract::WORKER_INSTRUCTIONS)
@@ -601,7 +602,7 @@ async fn queued_independent_reviewer_survives_preference_change_and_reopen() {
         assert!(std::fs::read_dir(&req.cwd).unwrap().next().is_none());
         assert!(
             req.instructions
-                .contains("independent read-only Mission reviewer")
+                .contains(sakti_runtime_contract::prompts::VERIFY)
         );
         assert!(!req.instructions.contains("propose_repair_slices"));
         let (_, data) = req

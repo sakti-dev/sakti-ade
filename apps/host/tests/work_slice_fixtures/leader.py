@@ -1,4 +1,4 @@
-"""A real ACP stdio peer. No tools, network, Provider or Worker."""
+"""A real ACP stdio peer with a closed set of fixture responses."""
 import json
 import os
 from pathlib import Path
@@ -31,7 +31,8 @@ for line in sys.stdin:
     if method == "initialize":
         assert params["clientCapabilities"] == {}
         result = dict(protocolVersion=1,
-                      agentInfo=dict(name="@mistralai/mistral-vibe", version="3.2.1"))
+                      agentInfo=dict(name="@mistralai/mistral-vibe", version="3.2.1"),
+                      agentCapabilities={"_meta": {"saktiTools": 1, "saktiVerifySnapshot": 1}})
     elif method == "_auth/status":
         result = dict(authenticated=True, configError=None)
     elif method == "session/new":
@@ -49,6 +50,21 @@ for line in sys.stdin:
             sys.stdin.read()
             break
         answer = (case / "answer").read_text()
+        access = params.get("_meta", {}).get("saktiTools")
+        if access:
+            auth = dict(sessionId="work-slices", binding=access["binding"])
+            send(id="catalog", method=access["list"], params=auth)
+            catalog = json.loads(sys.stdin.readline())["result"]["tools"]
+            for tool in ("submit_work_slice_graph", "submit_worker_recovery_advice", "submit_review_verdict"):
+                if any(entry["name"] == tool for entry in catalog):
+                    try:
+                        args = json.loads(answer)
+                    except ValueError:
+                        break
+                    send(id="decision", method=access["call"], params=dict(auth, name=tool, arguments=args))
+                    reply = json.loads(sys.stdin.readline())
+                    assert reply["id"] == "decision"
+                    break
         send(method="session/update", params=dict(sessionId="work-slices", update=dict(
             sessionUpdate="agent_message_chunk", content=dict(type="text", text=answer))))
         result = dict(stopReason="end_turn")

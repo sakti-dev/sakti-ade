@@ -167,7 +167,10 @@ impl Service {
     ) -> rusqlite::Result<T> {
         self.db
             .db(move |c| {
-                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                // Competing service transactions may hold the write lock past
+                // the normal busy timeout. Retry admission before invoking f,
+                // which may consume an event or a dispatch acknowledgement.
+                let tx = db::begin_immediate(c)?;
                 let value = f(&tx)?;
                 tx.commit()?;
                 Ok(value)

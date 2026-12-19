@@ -55,10 +55,10 @@ for line in sys.stdin:
         current = json.loads(request["params"]["prompt"][-1]["text"].split(": ", 1)[1])
         if current.startswith("hold:"):
             answer = "Partial " + current
-        elif current.startswith("Produce the updated SpecificationContent"):
-            answer = "null"
+        elif current.startswith("follow:"):
+            answer = "Complete " + current
             hold = root / "hold-draft"
-            if hold.exists():
+            if current == "follow:first" and hold.exists():
                 parent = os.getppid()
                 (root / "reached-draft").touch()
                 end = time.monotonic() + 18
@@ -66,10 +66,15 @@ for line in sys.stdin:
                     if os.getppid() != parent or time.monotonic() > end:
                         sys.exit(1)
                     time.sleep(.02)
-                answer = json.dumps({"markdown": "Superseded Leader draft.", "projects": []})
-        elif current.startswith("follow:"):
-            answer = "Complete " + current
-        elif current == "Implement the shared API and desktop feature with a shared acceptance check.":
+                access = request["params"]["_meta"]["saktiTools"]
+                send({"jsonrpc": "2.0", "id": "draft", "method": access["call"], "params": {
+                    "sessionId": "services-test", "binding": access["binding"], "name": "propose_specification",
+                    "arguments": {"markdown": "Superseded Leader draft.", "projects": []},
+                }})
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == "draft"
+        elif current in ("Implement the shared API and desktop feature with a shared acceptance check.",
+                         "Implement the shared change in API and Desktop"):
             access = request["params"]["_meta"]["saktiTools"]
             scope = {"sessionId": "services-test", "binding": access["binding"]}
             send({"jsonrpc":"2.0","id":"projects","method":access["list"],"params":scope})

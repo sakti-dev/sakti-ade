@@ -411,14 +411,14 @@ pub(crate) fn claim(db: &mut Connection) -> Result<Option<Job>> {
     Ok(job)
 }
 
-pub(super) fn publish(db: &mut Connection, job: Job, advice: Option<wire::Advice>) -> Result<()> {
+pub(super) fn publish(db: &mut Connection, job: &Job, advice: Option<&wire::Advice>) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (state, raw) = if current(&tx, &job.notice)?.as_ref() != Some(&job) {
+    let (state, raw) = if current(&tx, &job.notice)?.as_ref() != Some(job) {
         ("stale", None)
     } else if let Some(value) = advice {
         (
             "ready",
-            Some(serde_json::to_string(&value).map_err(|_| Error::InvalidQuery)?),
+            Some(serde_json::to_string(value).map_err(|_| Error::InvalidQuery)?),
         )
     } else {
         ("unavailable", None)

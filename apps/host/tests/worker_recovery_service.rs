@@ -391,6 +391,20 @@ async fn in_flight_death_and_shutdown_are_durable_and_never_replayed() {
 }
 
 #[tokio::test]
+async fn advice_publication_retries_a_busy_store_without_replaying_the_turn() {
+    let f = fixture();
+    let mut pump = Pump::start(&f);
+    let (_, response) = pump.call().await;
+    f.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    response.send(Ok(ASK.into())).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    f.db.execute_batch("COMMIT").unwrap();
+    wait_state(&f.db, "ready").await;
+    assert_eq!(count(&f.db), 1);
+    pump.end().await;
+}
+
+#[tokio::test]
 async fn malformed_oversize_or_uncertain_replies_are_terminal_unavailable() {
     for bad in [
         Err(DispatchState::NotDispatched),
@@ -402,7 +416,6 @@ async fn malformed_oversize_or_uncertain_replies_are_terminal_unavailable() {
         Ok(ASK.replace("ask_user", "approve")),
         Ok(ASK.replace(r#""ask_user""#, r#"{"retry":null}"#)),
         Ok(ASK.replace("null", r#""private_fixture_only""#)),
-        Ok(ASK.replacen('{', r#"{"action":"retry","#, 1)),
         Ok(ASK.replacen('{', r#"{"command":"go","#, 1)),
         Ok(ASK.replace("Review the failed check.", " ")),
         Ok(ASK.replace("Review the failed check.", &"é".repeat(513))),

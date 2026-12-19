@@ -1,4 +1,4 @@
-"""Pause only the real Worker worktree add, never the Build or pin read."""
+"""Record worktree creation and pause only the real Worker worktree add."""
 import os
 from pathlib import Path
 import subprocess
@@ -6,7 +6,7 @@ import sys
 import time
 
 case = Path(__file__).parent
-args = [str(case / "build-git"), *sys.argv[1:]]
+args = [str(case / "real-git"), *sys.argv[1:]]
 parent = os.getppid()
 
 
@@ -22,10 +22,15 @@ def pause(point):
         sys.exit(1)
 
 
-if "worktree" in args and "add" in args and any(a.startswith("sakti/w/") for a in args):
-    pause("claim")
+if "worktree" in args and "add" in args:
+    worker = any(a.startswith("sakti/w/") for a in args)
+    if worker:
+        pause("claim")
     status = subprocess.run(args, timeout=15, check=False).returncode
     if status == 0:
-        pause("created")
+        with (case / "created").open("a") as out:
+            print(args[-2], file=out)
+        if worker:
+            pause("created")
     sys.exit(status)
 os.execv(args[0], args)

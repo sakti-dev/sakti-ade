@@ -517,7 +517,8 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     );
     let context = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
     assert!(context.contains("Shared search") && context.contains(&pin) && context.contains(API));
-    assert!(context.contains("Sakti tools: none."));
+    assert!(context.contains("submit_work_slice_graph"));
+    assert!(prompts[0]["params"]["_meta"]["saktiTools"].is_object());
     assert_eq!(
         prompts[0]["params"]["prompt"][2]["text"],
         format!(
@@ -541,19 +542,7 @@ fn gated_case() -> Case {
     answer["slices"].as_array_mut().unwrap().truncate(1);
     answer["slices"][0]["worker"] = json!({"agent_id":"pi","model":"local","options":{}});
     let c = case(&answer.to_string());
-    let python = fs::read_link(c.0.join("python3")).unwrap();
-    let git = c.0.join("git");
-    fs::rename(&git, c.0.join("build-git")).unwrap();
-    fs::write(
-        &git,
-        format!(
-            "#!{}\n{}",
-            python.display(),
-            include_str!("work_slice_fixtures/git.py")
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(git, fs::Permissions::from_mode(0o700)).unwrap();
+    c.install_git_shim(include_str!("work_slice_fixtures/git.py"));
     c
 }
 

@@ -654,6 +654,7 @@ impl Service {
                                 halt = true;
                             }
                         }
+                        Err(error) if crate::db::contended(&error) => {}
                         _ => halt = true,
                     }
                 }

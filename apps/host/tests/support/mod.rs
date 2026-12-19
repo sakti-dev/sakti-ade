@@ -44,18 +44,34 @@ impl Case {
         let python = executable("python3");
         symlink(&python, root.join("python3")).unwrap();
         symlink(executable("git"), root.join("real-git")).unwrap();
-        let shim = root.join("git");
+        let case = Self(root);
+        case.install_git_shim(include_str!("../fixtures/git-boundary.py"));
+        case
+    }
+
+    pub fn install_git_shim(&self, source: &str) {
+        let python = fs::read_link(self.0.join("python3")).unwrap();
+        let boundary = self.0.join("git-boundary");
+        fs::write(&boundary, format!("#!{}\n{source}", python.display())).unwrap();
+        fs::set_permissions(boundary, fs::Permissions::from_mode(0o700)).unwrap();
+        let shell = executable("sh");
+        let shim = self.0.join("git");
         fs::write(
             &shim,
             format!(
-                "#!{}\n{}",
-                python.display(),
-                include_str!("../fixtures/git-boundary.py")
+                r#"#!{}
+case " $* " in
+    *" worktree add "*|*" rev-parse --verify --end-of-options refs/heads/main^{{commit}} ")
+        exec "${{0%/*}}/git-boundary" "$@"
+        ;;
+esac
+exec "${{0%/*}}/real-git" "$@"
+"#,
+                shell.display()
             ),
         )
         .unwrap();
         fs::set_permissions(shim, fs::Permissions::from_mode(0o700)).unwrap();
-        Self(root)
     }
 
     pub fn database(&self) -> PathBuf {

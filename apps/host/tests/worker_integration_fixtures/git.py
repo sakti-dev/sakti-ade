@@ -123,16 +123,22 @@ def seed(root, mode):
     binary = root / "bin"
     binary.mkdir()
     shim = binary / "git"
-    shim.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(Path(__file__).resolve())!r}, run_name='shim')['barrier']()\n")
+    shim.write_text(f"""#!{shutil.which("sh")}
+case " $* " in
+    *" update-ref "*"sakti/m/{MID}/{PID}"*)
+        exec "{sys.executable}" "{Path(__file__).resolve()}" barrier "$0" "$@"
+        ;;
+esac
+exec "${{0%/*}}/real" "$@"
+""")
     shim.chmod(0o700)
     (binary / "real").symlink_to(shutil.which("git"))
 
 
-def barrier():
-    root = Path(sys.argv[0]).resolve().parent.parent
-    args = sys.argv[1:]
+def barrier(shim, args):
+    root = Path(shim).resolve().parent.parent
     real = str(root / "bin" / "real")
-    if "update-ref" in args and str(PID) in " ".join(args) and not (root / "release").exists():
+    if not (root / "release").exists():
         (root / "at-cas").touch()
         for _ in range(1500):
             if (root / "release").exists():
@@ -144,7 +150,7 @@ def barrier():
 
 
 if __name__ == "__main__":
-    if Path(__file__).name == "git":
-        barrier()
+    if sys.argv[1] == "barrier":
+        barrier(sys.argv[2], sys.argv[3:])
     else:
         seed(Path(sys.argv[1]), sys.argv[2])
