@@ -1,6 +1,8 @@
-use super::{Client, E, Frame, Wire, token};
+use super::super::super::super::toolkits::Grant;
+use super::{Client, E, Frame, Policy, Wire, token};
 use sakti_runtime_contract::RunEvent;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub(super) fn failure(error: &Value) -> E {
@@ -32,6 +34,7 @@ struct Active<'a> {
     announced: bool,
     accepted: bool,
     complete: bool,
+    saw_codemode_tool: bool,
     text: String,
 }
 
@@ -45,21 +48,21 @@ impl Active<'_> {
         Ok(())
     }
 
-    fn items(&self, turn: &Value, restricted: bool) -> Result<(), E> {
+    fn items(&mut self, turn: &Value, policy: Policy) -> Result<(), E> {
         if let Some(items) = turn.get("items") {
             for item in items.as_array().ok_or(E::Protocol)? {
-                check_item(item, restricted)?;
+                self.saw_codemode_tool |= check_item(item, policy)?;
             }
         }
         Ok(())
     }
 
-    fn started(&mut self, turn: &Value, restricted: bool) -> Result<(), E> {
+    fn started(&mut self, turn: &Value, policy: Policy) -> Result<(), E> {
         self.bind(&turn["id"])?;
         if turn["status"] != "inProgress" || !turn["error"].is_null() {
             return Err(E::Protocol);
         }
-        self.items(turn, restricted)
+        self.items(turn, policy)
     }
 
     async fn notice(
@@ -104,12 +107,12 @@ impl Active<'_> {
                     return Err(E::Protocol);
                 }
                 self.announced = true;
-                self.started(&p["turn"], client.restricted)?;
+                self.started(&p["turn"], client.policy)?;
             }
             "turn/completed" => {
                 let turn = &p["turn"];
                 self.bind(&turn["id"])?;
-                self.items(turn, client.restricted)?;
+                self.items(turn, client.policy)?;
                 match turn["status"].as_str() {
                     Some("completed") if turn["error"].is_null() => self.complete = true,
                     Some("failed") if turn["error"].is_null() || turn["error"].is_object() => {
@@ -129,7 +132,9 @@ impl Active<'_> {
                     return Err(code);
                 }
             }
-            "item/started" | "item/completed" => check_item(&p["item"], client.restricted)?,
+            "item/started" | "item/completed" => {
+                self.saw_codemode_tool |= check_item(&p["item"], client.policy)?;
+            }
             "item/agentMessage/delta" => {
                 token(&p["itemId"])?;
                 let fragment = p["delta"].as_str().ok_or(E::Protocol)?;
@@ -151,7 +156,7 @@ impl Active<'_> {
             | "item/fileChange/outputDelta"
             | "turn/diff/updated"
             | "turn/plan/updated"
-                if client.restricted =>
+                if client.policy.is_strict() =>
             {
                 return Err(E::PolicyUnsupported);
             }
@@ -161,13 +166,25 @@ impl Active<'_> {
     }
 }
 
-fn check_item(item: &Value, restricted: bool) -> Result<(), E> {
-    if restricted && !allowed_item_type(item) {
-        return Err(E::PolicyUnsupported);
+fn check_item(item: &Value, policy: Policy) -> Result<bool, E> {
+    match policy {
+        Policy::Unrestricted => {}
+        Policy::Restricted => {
+            if !allowed_item_type(item) {
+                return Err(E::PolicyUnsupported);
+            }
+        }
+        Policy::Codemode { allow_web_search } => {
+            if !super::admit_codemode_item(item, allow_web_search) {
+                return Err(E::PolicyUnsupported);
+            }
+        }
     }
     token(&item["type"])?;
     token(&item["id"])?;
-    Ok(())
+    Ok(item["type"] == "mcpToolCall"
+        && item["server"] == "sakti"
+        && item["tool"] == "sakti_codemode")
 }
 
 fn codex_usage(value: &Value) -> Option<Value> {
@@ -202,6 +219,31 @@ impl Client {
         tx: Option<&mpsc::Sender<RunEvent>>,
         sent: impl FnOnce() + Send,
     ) -> Result<String, E> {
+        self.turn_inner(io, params, cancel, tx, sent, None).await
+    }
+
+    pub(in super::super) async fn turn_codemode(
+        &mut self,
+        io: &mut Wire<'_>,
+        params: Value,
+        cancel: &mut Option<Value>,
+        tx: Option<&mpsc::Sender<RunEvent>>,
+        sent: impl FnOnce() + Send,
+        grant: &Arc<Grant>,
+    ) -> Result<String, E> {
+        self.turn_inner(io, params, cancel, tx, sent, Some(grant))
+            .await
+    }
+
+    async fn turn_inner(
+        &mut self,
+        io: &mut Wire<'_>,
+        params: Value,
+        cancel: &mut Option<Value>,
+        tx: Option<&mpsc::Sender<RunEvent>>,
+        sent: impl FnOnce() + Send,
+        accepted_grant: Option<&Arc<Grant>>,
+    ) -> Result<String, E> {
         let thread = self.thread.clone().ok_or(E::Protocol)?;
         if params["threadId"] != thread || !self.authenticated {
             return Err(E::Protocol);
@@ -215,10 +257,11 @@ impl Client {
             announced: false,
             accepted: false,
             complete: false,
+            saw_codemode_tool: false,
             text: String::new(),
         };
         loop {
-            match self.next(io).await? {
+            match self.next_in_turn(io).await? {
                 Frame::Reply(frame) => {
                     let result = self.reply(frame, None)?;
                     if result
@@ -230,8 +273,16 @@ impl Client {
                     {
                         return Err(E::Protocol);
                     }
-                    active.started(&result["turn"], self.restricted)?;
+                    active.started(&result["turn"], self.policy)?;
                     active.accepted = true;
+                    // Receipt follows actual provider turn/start acceptance, never
+                    // mere preparation, inventory success, or a failed send.
+                    if let Some(grant) = accepted_grant {
+                        grant
+                            .accepted_notifications()
+                            .await
+                            .map_err(|_| E::Protocol)?;
+                    }
                     if let Some(tx) = tx
                         && !active.text.is_empty()
                     {
@@ -259,7 +310,14 @@ impl Client {
             }
             if active.complete && active.accepted {
                 *cancel = None;
-                if self.restricted && active.text.trim().is_empty() {
+                let empty_invalid = match self.policy {
+                    Policy::Unrestricted => false,
+                    Policy::Restricted => active.text.trim().is_empty(),
+                    Policy::Codemode { .. } => {
+                        active.text.trim().is_empty() && !active.saw_codemode_tool
+                    }
+                };
+                if empty_invalid {
                     return Err(E::Protocol);
                 }
                 // Account telemetry is not principal evidence. Confirm the

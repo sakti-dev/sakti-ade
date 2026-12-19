@@ -18,7 +18,6 @@ use tokio::{
 };
 
 /// Call after private home/socket preparation; no other extensions or native tools.
-#[allow(dead_code, reason = "Opt-in Code Mode role bridge")]
 pub(crate) fn codemode_launch_args(cmd: &mut Command, lifecycle: &Path) -> Result<(), E> {
     if !lifecycle.is_absolute()
         || lifecycle.file_name() != Some(std::ffi::OsStr::new("lifecycle.mjs"))
@@ -312,10 +311,6 @@ pub(in super::super::super) async fn exchange(
 }
 
 /// Explicit singleton bridge. Never fall back to an unarmed/no-tools turn.
-#[allow(
-    dead_code,
-    reason = "Role migration selects this entry point explicitly"
-)]
 pub(in super::super::super) async fn exchange_codemode(
     root: &Path,
     cwd: &Path,

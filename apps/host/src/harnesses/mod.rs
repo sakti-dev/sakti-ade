@@ -168,8 +168,8 @@ impl Harnesses {
                     if !enabled {
                         return Err(pre(E::Unavailable));
                     }
-                    if tools.as_ref().is_some_and(|g| g.is_codemode()) && rec.key() != "pi" {
-                        return Err(pre(E::PolicyUnsupported));
+                    if tools.as_ref().is_some_and(|g| g.is_codemode()) {
+                        roles::codemode_ready(rec.key()).map_err(pre)?;
                     }
                     let req = if let Some(grant) = &tools {
                         grant
@@ -206,18 +206,49 @@ impl Harnesses {
                     {
                         let outcome = if let Some(g) = tools.as_ref().filter(|g| g.is_codemode()) {
                             // Never downgrade to a native or legacy tool catalog, including on retry.
-                            return providers::pi::session::exchange_codemode(
-                                &h.0.root,
-                                &req.cwd,
-                                rec,
-                                &path,
-                                &input,
-                                (stop.clone(), h.0.stop.subscribe()),
-                                g,
-                            )
-                            .await?
-                            .completion
-                            .ok_or_else(|| turn::fail(E::Protocol, true));
+                            let ready = match rec.key() {
+                                "pi" => {
+                                    providers::pi::session::exchange_codemode(
+                                        &h.0.root,
+                                        &req.cwd,
+                                        rec,
+                                        &path,
+                                        &input,
+                                        (stop.clone(), h.0.stop.subscribe()),
+                                        g,
+                                    )
+                                    .await?
+                                }
+                                "codex" => {
+                                    providers::codex::exchange_codemode(
+                                        &h.0.root,
+                                        &req.cwd,
+                                        rec,
+                                        &path,
+                                        &input,
+                                        (stop.clone(), h.0.stop.subscribe()),
+                                        g,
+                                    )
+                                    .await?
+                                }
+                                "mistral-vibe" => {
+                                    session::exchange_codemode(
+                                        &h.0.root,
+                                        &req.cwd,
+                                        rec,
+                                        &path,
+                                        &input,
+                                        stop.clone(),
+                                        h.0.stop.subscribe(),
+                                        g,
+                                    )
+                                    .await?
+                                }
+                                _ => return Err(pre(E::PolicyUnsupported)),
+                            };
+                            return ready
+                                .completion
+                                .ok_or_else(|| turn::fail(E::Protocol, true));
                         } else if rec.key() == "codex" {
                             providers::codex::exchange(
                                 &h.0.root,

@@ -300,10 +300,6 @@ fn short_token(value: &Value, limit: usize) -> Option<&str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control))
 }
 
-#[allow(
-    dead_code,
-    reason = "Opt-in Code Mode launch, using only a Host-generated stripped catalog"
-)]
 pub(crate) fn codemode_startup_config(
     catalog_path: &Path,
     bridge: &Bridge,
@@ -342,10 +338,6 @@ pub(crate) fn strip_model_catalog(mut catalog: Value) -> Result<Value, E> {
     Ok(catalog)
 }
 
-#[allow(
-    dead_code,
-    reason = "Explicit Code Mode bridge requires the stripped private catalog"
-)]
 pub(crate) async fn prepare_codemode_startup(
     exe: &Path,
     private_home: &Path,
@@ -441,6 +433,7 @@ fn descriptor_from_models(rec: &Record, models: &[Value]) -> Result<AgentDescrip
 enum Tools<'a> {
     Disabled,
     Native(Option<&'a Arc<Grant>>),
+    Codemode(&'a Arc<Grant>),
 }
 
 /// Runs a probe or a role turn on stock `codex app-server`.
@@ -465,6 +458,45 @@ pub(in super::super) async fn exchange(
         Tools::Disabled
     };
     exchange_with_login(root, cwd, rec, exe, &login, input, stop, shutdown, tools).await
+}
+
+/// Runs an explicit Code Mode role turn on stock `codex app-server`.
+/// Combines the stripped model catalog, strict tool/workflow flags,
+/// role-gated `web_search`, and single-tool `sakti.sakti_codemode` MCP proof.
+pub(in super::super) async fn exchange_codemode(
+    root: &Path,
+    cwd: &Path,
+    rec: &Record,
+    exe: &Path,
+    input: &Input<'_>,
+    stop: (watch::Receiver<bool>, watch::Receiver<bool>),
+    grant: &Arc<Grant>,
+) -> Result<Ready, RunFailure> {
+    let (stop, shutdown) = stop;
+    let pre = |e| fail(e, false);
+    if *stop.borrow() || *shutdown.borrow() {
+        return Err(pre(E::Cancelled));
+    }
+    if rec.key() != "codex"
+        || rec.version != "2.14.0"
+        || !grant.is_codemode()
+        || !grant.allows_tool("sakti_codemode")
+    {
+        return Err(pre(E::PolicyUnsupported));
+    }
+    let login = Login::configured().map_err(pre)?;
+    exchange_with_login(
+        root,
+        cwd,
+        rec,
+        exe,
+        &login,
+        Some(input),
+        stop,
+        shutdown,
+        Tools::Codemode(grant),
+    )
+    .await
 }
 
 #[allow(
@@ -494,8 +526,27 @@ async fn exchange_with_login(
         .map_err(|_| pre(E::Unavailable))?;
     login.install(&codex_home.join("auth.json")).map_err(pre)?;
     let native = matches!(tools, Tools::Native(_));
+    let codemode = matches!(tools, Tools::Codemode(_));
+    if codemode {
+        roles::private_empty(cwd).map_err(pre)?;
+    }
+    let native_tools = match tools {
+        Tools::Codemode(grant) => {
+            let role = grant
+                .codemode_role()
+                .ok_or_else(|| pre(E::PolicyUnsupported))?;
+            Some(
+                super::native_tools::NativeToolsConfig::bundled()
+                    .map_err(|_| pre(E::PolicyUnsupported))?
+                    .effective_for_role(role),
+            )
+        }
+        _ => None,
+    };
     let bridge = match tools {
-        Tools::Native(Some(grant)) => Some(Bridge::stdio(grant).map_err(|_| pre(E::Unavailable))?),
+        Tools::Native(Some(grant)) | Tools::Codemode(grant) => {
+            Some(Bridge::stdio(grant).map_err(|_| pre(E::Unavailable))?)
+        }
         _ => None,
     };
     let plan = match tools {
@@ -512,7 +563,7 @@ async fn exchange_with_login(
         .transpose()
         .map_err(pre)?
         .flatten();
-    let catalog_path = if input.is_some() && !native {
+    let catalog_path = if input.is_some() && !native && !codemode {
         Some(
             prepare_stripped_catalog(exe, &codex_home)
                 .await
@@ -546,29 +597,40 @@ async fn exchange_with_login(
 
     // Install restrictions before server startup, not just on thread/start.
     // Do not substitute a post-launch item tripwire for unavailable controls.
-    let mut cfg = json!({
-        "approval_policy":"never", "sandbox_mode":"read-only", "web_search":"disabled",
-        "features": {
-            "shell_tool":false, "view_image":false, "multi_agent":false,
-            "multi_agent_v2":false, "hooks":false, "plugins":false,
-            "apps":false, "goals":false, "code_mode":false
-        },
-        "agents":{"enabled":false}, "mcp_servers":{},
-        "tools":{"update_plan":{"enabled":false},"experimental_request_user_input":{"enabled":false}}
-    });
-    if native {
+    let mut cfg = if codemode {
+        let bridge = bridge.as_ref().ok_or_else(|| pre(E::PolicyUnsupported))?;
+        let native_tools = native_tools
+            .as_ref()
+            .ok_or_else(|| pre(E::PolicyUnsupported))?;
+        prepare_codemode_startup(exe, &codex_home, bridge, native_tools)
+            .await
+            .map_err(pre)?
+    } else if native {
         // Keep verified execution controls and the Host-supplied MCP server.
         // Built-in model tools can use the read-only sandbox.
-        cfg = json!({
+        json!({
             "approval_policy":"never", "sandbox_mode":"read-only", "web_search":"disabled",
             "features":{"hooks":false,"plugins":false,"apps":false,"goals":false,
                 "multi_agent":false,"multi_agent_v2":false,"code_mode":false},
             "agents":{"enabled":false},
             "mcp_servers":bridge.as_ref().map_or_else(|| json!({}), Bridge::descriptor)
+        })
+    } else {
+        let mut cfg = json!({
+            "approval_policy":"never", "sandbox_mode":"read-only", "web_search":"disabled",
+            "features": {
+                "shell_tool":false, "view_image":false, "multi_agent":false,
+                "multi_agent_v2":false, "hooks":false, "plugins":false,
+                "apps":false, "goals":false, "code_mode":false
+            },
+            "agents":{"enabled":false}, "mcp_servers":{},
+            "tools":{"update_plan":{"enabled":false},"experimental_request_user_input":{"enabled":false}}
         });
-    } else if let Some(path) = catalog_path {
-        cfg["model_catalog_json"] = json!(path);
-    }
+        if let Some(path) = catalog_path {
+            cfg["model_catalog_json"] = json!(path);
+        }
+        cfg
+    };
     fn configure(cmd: &mut Command, key: &str, value: &Value) {
         if let Some(map) = value.as_object().filter(|map| !map.is_empty()) {
             for (name, v) in map {
@@ -590,8 +652,9 @@ async fn exchange_with_login(
     }
     configure(&mut command, "", &cfg);
     let scope_root = root.to_owned();
+    let needs_scope = native || codemode;
     let mut tree = tokio::task::spawn_blocking(move || {
-        if native {
+        if needs_scope {
             Tree::required_scope(command, &scope_root, None)
         } else {
             Tree::managed(command, &scope_root, None)
@@ -619,15 +682,25 @@ async fn exchange_with_login(
     let sent = AtomicBool::new(false);
     let mut cancel = None;
     let mut checkpoint = None;
+    let allow_web_search = native_tools.as_ref().is_some_and(|n| {
+        !matches!(
+            n.codex_web_search,
+            super::native_tools::CodexWebSearch::Disabled
+        )
+    });
     let task = async {
         tree.verify()?;
         let mut io = client::Wire {
             input: &mut stdin,
             output: &mut stdout,
         };
-        let mut client = client::Client::new(login.owner(), !native);
+        let mut client = if codemode {
+            client::Client::new_codemode(login.owner(), allow_web_search)
+        } else {
+            client::Client::new(login.owner(), !native)
+        };
         client.initialize(&mut io, &codex_home).await?;
-        tracing::debug!(event = "codex_role_initialized");
+        tracing::debug!(event = "codex_role_initialized", codemode);
         let descriptor = descriptor_from_models(rec, client.models())?;
         let Some(input) = input else {
             return Ok(Ready {
@@ -646,7 +719,7 @@ async fn exchange_with_login(
             return Err(E::UnsupportedConfiguration);
         }
         client.verify_config(&mut io, cwd, &cfg).await?;
-        tracing::debug!(event = "codex_role_config_verified");
+        tracing::debug!(event = "codex_role_config_verified", codemode);
         if let Some(level) = input.config.options.get(CODEX_OPTION) {
             cfg["model_reasoning_effort"] = json!(level);
         }
@@ -666,7 +739,8 @@ async fn exchange_with_login(
             .await?;
         tracing::debug!(
             event = "codex_role_thread_opened",
-            resumed = restore.is_some()
+            resumed = restore.is_some(),
+            codemode
         );
         if let Some(thread) = restore {
             client.history(&mut io, thread).await?;
@@ -683,40 +757,70 @@ async fn exchange_with_login(
                     .ok_or(E::Protocol)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if input.role.is_some() {
+        if codemode || input.role.is_some() {
             roles::private_empty(cwd)?;
         }
         tree.verify()?;
         if let Some(bridge) = &bridge {
-            client.mcp_ready(&mut io).await?;
+            if codemode {
+                client.codemode_ready(&mut io).await?;
+            } else {
+                client.mcp_ready(&mut io).await?;
+            }
             if !bridge.ready() {
                 return Err(E::PolicyUnsupported);
             }
             bridge.arm();
         }
-        let capability = match (bridge.as_ref(), &tools) {
-            (Some(_), Tools::Native(Some(grant))) => grant.guidance(),
-            _ => NO_SAKTI_TOOLS.to_owned(),
-        };
-        let first = items.first_mut().ok_or(E::Protocol)?;
-        let text = first["text"].as_str().ok_or(E::Protocol)?;
-        first["text"] = json!(format!("{capability}\n\n{text}"));
+        if !codemode {
+            let capability = match (bridge.as_ref(), &tools) {
+                (Some(_), Tools::Native(Some(grant))) => grant.guidance(),
+                _ => NO_SAKTI_TOOLS.to_owned(),
+            };
+            let first = items.first_mut().ok_or(E::Protocol)?;
+            let text = first["text"].as_str().ok_or(E::Protocol)?;
+            first["text"] = json!(format!("{capability}\n\n{text}"));
+        }
         if serde_json::to_vec(&items).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
             return Err(E::ReplyTooLarge);
         }
         tracing::debug!(
             event = "codex_role_dispatch",
-            sakti_tools = bridge.is_some()
+            sakti_tools = bridge.is_some(),
+            codemode
         );
         let items = Value::Array(items);
-        input.record(root, &items, opened["model"].as_str()).await;
+        let private_instructions = match tools {
+            Tools::Codemode(grant) => grant.private_instructions(),
+            _ => false,
+        };
+        if !private_instructions {
+            input.record(root, &items, opened["model"].as_str()).await;
+        }
         sent.store(true, Ordering::Release);
-        let outcome = client.turn(&mut io, json!({
+        let turn_params = json!({
             "threadId":opened["thread"]["id"], "cwd":cwd, "model":opened["model"],
             "effort":opened["reasoningEffort"], "approvalPolicy":"never",
             "approvalsReviewer":"user", "sandboxPolicy":{"type":"readOnly","networkAccess":false},
             "input":items
-        }), &mut cancel, Some(input.tx), || {}).await;
+        });
+        let outcome = match tools {
+            Tools::Codemode(grant) => {
+                let tx = if matches!(input.role, Some(roles::Route::Verify)) {
+                    None
+                } else {
+                    Some(input.tx)
+                };
+                client
+                    .turn_codemode(&mut io, turn_params, &mut cancel, tx, || {}, grant)
+                    .await
+            }
+            _ => {
+                client
+                    .turn(&mut io, turn_params, &mut cancel, Some(input.tx), || {})
+                    .await
+            }
+        };
         if let (Some((operation, _)), Some(usage)) = (input.capture, client.usage.take()) {
             crate::db::conversation_context::usage(root, operation, usage).await;
         }
@@ -738,9 +842,13 @@ async fn exchange_with_login(
         biased;
         _ = stopped(stop) => Err(E::Cancelled),
         _ = stopped(shutdown) => Err(E::Cancelled),
-        r = timeout(Duration::from_secs(180), task) => r.unwrap_or(Err(E::Timeout)),
+        r = timeout(Duration::from_secs(if codemode { 660 } else { 180 }), task) => r.unwrap_or(Err(E::Timeout)),
     };
 
+    let was_sent = sent.load(Ordering::Acquire);
+    if was_sent && let Tools::Native(Some(grant)) | Tools::Codemode(grant) = tools {
+        grant.revoke();
+    }
     if let Some(bridge) = &bridge {
         bridge.disarm();
     }
@@ -754,7 +862,6 @@ async fn exchange_with_login(
         let _ = timeout(Duration::from_millis(250), io.send(&frame)).await;
     }
     drop((stdin, stdout));
-    let was_sent = sent.load(Ordering::Acquire);
     let reaped = tree.reap().await;
     if let Some(task) = diagnostics {
         task.abort();
@@ -771,7 +878,7 @@ async fn exchange_with_login(
     {
         bridge.finish().await;
     }
-    if let Tools::Native(Some(grant)) = tools
+    if let Tools::Native(Some(grant)) | Tools::Codemode(grant) = tools
         && grant.snapshot_rejected()
     {
         return Err(fail(E::Protocol, was_sent));
@@ -832,6 +939,64 @@ pub(crate) mod tests {
         assert!(allowed_item_type(&json!({"type": "agentMessage"})));
         assert!(!allowed_item_type(&json!({"type": "commandExecution"})));
         assert!(!allowed_item_type(&json!({"type": "mcpToolCall"})));
+    }
+
+    /// Runs an explicit Code Mode role turn on stock `codex app-server` with an
+    /// explicit test Login (no global env mutation) and real Grant/Bridge/Helper.
+    #[allow(
+        dead_code,
+        clippy::too_many_arguments,
+        reason = "Invoked by codemode_supervisor_and_bridges integration test"
+    )]
+    pub(crate) async fn run_codemode_with_test_login(
+        host: &super::super::super::Harnesses,
+        exe: &Path,
+        auth_path: &Path,
+        request: sakti_runtime_contract::RunRequest,
+        config: super::super::super::toolkits::codemode::port::CodemodePortConfig,
+        tx: tokio::sync::mpsc::Sender<sakti_runtime_contract::RunEvent>,
+        stop: watch::Receiver<bool>,
+    ) -> Result<RunCompletion, RunFailure> {
+        let pre = |e| fail(e, false);
+        let login = Login::read(auth_path).map_err(pre)?;
+        let rec = super::super::super::registry::get("codex").ok_or_else(|| pre(E::Unavailable))?;
+        let grant = super::super::super::toolkits::test_codemode_grant(
+            host,
+            &request.attempt_id,
+            request.selection.clone(),
+            config,
+        );
+        if !grant.claim(&request) {
+            return Err(pre(E::PolicyUnsupported));
+        }
+        grant.bind_stop(stop.clone());
+        let request = grant
+            .prepare_notifications(request)
+            .await
+            .map_err(|_| pre(E::Protocol))?;
+        let prompt = super::super::super::turn::text_input(&request, &host.root()).map_err(pre)?;
+        let role = roles::Route::admit(&request, rec, Some(grant.as_ref())).map_err(pre)?;
+        let input = Input {
+            capture: None,
+            config: &request.selection.configuration,
+            role,
+            prompt,
+            tx: &tx,
+        };
+        exchange_with_login(
+            &host.root(),
+            &request.cwd,
+            rec,
+            exe,
+            &login,
+            Some(&input),
+            stop.clone(),
+            stop,
+            Tools::Codemode(&grant),
+        )
+        .await?
+        .completion
+        .ok_or_else(|| fail(E::Protocol, true))
     }
 
     #[allow(dead_code, reason = "Invoked by harnesses_service integration test")]

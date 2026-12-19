@@ -68,9 +68,24 @@ class SaktiTools:
         except (OSError, TimeoutError, ValueError):
             return ClientToolResult(error=ClientToolError("Sakti rejected the tool request"))
         if reply.get("isError"):
+            text = "\n".join(
+                block.get("text", "")
+                for block in (reply.get("content") or [])
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
             return ClientToolResult(error=ClientToolError(
-                "Sakti rejected the tool request", details=reply.get("structuredContent")
+                text if CODEMODE_ONLY and text else "Sakti rejected the tool request",
+                details=reply.get("structuredContent"),
             ))
+        if CODEMODE_ONLY:
+            text = "\n".join(
+                block.get("text", "")
+                for block in (reply.get("content") or [])
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+            output = dict(reply.get("structuredContent") or {})
+            output["output"] = text
+            return ClientToolResult(output=output)
         return ClientToolResult(output=reply["structuredContent"])
 
 

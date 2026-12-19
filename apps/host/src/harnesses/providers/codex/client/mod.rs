@@ -13,10 +13,6 @@ use tokio::time::timeout;
 use transport::Frame;
 pub(crate) use transport::Wire;
 
-#[allow(
-    dead_code,
-    reason = "Explicit Code Mode inventory; legacy native grants may expose other tools"
-)]
 pub(crate) fn verify_sakti_codemode_inventory(response: &Value) -> Result<(), E> {
     let valid = response["nextCursor"].is_null() && response["data"].as_array().is_some_and(|rows|
         matches!(rows.as_slice(), [row] if row["name"] == "sakti" && row["toolsError"].is_null()
@@ -25,15 +21,28 @@ pub(crate) fn verify_sakti_codemode_inventory(response: &Value) -> Result<(), E>
     valid.then_some(()).ok_or(E::PolicyUnsupported)
 }
 
-#[allow(
-    dead_code,
-    reason = "Explicit Code Mode turn item guard; not the legacy Worker allowlist"
-)]
 pub(crate) fn admit_codemode_item(item: &Value, allow_web_search: bool) -> bool {
     match item["type"].as_str() {
         Some("mcpToolCall") => item["server"] == "sakti" && item["tool"] == "sakti_codemode",
         Some("webSearch") => allow_web_search,
         _ => turn::allowed_item_type(item),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Policy {
+    Unrestricted,
+    Restricted,
+    Codemode { allow_web_search: bool },
+}
+
+impl Policy {
+    pub(super) fn is_strict(self) -> bool {
+        !matches!(self, Self::Unrestricted)
+    }
+
+    pub(super) fn is_codemode(self) -> bool {
+        matches!(self, Self::Codemode { .. })
     }
 }
 
@@ -94,7 +103,7 @@ pub(crate) struct Client {
     pending: Option<u64>,
     owner: Owner,
     authenticated: bool,
-    restricted: bool,
+    policy: Policy,
     pub(crate) thread: Option<String>,
     models: Vec<Value>,
     pub(crate) usage: Option<Value>,
@@ -110,9 +119,24 @@ fn token(id: &Value) -> Result<&str, E> {
 
 impl Client {
     pub(crate) fn new(owner: Owner, restricted: bool) -> Self {
+        Self::with_policy(
+            owner,
+            if restricted {
+                Policy::Restricted
+            } else {
+                Policy::Unrestricted
+            },
+        )
+    }
+
+    pub(crate) fn new_codemode(owner: Owner, allow_web_search: bool) -> Self {
+        Self::with_policy(owner, Policy::Codemode { allow_web_search })
+    }
+
+    fn with_policy(owner: Owner, policy: Policy) -> Self {
         Self {
             owner,
-            restricted,
+            policy,
             serial: 0,
             pending: None,
             authenticated: false,
@@ -154,8 +178,13 @@ impl Client {
                 }
                 Ok(())
             }
-            "mcpServer/startupStatus/updated" if self.restricted => Err(E::PolicyUnsupported),
-            "configWarning" if self.restricted => {
+            "mcpServer/startupStatus/updated"
+                if matches!(self.policy, Policy::Restricted)
+                    || (self.policy.is_codemode() && p["name"] != "sakti") =>
+            {
+                Err(E::PolicyUnsupported)
+            }
+            "configWarning" if self.policy.is_strict() => {
                 // Codex 0.176.0's static Linux binary emits an informational
                 // configWarning when falling back to its bundled bubblewrap on
                 // hosts without `bwrap` on PATH. Reject every other warning
@@ -182,8 +211,9 @@ impl Client {
             | "item/started"
             | "item/completed"
             | "item/agentMessage/delta" => Err(E::Protocol),
-            m if self.restricted
-                && [
+            m if match self.policy {
+                Policy::Unrestricted => false,
+                Policy::Restricted => [
                     "item/commandExecution/",
                     "item/fileChange/",
                     "item/mcpToolCall/",
@@ -192,7 +222,19 @@ impl Client {
                     "item/hook/",
                 ]
                 .iter()
-                .any(|prefix| m.starts_with(*prefix)) =>
+                .any(|prefix| m.starts_with(*prefix)),
+                Policy::Codemode { allow_web_search } => {
+                    [
+                        "item/commandExecution/",
+                        "item/fileChange/",
+                        "item/dynamicToolCall/",
+                        "item/hook/",
+                    ]
+                    .iter()
+                    .any(|prefix| m.starts_with(*prefix))
+                        || (!allow_web_search && m.starts_with("item/webSearch/"))
+                }
+            } =>
             {
                 Err(E::PolicyUnsupported)
             }
@@ -383,10 +425,6 @@ impl Client {
         Ok(())
     }
 
-    #[allow(
-        dead_code,
-        reason = "Strict inventory is opt-in, never silently weaken to legacy readiness"
-    )]
     pub(crate) async fn codemode_ready(&mut self, io: &mut Wire<'_>) -> Result<(), E> {
         let thread = self.thread.clone().ok_or(E::Protocol)?;
         // Unfiltered: a second server or continuation page invalidates the proof.

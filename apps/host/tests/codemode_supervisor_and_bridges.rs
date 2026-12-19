@@ -722,3 +722,1095 @@ fn scoped_native_and_provider_bridges() {
         );
     }
 }
+
+fn codemode_parity_config(
+    root: &Path,
+    repo: &Path,
+    pinned_commit: Option<String>,
+    scope: db::activity::Scope,
+    role: CodemodeRole,
+    turn_id: &str,
+) -> harnesses::toolkits::codemode::port::CodemodePortConfig {
+    let policy = Arc::new(PathPolicy {
+        role,
+        host_data_dir: root.to_path_buf(),
+        home_dir: None,
+        projects: vec![ProjectMount {
+            project_id: "proj-1".into(),
+            name: "demo".into(),
+            worktree_root: repo.to_path_buf(),
+            pinned_commit,
+        }],
+        other_registered_project_roots: vec![],
+        allowed_external_roots: None,
+    });
+    harnesses::toolkits::codemode::port::CodemodePortConfig {
+        scope,
+        conversation_id: "conv-parity".into(),
+        turn_id: turn_id.into(),
+        policy,
+        registry: Arc::new(CodemodeRegistry::default()),
+        domain: None,
+        index: None,
+        events: Arc::new(Events::default()),
+        supervisor: Supervisor::with_helper_bin(root, &helper()).unwrap(),
+    }
+}
+
+fn init_parity_db(root: &Path) {
+    let conn = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
+    let tx = db::begin_immediate(&conn).unwrap();
+    db::plan::migrate(&tx).unwrap();
+    tx.commit().unwrap();
+    conn.execute_batch(concat!(
+        "PRAGMA foreign_keys = OFF;\n",
+        include_str!("../sql/migrations/005-delivery-gate.sql"),
+        "\n",
+        include_str!("../sql/migrations/006-specify.sql"),
+        "\n",
+        include_str!("../sql/migrations/007-build.sql"),
+        "\n",
+        include_str!("../sql/migrations/010a-lifecycle.sql"),
+        "\n",
+        include_str!("../sql/migrations/010d-verify.sql"),
+        "\n",
+        include_str!("../sql/migrations/startup-agent-roles.sql"),
+        "\nPRAGMA foreign_keys = ON;\n",
+    ))
+    .unwrap();
+    db::activity::install(&conn).unwrap();
+    db::codemode::install(&conn).unwrap();
+}
+
+fn seed_running_plan_turn(root: &Path, turn_id: &str, selection: &sakti_protocol::AgentSelection) {
+    let conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery).unwrap();
+    conn.execute(
+        "UPDATE plan_turns SET status = 'completed' WHERE status = 'running'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO plan_turns(request_id, status, user_text) VALUES(?1, 'running', 'hi')",
+        [turn_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO plan_answer_selections(request_id, selection_json, configured, explicit)
+         VALUES(?1, ?2, 1, 1)",
+        rusqlite::params![turn_id, serde_json::to_string(selection).unwrap()],
+    )
+    .unwrap();
+}
+
+fn seed_running_verify_run(root: &Path, run_id: &str, selection: &sakti_protocol::AgentSelection) {
+    let conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery).unwrap();
+    let mission_id = format!("m-{run_id}");
+    let build_id = format!("b-{run_id}");
+    let review_id = format!("r-{run_id}");
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO specify_approvals(mission_id, revision) VALUES(?1, 1)",
+        [&mission_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO mission_delivery_gate(mission_id, spec_revision, approved_revision, build_id)
+         VALUES(?1, 1, 1, ?2)",
+        rusqlite::params![mission_id, build_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO build_authorizations(build_id, mission_id, revision, specification, state, error)
+         VALUES(?1, ?2, 1, '{}', 'ready', NULL)",
+        rusqlite::params![build_id, mission_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO lifecycle_state(build_id, phase, round, version, review_id, resume_required, blocker)
+         VALUES(?1, 'verify', 1, 1, ?2, 0, NULL)",
+        rusqlite::params![build_id, review_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO lifecycle_reviews(review_id, build_id, round, input_json, verdict_json)
+         VALUES(?1, ?2, 1, '{}', NULL)",
+        rusqlite::params![review_id, build_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO verify_runs(run_id, review_id, kind, direction, state, partial_text, error_code, dispatch)
+         VALUES(?1, ?2, 'review', NULL, 'running', '', NULL, NULL)",
+        rusqlite::params![run_id, review_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO verify_reviewer_bindings(run_id, selection_json) VALUES(?1, ?2)",
+        rusqlite::params![run_id, serde_json::to_string(selection).unwrap()],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+}
+
+fn seed_plan_notification(
+    root: &Path,
+    turn_id: &str,
+    notif_id: &str,
+    selection: &sakti_protocol::AgentSelection,
+) {
+    seed_running_plan_turn(root, turn_id, selection);
+    let conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery).unwrap();
+    db::codemode::insert_onboarding_notification(
+        &conn,
+        &db::codemode::OnboardingNotification {
+            notification_id: notif_id.into(),
+            project_id: "proj-1".into(),
+            project_name: "demo".into(),
+            root_path: "/tmp/demo".into(),
+            branch: "main".into(),
+            commit_oid: "1111111111111111111111111111111111111111".into(),
+            summary: "Onboarded demo.".into(),
+            captain_handoff: "Ready for Captain.".into(),
+            changed_files: vec!["AGENTS.md".into()],
+            scripts: vec!["check".into()],
+            workflow_skills: vec!["tdd".into()],
+            created_ms: 1,
+        },
+    )
+    .unwrap();
+}
+
+fn notification_is_undelivered(root: &Path, notif_id: &str) -> bool {
+    let conn = db::open(root.join("host.sqlite3"), db::Policy::Observation).unwrap();
+    db::codemode::list_undelivered_onboarding_notifications(&conn)
+        .unwrap()
+        .iter()
+        .any(|n| n.notification_id == notif_id)
+}
+
+fn init_parity_repo(repo: &Path) -> String {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    fs::write(repo.join("note.txt"), "codex-vibe-ok\n").unwrap();
+    git(&["add", "note.txt"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@localhost",
+        "commit",
+        "-qm",
+        "baseline",
+    ]);
+    git(&["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+async fn codex_codemode_exchange_parity_and_guards() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sakti_protocol::{AgentConfiguration, AgentSelection};
+    use sakti_runtime_contract::{
+        DispatchState as D, RunErrorCode as E, RunEvent, RunPurpose, RunRequest,
+    };
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+
+    let _guard = PROCESSES.lock().await;
+    let base = std::env::temp_dir().join(format!("sakti-codex-cm-{}", uuid::Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let root = base.join("root");
+    let repo = base.join("repo");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&repo).unwrap();
+    let head = init_parity_repo(&repo);
+    let plan_cwd = root.join("plan-cwd");
+    fs::DirBuilder::new().mode(0o700).create(&plan_cwd).unwrap();
+
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(
+        br#"{"exp":4102444800,"https://api.openai.com/auth":{"chatgpt_account_id":"ws","chatgpt_user_id":"usr"}}"#,
+    );
+    let jwt = format!("{header}.{payload}.sig");
+    let auth = base.join("auth.json");
+    fs::write(
+        &auth,
+        json!({"auth_mode":"chatgpt","last_refresh":"2026-01-01T00:00:00Z",
+            "tokens":{"account_id":"ws","id_token":jwt,"access_token":jwt,"refresh_token":"x"}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let script = base.join("fake-codex");
+    let err_log = base.join("fake-codex.err");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import json, os, socket, sys, traceback
+from pathlib import Path
+mode = Path(sys.argv[0]).with_suffix(".mode").read_text().strip()
+err_path = Path(sys.argv[0]).with_suffix(".err")
+if sys.argv[1:] == ["debug", "models", "--bundled"]:
+    print(json.dumps({"models": [{"slug": "gpt-6-luna", "shell_type": "shell_command",
+        "tool_mode": "auto", "apply_patch_tool_type": "freeform",
+        "experimental_supported_tools": ["apply_patch"], "supports_search_tool": True,
+        "multi_agent_version": "v2"}]}))
+    sys.exit(0)
+
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+def parse_session_cfg():
+    cfg = {}
+    for i, arg in enumerate(sys.argv):
+        if arg == "-c":
+            key, v = sys.argv[i + 1].split("=", 1)
+            node = cfg
+            parts = key.split(".")
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            node[parts[-1]] = json.loads(v)
+    return cfg
+
+def mcp_rpc(sock_path, calls):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(str(sock_path))
+    f = s.makefile("rwb", buffering=0)
+    def req(msg):
+        f.write((json.dumps(msg) + "\n").encode())
+    def recv():
+        raw = f.readline()
+        return json.loads(raw.decode()) if raw else None
+    req({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fake-codex","version":"1"}}})
+    r1 = recv()
+    assert r1["id"] == 1 and "result" in r1
+    req({"jsonrpc":"2.0","method":"notifications/initialized"})
+    out = []
+    for idx, (method, params) in enumerate(calls, start=2):
+        req({"jsonrpc":"2.0","id":idx,"method":method,"params":params})
+        out.append(recv())
+    s.close()
+    return out
+
+try:
+    session_cfg = parse_session_cfg()
+    mcp_socket = Path(session_cfg["mcp_servers"]["sakti"]["command"]).parent / "mcp"
+    listed_tools = None
+
+    for line in sys.stdin:
+        m = json.loads(line)
+        meth, mid, p = m.get("method"), m.get("id"), m.get("params") or {}
+        if meth == "initialize":
+            assert "--strict-config" in sys.argv
+            send({"id": mid, "result": {"codexHome": os.environ["CODEX_HOME"],
+                "platformFamily": "unix", "platformOs": "linux",
+                "userAgent": "codex/0.176.0 (fixture)"}})
+            if mode == "other_startup_status":
+                send({"method": "mcpServer/startupStatus/updated", "params": {"name": "rogue", "status": "ready"}})
+            else:
+                send({"method": "mcpServer/startupStatus/updated", "params": {"name": "sakti", "status": "ready"}})
+        elif meth == "account/read":
+            send({"id": mid, "result": {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True,
+                "userId": "usr", "workspaceRouting": {"chatgptAccountId": "ws"}}})
+        elif meth == "model/list":
+            send({"id": mid, "result": {"data": [{"id": "gpt-6-luna", "displayName": "Luna", "hidden": False,
+                "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}], "nextCursor": None}})
+        elif meth == "config/read":
+            assert p.get("includeLayers") is True
+            cfg = json.loads(json.dumps(session_cfg))
+            cfg["tools"] = {"web_search": None}
+            origin_meta = {"name": {"type": "sessionFlags"}, "version": "sha256:fixture"}
+            origins = {
+                "tools.update_plan.enabled": origin_meta,
+                "tools.experimental_request_user_input.enabled": origin_meta,
+            }
+            layers = [{"name": {"type": "sessionFlags"}, "version": "sha256:fixture", "config": session_cfg}]
+            send({"id": mid, "result": {"config": cfg, "origins": origins, "layers": layers}})
+        elif meth == "thread/start":
+            cfg = p["config"]
+            cat = json.loads(Path(cfg["model_catalog_json"]).read_text())
+            model_entry = cat["models"][0]
+            assert model_entry["shell_type"] == "disabled"
+            assert model_entry["supports_search_tool"] is False
+            assert model_entry["multi_agent_version"] == "disabled"
+            assert model_entry["apply_patch_tool_type"] is None
+            expected_ws = "disabled" if mode.startswith("verify_") else "live"
+            assert cfg["web_search"] == expected_ws, (mode, cfg["web_search"])
+            res = mcp_rpc(mcp_socket, [("tools/list", {})])[0]
+            assert "result" in res, res
+            listed_tools = res["result"]["tools"]
+            assert [t["name"] for t in listed_tools] == ["sakti_codemode"]
+            send({"id": mid, "result": {"thread": {"id": "t1", "cwd": p["cwd"], "ephemeral": True},
+                "cwd": p["cwd"], "model": p["model"] or "gpt-6-luna", "modelProvider": "openai",
+                "reasoningEffort": "low", "approvalPolicy": "never", "approvalsReviewer": "user",
+                "sandbox": {"type": "readOnly", "networkAccess": False}}})
+        elif meth == "mcpServerStatus/list":
+            assert "serverName" not in p
+            if mode == "extra_mcp_tool":
+                tools = {"sakti_codemode": {"name": "sakti_codemode"}, "read": {"name": "read"}}
+                data = [{"name": "sakti", "toolsError": None, "tools": tools}]
+            elif mode == "extra_mcp_server":
+                data = [
+                    {"name": "sakti", "toolsError": None, "tools": {"sakti_codemode": {"name": "sakti_codemode"}}},
+                    {"name": "rogue", "toolsError": None, "tools": {}},
+                ]
+            else:
+                data = [{"name": "sakti", "toolsError": None, "tools": {"sakti_codemode": {"name": "sakti_codemode"}}}]
+            send({"id": mid, "result": {"data": data, "nextCursor": None}})
+        elif meth == "turn/start":
+            if mode == "turn_start_rejected":
+                send({"id": mid, "error": {"code": -32001, "message": "rejected before acceptance"}})
+                continue
+            prompt_text = "\n".join(item["text"] for item in p["input"])
+            assert "sakti_codemode" in prompt_text
+            assert "Sakti tools: none" not in prompt_text
+            if mode == "captain_ok":
+                assert "<sakti_project_onboarded" in prompt_text
+            send({"id": mid, "result": {"turn": {"id": "u1", "status": "inProgress"}}})
+            if mode == "forbidden_shell_item":
+                send({"method": "item/started", "params": {"threadId": "t1", "turnId": "u1",
+                    "item": {"id": "c1", "type": "commandExecution"}}})
+                continue
+            if mode == "forbidden_mcp_tool_item":
+                send({"method": "item/started", "params": {"threadId": "t1", "turnId": "u1",
+                    "item": {"id": "m1", "type": "mcpToolCall", "server": "sakti", "tool": "read"}}})
+                continue
+            if mode == "verify_web_search_denied":
+                send({"method": "item/started", "params": {"threadId": "t1", "turnId": "u1",
+                    "item": {"id": "w1", "type": "webSearch"}}})
+                continue
+            if mode == "captain_ok":
+                send({"method": "item/started", "params": {"threadId": "t1", "turnId": "u1",
+                    "item": {"id": "w1", "type": "webSearch"}}})
+                send({"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1",
+                    "item": {"id": "w1", "type": "webSearch"}}})
+            send({"method": "item/started", "params": {"threadId": "t1", "turnId": "u1",
+                "item": {"id": "cm1", "type": "mcpToolCall", "server": "sakti", "tool": "sakti_codemode"}}})
+            call_res = mcp_rpc(mcp_socket, [("tools/call", {
+                "name": "sakti_codemode",
+                "arguments": {"code": 'return await tools.read({path:"note.txt"})'},
+            })])[0]
+            assert "result" in call_res and call_res["result"].get("isError") is False, call_res
+            out_text = call_res["result"]["content"][0]["text"]
+            assert "codex-vibe-ok" in out_text, out_text
+            send({"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1",
+                "item": {"id": "cm1", "type": "mcpToolCall", "server": "sakti", "tool": "sakti_codemode"}}})
+            if mode == "captain_ok":
+                send({"method": "item/agentMessage/delta", "params": {"threadId": "t1", "turnId": "u1",
+                    "itemId": "msg1", "delta": "CODEX_OK:codex-vibe-ok"}})
+            elif mode == "verify_suppressed_text":
+                send({"method": "item/agentMessage/delta", "params": {"threadId": "t1", "turnId": "u1",
+                    "itemId": "msg1", "delta": "SHOULD_NOT_STREAM"}})
+            send({"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed", "error": None}}})
+except Exception:
+    err_path.write_text(traceback.format_exc())
+    raise
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let mode_file = script.with_extension("mode");
+
+    let (_stop_tx, stop) = watch::channel(false);
+    init_parity_db(&root);
+    let host = harnesses::open(&root).unwrap();
+    let selection = AgentSelection {
+        profile_id: None,
+        configuration: AgentConfiguration {
+            agent_id: "codex".into(),
+            model: Some("gpt-6-luna".into()),
+            options: BTreeMap::from([("reasoning_effort".into(), "low".into())]),
+        },
+    };
+
+    // 1. Captain Code Mode turn: real helper execution, webSearch allowed, notification marked delivered post-acceptance.
+    let turn_ok = uuid::Uuid::new_v4().to_string();
+    let notif_ok = uuid::Uuid::new_v4().to_string();
+    seed_plan_notification(&root, &turn_ok, &notif_ok, &selection);
+    fs::write(&mode_file, "captain_ok").unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let req = RunRequest {
+        attempt_id: turn_ok.clone(),
+        purpose: RunPurpose::Plan,
+        cwd: plan_cwd.clone(),
+        data_dir: root.clone(),
+        selection: selection.clone(),
+        instructions: "Captain test.".into(),
+        history: Vec::new(),
+        prompt: "Inspect note.txt".into(),
+    };
+    let cfg = codemode_parity_config(
+        &root,
+        &repo,
+        None,
+        db::activity::Scope::Plan,
+        CodemodeRole::Captain,
+        &turn_ok,
+    );
+    let res = harnesses::providers::codex::tests::run_codemode_with_test_login(
+        &host,
+        &script,
+        &auth,
+        req,
+        cfg,
+        tx,
+        stop.clone(),
+    )
+    .await;
+    assert!(
+        res.is_ok(),
+        "codex captain turn failed: {:?}\nfake-codex.err:\n{}",
+        res.err(),
+        fs::read_to_string(&err_log).unwrap_or_default()
+    );
+    let mut streamed = String::new();
+    while let Ok(RunEvent::TextDelta(t)) = rx.try_recv() {
+        streamed.push_str(&t);
+    }
+    assert_eq!(streamed, "CODEX_OK:codex-vibe-ok");
+    assert!(
+        !notification_is_undelivered(&root, &notif_ok),
+        "accepted turn/start must mark notification delivered"
+    );
+
+    // 2. Verify Code Mode turn: web_search disabled, text deltas suppressed, tool-only empty text succeeds.
+    for verify_mode in ["verify_tool_only", "verify_suppressed_text"] {
+        let attempt = uuid::Uuid::new_v4().to_string();
+        seed_running_verify_run(&root, &attempt, &selection);
+        let verify_cwd = root.join(format!("verify-{attempt}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&verify_cwd)
+            .unwrap();
+        fs::write(&mode_file, verify_mode).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let req = RunRequest {
+            attempt_id: attempt.clone(),
+            purpose: RunPurpose::Verify,
+            cwd: verify_cwd,
+            data_dir: root.clone(),
+            selection: selection.clone(),
+            instructions: "Verify test.".into(),
+            history: Vec::new(),
+            prompt: "Verify commit".into(),
+        };
+        let cfg = codemode_parity_config(
+            &root,
+            &repo,
+            Some(head.clone()),
+            db::activity::Scope::Verify,
+            CodemodeRole::Verify,
+            &attempt,
+        );
+        let res = harnesses::providers::codex::tests::run_codemode_with_test_login(
+            &host,
+            &script,
+            &auth,
+            req,
+            cfg,
+            tx,
+            stop.clone(),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "codex {verify_mode} failed: {:?}\nfake-codex.err:\n{}",
+            res.err(),
+            fs::read_to_string(&err_log).unwrap_or_default()
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "Verify must suppress streamed text deltas ({verify_mode})"
+        );
+    }
+
+    // 3. Verify rejects webSearch item with PolicyUnsupported.
+    {
+        let attempt = uuid::Uuid::new_v4().to_string();
+        seed_running_verify_run(&root, &attempt, &selection);
+        let verify_cwd = root.join(format!("verify-{attempt}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&verify_cwd)
+            .unwrap();
+        fs::write(&mode_file, "verify_web_search_denied").unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let req = RunRequest {
+            attempt_id: attempt.clone(),
+            purpose: RunPurpose::Verify,
+            cwd: verify_cwd,
+            data_dir: root.clone(),
+            selection: selection.clone(),
+            instructions: "Verify test.".into(),
+            history: Vec::new(),
+            prompt: "Verify commit".into(),
+        };
+        let cfg = codemode_parity_config(
+            &root,
+            &repo,
+            Some(head.clone()),
+            db::activity::Scope::Verify,
+            CodemodeRole::Verify,
+            &attempt,
+        );
+        let err = harnesses::providers::codex::tests::run_codemode_with_test_login(
+            &host,
+            &script,
+            &auth,
+            req,
+            cfg,
+            tx,
+            stop.clone(),
+        )
+        .await
+        .expect_err("verify webSearch must fail");
+        assert_eq!(
+            (err.code, err.dispatch),
+            (E::PolicyUnsupported, D::Dispatched)
+        );
+    }
+
+    // 4. Adversarial guards + rejected turn/start does NOT mark notification delivered.
+    for (mode, expected) in [
+        ("extra_mcp_tool", (E::PolicyUnsupported, D::NotDispatched)),
+        ("extra_mcp_server", (E::PolicyUnsupported, D::NotDispatched)),
+        (
+            "other_startup_status",
+            (E::PolicyUnsupported, D::NotDispatched),
+        ),
+        (
+            "forbidden_shell_item",
+            (E::PolicyUnsupported, D::Dispatched),
+        ),
+        (
+            "forbidden_mcp_tool_item",
+            (E::PolicyUnsupported, D::Dispatched),
+        ),
+        ("turn_start_rejected", (E::Protocol, D::Dispatched)),
+    ] {
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let notif_id = uuid::Uuid::new_v4().to_string();
+        if mode == "turn_start_rejected" {
+            seed_plan_notification(&root, &turn_id, &notif_id, &selection);
+        } else {
+            seed_running_plan_turn(&root, &turn_id, &selection);
+        }
+        fs::write(&mode_file, mode).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let req = RunRequest {
+            attempt_id: turn_id.clone(),
+            purpose: RunPurpose::Plan,
+            cwd: plan_cwd.clone(),
+            data_dir: root.clone(),
+            selection: selection.clone(),
+            instructions: "Captain test.".into(),
+            history: Vec::new(),
+            prompt: "Guard test".into(),
+        };
+        let cfg = codemode_parity_config(
+            &root,
+            &repo,
+            None,
+            db::activity::Scope::Plan,
+            CodemodeRole::Captain,
+            &turn_id,
+        );
+        let err = harnesses::providers::codex::tests::run_codemode_with_test_login(
+            &host,
+            &script,
+            &auth,
+            req,
+            cfg,
+            tx,
+            stop.clone(),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("mode {mode} must fail"));
+        assert_eq!((err.code, err.dispatch), expected, "mode {mode}");
+        if mode == "turn_start_rejected" {
+            assert!(
+                notification_is_undelivered(&root, &notif_id),
+                "rejected turn/start must not mark notification delivered"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn vibe_codemode_exchange_parity_and_guards() {
+    use sakti_protocol::{AgentConfiguration, AgentSelection};
+    use sakti_runtime_contract::{
+        DispatchState as D, RunErrorCode as E, RunEvent, RunPurpose, RunRequest,
+    };
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+
+    let _guard = PROCESSES.lock().await;
+    let base = std::env::temp_dir().join(format!("sakti-vibe-cm-{}", uuid::Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let root = base.join("root");
+    let repo = base.join("repo");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&repo).unwrap();
+    let head = init_parity_repo(&repo);
+    let plan_cwd = root.join("plan-cwd");
+    fs::DirBuilder::new().mode(0o700).create(&plan_cwd).unwrap();
+
+    // Place fake Vibe 3.2.1 ACP peer at the exact managed venv location launch::candidates checks.
+    let venv_bin = root.join("harnesses/mistral-vibe/3.2.1/.venv/bin");
+    fs::create_dir_all(&venv_bin).unwrap();
+    let script = venv_bin.join("vibe-acp");
+    let mode_file = base.join("vibe.mode");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys
+from pathlib import Path
+mode = Path({mode_path:?}).read_text().strip()
+
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+def mcp_rpc(method, params):
+    sock_path = Path(os.environ["PYTHONPATH"]) / "mcp"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(str(sock_path))
+    f = s.makefile("rwb", buffering=0)
+    def req(msg):
+        f.write((json.dumps(msg) + "\n").encode())
+    def recv():
+        raw = f.readline()
+        return json.loads(raw.decode()) if raw else None
+    req({{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{
+        "protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"sakti-vibe","version":"1"}}}}}})
+    r1 = recv()
+    assert r1["id"] == 1 and "result" in r1
+    req({{"jsonrpc":"2.0","method":"notifications/initialized"}})
+    req({{"jsonrpc":"2.0","id":2,"method":method,"params":params}})
+    r2 = recv()
+    s.close()
+    return r2
+
+# Verify strict Code Mode profile environment and singleton catalog.
+assert os.environ.get("SAKTI_VIBE_WORKFLOW_BRIDGE") == "1"
+assert os.environ.get("SAKTI_VIBE_CODEMODE_ONLY") == "1"
+assert os.environ.get("VIBE_ENABLE_MCP") == "false"
+assert os.environ.get("VIBE_ENABLE_CONNECTORS") == "false"
+assert os.environ.get("VIBE_ENABLED_TOOLS") == '["re:^$"]'
+assert os.environ.get("VIBE_DISABLED_TOOLS") == '["*"]'
+vibe_home = Path(os.environ["VIBE_HOME"])
+cfg_toml = (vibe_home / "config.toml").read_text()
+assert "enable_mcp = false" in cfg_toml and "re:^$" in cfg_toml
+tools = json.loads((Path(os.environ["PYTHONPATH"]) / "tools.json").read_text())
+assert [t["name"] for t in tools] == ["sakti_codemode"]
+
+session_id = "vibe-sess-1"
+model = "large"
+
+def config_options():
+    current_mode = "auto-approve" if mode == "auto_approve_mode" else "default"
+    return [
+        {{"id": "model", "name": "Model", "category": "model", "type": "select",
+          "currentValue": model, "options": [{{"value": "large", "name": "Large"}}]}},
+        {{"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+          "currentValue": current_mode, "options": [{{"value": current_mode, "name": current_mode}}]}},
+    ]
+
+for line in sys.stdin:
+    req = json.loads(line)
+    mid, meth, p = req["id"], req["method"], req.get("params") or {{}}
+    if meth == "initialize":
+        agent_name = "other" if mode == "wrong_agent_name" else "@mistralai/mistral-vibe"
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{
+            "protocolVersion": 1,
+            "agentInfo": {{"name": agent_name, "version": "3.2.1"}},
+            "agentCapabilities": {{"_meta": {{"saktiTools": 1}}}},
+        }}}})
+    elif meth == "_auth/status":
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"authenticated": True, "configError": None}}}})
+    elif meth == "session/new":
+        assert p == {{"cwd": os.getcwd(), "mcpServers": []}}
+        if mode == "wrong_ready_name":
+            r = mcp_rpc("_sakti/ready", {{"names": ["read"]}})
+            assert r is None or "error" in r
+        elif mode != "missing_ready":
+            r = mcp_rpc("_sakti/ready", {{"names": ["sakti_codemode"]}})
+            assert "result" in r, r
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": session_id, "configOptions": config_options()}}}})
+    elif meth == "session/set_config_option":
+        if p["configId"] == "model":
+            model = p["value"]
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": config_options()}}}})
+    elif meth == "session/prompt":
+        prompt_text = "\n".join(b["text"] for b in p["prompt"])
+        assert "sakti_codemode" in prompt_text
+        assert "Sakti tools: none" not in prompt_text
+        if mode == "captain_ok":
+            assert "<sakti_project_onboarded" in prompt_text
+        call_res = mcp_rpc("tools/call", {{
+            "name": "sakti_codemode",
+            "arguments": {{"code": 'return await tools.read({{path:"note.txt"}})'}},
+        }})
+        assert "result" in call_res and call_res["result"].get("isError") is False, call_res
+        out_text = call_res["result"]["content"][0]["text"]
+        assert "codex-vibe-ok" in out_text, out_text
+        if mode == "captain_ok":
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+                "sessionId": session_id,
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "VIBE_OK:codex-vibe-ok"}}}},
+            }}}})
+        elif mode == "verify_suppressed_text":
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+                "sessionId": session_id,
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "SHOULD_NOT_STREAM"}}}},
+            }}}})
+        send({{"jsonrpc": "2.0", "id": mid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            mode_path = mode_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (_stop_tx, stop) = watch::channel(false);
+    init_parity_db(&root);
+    let host = harnesses::open(&root).unwrap();
+    let selection = AgentSelection {
+        profile_id: None,
+        configuration: AgentConfiguration {
+            agent_id: "mistral-vibe".into(),
+            model: Some("large".into()),
+            options: BTreeMap::new(),
+        },
+    };
+
+    // 1. Captain Code Mode turn end-to-end through real codemode_port -> harnesses::mod.rs -> acp::session::exchange_codemode.
+    let turn_ok = uuid::Uuid::new_v4().to_string();
+    let notif_ok = uuid::Uuid::new_v4().to_string();
+    seed_plan_notification(&root, &turn_ok, &notif_ok, &selection);
+    fs::write(&mode_file, "captain_ok").unwrap();
+    let port = harnesses::toolkits::codemode::port::codemode_port(
+        &host,
+        &turn_ok,
+        selection.clone(),
+        codemode_parity_config(
+            &root,
+            &repo,
+            None,
+            db::activity::Scope::Plan,
+            CodemodeRole::Captain,
+            &turn_ok,
+        ),
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    let req = RunRequest {
+        attempt_id: turn_ok.clone(),
+        purpose: RunPurpose::Plan,
+        cwd: plan_cwd.clone(),
+        data_dir: root.clone(),
+        selection: selection.clone(),
+        instructions: "Captain test.".into(),
+        history: Vec::new(),
+        prompt: "Inspect note.txt".into(),
+    };
+    let res = port(req, tx, stop.clone()).await;
+    assert!(res.is_ok(), "vibe captain turn failed: {res:?}");
+    let mut streamed = String::new();
+    while let Ok(RunEvent::TextDelta(t)) = rx.try_recv() {
+        streamed.push_str(&t);
+    }
+    assert_eq!(streamed, "VIBE_OK:codex-vibe-ok");
+    assert!(
+        !notification_is_undelivered(&root, &notif_ok),
+        "accepted session/prompt must mark notification delivered"
+    );
+
+    // 2. Verify Code Mode turn: text deltas suppressed, tool-only empty text completes cleanly.
+    for verify_mode in ["verify_tool_only", "verify_suppressed_text"] {
+        let attempt = uuid::Uuid::new_v4().to_string();
+        seed_running_verify_run(&root, &attempt, &selection);
+        let verify_cwd = root.join(format!("verify-{attempt}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&verify_cwd)
+            .unwrap();
+        fs::write(&mode_file, verify_mode).unwrap();
+        let port = harnesses::toolkits::codemode::port::codemode_port(
+            &host,
+            &attempt,
+            selection.clone(),
+            codemode_parity_config(
+                &root,
+                &repo,
+                Some(head.clone()),
+                db::activity::Scope::Verify,
+                CodemodeRole::Verify,
+                &attempt,
+            ),
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let req = RunRequest {
+            attempt_id: attempt.clone(),
+            purpose: RunPurpose::Verify,
+            cwd: verify_cwd,
+            data_dir: root.clone(),
+            selection: selection.clone(),
+            instructions: "Verify test.".into(),
+            history: Vec::new(),
+            prompt: "Verify commit".into(),
+        };
+        let res = port(req, tx, stop.clone()).await;
+        assert!(res.is_ok(), "vibe {verify_mode} failed: {res:?}");
+        assert!(
+            rx.try_recv().is_err(),
+            "Verify must suppress streamed text deltas ({verify_mode})"
+        );
+    }
+
+    // 3. Adversarial fail-closed guards (zero fallback to NO_SAKTI_TOOLS or legacy ACP).
+    for mode in [
+        "missing_ready",
+        "wrong_ready_name",
+        "auto_approve_mode",
+        "wrong_agent_name",
+    ] {
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let notif_id = uuid::Uuid::new_v4().to_string();
+        if mode == "missing_ready" {
+            seed_plan_notification(&root, &turn_id, &notif_id, &selection);
+        } else {
+            seed_running_plan_turn(&root, &turn_id, &selection);
+        }
+        fs::write(&mode_file, mode).unwrap();
+        let port = harnesses::toolkits::codemode::port::codemode_port(
+            &host,
+            &turn_id,
+            selection.clone(),
+            codemode_parity_config(
+                &root,
+                &repo,
+                None,
+                db::activity::Scope::Plan,
+                CodemodeRole::Captain,
+                &turn_id,
+            ),
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        let req = RunRequest {
+            attempt_id: turn_id.clone(),
+            purpose: RunPurpose::Plan,
+            cwd: plan_cwd.clone(),
+            data_dir: root.clone(),
+            selection: selection.clone(),
+            instructions: "Captain test.".into(),
+            history: Vec::new(),
+            prompt: "Guard test".into(),
+        };
+        let err = port(req, tx, stop.clone())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("vibe mode {mode} must fail"));
+        assert_eq!(
+            (err.code, err.dispatch),
+            (E::PolicyUnsupported, D::NotDispatched),
+            "mode {mode}"
+        );
+        if mode == "missing_ready" {
+            assert!(
+                notification_is_undelivered(&root, &notif_id),
+                "unready bridge must not mark notification delivered"
+            );
+        }
+    }
+
+    // 4. Antigravity stays fail-closed on Code Mode.
+    {
+        let agy_sel = AgentSelection {
+            profile_id: None,
+            configuration: AgentConfiguration {
+                agent_id: "antigravity".into(),
+                model: None,
+                options: BTreeMap::new(),
+            },
+        };
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        seed_running_plan_turn(&root, &turn_id, &agy_sel);
+        let port = harnesses::toolkits::codemode::port::codemode_port(
+            &host,
+            &turn_id,
+            agy_sel.clone(),
+            codemode_parity_config(
+                &root,
+                &repo,
+                None,
+                db::activity::Scope::Plan,
+                CodemodeRole::Captain,
+                &turn_id,
+            ),
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        let req = RunRequest {
+            attempt_id: turn_id.clone(),
+            purpose: RunPurpose::Plan,
+            cwd: plan_cwd.clone(),
+            data_dir: root.clone(),
+            selection: agy_sel,
+            instructions: "Captain test.".into(),
+            history: Vec::new(),
+            prompt: "Agy denied".into(),
+        };
+        let err = port(req, tx, stop.clone())
+            .await
+            .expect_err("antigravity must stay fail-closed");
+        assert_eq!(
+            (err.code, err.dispatch),
+            (E::PolicyUnsupported, D::NotDispatched)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn vibe_workflow_site_forwards_codemode_output_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("check_site.py");
+    let workflow_site = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/harnesses/providers/vibe/workflow-site.py");
+    fs::write(
+        &script,
+        format!(
+            r#"
+import asyncio, importlib.util, json, os, sys, types
+from dataclasses import dataclass
+
+os.environ["SAKTI_VIBE_CODEMODE_ONLY"] = "1"
+os.environ.pop("SAKTI_VIBE_WORKFLOW_BRIDGE", None)
+
+vibe = types.ModuleType("vibe")
+vibe.__version__ = "3.2.1"
+app_server = types.ModuleType("vibe.app_server")
+cpt = types.ModuleType("vibe.app_server._client_provided_tools")
+local = types.ModuleType("vibe.app_server.local")
+
+@dataclass
+class ClientToolDefinition:
+    namespace: str
+    name: str
+    description: str
+    input_schema: dict
+    model_access: str
+
+@dataclass
+class ClientToolError:
+    message: str
+    details: object = None
+
+@dataclass
+class ClientToolResult:
+    output: object = None
+    error: object = None
+
+@dataclass
+class ClientTools:
+    definitions: list
+    runner: object
+    timeout: int
+
+class LocalHarnessHost:
+    async def connect(self, options): return None
+    async def start(self, options): return None
+
+cpt.ClientToolDefinition = ClientToolDefinition
+cpt.ClientToolError = ClientToolError
+cpt.ClientToolResult = ClientToolResult
+cpt.ClientTools = ClientTools
+local.LocalHarnessHost = LocalHarnessHost
+sys.modules["vibe"] = vibe
+sys.modules["vibe.app_server"] = app_server
+sys.modules["vibe.app_server._client_provided_tools"] = cpt
+sys.modules["vibe.app_server.local"] = local
+
+spec = importlib.util.spec_from_file_location("workflow_site", {site:?})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+@dataclass
+class Caller:
+    session_id: str = "s1"
+    root_session_id: str = "s1"
+    parent_session_id: object = None
+
+@dataclass
+class Call:
+    name: str
+    input: dict
+    caller: Caller
+
+async def main():
+    runner = mod.SaktiTools("/unused")
+    responses = [
+        {{
+            "content": [{{"type": "text", "text": "hello from helper"}}],
+            "structuredContent": {{"script_id": "sc1", "status": "completed", "truncated": False}},
+            "isError": False,
+        }},
+        {{
+            "content": [{{"type": "text", "text": "syntax error in script"}}],
+            "structuredContent": {{"code": "script_rejected"}},
+            "isError": True,
+        }},
+    ]
+    async def fake_request(method, params):
+        assert method == "tools/call" and params["name"] == "sakti_codemode"
+        return responses.pop(0)
+    runner.request = fake_request
+
+    ok = await runner.call_tool(Call("sakti.sakti_codemode", {{"code": "return 1"}}, Caller()))
+    assert ok.error is None
+    assert ok.output["output"] == "hello from helper"
+    assert ok.output["script_id"] == "sc1"
+
+    err = await runner.call_tool(Call("sakti.sakti_codemode", {{"code": "bad"}}, Caller()))
+    assert err.error is not None
+    assert err.error.message == "syntax error in script"
+    assert err.error.details == {{"code": "script_rejected"}}
+
+    denied = await runner.call_tool(Call("sakti.read", {{}}, Caller()))
+    assert denied.error is not None and "Code Mode" in denied.error.message
+
+asyncio.run(main())
+"#,
+            site = workflow_site.display()
+        ),
+    )
+    .unwrap();
+    let status = std::process::Command::new("python3")
+        .arg("-B")
+        .arg(&script)
+        .status()
+        .expect("python3 available");
+    assert!(status.success(), "workflow-site.py check failed");
+}

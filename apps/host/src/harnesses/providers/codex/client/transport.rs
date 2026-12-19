@@ -119,7 +119,16 @@ impl Wire<'_> {
 
 impl Client {
     pub(super) async fn next(&mut self, io: &mut Wire<'_>) -> Result<Frame, E> {
-        let frame = timeout(Duration::from_secs(50), io.frame())
+        self.next_timeout(io, Duration::from_secs(50)).await
+    }
+
+    pub(super) async fn next_in_turn(&mut self, io: &mut Wire<'_>) -> Result<Frame, E> {
+        let secs = if self.policy.is_codemode() { 630 } else { 50 };
+        self.next_timeout(io, Duration::from_secs(secs)).await
+    }
+
+    async fn next_timeout(&mut self, io: &mut Wire<'_>, limit: Duration) -> Result<Frame, E> {
+        let frame = timeout(limit, io.frame())
             .await
             .map_err(|_| E::Timeout)??
             .ok_or(E::Protocol)?;

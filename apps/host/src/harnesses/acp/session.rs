@@ -275,6 +275,207 @@ pub(in super::super) async fn exchange(
     .await
 }
 
+/// Runs an explicit Code Mode role turn on pinned Mistral Vibe 3.2.1 ACP.
+/// Never falls back to legacy ACP `_sakti/tools/*` or a tool-free turn.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Match the harness exchange entry-point signature"
+)]
+pub(in super::super) async fn exchange_codemode(
+    root: &Path,
+    cwd: &Path,
+    rec: &Record,
+    path: &Path,
+    input: &Input<'_>,
+    stop: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
+    grant: &std::sync::Arc<toolkits::Grant>,
+) -> Result<Ready, RunFailure> {
+    let pre = |e| fail(e, false);
+    if *stop.borrow() || *shutdown.borrow() {
+        return Err(pre(E::Cancelled));
+    }
+    if rec.key() != "mistral-vibe"
+        || rec.version != "3.2.1"
+        || !grant.is_codemode()
+        || !grant.allows_tool("sakti_codemode")
+    {
+        return Err(pre(E::PolicyUnsupported));
+    }
+    let cm_role = grant
+        .codemode_role()
+        .ok_or_else(|| pre(E::PolicyUnsupported))?;
+    let native_tools = providers::native_tools::NativeToolsConfig::bundled()
+        .map_err(|_| pre(E::PolicyUnsupported))?
+        .effective_for_role(cm_role);
+    super::super::roles::private_empty(cwd).map_err(pre)?;
+
+    let mut command = tokio::process::Command::new(path);
+    command.current_dir(cwd);
+    #[cfg(test)]
+    if providers::test_peer(path) {
+        command.env("SAKTI_TEST_PEER_VERSION", &rec.version);
+    }
+    if let Some(b) = rec.binary() {
+        command.args(&b.args);
+    }
+    let _ephemeral_home =
+        providers::vibe::prepare_codemode(&mut command, root, &native_tools).map_err(pre)?;
+    command
+        .env_remove("SAKTI_LIFECYCLE")
+        .env_remove("SAKTI_LIFECYCLE_SOCKET")
+        .env_remove("SAKTI_PI_LIFECYCLE_EXTENSION")
+        .env_remove("SAKTI_PI_REVIEW_SCHEMA")
+        .env_remove("SAKTI_PI_SUBMISSION_ONLY");
+    let bridge =
+        providers::vibe::codemode_bridge(&mut command, grant, &native_tools).map_err(pre)?;
+    let mut tree = Tree::managed(command, root, None).map_err(pre)?;
+    let mut rpc = Rpc::new(
+        tree.child.stdin.take().expect("piped stdin"),
+        tree.child.stdout.take().expect("piped stdout"),
+    );
+    bridge.bind(tree.child.id().ok_or_else(|| pre(E::Protocol))?);
+    let sent = AtomicBool::new(false);
+    let role = input.role;
+    let task = async {
+        let (session, d, initial_model) = timeout(Duration::from_secs(15), async {
+            tree.verify()?;
+            let init = rpc.initialize().await?;
+            let version = init["agentInfo"]["version"].as_str();
+            let name = init["agentInfo"]["name"].as_str();
+            if name != Some("@mistralai/mistral-vibe") || version != Some(rec.version.as_str()) {
+                return Err(E::PolicyUnsupported);
+            }
+            let auth = rpc.call("_auth/status", json!({})).await?;
+            if !auth["configError"].is_null() {
+                return Err(E::PolicyUnsupported);
+            }
+            match auth["authenticated"].as_bool() {
+                Some(true) => {}
+                Some(false) => return Err(E::AuthRequired),
+                None => return Err(E::Protocol),
+            }
+            let new = rpc
+                .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+                .await?;
+            let id = short(&new["sessionId"], 256).ok_or(E::Protocol)?.to_owned();
+            rpc.session_id = Some(id.clone());
+            rpc.options = new.get("configOptions").cloned();
+            let initial_model = short(&new["models"]["currentModelId"], 256).map(str::to_owned);
+            let d = descriptor(rec, &new, &new["configOptions"])?;
+            let custom = input.config.model.as_deref().is_some_and(|model| {
+                crate::agents::model_preferences::is_custom_at(root, rec.key(), model)
+            });
+            apply(&mut rpc, &new, &id, input.config, &d, custom).await?;
+            read_only_settings(&rpc, input.config)?;
+            Ok::<_, E>((id, d, initial_model))
+        })
+        .await
+        .map_err(|_| E::Timeout)??;
+
+        let params = json!({"sessionId":session,"prompt":input.prompt});
+        tree.verify()?;
+        if !bridge.ready() {
+            return Err(E::PolicyUnsupported);
+        }
+        if serde_json::to_vec(&params).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
+            return Err(E::ReplyTooLarge);
+        }
+        super::super::roles::private_empty(cwd)?;
+        let model = options(rpc.options.as_ref().unwrap_or(&Value::Null))
+            .unwrap_or_default()
+            .into_iter()
+            .find(|option| model_opt(option))
+            .and_then(|option| short(&option["currentValue"], 256))
+            .or(rpc.model.as_deref())
+            .or(initial_model.as_deref());
+        if !grant.private_instructions() {
+            input.record(root, &params["prompt"], model).await;
+        }
+        rpc.usage = None;
+        // Set BEFORE the first prompt byte can reach the process.
+        sent.store(true, Ordering::Release);
+        bridge.arm();
+        let id = rpc.start("session/prompt", params).await?;
+        // Receipt follows actual provider prompt acceptance, never preparation or inventory.
+        grant
+            .accepted_notifications()
+            .await
+            .map_err(|_| E::Protocol)?;
+        let stream_text = !matches!(role, Some(super::super::roles::Route::Verify));
+        let frame_timeout = Duration::from_secs(630);
+        let mut total = 0;
+        let mut nonblank = false;
+        loop {
+            match timeout(frame_timeout, rpc.next(id))
+                .await
+                .map_err(|_| E::Timeout)??
+            {
+                Frame::Text(t) => {
+                    total += t.len();
+                    if total > 32768 {
+                        return Err(E::ReplyTooLarge);
+                    }
+                    nonblank |= !t.trim().is_empty();
+                    if stream_text && !t.is_empty() {
+                        input
+                            .tx
+                            .send(RunEvent::TextDelta(t))
+                            .await
+                            .map_err(|_| E::Protocol)?;
+                    }
+                }
+                Frame::Result(v) => {
+                    if v["stopReason"] != "end_turn" {
+                        return Err(E::Protocol);
+                    }
+                    let tool_ran = bridge.called_codemode() || bridge.has_submission().await;
+                    if !nonblank && !tool_ran {
+                        return Err(E::Protocol);
+                    }
+                    bridge.finish().await;
+                    if grant.snapshot_rejected() {
+                        return Err(E::Protocol);
+                    }
+                    break;
+                }
+                Frame::Other => {
+                    if matches!(role, Some(super::super::roles::Route::Verify)) {
+                        read_only_settings(&rpc, input.config)?;
+                    }
+                }
+            }
+        }
+        Ok(Ready {
+            descriptor: d,
+            completion: Some(RunCompletion {
+                provider_session_id: Some(session),
+            }),
+        })
+    };
+    let result = tokio::select! {
+        biased;
+        _ = stopped(stop) => Err(E::Cancelled),
+        _ = stopped(shutdown) => Err(E::Cancelled),
+        r = timeout(Duration::from_secs(660), task) => r.unwrap_or(Err(E::Timeout)),
+    };
+    let was_sent = sent.load(Ordering::Acquire);
+    if was_sent {
+        grant.revoke();
+    }
+    drop(bridge);
+    if matches!(result, Err(E::Cancelled) | Err(E::Timeout)) {
+        rpc.cancel().await;
+    }
+    if was_sent && let (Some((operation, _)), Some(usage)) = (input.capture, rpc.usage.take()) {
+        crate::db::conversation_context::usage(root, operation, usage).await;
+    }
+    drop(rpc);
+    tree.reap().await.map_err(|e| fail(e, was_sent))?;
+    drop(_ephemeral_home);
+    result.map_err(|e| fail(e, was_sent))
+}
+
 #[allow(
     dead_code,
     reason = "Worker signals are consumed outside the read-only adapter"

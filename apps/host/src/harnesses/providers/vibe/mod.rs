@@ -18,10 +18,6 @@ use std::{
 };
 use tokio::process::Command;
 
-#[allow(
-    dead_code,
-    reason = "Explicit Code Mode profile; not a legacy role default"
-)]
 pub(crate) fn codemode_profile_toml(
     native_tools: &super::native_tools::EffectiveNativeTools,
 ) -> Result<String, Code> {
@@ -53,10 +49,6 @@ pub(crate) fn codemode_profile_toml(
 
 /// Call only after private profile preparation. Retain the returned process-bound
 /// bridge through the turn; arm it only after bind + successful ready handshake.
-#[allow(
-    dead_code,
-    reason = "Explicit Code Mode provider bridge for future role grants"
-)]
 pub(in super::super) fn codemode_bridge(
     command: &mut Command,
     grant: &std::sync::Arc<super::super::toolkits::Grant>,
@@ -115,9 +107,17 @@ pub(in super::super) fn codemode_bridge(
     Ok(bridge)
 }
 
-pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
-    static WRITE: Mutex<()> = Mutex::new(());
-    let _guard = WRITE.lock().map_err(|_| Code::PolicyUnsupported)?;
+pub(in super::super) struct CodemodeHome(Option<PathBuf>);
+
+impl Drop for CodemodeHome {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn check_cwd_clean(command: &Command, root: &Path) -> Result<(), Code> {
     let cwd = command
         .as_std()
         .get_current_dir()
@@ -138,6 +138,55 @@ pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
     {
         return Err(Code::PolicyUnsupported);
     }
+    Ok(())
+}
+
+pub(in super::super) fn prepare_codemode(
+    command: &mut Command,
+    root: &Path,
+    native: &super::native_tools::EffectiveNativeTools,
+) -> Result<CodemodeHome, Code> {
+    let profile_toml = codemode_profile_toml(native)?;
+    if native.vibe_additive_tools.is_empty() {
+        prepare(command, root)?;
+        return Ok(CodemodeHome(None));
+    }
+    check_cwd_clean(command, root)?;
+    // Direct child of `root` so Vibe's project-TOML parent stop matches `vibe-home`.
+    let home = root.join(format!("vibe-codemode-{}", uuid::Uuid::new_v4()));
+    disk::directory(&home).map_err(|_| Code::PolicyUnsupported)?;
+    let guard = CodemodeHome(Some(home.clone()));
+    disk::write(&home.join("config.toml"), profile_toml.as_bytes())
+        .map_err(|_| Code::PolicyUnsupported)?;
+    if let Some(source) = profile_source() {
+        seed_model_catalog(&source, &home);
+    }
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("VIBE_")
+        {
+            command.env_remove(k);
+        }
+    }
+    command
+        .env("VIBE_HOME", &home)
+        .env("VIBE_ENABLE_CONNECTORS", "false")
+        .env("VIBE_ENABLE_MCP", "false")
+        .env("VIBE_EXPERIMENTAL_ENABLE_REMOTE_PLUGINS", "false")
+        .env("VIBE_EXPERIMENTAL_ENABLE_REGISTRY_SKILLS", "false")
+        .env("VIBE_DISABLED_SKILLS", r#"["*"]"#)
+        .env("VIBE_DEFAULT_AGENT", "default")
+        .env("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "false")
+        .env_remove("SAKTI_VIBE_WORKFLOW_BRIDGE")
+        .env_remove("SAKTI_VIBE_CODEMODE_ONLY");
+    Ok(guard)
+}
+
+pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
+    static WRITE: Mutex<()> = Mutex::new(());
+    let _guard = WRITE.lock().map_err(|_| Code::PolicyUnsupported)?;
+    check_cwd_clean(command, root)?;
     let home = root.join("vibe-home");
     disk::directory(&home).map_err(|_| Code::PolicyUnsupported)?;
     let path = home.join("config.toml");
@@ -536,5 +585,56 @@ api_base = "https://example.test"
             Err(Code::UnsupportedConfiguration),
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepare_codemode_isolates_additive_profiles_and_cleans_up_on_drop() {
+        use super::super::native_tools::{CodexWebSearch, EffectiveNativeTools};
+        let scratch =
+            std::env::temp_dir().join(format!("sakti-vibe-codemode-{}", uuid::Uuid::new_v4()));
+        let root = scratch.join("host");
+        let cwd = root.join("plan-cwd");
+        disk::directory(&cwd).unwrap();
+
+        let empty = EffectiveNativeTools {
+            codex_web_search: CodexWebSearch::Disabled,
+            pi_additive_extensions: Vec::new(),
+            vibe_additive_tools: Vec::new(),
+        };
+        let mut cmd = Command::new("vibe-acp");
+        cmd.current_dir(&cwd);
+        let guard = prepare_codemode(&mut cmd, &root, &empty).unwrap();
+        assert!(guard.0.is_none());
+        let empty_home = cmd
+            .as_std()
+            .get_envs()
+            .find_map(|(k, v)| (k == "VIBE_HOME").then_some(v.map(PathBuf::from)))
+            .flatten()
+            .unwrap();
+        assert_eq!(empty_home, root.join("vibe-home"));
+        drop(guard);
+        assert!(empty_home.is_dir());
+
+        let additive = EffectiveNativeTools {
+            codex_web_search: CodexWebSearch::Live,
+            pi_additive_extensions: Vec::new(),
+            vibe_additive_tools: vec!["weather".into()],
+        };
+        let mut cmd2 = Command::new("vibe-acp");
+        cmd2.current_dir(&cwd);
+        let guard2 = prepare_codemode(&mut cmd2, &root, &additive).unwrap();
+        let ephemeral_home = guard2.0.clone().expect("ephemeral additive home");
+        assert_eq!(ephemeral_home.parent(), Some(root.as_path()));
+        assert_ne!(ephemeral_home, root.join("vibe-home"));
+        let toml = fs::read_to_string(ephemeral_home.join("config.toml")).unwrap();
+        assert!(toml.contains("weather"));
+        assert!(toml.contains("bash"));
+        assert!(!toml.contains("\"*\""));
+        drop(guard2);
+        assert!(!ephemeral_home.exists());
+        // Shared restrictive vibe-home stayed untouched.
+        let shared_toml = fs::read_to_string(root.join("vibe-home/config.toml")).unwrap();
+        assert!(shared_toml.contains("re:^$"));
+        fs::remove_dir_all(scratch).unwrap();
     }
 }

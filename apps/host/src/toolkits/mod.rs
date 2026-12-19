@@ -301,6 +301,16 @@ pub(crate) fn codemode(
     bind(host, operation, selection, Role::Codemode(Arc::new(config)))
 }
 
+#[cfg(test)]
+pub(super) fn test_codemode_grant(
+    host: &Harnesses,
+    operation: &str,
+    selection: AgentSelection,
+    config: codemode::port::CodemodePortConfig,
+) -> Arc<Grant> {
+    grant_for(host, operation, selection, Role::Codemode(Arc::new(config)))
+}
+
 enum Role {
     Codemode(Arc<codemode::port::CodemodePortConfig>),
     Plan {
@@ -427,6 +437,12 @@ impl Grant {
     }
     pub(super) fn is_codemode(&self) -> bool {
         matches!(self.role, Role::Codemode(_))
+    }
+    pub(super) fn codemode_role(&self) -> Option<codemode::roles::CodemodeRole> {
+        match &self.role {
+            Role::Codemode(c) => Some(c.policy.role),
+            _ => None,
+        }
     }
     pub(super) fn is_submission(&self) -> bool {
         matches!(self.role, Role::Submission { .. })

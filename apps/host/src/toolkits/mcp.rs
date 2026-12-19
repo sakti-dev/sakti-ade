@@ -40,9 +40,11 @@ impl Drop for Directory {
 struct Endpoint {
     group: AtomicI32,
     scoped: bool,
+    codemode: bool,
     cgroup: OnceLock<String>,
     armed: AtomicBool,
     ready: AtomicBool,
+    codemode_called: AtomicBool,
     access: Mutex<Option<Session>>,
 }
 
@@ -151,13 +153,14 @@ impl Bridge {
     async fn serve(listener: UnixListener, server: Arc<Endpoint>) {
         if server.scoped {
             let mut connections = JoinSet::new();
+            let limit = Duration::from_secs(if server.codemode { 660 } else { 360 });
             loop {
                 tokio::select! {
                     result = listener.accept(), if connections.len() < 4 => {
                         let Ok((stream, _)) = result else { break };
                         let server = server.clone();
                         connections.spawn(async move {
-                            let _ = timeout(Duration::from_secs(360), server.connection(stream)).await;
+                            let _ = timeout(limit, server.connection(stream)).await;
                         });
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}
@@ -165,8 +168,9 @@ impl Bridge {
             }
             return;
         }
+        let limit = Duration::from_secs(if server.codemode { 660 } else { 30 });
         while let Ok((stream, _)) = listener.accept().await {
-            let _ = timeout(Duration::from_secs(30), server.connection(stream)).await;
+            let _ = timeout(limit, server.connection(stream)).await;
         }
     }
 
@@ -178,9 +182,11 @@ impl Bridge {
         let endpoint = Arc::new(Endpoint {
             group: AtomicI32::new(-1),
             scoped,
+            codemode: grant.is_codemode(),
             cgroup: OnceLock::new(),
             armed: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            codemode_called: AtomicBool::new(false),
             access: Mutex::new(Some(Session::new(grant, "mcp"))),
         });
         let serving = tokio::spawn(Self::serve(listener, endpoint.clone()));
@@ -201,6 +207,10 @@ impl Bridge {
 
     pub(crate) fn ready(&self) -> bool {
         self.endpoint.ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn called_codemode(&self) -> bool {
+        self.endpoint.codemode_called.load(Ordering::Acquire)
     }
 
     pub(crate) fn arm(&self) {
@@ -441,6 +451,7 @@ impl Endpoint {
                         .await
                         .map(|body| {
                             if codemode {
+                                self.codemode_called.store(true, Ordering::Release);
                                 return body;
                             }
                             json!({"content":[{"type":"text","text":body.to_string()}],
