@@ -167,7 +167,7 @@ def coordinate(p):
 
 def propose(p, context, candidate):
     names, call = lifecycle(p)
-    assert names == {"tool_search","tool_call","get_verify_findings","propose_repair_slices"}
+    assert names == {"tool_search","tool_call","get_verify_findings","propose_repair_slices","report_scope_hold"}
     call("get_verify_findings", {"review_id":"other"}, True)
     findings = call("get_verify_findings", {})
     assert findings == {
@@ -217,21 +217,25 @@ def readonly(text, p):
         return "This conversation has no adjustment authority."
     if "You are the Build Leader coordinating an approved Build." in text:
         return coordinate(p)
-    if "You are the Leader planning corrective Work Slices" not in text:
-        assert "saktiTools" not in p.get("_meta", {})
     if "You are Captain, the global planning" in text:
-        record("plan")
-        return "Update the empty search response."
-    if "Classify the completed Captain exchange" in text:
-        project, = json.JSONDecoder().raw_decode(text.split("\nProjects: ", 1)[1])[0]
-        record("proposal")
-        return json.dumps({
+        access = p["_meta"]["saktiTools"]
+        scope = {"sessionId": SESSION, "binding": access["binding"]}
+        send(id=901, method=access["list"], params=scope)
+        projects = json.loads(sys.stdin.readline())["result"]["projects"]
+        projects.sort(key=lambda project: project["project_id"], reverse=True)
+        args = {
             "brief": {"title": "Search", "objective": "Change the empty response.",
                       "constraints": [], "acceptance_criteria": ["Return items and total."],
                       "exploration_ids": []},
-            "projects": [{"project_id": project["project_id"], "base_branch": project["base_branch"]}],
+            "projects": [{"project_id": project["project_id"], "base_branch": "refs/heads/main"}
+                         for project in projects],
             "leader_selection": None,
-        })
+        }
+        send(id=902, method=access["call"], params=dict(scope, name="create_mission", arguments=args))
+        assert json.loads(sys.stdin.readline())["result"]["requiresHumanApproval"]
+        record("plan")
+        record("proposal")
+        return "Update the empty search response."
     independent = "You are the independent Verify reviewer" in text
     assert STATE["model"] == ("small" if MODE == "independent" and independent else "large")
     if "You are the Mission Leader in Specify." in text:
@@ -269,7 +273,6 @@ def readonly(text, p):
     review = context["input"]
     project, = review["projects"]
     if independent:
-        assert "saktiTools" not in p.get("_meta", {})
         assert not list(CWD.iterdir())
         if MODE == "shared":
             second = context["specification"]["content"]["markdown"] == "second"
@@ -373,9 +376,8 @@ def run():
             assert p["clientCapabilities"] == {}
             result = dict(protocolVersion=1,
                           agentInfo=dict(name="@mistralai/mistral-vibe", version="3.2.1"))
-            if ((MODE and CWD.name.startswith(("verify-","build-leader-"))) or
-                    (MODE.startswith("adjust-") and CWD.name == "specify-runtime")):
-                result["agentCapabilities"] = {"_meta":{"saktiTools":1}}
+            if not WORKER:
+                result["agentCapabilities"] = {"_meta":{"saktiTools":1,"saktiVerifySnapshot":1}}
         elif method == "_auth/status":
             result = dict(authenticated=True, configError=None)
         elif method == "session/new":
@@ -393,9 +395,37 @@ def run():
             if WORKER and MODE == "build":
                 worker_message()
             answer = implement(text) if WORKER else readonly(text,p)
+            if not WORKER:
+                if "You are the Build Leader planning the Work Slice graph." in text:
+                    _, call = lifecycle(p)
+                    assert call("submit_work_slice_graph", json.loads(answer))["pendingTurnCompletion"]
+                    answer = "I submitted the Build graph."
+                elif "You are the independent Verify reviewer" in text:
+                    verdict = json.loads(answer)
+                    if MODE == "adjust-verify" and verdict.get("summary", "").startswith("This old review"):
+                        access = p["_meta"]["saktiTools"]
+                        send(id=903, method=access["call"], params={
+                            "sessionId": SESSION, "binding": access["binding"],
+                            "name": "submit_review_verdict", "arguments": verdict,
+                        })
+                        assert json.loads(sys.stdin.readline())["error"]["code"] == -32602
+                        answer = "The reviewed candidate is stale."
+                    else:
+                        _, call = lifecycle(p)
+                        assert call("submit_review_verdict", verdict)["pendingTurnCompletion"]
+                        answer = "I submitted the result for the pinned candidate."
+                elif ("You are the Leader planning corrective Work Slices" in text
+                      and answer.startswith("[") and MODE not in ("cancel", "conflict", "missing")):
+                    _, call = lifecycle(p)
+                    assert call("propose_repair_slices", {"slices": json.loads(answer)})["pendingTurnCompletion"]
+                    answer = "I proposed the repairs."
+                elif "Assess the recorded merge conflict" in text:
+                    _, call = lifecycle(p)
+                    assert call("submit_merge_candidate", json.loads(answer))["pendingTurnCompletion"]
+                    answer = "I submitted the evidence-backed candidate."
             send(method="session/update", params=dict(sessionId=SESSION, update=dict(
                 sessionUpdate="agent_message_chunk", content=dict(type="text", text=answer))))
-            cancelled = MODE=="cancel" and "saktiTools" in p.get("_meta",{})
+            cancelled = MODE=="cancel" and "You are the Leader planning corrective Work Slices" in text
             result = dict(stopReason="cancelled" if cancelled else "end_turn")
         elif method == "session/cancel":
             break

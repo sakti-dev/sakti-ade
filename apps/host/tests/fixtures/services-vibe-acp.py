@@ -36,7 +36,8 @@ for line in sys.stdin:
     if method == 'initialize':
         assert request["params"]["clientCapabilities"] == {}
         version = "0.0.0" if (root / "incompatible").exists() else "3.2.1"
-        result = {"protocolVersion": 1, "agentInfo": {"name": "@mistralai/mistral-vibe", "version": version}}
+        result = {"protocolVersion": 1, "agentInfo": {"name": "@mistralai/mistral-vibe", "version": version},
+                  "agentCapabilities": {"_meta": {"saktiTools": 1}}}
     elif method == "_auth/status":
         result = {"authenticated": not (root / "require-auth").exists(), "configError": None}
     elif method == 'session/new':
@@ -68,10 +69,20 @@ for line in sys.stdin:
                 answer = json.dumps({"markdown": "Superseded Leader draft.", "projects": []})
         elif current.startswith("follow:"):
             answer = "Complete " + current
-        elif 'Classify the completed Captain exchange' in text:
-            projects = json.JSONDecoder().raw_decode(text.split('\nProjects: ', 1)[1])[0]
-            selected = [{'project_id': p['project_id'], 'base_branch': p['base_branch']} for p in projects if p['base_branch']]
-            answer = json.dumps({'brief': {'title': 'Service smoke Mission', 'objective': 'Implement a shared API and Client change.', 'constraints': [], 'acceptance_criteria': ['Both Projects pass the shared check.'], 'exploration_ids': []}, 'projects': selected, 'leader_selection': None}) if selected else 'null'
+        elif current == "Implement the shared API and desktop feature with a shared acceptance check.":
+            access = request["params"]["_meta"]["saktiTools"]
+            scope = {"sessionId": "services-test", "binding": access["binding"]}
+            send({"jsonrpc":"2.0","id":"projects","method":access["list"],"params":scope})
+            projects = json.loads(sys.stdin.readline())["result"]["projects"]
+            selected = [{"project_id": project["project_id"], "base_branch": "refs/heads/main"}
+                        for project in projects]
+            draft = {"brief": {"title": "Service smoke Mission", "objective": "Implement a shared API and Client change.",
+                               "constraints": [], "acceptance_criteria": ["Both Projects pass the shared check."],
+                               "exploration_ids": []}, "projects": selected, "leader_selection": None}
+            send({"jsonrpc":"2.0","id":"proposal","method":access["call"],
+                  "params":dict(scope, name="create_mission", arguments=draft)})
+            assert json.loads(sys.stdin.readline())["result"]["requiresHumanApproval"]
+            answer = "The Mission is ready for human review."
         elif "You are the Mission Leader in Specify." in text:
             answer = 'Specify started with the approved brief. Which API response should the Client display?'
         else:

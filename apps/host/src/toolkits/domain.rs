@@ -119,6 +119,7 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
         Role::Adjustment(_)
         | Role::BuildRecovery { .. }
         | Role::Verify(_)
+        | Role::Submission { .. }
         | Role::Subagent(_)
         | Role::Rework { .. } => {
             return Err(Error::InvalidQuery);

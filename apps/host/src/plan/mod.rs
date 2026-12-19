@@ -4,7 +4,6 @@ mod store;
 mod vibe;
 
 pub(crate) use explore::toolkit_explore;
-pub(crate) use vibe::default_vibe;
 
 use std::{
     fs::{self, File, OpenOptions},

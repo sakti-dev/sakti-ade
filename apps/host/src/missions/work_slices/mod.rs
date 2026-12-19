@@ -35,6 +35,7 @@ pub(crate) struct WorkSlices {
     ports: builds::Ports,
     agents: Agents,
     plan: Plan,
+    runtime: crate::harnesses::Harnesses,
 }
 
 pub(crate) struct Scheduler {
@@ -98,12 +99,18 @@ async fn idle(stop: &git::Stop) {
 }
 
 impl WorkSlices {
-    pub(crate) fn new(builds: &builds::Builds, plan: Plan, agents: Agents) -> Self {
+    pub(crate) fn new(
+        builds: &builds::Builds,
+        plan: Plan,
+        agents: Agents,
+        runtime: crate::harnesses::Harnesses,
+    ) -> Self {
         Self {
             store: Store(builds.data.clone()),
             ports: builds.ports.clone(),
             agents,
             plan,
+            runtime,
         }
     }
 
@@ -204,30 +211,51 @@ impl WorkSlices {
         if stopping(stop) {
             return Err("host_interrupted");
         }
-        // The existing Proposal adapter owns the isolated cwd, RunPort, no-tools policy,
-        // 32 KiB stream ceiling, deadline, cancellation and peer reaping.
-        let (text, result) = self
+        let projects: Vec<_> = ledger
+            .members
+            .iter()
+            .map(|member| member.id.clone())
+            .collect();
+        let result = crate::harnesses::toolkits::Submitted::default();
+        let submission = crate::harnesses::toolkits::Submission {
+            name: "submit_work_slice_graph",
+            description: "Submit the complete Work Slice graph for this approved Build.",
+            schema: crate::harnesses::toolkits::work_slice_schema(),
+            validate: Arc::new(move |value| {
+                graph::parse(&value.to_string(), |id| {
+                    projects.iter().any(|project| project == id)
+                })
+                .is_some()
+            }),
+            result: result.clone(),
+            human_approval: false,
+        };
+        let (_, outcome) = self
             .plan
             .harness
-            .isolated_turn(
+            .isolated_with(
                 mission.leader_selection,
                 RunPurpose::Proposal,
                 intent.operation.clone(),
                 prompt,
                 prompts::BUILD_GRAPH_REQUEST,
                 stop.clone(),
+                |req, _| crate::harnesses::toolkits::submission(&self.runtime, req, submission),
             )
             .await;
         if stopping(stop) {
             return Err("host_interrupted");
         }
-        result.map_err(|code| match code {
+        outcome.map_err(|code| match code {
             PlanTurnErrorCode::HostInterrupted => "host_interrupted",
             PlanTurnErrorCode::ReplyTooLarge => "graph_invalid",
             _ => "planning_failed",
         })?;
-        let graph = graph::parse(&text, |id| ledger.members.iter().any(|m| m.id == id))
-            .ok_or("graph_invalid")?;
+        let draft = result.get().ok_or("graph_invalid")?;
+        let graph = graph::parse(&draft.to_string(), |id| {
+            ledger.members.iter().any(|m| m.id == id)
+        })
+        .ok_or("graph_invalid")?;
         serde_json::to_string(&graph).map_err(|_| "graph_invalid")
     }
 }

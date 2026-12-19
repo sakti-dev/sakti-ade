@@ -64,6 +64,7 @@ impl Rpc {
         let mut streamed = String::new();
         let stream_text = !matches!(input.role, Some(roles::Route::Verify));
         let mut output_bytes = 0;
+        let mut tool_executed = false;
         loop {
             let event = self.read().await?;
             match event["type"].as_str() {
@@ -124,6 +125,7 @@ impl Rpc {
                     if !tools.is_some_and(|grant| grant.allows_tool(name)) {
                         return Err(E::PolicyUnsupported);
                     }
+                    tool_executed = true;
                 }
                 Some("agent_end") if !explicit_settle => break,
                 Some("agent_settled") => break,
@@ -131,7 +133,7 @@ impl Rpc {
                 _ => {}
             }
         }
-        if answer.trim().is_empty() {
+        if answer.trim().is_empty() && !tool_executed {
             return Err(E::Protocol);
         }
         let remaining = answer.strip_prefix(&streamed).ok_or(E::Protocol)?;
@@ -352,6 +354,11 @@ pub(in super::super::super) async fn exchange(
                 .map(|block| block["text"].as_str().ok_or(E::Protocol))
                 .collect::<Result<Vec<_>, _>>()?.join("\n\n");
             let active_grant = grant.filter(|_| bridge.as_ref().is_some_and(|bridge| bridge.ready()));
+            tracing::debug!(
+                event = "pi_role_tool_transport",
+                offered = grant.is_some(),
+                ready = active_grant.is_some(),
+            );
             if let (Some(bridge), Some(grant)) = (&bridge, active_grant) {
                 prompt.push_str("\n\n");
                 prompt.push_str(&grant.guidance());

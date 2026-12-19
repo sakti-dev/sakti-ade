@@ -195,45 +195,9 @@ async fn execute(
         }
     };
     if let Some(end) = deadline {
-        let mut repos = explore::inventory(store, turn, stop, end).await?;
-        let inventory = explore::listing(&mut repos);
-        let evidence = if explore::has_candidates(&repos) {
-            let mut selection = request.clone();
-            if !store
-                .inventory_uses_vibe()
-                .await
-                .map_err(|_| Code::HarnessFailed)?
-            {
-                selection.selection = answer.clone();
-            }
-            selection.instructions = format!(
-                "{}\n\nProject inventory (JSON): {inventory}",
-                prompts::with_common(prompts::EXPLORE_SELECT)
-            );
-            let mut private = String::new();
-            session(
-                &harness.run,
-                selection,
-                Output::Selection(&mut private),
-                stop,
-                deadline,
-            )
-            .await?;
-            explore::evidence(&repos, &private, stop, end).await?
-        } else {
-            Vec::new()
-        };
+        let repos = explore::inventory(store, turn, stop, end).await?;
+        let evidence = explore::evidence(&repos, stop, end).await?;
         explore::guard(stop, end)?;
-        if evidence.is_empty() {
-            store
-                .append(
-                    &turn.request_id,
-                    "No usable repository evidence was selected for this turn.",
-                )
-                .await
-                .map_err(|_| Code::HarnessFailed)?;
-            return Ok(Decision::Automatic);
-        }
         request.instructions = format!(
             "{}\n\n{}\nSelected Projects (JSON): {}\nRepository evidence (JSON): {}",
             prompts::with_common(prompts::CAPTAIN),
@@ -242,8 +206,6 @@ async fn execute(
             Value::Array(evidence)
         );
     }
-    // Only the final, visible answer gets a one-turn grant. The inventory
-    // selector uses the same RunPurpose, but never this port.
     request.instructions.push_str(&skills);
     request.selection = answer;
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
@@ -375,7 +337,30 @@ impl Harness {
         attempt_id: String,
         instructions: String,
         prompt: &str,
+        stop: watch::Receiver<bool>,
+    ) -> (String, Result<(), Code>) {
+        self.isolated_with(
+            selection,
+            purpose,
+            attempt_id,
+            instructions,
+            prompt,
+            stop,
+            |_, run| run.clone(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn isolated_with(
+        &self,
+        selection: AgentSelection,
+        purpose: RunPurpose,
+        attempt_id: String,
+        instructions: String,
+        prompt: &str,
         mut stop: watch::Receiver<bool>,
+        bind: impl FnOnce(&RunRequest, &RunPort) -> RunPort,
     ) -> (String, Result<(), Code>) {
         let mut text = String::new();
         let scope = match purpose {
@@ -398,14 +383,8 @@ impl Harness {
             history: Vec::new(),
             prompt: prompt.into(),
         };
-        let result = session(
-            &self.run,
-            request,
-            Output::Selection(&mut text),
-            &mut stop,
-            None,
-        )
-        .await;
+        let run = bind(&request, &self.run);
+        let result = session(&run, request, Output::Selection(&mut text), &mut stop, None).await;
         (text, result)
     }
 }

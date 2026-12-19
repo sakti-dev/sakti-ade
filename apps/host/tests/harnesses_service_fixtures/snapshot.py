@@ -83,7 +83,7 @@ def mcp(method, params):
 
 def activate(mode, base):
     assert not any(key in os.environ for key in ("SAKTI_PI_PLAN_SESSION", "SAKTI_LIFECYCLE"))
-    assert json.loads(os.environ["SAKTI_PI_REVIEW_SCHEMA"])["name"] == READ
+    assert json.loads(os.environ["SAKTI_PI_REVIEW_SCHEMA"])[0]["name"] == READ
     assert not mcp("tools/list", {})
     assert not mcp("_sakti/ready", {"names": [READ, "bash"]})
     if mode == "scoped":

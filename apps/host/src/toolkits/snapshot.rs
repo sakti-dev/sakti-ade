@@ -1,6 +1,6 @@
 //! One direct, attempt-bound identity. No discovery or proxy on the MCP side;
 //! no dependencies on the Verify service in standalone harness mounts.
-use super::{Grant, Harnesses, Role, bind, bounded, exact};
+use super::{Grant, Harnesses, Role, Submission, Submitted, bind, bounded, exact};
 use rusqlite::{Connection, params};
 use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::RunPort;
@@ -22,11 +22,45 @@ pub(crate) type SnapshotRead = Arc<
         + Sync,
 >;
 
+#[allow(
+    dead_code,
+    reason = "Standalone snapshot tests exercise a read-only grant"
+)]
 pub(crate) fn verify_snapshot(
     host: &Harnesses,
     attempt_id: &str,
     selection: &AgentSelection,
     read: SnapshotRead,
+) -> RunPort {
+    bind_snapshot(host, attempt_id, selection, read, None)
+}
+
+pub(crate) fn verify_submission(
+    host: &Harnesses,
+    attempt_id: &str,
+    selection: &AgentSelection,
+    read: SnapshotRead,
+    receipt: Submitted,
+) -> RunPort {
+    let submission = Submission {
+        name: super::VERDICT,
+        description: "Submit the verdict on the exact pinned review candidate. Use findings when acceptance evidence is missing.",
+        schema: super::schema::review_verdict(),
+        validate: Arc::new(|args| {
+            super::typed::<crate::lifecycle_contract::ReviewVerdict>(args).is_some()
+        }),
+        result: receipt,
+        human_approval: false,
+    };
+    bind_snapshot(host, attempt_id, selection, read, Some(submission))
+}
+
+fn bind_snapshot(
+    host: &Harnesses,
+    attempt_id: &str,
+    selection: &AgentSelection,
+    read: SnapshotRead,
+    verdict: Option<Submission>,
 ) -> RunPort {
     bind(
         host,
@@ -34,6 +68,7 @@ pub(crate) fn verify_snapshot(
         selection.clone(),
         Role::Verify(Access {
             read,
+            verdict,
             rejected: AtomicBool::new(false),
         }),
     )
@@ -41,6 +76,7 @@ pub(crate) fn verify_snapshot(
 
 pub(super) struct Access {
     read: SnapshotRead,
+    pub(super) verdict: Option<Submission>,
     rejected: AtomicBool,
 }
 

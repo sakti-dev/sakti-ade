@@ -66,9 +66,9 @@ impl Drop for PrivateDir {
 
 pub(super) async fn request(
     db: &Store,
-    run: &RunPort,
     job: &Job,
     stop: Stop,
+    bind: impl FnOnce(&RunRequest, crate::harnesses::toolkits::Submitted) -> RunPort,
 ) -> Option<wire::Advice> {
     let root = db.0.as_path();
     let cwd = PrivateDir::new(root)?;
@@ -108,9 +108,11 @@ pub(super) async fn request(
         }
         (text, rejected)
     };
+    let result = crate::harnesses::toolkits::Submitted::default();
+    let run = bind(&req, result.clone());
     let exchange = async { tokio::join!(run(req, tx, cancelled), drain) };
     tokio::pin!(exchange);
-    let (outcome, (text, rejected)) = tokio::select! {
+    let (outcome, (_, rejected)) = tokio::select! {
         result = &mut exchange => result,
         _ = git::stopped(stop.clone()) => {
             cancel.send_replace(true);
@@ -121,10 +123,35 @@ pub(super) async fn request(
         return None;
     }
     match outcome {
-        Ok(_) => wire::parse(&text),
+        Ok(_) => result.get().and_then(wire::validate),
         // No replay even if this particular provider can prove non-dispatch.
         Err(failure) => match failure.dispatch {
             DispatchState::NotDispatched | DispatchState::Dispatched => None,
         },
     }
+}
+
+pub(crate) fn tools(
+    runtime: &crate::harnesses::Harnesses,
+    request: &RunRequest,
+    result: crate::harnesses::toolkits::Submitted,
+) -> RunPort {
+    use crate::harnesses::toolkits::{Submission, submission};
+    use serde_json::json;
+    submission(
+        runtime,
+        request,
+        Submission {
+            name: "submit_worker_recovery_advice",
+            description: "Record non-binding recovery advice. This does not retry or change any Worker.",
+            schema: json!({"type":"object","additionalProperties":false,
+            "required":["action","reason","suggested_direction"],
+            "properties":{"action":{"enum":["retry","ask_user"]},
+                "reason":{"type":"string","maxLength":1024},
+                "suggested_direction":{"type":["string","null"],"maxLength":4096}}}),
+            validate: std::sync::Arc::new(|args| wire::validate(args).is_some()),
+            result,
+            human_approval: false,
+        },
+    )
 }

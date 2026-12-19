@@ -87,13 +87,7 @@ impl Services {
                 )
             }))
             .map_err(|_| "Plan tools already set")?;
-        let ports = ports(
-            root.clone(),
-            plan.clone(),
-            agents.clone(),
-            runtime.clone(),
-            stop.clone(),
-        );
+        let ports = ports(root.clone(), plan.clone(), agents.clone(), runtime.clone());
         let data = root.clone();
         let missions = tokio::task::spawn_blocking(move || approval::open(&data, ports))
             .await
@@ -123,6 +117,7 @@ impl Services {
                         crate::plan::toolkit_explore,
                         pending,
                         validate,
+                        specify::valid_tool_draft,
                     )
                 },
             ))?;
@@ -152,9 +147,9 @@ impl Services {
         .map_err(|_| "Delivery startup failed")??;
         let data = root.clone();
         let run = plan.harness.run.clone();
-        let recovery_run = run.clone();
+        let recovery_runtime = runtime.clone();
         let recovery_root = root.clone();
-        let repair = merge_repair(plan.clone());
+        let repair = merge_repair(plan.clone(), runtime.clone());
         let backends = worker_production::backends(&runtime);
         let worker_capabilities = worker_production::dispatch::router(
             runtime.clone(),
@@ -168,10 +163,11 @@ impl Services {
         let verify_runtime = runtime.clone();
         // Retain the unscoped fallback. Never share a rework grant or session.
         let independent_review = runtime.run_port();
+        let slice_runtime = runtime.clone();
         let snapshot_runtime = runtime.clone();
-        let snapshot: mission_verify::SnapshotGrant = Arc::new(
-            move |attempt, selection, read: mission_verify::SnapshotRead| {
-                toolkits::verify_snapshot(&snapshot_runtime, attempt, selection, read)
+        let snapshot: mission_verify::VerdictGrant = Arc::new(
+            move |attempt, selection, read: mission_verify::SnapshotRead, receipt| {
+                toolkits::verify_submission(&snapshot_runtime, attempt, selection, read, receipt)
             },
         );
         let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
@@ -202,7 +198,7 @@ impl Services {
                         )
                     })),
                 )
-                .with_snapshot_read(snapshot),
+                .with_verdict_tools(snapshot),
             )?;
             let merge = mission_merge::open(data, repair)?;
             Ok::<_, String>((workers, integration, verify, merge))
@@ -221,7 +217,8 @@ impl Services {
         let followup = specify.clone();
         let worktrees = builds.clone();
         let (s1, s2, s3) = (stop.clone(), stop.clone(), stop.clone());
-        let slices = work_slices::WorkSlices::new(&builds, plan.clone(), agents.clone());
+        let slices =
+            work_slices::WorkSlices::new(&builds, plan.clone(), agents.clone(), slice_runtime);
         let pump = slices.clone();
         let dispatchers = [
             tokio::spawn(async move { leader.run_pending(s1).await }),
@@ -255,7 +252,12 @@ impl Services {
                 })
             },
             after_audit(&builds, &stop, move |stop| async move {
-                worker_recovery::run_pending(recovery_root, recovery_run, stop).await
+                worker_recovery::run_pending(
+                    recovery_root,
+                    move |req, result| worker_recovery::tools(&recovery_runtime, req, result),
+                    stop,
+                )
+                .await
             }),
             after_audit(&builds, &stop, move |stop| async move {
                 toolkit_leader::run_pending(leader_root, leader_runtime, stop).await
@@ -314,9 +316,10 @@ where
     })
 }
 
-fn merge_repair(plan: Plan) -> mission_merge::RepairPort {
+fn merge_repair(plan: Plan, runtime: Harnesses) -> mission_merge::RepairPort {
     Arc::new(move |request, stop| {
         let plan = plan.clone();
+        let runtime = runtime.clone();
         Box::pin(async move {
             let instructions = format!(
                 "{}\n\nEvidence: {}",
@@ -327,15 +330,31 @@ fn merge_repair(plan: Plan) -> mission_merge::RepairPort {
                     "conflict": request.evidence,
                 }),
             );
-            let (reply, outcome) = plan
+            let candidate = toolkits::Submitted::default();
+            let submission = toolkits::Submission {
+                name: "submit_merge_candidate",
+                description: "Submit an existing equivalent commit identified in the conflict evidence.",
+                schema: serde_json::json!({"type":"object", "additionalProperties":false,
+                    "required":["candidate_commit"],"properties":{"candidate_commit":{"type":"string"}}}),
+                validate: Arc::new(|args| {
+                    args.as_object().is_some_and(|value| value.len() == 1)
+                        && args["candidate_commit"]
+                            .as_str()
+                            .is_some_and(builds::git::oid)
+                }),
+                result: candidate.clone(),
+                human_approval: false,
+            };
+            let (_, outcome) = plan
                 .harness
-                .isolated_turn(
+                .isolated_with(
                     request.leader.clone(),
                     RunPurpose::Proposal,
                     request.operation_id.clone(),
                     instructions,
-                    "Assess the recorded merge conflict and return the candidate object or null.",
+                    "Assess the recorded merge conflict.",
                     stop,
+                    |req, _| toolkits::submission(&runtime, req, submission),
                 )
                 .await;
             outcome.map_err(|error| RunFailure {
@@ -346,17 +365,13 @@ fn merge_repair(plan: Plan) -> mission_merge::RepairPort {
                 },
                 dispatch: DispatchState::Dispatched,
             })?;
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Candidate {
-                candidate_commit: String,
-            }
-            if let Ok(Candidate { candidate_commit }) = serde_json::from_str::<Candidate>(&reply)
-                && builds::git::oid(&candidate_commit)
-                && let Ok(evidence_id) = request.evidence_id(&candidate_commit)
+            if let Some(candidate_commit) = candidate
+                .get()
+                .and_then(|args| args["candidate_commit"].as_str())
+                && let Ok(evidence_id) = request.evidence_id(candidate_commit)
             {
                 return Ok(mission_merge::RepairOutcome::Equivalent {
-                    candidate_commit,
+                    candidate_commit: candidate_commit.to_owned(),
                     evidence_id,
                 });
             }
@@ -430,13 +445,7 @@ fn build_ports(root: PathBuf, specify: specify::Specify, missions: Missions) -> 
     }
 }
 
-fn ports(
-    root: PathBuf,
-    plan: Plan,
-    agents: agents::Agents,
-    runtime: Harnesses,
-    stop: watch::Receiver<bool>,
-) -> Ports {
+fn ports(root: PathBuf, plan: Plan, agents: agents::Agents, runtime: Harnesses) -> Ports {
     let snapshot = plan.clone();
     let evidence = plan.clone();
     let validate = agents.clone();
@@ -444,7 +453,6 @@ fn ports(
     let location = root.clone();
     let leader_agents = agents.clone();
     let leader_plan = plan.clone();
-    let prepare_plan = plan;
     Ports {
         plan_snapshot: Arc::new(move || {
             let p = snapshot.clone();
@@ -478,9 +486,7 @@ fn ports(
         }),
         prepare_proposal: Arc::new(move |turn| {
             let r = root.clone();
-            let p = prepare_plan.clone();
-            let stop = stop.clone();
-            Box::pin(prepare_proposal(r, p, turn, stop))
+            Box::pin(prepare_proposal(r, turn))
         }),
     }
 }
@@ -610,91 +616,8 @@ async fn run_leader(
     })
 }
 
-async fn prepare_proposal(
-    root: PathBuf,
-    plan: Plan,
-    turn: PlanTurn,
-    stop: watch::Receiver<bool>,
-) -> Result<Option<ProposalInput>, String> {
-    // This runs behind the existing unique preparation claim and completed
-    // origin check. Reuse Missions::draft for Git, evidence and agent validation.
-    if let Some(input) = toolkits::proposal(&root, &turn.request_id).await? {
-        return Ok(Some(input));
-    }
-    let registry = plan.projects().await.map_err(|_| "store_unavailable")?;
-    let mut candidates = Vec::new();
-    for project in registry.projects.into_iter().take(128) {
-        if !turn.project_scope.is_empty()
-            && !turn
-                .project_scope
-                .iter()
-                .any(|p| p.project_id == project.project_id)
-        {
-            continue;
-        }
-        let location = project_location(root.clone(), project.project_id.clone()).await?;
-        let branch = suggested_branch(location).await?;
-        candidates.push(serde_json::json!({"project_id":project.project_id,"name":project.name,"base_branch":branch}));
-    }
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let evidence = match &turn.exploration_id {
-        Some(id) => plan
-            .exploration(id.clone())
-            .await
-            .map_err(|_| "store_unavailable")?,
-        None => None,
-    };
-    let prompt = format!(
-        "{}\n\nExchange: {}\nProjects: {}\nExploration: {}",
-        prompts::with_common(prompts::PROPOSAL),
-        serde_json::to_string(&turn).map_err(|_| "harness_failed")?,
-        serde_json::to_string(&candidates).map_err(|_| "harness_failed")?,
-        serde_json::to_string(&evidence).map_err(|_| "harness_failed")?
-    );
-    if prompt.len() > 128 * 1024 {
-        return Err("request_too_large".into());
-    }
-    let (text, result) = plan
-        .harness
-        .isolated_turn(
-            crate::plan::default_vibe(),
-            RunPurpose::Proposal,
-            turn.request_id.clone(),
-            prompt,
-            "Return only the requested proposal or null.",
-            stop,
-        )
-        .await;
-    result.map_err(|_| "harness_failed")?;
-    let input: Option<ProposalInput> =
-        serde_json::from_str(text.trim()).map_err(|_| "invalid_request")?;
-    if let Some(input) = &input
-        && (input.leader_selection.is_some()
-            || input.projects.iter().any(|p| {
-                !candidates.iter().any(|c| {
-                    c["project_id"].as_str() == Some(p.project_id.as_str())
-                        && c["base_branch"].as_str() == Some(p.base_branch.as_str())
-                })
-            })
-            || input
-                .brief
-                .exploration_ids
-                .iter()
-                .any(|id| evidence.as_ref().is_none_or(|e| e.exploration_id != *id)))
-    {
-        return Err("invalid_request".into());
-    }
-    Ok(input)
-}
-
-async fn suggested_branch(root: PathBuf) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        projects::git::default_branch(&root).map_err(|_| "project_unavailable".to_owned())
-    })
-    .await
-    .map_err(|_| "project_unavailable".to_owned())?
+async fn prepare_proposal(root: PathBuf, turn: PlanTurn) -> Result<Option<ProposalInput>, String> {
+    toolkits::proposal(&root, &turn.request_id).await
 }
 
 async fn prepare_completed(

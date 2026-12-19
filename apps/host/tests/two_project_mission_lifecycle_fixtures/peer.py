@@ -38,6 +38,31 @@ def record(label, **fields):
             time.sleep(0.02)
 
 
+def lifecycle(p):
+    access = p["_meta"]["saktiTools"]
+    binding = {"sessionId": SESSION, "binding": access["binding"]}
+    n = 900
+    def request(method, params, denied=False):
+        nonlocal n
+        n += 1
+        send(id=n, method=method, params=params)
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == n
+        if denied:
+            assert reply["error"]["code"] == -32602
+        else:
+            return reply["result"]
+    def call(name, args, denied=False):
+        return request(access["call"], dict(binding, name=name, arguments=args), denied)
+    request(access["list"], dict(binding, sessionId="other"), True)
+    request(access["list"], dict(binding, binding="other"), True)
+    listed = request(access["list"], binding)
+    names = {t["name"] for t in listed["tools"]}
+    call("complete_task", {"report":"should not run"}, True)
+    call("tool_call", {"name":"request_build_approval","arguments":{"revision":1}}, True)
+    return names, call
+
+
 def git(*args):
     assert WORKER
     return subprocess.check_output(
@@ -90,26 +115,28 @@ def assert_references(context):
         assert ref["text"] == "The empty search response has items [] and total 0.\n"
 
 
-def readonly(text):
+def readonly(text, p):
     assert "worktrees" not in CWD.parts and "workers" not in CWD.parts
     assert CWD.is_relative_to(ROOT / "data")
     if "You are Captain, the global planning" in text:
-        record("plan")
-        return "Change both sides of the empty search response."
-    if "Classify the completed Captain exchange" in text:
-        projects = json.JSONDecoder().raw_decode(text.split("\nProjects: ", 1)[1])[0]
-        assert len(projects) == 2
-        # Supply reverse UUID order. The Host owns the canonical order.
-        projects.sort(key=lambda p: p["project_id"], reverse=True)
-        record("proposal")
-        return json.dumps({
+        access = p["_meta"]["saktiTools"]
+        scope = {"sessionId": SESSION, "binding": access["binding"]}
+        send(id=901, method=access["list"], params=scope)
+        projects = json.loads(sys.stdin.readline())["result"]["projects"]
+        projects.sort(key=lambda project: project["project_id"], reverse=True)
+        args = {
             "brief": {"title": "Search", "objective": "Change both empty responses.",
                       "constraints": [], "acceptance_criteria": ["Both use items and total."],
                       "exploration_ids": []},
-            "projects": [{"project_id": p["project_id"], "base_branch": p["base_branch"]}
-                         for p in projects],
+            "projects": [{"project_id": project["project_id"], "base_branch": "refs/heads/main"}
+                         for project in projects],
             "leader_selection": None,
-        })
+        }
+        send(id=902, method=access["call"], params=dict(scope, name="create_mission", arguments=args))
+        assert json.loads(sys.stdin.readline())["result"]["requiresHumanApproval"]
+        record("plan")
+        record("proposal")
+        return "Change both sides of the empty search response."
     assert STATE["model"] == "large"
     if "You are the Mission Leader in Specify." in text:
         record("specify")
@@ -209,6 +236,8 @@ def run():
             assert p["clientCapabilities"] == {}
             result = dict(protocolVersion=1,
                           agentInfo=dict(name="@mistralai/mistral-vibe", version="3.2.1"))
+            if not WORKER:
+                result["agentCapabilities"] = {"_meta":{"saktiTools":1,"saktiVerifySnapshot":1}}
         elif method == "_auth/status":
             result = dict(authenticated=True, configError=None)
         elif method == "session/new":
@@ -221,7 +250,24 @@ def run():
         elif method == "session/prompt":
             assert p["sessionId"] == SESSION
             text = p["prompt"][0]["text"]
-            answer = implement(text) if WORKER else readonly(text)
+            answer = implement(text) if WORKER else readonly(text,p)
+            if not WORKER:
+                if "You are the Build Leader planning the Work Slice graph." in text:
+                    _, call = lifecycle(p)
+                    assert call("submit_work_slice_graph", json.loads(answer))["pendingTurnCompletion"]
+                    answer = "I submitted the Build graph."
+                elif "You are the independent Verify reviewer" in text:
+                    _, call = lifecycle(p)
+                    assert call("submit_review_verdict", json.loads(answer))["pendingTurnCompletion"]
+                    answer = "I submitted the result for the pinned candidate."
+                elif "You are the Leader planning corrective Work Slices" in text and answer.startswith("["):
+                    _, call = lifecycle(p)
+                    assert call("propose_repair_slices", {"slices": json.loads(answer)})["pendingTurnCompletion"]
+                    answer = "I proposed the repairs."
+                elif "Assess the recorded merge conflict" in text:
+                    _, call = lifecycle(p)
+                    assert call("submit_merge_candidate", json.loads(answer))["pendingTurnCompletion"]
+                    answer = "I submitted the evidence-backed candidate."
             send(method="session/update", params=dict(sessionId=SESSION, update=dict(
                 sessionUpdate="agent_message_chunk", content=dict(type="text", text=answer))))
             result = dict(stopReason="end_turn")

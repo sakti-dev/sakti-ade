@@ -112,7 +112,7 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
     let onboarding = onboarding::router(
         data_dir.clone(),
         services.agents.clone(),
-        host.harnesses.run_port(),
+        host.harnesses.clone(),
         stop.subscribe(),
     );
     let router = http::router(host.plan.clone())

@@ -268,6 +268,8 @@ impl Drop for Fixture {
 pub fn scripted(review: Value, graph: Value) -> Ports {
     Ports {
         snapshot: None,
+        verdict: None,
+        repair_tools: false,
         review: Arc::new(move |_, tx, _| {
             let v = review.clone();
             Box::pin(async move {
@@ -281,10 +283,12 @@ pub fn scripted(review: Value, graph: Value) -> Ports {
             assert!(!req.accepted.is_empty());
             Box::pin(async move {
                 tx.send(RunEvent::TextDelta(v.to_string())).await.unwrap();
-                serde_json::from_value(v).map_err(|_| sakti_runtime_contract::RunFailure {
-                    code: sakti_runtime_contract::RunErrorCode::Protocol,
-                    dispatch: sakti_runtime_contract::DispatchState::Dispatched,
-                })
+                serde_json::from_value(v)
+                    .map(super::super::review::RepairDecision::Graph)
+                    .map_err(|_| sakti_runtime_contract::RunFailure {
+                        code: sakti_runtime_contract::RunErrorCode::Protocol,
+                        dispatch: sakti_runtime_contract::DispatchState::Dispatched,
+                    })
             })
         }),
     }

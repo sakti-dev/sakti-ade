@@ -411,11 +411,6 @@ impl Store {
         .await
     }
 
-    pub(super) async fn inventory_uses_vibe(&self) -> rusqlite::Result<bool> {
-        self.run(|db| agents::runtime_enabled(db, "mistral-vibe"))
-            .await
-    }
-
     pub(super) async fn answer(
         &self,
         request_id: String,

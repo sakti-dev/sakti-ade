@@ -35,6 +35,7 @@ pub(crate) struct Ports {
 
 #[derive(Clone)]
 pub(crate) struct Specify(Arc<Inner>);
+type PendingDraft = Arc<OnceLock<sakti_protocol::SpecificationContent>>;
 type PendingReview = Arc<OnceLock<u32>>;
 // Unset = no proposal, Some(None) = rejected/stale. Never turn a denied
 // proposal into an unrelated automatic save via the structured fallback.
@@ -47,7 +48,7 @@ type LeaderTools = Arc<
             u32,
             PendingReferences,
             CheckReferences,
-        ) -> (RunPort, PendingReview)
+        ) -> (RunPort, PendingReview, PendingDraft)
         + Send
         + Sync,
 >;
@@ -139,6 +140,22 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
         tracing::warn!("Specify revision mirrors require repair");
     }
     Ok(service)
+}
+
+#[allow(
+    dead_code,
+    reason = "Standalone Specify tests don't mount toolkit grants"
+)]
+pub(crate) fn valid_tool_draft(
+    content: &sakti_protocol::SpecificationContent,
+    projects: &[String],
+) -> bool {
+    context::validate_content(&mut content.clone()).is_ok()
+        && content
+            .projects
+            .iter()
+            .all(|item| projects.contains(&item.project_id))
+        && (content.verification_check.is_none() || projects.len() == 1)
 }
 
 impl Specify {

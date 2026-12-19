@@ -27,7 +27,7 @@ mod roles;
 mod turn;
 use acp::session;
 #[path = "../../src/toolkits/mod.rs"]
-mod toolkits;
+pub(crate) mod toolkits;
 #[path = "../../src/harnesses/providers/vibe/worker/command.rs"]
 pub(crate) mod vibe_codedb_command;
 #[path = "../../src/harnesses/worker_rpc.rs"]

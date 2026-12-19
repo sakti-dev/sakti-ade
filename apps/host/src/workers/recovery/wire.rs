@@ -112,10 +112,14 @@ pub(super) fn parse(raw: &str) -> Option<Advice> {
     if raw.len() > MAX_RESPONSE || !raw.trim_start().starts_with('{') {
         return None;
     }
-    let advice: Advice = serde_json::from_str(raw).ok()?;
+    validate(&serde_json::from_str(raw).ok()?)
+}
+
+pub(super) fn validate(args: &serde_json::Value) -> Option<Advice> {
+    let advice: Advice = serde_json::from_value(args.clone()).ok()?;
     // Serde also accepts externally tagged enum objects for unit variants.
     // Require a literal string action, never {"retry":null}.
-    if serde_json::to_value(&advice).ok()? != serde_json::from_str::<serde_json::Value>(raw).ok()? {
+    if serde_json::to_value(&advice).ok()? != *args {
         return None;
     }
     (advisory(&advice.reason, 1024)

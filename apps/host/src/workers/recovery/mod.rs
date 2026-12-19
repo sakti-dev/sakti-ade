@@ -2,6 +2,7 @@
 //! audited dispatcher per locked Host data root, joined at shutdown.
 mod http;
 mod leader;
+pub(crate) use leader::tools;
 mod store;
 mod wire;
 
@@ -9,7 +10,6 @@ use crate::{
     builds::git::{self, Stop},
     work_slices::store::Store,
 };
-use sakti_runtime_contract::RunPort;
 use serde::Serialize;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -42,7 +42,13 @@ fn storage(_: rusqlite::Error) -> String {
 
 pub(crate) async fn run_pending(
     data_root: PathBuf,
-    run: RunPort,
+    bind: impl Fn(
+        &sakti_runtime_contract::RunRequest,
+        crate::harnesses::toolkits::Submitted,
+    ) -> sakti_runtime_contract::RunPort
+    + Send
+    + Sync
+    + 'static,
     stop: Stop,
 ) -> Result<(), String> {
     let db = Store(Arc::new(data_root.clone()));
@@ -59,7 +65,7 @@ pub(crate) async fn run_pending(
             break;
         }
         if let Some(job) = db.db(store::claim).await.map_err(storage)? {
-            let advice = leader::request(&db, &run, &job, stop.clone()).await;
+            let advice = leader::request(&db, &job, stop.clone(), &bind).await;
             let shutdown = stop.clone();
             db.db(move |c| {
                 let result = if stopping(&shutdown) { None } else { advice };

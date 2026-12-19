@@ -17,6 +17,9 @@ pub(crate) type SnapshotRead = Arc<
         + Send
         + Sync,
 >;
+pub(crate) type VerdictCapture = Arc<std::sync::OnceLock<serde_json::Value>>;
+pub(crate) type VerdictGrant =
+    Arc<dyn Fn(&str, &AgentSelection, SnapshotRead, VerdictCapture) -> RunPort + Send + Sync>;
 pub(crate) type SnapshotGrant =
     Arc<dyn Fn(&str, &AgentSelection, SnapshotRead) -> RunPort + Send + Sync>;
 

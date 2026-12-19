@@ -24,7 +24,9 @@ use tokio::sync::{mpsc, watch};
 use super::{
     Service, SnapshotGrant, SnapshotRead, check,
     git::{Attachment, Pins},
-    id, snapshot_read, stopped,
+    id,
+    snapshot_read::{self, VerdictCapture, VerdictGrant},
+    stopped,
     store::{self, Member, Snapshot},
 };
 use crate::lifecycle_contract::{
@@ -37,7 +39,11 @@ type Stop = watch::Receiver<bool>;
 type Invocation<T> = Pin<Box<dyn Future<Output = Result<T, RunFailure>> + Send>>;
 type Port<R, T> = Arc<dyn Fn(R, Events, Stop) -> Invocation<T> + Send + Sync>;
 pub(crate) type ReviewPort = Port<ReviewRequest, ReviewVerdict>;
-pub(crate) type ReworkPort = Port<ReworkRequest, Vec<SliceDeclaration>>;
+pub(crate) type ReworkPort = Port<ReworkRequest, RepairDecision>;
+pub(crate) enum RepairDecision {
+    Graph(Vec<SliceDeclaration>),
+    ScopeHold,
+}
 
 #[derive(Serialize)]
 pub(crate) struct ReviewRequest {
@@ -57,6 +63,8 @@ pub(crate) struct ReviewRequest {
     // Host-only transport wiring, never part of the evidence or public input.
     #[serde(skip)]
     snapshot: Option<(SnapshotGrant, SnapshotRead)>,
+    #[serde(skip)]
+    verdict: Option<(VerdictGrant, SnapshotRead)>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +87,8 @@ pub(crate) struct Ports {
     pub review: super::ReviewPort,
     pub rework: super::ReworkPort,
     pub(super) snapshot: Option<SnapshotGrant>,
+    pub(super) verdict: Option<VerdictGrant>,
+    pub(super) repair_tools: bool,
 }
 
 type Capture = Arc<OnceLock<Option<Vec<SliceDeclaration>>>>;
@@ -115,8 +125,14 @@ fn verdict_footer(selection: &AgentSelection) -> Option<&'static str> {
 }
 
 impl Ports {
+    #[cfg(test)]
     pub(crate) fn with_snapshot_read(mut self, grant: SnapshotGrant) -> Self {
         self.snapshot = Some(grant);
+        self
+    }
+
+    pub(crate) fn with_verdict_tools(mut self, grant: VerdictGrant) -> Self {
+        self.verdict = Some(grant);
         self
     }
 
@@ -132,19 +148,29 @@ impl Ports {
     }
 
     pub(crate) fn scoped(root: PathBuf, harness: RunPort, enable: Option<Enable>) -> Self {
+        let repair_tools = enable.is_some();
         let adapter = Adapter {
             root,
             harness,
             pending: None,
+            verdict: None,
         };
         let reviewer = adapter.clone();
         Self {
             snapshot: None,
+            verdict: None,
+            repair_tools,
             review: Arc::new(move |request, output, stop| {
                 let mut adapter = reviewer.clone();
                 Box::pin(async move {
                     let prompt = serde_json::to_string(&request);
-                    let policy = if let Some((grant, read)) = request.snapshot {
+                    let policy = if let Some((grant, read)) = request.verdict {
+                        let receipt = VerdictCapture::default();
+                        adapter.harness =
+                            grant(&request.run_id, &request.reviewer, read, receipt.clone());
+                        adapter.verdict = Some(receipt);
+                        "Only use the offered pinned evidence reader and submit_review_verdict. Explain your findings in ordinary chat."
+                    } else if let Some((grant, read)) = request.snapshot {
                         adapter.harness = grant(&request.run_id, &request.reviewer, read);
                         READ
                     } else {
@@ -158,6 +184,9 @@ impl Ports {
                     } else {
                         format!("{}\n\n{policy}", prompts::with_common(prompts::VERIFY))
                     };
+                    if adapter.verdict.is_none() {
+                        purpose.push_str("\nReturn the verdict as one JSON object, without any surrounding prose.");
+                    }
                     let skills = crate::projects::workflow_skills::load(
                         &adapter.root,
                         request
@@ -215,12 +244,13 @@ impl Ports {
                 }
                 Box::pin(async move {
                     let prompt = serde_json::to_string(&request);
+                    let pending = adapter.pending.clone();
                     let purpose = format!(
                         "{}\n\n{}",
                         prompts::with_common(prompts::REWORK),
                         crate::lifecycle_contract::WORKER_INSTRUCTIONS
                     );
-                    adapter
+                    let result = adapter
                         .invoke(
                             request.run_id,
                             request.leader,
@@ -231,7 +261,17 @@ impl Ports {
                             output,
                             stop,
                         )
-                        .await
+                        .await;
+                    match pending.as_ref().and_then(|receipt| receipt.get()) {
+                        Some(None)
+                            if result.as_ref().is_err_and(|error: &RunFailure| {
+                                error.code == RunErrorCode::Protocol
+                            }) =>
+                        {
+                            Ok(RepairDecision::ScopeHold)
+                        }
+                        _ => result.map(RepairDecision::Graph),
+                    }
                 })
             }),
         }
@@ -243,6 +283,7 @@ struct Adapter {
     root: PathBuf,
     harness: RunPort,
     pending: Option<Capture>,
+    verdict: Option<VerdictCapture>,
 }
 
 impl Adapter {
@@ -283,8 +324,10 @@ impl Adapter {
             purpose: role,
             instructions,
             history: Vec::new(),
-            prompt: if self.pending.is_some() {
-                "Use the authorized Sakti repair tools if offered. Otherwise return only the requested structured JSON.".into()
+            prompt: if self.verdict.is_some() {
+                follow_up.unwrap_or_else(|| "Review the candidate and submit your verdict with the Sakti tool when ready.".into())
+            } else if self.pending.is_some() {
+                "Use the offered repair tools to submit the graph or a scope hold. Explain the result in chat.".into()
             } else {
                 follow_up.unwrap_or_else(|| "Return only the requested structured JSON.".into())
             },
@@ -300,9 +343,7 @@ impl Adapter {
                 } else {
                     over = true;
                 }
-                if self.pending.is_none() {
-                    let _ = output.send(RunEvent::TextDelta(delta)).await;
-                }
+                let _ = output.send(RunEvent::TextDelta(delta)).await;
             }
             (text, over)
         };
@@ -311,43 +352,37 @@ impl Adapter {
         let payload = footer
             .and_then(|footer| text.strip_suffix(footer))
             .unwrap_or(&text);
-        // The independent reviewer still streams. A scoped rework adapter
-        // buffers one bounded answer until transport negotiation is known.
-        // Do not turn a failed/unsafe provider response into an accepted tool.
-        if let Some(pending) = self.pending {
-            let failed = || failure(RunErrorCode::Protocol, DispatchState::Dispatched);
-            if status.is_ok() && !over {
-                if !safe(&text) {
-                    return Err(failed());
-                }
-                if parse::<Value>(payload)
-                    == Some(serde_json::json!({"hold":"scope_change_required"}))
-                {
-                    let _ = output.send(RunEvent::TextDelta(text)).await;
-                    return Err(failed());
-                }
-                if let Some(decision) = pending.get() {
-                    let graph = decision.as_ref().ok_or_else(failed)?;
-                    let raw = serde_json::to_string(graph).map_err(|_| failed())?;
-                    if !safe(&raw) || raw.len() > LIMIT {
-                        return Err(failed());
-                    }
-                    output
-                        .send(RunEvent::TextDelta(raw.clone()))
-                        .await
-                        .map_err(|_| failed())?;
-                    return parse(&raw).ok_or_else(failed);
-                }
+        if let Some(pending) = &self.pending {
+            status?;
+            if over {
+                return Err(failure(
+                    RunErrorCode::ReplyTooLarge,
+                    DispatchState::Dispatched,
+                ));
             }
-            // No negotiation: keep the original, single-turn response.
-            if !text.is_empty() {
-                let _ = output.send(RunEvent::TextDelta(text.clone())).await;
-            }
+            return pending
+                .get()
+                .and_then(Option::as_ref)
+                .and_then(|graph| serde_json::to_value(graph).ok())
+                .and_then(|args| serde_json::from_value(args).ok())
+                .ok_or_else(|| failure(RunErrorCode::Protocol, DispatchState::Dispatched));
         }
         status?;
         if over {
             return Err(failure(
                 RunErrorCode::ReplyTooLarge,
+                DispatchState::Dispatched,
+            ));
+        }
+        if let Some(receipt) = self.verdict {
+            return receipt
+                .get()
+                .and_then(|args| serde_json::from_value(args.clone()).ok())
+                .ok_or_else(|| failure(RunErrorCode::Protocol, DispatchState::Dispatched));
+        }
+        if !cfg!(test) {
+            return Err(failure(
+                RunErrorCode::PolicyUnsupported,
                 DispatchState::Dispatched,
             ));
         }
@@ -566,6 +601,7 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
             references: Vec::new(),
             check_receipt: None,
             snapshot: None,
+            verdict: None,
         };
         let prepared = service
             .db(false, move |db| {
@@ -658,11 +694,17 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
         if let Some(mut request) = review {
             // Only a claimed, independently reviewed attempt gets this lease.
             // No authority reaches the Leader or a subsequent retry.
-            let lease = service.ports.snapshot.as_ref().map(|grant| {
+            let lease = if let Some(grant) = &service.ports.verdict {
                 let (lease, read) = snapshot_read::bind(service, s, &cancel);
-                request.snapshot = Some((grant.clone(), read));
-                lease
-            });
+                request.verdict = Some((grant.clone(), read));
+                Some(lease)
+            } else {
+                service.ports.snapshot.as_ref().map(|grant| {
+                    let (lease, read) = snapshot_read::bind(service, s, &cancel);
+                    request.snapshot = Some((grant.clone(), read));
+                    lease
+                })
+            };
             let receipt = request.check_receipt.clone();
             let result = (service.ports.review)(request, tx, token).await;
             let complete = lease.is_none_or(snapshot_read::Lease::finish);
@@ -687,7 +729,10 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
             };
             (service.ports.rework)(request, tx, token)
                 .await
-                .map(Outcome::Graph)
+                .map(|decision| match decision {
+                    RepairDecision::Graph(graph) => Outcome::Graph(graph),
+                    RepairDecision::ScopeHold => Outcome::Failure("scope_change_required", true),
+                })
         }
     };
     let persist = async {
@@ -731,14 +776,14 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
                 .and_then(|footer| text.strip_suffix(footer))
                 .unwrap_or(&text);
             return match result {
-                Err(e) if run.leader && e.code==RunErrorCode::Protocol
+                Err(e) if cfg!(test) && run.leader && !service.ports.repair_tools && e.code==RunErrorCode::Protocol
                     && parse::<Value>(payload)==Some(serde_json::json!({"hold":"scope_change_required"}))
                     => Outcome::Failure("scope_change_required",true),
                 Err(e) => failed(e),
                 Ok(failure @ Outcome::Failure(_, _)) => failure,
-                Ok(Outcome::Verdict(v, receipt)) if parse::<ReviewVerdict>(payload).as_ref() == Some(&v)
+                Ok(Outcome::Verdict(v, receipt)) if (service.ports.verdict.is_some() || (cfg!(test) && parse::<ReviewVerdict>(payload).as_ref() == Some(&v)))
                     && valid(&v, &pins.input) => Outcome::Verdict(v, receipt),
-                Ok(Outcome::Graph(g)) if safe(&text) && parse::<Vec<SliceDeclaration>>(payload).as_ref() == Some(&g)
+                Ok(Outcome::Graph(g)) if service.ports.repair_tools || (cfg!(test) && safe(&text) && parse::<Vec<SliceDeclaration>>(payload).as_ref() == Some(&g))
                     => Outcome::Graph(g),
                 _ => Outcome::Failure("invalid_response", true),
             };

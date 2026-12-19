@@ -278,6 +278,10 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
         .poll(&route, |value| value["session"]["state"] == "ready")
         .await;
     assert_eq!(ready["session"]["workflow_summary"], "- Build: tdd\n");
+    assert_eq!(
+        ready["session"]["history"][2]["assistant"],
+        "Review the instructions and check command.\n\n— Kei Inference · @KeiInferenceBot"
+    );
     assert!(
         ready["session"]["draft"]["agents_md"]
             .as_str()
@@ -1077,13 +1081,31 @@ async fn rejected_cancelled_and_racing_references_cannot_publish_or_retarget() {
 }
 
 #[tokio::test]
-async fn unadvertised_specify_transport_retains_the_structured_draft_pass() {
+async fn unadvertised_specify_transport_keeps_chat_without_publishing_a_draft() {
     let case = Case::new();
     case.schema4();
     std::fs::write(case.0.join("legacy-specify"), "").unwrap();
     let host = Host::start(&case).await;
+    let path = format!("{MISSION}/turns");
+    let submitted = host.post(&path, &turn("discussion"), 202).await;
+    let turn = reference_turn(&host, &submitted, "completed").await;
+    assert!(
+        turn["assistant_text"]
+            .as_str()
+            .unwrap()
+            .contains("Chat must not save this")
+    );
+    assert!(host.get(&format!("{MISSION}/specification")).await["current"].is_null());
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn specify_draft_is_saved_by_the_visible_turn_tool() {
+    let case = Case::new();
+    case.schema4();
+    let host = Host::start(&case).await;
     let submitted = host
-        .post(&format!("{MISSION}/turns"), &turn("discussion"), 202)
+        .post(&format!("{MISSION}/turns"), &turn("spec-draft"), 202)
         .await;
     let spec = host
         .poll(&format!("{MISSION}/specification"), |v| {
@@ -1092,13 +1114,11 @@ async fn unadvertised_specify_transport_retains_the_structured_draft_pass() {
         .await;
     assert_eq!(spec["current"]["source_turn_id"], submitted["turn_id"]);
     assert_eq!(spec["current"]["content"]["markdown"], "Structured draft.");
-    assert!(case.0.join("draft-pass").exists());
-    assert_eq!(count(&case, "specify_revision_references"), 0);
     host.stop().await;
 }
 
 #[tokio::test]
-async fn unadvertised_transport_uses_existing_structured_proposal_pass() {
+async fn unadvertised_captain_transport_keeps_chat_without_a_proposal_pass() {
     let case = Case::new();
     case.repositories();
     std::fs::write(case.0.join("legacy"), "").unwrap();
@@ -1106,13 +1126,29 @@ async fn unadvertised_transport_uses_existing_structured_proposal_pass() {
     host.post("/v1/projects", &json!({"path":case.0.join("API")}), 201)
         .await;
     let origin = id();
-    let body = json!({"request_id":origin,"text":"Implement an API change"});
-    host.post(PLAN, &body, 202).await;
-    let query = format!("/v1/mission-proposals?origin_request_id={origin}");
-    let page = host.poll(&query, |v| v["proposals"][0].is_object()).await;
-    assert_eq!(page["proposals"][0]["brief"]["title"], "Fallback");
+    host.post(
+        PLAN,
+        &json!({"request_id":origin,"text":"Implement an API change"}),
+        202,
+    )
+    .await;
+    let found = |snapshot: &Value| -> Option<Value> {
+        snapshot["turns"]
+            .as_array()?
+            .iter()
+            .find(|v| v["request_id"] == origin && v["status"] == "completed")
+            .cloned()
+    };
+    let snapshot = host.poll("/v1/plan", |v| found(v).is_some()).await;
+    assert_eq!(
+        found(&snapshot).unwrap()["assistant_text"],
+        "Which API response should change?"
+    );
+    let page = host
+        .get(&format!("/v1/mission-proposals?origin_request_id={origin}"))
+        .await;
+    assert_eq!(page["proposals"], json!([]));
     assert_eq!(count(&case, "toolkit_plan_decisions"), 0);
-    assert!(case.0.join("auto-proposal").exists());
     host.stop().await;
 }
 

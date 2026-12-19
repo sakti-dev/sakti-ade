@@ -11,7 +11,7 @@ use axum::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use sakti_runtime_contract::prompts;
-use sakti_runtime_contract::{ContextExchange, RunEvent, RunPort, RunPurpose, RunRequest};
+use sakti_runtime_contract::{ContextExchange, RunEvent, RunPurpose, RunRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, sync::Arc};
@@ -76,7 +76,7 @@ impl IntoResponse for Error {
 struct Service {
     root: Arc<PathBuf>,
     agents: Agents,
-    run: RunPort,
+    harnesses: crate::harnesses::Harnesses,
     stop: watch::Receiver<bool>,
 }
 
@@ -136,13 +136,6 @@ enum Phase {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply {
-    message: String,
-    draft: Option<Files>,
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Prepare,
@@ -165,13 +158,12 @@ enum Next {
     Run(Box<RunRequest>, bool, bool),
 }
 
-const INITIAL: &str =
-    "Inspect the Project evidence and propose the missing setup. Ask me if you need a decision.";
+const INITIAL: &str = "Start the Project setup conversation. Review the attached Project evidence and ask me about any missing decision before staging a draft.";
 
 pub(crate) fn router(
     root: PathBuf,
     agents: Agents,
-    run: RunPort,
+    harnesses: crate::harnesses::Harnesses,
     stop: watch::Receiver<bool>,
 ) -> Router {
     Router::new()
@@ -186,7 +178,7 @@ pub(crate) fn router(
         .with_state(Service {
             root: Arc::new(root),
             agents,
-            run,
+            harnesses,
             stop,
         })
 }
@@ -451,7 +443,6 @@ async fn mutate(
         session.attempt = attempt.clone();
         session.state = Phase::Running;
         session.notice = None;
-        session.draft = None;
         session.history.push(Exchange {
             user: prompt.clone(),
             assistant: String::new(),
@@ -509,7 +500,53 @@ async fn run(
 ) {
     let cwd = request.cwd.clone();
     let (send, mut receive) = mpsc::channel(16);
-    let future = (service.run)(request, send, service.stop);
+    let staged = crate::harnesses::toolkits::Submitted::default();
+    let required: Vec<_> = [(agents, "agents_md"), (config, "config")]
+        .into_iter()
+        .filter_map(|(exists, name)| (!exists).then_some(name))
+        .collect();
+    let port = crate::harnesses::toolkits::submission(
+        &service.harnesses,
+        &request,
+        crate::harnesses::toolkits::Submission {
+            name: "propose_onboarding_draft",
+            description: "Stage missing Project setup files for human review. The Complete action applies reviewed files.",
+            schema: json!({
+                "type":"object","additionalProperties":false,"required":required,
+                "properties":{
+                    "agents_md":{"type":"string","maxLength":32768},
+                    "config":{"type":"object","additionalProperties":false,"required":["scripts"],
+                        "properties":{"scripts":{"type":"array","items":{"type":"object","additionalProperties":false,
+                            "required":["name","command","mode","cwd"],"properties":{
+                                "name":{"type":"string"},"command":{"type":"string"},
+                                "mode":{"enum":["task","service"]},"cwd":{"type":"string"}
+                            }}}}}
+                }
+            }),
+            validate: Arc::new(move |args| {
+                serde_json::from_value::<Files>(args.clone()).is_ok_and(|draft| {
+                    (!agents
+                        || !args
+                            .as_object()
+                            .is_some_and(|o| o.contains_key("agents_md")))
+                        && (!config || !args.as_object().is_some_and(|o| o.contains_key("config")))
+                        && (agents
+                            || draft
+                                .agents_md
+                                .as_ref()
+                                .is_some_and(|md| !md.trim().is_empty()))
+                        && (config
+                            || draft
+                                .config
+                                .as_ref()
+                                .is_some_and(crate::projects::settings::Settings::valid))
+                })
+            }),
+            result: staged.clone(),
+            human_approval: true,
+        },
+    );
+    let future = port(request, send, service.stop);
     let collect = async {
         let mut text = String::new();
         while let Some(RunEvent::TextDelta(delta)) = receive.recv().await {
@@ -527,33 +564,12 @@ async fn run(
         })
         .and_then(|_| {
             if text.len() > 32 * 1024 {
-                return Err("The onboarding response exceeded the draft limit. Ask for a shorter draft.");
+                return Err("The onboarding reply was too long. Ask for a shorter response.");
             }
-            serde_json::from_str::<Reply>(&text).map_err(|_| {
-                "The onboarding agent returned an invalid draft response. Send a message to retry."
-            })
-        })
-        .and_then(|reply| {
-        let valid = !reply.message.trim().is_empty()
-            && reply.message.len() <= 12 * 1024
-            && reply.draft.as_ref().is_none_or(|draft| {
-                (!agents || draft.agents_md.is_none())
-                    && (!config || draft.config.is_none())
-                    && (agents
-                        || draft
-                            .agents_md
-                            .as_ref()
-                            .is_some_and(|md| !md.trim().is_empty()))
-                    && (config
-                        || draft
-                            .config
-                            .as_ref()
-                            .is_some_and(crate::projects::settings::Settings::valid))
-            });
-        valid.then_some(reply).ok_or(
-            "The onboarding draft is incomplete or would replace existing setup. Send a message to revise it.",
-        )
-    });
+            Ok(staged
+                .get()
+                .and_then(|args| serde_json::from_value::<Files>(args.clone()).ok()))
+        });
     let saved = blocking({
         let attempt = attempt.clone();
         move || {
@@ -563,28 +579,30 @@ async fn run(
                 return Err(Error::Conflict);
             }
             match reply {
-                Ok(mut reply) => {
+                Ok(mut draft) => {
                     if let Some(notes) = session.workflow.as_ref().map(|w| w.notes())
                         && !notes.is_empty()
-                        && let Some(md) = reply
-                            .draft
-                            .as_mut()
-                            .and_then(|draft| draft.agents_md.as_mut())
+                        && let Some(md) = draft.as_mut().and_then(|draft| draft.agents_md.as_mut())
                     {
                         md.push_str("\n\n## Workflow Skills\n\n");
                         md.push_str(&notes);
                     }
                     if let Some(last) = session.history.last_mut() {
-                        last.assistant = reply.message;
+                        last.assistant = text;
                     }
-                    session.state = if reply.draft.is_some() {
+                    if let Some(draft) = draft {
+                        session.draft = Some(draft);
+                    }
+                    session.state = if session.draft.is_some() {
                         Phase::Ready
                     } else {
                         Phase::Discussing
                     };
-                    session.draft = reply.draft;
                 }
                 Err(notice) => {
+                    if let Some(last) = session.history.last_mut() {
+                        last.assistant = text;
+                    }
                     session.state = Phase::Failed;
                     session.notice = Some(notice.into());
                 }

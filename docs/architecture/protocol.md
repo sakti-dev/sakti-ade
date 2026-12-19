@@ -47,7 +47,7 @@ Outside a Mission, the active Project tab determines the checkout for `GET /v1/p
 | `{"action":"message","text":"…"}` | `202` after accepting a follow-up in the same conversation |
 | `{"action":"complete","attempt":"…"}` | `200` after committing missing reviewed setup files. A repeated completion for the same review is idempotent. |
 
-The Mission appears in the Inbox as Onboarding and moves directly to Done on completion. The same Mission ID retains its transcript across Client and Host restarts.
+The Mission appears in the Inbox as Onboarding and moves directly to Done on completion. The same Mission ID retains its transcript across Client and Host restarts. The agent replies in normal chat. Only a validated `propose_onboarding_draft` tool call can stage setup files for **Complete**.
 
 Prepare and Start require an available default agent. Without one, the Host returns `409` before creating a Mission. A stale preflight, branch change, or conflict in a reviewed file also returns `409` with a user-facing `message`. The agent receives bounded project evidence in an isolated working directory. Follow-up messages can use the Plan preference if the default selection has been cleared. **Complete** can add root `AGENTS.md` and `.agents/sakti.json`. Existing setup files are kept. Scripts can read the config from a Mission worktree and fall back to the legacy `.agents/scripts.json` or package scripts.
 

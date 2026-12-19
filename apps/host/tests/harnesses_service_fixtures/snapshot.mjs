@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {createInterface} from "node:readline";
 import {pathToFileURL} from "node:url";
 
-const schema = JSON.parse(process.env.SAKTI_PI_REVIEW_SCHEMA);
+const schema = JSON.parse(process.env.SAKTI_PI_REVIEW_SCHEMA)[0];
 const {default: install} = await import(pathToFileURL(process.env.SAKTI_PI_LIFECYCLE_EXTENSION));
 const hooks = {};
 const tools = [];

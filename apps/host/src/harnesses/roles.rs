@@ -38,7 +38,7 @@ impl Route {
                 Self::Verify
             }
             RunPurpose::Onboarding
-                if grant.is_none()
+                if grant.is_none_or(super::toolkits::Grant::is_submission)
                     && request.cwd
                         == request
                             .data_dir

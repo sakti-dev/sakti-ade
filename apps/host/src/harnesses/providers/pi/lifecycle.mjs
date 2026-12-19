@@ -5,6 +5,8 @@ import {isAbsolute, relative, resolve, sep} from "node:path";
 
 const address = process.env.SAKTI_LIFECYCLE_SOCKET;
 const review = process.env.SAKTI_PI_REVIEW_SCHEMA;
+const submissionOnly = process.env.SAKTI_PI_SUBMISSION_ONLY === "1";
+delete process.env.SAKTI_PI_SUBMISSION_ONLY;
 delete process.env.SAKTI_PI_REVIEW_SCHEMA;
 delete process.env.SAKTI_LIFECYCLE_SOCKET;
 delete process.env.SAKTI_PI_LIFECYCLE_EXTENSION;
@@ -48,7 +50,7 @@ function rpc(method, params) {
 
 export default function install(pi) {
     let ready = false;
-    const inspection = review === undefined ? ["read", "grep", "find", "ls"] : [];
+    const inspection = review === undefined && !submissionOnly ? ["read", "grep", "find", "ls"] : [];
     const allowed = new Set();
     const denied = {block:true, reason:"Only this turn's Sakti tools are available"};
     pi.on("tool_call", async event => {
@@ -73,9 +75,9 @@ export default function install(pi) {
                 if (inspection.includes(tool.name)) allowed.add(tool.name);
             }
             // A Verify session has no discovery route, even via this private
-            // socket. Its one descriptor comes from the managed Host launch.
+            // socket. Its descriptors come from the managed Host launch.
             const tools = review === undefined
-                ? (await rpc("tools/list", {})).tools : [JSON.parse(review)];
+                ? (await rpc("tools/list", {})).tools : JSON.parse(review);
             if (review !== undefined && tools[0]?.name !== "read_review_file") throw new Error();
             const hostNames = [];
             for (const tool of tools) {

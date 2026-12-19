@@ -178,6 +178,11 @@ impl Host {
             0
         );
         until(|| self.child.try_wait().unwrap().is_some(), "Host exit").await;
-        assert!(self.child.wait().unwrap().success());
+        let status = self.child.wait().unwrap();
+        assert!(
+            status.success(),
+            "{status}: {}",
+            fs::read_to_string(&self.log).unwrap()
+        );
     }
 }

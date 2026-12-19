@@ -53,7 +53,7 @@ def probe():
 def propose(current, tools, invoke):
     name = "propose_mission_references"
     names = {tool["name"] for tool in tools}
-    expected = {name, "tool_search", "tool_call"}
+    expected = {name, "propose_specification", "tool_search", "tool_call"}
     if current == "refs-replace":
         expected.update({"request_build_approval", "explore", "delegate_subagent"})
     assert names == expected
@@ -126,7 +126,7 @@ def staged(meta, current):
         return propose(current, listing["tools"], invoke)
     expected = {"explore", "delegate_subagent", "tool_search", "tool_call"}
     expected.update({"create_mission", "list_missions", "get_mission"} if current.startswith("plan-")
-                    else {"request_build_approval", "propose_mission_references"})
+                    else {"request_build_approval", "propose_mission_references", "propose_specification"})
     assert {t["name"] for t in listing["tools"]} == expected
     assert invoke({"query":"repair"},name="tool_search") == {"tools":[]}
     invoke({"name":"complete_task","arguments":{"report":"x"}},-32602,name="tool_call")
@@ -232,24 +232,28 @@ for line in sys.stdin:
         current = json.loads(p["prompt"][-1]["text"].split(": ", 1)[1])
         instructions = p["prompt"][0]["text"]
         if "Sakti's Project Onboarding agent" in instructions:
-            assert "Scan before asking" in instructions and "Complete action" in instructions
-            assert '"draft":null' in instructions and '"scripts":[' in instructions
+            assert "Scan before asking" in instructions and "select Complete" in instructions
+            assert "propose_onboarding_draft" in instructions
             assert Path.cwd().name.startswith("onboarding-")
             assert not any(Path.cwd().iterdir())
-            assert "saktiTools" not in p.get("_meta", {})
+            meta = p["_meta"]["saktiTools"]
+            auth = {"sessionId": session, "binding": meta["binding"]}
+            name = "propose_onboarding_draft"
+            assert {tool["name"] for tool in rpc(meta["list"], auth)["tools"]} == {name}
             history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
             if not history or current.startswith("Q1 none, Q2 none, Q3 yes, Q4 none"):
-                text = json.dumps({"message": "Which check command should I use?", "draft": None})
+                rpc(meta["call"], dict(auth, name=name, arguments={"agents_md": "# Incomplete"}), -32602)
+                text = 'Which check command should I use?'
             else:
                 assert history[-1]["assistant"] == "Which check command should I use?"
                 assert current == "Use make check"
-                text = json.dumps({
-                    "message": "Review the instructions and check command.",
-                    "draft": {
-                        "agents_md": "# Project instructions\n\nRun make check.\n",
-                        "config": {"scripts": [{"name": "check", "command": "make check", "mode": "task", "cwd": "."}]},
-                    },
-                })
+                draft = {
+                    "agents_md": "# Project instructions\n\nRun make check.\n",
+                    "config": {"scripts": [{"name": "check", "command": "make check", "mode": "task", "cwd": "."}]},
+                }
+                result = rpc(meta["call"], dict(auth, name=name, arguments=draft))
+                assert result == {"pendingTurnCompletion": True, "requiresHumanApproval": True}
+                text = "Review the instructions and check command.\n\n— Kei Inference · @KeiInferenceBot"
         elif "You are a Sakti subagent" in instructions:
             assert Path.cwd().name.startswith("subagent-")
             assert json.loads(p["prompt"][1]["text"].split(": ", 1)[1]) == []
@@ -320,30 +324,26 @@ for line in sys.stdin:
             assert rpc(access["call"], call)["status"] == "queued"
             rpc(access["call"], call, -32602)
             text = "The Host queued the preparation retry."
+        elif current in {"discussion", "spec-draft"} and "saktiTools" in p.get("_meta", {}):
+            meta = p["_meta"]["saktiTools"]
+            auth = {"sessionId": session, "binding": meta["binding"]}
+            tools = rpc(meta["list"], auth)["tools"]
+            assert "propose_specification" in {tool["name"] for tool in tools}
+            if current == "spec-draft":
+                result = rpc(meta["call"], dict(auth, name="propose_specification",
+                             arguments={"markdown": "Structured draft.", "projects": []}))
+                assert result == {"pendingTurnCompletion": True, "requiresHumanApproval": True}
+            text = "Let's discuss the spec."
         elif "saktiTools" in p.get("_meta", {}):
             staged(p["_meta"]["saktiTools"], current)
             text = "Pending." if current.startswith("refs-") else "Review requested."
         else:
             rpc("_sakti/tools/list", {"sessionId": session}, -32601)
             text = "null"
-            if "Classify the completed Captain exchange" in instructions:
-                (root / "auto-proposal").touch()
-                project, = json.JSONDecoder().raw_decode(instructions.split("\nProjects: ", 1)[1])[0]
-                text = json.dumps({
-                    "brief": {"title": "Fallback", "objective": "Update the API.",
-                              "constraints": [], "acceptance_criteria": ["One response."],
-                              "exploration_ids": []},
-                    "projects": [{"project_id": project["project_id"], "base_branch": project["base_branch"]}],
-                    "leader_selection": None,
-                })
-            if "Produce the updated SpecificationContent" in current:
-                (root / "draft-pass").touch()
-                if (root / "legacy-specify").exists():
-                    text = json.dumps({"markdown": "Structured draft.", "projects": []})
-            if "Project inventory (JSON): " in instructions:
-                project, = json.loads(instructions.split("Project inventory (JSON): ", 1)[1])
-                assert "source.txt" in project["paths"]
-                text = json.dumps({"files": [{"project_id": project["project_id"], "path": "source.txt"}]})
+            if current == "discussion":
+                text = '{"markdown":"Chat must not save this as a draft.","projects":[]}'
+            if current == "Implement an API change":
+                text = "Which API response should change?"
         send(method="session/update", params={"sessionId": session, "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}})
         result = {"stopReason": "end_turn"}

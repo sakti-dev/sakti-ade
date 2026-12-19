@@ -379,7 +379,8 @@ pub(in super::super) async fn exchange_inner(
         .env_remove("SAKTI_LIFECYCLE")
         .env_remove("SAKTI_LIFECYCLE_SOCKET")
         .env_remove("SAKTI_PI_LIFECYCLE_EXTENSION")
-        .env_remove("SAKTI_PI_REVIEW_SCHEMA");
+        .env_remove("SAKTI_PI_REVIEW_SCHEMA")
+        .env_remove("SAKTI_PI_SUBMISSION_ONLY");
     let mut lifecycle = None;
     if (pi_guard.is_some() || worker.is_some())
         && let Some(grant) = tools
@@ -743,7 +744,11 @@ pub(in super::super) async fn exchange_inner(
                     }
                 }
                 Frame::Result(v) => {
-                    if !nonblank || v["stopReason"] != "end_turn" {
+                    let submitted = rpc
+                        .tools
+                        .as_ref()
+                        .is_some_and(toolkits::Session::has_submission);
+                    if (!nonblank && !submitted) || v["stopReason"] != "end_turn" {
                         return Err(E::Protocol);
                     }
                     let report = if let Some(tools) = rpc.tools.take() {

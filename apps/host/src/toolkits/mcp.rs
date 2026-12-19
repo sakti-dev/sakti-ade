@@ -89,10 +89,11 @@ impl Bridge {
             out.sync_all()?;
             if grant.is_snapshot() {
                 let tools = grant.catalog();
-                if tools.len() != 1 || tools[0]["name"] != READ_REVIEW {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                command.env("SAKTI_PI_REVIEW_SCHEMA", tools[0].to_string());
+                command.env("SAKTI_PI_REVIEW_SCHEMA", json!(tools).to_string());
+            }
+            command.env_remove("SAKTI_PI_SUBMISSION_ONLY");
+            if grant.is_submission() {
+                command.env("SAKTI_PI_SUBMISSION_ONLY", "1");
             }
             command.env("SAKTI_PI_LIFECYCLE_EXTENSION", file);
         }

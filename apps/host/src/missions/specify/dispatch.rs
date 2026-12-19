@@ -206,6 +206,7 @@ impl Specify {
         };
         let mut draft = None;
         let mut review = None;
+        let mut structured_draft = None;
         let mut proposed = None;
         let stopped = *stop.borrow();
         let result = if stopped {
@@ -231,9 +232,9 @@ impl Specify {
                 req.instructions.push_str(skills);
             }
             // Revision zero has no delivery gate yet. It can propose files,
-            // but never request Build approval. No private draft pass gets tools.
+            // but never request Build approval.
             let selections = PendingReferences::default();
-            let (run, pending) = match self.0.tools.get() {
+            let (run, pending, specification) = match self.0.tools.get() {
                 Some(tools) if mission.phase == MissionPhase::Specify => {
                     req.instructions.push_str(
                         "\nA Host-offered review request can include propose_mission_references: \
@@ -251,6 +252,7 @@ impl Specify {
                 _ => (
                     intervention.unwrap_or_else(|| self.0.ports.run.clone()),
                     PendingReview::default(),
+                    super::PendingDraft::default(),
                 ),
             };
             let (outcome, reply) = self
@@ -280,7 +282,13 @@ impl Specify {
                         _ => Err(INVALID),
                     });
                 } else if review.is_none() {
-                    draft = Some((mission, req, reply));
+                    if let Some(mut content) = specification.get().cloned() {
+                        context::validate_content(&mut content)?;
+                        context::scope(&content, &mission)?;
+                        structured_draft = Some(content);
+                    } else if cfg!(test) && self.0.tools.get().is_none() {
+                        draft = Some((mission, req, reply));
+                    }
                 }
             }
             outcome
@@ -291,6 +299,7 @@ impl Specify {
         let mission = job.mission.clone();
         let stopping = stop.clone();
         let selection = job.turn.selection.clone();
+        let expected = job.revision;
         let (completed, saved) = self
             .write(move |c| {
                 let user: bool = c.query_row(
@@ -310,7 +319,21 @@ impl Specify {
                     Some(candidate) if state == "completed" && review.is_none() => {
                         store::publish_references(c, &mission, &id, &selection, candidate)?
                     }
-                    _ => None,
+                    _ => match structured_draft {
+                        Some(mut content)
+                            if state == "completed"
+                                && store::editable(c, &mission).is_ok_and(|n| n == expected) =>
+                        {
+                            if expected != 0 && content.verification_check.is_none() {
+                                content.verification_check =
+                                    store::revision(c, &mission, expected)?
+                                        .content
+                                        .verification_check;
+                            }
+                            Some(store::save(c, &mission, expected, &content, None, Some(&id))?.1)
+                        }
+                        _ => None,
+                    },
                 };
                 if c.execute(
                     "UPDATE specify_turns SET state=?,error=?,dispatch_evidence=?
