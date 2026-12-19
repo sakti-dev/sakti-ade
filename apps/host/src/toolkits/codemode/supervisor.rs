@@ -45,6 +45,8 @@ pub(crate) const MAX_CONCURRENT_HELPERS: usize = 4;
 static SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_HELPERS);
 const GRACE: Duration = Duration::from_secs(2);
 type Result<T> = std::result::Result<T, String>;
+pub(crate) type WriteLeaseFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Box<dyn Send>>> + Send + 'a>>;
 type Reply<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
 
 pub(crate) trait SupervisorEvents: Send + Sync {
@@ -55,9 +57,23 @@ pub(crate) trait SupervisorEvents: Send + Sync {
 pub(crate) struct NoopEvents;
 impl SupervisorEvents for NoopEvents {}
 
-/// Implementations receive only explicitly named role grants. A dropped future
-/// must revoke outstanding work; irreversible work needs its own admission fence.
+tokio::task_local! { pub(crate) static CALL_ORDINAL: u32; }
+tokio::task_local! { pub(crate) static PARENT_DOMAIN: Arc<dyn DomainDispatcher>; }
+/// Implementations receive only named grants; irreversible effects need an admission fence.
 pub(crate) trait DomainDispatcher: Send + Sync {
+    fn core_write_guard<'a>(&'a self, _cancel: watch::Receiver<bool>) -> WriteLeaseFuture<'a> {
+        Box::pin(async { Ok(Box::new(()) as Box<dyn Send>) })
+    }
+    fn filter_core(&self, _name: &str, _args: &Value, value: Value) -> Result<Value> {
+        Ok(value)
+    }
+    fn docs(&self, _role: CodemodeRole) -> Vec<super::declarations::ToolDoc> {
+        Vec::new()
+    }
+    fn current(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+
     fn names(&self, role: CodemodeRole) -> Vec<String>;
     fn dispatch<'a>(
         &'a self,
@@ -166,6 +182,7 @@ struct Run {
     input: Input,
     catalog: CatalogMeta,
     domains: BTreeSet<String>,
+    discovery: CodemodeRegistry,
 }
 impl Run {
     fn notify(&self, c: &Connection) -> Result<()> {
@@ -277,6 +294,34 @@ impl Supervisor {
                 catalog.tools.push(n);
             }
         }
+        // Discovery is per-run and separate from the core executor. Documented domain
+        // names never enter the registry which authorizes a core filesystem binding.
+        let mut discovery = CodemodeRegistry {
+            tools: ctx.registry.tools.clone(),
+            namespaces: ctx.registry.namespaces.clone(),
+            locks: Default::default(),
+        };
+        if let Some(d) = &ctx.domain {
+            for doc in d.docs(role) {
+                if !domains.contains(&doc.name)
+                    || doc.is_mcp
+                    || discovery.tools.contains_key(&doc.name)
+                {
+                    return Err("invalid domain declaration".into());
+                }
+                if let Some(ns) = &doc.namespace {
+                    namespaces.insert(ns.clone());
+                    discovery.namespaces.entry(ns.clone()).or_insert_with(|| {
+                        super::catalog::ns(
+                            ns,
+                            "Role-specific Host bindings.",
+                            "Use the exact granted signatures.",
+                        )
+                    });
+                }
+                discovery.tools.insert(doc.name.clone(), doc);
+            }
+        }
         catalog.namespaces.extend(namespaces);
         let run = Arc::new(Run {
             id: Uuid::new_v4().to_string(),
@@ -287,6 +332,7 @@ impl Supervisor {
             input,
             catalog,
             domains,
+            discovery,
         });
         let this = self.clone();
         let (caller, dropped) = oneshot::channel::<()>();
@@ -561,7 +607,7 @@ impl Calls {
                     HelperToHost::Finished(result) => return Ok(result),
                     HelperToHost::DiscoveryCall{call_id,args} => {
                         self.check_id(call_id)?;
-                        let outcome = match r.ctx.registry.handle_api_call(r.ctx.policy.role,&args) {
+                        let outcome = match r.discovery.handle_api_call(r.ctx.policy.role,&args) {
                             Ok(text)=> DiscoveryOutcome::Ok{text}, Err(message)=>DiscoveryOutcome::Err{message}
                         };
                         input.send(HostToHelper::DiscoveryResult{call_id,outcome}).await.map_err(err)?;
@@ -578,11 +624,12 @@ impl Calls {
                             continue;
                         };
                         r.ctx.events.on_tool_started(child.tool.clone());
+                        let ordinal=child.tool.ordinal;
                         self.active.insert(call_id,child);
                         let r = r.clone();
                         let cap = cap.clone();
                         self.jobs.spawn(async move {
-                            let outcome = dispatch(&r,&name,args,cap).await;
+                            let outcome = CALL_ORDINAL.scope(ordinal,dispatch(&r,&name,args,cap)).await;
                             (call_id,outcome)
                         });
                     }
@@ -737,6 +784,11 @@ async fn dispatch(
     if *stop.borrow() || Instant::now() >= r.deadline {
         return denied("Script stopped");
     }
+    if let Some(domain) = &r.ctx.domain
+        && !domain.current().await
+    {
+        return denied("Grant revoked");
+    }
     if r.domains.contains(name) {
         let Some(d) = &r.ctx.domain else {
             return denied("Missing domain grant");
@@ -744,18 +796,43 @@ async fn dispatch(
         let cancel = stop.clone();
         return tokio::select! {biased;
             _ = stopping(&mut stop) => denied("Script stopped"),
-            v = d.dispatch(r.ctx.policy.role,name,args,cancel) => match v {
-                Ok(value)=>ToolOutcome::Ok{value},Err(e)=>denied(&e)
+            v = PARENT_DOMAIN.scope(d.clone(),d.dispatch(r.ctx.policy.role,name,args,cancel)) => match v {
+                Ok(value) if d.current().await && !*stop.borrow()=>ToolOutcome::Ok{value},
+                Ok(_)=>denied("Grant revoked"),Err(e)=>denied(&e)
             }
         };
     }
+    let guard = if matches!(name, "edit" | "write" | "move" | "rm")
+        && let Some(d) = &r.ctx.domain
+    {
+        match d.core_write_guard(stop.clone()).await {
+            Ok(guard) => Some(guard),
+            Err(e) => return denied(&e),
+        }
+    } else {
+        None
+    };
     match r
         .ctx
         .registry
-        .execute_core_guarded(&r.ctx.policy, name, args, &Index(r.ctx.index.clone()), stop)
+        .execute_core_leased(
+            &r.ctx.policy,
+            name,
+            args.clone(),
+            &Index(r.ctx.index.clone()),
+            stop,
+            guard,
+        )
         .await
     {
-        Ok(value) => ToolOutcome::Ok { value },
+        Ok(value) => match &r.ctx.domain {
+            Some(d) if !d.current().await => denied("Grant revoked"),
+            Some(d) => match d.filter_core(name, &args, value) {
+                Ok(value) => ToolOutcome::Ok { value },
+                Err(e) => denied(&e),
+            },
+            None => ToolOutcome::Ok { value },
+        },
         Err(e) => ToolOutcome::Err {
             code: e.0["code"].as_str().unwrap_or("tool_error").into(),
             message: e.0["message"]

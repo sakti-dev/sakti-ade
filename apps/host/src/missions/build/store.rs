@@ -119,6 +119,7 @@ pub(super) async fn mark(s: &Builds, bid: &str, pid: &str, state: S, err: Option
 }
 pub(super) async fn aggregate(s: &Builds, mid: &str, stopped: bool) -> Res<()> {
     let mid = mid.to_owned();
+    let reserve = s.graph_reservation.get().copied();
     s.db(move |c| {
         let t = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let b = current(&t, &mid)?.ok_or(DB)?;
@@ -136,6 +137,11 @@ pub(super) async fn aggregate(s: &Builds, mid: &str, stopped: bool) -> Res<()> {
             "UPDATE build_authorizations SET state=?,error=? WHERE build_id=?",
             params![state, error, b.build_id],
         )?;
+        if state == "ready"
+            && let Some(reserve) = reserve
+        {
+            reserve(&t, &mid, &b.build_id)?;
+        }
         t.commit()?;
         if let Some(code) = error {
             tracing::warn!(event = "build_preparation_finished", mission_id = %mid,

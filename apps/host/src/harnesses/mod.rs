@@ -168,6 +168,17 @@ impl Harnesses {
                     if !enabled {
                         return Err(pre(E::Unavailable));
                     }
+                    if tools.as_ref().is_some_and(|g| g.is_codemode()) && rec.key() != "pi" {
+                        return Err(pre(E::PolicyUnsupported));
+                    }
+                    let req = if let Some(grant) = &tools {
+                        grant
+                            .prepare_notifications(req)
+                            .await
+                            .map_err(|_| pre(E::Protocol))?
+                    } else {
+                        req
+                    };
                     let prompt = turn::text_input(&req, &h.0.root).map_err(pre)?;
                     let role = roles::Route::admit(&req, rec, tools.as_deref()).map_err(pre)?;
                     let purpose = match req.purpose {
@@ -193,7 +204,21 @@ impl Harnesses {
                         .into_iter()
                         .take(5)
                     {
-                        let outcome = if rec.key() == "codex" {
+                        let outcome = if let Some(g) = tools.as_ref().filter(|g| g.is_codemode()) {
+                            // Never downgrade to a native or legacy tool catalog, including on retry.
+                            return providers::pi::session::exchange_codemode(
+                                &h.0.root,
+                                &req.cwd,
+                                rec,
+                                &path,
+                                &input,
+                                (stop.clone(), h.0.stop.subscribe()),
+                                g,
+                            )
+                            .await?
+                            .completion
+                            .ok_or_else(|| turn::fail(E::Protocol, true));
+                        } else if rec.key() == "codex" {
                             providers::codex::exchange(
                                 &h.0.root,
                                 &req.cwd,

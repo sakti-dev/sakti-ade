@@ -208,6 +208,7 @@ impl Specify {
         let mut review = None;
         let mut structured_draft = None;
         let mut proposed = None;
+        let launch = std::sync::Arc::new(std::sync::OnceLock::new());
         let stopped = *stop.borrow();
         let result = if stopped {
             End::HostStop
@@ -234,26 +235,56 @@ impl Specify {
             // Revision zero has no delivery gate yet. It can propose files,
             // but never request Build approval.
             let selections = PendingReferences::default();
-            let (run, pending, specification) = match self.0.tools.get() {
-                Some(tools) if mission.phase == MissionPhase::Specify => {
-                    req.instructions.push_str(
+            let (run, pending, specification) = if let Some(unified) = self.0.unified.get()
+                && req.selection.configuration.agent_id == "pi"
+            {
+                let review = PendingReview::default();
+                let draft = super::PendingDraft::default();
+                let bound = unified(super::UnifiedTurn {
+                    mission: mission.clone(),
+                    turn: job.turn.clone(),
+                    request: req.clone(),
+                    revision: job.revision,
+                    launch: launch.clone(),
+                    references: selections.clone(),
+                    validate: references::validator(&mission),
+                    draft: draft.clone(),
+                    review: review.clone(),
+                })
+                .await;
+                let run = bound.unwrap_or_else(|_| {
+                    std::sync::Arc::new(|_, _, _| {
+                        Box::pin(async {
+                            Err(sakti_runtime_contract::RunFailure {
+                                code: E::PolicyUnsupported,
+                                dispatch: DispatchState::NotDispatched,
+                            })
+                        })
+                    })
+                });
+                (run, review, draft)
+            } else {
+                match self.0.tools.get() {
+                    Some(tools) if mission.phase == MissionPhase::Specify => {
+                        req.instructions.push_str(
                         "\nA Host-offered review request can include propose_mission_references: \
                          stage one complete replacement list for human review. This never approves. \
                          Without the tool, discuss the draft normally.",
                     );
-                    tools(
-                        &mission,
-                        &req,
-                        job.revision,
-                        selections.clone(),
-                        references::validator(&mission),
-                    )
+                        tools(
+                            &mission,
+                            &req,
+                            job.revision,
+                            selections.clone(),
+                            references::validator(&mission),
+                        )
+                    }
+                    _ => (
+                        intervention.unwrap_or_else(|| self.0.ports.run.clone()),
+                        PendingReview::default(),
+                        super::PendingDraft::default(),
+                    ),
                 }
-                _ => (
-                    intervention.unwrap_or_else(|| self.0.ports.run.clone()),
-                    PendingReview::default(),
-                    super::PendingDraft::default(),
-                ),
             };
             let (outcome, reply) = self
                 .invoke(&job.id, req.clone(), stop.clone(), Some(run))
@@ -300,6 +331,7 @@ impl Specify {
         let stopping = stop.clone();
         let selection = job.turn.selection.clone();
         let expected = job.revision;
+        let finish_unified = self.0.finish_unified.get().copied();
         let (completed, saved) = self
             .write(move |c| {
                 let user: bool = c.query_row(
@@ -342,6 +374,15 @@ impl Specify {
                 )? != 1
                 {
                     return Err(STORE);
+                }
+                if let Some(finish) = finish_unified {
+                    let matched = if launch.get().is_some() {
+                        let (_, accepted) = super::unified::accepted(c, &id)?;
+                        accepted == Some(super::unified::stamp(c, &mission)?)
+                    } else {
+                        true
+                    };
+                    finish(c, &id, state == "completed" && matched, launch.get())?;
                 }
                 crate::db::activity::finish(c, crate::db::activity::Scope::Specify, &id)?;
                 if state == "completed"

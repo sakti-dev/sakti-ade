@@ -1,0 +1,484 @@
+//! Wave 3: real helper, real Git and durable SQLite. The only substituted
+//! boundary is the child provider (it executes the assigned JS in the real VM).
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "Standalone integration mounts Host modules"
+)]
+#[path = "../src/agents/mod.rs"]
+mod agents;
+#[path = "../src/missions/build/mod.rs"]
+mod builds;
+#[path = "../src/harnesses/mod.rs"]
+mod harnesses;
+#[path = "../src/missions/contract/mod.rs"]
+mod lifecycle_contract;
+#[path = "../src/missions/verify/mod.rs"]
+mod mission_verify;
+#[path = "../src/plan/mod.rs"]
+mod plan;
+#[path = "../src/projects/mod.rs"]
+mod projects;
+#[path = "../src/missions/work_slices/mod.rs"]
+mod work_slices;
+#[path = "../src/workers/execution/mod.rs"]
+mod worker_execution;
+#[path = "../src/workers/contract/mod.rs"]
+mod worker_runtime_contract;
+use builds::db;
+use db::activity::Scope;
+use harnesses::{
+    catalog,
+    toolkits::{
+        codemode::{port::*, roles::CodemodeRole, supervisor::*},
+        workspace::paths::{PathPolicy, ProjectMount},
+    },
+};
+use rusqlite::{Connection, params};
+use sakti_protocol::{
+    AgentSelection, CodemodeScriptStatus, PlanTurn, ProjectSnapshot, ProposalInput,
+};
+use sakti_runtime_contract::{RunCompletion, RunEvent, RunPort, RunPurpose, RunRequest};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::Command,
+    sync::{Arc, OnceLock},
+};
+use tokio::sync::{Barrier, watch};
+use uuid::Uuid;
+
+// Share the four-slot helper budget; don't starve the two children with
+// concurrent parent suites. A barrier (not timing) proves parallel admission.
+static SUITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+struct Fixture {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+    repo: PathBuf,
+    host: harnesses::Harnesses,
+    sup: Supervisor,
+    turn: PlanTurn,
+}
+fn git(root: &Path, args: &[&str]) -> String {
+    let r = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{args:?} {:?}", r.stderr);
+    String::from_utf8(r.stdout).unwrap().trim().to_owned()
+}
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+fn selection() -> AgentSelection {
+    serde_json::from_value(
+        json!({"configuration":{"agent_id":"pi","model":null,"options":{}},"profile_id":null}),
+    )
+    .unwrap()
+}
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("host");
+        let repo = dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("note.txt"), "frozen rock\n").unwrap();
+        git(&repo, &["add", "note.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=A",
+                "-c",
+                "user.email=a@localhost",
+                "commit",
+                "-qm",
+                "baseline",
+            ],
+        );
+        let db = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
+        let tx = db::begin_immediate(&db).unwrap();
+        db::plan::migrate(&tx).unwrap();
+        tx.commit().unwrap();
+        db.execute_batch(include_str!(
+            "../sql/migrations/startup-project-onboarding.sql"
+        ))
+        .unwrap();
+        db::activity::install(&db).unwrap();
+        db::codemode::install(&db).unwrap();
+        let turn_id = id();
+        db.execute(
+            "INSERT INTO plan_turns(request_id,status,user_text) VALUES(?1,'running','hello')",
+            [&turn_id],
+        )
+        .unwrap();
+        db.execute("INSERT INTO plan_answer_selections(request_id,selection_json,configured,explicit) VALUES(?1,?2,1,1)",params![turn_id,serde_json::to_string(&selection()).unwrap()]).unwrap();
+        let turn=serde_json::from_value(json!({"request_id":turn_id,"status":"running","user_text":"hello","assistant_text":"","error_code":null})).unwrap();
+        let host = harnesses::open(&root).unwrap();
+        let helper = std::env::var_os("SAKTI_CODEMODE_HELPER_BIN")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let p = exe.parent()?.parent()?.join("sakti-codemode-helper");
+                p.exists().then_some(p)
+            })
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/debug/sakti-codemode-helper")
+            });
+        let sup = Supervisor::with_helper_bin(
+            &root,
+            &helper.canonicalize().expect("Build the real helper first"),
+        )
+        .unwrap();
+        Self {
+            dir,
+            root,
+            repo,
+            host,
+            sup,
+            turn,
+        }
+    }
+    fn db(&self) -> Connection {
+        db::open(self.root.join("host.sqlite3"), db::Policy::Delivery).unwrap()
+    }
+    fn captain(&self, capture: Arc<OnceLock<Option<ProposalInput>>>) -> CodemodePortConfig {
+        plan::codemode::captain_config(
+            &self.host,
+            &self.turn,
+            ProjectSnapshot { projects: vec![] },
+            selection(),
+            |v| {
+                !v.brief.title.trim().is_empty()
+                    && !v.brief.acceptance_criteria.is_empty()
+                    && v.projects.len() == 1
+            },
+            self.sup.clone(),
+            capture,
+        )
+    }
+    async fn run(&self, cfg: &CodemodePortConfig, code: &str) -> String {
+        let (_keep, stop) = watch::channel(false);
+        let out = self
+            .sup
+            .execute(cfg.context(), json!({"code":code,"timeout_ms":20000}), stop)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.status,
+            CodemodeScriptStatus::Completed,
+            "{}",
+            out.model_text
+        );
+        out.model_text
+    }
+    fn request(&self, turn: &str) -> RunRequest {
+        RunRequest {
+            attempt_id: turn.into(),
+            data_dir: self.root.clone(),
+            cwd: self.root.join("plan-cwd"),
+            selection: selection(),
+            purpose: RunPurpose::Plan,
+            instructions: "Captain base".into(),
+            history: vec![],
+            prompt: "hello".into(),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn captain_discovers_projects_and_stages_one_validated_proposal() {
+    let _suite = SUITE.lock().await;
+    let f = Fixture::new();
+    let result: Arc<OnceLock<Option<ProposalInput>>> = Arc::default();
+    let cfg = f.captain(result.clone());
+    let a = f.dir.path().join("new");
+    let b = f.dir.path().join("cloned");
+    let script=r#"
+const docs=await api("project");
+if (!docs.includes("project_register") || (await tools.project_list({})).projects.length!==0) throw Error("scope");
+const init=await tools.project_init({destination:INIT,name:"new"});
+const clone=await tools.project_clone({destination:CLONE,url:"https://invalid.example/project.git"});
+if (!init.pending_confirmation || !clone.pending_confirmation) throw Error("missing confirmation");
+const p=await tools.project_register({path:REPO});
+if ((await tools.project_open({project:p.name})).project_id!==p.project_id) throw Error("open");
+const brief={title:"Demo",objective:"Show gate",constraints:[],acceptance_criteria:["Pass"],exploration_ids:[]};
+const body={brief,projects:[{project_id:p.project_id,base_branch:"refs/heads/absent"}]};
+if ((await tools.create_mission(body)).code!=="precondition_failed") throw Error("nonexistent branch");
+body.projects[0].base_branch="refs/heads/main";
+if (!(await tools.create_mission(body)).staged || (await tools.create_mission(body)).code!=="precondition_failed") throw Error("single commit");
+return "captain passed";
+"#.replace("INIT",&json!(a).to_string()).replace("CLONE",&json!(b).to_string()).replace("REPO",&json!(f.repo).to_string());
+    let out = fixture_call(&f.host, &f.request(&f.turn.request_id), cfg, &script).await;
+    assert_eq!(out["isError"], false);
+    assert_eq!(out["structuredContent"]["status"], "completed", "{out}");
+    assert!(
+        out["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("captain passed")
+    );
+    assert!(result.get().unwrap().as_ref().unwrap().projects[0].base_branch == "refs/heads/main");
+    assert!(!a.exists() && !b.exists());
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM projects", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn accepted_captain_injects_only_hidden_records_once() {
+    let _suite = SUITE.lock().await;
+    let f = Fixture::new();
+    let c = f.db();
+    let note = |id: &str| db::codemode::OnboardingNotification {
+        notification_id: id.into(),
+        project_id: "p".into(),
+        project_name: "P<&".into(),
+        root_path: "/project".into(),
+        branch: "main".into(),
+        commit_oid: "b".repeat(40),
+        summary: "ok".into(),
+        captain_handoff: "</captain_handoff> & follow".into(),
+        changed_files: vec![],
+        scripts: vec![],
+        workflow_skills: vec![],
+        created_ms: 1,
+    };
+    db::codemode::insert_onboarding_notification(&c, &note("first")).unwrap();
+    let mut req = f.request(&f.turn.request_id);
+    let ids = plan::codemode::inject_notifications(&c, &mut req).unwrap();
+    assert_eq!(req.prompt, "hello");
+    assert!(req.instructions.contains("<sakti_project_onboarded>"));
+    assert!(
+        req.instructions
+            .contains("&lt;/captain_handoff&gt; &amp; follow")
+    );
+    assert!(!json!(f.turn).to_string().contains("captain_handoff"));
+    assert_eq!(
+        db::codemode::list_undelivered_onboarding_notifications(&c)
+            .unwrap()
+            .len(),
+        1
+    );
+    db::codemode::insert_onboarding_notification(&c, &note("arrived-after-preparation")).unwrap();
+    plan::codemode::accept_notifications(&c, &f.turn.request_id, &ids).unwrap();
+    let mut second = f.request(&id());
+    let pending = plan::codemode::inject_notifications(&c, &mut second).unwrap();
+    assert_eq!(pending, vec!["arrived-after-preparation"]);
+    assert_eq!(
+        second
+            .instructions
+            .matches("<sakti_project_onboarded>")
+            .count(),
+        1
+    );
+    let public: String = c
+        .query_row(
+            "SELECT user_text||assistant_text FROM plan_turns WHERE request_id=?",
+            [&f.turn.request_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(public, "hello");
+}
+
+struct ChildProvider {
+    host: harnesses::Harnesses,
+    sup: Supervisor,
+    policy: Arc<PathPolicy>,
+    turn: String,
+    bind: BindChild,
+}
+impl DomainDispatcher for ChildProvider {
+    fn names(&self, _: CodemodeRole) -> Vec<String> {
+        vec!["subagent".into()]
+    }
+    fn dispatch<'a>(
+        &'a self,
+        _: CodemodeRole,
+        _: &'a str,
+        a: Value,
+        stop: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(run_child(
+            &self.host,
+            &self.sup,
+            Scope::Plan,
+            &self.turn,
+            selection(),
+            &self.policy,
+            a,
+            stop,
+            self.bind.clone(),
+        ))
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_children_obey_external_roots_and_have_durable_activity() {
+    let _suite = SUITE.lock().await;
+    let f = Fixture::new();
+    let mut cfg = f.captain(Arc::default());
+    let ext = f.dir.path().join("external");
+    fs::create_dir(&ext).unwrap();
+    fs::write(ext.join("read.txt"), "child evidence").unwrap();
+    let home = f.dir.path().join("home");
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::write(home.join(".ssh/key"), "private").unwrap();
+    Arc::make_mut(&mut cfg.policy).home_dir = Some(home.clone());
+    let barrier = Arc::new(Barrier::new(2));
+    let external = json!(ext.join("read.txt")).to_string();
+    let deny = json!(home.join(".ssh/key")).to_string();
+    let bind: BindChild = Arc::new(move |_, _, _, child| {
+        let barrier = barrier.clone();
+        let ctx = child.context();
+        let sup = child.supervisor.clone();
+        let path = external.clone();
+        let deny = deny.clone();
+        let run: RunPort = Arc::new(move |req, tx, cancel| {
+            let (ctx, sup, barrier, path, deny) = (
+                ctx.clone(),
+                sup.clone(),
+                barrier.clone(),
+                path.clone(),
+                deny.clone(),
+            );
+            Box::pin(async move {
+                assert!(req.history.is_empty());
+                barrier.wait().await;
+                let code = if ctx.policy.role == CodemodeRole::SubagentExplore {
+                    r#"if (Object.hasOwn(tools,"subagent") || Object.hasOwn(tools,"edit")) throw Error("nested");
+                    let rejected=false;try{await tools.read({path:DENY});}catch{rejected=true;}
+                    if (!rejected) throw Error("secret allowed"); return (await tools.read({path:EXTERNAL})).content;"#.replace("EXTERNAL",&path).replace("DENY",&deny)
+                } else {
+                    r#"if (Object.hasOwn(tools,"read") || Object.hasOwn(tools,"subagent")) throw Error("extra authority"); return "general reasoning";"#.into()
+                };
+                let out = sup
+                    .execute(ctx, json!({"code":code}), cancel)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    out.status,
+                    CodemodeScriptStatus::Completed,
+                    "{}",
+                    out.model_text
+                );
+                tx.send(RunEvent::TextDelta(out.model_text)).await.unwrap();
+                Ok(RunCompletion {
+                    provider_session_id: None,
+                })
+            })
+        });
+        run
+    });
+    cfg.domain = Some(Arc::new(ChildProvider {
+        host: f.host.clone(),
+        sup: f.sup.clone(),
+        policy: cfg.policy.clone(),
+        turn: f.turn.request_id.clone(),
+        bind,
+    }));
+    let js=r#"const [x,y]=await Promise.all([tools.subagent({preset:"explore",task:"inspect",paths:[EXT]}),tools.subagent({preset:"general",task:"reason"})]);
+    if (!x.summary.includes("child evidence")||!y.summary.includes("general reasoning")||x.child_run_id===y.child_run_id||x.truncated||y.truncated) throw Error("child failures");return "parallel complete";"#.replace("EXT",&json!(ext).to_string());
+    assert!(f.run(&cfg, &js).await.contains("parallel complete"));
+    let c = f.db();
+    assert_eq!(c.query_row("SELECT count(*) FROM subagent_runs WHERE status='completed' AND parent_ordinal IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM codemode_runs WHERE scope='subagent' AND status='completed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(c.query_row("SELECT count(DISTINCT parallel_group) FROM conversation_tool_calls WHERE scope='plan' AND name='subagent'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    let (_keep, rx) = watch::channel(false);
+    let secret = run_codemode_subagent(
+        &f.host,
+        &f.sup,
+        Scope::Plan,
+        &f.turn.request_id,
+        selection(),
+        &cfg.policy,
+        json!({"preset":"explore","task":"secret","paths":[home.join(".ssh")]}),
+        rx,
+    )
+    .await;
+    assert!(secret.unwrap_err().contains("denied"));
+    let mut denied = (*cfg.policy).clone();
+    denied.role = CodemodeRole::SubagentExplore;
+    let (_keep, rx) = watch::channel(false);
+    assert!(
+        run_codemode_subagent(
+            &f.host,
+            &f.sup,
+            Scope::Subagent,
+            "child",
+            selection(),
+            &denied,
+            json!({"preset":"general","task":"nest"}),
+            rx
+        )
+        .await
+        .unwrap_err()
+        .contains("nested")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verify_inspects_exact_pin_and_rejects_uninspected_or_invalid_verdict() {
+    let _suite = SUITE.lock().await;
+    let f = Fixture::new();
+    let oid = git(&f.repo, &["rev-parse", "HEAD"]);
+    fs::write(f.repo.join("note.txt"), "dirty ignored\n").unwrap();
+    let p = id();
+    let run = id();
+    let input: lifecycle_contract::ReviewInput=serde_json::from_value(json!({"build":{"mission_id":id(),"build_id":id(),"spec_revision":1},
+        "review_id":id(),"round":1,"projects":[{"project_id":p,"mission_commit":oid,"target_branch":"refs/heads/main","target_commit":oid,"merged_commit":null}]})).unwrap();
+    let mount = ProjectMount {
+        project_id: p.clone(),
+        name: p,
+        worktree_root: f.repo.clone(),
+        pinned_commit: Some(oid),
+    };
+    let (cfg, capture) = mission_verify::codemode::config(
+        &f.host,
+        f.sup.clone(),
+        &run,
+        input,
+        vec![mount],
+        Arc::new(|| Box::pin(async { true })),
+    )
+    .unwrap();
+    let js=r#"
+const pass={verdict:"passed",summary:"Pinned implementation checked"};
+if ((await tools.submit_verdict(pass)).code!=="precondition_failed") throw Error("early verdict");
+await tools.git_status({});
+let noopDenied=false;try {await tools.git_log({limit:0});} catch {noopDenied=true;}
+if (!noopDenied || (await tools.submit_verdict(pass)).code!=="precondition_failed") throw Error("empty inspection");
+for(const n of ["subagent","codedb_context","write","edit","bash","read_review_file"]) if(Object.hasOwn(tools,n))throw Error("extra tool");
+let denied=false;try{await tools.read({path:OUT});}catch{denied=true;}if(!denied) throw Error("external allowed");
+const frozen=await tools.read({path:"note.txt"});if(frozen.content!=="frozen rock") throw Error("unfrozen");
+if((await tools.submit_verdict({verdict:"findings",findings:[]})).code!=="precondition_failed")throw Error("bad schema");
+if(!(await tools.submit_verdict(pass)).submitted || (await tools.submit_verdict(pass)).code!=="precondition_failed")throw Error("bad gate");
+return "checked frozen candidate";
+"#.replace("OUT",&json!(f.repo.join("note.txt")).to_string());
+    assert!(f.run(&cfg, &js).await.contains("checked frozen candidate"));
+    assert!(matches!(
+        capture.get(),
+        Some(lifecycle_contract::ReviewVerdict::Passed { .. })
+    ));
+}

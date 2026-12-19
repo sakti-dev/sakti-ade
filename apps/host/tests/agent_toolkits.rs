@@ -174,7 +174,7 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
             prefs,
             &json!({
                 "request_id":id(),"expected_revision":revision,"pinned_agent_ids":[],
-                "default_selection":null,"plan_selection":selected
+                "default_selection":null,"plan_selection":null
             }),
             200,
         )
@@ -204,19 +204,20 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     )
     .await;
     let preflight = host.get(&route).await;
-    assert_eq!(
-        preflight["changes"]["entries"],
-        json!(["M  source.txt", "?? notes.txt"])
-    );
-    let start =
-        json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":false});
-    let created = host.post(&route, &json!({"action":"prepare"}), 200).await;
+    // No blocking pre-flight dirty modal; dirty paths surface inside the live session.
+    assert_eq!(preflight["changes"]["entries"], json!([]));
+    // Legacy auto-commit on start is forbidden; dirty commits require explicit confirmation.
+    host.post(
+        &route,
+        &json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":true}),
+        409,
+    )
+    .await;
+    // Wave 3 starts Onboarding immediately in a detached worktree at HEAD.
+    let created = host.post(&route, &json!({"action":"prepare"}), 202).await;
     let mission_id = created["mission_id"].as_str().unwrap();
+    assert_eq!(created["status"], "running");
     assert_ne!(mission_id, project["project_id"].as_str().unwrap());
-    assert_eq!(
-        host.post(&route, &json!({"action":"prepare"}), 200).await,
-        created
-    );
     let mission = format!("/v1/missions/{mission_id}");
     let detail = host.get(&mission).await;
     assert_eq!(detail["phase"], "onboarding");
@@ -226,139 +227,61 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     assert_eq!(board["cards"][0]["mission_id"], mission_id);
     assert_eq!(board["cards"][0]["column"], "in_progress");
     let route = format!("{mission}/onboarding");
-    fs::write(checkout.join("notes.txt"), "changed after preflight").unwrap();
-    host.post(&route, &start, 409).await;
-    let preflight = host.get(&route).await;
-    host.post(
-        &route,
-        &json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":false}),
-        202,
-    )
-    .await;
-    let question = host
-        .poll(&route, |value| value["session"]["state"] == "discussing")
+    // Unenrolled runtime (mistral-vibe) fails closed without touching the main checkout.
+    let failed = host
+        .poll(&route, |value| value["session"]["state"] == "failed")
         .await;
+    assert_eq!(
+        failed["session"]["dirty_checkout"],
+        json!(["M  source.txt", "?? notes.txt"])
+    );
     assert!(
-        question["session"]["history"][0]["assistant"]
+        failed["session"]["notice"]
             .as_str()
             .unwrap()
-            .contains("setup scope")
+            .contains("Code Mode")
     );
-    assert!(question["session"]["proposal"].is_null());
+    let path = case.0.join("data/onboarding-worktrees").join(mission_id);
+    assert!(path.is_dir());
     assert!(!checkout.join("AGENTS.md").exists());
-    host.post(&route, &json!({"action":"confirm","proposal_id":id()}), 409)
-        .await;
-    host.post(
-        &route,
-        &json!({"action":"message","text":"Yes, that is the project."}),
-        202,
-    )
-    .await;
-    host.poll(&route, |value| value["session"]["state"] == "discussing")
-        .await;
-    host.post(
-        &route,
-        &json!({"action":"message","text":"Use make check"}),
-        202,
-    )
-    .await;
-    let proposal = host
-        .poll(&route, |value| {
-            value["session"]["proposal"]["id"].is_string()
-        })
-        .await;
-    assert_eq!(proposal["session"]["state"], "discussing");
-    assert!(!proposal.to_string().contains(&skill_id));
-    assert!(!checkout.join("AGENTS.md").exists());
-    let confirm = json!({"action":"confirm","proposal_id":proposal["session"]["proposal"]["id"]});
-    host.post(&route, &confirm, 202).await;
-    let ready = host
-        .poll(&route, |value| value["session"]["state"] == "ready")
-        .await;
-    let path = case.0.join("data/onboarding-worktrees").join(format!(
-        "{mission_id}-{}",
-        proposal["session"]["proposal"]["id"].as_str().unwrap()
-    ));
-    assert_eq!(
-        ready["session"]["changes"]["unstaged"]["entries"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    assert!(path.join("AGENTS.md").is_file());
-    assert!(!checkout.join("AGENTS.md").exists());
-    assert!(!checkout.join(".agents/sakti.json").exists());
-    host.stop().await;
-
-    let host = Host::start(&case).await;
-    assert_eq!(host.get(&route).await, ready);
-    let complete = json!({"action":"complete","attempt":ready["session"]["attempt"]});
-    fs::write(path.join("AGENTS.md"), "Modified after review").unwrap();
-    host.post(&route, &complete, 409).await;
-    fs::write(
-        path.join("AGENTS.md"),
-        "# Project instructions\n\nRun make check.\n",
-    )
-    .unwrap();
-    host.post(&route, &complete, 200).await;
-    assert_eq!(
-        git(
-            &checkout,
-            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
-        ),
-        ".agents/sakti.json\nAGENTS.md"
-    );
-    assert_eq!(
-        git(&checkout, &["log", "-1", "--format=%ae"]),
-        "setup@example.invalid"
-    );
     assert_eq!(
         git(&checkout, &["diff", "--cached", "--name-only"]),
         "source.txt"
     );
-    assert_eq!(
-        fs::read_to_string(checkout.join("notes.txt")).unwrap(),
-        "changed after preflight"
-    );
-    assert_eq!(
-        host.get(&route).await["session"]["workflow_summary"],
-        "- Build: tdd\n"
-    );
-    let head = git(&checkout, &["rev-parse", "HEAD"]);
-    host.post(&route, &complete, 200).await;
-    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), head);
-    assert_eq!(host.get(&route).await["session"]["state"], "done");
-    assert_eq!(host.get(&mission).await["phase"], "done");
-    let board = host.get("/v1/missions?view=board").await;
-    assert_eq!(board["cards"][0]["mission_id"], mission_id);
-    assert_eq!(board["cards"][0]["column"], "done");
-
-    let desktop = case.0.join("Desktop");
-    let project = host
-        .post("/v1/projects", &json!({"path":desktop}), 201)
-        .await;
-    let route = format!(
-        "/v1/projects/{}/onboarding",
-        project["project_id"].as_str().unwrap()
-    );
-    let preflight = host.get(&route).await;
+    assert!(checkout.join("notes.txt").is_file());
     host.post(
         &route,
-        &json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":true}),
-        202,
+        &json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":false}),
+        409,
     )
     .await;
-    host.poll(&route, |value| value["session"]["state"] == "discussing")
+    host.post(&route, &json!({"action":"confirm","proposal_id":id()}), 409)
         .await;
     assert_eq!(
-        git(
-            &desktop,
-            &["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]
-        ),
-        "notes.txt\nsource.txt"
+        host.post(&route, &json!({"action":"prepare"}), 200).await["status"],
+        "prepared"
     );
-    assert!(!desktop.join("AGENTS.md").exists());
+    host.stop().await;
+
+    let host = Host::start(&case).await;
+    let reloaded = host.get(&route).await;
+    assert_eq!(reloaded["mission_id"], mission_id);
+    assert_eq!(reloaded["session"]["state"], "failed");
+    assert!(path.is_dir());
+    assert!(!checkout.join("AGENTS.md").exists());
+    host.post(
+        &route,
+        &json!({"action":"cancel","attempt":reloaded["session"]["attempt"]}),
+        200,
+    )
+    .await;
+    assert!(!path.exists());
+    assert_eq!(host.get(&route).await["session"]["state"], "cancelled");
+    assert_eq!(
+        git(&checkout, &["diff", "--cached", "--name-only"]),
+        "source.txt"
+    );
+    assert!(checkout.join("notes.txt").is_file());
     host.stop().await;
 }
 

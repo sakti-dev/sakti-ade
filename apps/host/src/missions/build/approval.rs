@@ -7,6 +7,13 @@ use sakti_protocol::{
 };
 use std::collections::BTreeSet;
 const UNAPPROVED: Error = Error::Code("specification_not_approved");
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct ReviewedBuild {
+    #[serde(flatten)]
+    pub op: ApproveBuild,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub specify_commits: std::collections::BTreeMap<String, String>,
+}
 fn members(projects: &mut [ProposalProject]) -> Res<()> {
     if !(1..=8).contains(&projects.len()) {
         return Err(INVALID);
@@ -133,8 +140,20 @@ impl Builds {
     pub(super) async fn approve(
         &self,
         mid: String,
-        mut op: ApproveBuild,
+        reviewed: ReviewedBuild,
     ) -> Res<(bool, BuildPreparation)> {
+        let _lock = self.merge_lock(&mid).lock_owned().await;
+        let ReviewedBuild {
+            mut op,
+            specify_commits,
+        } = reviewed;
+        if specify_commits.len() > 8
+            || specify_commits
+                .iter()
+                .any(|(k, v)| id(k).ok().as_ref() != Some(k) || !git::oid(v))
+        {
+            return Err(INVALID);
+        }
         op.request_id = id(&op.request_id)?;
         if op.specification_revision == 0 {
             return Err(INVALID);
@@ -148,7 +167,14 @@ impl Builds {
             return Err(INVALID);
         }
         members(&mut op.projects)?;
-        let payload = store::encode(&op)?;
+        let payload = if specify_commits.is_empty() {
+            store::encode(&op)?
+        } else {
+            store::encode(&ReviewedBuild {
+                op: op.clone(),
+                specify_commits: specify_commits.clone(),
+            })?
+        };
         if let Some(b) = self
             .replay(&mid, &op.request_id, "approve", &payload)
             .await?
@@ -182,6 +208,28 @@ impl Builds {
                 code: BuildConflictCode::BaseChanged,
                 preview,
             })));
+        }
+        let mission = (self.ports.mission)(mid.clone())
+            .await
+            .map_err(Error::callback)?;
+        let (_keep, stop) = tokio::sync::watch::channel(false);
+        let (pins, _) = self
+            .reviewed_changes(&mission, &stop)
+            .await
+            .map_err(|_| Error::Code("worktree_conflict"))?;
+        if pins != specify_commits {
+            return Err(Error::Code("worktree_conflict"));
+        }
+        for p in &preview.projects {
+            if self.received_early(&mission.mission_id, &p.project_id)
+                && mission
+                    .projects
+                    .iter()
+                    .find(|item| item.project_id == p.project_id)
+                    .is_none_or(|original| original.base_commit != p.base_commit)
+            {
+                return Err(Error::Code("worktree_conflict"));
+            }
         }
         let m = mid.clone();
         let result = self.db(move|c| {

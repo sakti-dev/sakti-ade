@@ -193,6 +193,7 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
         )
     };
     let mut tools = match role {
+        Codemode(_) => return vec![super::codemode::port::descriptor()],
         Submission {
             value, inspection, ..
         } => {

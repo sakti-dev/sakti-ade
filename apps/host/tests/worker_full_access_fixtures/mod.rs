@@ -67,6 +67,10 @@ pub(crate) fn open(_: &Path) -> Result<Harnesses, String> {
     panic!("no Plan bootstrap in a Worker adapter test")
 }
 impl Harnesses {
+    pub(crate) fn root(&self) -> PathBuf {
+        self.0.root.clone()
+    }
+
     pub(crate) fn run_port(&self) -> sakti_runtime_contract::RunPort {
         panic!("no read-only runtime in a Worker adapter test")
     }

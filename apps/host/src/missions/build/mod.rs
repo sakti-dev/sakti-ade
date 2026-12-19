@@ -1,6 +1,12 @@
 //! Explicit Build authorization and recoverable, non-executing Git worktree preparation.
 
 mod approval;
+mod early;
+#[cfg_attr(
+    test,
+    allow(dead_code, reason = "Mounted separately by standalone Build tests")
+)]
+pub(crate) mod leader_graph;
 // The standalone Verify and Merge suites both mount Build, not the Host
 // root. Expose the same private SQLite setup to their stores during tests.
 #[cfg(test)]
@@ -28,10 +34,11 @@ pub(crate) mod reference_delivery;
 mod store;
 
 use std::{
+    collections::HashMap,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use sakti_protocol::{
@@ -53,12 +60,15 @@ pub(crate) struct Ports {
     pub(crate) project_location: Lookup<PathBuf>,
 }
 
+type ReserveGraph = fn(&rusqlite::Transaction<'_>, &str, &str) -> rusqlite::Result<()>;
 #[derive(Clone)]
 pub(crate) struct Builds {
     pub(crate) data: Arc<PathBuf>,
     pub(crate) ports: Ports,
     pub(crate) audited: watch::Sender<bool>,
     wake: Arc<Notify>,
+    locks: Arc<std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+    pub(crate) graph_reservation: Arc<std::sync::OnceLock<ReserveGraph>>,
     worker: Arc<Mutex<()>>,
     #[cfg(test)]
     pub(crate) inject: Arc<std::sync::Mutex<Option<&'static str>>>,
@@ -121,6 +131,8 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Builds, String> {
         ports,
         audited: watch::Sender::new(false),
         wake: Arc::new(Notify::new()),
+        locks: Arc::default(),
+        graph_reservation: Arc::default(),
         worker: Arc::new(Mutex::new(())),
         #[cfg(test)]
         inject: Arc::default(),
@@ -128,6 +140,18 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Builds, String> {
 }
 
 impl Builds {
+    pub(crate) fn merge_lock(&self, mission: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let slot = locks.entry(mission.to_owned()).or_default();
+        if let Some(lock) = slot.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        *slot = Arc::downgrade(&lock);
+        lock
+    }
+
     pub(crate) fn preparation_wake(&self) -> Arc<Notify> {
         self.wake.clone()
     }

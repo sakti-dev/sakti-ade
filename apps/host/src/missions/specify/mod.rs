@@ -5,6 +5,7 @@ mod dispatch;
 mod http;
 mod references;
 mod store;
+pub(crate) mod unified;
 
 use rusqlite::{Connection, TransactionBehavior};
 use sakti_protocol::{
@@ -35,12 +36,19 @@ pub(crate) struct Ports {
 
 #[derive(Clone)]
 pub(crate) struct Specify(Arc<Inner>);
-type PendingDraft = Arc<OnceLock<sakti_protocol::SpecificationContent>>;
-type PendingReview = Arc<OnceLock<u32>>;
+#[derive(Clone)]
+pub(crate) struct WeakSpecify(std::sync::Weak<Inner>);
+impl WeakSpecify {
+    pub(crate) fn upgrade(&self) -> Option<Specify> {
+        self.0.upgrade().map(Specify)
+    }
+}
+pub(crate) type PendingDraft = Arc<OnceLock<sakti_protocol::SpecificationContent>>;
+pub(crate) type PendingReview = Arc<OnceLock<u32>>;
 // Unset = no proposal, Some(None) = rejected/stale. Never turn a denied
 // proposal into an unrelated automatic save via the structured fallback.
-type PendingReferences = Arc<OnceLock<Option<serde_json::Value>>>;
-type CheckReferences = Arc<dyn Fn(&serde_json::Value) -> bool + Send + Sync>;
+pub(crate) type PendingReferences = Arc<OnceLock<Option<serde_json::Value>>>;
+pub(crate) type CheckReferences = Arc<dyn Fn(&serde_json::Value) -> bool + Send + Sync>;
 type LeaderTools = Arc<
     dyn Fn(
             &Mission,
@@ -61,7 +69,23 @@ type AdjustmentTools = Arc<
         + Sync,
 >;
 
+pub(crate) struct UnifiedTurn {
+    pub mission: Mission,
+    pub turn: sakti_protocol::MissionTurn,
+    pub request: RunRequest,
+    pub revision: u32,
+    pub references: PendingReferences,
+    pub validate: CheckReferences,
+    pub draft: PendingDraft,
+    pub review: PendingReview,
+    pub launch: Arc<OnceLock<serde_json::Value>>,
+}
+type UnifiedTools = Arc<dyn Fn(UnifiedTurn) -> PortFuture<RunPort> + Send + Sync>;
+type FinishUnified =
+    fn(&Connection, &str, bool, Option<&serde_json::Value>) -> rusqlite::Result<()>;
 struct Inner {
+    unified: OnceLock<UnifiedTools>,
+    finish_unified: OnceLock<FinishUnified>,
     root: PathBuf,
     ports: Ports,
     tools: OnceLock<LeaderTools>,
@@ -126,6 +150,8 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Specify, String> {
     let service = Specify(Arc::new(Inner {
         root,
         ports,
+        unified: OnceLock::new(),
+        finish_unified: OnceLock::new(),
         tools: OnceLock::new(),
         adjustments: OnceLock::new(),
         wake: Notify::new(),
@@ -159,6 +185,26 @@ pub(crate) fn valid_tool_draft(
 }
 
 impl Specify {
+    pub(crate) fn downgrade(&self) -> WeakSpecify {
+        WeakSpecify(Arc::downgrade(&self.0))
+    }
+
+    #[allow(dead_code, reason = "Installed by joined Host")]
+    pub(crate) fn install_unified(
+        &self,
+        f: UnifiedTools,
+        finish: fn(&Connection, &str, bool, Option<&serde_json::Value>) -> rusqlite::Result<()>,
+    ) -> Result<(), String> {
+        self.0
+            .finish_unified
+            .set(finish)
+            .map_err(|_| "Leader settlement already installed")?;
+        self.0
+            .unified
+            .set(f)
+            .map_err(|_| "Unified Leader already installed".into())
+    }
+
     #[allow(dead_code, reason = "Standalone Specify tests have no managed harness")]
     pub(crate) fn install_tools(&self, tools: LeaderTools) -> Result<(), String> {
         self.0
@@ -241,4 +287,14 @@ impl Specify {
         .await
         .map_err(|e| e.code().to_owned())
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code, reason = "Used by the joined Leader integration test")]
+pub(crate) fn unified_history_for_test(
+    c: &Connection,
+    m: &Mission,
+    before: &str,
+) -> Result<Vec<sakti_runtime_contract::ContextExchange>, String> {
+    store::history(c, m, before).map_err(|e| e.code().into())
 }

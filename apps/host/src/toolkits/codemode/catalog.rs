@@ -32,7 +32,7 @@ fn ty(s: &str) -> Value {
     }
 }
 
-pub(super) fn object(fields: &str) -> Value {
+pub(crate) fn object(fields: &str) -> Value {
     let mut props = json!({});
     let mut required = Vec::new();
     for field in fields.split_whitespace() {
@@ -46,7 +46,7 @@ pub(super) fn object(fields: &str) -> Value {
     json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
 }
 
-pub(super) fn doc(
+pub(crate) fn doc(
     name: &str,
     namespace: Option<&str>,
     summary: &str,

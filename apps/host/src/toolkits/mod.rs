@@ -3,6 +3,7 @@ mod activity;
 mod adjustment;
 pub(crate) mod codemode;
 mod domain;
+pub(crate) use domain::missions as captain_missions;
 pub(crate) mod mcp;
 mod schema;
 pub(crate) mod scripts;
@@ -103,6 +104,7 @@ fn submission_for(
     )
 }
 
+#[allow(dead_code, reason = "Legacy onboarding integration entry point")]
 pub(crate) fn onboarding_submission(
     host: &Harnesses,
     request: &RunRequest,
@@ -200,7 +202,16 @@ pub(crate) fn leader(
 }
 
 fn bind(host: &Harnesses, operation: &str, selection: AgentSelection, role: Role) -> RunPort {
-    host.scoped_port(Some(Arc::new(Grant {
+    host.scoped_port(Some(grant_for(host, operation, selection, role)))
+}
+
+fn grant_for(
+    host: &Harnesses,
+    operation: &str,
+    selection: AgentSelection,
+    role: Role,
+) -> Arc<Grant> {
+    Arc::new(Grant {
         root: host.0.root.clone(),
         host: Some(host.clone()),
         stop: OnceLock::new(),
@@ -211,7 +222,8 @@ fn bind(host: &Harnesses, operation: &str, selection: AgentSelection, role: Role
         claimed: AtomicBool::new(false),
         revoked: AtomicBool::new(false),
         skills: OnceLock::new(),
-    })))
+        notifications: OnceLock::new(),
+    })
 }
 
 pub(crate) type Explore =
@@ -280,7 +292,17 @@ pub(crate) fn rework(
     (bind(host, operation, selection, role), result)
 }
 
+pub(crate) fn codemode(
+    host: &Harnesses,
+    operation: &str,
+    selection: AgentSelection,
+    config: codemode::port::CodemodePortConfig,
+) -> RunPort {
+    bind(host, operation, selection, Role::Codemode(Arc::new(config)))
+}
+
 enum Role {
+    Codemode(Arc<codemode::port::CodemodePortConfig>),
     Plan {
         native: Option<NativePlan>,
         projects: Vec<(String, String)>,
@@ -347,9 +369,65 @@ pub(super) struct Grant {
     claimed: AtomicBool,
     revoked: AtomicBool,
     skills: OnceLock<Option<skill_reader::Catalog>>,
+    notifications: OnceLock<Vec<String>>,
 }
 
 impl Grant {
+    pub(super) async fn prepare_notifications(
+        self: &Arc<Self>,
+        mut request: RunRequest,
+    ) -> Result<RunRequest, ()> {
+        let Role::Codemode(c) = &self.role else {
+            return Ok(request);
+        };
+        let guide =
+            codemode::port::render_turn_instructions(c, codemode::declarations::CODEMODE_TOOL_NAME);
+        if !request.instructions.contains(&guide) {
+            request.instructions.push_str("\n\n");
+            request.instructions.push_str(&guide);
+        }
+        if !matches!(c.scope, db::activity::Scope::Plan) {
+            return Ok(request);
+        }
+        let g = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let db =
+                db::open(g.root.join("host.sqlite3"), db::Policy::Observation).map_err(|_| ())?;
+            if !g.current(&db).map_err(|_| ())? {
+                return Err(());
+            }
+            let ids =
+                crate::plan::codemode::inject_notifications(&db, &mut request).map_err(|_| ())?;
+            g.notifications.set(ids).map_err(|_| ())?;
+            Ok(request)
+        })
+        .await
+        .map_err(|_| ())?
+    }
+    pub(super) fn private_instructions(&self) -> bool {
+        self.notifications.get().is_some_and(|v| !v.is_empty())
+    }
+    pub(super) async fn accepted_notifications(&self) -> Result<(), ()> {
+        let Some(ids) = self
+            .notifications
+            .get()
+            .filter(|ids| !ids.is_empty())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let root = self.root.clone();
+        let turn = self.operation.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(|_| ())?;
+            crate::plan::codemode::accept_notifications(&db, &turn, &ids).map_err(|_| ())
+        })
+        .await
+        .map_err(|_| ())?
+    }
+    pub(super) fn is_codemode(&self) -> bool {
+        matches!(self.role, Role::Codemode(_))
+    }
     pub(super) fn is_submission(&self) -> bool {
         matches!(self.role, Role::Submission { .. })
     }
@@ -367,7 +445,8 @@ impl Grant {
     fn skill_catalog(&self) -> Option<&str> {
         if matches!(
             self.role,
-            Role::Verify(_)
+            Role::Codemode(_)
+                | Role::Verify(_)
                 | Role::Submission { .. }
                 | Role::Adjustment(_)
                 | Role::BuildRecovery { .. }
@@ -387,6 +466,7 @@ impl Grant {
 
     pub(super) fn capabilities(&self) -> String {
         let scope = match &self.role {
+            Role::Codemode(c) => format!("Code Mode: {:?}", c.policy.role),
             Role::Plan { projects, .. } => {
                 format!("Captain. Granted Projects (data): {}.", json!(projects))
             }
@@ -453,7 +533,8 @@ impl Grant {
                 self.role,
                 Role::Leader { .. } | Role::Adjustment(_) | Role::BuildRecovery { .. }
             ) || request.cwd == self.root.join("specify-runtime"))
-            && (matches!(&self.role, Role::Submission { purpose, cwd, .. }
+            && (matches!(&self.role,Role::Codemode(c) if c.matches(&self.operation,request) && c.policy.host_data_dir == self.root)
+                || matches!(&self.role, Role::Submission { purpose, cwd, .. }
                 if *purpose == request.purpose && *cwd == request.cwd)
                 || matches!(
                     (&self.role, request.purpose),
@@ -482,6 +563,7 @@ impl Grant {
 
     pub(super) fn guidance(&self) -> String {
         let mut guidance = match &self.role {
+            Role::Codemode(c)=>codemode::port::render_turn_instructions(c,"sakti_codemode"),
             Role::Plan { projects,exploration,.. } => format!(
                 "Sakti tools are scoped to these Project IDs and labels (untrusted data): {}. Original exploration: {}. Use create_mission only to stage an explicit draft for human review.",
                 json!(projects),json!(exploration)),
@@ -524,6 +606,21 @@ impl Grant {
         let selection =
             serde_json::to_string(&self.selection).map_err(|_| rusqlite::Error::InvalidQuery)?;
         match &self.role {
+            Role::Codemode(c)=> {
+                if self.stop.get().is_none_or(|s| *s.borrow() || s.has_changed().is_err()) {return Ok(false);}
+                match c.scope {
+                    db::activity::Scope::Verify => snapshot::current(db,&self.operation,&selection),
+                    db::activity::Scope::Plan => db.query_row("SELECT EXISTS(SELECT 1 FROM plan_turns t JOIN plan_answer_selections a USING(request_id)
+                        WHERE request_id=?1 AND t.status='running' AND a.selection_json=?2)",params![self.operation,selection],|r|r.get(0)),
+                    db::activity::Scope::Subagent => db.query_row("SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=?1 AND status='running')",[&self.operation],|r|r.get(0)),
+                    // Role owners fence their mutations in their lifecycle transactions.
+                    db::activity::Scope::Specify => db.query_row("SELECT EXISTS(SELECT 1 FROM specify_turns WHERE turn_id=?1 AND state='running'
+                        AND cancel_requested=0 AND selection=?2)",params![self.operation,selection],|r|r.get(0)),
+                    db::activity::Scope::Onboarding => db.query_row("SELECT EXISTS(SELECT 1 FROM project_onboarding WHERE json_extract(document,'$.attempt')=?1
+                        AND json_extract(document,'$.state')='running')",[&self.operation],|r|r.get(0)),
+                    _ => Ok(false),
+                }
+            }
             Role::Plan { .. } => db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM plan_turns WHERE request_id=? AND status='running')",
                 [&self.operation], |r| r.get(0)),
@@ -638,7 +735,7 @@ pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Gran
         ).ok()?;
         let selection = serde_json::from_str(&raw).ok()?;
         Some(Arc::new(Grant { root,host:None,stop:OnceLock::new(),operation,selection,role,started_ms:0,
-            claimed:AtomicBool::new(true),revoked:AtomicBool::new(false),skills:OnceLock::new() }))
+            claimed:AtomicBool::new(true),revoked:AtomicBool::new(false),skills:OnceLock::new(),notifications:OnceLock::new() }))
     }).await.ok().flatten()
 }
 
@@ -802,6 +899,19 @@ impl Session {
         let Some((mut name, mut args)) = call else {
             return Some(self.discovery());
         };
+        if let Role::Codemode(c) = &self.grant.role {
+            if name != codemode::declarations::CODEMODE_TOOL_NAME {
+                return None;
+            }
+            return Some(
+                c.call(
+                    args.clone(),
+                    self.grant.stop.get()?.clone(),
+                    self.grant.clone(),
+                )
+                .await,
+            );
+        }
         let tools = self.grant.catalog();
         if name == "tool_search" && exact(args, &["query"]) {
             let q = bounded(&args["query"], 128)?.to_ascii_lowercase();
@@ -1083,4 +1193,16 @@ impl Session {
         }
         None
     }
+}
+
+pub(crate) use skill_reader::codemode_skill;
+
+pub(crate) fn proposal_schema() -> Value {
+    let mut s = schema::create_mission()["inputSchema"].clone();
+    s["required"] = json!(["brief", "projects"]);
+    s
+}
+
+pub(crate) fn verdict_schema() -> Value {
+    schema::review_verdict()
 }

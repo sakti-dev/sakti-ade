@@ -261,6 +261,7 @@ mod tests {
             claimed: AtomicBool::new(true),
             revoked: AtomicBool::new(false),
             skills: OnceLock::new(),
+            notifications: OnceLock::new(),
         });
         let mut session = Session::new(&grant, "session");
         let hint = grant.command_skill_hint().unwrap();
@@ -370,4 +371,30 @@ mod tests {
         .unwrap();
         assert_eq!(result["error"], "skill_file_unavailable");
     }
+}
+
+/// Explicit single-file skill read. Never accepts a model-selected filesystem path.
+pub(crate) async fn codemode_skill(root: PathBuf, args: Value) -> Result<Value, String> {
+    if !super::exact(&args, &["name"]) {
+        return Err("Expected skill name".into());
+    }
+    let name = bounded(&args["name"], 256)
+        .ok_or("Invalid skill name")?
+        .to_owned();
+    tokio::task::spawn_blocking(move || {
+        let roots = skill_inventory::roots();
+        let db = db::open(root.join("host.sqlite3"), Policy::Observation).ok()?;
+        let catalog = catalog_from(&db, &root, &roots)?;
+        let value = resolve(
+            &db,
+            &root,
+            &roots,
+            &catalog,
+            Request::Read(name, "SKILL.md".into()),
+        )?;
+        (value.to_string().len() <= 32768).then_some(value)
+    })
+    .await
+    .map_err(|_| "Skill unavailable")?
+    .ok_or_else(|| "Skill unavailable".into())
 }

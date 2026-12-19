@@ -1,3 +1,4 @@
+pub(crate) mod codemode;
 mod explore;
 pub(crate) mod native;
 mod store;

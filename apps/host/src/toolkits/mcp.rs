@@ -435,10 +435,14 @@ impl Endpoint {
                         return None;
                     }
                     self.ready.store(true, Ordering::Release);
+                    let codemode = session.grant.is_codemode();
                     session
                         .invoke(Some((params["name"].as_str()?, args)))
                         .await
                         .map(|body| {
+                            if codemode {
+                                return body;
+                            }
                             json!({"content":[{"type":"text","text":body.to_string()}],
                             "structuredContent":body,"isError":body.get("error").is_some()})
                         })

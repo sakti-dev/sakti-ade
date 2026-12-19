@@ -116,7 +116,8 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
             round,
             ..
         } => json!(["build", mission, build, round]),
-        Role::Adjustment(_)
+        Role::Codemode(_)
+        | Role::Adjustment(_)
         | Role::BuildRecovery { .. }
         | Role::Verify(_)
         | Role::Submission { .. }
@@ -244,7 +245,11 @@ fn receipt(db: &Connection, op: &str, name: &str, key: &str) -> Result<Option<Va
         .transpose()
 }
 
-fn missions(db: &Connection, projects: &[(String, String)], target: Option<&str>) -> Result<Value> {
+pub(crate) fn missions(
+    db: &Connection,
+    projects: &[(String, String)],
+    target: Option<&str>,
+) -> Result<Value> {
     let allowed: Vec<_> = projects.iter().map(|(id, _)| id).collect();
     let mut q=db.prepare(
         "SELECT a.mission_id,a.brief_json,coalesce(s.phase,'specify'),

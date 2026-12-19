@@ -1,18 +1,19 @@
 //! Onboarding is the only caller that may write these reviewed setup files.
 use crate::projects::git::{GitCheckout, command, run};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
 
-use super::{Edit, Error, Result};
+use super::{Error, Result};
 
 pub(super) const AGENTS: &str = "AGENTS.md";
 pub(super) const CONFIG: &str = ".agents/sakti.json";
@@ -100,7 +101,7 @@ pub(super) fn branch(repo: &GitCheckout) -> Result<String> {
     Ok(branch.to_owned())
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Changes {
     pub token: String,
     pub entries: Vec<String>,
@@ -127,6 +128,7 @@ pub(super) fn changes(repo: &GitCheckout) -> Result<Changes> {
     hash.update(git(root, &["diff", "--cached", "--raw", "-z"])?);
     let mut entries = Vec::new();
     let mut can_commit = true;
+    let mut seen = std::collections::BTreeSet::new();
     for item in status
         .split(|byte| *byte == 0)
         .filter(|item| !item.is_empty())
@@ -135,6 +137,11 @@ pub(super) fn changes(repo: &GitCheckout) -> Result<Changes> {
         let path = entry.get(3..).ok_or(Error::Git)?;
         if entries.len() == 512 {
             return Err(Error::Git);
+        }
+        // Do not silently discard a staged version different from both HEAD
+        // and disk; preserve it for the user to resolve explicitly.
+        if !seen.insert(path) || item[0] != b' ' && item[1] != b' ' && &item[..2] != b"??" {
+            can_commit = false;
         }
         entries.push(entry.to_owned());
         let path = root.join(path);
@@ -161,17 +168,6 @@ pub(super) fn changes(repo: &GitCheckout) -> Result<Changes> {
         entries,
         can_commit,
     })
-}
-
-pub(super) fn commit_existing(root: &Path) -> Result<()> {
-    let mut commit = commit_command(root)?;
-    git(root, &["add", "-A", "--", "."])?;
-    execute(commit.args([
-        "commit",
-        "-m",
-        "chore: save changes before Sakti onboarding",
-    ]))?;
-    Ok(())
 }
 
 fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
@@ -223,10 +219,61 @@ pub(super) fn existing_setup(root: &Path) -> Result<(bool, bool)> {
     ))
 }
 
-pub(super) fn worktree(repo: &GitCheckout, path: &Path) -> Result<()> {
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct WorktreeDiff {
+    pub changed_files: Vec<String>,
+    pub has_changes: bool,
+    pub snapshot: Value,
+    // Full Git tree identity, including bytes outside preview budgets and file modes.
+    pub tree_oid: String,
+}
+
+fn checkout_at(path: &Path) -> Result<GitCheckout> {
+    crate::projects::git::checkout(path).map_err(|_| Error::Conflict)
+}
+
+fn oid(bytes: Vec<u8>) -> Result<String> {
+    let id = std::str::from_utf8(&bytes)
+        .map_err(|_| Error::Git)?
+        .trim_end();
+    if !matches!(id.len(), 40 | 64) || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Error::Git);
+    }
+    Ok(id.to_owned())
+}
+
+pub(super) fn identify(repo: &GitCheckout, path: &Path) -> Result<GitCheckout> {
+    let tree = checkout_at(path)?;
+    let actual = git(path, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    let admin = Path::new(
+        std::str::from_utf8(&actual)
+            .map_err(|_| Error::Git)?
+            .trim_end(),
+    );
+    if tree.root != path
+        || tree.root == repo.root
+        || tree.common_dir != repo.common_dir
+        || admin.parent() != Some(repo.common_dir.join("worktrees").as_path())
+        || git(path, &["rev-parse", "--abbrev-ref", "HEAD"])? != b"HEAD\n"
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(tree)
+}
+
+pub(super) fn create_worktree(repo: &GitCheckout, path: &Path) -> Result<String> {
+    use std::os::unix::fs::DirBuilderExt;
     no_external_filters(&repo.root)?;
-    let common = &repo.common_dir;
-    if !path.exists() {
+    let parent = path.parent().ok_or(Error::Conflict)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|_| Error::Store)?;
+    if parent.canonicalize().map_err(|_| Error::Conflict)? != parent {
+        return Err(Error::Conflict);
+    }
+    if !path.try_exists().map_err(|_| Error::Git)? {
         execute(
             git_command(&repo.root)?
                 .args(["worktree", "add", "--detach", "--"])
@@ -234,461 +281,500 @@ pub(super) fn worktree(repo: &GitCheckout, path: &Path) -> Result<()> {
                 .arg(&repo.commit),
         )?;
     }
-    let tree = crate::projects::git::checkout(path).map_err(|_| Error::Conflict)?;
-    if tree.root != path || tree.common_dir != *common || tree.commit != repo.commit {
+    let tree = identify(repo, path)?;
+    if tree.commit != repo.commit {
+        return Err(Error::Conflict);
+    }
+    Ok(tree.commit)
+}
+
+pub(super) fn remove_worktree(repo: &GitCheckout, path: &Path) -> Result<()> {
+    // 'worktree remove' prunes this one administrative entry. A global prune
+    // would also modify unrelated user-managed worktrees.
+    if path.try_exists().map_err(|_| Error::Git)? {
+        identify(repo, path)?;
+        execute(
+            git_command(&repo.root)?
+                .args(["worktree", "remove", "--force", "--"])
+                .arg(path),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn pristine(path: &Path) -> Result<bool> {
+    Ok(git(path, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
+}
+
+pub(super) fn repin_worktree(repo: &GitCheckout, path: &Path, old: &str, new: &str) -> Result<()> {
+    let pinned = identify(repo, path)?;
+    if pinned.commit == new {
+        return Ok(());
+    }
+    if pinned.commit != old || !pristine(path)? {
+        return Err(Error::Conflict);
+    }
+    no_external_filters(path)?;
+    git(
+        path,
+        &["checkout", "--no-overwrite-ignore", "--detach", new],
+    )?;
+    if identify(repo, path)?.commit != new {
         return Err(Error::Conflict);
     }
     Ok(())
 }
 
-pub(super) fn identify(repo: &GitCheckout, path: &Path) -> Result<GitCheckout> {
-    let tree = crate::projects::git::checkout(path).map_err(|_| Error::Conflict)?;
-    if tree.root != path || tree.common_dir != repo.common_dir {
-        return Err(Error::Conflict);
-    }
-    Ok(tree)
-}
-
-pub(super) fn relative(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 512
-        && !path.contains(['\\', ':'])
-        && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git"))
-}
-
-pub(super) fn inspect(repo: &GitCheckout, args: &serde_json::Value) -> Option<serde_json::Value> {
-    use serde_json::json;
-    let args = args.as_object()?;
-    let path = match (args.len(), args.get("path")) {
-        (0, _) => "",
-        (1, Some(path)) if relative(path.as_str()?) => path.as_str()?,
-        _ => return None,
-    };
-    let name = if path.is_empty() {
-        format!("{}^{{tree}}", repo.commit)
-    } else {
-        format!("{}:{path}", repo.commit)
-    };
-    let kind = git(&repo.root, &["cat-file", "-t", &name]).ok()?;
-    match kind.as_slice() {
-        b"tree\n" => {
-            let listing = git(&repo.root, &["ls-tree", "-z", &name]).ok()?;
-            let entries: Vec<_> = listing
-                .split(|byte| *byte == 0)
-                .filter(|entry| !entry.is_empty())
-                .filter_map(|entry| {
-                    let (meta, name) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
-                    let kind = if meta.starts_with("040000 tree ") {
-                        "directory"
-                    } else if meta.starts_with("100") {
-                        "file"
-                    } else {
-                        return None;
-                    };
-                    relative(name).then(|| json!({"name":name,"kind":kind}))
-                })
-                .take(129)
-                .collect();
-            Some(
-                json!({"path":path,"commit":repo.commit,"entries":&entries[..entries.len().min(128)],"truncated":entries.len()>128}),
-            )
-        }
-        b"blob\n" => {
-            let size = git(&repo.root, &["cat-file", "-s", &name]).ok()?;
-            if std::str::from_utf8(&size)
-                .ok()?
-                .trim()
-                .parse::<usize>()
-                .ok()?
-                > 32 * 1024
-            {
-                return Some(
-                    json!({"path":path,"error":"File exceeds the 32 KiB inspection limit."}),
-                );
-            }
-            let bytes = git(&repo.root, &["cat-file", "blob", &name]).ok()?;
-            let text = std::str::from_utf8(&bytes).ok()?.trim_end();
-            (!text.contains('\0')).then(|| json!({"path":path,"commit":repo.commit,"text":text}))
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn research_context(repo: &GitCheckout) -> String {
-    use serde_json::{Value, json};
-    let mut evidence = Vec::new();
-    let Some(root) = inspect(repo, &json!({})) else {
-        return "Project evidence is unavailable. Ask the user for the missing facts.".into();
-    };
-    let root_sources = root["entries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry["name"].as_str()?;
-            let extension = name.rsplit_once('.')?.1;
-            (entry["kind"] == "file"
-                && matches!(
-                    extension,
-                    "sh" | "rs" | "ts" | "js" | "py" | "go" | "rb" | "java"
-                ))
-            .then_some(name)
-        })
-        .take(3);
-    let sources = [
-        "AGENTS.md",
-        "README.md",
-        "package.json",
-        "Cargo.toml",
-        "pyproject.toml",
-        "go.mod",
-        "Makefile",
-        "flake.nix",
-        CONFIG,
-        ".agents/scripts.json",
-    ];
-    let nested = git(
-        &repo.root,
-        &[
-            "ls-tree",
-            "-r",
-            "--name-only",
-            "-z",
-            &repo.commit,
-            "--",
-            "src",
-            "app",
-            "apps",
-            "crates",
-            "test",
-            "tests",
-            ".github/workflows",
-        ],
-    )
-    .unwrap_or_default();
-    let mut sampled_dirs = std::collections::HashSet::new();
-    let nested = nested
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| {
-            let path = std::str::from_utf8(entry).ok()?;
-            let (top, _) = path.split_once('/')?;
-            let file = path.rsplit('/').next()?;
-            let entry_point =
-                file.starts_with("main.") || file.starts_with("lib.") || file.starts_with("index.");
-            let test_or_ci =
-                path.starts_with(".github/workflows/") || top == "tests" || top == "test";
-            (relative(path) && (entry_point || test_or_ci) && sampled_dirs.insert(top))
-                .then_some(path)
-        })
-        .take(5);
-    let mut used = 0;
-    for path in sources.into_iter().chain(root_sources).chain(nested) {
-        if let Some(mut item) = inspect(repo, &json!({"path":path}))
-            && let Some(text) = item["text"].as_str()
-        {
-            let end = (8192 - used).min(text.len());
-            let end = text.floor_char_boundary(end);
-            let clipped = end < text.len();
-            item["text"] = Value::String(text[..end].into());
-            item["truncated"] = json!(clipped);
-            evidence.push(item);
-            used += end;
-            if used >= 8192 {
-                break;
-            }
-        }
-    }
-    json!({"root":root,"files":evidence}).to_string()
-}
-
-fn edit_path(root: &Path, relative: &str) -> Result<PathBuf> {
-    let mut path = root.to_owned();
-    let mut parts = relative.split('/').peekable();
-    while let Some(part) = parts.next() {
-        path.push(part);
-        let directory = parts.peek().is_some();
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if directory && meta.is_dir() || !directory && meta.is_file() => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(Error::Conflict),
-        }
-    }
-    Ok(path)
-}
-
-fn approved_status(repo: &GitCheckout, edits: &[Edit], base: &str) -> Result<()> {
-    check_changed_paths(repo, edits, base)?;
-    verify_contents(&repo.root, edits)
-}
-
-fn check_changed_paths(repo: &GitCheckout, edits: &[Edit], base: &str) -> Result<()> {
-    no_external_filters(&repo.root)?;
-    let paths = edits
-        .iter()
-        .map(|edit| edit.path.as_bytes())
-        .collect::<Vec<_>>();
-    let mut changed = git(
-        &repo.root,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            base,
-            "--",
-        ],
-    )?;
-    changed.extend(git(
-        &repo.root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?);
-    changed.extend(git(
-        &repo.root,
-        &[
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            base,
-            "--",
-        ],
-    )?);
-    if changed
-        .split(|byte| *byte == 0)
-        .any(|path| !path.is_empty() && !paths.contains(&path))
+// Compute the exact tree a normal 'git add -A' would commit without touching
+// the real index (including staged, untracked and previously force-added files).
+fn git_admin_file(path: &Path, name: &str) -> Result<PathBuf> {
+    let repo = checkout_at(path)?;
+    let raw = git(path, &["rev-parse", "--absolute-git-dir"])?;
+    let admin = Path::new(
+        std::str::from_utf8(&raw)
+            .map_err(|_| Error::Git)?
+            .trim_end(),
+    );
+    if admin.canonicalize().map_err(|_| Error::Conflict)? != admin
+        || !(admin == repo.common_dir.as_path()
+            || admin.parent() == Some(repo.common_dir.join("worktrees").as_path()))
     {
         return Err(Error::Conflict);
     }
-    Ok(())
+    Ok(admin.join(name))
 }
 
-fn verify_contents(root: &Path, edits: &[Edit]) -> Result<()> {
-    for edit in edits {
-        let actual = read(&edit_path(root, &edit.path)?, CAP).map_err(|_| Error::Conflict)?;
-        if actual.as_deref() != edit.content.as_deref().map(str::as_bytes) {
-            return Err(Error::Conflict);
-        }
+fn regular(path: &Path) -> Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Error::Conflict)?;
+    if !file.metadata().map_err(|_| Error::Git)?.is_file() {
+        return Err(Error::Conflict);
     }
-    Ok(())
+    Ok(file)
 }
 
-fn verify_committed(repo: &GitCheckout, base: &str, edits: &[Edit]) -> Result<()> {
-    for edit in edits {
-        let entry = git(&repo.root, &["ls-tree", &repo.commit, "--", &edit.path])?;
-        let Some(content) = &edit.content else {
-            if !entry.is_empty() {
-                return Err(Error::Conflict);
-            }
-            continue;
-        };
-        let original = git(&repo.root, &["ls-tree", base, "--", &edit.path])?;
-        let mode = if original.starts_with(b"100755 blob ") {
-            b"100755 blob "
-        } else {
-            b"100644 blob "
-        };
-        if !entry.starts_with(mode)
-            || git(
-                &repo.root,
-                &[
-                    "cat-file",
-                    "blob",
-                    &format!("{}:{}", repo.commit, edit.path),
-                ],
-            )? != content.as_bytes()
-        {
-            return Err(Error::Conflict);
-        }
+fn stage_copy(path: &Path, index: &Path) -> Result<String> {
+    no_external_filters(path)?;
+    if !git(path, &["ls-files", "-u", "-z"])?.is_empty() {
+        return Err(Error::Conflict);
     }
-    Ok(())
+    let mut actual = regular(&git_admin_file(path, "index")?)?;
+    const MAX_INDEX: u64 = 128 * 1024 * 1024;
+    let meta = actual.metadata().map_err(|_| Error::Git)?;
+    if meta.len() > MAX_INDEX {
+        return Err(Error::Conflict);
+    }
+    let mut copy = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(index)
+        .map_err(|_| Error::Git)?;
+    if io::copy(&mut (&mut actual).take(MAX_INDEX + 1), &mut copy).map_err(|_| Error::Git)?
+        != meta.len()
+    {
+        return Err(Error::Conflict);
+    }
+    let alt = |args: &[&str]| -> Result<Vec<u8>> {
+        execute(git_command(path)?.env("GIT_INDEX_FILE", index).args(args))
+    };
+    alt(&["add", "-A", "--", "."])?;
+    oid(alt(&["write-tree"])?)
 }
 
-pub(super) fn materialize(repo: &GitCheckout, base: &str, edits: &[Edit]) -> Result<()> {
+fn staged_tree(path: &Path) -> Result<String> {
+    let dir = tempfile::tempdir().map_err(|_| Error::Git)?;
+    stage_copy(path, &dir.path().join("index"))
+}
+
+fn files(path: &Path, base: &str, tree: &str) -> Result<Vec<String>> {
+    git(
+        path,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            base,
+            tree,
+            "--",
+        ],
+    )?
+    .split(|c| *c == 0)
+    .filter(|p| !p.is_empty())
+    .map(|p| String::from_utf8(p.to_vec()).map_err(|_| Error::Conflict))
+    .collect()
+}
+
+pub(super) fn worktree_diff(path: &Path, base: &str) -> Result<WorktreeDiff> {
+    use sakti_mission_diff::{Limits, WorktreeIdentity};
+    use std::os::unix::fs::MetadataExt;
+    let repo = checkout_at(path)?;
     if repo.commit != base {
         return Err(Error::Conflict);
     }
-    check_changed_paths(repo, edits, base)?;
-    let mut additions = Vec::new();
-    for edit in edits {
-        let path = edit_path(&repo.root, &edit.path)?;
-        let attributes = git(
-            &repo.root,
-            &[
-                "check-attr",
-                "-z",
-                "filter",
-                "working-tree-encoding",
-                "--",
-                &edit.path,
-            ],
-        )?;
-        if attributes
-            .split(|byte| *byte == 0)
-            .skip(2)
-            .step_by(3)
-            .any(|value| !matches!(value, b"unspecified" | b"unset"))
-        {
-            return Err(Error::Conflict);
-        }
-        let actual = read(&path, CAP).map_err(|_| Error::Conflict)?;
-        let tracked = git(&repo.root, &["ls-tree", base, "--", &edit.path])?;
-        let original = if tracked.is_empty() {
-            if edit.content.is_some() {
-                additions.push(edit.path.as_str());
-            }
-            None
-        } else if tracked.starts_with(b"100644 blob ") || tracked.starts_with(b"100755 blob ") {
-            Some(git(
-                &repo.root,
-                &["cat-file", "blob", &format!("{base}:{}", edit.path)],
-            )?)
-        } else {
-            return Err(Error::Conflict);
-        };
-        if actual != original && actual.as_deref() != edit.content.as_deref().map(str::as_bytes) {
-            return Err(Error::Conflict);
-        }
-    }
-    for edit in edits {
-        let path = edit_path(&repo.root, &edit.path)?;
-        if let Some(content) = &edit.content {
-            fs::create_dir_all(path.parent().ok_or(Error::Conflict)?).map_err(|_| Error::Git)?;
-            let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or(Error::Conflict)?)
-                .map_err(|_| Error::Git)?;
-            if let Ok(metadata) = fs::metadata(&path) {
-                temp.as_file()
-                    .set_permissions(metadata.permissions())
-                    .map_err(|_| Error::Git)?;
-            } else {
-                use std::os::unix::fs::PermissionsExt;
-                temp.as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o644))
-                    .map_err(|_| Error::Git)?;
-            }
-            temp.write_all(content.as_bytes()).map_err(|_| Error::Git)?;
-            temp.persist(path).map_err(|_| Error::Git)?;
-        } else if let Err(error) = fs::remove_file(path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(Error::Git);
-        }
-    }
-    if !additions.is_empty() {
-        execute(
-            git_command(&repo.root)?
-                .args(["add", "--intent-to-add", "--force", "--"])
-                .args(additions),
-        )?;
-    }
-    approved_status(repo, edits, base)
-}
-
-pub(super) fn reviewed(
-    tree: &GitCheckout,
-    base: &str,
-    edits: &[Edit],
-) -> Result<serde_json::Value> {
-    use sakti_mission_diff::{Limits, WorktreeIdentity};
-    use std::os::unix::fs::MetadataExt;
-    if tree.commit != base {
+    // Never silently lose ignored drafts or smuggle them into a commit.
+    // The agent may edit any non-.git path; explicitly unignore intended
+    // additions (or remove scratch files) before offering a review.
+    if !git(
+        path,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ],
+    )?
+    .is_empty()
+    {
         return Err(Error::Conflict);
     }
-    approved_status(tree, edits, base)?;
-    let meta = fs::metadata(&tree.root).map_err(|_| Error::Conflict)?;
-    let diff = sakti_mission_diff::read_diff(
+    let tree_oid = staged_tree(path)?;
+    let changed_files = files(path, base, &tree_oid)?;
+    if !changed_files.is_empty() {
+        let attrs = execute(
+            git_command(path)?
+                .args(["check-attr", "-z", "filter", "working-tree-encoding", "--"])
+                .args(&changed_files),
+        )?;
+        if attrs
+            .split(|b| *b == 0)
+            .skip(2)
+            .step_by(3)
+            .any(|v| !matches!(v, b"unspecified" | b"unset"))
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    let meta = fs::metadata(path).map_err(|_| Error::Conflict)?;
+    let full = sakti_mission_diff::read_diff(
         &WorktreeIdentity {
-            canonical_root: tree.root.clone(),
-            canonical_common_dir: tree.common_dir.clone(),
+            canonical_root: repo.root,
+            canonical_common_dir: repo.common_dir,
             device: meta.dev(),
             inode: meta.ino(),
             expected_ref: "HEAD".into(),
             build_base_commit: base.into(),
         },
         Limits {
-            max_entries: 64,
+            max_entries: 512,
             max_patch_bytes_per_file: 32768,
             max_total_patch_bytes: 128 * 1024,
             timeout: Duration::from_secs(8),
         },
     )
-    .map_err(|_| Error::Git)?;
-    Ok(crate::missions::diffs::wire::snapshot(diff))
+    .map_err(|_| Error::Conflict)?;
+    if [
+        &full.integrated,
+        &full.staged,
+        &full.unstaged,
+        &full.untracked,
+    ]
+    .iter()
+    .any(|s| s.incomplete)
+        || staged_tree(path)? != tree_oid
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(WorktreeDiff {
+        has_changes: !changed_files.is_empty(),
+        changed_files,
+        tree_oid,
+        snapshot: crate::missions::diffs::wire::snapshot(full),
+    })
 }
 
-pub(super) fn complete(
-    repo: &GitCheckout,
-    tree: &GitCheckout,
-    branch_name: &str,
-    base: &str,
-    edits: &[Edit],
-    review: &serde_json::Value,
-) -> Result<()> {
-    no_external_filters(&repo.root)?;
-    if branch(repo)? != branch_name {
-        return Err(Error::Conflict);
+pub(super) fn scripts(path: &Path, tree: &str) -> Result<Vec<Value>> {
+    use crate::projects::settings::Settings;
+    // Do not accept a symlink directory, ignored/missing config in the frozen
+    // tree, or a working copy different from the exact reviewed blob.
+    let file = safe_path(path, CONFIG)?;
+    let disk = read(&file, CAP).map_err(|_| Error::Invalid)?;
+    let entry = git(path, &["ls-tree", tree, "--", CONFIG])?;
+    if entry.is_empty() && disk.is_none() {
+        return Ok(vec![]);
     }
-    approved_status(tree, edits, base)?;
-    if edits.is_empty() {
-        return Ok(());
+    if !(entry.starts_with(b"100644 blob ") || entry.starts_with(b"100755 blob ")) {
+        return Err(Error::Invalid);
     }
-    let paths: Vec<_> = edits.iter().map(|edit| edit.path.as_str()).collect();
-    if tree.commit == base {
-        if reviewed(tree, base, edits)? != *review {
+    let raw = git(path, &["cat-file", "blob", &format!("{tree}:{CONFIG}")])?;
+    if Some(raw.as_slice()) != disk.as_deref() {
+        return Err(Error::Invalid);
+    }
+    let config: Settings = serde_json::from_slice(&raw).map_err(|_| Error::Invalid)?;
+    if !config.valid() {
+        return Err(Error::Invalid);
+    }
+    config
+        .scripts
+        .into_iter()
+        .map(|s| serde_json::to_value(s).map_err(Error::from))
+        .collect()
+}
+
+fn ordinary_checkout(root: &Path) -> Result<()> {
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "BISECT_START",
+    ] {
+        let raw = git(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-path", name],
+        )?;
+        if Path::new(
+            std::str::from_utf8(&raw)
+                .map_err(|_| Error::Git)?
+                .trim_end(),
+        )
+        .try_exists()
+        .map_err(|_| Error::Git)?
+        {
             return Err(Error::Conflict);
         }
-        if !git(
-            &tree.root,
-            &["status", "--porcelain", "--untracked-files=all"],
-        )?
-        .is_empty()
-        {
-            execute(
-                git_command(&tree.root)?
-                    .args(["add", "-A", "--"])
-                    .args(&paths),
-            )?;
-            execute(commit_command(&tree.root)?.args([
-                "commit",
-                "-m",
-                "chore: configure Sakti onboarding",
-            ]))?;
+    }
+    Ok(())
+}
+
+pub(super) fn candidate(root: &Path, base: &str, tree: &str, message: &str) -> Result<String> {
+    if oid(git(root, &["rev-parse", &format!("{base}^{{tree}}")])?)? == tree {
+        return Ok(base.into());
+    }
+    oid(execute(commit_command(root)?.args([
+        "commit-tree",
+        tree,
+        "-p",
+        base,
+        "-m",
+        message,
+    ]))?)
+}
+
+pub(super) fn dirty_candidate(repo: &GitCheckout, token: &str, message: &str) -> Result<String> {
+    ordinary_checkout(&repo.root)?;
+    let first = changes(repo)?;
+    if first.token != token || !first.can_commit || first.entries.is_empty() {
+        return Err(Error::Conflict);
+    }
+    let tree = staged_tree(&repo.root)?;
+    if changes(repo)?.token != token {
+        return Err(Error::Conflict);
+    }
+    candidate(&repo.root, &repo.commit, &tree, message)
+}
+
+// The candidate was authorized by the HTTP endpoint and journaled before any
+// main-checkout mutation. update-ref uses compare-and-swap and never writes a
+// checkout file. A retry after a crash never commits later edits.
+struct IndexJournal {
+    path: PathBuf,
+    index_lock: PathBuf,
+    head_lock: PathBuf,
+    keep: bool,
+}
+
+fn identical(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(a), Ok(b)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+impl IndexJournal {
+    fn claim(&self, lock: &Path) -> Result<()> {
+        match fs::hard_link(&self.path, lock) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && identical(lock, &self.path) => {
+                Ok(())
+            }
+            _ => Err(Error::Conflict),
         }
     }
-    let candidate = identify(repo, &tree.root)?;
-    approved_status(&candidate, edits, base)?;
-    verify_committed(&candidate, base, edits)?;
-    if !git(
-        &tree.root,
-        &["status", "--porcelain", "--untracked-files=all"],
-    )?
-    .is_empty()
-    {
+}
+impl Drop for IndexJournal {
+    fn drop(&mut self) {
+        if !self.keep {
+            for lock in [&self.index_lock, &self.head_lock] {
+                if identical(lock, &self.path) {
+                    let _ = fs::remove_file(lock);
+                }
+            }
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(super) fn commit_main_checkout_changes(
+    repo: &GitCheckout,
+    draft: &Path,
+    branch_name: &str,
+    base: &str,
+    token: &str,
+    target: &str,
+) -> Result<()> {
+    let root = &repo.root;
+    no_external_filters(root)?;
+    if identify(repo, draft).is_err() || branch(repo)? != branch_name || target == base {
         return Err(Error::Conflict);
     }
-    // An existing user commit counts only when both the target tree and checkout match.
-    let target_status = execute(
-        git_command(&repo.root)?
-            .args(["status", "--porcelain", "--untracked-files=all", "--"])
-            .args(&paths),
-    )?;
-    if target_status.is_empty()
-        && verify_contents(&repo.root, edits).is_ok()
-        && verify_committed(repo, base, edits).is_ok()
-    {
+    let index = git_admin_file(root, "index")?;
+    let admin = index.parent().ok_or(Error::Conflict)?;
+    let mut journal = IndexJournal {
+        path: admin.join(format!("sakti-onboarding-{target}.index")),
+        index_lock: admin.join("index.lock"),
+        head_lock: admin.join("HEAD.lock"),
+        keep: true,
+    };
+    // If the ref advanced but publication was interrupted, only our own
+    // hard-linked lock may be published. Never touch a re-created index/lock.
+    if repo.commit == target {
+        if !journal.path.try_exists().map_err(|_| Error::Git)? {
+            return Ok(());
+        }
+        if identical(&index, &journal.path) {
+            journal.keep = false;
+            return Ok(());
+        }
+        if !identical(&journal.index_lock, &journal.path)
+            || !identical(&journal.head_lock, &journal.path)
+        {
+            return Err(Error::Conflict);
+        }
+        fs::rename(&journal.index_lock, &index).map_err(|_| Error::Git)?;
+        journal.keep = false;
         return Ok(());
     }
-    if repo.commit != base || !target_status.is_empty() {
+    ordinary_checkout(root)?;
+    if repo.commit != base || changes(repo)?.token != token {
         return Err(Error::Conflict);
     }
-    git(
-        &repo.root,
-        &["merge", "--ff-only", "--no-edit", &candidate.commit],
-    )?;
+    let expected = oid(git(root, &["rev-parse", &format!("{target}^{{tree}}")])?)?;
+    // Prepare outside the actual index. No target checkout file is ever written.
+    let dir = tempfile::TempDir::new_in(admin).map_err(|_| Error::Git)?;
+    let sealed = dir.path().join("index");
+    if stage_copy(root, &sealed)? != expected {
+        return Err(Error::Conflict);
+    }
+    let file = regular(&sealed)?;
+    file.set_permissions(
+        regular(&index)?
+            .metadata()
+            .map_err(|_| Error::Git)?
+            .permissions(),
+    )
+    .map_err(|_| Error::Git)?;
+    file.sync_all().map_err(|_| Error::Git)?;
+    match fs::hard_link(&sealed, &journal.path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // Recovery before CAS: verify the journal's index independently.
+            let other = dir.path().join("recovered");
+            let mut copy = fs::File::create(&other).map_err(|_| Error::Git)?;
+            io::copy(&mut regular(&journal.path)?, &mut copy).map_err(|_| Error::Git)?;
+            if oid(execute(
+                git_command(root)?
+                    .env("GIT_INDEX_FILE", other)
+                    .arg("write-tree"),
+            )?)? != expected
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        _ => return Err(Error::Git),
+    }
+    journal.keep = false;
+    journal.claim(&journal.index_lock)?;
+    journal.claim(&journal.head_lock)?;
+    if branch(repo)? != branch_name
+        || changes(repo)?.token != token
+        || staged_tree(root)? != expected
+    {
+        return Err(Error::Conflict);
+    }
+    // Updating from the detached worktree avoids Git trying to lock the
+    // primary HEAD reflog. The primary symbolic HEAD and index are held;
+    // CAS protects the named branch against other worktrees.
+    journal.keep = true;
+    if let Err(e) = git(
+        draft,
+        &[
+            "update-ref",
+            "-m",
+            "Sakti: confirmed existing changes",
+            branch_name,
+            target,
+            base,
+        ],
+    ) {
+        // A timeout can occur after Git updated the ref. Preserve our exact index
+        // until the actual branch is known; only a definite failed CAS unlocks.
+        if checkout_at(root)
+            .is_ok_and(|r| r.commit == base && branch(&r).is_ok_and(|b| b == branch_name))
+        {
+            journal.keep = false;
+        }
+        return Err(e);
+    }
+    fs::rename(&journal.index_lock, &index).map_err(|_| Error::Git)?;
+    journal.keep = false;
+    Ok(())
+}
+
+pub(super) fn commit_and_integrate_worktree(
+    repo: &GitCheckout,
+    path: &Path,
+    base: &str,
+    branch_name: &str,
+    review: &WorktreeDiff,
+    target: &str,
+) -> Result<()> {
+    no_external_filters(&repo.root)?;
+    ordinary_checkout(&repo.root)?;
+    if branch(repo)? != branch_name
+        || identify(repo, path)?.commit != base
+        || staged_tree(path)? != review.tree_oid
+        || (repo.commit != base && repo.commit != target)
+    {
+        return Err(Error::Conflict);
+    }
+    if !review.changed_files.is_empty() {
+        let mut cmd = git_command(&repo.root)?;
+        let status = execute(
+            cmd.args(["status", "--porcelain", "--untracked-files=all", "--"])
+                .args(&review.changed_files),
+        )?;
+        if !status.is_empty() {
+            return Err(Error::Conflict);
+        }
+    }
+    if repo.commit != target {
+        // Git refuses index/working-copy collisions and ignored-path overwrites;
+        // no hard reset, stash, cherry-pick or implicit conflict resolution.
+        git(
+            &repo.root,
+            &[
+                "merge",
+                "--ff-only",
+                "--no-overwrite-ignore",
+                "--no-edit",
+                target,
+            ],
+        )?;
+    }
+    let after = checkout_at(&repo.root)?;
+    if after.commit != target || branch(&after)? != branch_name {
+        return Err(Error::Conflict);
+    }
     Ok(())
 }

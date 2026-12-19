@@ -17,6 +17,10 @@ mod db;
 #[allow(dead_code, reason = "Only registered checkout verification is needed")]
 #[path = "../src/projects/mod.rs"]
 mod projects;
+#[allow(
+    dead_code,
+    reason = "this standalone Specify fixture does not wire Host Leader ports"
+)]
 #[path = "../src/missions/specify/mod.rs"]
 mod specify;
 use reqwest::{Client, Method};

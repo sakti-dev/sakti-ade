@@ -36,7 +36,7 @@ impl Route {
         let role = match request.purpose {
             RunPurpose::Plan if request.cwd == request.data_dir.join("plan-cwd") => Self::Plan,
             RunPurpose::Verify
-                if grant.is_none_or(super::toolkits::Grant::is_snapshot)
+                if grant.is_none_or(|g| g.is_snapshot() || g.is_codemode())
                     && request.history.is_empty()
                     && request.cwd
                         == request
@@ -46,7 +46,7 @@ impl Route {
                 Self::Verify
             }
             RunPurpose::Onboarding
-                if grant.is_none_or(super::toolkits::Grant::is_submission)
+                if grant.is_none_or(|g| g.is_submission() || g.is_codemode())
                     && request.cwd
                         == request
                             .data_dir
@@ -55,7 +55,7 @@ impl Route {
                 Self::Onboarding
             }
             RunPurpose::Subagent
-                if grant.is_some_and(super::toolkits::Grant::is_subagent)
+                if grant.is_some_and(|g| g.is_subagent() || g.is_codemode())
                     && request.history.is_empty()
                     && request.cwd
                         == request

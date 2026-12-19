@@ -178,7 +178,12 @@ impl PathPolicy {
             path.starts_with(candidate)
                 || canonical_leaf(candidate).map_or(true, |p| path.starts_with(p))
         };
-        if within(&self.host_data_dir) {
+        if within(&self.host_data_dir)
+            || self
+                .other_registered_project_roots
+                .iter()
+                .any(|root| within(root))
+        {
             return false;
         }
         // Without a trusted HOME, do not guess which credential paths are safe.
@@ -198,7 +203,7 @@ impl PathPolicy {
             None => self.role != CodemodeRole::SubagentExplore,
             Some(roots) => roots
                 .iter()
-                .any(|r| fs::canonicalize(r).is_ok_and(|p| path.starts_with(p))),
+                .any(|r| fs::canonicalize(r).is_ok_and(|p| p == *r && path.starts_with(r))),
         }
     }
 

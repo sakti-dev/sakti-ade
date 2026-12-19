@@ -180,6 +180,7 @@ impl Builds {
         }
     }
     async fn prepare(&self, mid: &str, stop: &Stop) -> Res<()> {
+        let _lock = self.merge_lock(mid).lock_owned().await;
         let b = self
             .current(mid.to_owned())
             .await
@@ -291,6 +292,93 @@ impl Builds {
                     stop,
                 )
                 .await?;
+            }
+        }
+        if let Some(early) = self.early_stamp(&b.mission_id, p, &loc)? {
+            if reservation.as_ref().is_some_and(|saved| saved != &early) {
+                return Err(E::WorktreeChanged);
+            }
+            verify_identity(&loc, &tree, p, &early, stop).await?;
+            let key = bid.clone();
+            let raw = self
+                .db(move |c| {
+                    Ok(c.query_row(
+                        "SELECT payload FROM build_operations WHERE build_id=? AND kind='approve'",
+                        [key],
+                        |r| r.get::<_, String>(0),
+                    )?)
+                })
+                .await
+                .map_err(|_| E::GitFailed)?;
+            let accepted: super::approval::ReviewedBuild =
+                serde_json::from_str(&raw).map_err(|_| E::WorktreeChanged)?;
+            if p.status != S::Ready
+                && let Some(commit) = accepted.specify_commits.get(&pid)
+            {
+                // Idempotent across death on either side of ref CAS. Never move the user's
+                // base branch or change the working files. A foreign/staged edit fails closed.
+                let current = git::tip(&loc.root, &branch, stop).await?;
+                if (current != p.base_commit && current != *commit)
+                    || !git::oid(commit)
+                    || super::early::snapshot(&self.data, &tree, &p.base_commit, stop).await?
+                        != *commit
+                {
+                    return Err(E::WorktreeChanged);
+                }
+                let base_tree = git::text(
+                    &tree,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        &format!("{}^{{tree}}", p.base_commit),
+                    ],
+                    stop,
+                )
+                .await?;
+                let new_tree = git::text(
+                    &tree,
+                    &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+                    stop,
+                )
+                .await?;
+                let staged = git::text(&tree, &["write-tree"], stop).await?;
+                if staged != base_tree && staged != new_tree {
+                    return Err(E::WorktreeChanged);
+                }
+                let mut registered = p.clone();
+                registered.base_commit = current.clone();
+                if !registration(&loc, &tree, &registered, stop).await?
+                    || git::text(
+                        &tree,
+                        &[
+                            "for-each-ref",
+                            "--format=%(refname) %(objectname) %(symref)",
+                            &branch,
+                        ],
+                        stop,
+                    )
+                    .await?
+                        != format!("{branch} {current} ")
+                {
+                    return Err(E::WorktreeChanged);
+                }
+                if current != *commit {
+                    git::run(
+                        &tree,
+                        &["update-ref", "--no-deref", &branch, commit, &p.base_commit],
+                        stop,
+                    )
+                    .await?;
+                }
+                if staged != new_tree {
+                    git::run(&tree, &["read-tree", commit], stop).await?;
+                }
+                observed.base_commit = commit.clone();
+            }
+            if reservation.is_none() {
+                let (save, b, project) = (early.clone(), bid.clone(), pid.clone());
+                self.db(move|c|{if c.execute("UPDATE build_members SET directory_id=? WHERE build_id=? AND project_id=? AND directory_id IS NULL",params![save,b,project])?!=1{return Err(DB)}Ok(())}).await.map_err(|_|E::GitFailed)?;
+                reservation = Some(early);
             }
         }
         let registered = registration(&loc, &tree, &observed, stop).await?;

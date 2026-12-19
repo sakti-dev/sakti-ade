@@ -210,7 +210,8 @@ async fn execute(
     request.selection = answer;
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
         native.previous = previous.map(Arc::new);
-        let resume = (unscoped
+        let resume = (!crate::harnesses::toolkits::codemode::port::roles_enabled()
+            && unscoped
             && matches!(
                 request.selection.configuration.agent_id.as_str(),
                 "pi" | "mistral-vibe" | "codex"

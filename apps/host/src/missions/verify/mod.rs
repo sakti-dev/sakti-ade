@@ -2,6 +2,7 @@
 //! Build audit barrier; this pump never clears resume_required or approves a merge.
 mod chat;
 mod check;
+pub(crate) mod codemode;
 mod git;
 mod http;
 mod review;

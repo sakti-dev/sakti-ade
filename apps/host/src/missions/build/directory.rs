@@ -25,7 +25,7 @@ impl Dir {
                 .open(p)?,
         ))
     }
-    fn at(&self, n: &str) -> PathBuf {
+    pub(super) fn at(&self, n: &str) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd())).join(n)
     }
     pub(crate) fn walk(p: &Path, create: bool) -> G<Self> {

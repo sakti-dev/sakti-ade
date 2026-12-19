@@ -54,6 +54,16 @@ async fn process_timed(
     program: &OsStr,
     deadline: Duration,
 ) -> G<(i32, Vec<u8>)> {
+    configured_process(root, args, stop, program, deadline, None).await
+}
+async fn configured_process(
+    root: &Path,
+    args: &[&OsStr],
+    stop: &Stop,
+    program: &OsStr,
+    deadline: Duration,
+    index: Option<&Path>,
+) -> G<(i32, Vec<u8>)> {
     if *stop.borrow() {
         return Err(E::HostInterrupted);
     }
@@ -96,6 +106,15 @@ async fn process_timed(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
+    if let Some(index) = index {
+        c.env("GIT_INDEX_FILE", index)
+            .env("GIT_AUTHOR_NAME", "Sakti")
+            .env("GIT_COMMITTER_NAME", "Sakti")
+            .env("GIT_AUTHOR_EMAIL", "sakti@localhost")
+            .env("GIT_COMMITTER_EMAIL", "sakti@localhost")
+            .env("GIT_AUTHOR_DATE", "@1000000000 +0000")
+            .env("GIT_COMMITTER_DATE", "@1000000000 +0000");
+    }
     let mut child = c.spawn().map_err(|_| E::GitFailed)?;
     let group = Group(i32::try_from(child.id().ok_or(E::GitFailed)?).map_err(|_| E::GitFailed)?);
     let pipe = child.stdout.take().ok_or(E::GitFailed)?;
@@ -132,6 +151,24 @@ pub(crate) async fn run(root: &Path, args: &[&str], stop: &Stop) -> G<Vec<u8>> {
     }
     Ok(out)
 }
+pub(super) async fn indexed(root: &Path, args: &[&str], stop: &Stop, index: &Path) -> G<Vec<u8>> {
+    let argv = args.iter().map(OsStr::new).collect::<Vec<_>>();
+    let (code, bytes) = configured_process(
+        root,
+        &argv,
+        stop,
+        OsStr::new("git"),
+        Duration::from_secs(25),
+        Some(index),
+    )
+    .await?;
+    if code == 0 {
+        Ok(bytes)
+    } else {
+        Err(E::GitFailed)
+    }
+}
+
 pub(crate) async fn missing_ref(root: &Path, branch: &str, stop: &Stop) -> G<bool> {
     let args = ["show-ref", "--verify", "--quiet", branch];
     let a = args.iter().map(OsStr::new).collect::<Vec<_>>();

@@ -4,11 +4,12 @@
 )]
 
 pub(crate) mod artifacts_http;
-mod catalog;
+pub(crate) mod catalog;
 #[path = "../codedb/binding.rs"]
 pub(crate) mod codedb_tools;
 pub(crate) mod declarations;
 pub(crate) mod formatter;
+pub(crate) mod port;
 pub(crate) mod roles;
 pub(crate) mod supervisor;
 #[cfg(test)]
@@ -128,7 +129,20 @@ impl CodemodeRegistry {
         name: &str,
         args: Value,
         index: &I,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Value> {
+        self.execute_core_leased(policy, name, args, index, stop, None)
+            .await
+    }
+
+    pub(super) async fn execute_core_leased<I: CodeDbInvoker>(
+        &self,
+        policy: &PathPolicy,
+        name: &str,
+        args: Value,
+        index: &I,
         mut stop: tokio::sync::watch::Receiver<bool>,
+        guard: Option<Box<dyn Send>>,
     ) -> Result<Value> {
         let doc = self
             .visible(policy.role)
@@ -158,6 +172,7 @@ impl CodemodeRegistry {
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             // Own guards in the blocking job. A dropped caller must not unlock a mutation mid-write.
+            let _lease = guard;
             let held = locks;
             if *stop.borrow() {
                 return Err("script stopped".into());

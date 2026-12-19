@@ -222,7 +222,17 @@ impl Op {
         let found = c.query_row("SELECT mission_id,kind,payload,result_key FROM specify_operations WHERE request_id=?",[&self.id],
             |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?;
         match found {
-            Some((m, k, p, key)) if m == self.mission && k == self.kind && p == self.payload => {
+            Some((m, k, p, key))
+                if m == self.mission
+                    && k == self.kind
+                    && (p == self.payload
+                        || (k == "turn"
+                            && serde_json::from_str::<serde_json::Value>(&p)
+                                .ok()
+                                .and_then(|v| v["leader_request"].as_str().map(str::to_owned))
+                                .as_ref()
+                                == Some(&self.payload))) =>
+            {
                 Ok(Some(key))
             }
             Some(_) => Err(Fault::Code("request_id_conflict")),
@@ -339,7 +349,7 @@ pub(super) fn latest_selection(c: &Connection, m: &Mission) -> ResultOf<AgentSel
 pub(super) fn conversation(c: &Connection, m: &Mission) -> ResultOf<MissionConversation> {
     // The DTO has no cursor. Return newest whole turns within the snapshot budget plus the legacy origin.
     let mut st = c.prepare(&format!(
-        "SELECT {COLUMNS} FROM specify_turns WHERE mission_id=? ORDER BY seq DESC LIMIT 256"
+        "SELECT {COLUMNS} FROM specify_turns WHERE mission_id=?1 AND NOT EXISTS (SELECT 1 FROM specify_operations o WHERE o.kind='turn' AND o.result_key=specify_turns.turn_id AND json_extract(o.payload,'$.source')='kickoff') ORDER BY seq DESC LIMIT 256"
     ))?;
     let mut turns = Vec::new();
     let mut bytes = 0;
@@ -380,10 +390,17 @@ pub(super) fn history(
         })
     })?;
     let first = context::initial(m);
-    let first = (first.status == MissionTurnStatus::Completed).then_some(Ok(ContextExchange {
-        user: first.user_text,
-        assistant: first.assistant_text,
-    }));
+    let recorded: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM specify_turns WHERE mission_id=? AND turn_id=?)",
+        params![m.mission_id, m.leader_attempt.attempt_id],
+        |r| r.get(0),
+    )?;
+    let first = (!recorded && first.status == MissionTurnStatus::Completed).then_some(Ok(
+        ContextExchange {
+            user: first.user_text,
+            assistant: first.assistant_text,
+        },
+    ));
     let mut history = Vec::new();
     let mut bytes = 0usize;
     for r in rows.chain(first) {
@@ -446,7 +463,15 @@ pub(super) fn accept(
     {
         return Err(Fault::Code("build_recovery_stale"));
     }
-    op.record(c, &id)?;
+    Op {
+        payload: super::unified::tagged(
+            &op.payload,
+            "human",
+            &super::unified::stamp(c, &m.mission_id)?,
+        ),
+        ..op.clone()
+    }
+    .record(c, &id)?;
     if adjustments_installed(c)? {
         // Capture eligibility at human submit, not by classifying later prose
         // or silently upgrading a queued Specify turn when Build starts.

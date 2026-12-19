@@ -58,10 +58,13 @@ fn stopping(stop: &Stop) -> bool {
     *stop.borrow() || stop.has_changed().is_err()
 }
 
+type MissionLock = Arc<dyn Fn(&str) -> Arc<Mutex<()>> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct Service {
     root: PathBuf,
     leader: LeaderPort,
+    mission_lock: Option<MissionLock>,
     owner: Arc<Mutex<()>>,
     probes: Arc<tokio::sync::Semaphore>,
     probe_stop: tokio::sync::watch::Sender<bool>,
@@ -92,6 +95,7 @@ pub(crate) fn open(root: PathBuf, leader: LeaderPort) -> Result<Service, String>
     Ok(Service {
         root,
         leader,
+        mission_lock: None,
         owner: Arc::default(),
         probes: Arc::new(tokio::sync::Semaphore::new(4)),
         probe_stop: tokio::sync::watch::channel(false).0,
@@ -99,6 +103,17 @@ pub(crate) fn open(root: PathBuf, leader: LeaderPort) -> Result<Service, String>
 }
 
 impl Service {
+    #[allow(
+        dead_code,
+        reason = "Production shares its Mission lock with Leader turns"
+    )]
+    pub(crate) fn with_mission_lock(
+        mut self,
+        lock: impl Fn(&str) -> Arc<Mutex<()>> + Send + Sync + 'static,
+    ) -> Self {
+        self.mission_lock = Some(Arc::new(lock));
+        self
+    }
     async fn db<T, F>(&self, f: F) -> Res<T>
     where
         T: Send + 'static,
@@ -124,6 +139,10 @@ impl Service {
     }
 
     async fn integrate(&self, mut job: store::Job, stop: Stop) -> Res<()> {
+        let _guard = match &self.mission_lock {
+            Some(lock) => Some(lock(&job.evidence.build.key.mission_id).lock_owned().await),
+            None => None,
+        };
         if !job.recovery {
             let plan = match git::prepare(&self.root, &job, &stop).await {
                 Ok(plan) => plan,

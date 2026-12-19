@@ -65,6 +65,8 @@ pub(crate) struct ReviewRequest {
     snapshot: Option<(SnapshotGrant, SnapshotRead)>,
     #[serde(skip)]
     verdict: Option<(VerdictGrant, SnapshotRead)>,
+    #[serde(skip)]
+    codemode: Option<(RunPort, VerdictCapture)>,
 }
 
 #[derive(Serialize)]
@@ -89,6 +91,7 @@ pub(crate) struct Ports {
     pub(super) snapshot: Option<SnapshotGrant>,
     pub(super) verdict: Option<VerdictGrant>,
     pub(super) repair_tools: bool,
+    pub(super) codemode: Option<crate::harnesses::Harnesses>,
 }
 
 type Capture = Arc<OnceLock<Option<Vec<SliceDeclaration>>>>;
@@ -125,6 +128,13 @@ fn verdict_footer(selection: &AgentSelection) -> Option<&'static str> {
 }
 
 impl Ports {
+    pub(crate) fn with_codemode(mut self, host: crate::harnesses::Harnesses) -> Self {
+        if crate::harnesses::toolkits::codemode::port::roles_enabled() {
+            self.codemode = Some(host);
+        }
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_snapshot_read(mut self, grant: SnapshotGrant) -> Self {
         self.snapshot = Some(grant);
@@ -159,12 +169,17 @@ impl Ports {
         Self {
             snapshot: None,
             verdict: None,
+            codemode: None,
             repair_tools,
             review: Arc::new(move |request, output, stop| {
                 let mut adapter = reviewer.clone();
                 Box::pin(async move {
                     let prompt = serde_json::to_string(&request);
-                    let policy = if let Some((grant, read)) = request.verdict {
+                    let policy = if let Some((port, receipt)) = request.codemode {
+                        adapter.harness = port;
+                        adapter.verdict = Some(receipt);
+                        "Use sakti_codemode to inspect frozen Project commits. Submit exactly one tools.submit_verdict decision after inspecting evidence. No other transport or text verdict is accepted."
+                    } else if let Some((grant, read)) = request.verdict {
                         let receipt = VerdictCapture::default();
                         adapter.harness =
                             grant(&request.run_id, &request.reviewer, read, receipt.clone());
@@ -602,6 +617,7 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
             check_receipt: None,
             snapshot: None,
             verdict: None,
+            codemode: None,
         };
         let prepared = service
             .db(false, move |db| {
@@ -694,7 +710,27 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
         if let Some(mut request) = review {
             // Only a claimed, independently reviewed attempt gets this lease.
             // No authority reaches the Leader or a subsequent retry.
-            let lease = if let Some(grant) = &service.ports.verdict {
+            let lease = if let Some(host) = &service.ports.codemode {
+                let capture = VerdictCapture::default();
+                let port = super::codemode::build_verify_codemode_port(
+                    host,
+                    service,
+                    s,
+                    request.input.clone(),
+                    reviewer.clone(),
+                    cancel.subscribe(),
+                    capture.clone(),
+                )
+                .await
+                .map_err(|_| {
+                    failure(
+                        RunErrorCode::PolicyUnsupported,
+                        DispatchState::NotDispatched,
+                    )
+                })?;
+                request.codemode = Some((port, capture));
+                None
+            } else if let Some(grant) = &service.ports.verdict {
                 let (lease, read) = snapshot_read::bind(service, s, &cancel);
                 request.verdict = Some((grant.clone(), read));
                 Some(lease)
@@ -781,7 +817,7 @@ pub(super) async fn execute(service: &Service, s: &Snapshot, pins: Pins, stop: &
                     => Outcome::Failure("scope_change_required",true),
                 Err(e) => failed(e),
                 Ok(failure @ Outcome::Failure(_, _)) => failure,
-                Ok(Outcome::Verdict(v, receipt)) if (service.ports.verdict.is_some() || (cfg!(test) && parse::<ReviewVerdict>(payload).as_ref() == Some(&v)))
+                Ok(Outcome::Verdict(v, receipt)) if (service.ports.codemode.is_some() || service.ports.verdict.is_some() || (cfg!(test) && parse::<ReviewVerdict>(payload).as_ref() == Some(&v)))
                     && valid(&v, &pins.input) => Outcome::Verdict(v, receipt),
                 Ok(Outcome::Graph(g)) if service.ports.repair_tools || (cfg!(test) && safe(&text) && parse::<Vec<SliceDeclaration>>(payload).as_ref() == Some(&g))
                     => Outcome::Graph(g),

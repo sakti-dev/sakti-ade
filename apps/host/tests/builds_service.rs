@@ -1,4 +1,8 @@
 //! Isolated loopback router, real Git and SQLite; no sibling runtime or credentials.
+#[allow(
+    dead_code,
+    reason = "this standalone Build fixture does not wire Mission Leader"
+)]
 #[path = "../src/missions/build/mod.rs"]
 mod builds;
 

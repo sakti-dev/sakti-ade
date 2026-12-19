@@ -165,7 +165,7 @@ impl Scope {
 
 // Model-selected paths follow the stricter visible-source policy, not the
 // broader policy for a human attaching a known hidden workflow document.
-fn allowed(path: &str) -> bool {
+pub(super) fn allowed(path: &str) -> bool {
     if path.len() > 512
         || path.contains(['\\', ':'])
         || path.chars().any(char::is_control)

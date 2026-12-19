@@ -1,0 +1,407 @@
+//! Run with the real helper; no remote provider, API key, network service or user repo.
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "Mount the complete Host composition (including sibling Wave 3 role modules)"
+)]
+include!("../src/main.rs");
+
+mod cases {
+    use crate::{db, onboarding::fixture, projects};
+    use reqwest::{Client, StatusCode};
+    use serde_json::{Value, json};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+    use uuid::Uuid;
+
+    fn git(path: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().into()
+    }
+    fn helper() -> PathBuf {
+        if let Some(path) = std::env::var_os("SAKTI_CODEMODE_HELPER_BIN") {
+            return PathBuf::from(path).canonicalize().unwrap();
+        }
+        let exe = std::env::current_exe().unwrap();
+        [
+            exe.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("sakti-codemode-helper"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/debug/sakti-codemode-helper"),
+        ]
+        .into_iter()
+        .find_map(|p| p.canonicalize().ok())
+        .expect("build sakti-codemode-helper or set SAKTI_CODEMODE_HELPER_BIN")
+    }
+
+    struct App {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        repo: PathBuf,
+        id: String,
+        url: String,
+        driver: fixture::Driver,
+        client: Client,
+        server: JoinHandle<()>,
+        _stop: watch::Sender<bool>,
+    }
+    impl App {
+        async fn serve(
+            root: &Path,
+            driver: fixture::Driver,
+            id: &str,
+        ) -> (String, JoinHandle<()>, watch::Sender<bool>) {
+            let (stop, rx) = watch::channel(false);
+            let router = fixture::router(root.into(), driver, rx);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/v1/projects/{id}/onboarding",
+                listener.local_addr().unwrap()
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.unwrap();
+            });
+            (url, server, stop)
+        }
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("host");
+            let repo = dir.path().join("project");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "-q", "-b", "main"]);
+            git(&repo, &["config", "user.name", "Fixture"]);
+            git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+            fs::write(repo.join("big.txt"), "0123456789abcdef\n".repeat(3012)).unwrap();
+            fs::write(repo.join("AGENTS.md"), "Initial\n").unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-qm", "baseline"]);
+            let id = Uuid::new_v4().to_string();
+            let c = db::open(root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap();
+            c.execute_batch("CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);").unwrap();
+            c.execute_batch(include_str!("../sql/migrations/003-agents.sql"))
+                .unwrap();
+            c.execute_batch(include_str!(
+                "../sql/migrations/startup-project-onboarding.sql"
+            ))
+            .unwrap();
+            c.execute_batch(include_str!("../sql/migrations/startup-managed-skills.sql"))
+                .unwrap();
+            db::activity::install(&c).unwrap();
+            db::codemode::install(&c).unwrap();
+            let checkout = projects::git::checkout(&repo).unwrap();
+            c.execute(
+                "INSERT INTO projects VALUES (?1,'Fixture',?2,?3)",
+                (
+                    &id,
+                    repo.to_str().unwrap(),
+                    checkout.common_dir.to_str().unwrap(),
+                ),
+            )
+            .unwrap();
+            let skill = Uuid::new_v4().to_string();
+            let skill_dir = root.join("skills").join(&skill);
+            fs::create_dir_all(&skill_dir).unwrap();
+            fs::write(
+                skill_dir.join("SKILL.md"),
+                "---\nname: tdd\ndescription: Test first.\n---\nWrite a failing test.",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO managed_skills VALUES (?1,'unit/fixture','tdd','TDD',1)",
+                [skill],
+            )
+            .unwrap();
+            drop(c);
+            let driver = fixture::Driver {
+                helper: helper(),
+                scripts: Arc::default(),
+                prompts: Arc::new(Mutex::new(vec![])),
+            };
+            let (url, server, stop) = Self::serve(&root, driver.clone(), &id).await;
+            Self {
+                _dir: dir,
+                root,
+                repo,
+                id,
+                url,
+                driver,
+                client: Client::new(),
+                server,
+                _stop: stop,
+            }
+        }
+        async fn restart(&mut self) {
+            self.server.abort();
+            let (url, server, stop) = Self::serve(&self.root, self.driver.clone(), &self.id).await;
+            self.url = url;
+            self.server = server;
+            self._stop = stop;
+        }
+        fn queue(&self, code: &str) {
+            self.driver.scripts.lock().unwrap().push_back(code.into());
+        }
+        fn conn(&self) -> rusqlite::Connection {
+            db::open(self.root.join("host.sqlite3"), db::Policy::Observation).unwrap()
+        }
+        async fn post(&self, v: Value, expected: StatusCode) -> Value {
+            let r = self
+                .client
+                .post(&self.url)
+                .header("content-type", "application/json")
+                .body(v.to_string())
+                .send()
+                .await
+                .unwrap();
+            let status = r.status();
+            let text = r.text().await.unwrap();
+            assert_eq!(status, expected, "{text}");
+            serde_json::from_str(&text).unwrap()
+        }
+        async fn status(&self) -> Value {
+            let r = self.client.get(&self.url).send().await.unwrap();
+            let r = r.error_for_status().unwrap().text().await.unwrap();
+            serde_json::from_str(&r).unwrap()
+        }
+        async fn wait(&self, expected: &str) -> Value {
+            tokio::time::timeout(Duration::from_secs(70), async {
+                loop {
+                    let out = self.status().await;
+                    let state = &out["session"]["state"];
+                    if state != "running" {
+                        assert_eq!(state, expected, "{out}");
+                        return out;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+        async fn start(&self, code: &str, state: &str) -> Value {
+            self.queue(code);
+            self.post(json!({"action": "prepare" }), StatusCode::ACCEPTED)
+                .await;
+            self.wait(state).await
+        }
+        fn draft(&self, s: &Value) -> PathBuf {
+            self.root
+                .join("onboarding-worktrees")
+                .join(s["mission_id"].as_str().unwrap())
+        }
+    }
+    impl Drop for App {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_onboarding_dirty_confirmation_and_repin() {
+        let a = App::new().await;
+        let base = git(&a.repo, &["rev-parse", "HEAD"]);
+        fs::write(a.repo.join("user-notes"), "keep me").unwrap();
+        assert!(
+            a.status().await["changes"]["entries"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let s = a.start("const p=await tools.commit_existing_changes({message:'Save my draft notes'}); if(!p.pending_confirmation) throw Error(JSON.stringify(p)); return p.message;", "discussing").await;
+        let tree = a.draft(&s);
+        assert_eq!(git(&tree, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), base);
+        assert!(!tree.join("user-notes").exists());
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), base);
+        assert!(a.driver.prompts.lock().unwrap()[0].contains("user-notes"));
+        let confirm = json!({"action": "confirm", "proposal_id": s["session"]["proposal"]["id"] });
+        a.post(
+            json!({"action": "confirm", "proposal_id": "wrong" }),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        fs::write(a.repo.join("user-notes"), "not approved").unwrap();
+        a.post(confirm.clone(), StatusCode::CONFLICT).await;
+        fs::write(a.repo.join("user-notes"), "keep me").unwrap();
+        a.post(confirm, StatusCode::OK).await;
+        assert_eq!(
+            git(&a.repo, &["log", "-1", "--format=%s"]),
+            "Save my draft notes"
+        );
+        assert_eq!(
+            git(&tree, &["rev-parse", "HEAD"]),
+            git(&a.repo, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(
+            fs::read_to_string(tree.join("user-notes")).unwrap(),
+            "keep me"
+        );
+    }
+
+    const DRAFT: &str = r#"
+const ready={summary:"Configure scripts and docs",captain_handoff:"Use the check task locally.",workflow_skills:[[],[],["tdd"],[]]};
+const err=async(x,term)=>{const r=await tools.onboarding_ready(x);if(r.code!=="precondition_failed"||!r.reason.includes(term))throw Error(JSON.stringify(r));};
+await err(ready,"Inspect");
+const large=await tools.read({path:"big.txt",limit:5000});if(large.content.length<=32768)throw Error("short page");
+await tools.write({path:"docs/guide.md",content:"Local guide\n"});
+await tools.write({path:".agents/sakti.json",content:"{"});await err(ready,"sakti.json");
+await tools.write({path:".agents/sakti.json",content:JSON.stringify({scripts:[{name:"check",command:"make check",mode:"task",cwd:"."}]})});
+await err({...ready,workflow_skills:[["unknown"],[],[],[]]},"enabled");
+await err({...ready,captain_handoff:"é".repeat(8193)},"16384");
+const result=await tools.onboarding_ready(ready);if(result.ready!==true)throw Error(JSON.stringify(result));
+await err(ready,"already");return "Reviewed";
+"#;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_onboarding_structured_same_script_retry_and_full_file_edits() {
+        let a = App::new().await;
+        let s = a.start(DRAFT, "ready").await;
+        let files = &s["session"]["changes"]["untracked"]["entries"];
+        assert!(
+            files
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["path"] == "docs/guide.md")
+        );
+        assert!(
+            files
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["path"] == ".agents/sakti.json")
+        );
+        assert!(!a.repo.join("docs/guide.md").exists());
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_onboarding_follow_up_and_restart_keep_exact_draft() {
+        let mut a = App::new().await;
+        let s = a.start(DRAFT, "ready").await;
+        let path = a.draft(&s);
+        a.queue("await tools.edit({path:'AGENTS.md',old_text:'Initial',new_text:'Updated'}); const r=await tools.onboarding_ready({summary:'Update guidance',captain_handoff:'Read AGENTS.md'}); if(!r.ready)throw Error(JSON.stringify(r)); return 'Updated';");
+        a.post(
+            json!({"action": "message", "text": "Update AGENTS.md too" }),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let before = a.wait("ready").await;
+        assert_ne!(s["session"]["attempt"], before["session"]["attempt"]);
+        a.restart().await;
+        let after = a.status().await;
+        assert_eq!(after, before);
+        assert_eq!(a.draft(&after), path);
+        assert_eq!(
+            fs::read_to_string(path.join("AGENTS.md")).unwrap(),
+            "Updated\n"
+        );
+        assert_eq!(
+            fs::read_to_string(a.repo.join("AGENTS.md")).unwrap(),
+            "Initial\n"
+        );
+        assert_eq!(after["session"]["history"].as_array().unwrap().len(), 2);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_onboarding_complete_integrates_prunes_and_notifies_once() {
+        let mut a = App::new().await;
+        fs::write(a.repo.join("unrelated"), "my draft").unwrap();
+        let s = a.start(DRAFT, "ready").await;
+        let path = a.draft(&s);
+        let complete = json!({"action": "complete", "attempt": s["session"]["attempt"] });
+        a.post(complete.clone(), StatusCode::OK).await;
+        a.restart().await;
+        a.post(complete, StatusCode::OK).await;
+        assert!(!path.exists());
+        assert!(
+            !git(&a.repo, &["worktree", "list", "--porcelain"]).contains("onboarding-worktrees")
+        );
+        assert_eq!(a.status().await["session"]["state"], "done");
+        assert_eq!(
+            fs::read_to_string(a.repo.join("unrelated")).unwrap(),
+            "my draft"
+        );
+        let all = db::codemode::list_undelivered_onboarding_notifications(&a.conn()).unwrap();
+        assert_eq!(all.len(), 1);
+        let n = &all[0];
+        assert_eq!(n.project_id, a.id);
+        assert_eq!(n.project_name, "Fixture");
+        assert_eq!(n.root_path, a.repo.to_str().unwrap());
+        assert_eq!(n.branch, "main");
+        assert_eq!(n.commit_oid, git(&a.repo, &["rev-parse", "HEAD"]));
+        assert_eq!(n.captain_handoff, "Use the check task locally.");
+        assert_eq!(
+            n.changed_files,
+            vec![json!(".agents/sakti.json"), json!("docs/guide.md")]
+        );
+        assert_eq!(n.workflow_skills, vec![json!("tdd")]);
+        assert_eq!(n.scripts[0]["command"], "make check");
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_onboarding_main_drift_and_collisions_preserve_user_and_draft() {
+        let a = App::new().await;
+        let s = a.start(DRAFT, "ready").await;
+        let path = a.draft(&s);
+        let complete = json!({"action": "complete", "attempt": s["session"]["attempt"] });
+        let original = git(&a.repo, &["rev-parse", "HEAD"]);
+        fs::create_dir(a.repo.join("docs")).unwrap();
+        fs::write(a.repo.join("docs/guide.md"), "my version").unwrap();
+        a.post(complete.clone(), StatusCode::CONFLICT).await;
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), original);
+        git(&a.repo, &["add", "docs/guide.md"]);
+        git(&a.repo, &["commit", "-qm", "independent"]);
+        let moved = git(&a.repo, &["rev-parse", "HEAD"]);
+        a.post(complete, StatusCode::CONFLICT).await;
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), moved);
+        assert_eq!(
+            fs::read_to_string(a.repo.join("docs/guide.md")).unwrap(),
+            "my version"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("docs/guide.md")).unwrap(),
+            "Local guide\n"
+        );
+        assert!(
+            db::codemode::list_undelivered_onboarding_notifications(&a.conn())
+                .unwrap()
+                .is_empty()
+        );
+        a.post(
+            json!({"action": "cancel", "attempt": s["session"]["attempt"] }),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(!path.exists());
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), moved);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave3_onboarding_unchanged_keeps_head_and_requires_opt_in() {
+        let a = App::new().await;
+        let head = git(&a.repo, &["rev-parse", "HEAD"]);
+        let s = a.start("await tools.ls({}); const x={summary:'Existing setup',captain_handoff:'Use existing settings'}; const r=await tools.onboarding_ready(x); if(r.code!=='precondition_failed')throw Error('empty diff accepted');const ok=await tools.onboarding_ready({...x,allow_no_changes:true});if(!ok.ready)throw Error(JSON.stringify(ok));", "ready").await;
+        a.post(
+            json!({"action": "complete", "attempt": s["session"]["attempt"] }),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), head);
+    }
+}

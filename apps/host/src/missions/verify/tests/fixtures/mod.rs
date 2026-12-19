@@ -267,6 +267,7 @@ impl Drop for Fixture {
 
 pub fn scripted(review: Value, graph: Value) -> Ports {
     Ports {
+        codemode: None,
         snapshot: None,
         verdict: None,
         repair_tools: false,

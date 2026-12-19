@@ -455,3 +455,260 @@ async fn invoke(
     };
     Some((status, reply))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChildSpec {
+    preset: String,
+    task: String,
+    projects: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
+    title: Option<String>,
+    handoff: Option<String>,
+}
+use super::codemode::{
+    CodemodeRegistry,
+    port::{CodemodePortConfig, codemode_port, render_turn_instructions},
+    roles::{CodemodeRole, capabilities},
+    supervisor::{CALL_ORDINAL, NoopEvents, Supervisor},
+};
+use super::workspace::paths::PathPolicy;
+use crate::db::activity::Scope;
+use sakti_protocol::AgentSelection;
+
+fn child_policy(parent: &PathPolicy, s: &ChildSpec) -> Result<PathPolicy, String> {
+    if !capabilities(parent.role).allow_subagents {
+        return Err("Subagents cannot spawn nested subagents".into());
+    }
+    let valid = |v: &str, limit| !v.trim().is_empty() && v.len() <= limit && !v.contains('\0');
+    if !valid(&s.task, 2048)
+        || s.title.as_deref().is_some_and(|v| !valid(v, 128))
+        || s.handoff.as_deref().is_some_and(|v| !valid(v, 4096))
+    {
+        return Err("Invalid child task".into());
+    }
+    let mut p = parent.clone();
+    p.allowed_external_roots = Some(Vec::new());
+    match s.preset.as_str() {
+        "general" => {
+            if s.projects.as_ref().is_some_and(|v| !v.is_empty())
+                || s.paths.as_ref().is_some_and(|v| !v.is_empty())
+            {
+                return Err("General children have no workspace".into());
+            }
+            p.role = CodemodeRole::SubagentGeneral;
+            p.projects.clear();
+        }
+        "explore" => {
+            p.role = CodemodeRole::SubagentExplore;
+            if let Some(ids) = &s.projects {
+                if ids.len() > 128
+                    || ids
+                        .iter()
+                        .any(|id| !parent.projects.iter().any(|p| p.project_id == *id))
+                {
+                    return Err("Project outside parent scope".into());
+                }
+                p.projects.retain(|m| ids.contains(&m.project_id));
+            }
+            for m in &parent.projects {
+                if !p.projects.iter().any(|x| x.project_id == m.project_id) {
+                    p.other_registered_project_roots
+                        .push(m.worktree_root.clone());
+                }
+            }
+            let mut roots = Vec::new();
+            for raw in s.paths.iter().flatten() {
+                if roots.len() >= 16 || !valid(raw, 4096) {
+                    return Err("Invalid external scope".into());
+                }
+                // The parent must already be entitled to the exact absolute path. Canonicalize
+                // once; children may not expand a symlink or reach unselected Projects.
+                let path = std::path::Path::new(raw);
+                if !path.is_absolute() || parent.resolve_read(raw, None).is_err() {
+                    return Err("External path denied".into());
+                }
+                let root = path
+                    .canonicalize()
+                    .map_err(|_| "External path unavailable")?;
+                if p.other_registered_project_roots
+                    .iter()
+                    .any(|v| root.starts_with(v) || v.starts_with(&root))
+                {
+                    return Err("Path overlaps ungranted Project".into());
+                }
+                roots.push(root);
+            }
+            p.allowed_external_roots = Some(roots);
+        }
+        _ => return Err("Unknown subagent preset".into()),
+    }
+    Ok(p)
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Shared Wave 3 child admission contract"
+)]
+pub(crate) async fn run_codemode_subagent(
+    host: &super::Harnesses,
+    supervisor: &Supervisor,
+    parent_scope: Scope,
+    parent_turn_id: &str,
+    parent_selection: AgentSelection,
+    parent_policy: &PathPolicy,
+    args: Value,
+    cancel: watch::Receiver<bool>,
+) -> Result<Value, String> {
+    run_child(
+        host,
+        supervisor,
+        parent_scope,
+        parent_turn_id,
+        parent_selection,
+        parent_policy,
+        args,
+        cancel,
+        Arc::new(codemode_port),
+    )
+    .await
+}
+pub(crate) type BindChild = Arc<
+    dyn Fn(
+            &super::Harnesses,
+            &str,
+            AgentSelection,
+            CodemodePortConfig,
+        ) -> sakti_runtime_contract::RunPort
+        + Send
+        + Sync,
+>;
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Internal bound runner allows a deterministic provider in acceptance tests"
+)]
+pub(crate) async fn run_child(
+    host: &super::Harnesses,
+    supervisor: &Supervisor,
+    parent_scope: Scope,
+    parent_turn_id: &str,
+    parent_selection: AgentSelection,
+    parent_policy: &PathPolicy,
+    args: Value,
+    mut cancel: watch::Receiver<bool>,
+    bind_child: BindChild,
+) -> Result<Value, String> {
+    if matches!(
+        parent_policy.role,
+        CodemodeRole::SubagentExplore | CodemodeRole::SubagentGeneral
+    ) {
+        return Err("Subagents cannot spawn nested subagents".into());
+    }
+    if *cancel.borrow() || cancel.has_changed().is_err() {
+        return Err("Parent stopped".into());
+    }
+    let spec: ChildSpec =
+        serde_json::from_value(args.clone()).map_err(|_| "Invalid child arguments")?;
+    let policy = Arc::new(child_policy(parent_policy, &spec)?);
+    if !matches!(
+        (parent_scope, parent_policy.role),
+        (Scope::Plan, CodemodeRole::Captain)
+            | (Scope::Onboarding, CodemodeRole::ProjectOnboarding)
+            | (
+                Scope::Specify,
+                CodemodeRole::LeaderSpecify | CodemodeRole::LeaderBuild
+            )
+    ) {
+        return Err("Parent scope mismatch".into());
+    }
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    let host = host.clone();
+    let supervisor = supervisor.clone();
+    let parent = parent_turn_id.to_owned();
+    let ordinal = CALL_ORDINAL.try_with(|v| *v).ok();
+    let fence = super::codemode::supervisor::PARENT_DOMAIN
+        .try_with(Arc::clone)
+        .ok();
+    let (lifetime, mut dropped) = watch::channel(false);
+    let owned=tokio::spawn(async move {
+        let root=host.root();let id=Uuid::new_v4().to_string();
+        let store=root.join("host.sqlite3");let scope=parent_scope.key();
+        let title=spec.title.clone().unwrap_or_else(||spec.task.chars().take(96).collect());
+        let prompt=spec.handoff.as_deref().map_or_else(||spec.task.clone(),|h|format!("{}\n\nContext from parent:\n{h}",spec.task));
+        {
+            let (id,store,prompt,stop)=(id.clone(),store.clone(),prompt.clone(),cancel.clone());
+            let preset=spec.preset.clone();
+            tokio::task::spawn_blocking(move||->Result<(),String>{
+                let c=db::open(store,db::Policy::Worker).map_err(|_|"Store unavailable")?;
+                let tx=db::begin_immediate(&c).map_err(|_|"Store unavailable")?;
+                if *stop.borrow() || stop.has_changed().is_err(){return Err("Parent stopped".into());}
+                let n:usize=tx.query_row("SELECT count(*) FROM subagent_runs WHERE parent_scope=? AND parent_id=?",params![scope,parent],|r|r.get(0)).map_err(|_|"Store unavailable")?;
+                if n>=MAX_CHILDREN{return Err("subagent_limit".into());}
+                tx.execute("INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms) VALUES(?,?,?,?,?,?,?,?,'running',?)",
+                    params![id,scope,parent,ordinal,preset,args.to_string(),title,prompt,db::activity::now()]).map_err(|_|"Duplicate or unavailable child")?;
+                tx.commit().map_err(|_|"Store unavailable".into())
+            }).await.map_err(|_|"Store unavailable")??;
+        }
+        let cwd=root.join(format!("subagent-{id}"));
+        let started=fs::DirBuilder::new().mode(0o700).create(&cwd).is_ok();
+        let (status,reply,truncated)=if started {
+            let cfg=CodemodePortConfig {scope:Scope::Subagent,conversation_id:id.clone(),turn_id:id.clone(),policy,registry:Arc::new(CodemodeRegistry::default()),domain:fence.map(|parent|Arc::new(ParentFence(parent)) as Arc<dyn super::codemode::supervisor::DomainDispatcher>),index:None,events:Arc::new(NoopEvents),supervisor};
+            let instructions=render_turn_instructions(&cfg,"sakti_codemode");
+            let port=bind_child(&host,&id,parent_selection.clone(),cfg);
+            let req=RunRequest{attempt_id:id.clone(),data_dir:root,cwd:cwd.clone(),selection:parent_selection,purpose:RunPurpose::Subagent,history:vec![],instructions,prompt};
+            let (tx,mut rx)=mpsc::channel(16);let (stop,token)=watch::channel(false);
+            let producer=port(req,tx,token);
+            let drain=async {
+                let mut reply=String::new();let mut n=0;let mut cut=false;let mut saved:Option<Instant>=None;
+                while let Some(RunEvent::TextDelta(delta))=rx.recv().await {
+                    for c in delta.chars(){if n>=MAX_REPLY{cut=true;break;}reply.push(c);n+=1;}
+                    if saved.is_none_or(|last|last.elapsed()>=Duration::from_millis(200)){
+                        saved=Some(Instant::now());let (store,id,reply)=(store.clone(),id.clone(),reply.clone());
+                        let _=tokio::task::spawn_blocking(move||{let db=db::open(store,db::Policy::Delivery)?;
+                            db.execute("UPDATE subagent_runs SET reply=?2 WHERE id=?1 AND status='running'",params![id,reply])
+                        }).await;
+                    }
+                }(reply,cut)
+            };
+            let both=async{tokio::join!(producer,drain)};tokio::pin!(both);
+            let (aborted,(done,(reply,truncated)))=tokio::select!{ biased;
+                _=async { drop(cancel.wait_for(|v| *v).await); }=>{stop.send_replace(true);(true,both.await)},
+                _=dropped.changed()=>{stop.send_replace(true);(true,both.await)},
+                _=tokio::time::sleep_until(deadline)=>{stop.send_replace(true);(true,both.await)},
+                result=&mut both=>(false,result),
+            };
+            let _=fs::remove_dir(&cwd);
+            (if aborted{"interrupted"}else if done.is_ok() && !reply.trim().is_empty(){"completed"}else{"failed"},reply,truncated)
+        }else{("failed",String::new(),false)};
+        let value=json!({"summary":reply,"child_run_id":id,"truncated":truncated});
+        let stored=value.to_string();
+        tokio::task::spawn_blocking(move||->rusqlite::Result<()> {
+            let c=db::open(store,db::Policy::Delivery)?;let tx=db::begin_immediate(&c)?;
+            db::activity::finish(&tx,Scope::Subagent,&id)?;
+            if tx.execute("UPDATE subagent_runs SET status=?2,reply=?3,result_json=?4,ended_ms=max(started_ms,?5) WHERE id=?1 AND status='running'",params![id,status,reply,stored,db::activity::now()])?!=1{return Err(Error::InvalidQuery);}
+            tx.commit()
+        }).await.map_err(|_|"Child receipt unavailable")?.map_err(|_|"Child receipt unavailable")?;
+        if status=="completed"{Ok(value)}else{Err(format!("Child {status}"))}
+    }).await;
+    drop(lifetime);
+    owned.map_err(|_| "Child supervisor interrupted".to_string())?
+}
+
+struct ParentFence(Arc<dyn super::codemode::supervisor::DomainDispatcher>);
+impl super::codemode::supervisor::DomainDispatcher for ParentFence {
+    fn names(&self, _: CodemodeRole) -> Vec<String> {
+        vec![]
+    }
+    fn current(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        self.0.current()
+    }
+    fn dispatch<'a>(
+        &'a self,
+        _: CodemodeRole,
+        _: &'a str,
+        _: Value,
+        _: watch::Receiver<bool>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>
+    {
+        Box::pin(async { Err("No child domain tools".into()) })
+    }
+}

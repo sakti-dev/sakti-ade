@@ -91,6 +91,11 @@ impl Rpc {
             Some("started") => true,
             Some(_) => return Err(E::Protocol),
         };
+        // Receipt follows actual provider prompt acceptance, never mere preparation,
+        // inventory success, or a failed send.
+        if let Some(g) = tools {
+            g.accepted_notifications().await.map_err(|_| E::Protocol)?;
+        }
         let mut answer = String::new();
         let mut streamed = String::new();
         let stream_text = !matches!(input.role, Some(roles::Route::Verify));
@@ -354,7 +359,7 @@ async fn exchange_inner(
     if *cancellation.0.borrow() || *cancellation.1.borrow() {
         return Err(pre(E::Cancelled));
     }
-    let private_cwd = input.is_none_or(|input| input.role.is_some());
+    let private_cwd = code_only || input.is_none_or(|input| input.role.is_some());
     if private_cwd {
         roles::private_empty(cwd).map_err(pre)?;
     }
@@ -483,8 +488,10 @@ async fn exchange_inner(
                 ready = active_grant.is_some(),
             );
             if let (Some(bridge), Some(grant)) = (&bridge, active_grant) {
-                prompt.push_str("\n\n");
-                prompt.push_str(&grant.guidance());
+                if !code_only {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&grant.guidance());
+                }
                 bridge.arm();
             } else {
                 prompt.push_str("\n\n");
@@ -498,7 +505,9 @@ async fn exchange_inner(
                 roles::private_empty(cwd)?;
             }
             let model = format!("{}/{}", required_string(&state["model"]["provider"])?, required_string(&state["model"]["id"])?);
-            input.record(root, &json!(prompt), Some(&model)).await;
+            if !grant.is_some_and(|g|g.private_instructions()){
+                input.record(root, &json!(prompt), Some(&model)).await;
+            }
             sent = true;
             let mut usage = None;
             let outcome = rpc.run(input, &state, prompt, active_grant.map(Arc::as_ref), &mut usage).await;

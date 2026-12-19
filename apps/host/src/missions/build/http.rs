@@ -12,6 +12,10 @@ use serde::{Serialize, de::DeserializeOwned};
 pub(crate) fn router(service: Builds) -> Router {
     Router::new()
         .route(
+            "/v1/missions/{id}/specification/changes",
+            get(changes).fallback(method),
+        )
+        .route(
             "/v1/missions/{id}/build-preview",
             get(preview).fallback(method),
         )
@@ -98,7 +102,36 @@ async fn body<T: DeserializeOwned + Serialize>(req: Request) -> Res<T> {
     Ok(op)
 }
 async fn preview(State(s): State<Builds>, k: Key) -> Res<Response> {
-    Ok(json(Status::OK, s.preview(&mid(k)?).await?.0))
+    let mid = mid(k)?;
+    let _guard = s.merge_lock(&mid).lock_owned().await;
+    let mut value = serde_json::to_value(s.preview(&mid).await?.0).map_err(|_| DB)?;
+    let mission = (s.ports.mission)(mid).await.map_err(Error::callback)?;
+    let (_keep, stop) = tokio::sync::watch::channel(false);
+    let (pins, _) = s
+        .reviewed_changes(&mission, &stop)
+        .await
+        .map_err(|_| Error::Code("worktree_conflict"))?;
+    if !pins.is_empty() {
+        value["specify_commits"] = serde_json::json!(pins)
+    }
+    Ok(json(Status::OK, value))
+}
+async fn changes(State(s): State<Builds>, k: Key) -> Res<Response> {
+    let mid = mid(k)?;
+    let _guard = s.merge_lock(&mid).lock_owned().await;
+    if s.current(mid.clone()).await.map_err(|_| DB)?.is_some() {
+        return Err(Error::Code("build_in_progress"));
+    }
+    let mission = (s.ports.mission)(mid).await.map_err(Error::callback)?;
+    let (_keep, stop) = tokio::sync::watch::channel(false);
+    let (pins, changes) = s
+        .reviewed_changes(&mission, &stop)
+        .await
+        .map_err(|_| Error::Code("worktree_conflict"))?;
+    Ok(json(
+        Status::OK,
+        serde_json::json!({"changes":changes,"specify_commits":pins}),
+    ))
 }
 async fn current(State(s): State<Builds>, k: Key) -> Res<Response> {
     let m = mid(k)?;
