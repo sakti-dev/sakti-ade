@@ -164,8 +164,16 @@ async fn turn(
             "config":config.clone()
         })
     };
+    let custom_model = c.model.as_deref().is_some_and(|model| {
+        crate::agents::model_preferences::is_custom_at(&run.data_root, "codex", model)
+    });
     let opened = client
-        .open(&mut wire.codex_io(), opening, restore.is_some())
+        .open(
+            &mut wire.codex_io(),
+            opening,
+            restore.is_some(),
+            custom_model,
+        )
         .await?;
     if config["mcp_servers"].get("sakti").is_some() {
         client.mcp_ready(&mut wire.codex_io()).await?;
@@ -400,6 +408,7 @@ mod direct_shell_probe {
                         "model_reasoning_effort": effort,
                     }
                 }),
+                false,
                 false,
             )
             .await

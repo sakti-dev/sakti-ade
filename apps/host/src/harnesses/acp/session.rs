@@ -34,7 +34,7 @@ pub(in super::super) fn options(v: &Value) -> Result<Vec<&Value>, E> {
     let opts = v.as_array().filter(|a| a.len() <= 128).ok_or(E::Protocol)?;
     Ok(opts.iter().collect())
 }
-pub(in super::super) fn values(opt: &Value) -> Result<Vec<String>, E> {
+fn select_entries(opt: &Value) -> Result<Vec<(&str, &Value)>, E> {
     let vals = opt["options"]
         .as_array()
         .filter(|a| a.len() <= 128)
@@ -50,14 +50,21 @@ pub(in super::super) fn values(opt: &Value) -> Result<Vec<String>, E> {
             return Err(E::Protocol);
         }
         for it in items {
-            let val = short(&it["value"], 256).ok_or(E::Protocol)?.to_owned();
-            if out.contains(&val) {
+            let val = short(&it["value"], 256).ok_or(E::Protocol)?;
+            if out.iter().any(|(id, _)| *id == val) {
                 return Err(E::Protocol);
             }
-            out.push(val);
+            out.push((val, it));
         }
     }
     Ok(out)
+}
+
+pub(in super::super) fn values(opt: &Value) -> Result<Vec<String>, E> {
+    Ok(select_entries(opt)?
+        .into_iter()
+        .map(|(id, _)| id.to_owned())
+        .collect())
 }
 fn model_opt(v: &Value) -> bool {
     v["category"] == "model" || v["id"] == "model"
@@ -87,11 +94,11 @@ fn descriptor(rec: &Record, new: &Value, opts: &Value) -> Result<AgentDescriptor
             if !models.is_empty() {
                 return Err(E::Protocol);
             }
-            models = values(opt)?
+            models = select_entries(opt)?
                 .into_iter()
-                .map(|v| AgentModel {
-                    model_id: v.clone(),
-                    name: v,
+                .map(|(id, entry)| AgentModel {
+                    model_id: id.to_owned(),
+                    name: short(&entry["name"], 256).unwrap_or(id).to_owned(),
                 })
                 .collect();
         } else if allowed_option(id) {
@@ -137,10 +144,11 @@ async fn apply(
     id: &str,
     c: &AgentConfiguration,
     d: &AgentDescriptor,
+    custom_model: bool,
 ) -> Result<(), E> {
     let mut desired = Vec::new();
     if let Some(m) = &c.model {
-        if !d.models.iter().any(|a| &a.model_id == m) {
+        if !custom_model && !d.models.iter().any(|a| &a.model_id == m) {
             return Err(E::UnsupportedConfiguration);
         }
         let opts = rpc.options.as_ref().unwrap_or(&Value::Null);
@@ -560,7 +568,10 @@ pub(in super::super) async fn exchange_inner(
             }
             let d = descriptor(rec, &new, &new["configOptions"])?;
             if let Some(i) = input {
-                apply(&mut rpc, &new, &id, i.config, &d).await?;
+                let custom = i.config.model.as_deref().is_some_and(|model| {
+                    crate::agents::model_preferences::is_custom_at(root, rec.key(), model)
+                });
+                apply(&mut rpc, &new, &id, i.config, &d, custom).await?;
                 if role.is_some() {
                     read_only_settings(&rpc, i.config)?;
                 }

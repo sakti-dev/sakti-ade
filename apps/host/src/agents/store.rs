@@ -178,7 +178,7 @@ pub(super) fn create(
     if input.name.trim().is_empty() || input.name.chars().any(char::is_control) {
         return Err(Fault::Invalid);
     }
-    validation::configuration(&input.selection, &discovery.catalog(), false)?;
+    validation::configuration(&tx, &input.selection, &discovery.catalog(), false)?;
     let count: usize = tx.query_row("SELECT count(*) FROM agents_profiles", [], |r| r.get(0))?;
     if count >= 128 {
         return Err(Fault::ProfileLimit);

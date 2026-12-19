@@ -20,6 +20,7 @@ import {
 } from "./api";
 import { ComposerModelPicker } from "./ComposerModelPicker";
 import { useModelPicker } from "./useModelPicker";
+import { configuredModels, modelPreferences, refreshModelPreferences } from "./model-preferences";
 
 export interface AgentPickerProps {
   value: AgentSelection | null;
@@ -50,7 +51,7 @@ function describe(s: AgentSelection | null, data: AgentData | null) {
   if (!a) parts.push("Not in catalog");
   else if (a.availability !== "available") parts.push(a.availability);
   if (data) {
-    const error = issue(data, s, false);
+    const error = issue(data, s, false, modelPreferences(c.agent_id)?.custom);
     if (error === "unsupported_configuration" && a?.availability !== "unsupported")
       parts.push("Configuration no longer supported");
     if (error === "profile_mismatch" && p) parts.push("Profile no longer matches");
@@ -84,6 +85,10 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
   const picked = () => draft();
   const agent = () =>
     data()?.catalog.agents.find((a) => a.agent_id === picked()?.configuration.agent_id);
+  const visibleModels = (agent: AgentDescriptor) =>
+    configuredModels(agent).filter(
+      (model) => !modelPreferences(agent.agent_id)?.hidden.includes(model.model_id),
+    );
   const choices = () => (data() ? ranked(data()!) : []);
   const disabledRuntimes = () => data()?.preferences.disabled_agent_ids ?? [];
   const settingsPicker = props.settings
@@ -140,7 +145,9 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
     const d = data(),
       s = picked();
     if (s && disabledRuntimes().includes(s.configuration.agent_id)) return "agent_unavailable";
-    return d && s ? issue(d, s, requireAvailable) : null;
+    return d && s
+      ? issue(d, s, requireAvailable, modelPreferences(s.configuration.agent_id)?.custom)
+      : null;
   }
   function change(s: AgentSelection | null) {
     if (locked()) return;
@@ -162,6 +169,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
     try {
       const d = await loadAgents(life.signal);
       if (!life.signal.aborted) {
+        for (const agent of d.catalog.agents) void refreshModelPreferences(agent.agent_id);
         data.set(d);
         if (props.settings) draft.set(d.preferences.default_selection);
         notice.set("");
@@ -426,7 +434,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                     {(a) => (
                       <View class="gap-2">
                         <If
-                          when={a().models.length > 0 || a().options.length > 0}
+                          when={visibleModels(a()).length > 0 || a().options.length > 0}
                           else={
                             <Text class="text-sm text-muted-foreground">
                               Runtime defaults only. No model or options advertised.
@@ -440,7 +448,7 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                           />
                           <If when={advanced()}>
                             <If
-                              when={a().models.length > 0}
+                              when={visibleModels(a()).length > 0}
                               else={
                                 <Text class="text-sm text-muted-foreground">
                                   Runtime default model only.
@@ -453,7 +461,10 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                                 disabled={locked()}
                                 items={[
                                   { value: "", title: "Runtime default model" },
-                                  ...a().models.map((m) => ({ value: m.model_id, title: m.name })),
+                                  ...visibleModels(a()).map((m) => ({
+                                    value: m.model_id,
+                                    title: m.name,
+                                  })),
                                 ]}
                                 onChange={setModel}
                               />

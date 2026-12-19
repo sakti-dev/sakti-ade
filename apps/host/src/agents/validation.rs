@@ -30,6 +30,7 @@ pub(super) fn agent_id(id: &str) -> Outcome<()> {
 }
 
 pub(super) fn configuration(
+    db: &Connection,
     config: &AgentConfiguration,
     catalog: &AgentCatalog,
     execution: bool,
@@ -60,17 +61,15 @@ pub(super) fn configuration(
     if agent.availability == AgentAvailability::Unsupported {
         return Err(Fault::Unsupported);
     }
-    if config
-        .model
-        .as_ref()
-        .is_some_and(|model| !agent.models.iter().any(|m| &m.model_id == model))
-        || config.options.iter().any(|(key, value)| {
-            !agent
-                .options
-                .iter()
-                .any(|o| &o.option_id == key && o.values.contains(value))
-        })
-    {
+    if config.model.as_ref().is_some_and(|model| {
+        !agent.models.iter().any(|m| &m.model_id == model)
+            && !super::model_preferences::is_custom(db, &config.agent_id, model)
+    }) || config.options.iter().any(|(key, value)| {
+        !agent
+            .options
+            .iter()
+            .any(|o| &o.option_id == key && o.values.contains(value))
+    }) {
         return Err(Fault::Unsupported);
     }
     if execution && agent.availability != AgentAvailability::Available {
@@ -85,7 +84,7 @@ pub(super) fn selection(
     selection: &AgentSelection,
     execution: bool,
 ) -> Outcome<()> {
-    configuration(&selection.configuration, catalog, execution)?;
+    configuration(db, &selection.configuration, catalog, execution)?;
     if execution && !super::runtime_enabled(db, &selection.configuration.agent_id)? {
         return Err(Fault::Unavailable);
     }

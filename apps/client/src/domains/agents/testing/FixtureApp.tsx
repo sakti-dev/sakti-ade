@@ -4,7 +4,13 @@ import { ActionButton } from "~/shared/ui/plan-controls";
 import { AgentPicker, AgentsSettings } from "../AgentPicker";
 import { hostOrigin } from "~/shared/host/host-connection";
 import { isInstallation, type AgentInstallation } from "../installation-api";
-import type { AgentCatalog, AgentPreferences, AgentProfile, AgentSelection } from "../api";
+import type {
+  AgentCatalog,
+  AgentPreferences,
+  AgentProfile,
+  AgentSelection,
+  ModelPreferences,
+} from "../api";
 import catalogFixture from "~/fixtures/protocol/agent/catalog.json";
 import prefsFixture from "~/fixtures/protocol/agent/preferences.json";
 import emptyFixture from "~/fixtures/protocol/agent/profiles-empty.json";
@@ -61,6 +67,7 @@ function FixtureApp() {
   const installPath = "/v1/agents/" + managedId + "/installation",
     probePath = "/v1/agents/pi/probe";
   const completed = new Map<string, string>();
+  const models = new Map<string, ModelPreferences>();
   function response(body: unknown, status = 200) {
     return new Response(JSON.stringify(body), {
       status,
@@ -72,6 +79,22 @@ function FixtureApp() {
       method = init?.method ?? "GET";
     if (!url.startsWith(hostOrigin + "/v1/")) throw new Error("Unexpected test origin");
     const path = url.slice(hostOrigin.length);
+    if (path.endsWith("/model-preferences")) {
+      const previous = models.get(path) ?? {
+        revision: 0,
+        hidden: [],
+        favorites: [],
+        order: [],
+        custom: [],
+      };
+      if (method === "GET") return response(previous);
+      const requested = JSON.parse(String(init?.body));
+      if (requested.revision !== previous.revision)
+        return response({ code: "stale_revision" }, 409);
+      const next = { ...requested, revision: previous.revision + 1 };
+      models.set(path, next);
+      return response(next);
+    }
     if (method === "GET") {
       if (path === installPath) {
         if (holdPoll && installation.state === "installing") {

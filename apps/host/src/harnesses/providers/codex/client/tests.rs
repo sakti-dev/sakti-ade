@@ -422,7 +422,8 @@ async fn blocked_resume_never_tries_to_create_or_unarchive() {
         let mut c = Client::new(owner(), false);
         c.authenticated = true;
         assert_eq!(
-            c.open(&mut io, json!({"threadId":"thread"}), true).await,
+            c.open(&mut io, json!({"threadId":"thread"}), true, false)
+                .await,
             Err(E::PolicyUnsupported)
         );
         let sent = std::str::from_utf8(&input).unwrap();

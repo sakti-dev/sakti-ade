@@ -288,6 +288,32 @@ test("turning on Pi checks the installed CLI without submitting an installation"
   ]);
 });
 
+test("Providers edits model visibility, favorites, order, and custom IDs for the shared picker", async () => {
+  const app = await open(entry, root);
+  await app.press("Advertise choices");
+  await app.press("Open settings");
+  await app.waitFor("Add custom model");
+  await app.press("Add custom model");
+  await app.type("label:Model ID", "hosted/custom");
+  await app.press("role:button[Add]");
+  await app.waitFor("label:Show hosted/custom in picker");
+  await app.press("label:Move hosted/custom up");
+  await app.waitUntil(
+    () => app.texts().indexOf("hosted/custom") < app.texts().indexOf("Fixture model"),
+  );
+  await app.press("label:Favorite hosted/custom");
+  await app.waitFor("label:Unfavorite hosted/custom");
+  await app.press("label:Show Fixture model in picker");
+  await app.waitFor("Hidden from picker");
+  await app.press("Close view");
+  await app.press("Open settings");
+  await app.waitFor("label:Unfavorite hosted/custom");
+  await app.press("label:Model and runtime: Choose model");
+  await app.press("role:tab[Mistral Vibe]");
+  await app.waitFor("role:option[hosted/custom]");
+  expect(app.shows("role:option[Fixture model]")).toBe(false);
+});
+
 test("runtime enablement checks the switch immediately and keeps the panel steady during install polling", async () => {
   const app = await open(entry, root);
   await manageRuntime(app, "Managed fixture", true);

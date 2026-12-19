@@ -1,41 +1,18 @@
-import { cleanup, effect, keymap, signal, Storage, type Signal } from "nsh";
+import { cleanup, effect, keymap, signal, type Signal } from "nsh";
 import { loadAgentCatalog, type AgentDescriptor, type AgentSelection } from "./api";
 
-const favoritesKey = "sakti.composer.favorite-models";
+import {
+  configuredModels,
+  loadLegacyFavorites,
+  modelFavorite,
+  modelKey,
+  modelPreferences,
+  modelSaving,
+  refreshModelPreferences,
+  toggleModelFavorite,
+} from "./model-preferences";
+
 const favoriteFilter = "favorites";
-const favorites = signal<string[]>([]);
-let loadedFavorites = false;
-let editedFavorites = false;
-let writeFavorites = Promise.resolve();
-
-function loadFavorites() {
-  if (loadedFavorites) return;
-  loadedFavorites = true;
-  void Storage.getItem(favoritesKey)
-    .then((saved) => {
-      if (editedFavorites || !saved) return;
-      const parsed: unknown = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
-        favorites.set(parsed);
-      }
-    })
-    .catch(() => {});
-}
-
-function toggleFavorite(id: string) {
-  editedFavorites = true;
-  const next = favorites().includes(id)
-    ? favorites().filter((entry) => entry !== id)
-    : [...favorites(), id];
-  favorites.set(next);
-  writeFavorites = writeFavorites
-    .then(() => Storage.setItem(favoritesKey, JSON.stringify(next)))
-    .catch(() => {});
-}
-
-function modelsFor(agent: AgentDescriptor) {
-  return agent.models.length ? agent.models : [{ model_id: null, name: "Runtime default model" }];
-}
 
 export function optionLabel(value: string) {
   if (value === "xhigh") return "Extra High";
@@ -61,23 +38,33 @@ export function useModelPicker(
   const selection = settings?.selection ?? signal<AgentSelection | null>(null);
   let active: AbortController | undefined;
   let disposed = false;
-  loadFavorites();
+  loadLegacyFavorites();
   cleanup(() => {
     disposed = true;
     active?.abort();
   });
 
   const choices = () =>
-    agents().flatMap((agent) =>
-      (settings
-        ? [{ model_id: null, name: "Runtime default model" }, ...agent.models]
-        : modelsFor(agent)
-      ).map((model) => ({
-        id: JSON.stringify([agent.agent_id, model.model_id]),
+    agents().flatMap((agent) => {
+      const configured = configuredModels(agent);
+      const models =
+        settings || !configured.length
+          ? [{ model_id: null, name: "Runtime default model" }, ...configured]
+          : configured;
+      return models.map((model) => ({
+        id: modelKey(agent.agent_id, model.model_id),
         agent,
         model,
-      })),
-    );
+      }));
+    });
+  const favorites = () =>
+    choices()
+      .filter(({ agent, model }) => modelFavorite(agent.agent_id, model.model_id))
+      .map((entry) => entry.id);
+  function toggleFavorite(id: string) {
+    const entry = choices().find((choice) => choice.id === id);
+    if (entry) void toggleModelFavorite(entry.agent.agent_id, entry.model.model_id);
+  }
   const selected = () => {
     const current = selection()?.configuration;
     return choices().find(
@@ -86,11 +73,17 @@ export function useModelPicker(
     );
   };
   const filtered = () =>
-    choices().filter(({ agent, id }) =>
-      filter() === favoriteFilter ? favorites().includes(id) : agent.agent_id === filter(),
+    choices().filter(
+      ({ agent, model }) =>
+        (model.model_id === null ||
+          !modelPreferences(agent.agent_id)?.hidden.includes(model.model_id)) &&
+        (filter() === favoriteFilter
+          ? modelFavorite(agent.agent_id, model.model_id)
+          : agent.agent_id === filter()),
     );
   const disabled = (agent: AgentDescriptor) =>
     loading() ||
+    modelSaving(agent.agent_id) ||
     (settings
       ? agent.availability === "unsupported" || settings.isDisabled(agent.agent_id)
       : agent.availability !== "available");
@@ -116,6 +109,7 @@ export function useModelPicker(
         (agent) => agent.availability !== "unsupported" && include(agent),
       );
       catalog.set(supported);
+      for (const agent of supported) void refreshModelPreferences(agent.agent_id);
       if (!filter()) {
         const first = supported.find((agent) => agent.availability === "available") ?? supported[0];
         filter.set(first?.agent_id ?? favoriteFilter);
@@ -174,6 +168,7 @@ export function useModelPicker(
       if (next && settings) {
         const current = selection()?.configuration.agent_id;
         const available = agents();
+        for (const agent of available) void refreshModelPreferences(agent.agent_id);
         filter.set(
           available.find((agent) => agent.agent_id === current)?.agent_id ??
             available.find((agent) => !disabled(agent))?.agent_id ??

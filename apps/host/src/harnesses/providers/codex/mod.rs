@@ -597,12 +597,13 @@ async fn exchange_with_login(
                 completion: None,
             });
         };
+        let custom_model = input.config.model.as_deref().is_some_and(|model| {
+            crate::agents::model_preferences::is_custom_at(root, "codex", model)
+        });
         if input.config.options.keys().any(|k| k != CODEX_OPTION)
-            || input
-                .config
-                .model
-                .as_ref()
-                .is_some_and(|m| !descriptor.models.iter().any(|row| &row.model_id == m))
+            || input.config.model.as_ref().is_some_and(|m| {
+                !custom_model && !descriptor.models.iter().any(|row| &row.model_id == m)
+            })
         {
             return Err(E::UnsupportedConfiguration);
         }
@@ -622,7 +623,9 @@ async fn exchange_with_login(
             params.insert("threadId".into(), json!(thread));
             params.insert("excludeTurns".into(), json!(true));
         }
-        let opened = client.open(&mut io, opening, restore.is_some()).await?;
+        let opened = client
+            .open(&mut io, opening, restore.is_some(), custom_model)
+            .await?;
         tracing::debug!(
             event = "codex_role_thread_opened",
             resumed = restore.is_some()

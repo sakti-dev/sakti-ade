@@ -12,6 +12,55 @@ use support::{Case, MISSION, fixture, id, turn};
 const PLAN: &str = "/v1/plan/turns";
 
 #[tokio::test]
+async fn model_preferences_persist_and_a_custom_id_is_selected_by_the_provider() {
+    let case = Case::new();
+    std::fs::write(case.0.join("role-proof"), "").unwrap();
+    let host = Host::start(&case).await;
+    let route = "/v1/agents/mistral-vibe/model-preferences";
+    let draft = json!({
+        "revision":0,"order":["large","small"],"favorites":["hosted/custom"],
+        "hidden":["small"],"custom":["hosted/custom"]
+    });
+    assert_eq!(host.get(route).await["custom"], json!([]));
+    let saved = host.request(Method::PUT, route, &draft, 200).await;
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved["hidden"], draft["hidden"]);
+    host.request(Method::PUT, route, &draft, 409).await;
+    host.request(
+        Method::PUT,
+        "/v1/agents/antigravity/model-preferences",
+        &draft,
+        422,
+    )
+    .await;
+    assert_eq!(host.get(route).await, saved);
+    host.stop().await;
+
+    let host = Host::start(&case).await;
+    assert_eq!(host.get(route).await, saved);
+    let prefs = "/v1/agent-preferences";
+    let revision = host.get(prefs).await["revision"].clone();
+    let selected = json!({
+        "profile_id":null,
+        "configuration":{"agent_id":"mistral-vibe","model":"hosted/custom","options":{}}
+    });
+    host.request(
+        Method::PUT,
+        prefs,
+        &json!({
+            "request_id":id(),"expected_revision":revision,"pinned_agent_ids":[],
+            "default_selection":selected
+        }),
+        200,
+    )
+    .await;
+    let turn = send_plan(&host, "custom-model").await;
+    assert_eq!(turn["status"], "completed", "{turn}");
+    assert_eq!(turn["assistant_text"], "hosted/custom:low");
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn registered_checkout_serves_files_git_and_controls_its_scripts() {
     use std::fs;
     use support::git;

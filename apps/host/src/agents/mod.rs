@@ -2,6 +2,7 @@
 
 mod discovery;
 mod http;
+pub(crate) mod model_preferences;
 mod store;
 mod validation;
 

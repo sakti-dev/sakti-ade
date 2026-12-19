@@ -6,6 +6,13 @@ export interface AgentModel {
   model_id: string;
   name: string;
 }
+export interface ModelPreferences {
+  revision: number;
+  hidden: string[];
+  favorites: string[];
+  order: string[];
+  custom: string[];
+}
 export interface AgentOption {
   option_id: string;
   name: string;
@@ -174,6 +181,40 @@ export async function loadAgentCatalog(signal: AbortSignal) {
   };
 }
 
+function isModelPreferences(value: unknown): value is ModelPreferences {
+  return (
+    object(value) &&
+    typeof value.revision === "number" &&
+    Number.isSafeInteger(value.revision) &&
+    value.revision >= 0 &&
+    [value.hidden, value.favorites, value.order, value.custom].every(
+      (list) =>
+        Array.isArray(list) && list.length <= 128 && list.every((entry) => text(entry, 256)),
+    )
+  );
+}
+
+export function loadModelPreferences(agent: string, signal: AbortSignal) {
+  return request(
+    `${catalogs}/${encodeURIComponent(agent)}/model-preferences`,
+    "GET",
+    [200],
+    isModelPreferences,
+    signal,
+  );
+}
+
+export function saveModelPreferences(agent: string, prefs: ModelPreferences, signal: AbortSignal) {
+  return request(
+    `${catalogs}/${encodeURIComponent(agent)}/model-preferences`,
+    "PUT",
+    [200],
+    isModelPreferences,
+    signal,
+    prefs,
+  );
+}
+
 export async function loadAgents(signal: AbortSignal): Promise<AgentData> {
   const [catalog, saved, prefs] = await Promise.all([
     loadAgentCatalog(signal),
@@ -197,6 +238,7 @@ export function issue(
   data: AgentData,
   selection: AgentSelection,
   requireAvailable: boolean,
+  customModels: readonly string[] = [],
 ): AgentCode | null {
   if (!isSelection(selection)) return "invalid_request";
   const c = selection.configuration;
@@ -206,7 +248,9 @@ export function issue(
     return "agent_unavailable";
   if (
     agent.availability === "unsupported" ||
-    (c.model !== null && !agent.models.some((m) => m.model_id === c.model)) ||
+    (c.model !== null &&
+      !customModels.includes(c.model) &&
+      !agent.models.some((m) => m.model_id === c.model)) ||
     !Object.entries(c.options).every(([k, v]) =>
       agent.options.some((o) => o.option_id === k && o.values.includes(v)),
     )

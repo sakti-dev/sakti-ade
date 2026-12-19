@@ -390,6 +390,7 @@ impl Client {
         io: &mut Wire<'_>,
         params: Value,
         resume: bool,
+        custom_model: bool,
     ) -> Result<Value, E> {
         if !self.authenticated || self.thread.is_some() {
             return Err(E::Protocol);
@@ -433,18 +434,15 @@ impl Client {
             return Err(E::PolicyUnsupported);
         }
         let model = token(&opened["model"])?;
-        let selected = self
-            .models
-            .iter()
-            .find(|m| m["id"] == model)
-            .ok_or(E::UnsupportedConfiguration)?;
-        if params["model"].as_str().is_some_and(|want| model != want)
+        let selected = self.models.iter().find(|m| m["id"] == model);
+        if (selected.is_none() && !custom_model)
+            || params["model"].as_str().is_some_and(|want| model != want)
             || params["config"]["model_reasoning_effort"]
                 .as_str()
                 .is_some_and(|level| {
                     opened["reasoningEffort"] != level
-                        || !selected["supportedReasoningEfforts"]
-                            .as_array()
+                        || !selected
+                            .and_then(|model| model["supportedReasoningEfforts"].as_array())
                             .is_some_and(|v| v.iter().any(|e| e["reasoningEffort"] == level))
                 })
         {

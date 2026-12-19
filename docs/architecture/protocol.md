@@ -116,6 +116,12 @@ Disabled runtimes remain visible in Providers and appear unavailable in the agen
 
 Pi uses the native RPC protocol of the installed CLI. Its probe reports `protocol_version: null` because it has no ACP handshake. Existing Pi ACP installation receipts remain readable, and new Pi setup starts with the runtime probe.
 
+## Provider model preferences
+
+`GET /v1/agents/{id}/model-preferences` returns `revision`, `hidden`, `favorites`, `order`, and `custom`. The lists use exact runtime model IDs. A fresh runtime has revision zero and empty lists. A `PUT` takes the same shape and returns the saved preferences at the next revision. A stale revision returns `409` so two Clients cannot silently overwrite each other's changes.
+
+Visibility and order affect the model pickers. Hiding a model preserves existing selections, including the default agent. Codex, Pi, and Mistral Vibe accept custom IDs. The Host validates their form and membership in the saved preferences. The provider still has to accept the exact ID before a turn runs.
+
 ## Exploration (frozen wire contract; route not yet served)
 
 Plan turn responses now serialize an additional `exploration_id` field. It is

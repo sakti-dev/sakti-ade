@@ -71,6 +71,7 @@ The main pane starts immediately beside Inbox and below the shared header. Use a
 | Open or close the Default agent picker | Open the composer’s picker below the Settings trigger and focus Search models. Save the changed selection on close. | Same |
 | Select a runtime | Transition the selected row's fill over 120 ms. Update its details and show status as the Host responds. | Immediate color change |
 | Turn a runtime on or off | The switch moves when enablement begins. Show one progress message during setup, update installation details in place, and restore the confirmed switch position on failure. Background status polls leave the panel steady. | Immediate switch and status updates |
+| Filter, reorder, or hide provider models | Keep the filter and model counts in place. Move rows between the visible and hidden lists and use the shared switch transition. | Immediate |
 | Switch conversation, return from Settings, or reconnect | Keep geometry stable and update visible content or status together | Same |
 
 ### Shared chat window

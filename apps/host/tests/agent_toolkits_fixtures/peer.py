@@ -302,6 +302,8 @@ for line in sys.stdin:
                 data = rpc(meta["call"], dict(scope, arguments={"name": metadata["name"]}))
                 assert data["name"] == "plan-fixture" and "skill_id" not in data
                 assert data["content"].endswith("# Example skill\n")
+            elif current == "custom-model":
+                assert settings["model"] == "hosted/custom"
             else:
                 assert current == "next" and settings == {"model": "small", "thinking": "low"}
                 assert history == [{"user": "first", "assistant": "large:high"}]

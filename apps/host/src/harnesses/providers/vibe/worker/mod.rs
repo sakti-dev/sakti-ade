@@ -394,6 +394,8 @@ async fn turn(
     let mut options = opened["configOptions"].clone();
     let config = &run.selection.configuration;
     let model = config.model.as_deref().ok_or(E::UnsupportedConfiguration)?;
+    let custom_model =
+        crate::agents::model_preferences::is_custom_at(&run.data_root, "mistral-vibe", model);
     let level = config
         .options
         .get(OPTION)
@@ -403,7 +405,12 @@ async fn turn(
         (6, "model", model),
         (7, OPTION, level.as_str()),
     ] {
-        if setting(&options, key, Some(value))? != value || key == "mode" {
+        let expected = if key == "model" && custom_model {
+            None
+        } else {
+            Some(value)
+        };
+        if setting(&options, key, expected)? != value || key == "mode" {
             let changed = call(
                 wire,
                 run,

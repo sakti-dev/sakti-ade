@@ -2,6 +2,7 @@ import { cleanup, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Button, Switch } from "nsh/base";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { ChoiceField } from "./controls";
+import { ProviderModels } from "./ProviderModels";
 import type { AgentDescriptor } from "./api";
 import {
   InstallationError,
@@ -62,7 +63,6 @@ export function RuntimeManager(props: {
     target = signal<string | null>(null);
   const state = signal<AgentInstallation | null>(null),
     probe = signal<AgentProbe | null>(null);
-  const modelsOpen = signal(false);
   const notice = signal(""),
     working = signal<"read" | "poll" | "install" | "probe" | null>(null);
   const enabling = signal(false);
@@ -93,7 +93,6 @@ export function RuntimeManager(props: {
     enableAfterInstall = false;
     enabling.set(false);
     target.set(id);
-    modelsOpen.set(false);
     state.set(null);
     probe.set(null);
     notice.set("");
@@ -379,26 +378,6 @@ export function RuntimeManager(props: {
               >
                 <Text class="text-xs text-foreground">{"Enable " + name()}</Text>
               </Switch>
-              <If when={!!descriptor()?.models.length}>
-                <Button
-                  expanded={modelsOpen()}
-                  class="self-start rounded-md px-2 py-1 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                  onPress={() => modelsOpen.set(!modelsOpen())}
-                >
-                  <Text class="text-xs text-muted-foreground">
-                    {modelsOpen()
-                      ? "Hide models"
-                      : "Show models (" + descriptor()?.models.length + ")"}
-                  </Text>
-                </Button>
-                <If when={modelsOpen()}>
-                  <View class="gap-1 rounded-md border border-border p-2">
-                    <Each of={descriptor()?.models ?? []} key={(model) => model.model_id}>
-                      {(model) => <Text class="text-xs text-foreground">{model().name}</Text>}
-                    </Each>
-                  </View>
-                </If>
-              </If>
             </If>
             <If
               when={target()}
@@ -485,6 +464,11 @@ export function RuntimeManager(props: {
                   />
                 </If>
               </View>
+              <If when={props.embedded}>
+                <Each of={descriptor() ? [descriptor()!] : []} key={(agent) => agent.agent_id}>
+                  {(agent) => <ProviderModels agent={agent()} />}
+                </Each>
+              </If>
             </If>
           </View>
         </View>

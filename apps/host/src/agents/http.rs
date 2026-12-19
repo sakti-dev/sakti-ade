@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     body::to_bytes,
-    extract::{Request, State},
+    extract::{Path, Request, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -13,13 +13,19 @@ use sakti_protocol::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{Agents, Fault, Outcome, store};
+use super::{Agents, Fault, Outcome, model_preferences, store, validation};
 
 const BODY_LIMIT: usize = 64 * 1024;
 
 pub(crate) fn router(service: Agents) -> Router {
     Router::new()
         .route(AGENTS_PATH, get(catalog).fallback(wrong_method))
+        .route(
+            "/v1/agents/{id}/model-preferences",
+            get(model_preferences_get)
+                .put(model_preferences_put)
+                .fallback(wrong_method),
+        )
         .route(
             AGENT_ROLE_CAPABILITIES_PATH,
             get(roles).fallback(wrong_method),
@@ -107,6 +113,48 @@ async fn body<T: Serialize + DeserializeOwned>(request: Request) -> Outcome<T> {
 async fn catalog(State(service): State<Agents>) -> Outcome<Response> {
     let catalog = service.catalog().await.map_err(|_| Fault::Store)?;
     Ok(response(StatusCode::OK, catalog))
+}
+
+async fn model_preferences_get(
+    State(service): State<Agents>,
+    Path(id): Path<String>,
+) -> Outcome<Response> {
+    validation::agent_id(&id)?;
+    let prefs = service
+        .run(move |db, catalog| {
+            if !catalog
+                .catalog()
+                .agents
+                .iter()
+                .any(|agent| agent.agent_id == id)
+            {
+                return Err(Fault::Unknown);
+            }
+            model_preferences::get(db, &id)
+        })
+        .await?;
+    Ok(response(StatusCode::OK, prefs))
+}
+
+async fn model_preferences_put(
+    State(service): State<Agents>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Outcome<Response> {
+    validation::agent_id(&id)?;
+    let input = body(request).await?;
+    let prefs = service
+        .run(move |db, catalog| {
+            let agent = catalog
+                .catalog()
+                .agents
+                .into_iter()
+                .find(|agent| agent.agent_id == id)
+                .ok_or(Fault::Unknown)?;
+            model_preferences::save(db, &agent, input)
+        })
+        .await?;
+    Ok(response(StatusCode::OK, prefs))
 }
 
 async fn roles(State(service): State<Agents>) -> Outcome<Response> {

@@ -123,6 +123,10 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         ))?;
         tx.prepare("SELECT agent_id FROM agents_disabled")?;
         tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-model-preferences.sql"
+        ))?;
+        tx.prepare("SELECT agent_id,document FROM agent_model_preferences")?;
+        tx.execute_batch(include_str!(
             "../../sql/migrations/startup-managed-skills.sql"
         ))?;
         tx.prepare("SELECT run_id,selection_json FROM verify_reviewer_bindings")?;
