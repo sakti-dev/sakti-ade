@@ -334,17 +334,6 @@ impl Endpoint {
                 tracing::debug!(event = "sakti_mcp_discovery_answered");
                 continue;
             }
-            let reference_proposal = method == "tools/call"
-                && (params["name"] == super::REFERENCES
-                    || (params["name"] == "tool_call"
-                        && params["arguments"]["name"] == super::REFERENCES));
-            if reference_proposal {
-                tracing::debug!(
-                    event = "specify_reference_call_received",
-                    ready = self.ready.load(Ordering::Acquire),
-                    armed = self.armed.load(Ordering::Acquire),
-                );
-            }
             let mut result = match method {
                 "initialize" if !initialized => {
                     initialized = true;
@@ -411,9 +400,6 @@ impl Endpoint {
                     if params["names"] != json!(names) {
                         return None;
                     }
-                    if names.iter().any(|name| *name == super::REFERENCES) {
-                        tracing::debug!(event = "specify_reference_call_tool_ready");
-                    }
                     self.ready.store(true, Ordering::Release);
                     Some(json!({}))
                 }
@@ -478,13 +464,6 @@ impl Endpoint {
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
                 .ok()?;
-            if reference_proposal {
-                tracing::debug!(
-                    event = "specify_reference_call_replied",
-                    accepted =
-                        reply["result"]["structuredContent"]["pendingTurnCompletion"] == true,
-                );
-            }
         }
         Some(())
     }
@@ -572,70 +551,6 @@ async fn client() -> Option<()> {
     let result = &reply["result"];
     println!("{}", result.get("structuredContent").unwrap_or(result));
     Some(())
-}
-
-// Managed Pi's Full Access shell is already permitted. Its trusted preload
-// strips *all* SAKTI_ and credential variables from children; keep that rule.
-// The private directory on this command's PATH contains only the Host client
-// and socket. The address alone never authorizes a call.
-pub(crate) struct WorkerLink {
-    grant: Arc<Grant>,
-    bridge: Bridge,
-}
-
-impl Drop for WorkerLink {
-    fn drop(&mut self) {
-        self.grant.revoke();
-    }
-}
-
-impl WorkerLink {
-    pub(crate) fn capabilities(&self) -> String {
-        self.grant.capabilities()
-    }
-
-    pub(crate) fn skill_hint(&self) -> Option<String> {
-        self.grant.command_skill_hint()
-    }
-
-    pub(crate) async fn prepare(
-        command: &mut Command,
-        root: &Path,
-        cwd: &Path,
-        op: &str,
-        selection: &sakti_protocol::AgentSelection,
-    ) -> Option<Self> {
-        let grant = super::worker(root, cwd, op).await?;
-        if &grant.selection != selection || selection.configuration.agent_id != "pi" {
-            return None;
-        }
-        let path = command
-            .as_std()
-            .get_envs()
-            .find(|(key, _)| *key == "PATH")?
-            .1?
-            .to_owned();
-        let bridge = Bridge::prepare(command, &grant).ok()?;
-        let path = std::env::join_paths(
-            std::iter::once(bridge._dir.0.clone()).chain(std::env::split_paths(&path)),
-        )
-        .ok()?;
-        command
-            .env_remove("SAKTI_LIFECYCLE")
-            .env_remove(SOCKET)
-            .env("PATH", path);
-        Some(Self { grant, bridge })
-    }
-    pub(crate) fn revoke(&self) {
-        self.grant.revoke();
-    }
-    pub(crate) fn arm(&self, pid: u32) {
-        self.bridge.bind(pid);
-        self.bridge.arm();
-    }
-    pub(crate) async fn finish(&self) -> Option<String> {
-        self.bridge.finish().await
-    }
 }
 
 fn address() -> Option<PathBuf> {

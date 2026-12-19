@@ -2,9 +2,14 @@
 set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
-cargo build --locked -p sakti-host
-target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.target_directory')
-host="$target/debug/sakti-host"
+if [[ ${SAKTI_SMOKE_HOST_BIN+x} == x ]]; then
+  host=$SAKTI_SMOKE_HOST_BIN
+else
+  cargo build --locked -p sakti-host -p sakti-codemode-helper
+  target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.target_directory')
+  host="$target/debug/sakti-host"
+fi
+[[ $host == /* && -x $host && -x ${host%/*}/sakti-codemode-helper ]]
 scratch=$(mktemp -d)
 pid=
 cleanup() {

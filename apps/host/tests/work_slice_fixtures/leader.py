@@ -2,17 +2,26 @@
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tomllib
+import traceback
 
 home = Path(os.environ["VIBE_HOME"])
 case = home.parent.parent
+def record_failure(kind, error, frames):
+    with (case / "leader-error").open("a") as log:
+        traceback.print_exception(kind, error, frames, file=log)
+    sys.__excepthook__(kind, error, frames)
+
+sys.excepthook = record_failure
 conf = tomllib.loads((home / "config.toml").read_text())
 assert conf["disabled_tools"] == ["*"] and conf["enabled_tools"] == ["re:^$"]
 assert not conf["enable_connectors"] and not conf["enable_mcp"]
 assert json.loads(os.environ["VIBE_DISABLED_TOOLS"]) == ["*"]
 assert os.environ["VIBE_ENABLE_CONNECTORS"] == os.environ["VIBE_ENABLE_MCP"] == "false"
 model = "small"
+codemode = os.environ.get("SAKTI_VIBE_CODEMODE_ONLY") == "1"
 
 
 def options():
@@ -22,6 +31,19 @@ def options():
 
 def send(**msg):
     print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+
+
+def mcp(method, params):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.connect(str(Path(os.environ["PYTHONPATH"]) / "mcp"))
+        with peer.makefile("rwb", buffering=0) as stream:
+            def send_frame(**frame):
+                stream.write((json.dumps(dict(jsonrpc="2.0", **frame)) + "\n").encode())
+            send_frame(id=1, method="initialize", params={"protocolVersion": "2025-06-18"})
+            assert "result" in json.loads(stream.readline())
+            send_frame(method="notifications/initialized")
+            send_frame(id=2, method=method, params=params)
+            return json.loads(stream.readline())["result"]
 
 
 for line in sys.stdin:
@@ -37,6 +59,8 @@ for line in sys.stdin:
         result = dict(authenticated=True, configError=None)
     elif method == "session/new":
         assert params == dict(cwd=os.getcwd(), mcpServers=[])
+        if codemode:
+            mcp("_sakti/ready", {"names": ["sakti_codemode"]})
         result = dict(sessionId="work-slices", configOptions=options())
     elif method == "session/set_config_option":
         assert params["configId"] == "model"
@@ -50,21 +74,32 @@ for line in sys.stdin:
             sys.stdin.read()
             break
         answer = (case / "answer").read_text()
-        access = params.get("_meta", {}).get("saktiTools")
-        if access:
-            auth = dict(sessionId="work-slices", binding=access["binding"])
-            send(id="catalog", method=access["list"], params=auth)
-            catalog = json.loads(sys.stdin.readline())["result"]["tools"]
-            for tool in ("submit_work_slice_graph", "submit_worker_recovery_advice", "submit_review_verdict"):
-                if any(entry["name"] == tool for entry in catalog):
-                    try:
-                        args = json.loads(answer)
-                    except ValueError:
-                        break
-                    send(id="decision", method=access["call"], params=dict(auth, name=tool, arguments=args))
-                    reply = json.loads(sys.stdin.readline())
-                    assert reply["id"] == "decision"
-                    break
+        if codemode:
+            prompt = params["prompt"][0]["text"]
+            if "submit_verdict" in prompt:
+                script = """const evidence = await tools.read({project:"33333333-3333-4333-8333-333333333333",path:"source.txt"});
+                    if (evidence.content !== "API") throw Error("Unexpected pinned evidence");
+                    return await tools.submit_verdict(""" + answer + ");"
+            elif "submit_worker_recovery_advice" in prompt:
+                script = "return await tools.submit_worker_recovery_advice(" + answer + ");"
+            elif "launch_workers" in prompt:
+                try:
+                    graph = json.loads(answer)
+                except ValueError:
+                    graph = None
+                script = None if not graph else (
+                    "return await tools.launch_workers(" + json.dumps(
+                        dict(mode="dag", slices=graph["slices"])
+                    ) + ");"
+                )
+            else:
+                script = None
+            if script:
+                reply = mcp("tools/call", {"name": "sakti_codemode", "arguments": {"code": script}})
+                assert not reply.get("isError"), reply
+                if reply["structuredContent"]["status"] != "completed":
+                    with (case / "script-error").open("a") as log:
+                        print(reply["content"], file=log)
         send(method="session/update", params=dict(sessionId="work-slices", update=dict(
             sessionUpdate="agent_message_chunk", content=dict(type="text", text=answer))))
         result = dict(stopReason="end_turn")

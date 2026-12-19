@@ -472,6 +472,12 @@ fn description(name: &str) -> (&'static str, Value) {
     }
 }
 impl DomainDispatcher for Run {
+    fn committed_receipt(&self, name: &str, value: &Value) -> bool {
+        name == "retry_build_preparation"
+            && value["status"] == "queued"
+            && self.stamp.build.as_deref() == value["build_id"].as_str()
+    }
+
     fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
         use crate::lifecycle_contract::PermissionMode::AskForApproval;
         if self.policy.role != CodemodeRole::LeaderBuild

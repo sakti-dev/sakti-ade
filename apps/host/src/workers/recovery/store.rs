@@ -208,7 +208,7 @@ pub(crate) struct Job {
     pub(super) notice: String,
     pub(super) selection: AgentSelection,
     pub(super) evidence: FailureEvidence,
-    build: BuildKey,
+    pub(super) build: BuildKey,
     attempt: AttemptKey,
     worker_version: i64,
     phase_version: i64,

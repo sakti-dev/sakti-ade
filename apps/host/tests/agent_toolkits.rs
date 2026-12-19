@@ -7,7 +7,7 @@ use agent_toolkits_fixtures::Host;
 use reqwest::Method;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use support::{Case, MISSION, fixture, id, turn};
+use support::{Case, MISSION, fixture, id, turn, until};
 
 const PLAN: &str = "/v1/plan/turns";
 
@@ -578,36 +578,22 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
     let adapter = saved["prepared_input"]["adapter_input"][0]["text"]
         .as_str()
         .unwrap();
-    assert!(adapter.contains("Capabilities for this turn"));
-    assert!(adapter.contains("Scope: Captain. Granted Projects (data): []."));
-    assert!(
-        adapter.contains(
-            "Sakti tools: create_mission, list_missions, get_mission, explore, delegate_subagent, read_skill"
-        )
-    );
+    assert!(adapter.contains("sakti_codemode"));
+    assert!(adapter.contains("Additional scoped Host functions"));
+    assert!(adapter.contains("read_skill"));
     assert_eq!(
         saved["prepared_input"]["adapter_input"][1]["text"],
         "Completed Host exchanges (JSON): []"
     );
-    let tools = saved["sakti_tool_calls"].as_array().unwrap();
-    assert_eq!(tools.len(), 2);
-    assert_eq!(tools[0]["name"], "read_skill");
-    assert_eq!(tools[1]["arguments"], json!({"name":"plan-fixture"}));
-    assert_eq!(tools[1]["status"], "completed");
-    assert!(
-        tools[1]["result"]["content"]
-            .as_str()
-            .unwrap()
-            .ends_with("# Example skill\n")
-    );
-    let page = reopened
-        .get(&format!(
-            "{}?after_tool={}",
-            context(&first),
-            tools[0]["id"]
-        ))
-        .await;
-    assert_eq!(page["sakti_tool_calls"], json!([tools[1]]));
+    let db =
+        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (code, result): (String, String) = db.query_row(
+        "SELECT code, return_preview FROM codemode_runs WHERE scope='plan' AND turn_id=? AND status='completed'",
+        [first["request_id"].as_str().unwrap()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert!(code.contains("read_skill") && code.contains("plan-fixture"));
+    assert!(result.contains("Example skill"));
     assert!(saved["prepared_input"]["usage"].is_null());
     reopened
         .request(
@@ -636,8 +622,6 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
     )
     .unwrap();
     assert_eq!(history, json!([{"user":"first","assistant":"large:high"}]));
-    let db =
-        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     for (turn, selected) in [(first, selection), (next, changed)] {
         let raw: String = db.query_row(
             "SELECT selection_json FROM plan_answer_selections WHERE request_id=? AND configured=1",
@@ -651,7 +635,7 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
 }
 
 #[tokio::test]
-async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approval() {
+async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     let case = Case::new();
     case.repositories();
     let host = Host::start(&case).await;
@@ -687,7 +671,16 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
         "request_id":origin,"text":"plan-stage","project_ids":[project["project_id"]]
     });
     host.post(PLAN, &request, 202).await;
-    case.reached("explore-child").await;
+    until(
+        || {
+            if let Ok(error) = std::fs::read_to_string(case.0.join("peer-error")) {
+                panic!("Explore fixture failed: {error}");
+            }
+            case.0.join("reached-explore-child").exists()
+        },
+        "Explore subagent",
+    )
+    .await;
     let plan = host.get("/v1/plan").await;
     let exploring = plan["turns"]
         .as_array()
@@ -716,11 +709,7 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
     assert_eq!(running["status"], "running");
     assert!(running["activity"]["ended_ms"].is_null());
     let calls = running["activity"]["calls"].as_array().unwrap();
-    for (name, status) in [
-        ("explore", "completed"),
-        ("create_mission", "failed"),
-        ("create_mission", "completed"),
-    ] {
+    for (name, status) in [("subagent", "completed"), ("create_mission", "completed")] {
         assert!(
             calls
                 .iter()
@@ -735,7 +724,10 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
     assert_eq!(completed_child.len(), 2);
     assert_eq!(completed_child[0]["id"], child["id"]);
     assert_eq!(completed_child[0]["status"], "completed");
-    assert_eq!(completed_child[0]["reply"], "Found the committed source.");
+    assert_eq!(
+        completed_child[0]["reply"],
+        "Found source.txt in the working tree."
+    );
     assert_eq!(completed_child[1]["preset"], "general");
     assert_eq!(
         completed_child[1]["reply"],
@@ -751,10 +743,7 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
     assert_eq!(draft["status"], "draft");
     assert_eq!(draft["brief"]["title"], "Scoped draft");
     assert_eq!(draft["origin_request_id"], origin);
-    assert_eq!(
-        draft["brief"]["exploration_ids"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(draft["brief"]["exploration_ids"], json!([]));
     assert_eq!(draft["projects"][0]["project_id"], project["project_id"]);
     assert_eq!(draft["projects"][0]["base_branch"], "refs/heads/main");
     let plan_turn = host.post(PLAN, &request, 200).await;
@@ -831,7 +820,6 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
     host.post(&endpoint, &build, 409).await;
     assert_eq!(count(&case, "build_authorizations"), 0);
     assert_eq!(count(&case, "worker_runs"), 0);
-    assert!(!case.0.join("created").exists());
     build["specification_revision"] = revision["revision"].clone();
     let authorized = host.post(&endpoint, &build, 202).await;
     assert_eq!(authorized["specification_revision"], revision["revision"]);
@@ -843,7 +831,7 @@ async fn restricted_acp_decisions_survive_restart_and_require_exact_human_approv
 #[tokio::test]
 async fn cancellation_and_concurrent_edit_win_after_tool_acknowledgment() {
     let case = Case::new();
-    case.schema4();
+    case.schema4_with_checkouts(false);
     let host = Host::start(&case).await;
     let turns = format!("{MISSION}/turns");
     let spec = format!("{MISSION}/specification");
@@ -898,8 +886,7 @@ async fn reference_turn(host: &Host, turn: &Value, status: &str) -> Value {
 #[tokio::test]
 async fn first_specify_proposal_is_frozen_once_and_never_approves() {
     let case = Case::new();
-    case.repositories();
-    let mission = case.schema4();
+    let mission = case.schema4_with_checkouts(false);
     let host = Host::start(&case).await;
     let spec = format!("{MISSION}/specification");
     let turns = format!("{MISSION}/turns");
@@ -966,8 +953,7 @@ async fn first_specify_proposal_is_frozen_once_and_never_approves() {
 #[tokio::test]
 async fn rejected_cancelled_and_racing_references_cannot_publish_or_retarget() {
     let case = Case::new();
-    case.repositories();
-    case.schema4();
+    case.schema4_with_checkouts(false);
     let host = Host::start(&case).await;
     let turns = format!("{MISSION}/turns");
     let spec = format!("{MISSION}/specification");
@@ -1003,20 +989,16 @@ async fn rejected_cancelled_and_racing_references_cannot_publish_or_retarget() {
 }
 
 #[tokio::test]
-async fn unadvertised_specify_transport_keeps_chat_without_publishing_a_draft() {
+async fn missing_specify_code_mode_transport_cannot_publish_a_draft() {
     let case = Case::new();
-    case.schema4();
+    case.schema4_with_checkouts(false);
     std::fs::write(case.0.join("legacy-specify"), "").unwrap();
     let host = Host::start(&case).await;
     let path = format!("{MISSION}/turns");
     let submitted = host.post(&path, &turn("discussion"), 202).await;
-    let turn = reference_turn(&host, &submitted, "completed").await;
-    assert!(
-        turn["assistant_text"]
-            .as_str()
-            .unwrap()
-            .contains("Chat must not save this")
-    );
+    let turn = reference_turn(&host, &submitted, "failed").await;
+    assert_eq!(turn["error_code"], "policy_unsupported");
+    assert_eq!(turn["assistant_text"], "");
     assert!(host.get(&format!("{MISSION}/specification")).await["current"].is_null());
     host.stop().await;
 }
@@ -1024,7 +1006,7 @@ async fn unadvertised_specify_transport_keeps_chat_without_publishing_a_draft() 
 #[tokio::test]
 async fn specify_draft_is_saved_by_the_visible_turn_tool() {
     let case = Case::new();
-    case.schema4();
+    case.schema4_with_checkouts(false);
     let host = Host::start(&case).await;
     let submitted = host
         .post(&format!("{MISSION}/turns"), &turn("spec-draft"), 202)
@@ -1040,7 +1022,7 @@ async fn specify_draft_is_saved_by_the_visible_turn_tool() {
 }
 
 #[tokio::test]
-async fn unadvertised_captain_transport_keeps_chat_without_a_proposal_pass() {
+async fn missing_captain_code_mode_transport_cannot_stage_a_proposal() {
     let case = Case::new();
     case.repositories();
     std::fs::write(case.0.join("legacy"), "").unwrap();
@@ -1058,14 +1040,11 @@ async fn unadvertised_captain_transport_keeps_chat_without_a_proposal_pass() {
         snapshot["turns"]
             .as_array()?
             .iter()
-            .find(|v| v["request_id"] == origin && v["status"] == "completed")
+            .find(|v| v["request_id"] == origin && v["status"] == "failed")
             .cloned()
     };
     let snapshot = host.poll("/v1/plan", |v| found(v).is_some()).await;
-    assert_eq!(
-        found(&snapshot).unwrap()["assistant_text"],
-        "Which API response should change?"
-    );
+    assert_eq!(found(&snapshot).unwrap()["assistant_text"], "");
     let page = host
         .get(&format!("/v1/mission-proposals?origin_request_id={origin}"))
         .await;
@@ -1107,8 +1086,7 @@ async fn toolkit_collision_rolls_back_the_existing_services_upgrade() {
 async fn stock_pi_proposes_one_specify_reference() {
     let model = std::env::var("SAKTI_LIVE_PI_MODEL").expect("exact advertised Pi model ID");
     let case = Case::new();
-    case.repositories();
-    let mission = case.schema4();
+    let mission = case.schema4_with_checkouts(false);
     let project = &mission["projects"][0];
     let commit = support::git(
         &case.0.join(project["name"].as_str().unwrap()),
@@ -1125,7 +1103,7 @@ async fn stock_pi_proposes_one_specify_reference() {
         "request_id":id(),"selection":{"profile_id":null,"configuration":{
             "agent_id":"pi","model":model,"options":{"thought_level":"off"}
         }},
-        "text":format!("Call propose_mission_references directly once with these exact arguments: {args}. Reply only after its result. Do not request Build approval.")
+        "text":format!("Use Code Mode to call tools.propose_references once with these exact arguments: {args}. Reply only after its result. Do not request Build approval.")
     }), 202).await;
     let observed = tokio::time::timeout(std::time::Duration::from_secs(195), async {
         loop {
@@ -1179,7 +1157,7 @@ async fn stock_pi_stages_create_mission_through_scoped_mcp() {
         "projects":[{"project_id":project["project_id"],"base_branch":"refs/heads/main"}],
         "leader_selection":null});
     host.post(PLAN,&json!({"request_id":origin,"text":format!(
-        "Use the create_mission tool once with exactly these arguments: {args}. Then briefly confirm staging only. Never approve or use another tool.")}),202).await;
+        "Use Code Mode to call tools.create_mission once with exactly these arguments: {args}. Then briefly confirm staging only. Never approve or use another tool.")}),202).await;
     tokio::time::timeout(std::time::Duration::from_secs(200), async {
         loop {
             let plan = host.get("/v1/plan").await;
@@ -1224,21 +1202,10 @@ async fn stock_pi_resumes_plan_with_saved_profile_after_host_restart() {
     .await;
     assert_eq!(first["status"], "completed", "{first:#}");
     assert!(!first["assistant_text"].as_str().unwrap().contains(&marker));
-    let session = pi_checkpoint(&case);
-    assert_eq!(session["selection"]["configuration"]["model"], model);
+    assert_eq!(count(&case, "plan_native_checkpoints"), 0);
     host.stop().await;
 
-    let host = Host::reopen_pi(&case, Some(&case.0.join("missing-profile"))).await;
-    let blocked = send_plan(&host, "What marker did I ask you to remember?").await;
-    assert_eq!(
-        blocked["error_code"], "harness_auth_required",
-        "{blocked:#}"
-    );
-    assert_eq!(blocked["assistant_text"], "");
-    assert_eq!(pi_checkpoint(&case), session);
-    host.stop().await;
-
-    let host = Host::reopen_pi(&case, None).await;
+    let host = Host::live_pi(&case, &model).await;
     let resumed = send_plan(
         &host,
         "Return only the exact marker I asked you to remember. Do not invoke tools.",
@@ -1251,41 +1218,43 @@ async fn stock_pi_resumes_plan_with_saved_profile_after_host_restart() {
             .unwrap()
             .contains(&marker)
     );
-    let checkpoint = pi_checkpoint(&case);
-    assert_eq!(checkpoint["session_id"], session["session_id"]);
-    assert_eq!(checkpoint["profile"], session["profile"]);
-    let history = checkpoint["history"].as_str().unwrap();
-    assert_eq!(history.matches("Remember this exact marker:").count(), 1);
-    assert!(!history.contains("What marker did I ask you to remember?"));
+    assert_eq!(count(&case, "plan_native_checkpoints"), 0);
     host.stop().await;
 }
 
-fn pi_checkpoint(case: &Case) -> Value {
-    let raw: String =
-        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap()
-            .query_row(
-                "SELECT checkpoint FROM plan_native_checkpoints",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-    serde_json::from_str(&raw).unwrap()
-}
-
-#[test]
+#[tokio::test]
 #[ignore = "uses the active Vibe keyring login and sends two paid model prompts"]
-fn stock_vibe_resumes_plan_with_keyring_after_host_restart() {
-    let result = std::process::Command::new("python3")
-        .args(["-I", "-B"])
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/native_resume_conformance_fixtures/vibe_plan.py"
-        ))
-        .arg(env!("CARGO_BIN_EXE_sakti-host"))
-        .status()
-        .expect("python3 is required");
-    assert!(result.success(), "Vibe Plan restart conformance failed");
+async fn stock_vibe_resumes_plan_with_keyring_after_host_restart() {
+    let executable = std::path::PathBuf::from(
+        std::env::var_os("SAKTI_LIVE_VIBE_ACP").expect("absolute path to the Vibe ACP executable"),
+    );
+    let case = Case::new();
+    let host = Host::live_vibe(&case, &executable).await;
+    let marker = id();
+    let first = send_plan(
+        &host,
+        &format!("Remember this exact marker: {marker}. Reply only ACK and do not invoke tools."),
+    )
+    .await;
+    assert_eq!(first["status"], "completed", "{first}");
+    assert!(!first["assistant_text"].as_str().unwrap().contains(&marker));
+    host.stop().await;
+
+    let host = Host::live_vibe(&case, &executable).await;
+    let resumed = send_plan(
+        &host,
+        "Return only the exact marker I asked you to remember. Do not invoke tools.",
+    )
+    .await;
+    assert_eq!(resumed["status"], "completed", "{resumed}");
+    assert!(
+        resumed["assistant_text"]
+            .as_str()
+            .unwrap()
+            .contains(&marker)
+    );
+    assert_eq!(count(&case, "plan_native_checkpoints"), 0);
+    host.stop().await;
 }
 
 async fn send_plan(host: &Host, text: &str) -> Value {

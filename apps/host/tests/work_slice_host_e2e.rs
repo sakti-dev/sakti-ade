@@ -22,9 +22,14 @@ fn provision_worker(c: &Case) -> std::path::PathBuf {
     let op = id();
     let bin = agent.join("versions").join(&op).join(".venv/bin");
     fs::create_dir_all(&bin).unwrap();
-    let peer = include_str!("worker_execution_fixtures/peer.py");
+    let python = fs::read_link(c.0.join("python3")).unwrap();
+    let peer = include_str!("worker_execution_fixtures/peer.py").replacen(
+        "#!/usr/bin/env python3",
+        &format!("#!{}", python.display()),
+        1,
+    );
     let path = bin.join("vibe-acp");
-    fs::write(&path, peer).unwrap();
+    fs::write(&path, &peer).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let active = json!({"op":op,"relative":".venv/bin/vibe-acp","version":"3.2.1",
         "integrity":"fixture","sha256":format!("{:x}",Sha256::digest(peer)),"npm_tree":null});
@@ -90,6 +95,7 @@ struct Host {
     child: Child,
     http: Client,
     origin: String,
+    log: std::path::PathBuf,
 }
 
 impl Drop for Host {
@@ -110,6 +116,7 @@ impl Host {
                 .env("PATH", &c.0)
                 .env("SAKTI_HOST_ADDR", "127.0.0.1:0")
                 .env("SAKTI_HOST_DATA_DIR", c.0.join("data"))
+                .env("RUST_LOG", "info,sakti_host::workers=debug")
                 .env("SAKTI_VIBE_ACP_BIN", c.0.join("leader"))
                 .current_dir(&c.0)
                 .stdin(Stdio::null())
@@ -123,6 +130,7 @@ impl Host {
                 .build()
                 .unwrap(),
             origin: String::new(),
+            log: log.clone(),
         };
         until(
             || {
@@ -190,6 +198,15 @@ impl Host {
     async fn get(&self, part: &str) -> Value {
         self.request(Method::GET, &format!("{MISSION}/{part}"), Value::Null, 200)
             .await
+    }
+
+    fn diagnostics(&self) -> String {
+        ["leader-error", "worker-error", "script-error"]
+            .into_iter()
+            .map(|name| fs::read_to_string(self.log.with_file_name(name)).unwrap_or_default())
+            .chain([fs::read_to_string(&self.log).unwrap_or_default()])
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     async fn build(&self) -> Value {
@@ -264,7 +281,7 @@ async fn leader_graph_requires_ready_build_and_rejects_invalid_submissions_atomi
         assert_eq!(
             state,
             json!({
-                "build_id":build["build_id"],"graph_state":"failed","error_code":"graph_invalid","slices":[]
+                "build_id":build["build_id"],"graph_state":"failed","error_code":"planning_failed","slices":[]
             })
         );
         assert_eq!(c.prompts().len(), 1);
@@ -367,7 +384,12 @@ async fn resume_all_releases_a_review_parked_before_its_first_queue() {
             assert_eq!(review["review"]["projects"].as_array().unwrap().len(), 2);
             break;
         }
-        assert_ne!(review["state"], "failed", "{review}");
+        assert_ne!(
+            review["state"],
+            "failed",
+            "{review}\n{}",
+            host.diagnostics()
+        );
         assert!(
             tokio::time::Instant::now() < deadline,
             "review: {review}; lifecycle: {}",
@@ -416,7 +438,7 @@ async fn resume_all_releases_a_review_parked_before_its_first_queue() {
 #[tokio::test]
 async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     let mut answer = graph();
-    answer["slices"][0]["worker"] = json!({"agent_id":"pi","model":null,"options":{}});
+    answer["slices"][0]["worker"] = json!({"agent_id":"mistral-vibe","model":"small","options":{}});
     let c = case(&answer.to_string());
     let repo = c.0.join("API");
     let pin = git(&repo, &["rev-parse", "HEAD"]);
@@ -433,7 +455,7 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     assert_eq!(rows[0]["worker"], answer["slices"][0]["worker"]);
     assert_eq!(
         rows[0]["worker_selection"],
-        json!({"agent_id":"pi","model":null,"source":"slice","frozen":true})
+        json!({"agent_id":"mistral-vibe","model":"small","source":"slice","frozen":true})
     );
     assert!(rows[1].get("worker").is_none());
     assert_eq!(
@@ -503,9 +525,9 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
         c.prompts()
             .into_iter()
             .filter(|entry| {
-                entry["params"]["prompt"][0]["text"]
+                entry["params"]["prompt"][2]["text"]
                     .as_str()
-                    .is_some_and(|text| text.contains("\nApproved context: "))
+                    .is_some_and(|text| text.contains("Plan the approved Build"))
             })
             .collect::<Vec<_>>()
     };
@@ -513,22 +535,17 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
     assert_eq!(prompts.len(), 1);
     assert_eq!(prompts[0]["model"], "large");
     assert!(
-        Path::new(prompts[0]["cwd"].as_str().unwrap()).starts_with(c.0.join("data/proposal-cwd"))
+        Path::new(prompts[0]["cwd"].as_str().unwrap())
+            .starts_with(c.0.join("data/specify-runtime"))
     );
     let context = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
-    assert!(context.contains("Shared search") && context.contains(&pin) && context.contains(API));
-    assert!(context.contains("submit_work_slice_graph"));
-    assert!(prompts[0]["params"]["_meta"]["saktiTools"].is_object());
-    assert_eq!(
-        prompts[0]["params"]["prompt"][2]["text"],
-        format!(
-            "Current user message (JSON string): {}",
-            json!(sakti_runtime_contract::prompts::BUILD_GRAPH_REQUEST)
-        )
+    assert!(
+        context.contains("Shared search") && context.contains(&pin) && context.contains(API),
+        "{context}"
     );
-    for term in ["worker", "mistral-vibe", "pi", "codex", "antigravity"] {
-        assert!(context.contains(term));
-    }
+    assert!(context.contains("launch_workers"));
+    assert!(context.contains("sakti_codemode"));
+    assert!(prompts[0]["params"]["_meta"]["saktiTools"].is_null());
     assert!(!context.contains(repo.to_str().unwrap()));
     host.exit(false).await;
     let host = Host::start(&c).await;
@@ -540,7 +557,6 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
 fn gated_case() -> Case {
     let mut answer = graph();
     answer["slices"].as_array_mut().unwrap().truncate(1);
-    answer["slices"][0]["worker"] = json!({"agent_id":"pi","model":"local","options":{}});
     let c = case(&answer.to_string());
     c.install_git_shim(include_str!("work_slice_fixtures/git.py"));
     c
@@ -560,7 +576,7 @@ async fn kill_after_claim_and_after_git_recovers_same_attempt_without_repinning(
         assert_eq!(first["state"], "preparing");
         assert_eq!(
             first["worker_selection"],
-            json!({"agent_id":"pi","model":"local","source":"slice","frozen":false})
+            json!({"agent_id":"mistral-vibe","model":"large","source":"mission_default","frozen":false})
         );
         assert_eq!(first.get("worker_blocker"), Some(&Value::Null));
         assert_eq!(dir.join(".git").exists(), point == "created");
@@ -710,7 +726,17 @@ async fn worker_chat_restarts_on_the_same_attempt_then_finishes_into_verify() {
     fs::write(bin.join("hold-initial"), "").unwrap();
     let host = Host::start(&c).await;
     host.build().await;
-    until(|| bin.join("sent").exists(), "initial Worker prompt").await;
+    host.poll_route("workers", |row| {
+        let worker = &row["workers"][0];
+        assert!(
+            worker["error_code"].is_null(),
+            "{worker}\n{}\n{}",
+            fs::read_to_string(bin.join("worker-error")).unwrap_or_default(),
+            host.diagnostics(),
+        );
+        bin.join("sent").exists()
+    })
+    .await;
 
     let part = "work-slices/api/chat";
     let route = format!("{MISSION}/{part}");
@@ -791,7 +817,17 @@ async fn worker_failure_gets_one_read_only_leader_recommendation() {
     fs::write(bin.join("fail-turn"), "").unwrap();
     let host = Host::start(&c).await;
     host.build().await;
-    until(|| bin.join("sent").exists(), "Worker prompt before failure").await;
+    host.poll_route("workers", |row| {
+        let worker = &row["workers"][0];
+        assert!(
+            worker["error_code"].is_null(),
+            "{worker}\n{}\n{}",
+            fs::read_to_string(bin.join("worker-error")).unwrap_or_default(),
+            host.diagnostics(),
+        );
+        bin.join("sent").exists()
+    })
+    .await;
     let snapshot = host.get("work-slices").await;
     let attempt = snapshot["slices"][0]["attempt"]["attempt_id"]
         .as_str()

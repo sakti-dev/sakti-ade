@@ -280,22 +280,13 @@ impl DomainDispatcher for CaptainDispatcher {
         })
     }
 }
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Keep production composition and legacy adapter signatures compatible"
-)]
 pub(crate) fn captain_port(
     host: &Harnesses,
     turn: &PlanTurn,
     registry: ProjectSnapshot,
     selection: AgentSelection,
-    native: Option<super::native::NativePlan>,
     validate: fn(&ProposalInput) -> bool,
-    explore: toolkits::Explore,
 ) -> (RunPort, Capture) {
-    if !roles_enabled() {
-        return toolkits::plan(host, turn, registry, selection, native, validate, explore);
-    }
     let result = Capture::default();
     let root = host.root();
     let Ok(supervisor) = Supervisor::new(&root) else {

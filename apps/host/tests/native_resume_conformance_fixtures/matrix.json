@@ -1,8 +1,0 @@
-[
-  ["codex", "full_access", "2.14.0", "0.176.0"],
-  ["antigravity", "full_access", "1.5.29", "1.5.29"],
-  ["mistral-vibe", "full_access", "3.2.1", "3.2.1"],
-  ["pi", "full_access", "0.0.36", "0.99.0"],
-  ["pi", "ask_for_approval", "0.0.36", "0.99.0"],
-  ["pi", "accept_edits", "0.0.36", "0.99.0"]
-]

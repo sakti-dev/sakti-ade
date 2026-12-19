@@ -26,6 +26,8 @@ mod roles;
 #[path = "../../src/harnesses/turn.rs"]
 mod turn;
 use acp::session;
+#[path = "../../src/harnesses/providers/vibe/worker/codedb.rs"]
+pub(crate) mod codedb_vibe;
 #[path = "../../src/toolkits/mod.rs"]
 pub(crate) mod toolkits;
 #[path = "../../src/harnesses/providers/vibe/worker/command.rs"]
@@ -69,6 +71,15 @@ pub(crate) fn open(_: &Path) -> Result<Harnesses, String> {
 impl Harnesses {
     pub(crate) fn root(&self) -> PathBuf {
         self.0.root.clone()
+    }
+
+    pub(crate) fn ws_publish(
+        &self,
+        _: sakti_protocol::ConversationScope,
+        _: &str,
+        _: &str,
+        _: sakti_protocol::CodemodeWsEvent,
+    ) {
     }
 
     pub(crate) fn run_port(&self) -> sakti_runtime_contract::RunPort {

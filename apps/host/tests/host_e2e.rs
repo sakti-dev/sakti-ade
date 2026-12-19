@@ -227,7 +227,7 @@ async fn worker_capability_catalog_reports_managed_installation_without_dispatch
             .iter()
             .map(|row| row["agent_id"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["antigravity", "codex", "mistral-vibe", "pi"]
+        ["codex", "mistral-vibe", "pi"]
     );
     assert!(
         providers
@@ -350,7 +350,7 @@ async fn running(host: &Host, text: &str) -> Value {
 #[tokio::test]
 async fn specify_restart_and_cancellation_retains_partial_and_only_completed_history() {
     let case = Case::new();
-    case.schema4();
+    case.schema4_with_checkouts(false);
     let host = case.start().await;
     let path = format!("{MISSION}/turns");
     let conversation = format!("{MISSION}/conversation");
@@ -426,7 +426,7 @@ async fn specify_restart_and_cancellation_retains_partial_and_only_completed_his
 #[tokio::test]
 async fn shutdown_and_limits_real_router_rejects_bad_input_and_reaps_active_peer() {
     let case = Case::new();
-    case.schema4();
+    case.schema4_with_checkouts(false);
     let host = case.start().await;
     for (path, limit) in [
         (PROBE.to_owned(), 8192),
@@ -511,7 +511,7 @@ async fn default_and_adapter_readiness_plan_proposal_and_exact_leader_options() 
 #[tokio::test]
 async fn default_and_adapter_readiness_rejects_silently_ignored_options_before_dispatch() {
     let case = Case::new();
-    case.schema4();
+    case.schema4_with_checkouts(false);
     fs::write(case.0.join("ignore-options"), "").unwrap();
     let host = case.start().await;
     let mut q = turn("follow:exact");
@@ -758,7 +758,7 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
             snapshot["graph_state"] == "failed"
         })
         .await;
-    assert_eq!(graph["error_code"], "graph_invalid");
+    assert_eq!(graph["error_code"], "planning_failed");
     host.stop().await;
     let prompts = case.prompts();
     assert_eq!(prompts.len(), 1);
@@ -767,9 +767,9 @@ async fn two_project_build_recovery_conflict_single_authorization_and_pinned_ret
             .as_array()
             .unwrap()
             .iter()
-            .any(|block| block["text"].as_str().is_some_and(
-                |text| text.contains("You are the Build Leader planning the Work Slice graph.")
-            ))
+            .any(|block| block["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Plan the approved Build")))
     );
 }
 
@@ -787,7 +787,7 @@ async fn assert_retry_blocked(host: &Host) {
 #[tokio::test]
 async fn specify_restart_and_cancellation_locks_out_legacy_retry_only_while_busy() {
     let case = Case::new();
-    case.seed(true);
+    case.schema4_with_checkouts(true);
     let host = case.start().await;
     let active = running(&host, "hold:busy").await;
     assert_retry_blocked(&host).await;
@@ -807,7 +807,7 @@ async fn specify_restart_and_cancellation_locks_out_legacy_retry_only_while_busy
     );
     host.post(&retry_path, &retry, 200).await;
     assert_eq!(
-        case.messages(sakti_runtime_contract::prompts::SPECIFY_KICKOFF)
+        case.messages("Search API and native Client share a contract.")
             .len(),
         1
     );
@@ -817,7 +817,7 @@ async fn specify_restart_and_cancellation_locks_out_legacy_retry_only_while_busy
 #[tokio::test]
 async fn specification_and_authorization_race_delayed_leader_draft_loses_to_user_edit() {
     let case = Case::new();
-    case.schema4();
+    case.schema4_with_checkouts(false);
     let host = case.start().await;
     let path = format!("{MISSION}/turns");
     let conversation = format!("{MISSION}/conversation");

@@ -101,7 +101,7 @@ start_host() {
         "http://$host_address/v1/health" 2>/dev/null; then
         fail "A Sakti Host is already running at $host_address. Stop it before starting dev."
     fi
-    forge build --locked --target-dir target -p sakti-host
+    forge build --locked --target-dir target -p sakti-host -p sakti-codemode-helper
     host_log="$log_dir/host.ndjson"
     if "$production"; then
         printf 'Host log: %s\n' "$host_log"

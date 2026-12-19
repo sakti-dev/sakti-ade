@@ -86,12 +86,16 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
         }
     };
     let ws_hub = ws::WsHub::new();
+    let publish_hub = ws_hub.clone();
+    host.harnesses
+        .set_ws_publisher(std::sync::Arc::new(move |scope, id, turn_id, event| {
+            publish_hub.publish(scope, id, turn_id, event);
+        }));
     let services = match services::Services::start(
         data_dir.clone(),
         host.plan.clone(),
         host.harnesses.clone(),
         host.stop.subscribe(),
-        ws_hub.clone(),
     )
     .await
     {

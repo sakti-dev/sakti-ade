@@ -1,12 +1,11 @@
 use super::super::{
     acp::{Frame, Rpc},
-    launch,
+    codedb_vibe, launch,
     process::Tree,
     providers,
     registry::Record,
     toolkits,
     turn::{self, Input, Ready, fail, stopped},
-    worker_rpc::codedb_vibe,
 };
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentDescriptor, AgentModel, AgentOption,

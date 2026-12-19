@@ -7,6 +7,8 @@ mod db {
         }
     }
 }
+#[allow(dead_code)]
+mod support;
 #[path = "../src/ws/mod.rs"]
 mod ws;
 
@@ -158,6 +160,48 @@ impl Client {
             (0, Plan, "", "")
         );
     }
+}
+
+#[tokio::test]
+async fn production_captain_publishes_partial_text_to_its_conversation() {
+    let case = support::Case::new();
+    let host = case.start().await;
+    let addr = host
+        .origin
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (mut client, headers) = bounded(handshake(addr, "")).await;
+    assert!(headers.starts_with("HTTP/1.1 101 "));
+    client.sub(Plan, "captain", None).await;
+    client.barrier().await;
+
+    let request_id = support::id();
+    host.post(
+        "/v1/plan/turns",
+        &serde_json::json!({"request_id":request_id,"text":"hold:stream"}),
+        202,
+    )
+    .await;
+    loop {
+        let envelope = client.env().await;
+        assert_eq!(envelope.scope, Plan);
+        assert_eq!(envelope.id, "captain");
+        assert_eq!(envelope.turn_id, request_id);
+        match envelope.event {
+            Event::TextDelta { delta } => {
+                assert_eq!(delta, "Partial hold:stream");
+                break;
+            }
+            Event::TurnFinished { .. } => panic!("Captain finished before publishing text"),
+            _ => {}
+        }
+    }
+    let snapshot = host.get("/v1/plan").await;
+    assert_eq!(snapshot["turns"][0]["status"], "running");
+    drop(client);
+    host.stop().await;
 }
 
 #[tokio::test]

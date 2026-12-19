@@ -7,10 +7,7 @@ use crate::{
     harnesses::Harnesses,
     lifecycle_contract::PermissionMode,
     work_slices::{store::uuid, trees},
-    worker_execution::{
-        WorkerPort, WorkerRun, managed_port,
-        native_resume::{Gate, Registration},
-    },
+    worker_execution::{WorkerPort, WorkerRun, managed_port},
     worker_runtime_contract::{Mode, Resume},
 };
 pub(crate) use capabilities::{CapabilityProbe, router};
@@ -26,21 +23,8 @@ pub(crate) struct Backend {
 
 type Select = Arc<dyn Fn(&WorkerRun) -> Result<WorkerPort, Code> + Send + Sync>;
 
-/// Both routes consult the same pinned inventory, including the Vibe ledger.
-/// A native factory is not itself evidence that this installation is ready.
-pub(crate) fn ports(
-    harnesses: Harnesses,
-    backends: Vec<Backend>,
-    registrations: Vec<Registration>,
-) -> Result<(WorkerPort, Gate), String> {
-    let lookup = selector(harnesses.clone(), backends);
-    let legacy = legacy_port(lookup.clone());
-    let gate = Gate::registered(
-        harnesses,
-        registrations,
-        Arc::new(move |run| lookup(run).map(drop)),
-    )?;
-    Ok((legacy, gate))
+pub(crate) fn codemode_port(harnesses: Harnesses, backends: Vec<Backend>) -> WorkerPort {
+    guarded_port(selector(harnesses, backends, None))
 }
 
 #[allow(dead_code, reason = "Legacy standalone capability and adapter callers")]
@@ -48,20 +32,20 @@ pub(crate) fn managed_port_with_backends(
     harnesses: Harnesses,
     backends: Vec<Backend>,
 ) -> WorkerPort {
-    legacy_port(selector(harnesses, backends))
+    let fallback = managed_port(harnesses.clone());
+    guarded_port(selector(harnesses, backends, Some(fallback)))
 }
 
-fn selector(harnesses: Harnesses, backends: Vec<Backend>) -> Select {
-    let vibe = managed_port(harnesses.clone());
+fn selector(harnesses: Harnesses, backends: Vec<Backend>, fallback: Option<WorkerPort>) -> Select {
     let (probes, ports): (Vec<_>, Vec<_>) = backends
         .into_iter()
         .map(|backend| (backend.capability, backend.port))
         .unzip();
     let inventory = Inventory::new(harnesses, probes);
-    Arc::new(move |run| select(&inventory, &ports, &vibe, run))
+    Arc::new(move |run| select(&inventory, &ports, fallback.as_ref(), run))
 }
 
-fn legacy_port(lookup: Select) -> WorkerPort {
+fn guarded_port(lookup: Select) -> WorkerPort {
     Arc::new(move |run, events, stop| {
         let lookup = lookup.clone();
         Box::pin(async move {
@@ -92,7 +76,7 @@ fn legacy_port(lookup: Select) -> WorkerPort {
 fn select(
     inventory: &Inventory,
     ports: &[WorkerPort],
-    vibe: &WorkerPort,
+    fallback: Option<&WorkerPort>,
     run: &WorkerRun,
 ) -> Result<WorkerPort, Code> {
     let id = &run.selection.configuration.agent_id;
@@ -102,7 +86,9 @@ fn select(
         PermissionMode::FullAccess => Mode::FullAccess,
     };
     let rows = inventory.extra()?;
-    let (descriptor, port) = if id == VIBE && !rows.iter().any(|r| r.agent_id == VIBE) {
+    let (descriptor, port) = if let Some(vibe) =
+        fallback.filter(|_| id == VIBE && !rows.iter().any(|r| r.agent_id == VIBE))
+    {
         (inventory.vibe()?, vibe)
     } else {
         let (index, info) = rows
@@ -123,12 +109,22 @@ fn select(
         return Err(Code::PolicyUnsupported);
     }
     if !descriptor.ready || descriptor.blocker.as_deref() == Some("store_unavailable") {
+        tracing::debug!(
+            event = "worker_runtime_unavailable",
+            runtime = id,
+            stage = "capability"
+        );
         return Err(Code::Unavailable);
     }
     if !valid(run) {
         return Err(Code::UnsupportedConfiguration);
     }
     if id == VIBE && !pinned_vibe(run) {
+        tracing::debug!(
+            event = "worker_runtime_unavailable",
+            runtime = id,
+            stage = "installation"
+        );
         return Err(Code::Unavailable);
     }
     Ok(port.clone())

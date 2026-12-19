@@ -238,6 +238,7 @@ pub(crate) fn recover_owned_scopes(data_root: &Path) -> io::Result<()> {
     recover(data_root, Arc::new(Systemd))
 }
 
+#[cfg(test)]
 pub(crate) fn worker_scope_available(root: &Path) -> bool {
     ROOTS.lock().is_ok_and(|roots| {
         matches!(roots.get(root), Some(Slot::Ready(backend))

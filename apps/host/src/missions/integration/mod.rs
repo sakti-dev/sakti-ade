@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::builds::git::{Stop, stopped};
 pub(crate) use http::router;
-pub(crate) use leader::{Notice, production};
+pub(crate) use leader::Notice;
 
 type Delivery = Pin<Box<dyn Future<Output = Result<(), RunFailure>> + Send>>;
 pub(crate) type LeaderPort = Arc<dyn Fn(Notice, Stop) -> Delivery + Send + Sync>;

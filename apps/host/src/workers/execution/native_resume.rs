@@ -20,12 +20,8 @@ use tokio::sync::oneshot;
 
 #[path = "../../harnesses/providers/antigravity/worker/resume.rs"]
 pub(crate) mod antigravity;
-#[path = "../../harnesses/providers/codex/worker/resume.rs"]
-pub(crate) mod codex;
 #[path = "native_evidence.rs"]
 pub(crate) mod evidence;
-#[path = "../../harnesses/providers/pi/worker/resume.rs"]
-pub(crate) mod pi;
 
 type Checked<T> = Result<T, &'static str>;
 const STALE: &str = "stale_state";
@@ -82,31 +78,6 @@ impl Default for Gate {
 }
 
 impl Gate {
-    pub(crate) fn registered(
-        harnesses: Harnesses,
-        entries: Vec<Registration>,
-        inventory: Check,
-    ) -> Result<Self, String> {
-        for (i, entry) in entries.iter().enumerate() {
-            if !matches!(entry.agent, "pi" | "mistral-vibe" | "antigravity" | "codex")
-                || (entry.agent != "pi" && entry.mode != PermissionMode::FullAccess)
-                || entries[..i]
-                    .iter()
-                    .any(|other| entry.agent == other.agent && entry.mode == other.mode)
-            {
-                return Err("invalid_configuration".into());
-            }
-        }
-        Ok(Self {
-            registry: Some(Arc::new(Registry {
-                harnesses,
-                entries,
-                inventory,
-            })),
-            ..Self::default()
-        })
-    }
-
     fn registration(&self, run: &WorkerRun) -> Option<(&Registry, &Registration)> {
         let registry = self.registry.as_deref()?;
         let entry = registry.entries.iter().find(|entry| {
@@ -640,11 +611,6 @@ pub(super) fn current(c: &Connection, job: &Job, launched: bool) -> DbResult<boo
 }
 
 impl Service {
-    pub(crate) fn with_native_gate(mut self, gate: Gate) -> Self {
-        self.native = gate;
-        self
-    }
-
     pub(super) async fn negotiate(
         &self,
         job: &Job,

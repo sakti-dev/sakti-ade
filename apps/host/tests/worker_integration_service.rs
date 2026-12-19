@@ -421,36 +421,20 @@ async fn acknowledged_provider_but_rolled_back_outbox_never_resends() {
 }
 
 #[tokio::test]
-async fn production_adapter_uses_private_cwd_frozen_selection_and_stable_event() {
-    use sakti_runtime_contract::{RunCompletion, RunEvent, RunPurpose};
+async fn leader_port_receives_the_frozen_selection_and_stable_event() {
     assert!(wi::SCHEMA.contains("CREATE TABLE wi_operations"));
     let f = Fixture::new("conflict");
-    let data = f.data.clone();
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = calls.clone();
-    let leader = wi::production(
-        data.clone(),
-        Arc::new(move |req, events, _| {
-            assert_eq!(req.purpose, RunPurpose::Specify);
-            assert!(req.cwd.starts_with(data.join("leader-cwd")));
-            assert!(req.cwd.is_dir());
-            assert_eq!(req.selection.configuration.model.as_deref(), Some("frozen"));
-            assert!(!req.prompt.contains(data.to_str().unwrap()));
-            assert!(req.prompt.contains("integration_conflict"));
-            seen.lock().unwrap().push(req.attempt_id);
-            Box::pin(async move {
-                for _ in 0..20 {
-                    events
-                        .send(RunEvent::TextDelta("ack".into()))
-                        .await
-                        .unwrap();
-                }
-                Ok(RunCompletion {
-                    provider_session_id: None,
-                })
-            })
-        }),
-    );
+    let leader: wi::LeaderPort = Arc::new(move |notice, _| {
+        assert_eq!(
+            notice.selection.configuration.model.as_deref(),
+            Some("frozen")
+        );
+        assert_eq!(notice.kind, "integration_conflict");
+        seen.lock().unwrap().push(notice.event_id);
+        Box::pin(async { Ok(()) })
+    });
     let p = Pump::start(wi::open(f.data.clone(), leader).unwrap());
     wait(|| f.count("wi_handled") == 1).await;
     p.stop().await.unwrap();

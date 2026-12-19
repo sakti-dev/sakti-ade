@@ -74,9 +74,25 @@ if [[ $mode == build ]]; then
     [[ -f $binary && -x $binary && $binary == "$cargo_target/release/sakti-host" ]] ||
         fail "Unexpected native release executable: $binary"
 
+    cargo rustc --locked --release -p sakti-codemode-helper --bin sakti-codemode-helper --message-format=json \
+        -- -C strip=debuginfo > "$work/helper-build.jsonl" || {
+        status=$?
+        jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$work/helper-build.jsonl" |
+            tail -c 65536 >&2
+        exit "$status"
+    }
+    helper_binary=$(jq -ser '
+        [.[] | select(.reason == "compiler-artifact" and .target.name == "sakti-codemode-helper"
+            and .target.kind == ["bin"] and .profile.opt_level != "0" and .profile.test == false)
+            | .executable] | if length == 1 then .[0] else error("Expected one optimized helper") end
+    ' "$work/helper-build.jsonl")
+    [[ -f $helper_binary && -x $helper_binary && $helper_binary == "$cargo_target/release/sakti-codemode-helper" ]] ||
+        fail "Unexpected native release helper: $helper_binary"
+
     stage="$work/package"
     mkdir "$stage"
     install -m 0755 "$binary" "$stage/sakti-host"
+    install -m 0755 "$helper_binary" "$stage/sakti-codemode-helper"
     {
         printf 'commit=%s\nworkspace_version=%s\ntarget=%s\nprofile=release\n' "$commit" "$version" "$target"
         rustc -vV
@@ -84,7 +100,10 @@ if [[ $mode == build ]]; then
         nix --version
         sha256sum Cargo.lock flake.lock
     } > "$stage/build-info.txt"
-    runtime_roots "$stage/sakti-host" > "$work/roots"
+    {
+        runtime_roots "$stage/sakti-host"
+        runtime_roots "$stage/sakti-codemode-helper"
+    } | sort -u > "$work/roots"
     mapfile -t roots < "$work/roots"
     nix path-info --recursive "${roots[@]}" | sort -u > "$stage/runtime-paths.txt"
     cache="file://$stage/nix-cache"
@@ -98,7 +117,7 @@ if [[ $mode == build ]]; then
     nar_hashes > "$work/local-hashes"
     nar_hashes --store "$cache" > "$work/cached-hashes"
     cmp "$work/local-hashes" "$work/cached-hashes"
-    tar -czf "$work/$archive" -C "$stage" sakti-host build-info.txt runtime-paths.txt nix-cache
+    tar -czf "$work/$archive" -C "$stage" sakti-host sakti-codemode-helper build-info.txt runtime-paths.txt nix-cache
     (cd "$work" && sha256sum "$archive" > "$archive.sha256")
     source_dir=$work
 else
@@ -115,12 +134,15 @@ unpacked="$work/unpacked"
 mkdir "$unpacked" "$work/home"
 tar -xzf "$source_dir/$archive" -C "$unpacked"
 host="$unpacked/sakti-host"
+helper="$unpacked/sakti-codemode-helper"
 [[ -f $host && ! -L $host && -x $host ]] || fail "Missing extracted Host executable"
+[[ -f $helper && ! -L $helper && -x $helper ]] || fail "Missing extracted Code Mode helper executable"
 grep -Fx "commit=$commit" "$unpacked/build-info.txt"
 grep -Fx "target=$target" "$unpacked/build-info.txt"
 cache="file://$unpacked/nix-cache"
 if [[ $mode == build ]]; then
     cmp "$binary" "$host"
+    cmp "$helper_binary" "$helper"
     # The populated build store must not mask missing or unsigned closure members.
     nix copy --offline --all --from "$cache" --to "$work/empty-store"
     nix store verify --offline --all --store "$work/empty-store" --sigs-needed 1
@@ -131,7 +153,10 @@ fi
 # Restore absolute /nix/store paths exactly as a developer does. No build or
 # development shell is needed in verify mode. Never weaken Nix signature checks.
 nix copy --offline --all --from "$cache"
-runtime_roots "$host" > "$work/roots"
+{
+    runtime_roots "$host"
+    runtime_roots "$helper"
+} | sort -u > "$work/roots"
 mapfile -t roots < "$work/roots"
 nix path-info --offline --recursive "${roots[@]}" | sort -u > "$work/resolved"
 cmp "$unpacked/runtime-paths.txt" "$work/resolved"

@@ -6,7 +6,10 @@ use sakti_protocol::SpecificationRevision;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -21,7 +24,7 @@ fn at(parent: &File, name: &str) -> PathBuf {
 }
 fn child(parent: &File, name: &str) -> ResultOf<File> {
     let path = at(parent, name);
-    match fs::create_dir(&path) {
+    match fs::DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),

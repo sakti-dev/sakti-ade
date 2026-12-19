@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
@@ -158,56 +158,6 @@ impl Guard {
         }
         Ok(self.sessions.join("unified").join(id))
     }
-}
-
-pub(in super::super::super) fn worker_session(store: &Path, cwd: &Path, id: &str) -> bool {
-    if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
-        return false;
-    }
-    worker_inventory(store, Some(id))
-        && snapshot(store, &store.join("unified").join(id), cwd, id).is_ok()
-}
-
-pub(in super::super::super) fn worker_inventory(store: &Path, expected: Option<&str>) -> bool {
-    let unified = store.join("unified");
-    match unified.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return expected.is_none(),
-        _ => return false,
-    }
-    let Ok(entries) = fs::read_dir(unified) else {
-        return false;
-    };
-    let mut found = false;
-    for entry in entries {
-        let Ok(entry) = entry else { return false };
-        let name = entry.file_name();
-        if name.to_str() == expected
-            && expected.is_some()
-            && entry.file_type().is_ok_and(|kind| kind.is_dir())
-        {
-            found = true;
-            continue;
-        }
-        // Vibe's flat store also writes empty shard locks beside sessions.
-        let lock = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(".vibe-meta-"))
-            .and_then(|suffix| suffix.strip_suffix(".lock"))
-            .is_some_and(|shard| shard.len() == 2 && shard.bytes().all(|b| b.is_ascii_hexdigit()));
-        if !lock
-            || !entry.path().symlink_metadata().is_ok_and(|meta| {
-                meta.is_file()
-                    && meta.len() == 0
-                    && meta.nlink() == 1
-                    && meta.uid() == unsafe { libc::geteuid() }
-                    && meta.mode() & 0o777 == 0o600
-            })
-        {
-            return false;
-        }
-    }
-    found == expected.is_some()
 }
 
 fn snapshot(

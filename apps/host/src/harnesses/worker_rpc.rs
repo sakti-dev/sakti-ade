@@ -1,12 +1,8 @@
 //! Mount as harnesses::worker_rpc so neither adapter needs public access to
 //! private installation internals. Framing and lifecycle only; no shared policy.
 use super::{
-    Harnesses, disk,
-    installation::Active,
-    launch,
-    process::Tree,
-    providers::{codex::Login, vibe, vibe::plan as vibe_plan},
-    registry, toolkits, vibe_codedb_command,
+    Harnesses, disk, installation::Active, launch, process::Tree, providers::vibe, registry,
+    toolkits, vibe_codedb_command,
 };
 use crate::{
     builds::git,
@@ -15,7 +11,7 @@ use crate::{
     worker_execution::{
         WorkerEvent, WorkerPort, WorkerRun,
         native_resume::{
-            Negotiation, Request, Response, Verified,
+            Negotiation, Request, Response,
             evidence::{self, Unique, require_scope},
             matches_store,
         },
@@ -42,10 +38,47 @@ use tokio::{
 
 #[path = "acp/worker.rs"]
 pub(crate) mod acp;
-#[path = "providers/vibe/worker/codedb.rs"]
-pub(crate) mod codedb_vibe;
-#[path = "providers/codex/worker/driver.rs"]
-mod codex_driver;
+
+fn drain(mut stream: tokio::process::ChildStderr) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut scratch = [0u8; 8192];
+        while let Ok(n) = stream.read(&mut scratch).await {
+            if n == 0 {
+                break;
+            }
+        }
+    })
+}
+
+async fn reclaim(mut tree: Arc<Tree>) -> Option<Tree> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Arc::try_unwrap(tree) {
+            Ok(owned) => return Some(owned),
+            Err(shared) if Instant::now() < deadline => tree = shared,
+            Err(_) => return None,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn cleanup(tree: Tree, run: &WorkerRun) -> bool {
+    if !matches!(
+        timeout(Duration::from_secs(20), tree.reap()).await,
+        Ok(Ok(()))
+    ) {
+        return false;
+    }
+    let root = run.data_root.clone();
+    let op = run.operation_id.clone();
+    matches!(
+        tokio::task::spawn_blocking(move || {
+            crate::harnesses::worker_scope_proven_empty(&root, &op)
+        })
+        .await,
+        Ok(Ok(Some(true)))
+    )
+}
 
 pub(crate) type Exchange<'a> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 'a>>;
 
@@ -133,37 +166,6 @@ fn checked_install(h: &Harnesses, spec: &Spec) -> Option<(PathBuf, Value)> {
         .then_some((exe, receipt))
 }
 
-pub(crate) fn native_verified(h: &Harnesses, run: &WorkerRun, spec: &Spec) -> Option<Verified> {
-    if spec.id == "codex" && !super::process::worker_scope_available(&run.data_root) {
-        return None;
-    }
-    validate(h, run, spec).ok()?;
-    let (exe, receipt) = checked_install(h, spec)?;
-    let base = h.0.root.join("harnesses").join(spec.id);
-    evidence::verified(run, json!([receipt, exe]), &base.join("worker-auth.json"))
-}
-
-pub(crate) fn codex_login_verified(
-    h: &Harnesses,
-    run: &WorkerRun,
-    spec: &Spec,
-) -> Option<Verified> {
-    if !super::process::worker_scope_available(&run.data_root) {
-        return None;
-    }
-    validate(h, run, spec).ok()?;
-    let (exe, receipt) = codex_install(h, spec)?;
-    let identity =
-        serde_json::to_vec(&json!(["sakti.worker.codex.login.v1", receipt, exe])).ok()?;
-    let mut verified = evidence::verified_identity(run, &identity)?;
-    verified.policy = Login::configured().ok()?.bind(verified.policy);
-    // A new app-server thread does not create its rollout until turn/start.
-    // The Host still requires the persisted thread before marking it clean.
-    verified.first_session_pending = true;
-    verified.requires_principal = true;
-    Some(verified)
-}
-
 fn local_codex(h: &Harnesses) -> Option<(PathBuf, Value)> {
     if !cfg!(target_os = "linux") {
         return None;
@@ -193,66 +195,6 @@ fn executable_stamp(path: &Path) -> Option<Value> {
 
 fn codex_install(h: &Harnesses, spec: &Spec) -> Option<(PathBuf, Value)> {
     local_codex(h).or_else(|| checked_install(h, spec))
-}
-
-pub(crate) use super::providers::codex::{
-    Login as CodexLogin, client, locate_managed as locate_codex,
-};
-
-pub(crate) fn vibe_keyring_verified(
-    h: &Harnesses,
-    run: &WorkerRun,
-    spec: &Spec,
-) -> Option<Verified> {
-    if !super::process::worker_scope_available(&run.data_root) {
-        return None;
-    }
-    validate(h, run, spec).ok()?;
-    let (exe, receipt) = checked_install(h, spec)?;
-    let profile = vibe::keyring_config().ok()?;
-    let identity = serde_json::to_vec(&json!([
-        "sakti.worker.vibe.keyring.v1",
-        receipt,
-        exe,
-        profile.to_string()
-    ]))
-    .ok()?;
-    Some(Verified {
-        requires_principal: true,
-        first_session_pending: true,
-        session: vibe_keyring_session,
-        missing: vibe_keyring_pending,
-        ..evidence::verified_identity(run, &identity)?
-    })
-}
-
-pub(crate) fn vibe_keyring_session(run: &WorkerRun, store: &Path, id: &str) -> bool {
-    matches_store(run, store) && vibe_plan::worker_session(store, &run.cwd, id)
-}
-
-fn vibe_keyring_pending(run: &WorkerRun, store: &Path, id: &str) -> bool {
-    if !matches_store(run, store)
-        || !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
-    {
-        return false;
-    }
-    vibe_plan::worker_inventory(store, None)
-}
-
-pub(crate) use vibe::keyring_profile as vibe_keyring_profile;
-
-pub(crate) fn vibe_principal(
-    run: &WorkerRun,
-    identity: &Value,
-    domain: &Value,
-) -> Result<[u8; 32], E> {
-    use sha2::{Digest, Sha256};
-    let account = vibe_plan::identity(identity, domain)?;
-    let mut digest = Sha256::new();
-    digest.update(b"sakti.worker.vibe.principal.v1");
-    digest.update(run.attempt.attempt_id.as_bytes());
-    digest.update(account.as_bytes());
-    Ok(digest.finalize().into())
 }
 
 pub(crate) fn describe(h: &Harnesses, spec: &Spec) -> ProviderCapability {
@@ -519,30 +461,6 @@ pub(crate) fn native_port_with_mcp(
     launcher(h, spec.base, Some((spec, store, prepare, WorkerAuth::Slot)))
 }
 
-pub(crate) fn vibe_keyring_port(
-    h: Harnesses,
-    spec: &'static NativeSpec,
-    store: PathBuf,
-) -> WorkerPort {
-    launcher(
-        h,
-        spec.base,
-        Some((spec, store, |_, _, _| None, WorkerAuth::VibeKeyring)),
-    )
-}
-
-pub(crate) fn codex_login_port(
-    h: Harnesses,
-    spec: &'static NativeSpec,
-    store: PathBuf,
-) -> WorkerPort {
-    launcher(
-        h,
-        spec.base,
-        Some((spec, store, |_, _, _| None, WorkerAuth::CodexLogin)),
-    )
-}
-
 fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> WorkerPort {
     Arc::new(move |run, events, stop| {
         let harness = h.clone();
@@ -655,7 +573,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 Tree::managed(cmd, &run.data_root, Some(&run.operation_id)).map_err(pre)?
             };
             let stderr = if scoped {
-                tree.child.stderr.take().map(codex_driver::drain)
+                tree.child.stderr.take().map(drain)
             } else {
                 None
             };
@@ -666,7 +584,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                         .scope_cgroup()
                         .is_some_and(|scope| bridge.bind_scope(group, scope).is_ok());
                     if !bound {
-                        home.2 = codex_driver::cleanup(tree, &run).await;
+                        home.2 = cleanup(tree, &run).await;
                         if !home.2 {
                             let _ = events.send(WorkerEvent::ReapFailed).await;
                         }
@@ -751,11 +669,8 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             if result.is_err()
                 && let Some(cancel) = rpc.cancel.take()
             {
-                if codex {
-                    let _ = timeout(Duration::from_millis(100), rpc.codex_io().send(&cancel)).await;
-                } else {
-                    let _ = timeout(Duration::from_millis(100), rpc.send(&cancel)).await;
-                }
+                let _ = codex;
+                let _ = timeout(Duration::from_millis(100), rpc.send(&cancel)).await;
             }
             // A terminal frame by itself cannot prove that the runner stopped.
             // Close stdin; never serve a late request. The scoped route
@@ -779,7 +694,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
             drop(lifecycle);
             drop(input);
             // Cancellation can race an in-flight live membership check.
-            let Some(mut tree) = codex_driver::reclaim(tree).await else {
+            let Some(mut tree) = reclaim(tree).await else {
                 let _ = events.send(WorkerEvent::ReapFailed).await;
                 return Err(failure(E::Cancelled, true));
             };
@@ -807,7 +722,7 @@ fn launcher(h: Harnesses, spec: &'static Spec, native: Option<Native>) -> Worker
                 }
             }
             let reaped = if scoped {
-                let empty = codex_driver::cleanup(tree, &run).await;
+                let empty = cleanup(tree, &run).await;
                 home.2 = empty;
                 if let Some(task) = stderr {
                     task.abort();
@@ -1019,41 +934,6 @@ impl Rpc<'_> {
         Ok(response)
     }
 
-    pub(crate) async fn confirm_principal(
-        &mut self,
-        run: &WorkerRun,
-        principal: [u8; 32],
-    ) -> Result<(), E> {
-        match self
-            .native_request(run, Request::Principal(principal))
-            .await?
-        {
-            Response::PrincipalAccepted => Ok(()),
-            _ => Err(E::AuthRequired),
-        }
-    }
-
-    pub(crate) async fn confirm_codex_runtime(
-        &mut self,
-        run: &WorkerRun,
-        agent: &Value,
-    ) -> Result<(), E> {
-        use sha2::{Digest, Sha256};
-        let version = agent
-            .as_str()
-            .and_then(|s| s.split_once(" ("))
-            .map(|(prefix, _)| prefix)
-            .filter(|s| token(s))
-            .ok_or(E::Protocol)?;
-        let pid = self.tree.child.id().ok_or(E::Protocol)?;
-        let path = fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| E::Unavailable)?;
-        let stamp = executable_stamp(&path).ok_or(E::Unavailable)?;
-        let bytes = serde_json::to_vec(&("sakti.worker.codex.process.v1", stamp, version))
-            .map_err(|_| E::Protocol)?;
-        self.confirm_principal(run, Sha256::digest(bytes).into())
-            .await
-    }
-
     // The factory path is launch configuration, not permission to open a
     // session. Even a prior binding is revealed only after Launched and Open.
     pub(crate) async fn native_open(
@@ -1110,15 +990,8 @@ impl Rpc<'_> {
         policy: Option<[u8; 32]>,
         base: String,
     ) -> Result<String, E> {
-        let session = if self.keyring {
-            vibe_keyring_session
-        } else {
-            evidence::session
-        };
-        if !(session(run, store, id)
-            || run.follow_up.is_none()
-                && (self.keyring && vibe_keyring_pending(run, store, id)
-                    || self.codex_login && evidence::missing(run, store, id)))
+        if !(evidence::session(run, store, id)
+            || run.follow_up.is_none() && self.codex_login && evidence::missing(run, store, id))
         {
             return Err(E::PolicyUnsupported);
         }

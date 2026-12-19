@@ -1,4 +1,4 @@
-//! One read-only turn. No exposed tools, Worker credentials or prior sessions.
+//! One advisory turn with a scoped submission and no Worker credentials or prior sessions.
 use super::{
     store::{self, Job},
     wire,
@@ -68,7 +68,7 @@ pub(super) async fn request(
     db: &Store,
     job: &Job,
     stop: Stop,
-    bind: impl FnOnce(&RunRequest, crate::harnesses::toolkits::Submitted) -> RunPort,
+    bind: impl FnOnce(&RunRequest, String, crate::harnesses::toolkits::Submitted) -> RunPort,
 ) -> Option<wire::Advice> {
     let root = db.0.as_path();
     let cwd = PrivateDir::new(root)?;
@@ -109,7 +109,7 @@ pub(super) async fn request(
         (text, rejected)
     };
     let result = crate::harnesses::toolkits::Submitted::default();
-    let run = bind(&req, result.clone());
+    let run = bind(&req, job.build.mission_id.clone(), result.clone());
     let exchange = async { tokio::join!(run(req, tx, cancelled), drain) };
     tokio::pin!(exchange);
     let (outcome, (_, rejected)) = tokio::select! {
@@ -134,13 +134,15 @@ pub(super) async fn request(
 pub(crate) fn tools(
     runtime: &crate::harnesses::Harnesses,
     request: &RunRequest,
+    mission: String,
     result: crate::harnesses::toolkits::Submitted,
 ) -> RunPort {
-    use crate::harnesses::toolkits::{Submission, submission};
+    use crate::harnesses::toolkits::{Submission, codemode::assessment};
     use serde_json::json;
-    submission(
+    assessment::bind(
         runtime,
         request,
+        mission,
         Submission {
             name: "submit_worker_recovery_advice",
             description: "Record non-binding recovery advice. This does not retry or change any Worker.",

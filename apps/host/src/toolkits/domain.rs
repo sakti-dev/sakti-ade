@@ -99,10 +99,8 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
     // Plan request IDs and Host-generated turn IDs are separate namespaces.
     // Never replay a receipt across roles, generations or Builds.
     let scope = match &g.role {
+        #[cfg(test)]
         Role::Plan { .. } => json!(["plan"]),
-        Role::Leader {
-            mission, revision, ..
-        } => json!(["specify", mission, revision]),
         Role::Worker {
             mission,
             build,
@@ -110,19 +108,7 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
             attempt,
             ..
         } => json!(["worker", mission, build, round, attempt]),
-        Role::Build {
-            mission,
-            build,
-            round,
-            ..
-        } => json!(["build", mission, build, round]),
-        Role::Codemode(_)
-        | Role::Adjustment(_)
-        | Role::BuildRecovery { .. }
-        | Role::Verify(_)
-        | Role::Submission { .. }
-        | Role::Subagent(_)
-        | Role::Rework { .. } => {
+        _ => {
             return Err(Error::InvalidQuery);
         }
     };
@@ -141,21 +127,8 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
     }
     if read {
         return match &g.role {
+            #[cfg(test)]
             Role::Plan { projects, .. } => missions(&tx, projects, args["mission_id"].as_str()),
-            Role::Build {
-                mission,
-                build,
-                ports,
-                ..
-            } => {
-                let mut snapshot = (ports.status)(&tx, mission, build)?;
-                snapshot["recent"] = Value::Array(recent(&tx, build)?);
-                Ok(if snapshot.to_string().len() <= 256 * 1024 {
-                    snapshot
-                } else {
-                    json!({"error":"reply_too_large"})
-                })
-            }
             _ => Err(Error::InvalidQuery),
         };
     }
@@ -163,6 +136,7 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
         return Ok(saved);
     }
     tx.execute_batch("SAVEPOINT toolkit_effect")?;
+    let _ = observed;
     let value = match &g.role {
         Role::Worker {
             mission,
@@ -179,41 +153,6 @@ fn run(g: &Grant, name: &str, args: &Value, observed: Option<Value>) -> Result<V
                 op: &g.operation,
             };
             scope.mutate(&tx, name, args)?
-        }
-        Role::Build {
-            mission,
-            build,
-            ports,
-            ..
-        } => {
-            let mut now = (ports.status)(&tx, mission, build)?;
-            now["recent"] = Value::Array(recent(&tx, build)?);
-            if observed.as_ref() != Some(&now) {
-                json!({"error":"stale","next":"orchestration_status"})
-            } else if name == "manage_work_slice" {
-                (ports.manage)(&tx, mission, build, args)?
-            } else if name == "message_worker" {
-                let target = now["slices"].as_array().and_then(|v| {
-                    v.iter().find(|s| {
-                        s["id"] == args["slice_id"]
-                            && s["retired"] == false
-                            && s["integrated"] == false
-                    })
-                });
-                if let Some(aid) = target.and_then(|s| s["attempt"]["attempt_id"].as_str()) {
-                    (ports.message)(
-                        &tx,
-                        mission,
-                        args["slice_id"].as_str().ok_or(Error::InvalidQuery)?,
-                        aid,
-                        args["text"].as_str().ok_or(Error::InvalidQuery)?,
-                    )?
-                } else {
-                    json!({"error":"blocked","reason":"no_current_attempt"})
-                }
-            } else {
-                return Err(Error::InvalidQuery);
-            }
         }
         _ => return Err(Error::InvalidQuery),
     };
@@ -285,27 +224,6 @@ pub(crate) fn missions(
         return Err(Error::InvalidQuery);
     }
     Ok(json!({"missions":found}))
-}
-
-fn recent(db: &Connection, build: &str) -> Result<Vec<Value>> {
-    let mut q=db.prepare(
-        "SELECT w.slice_id,w.attempt_id,t.message,t.state,t.error_code,
-             (SELECT status FROM worker_chat_messages m WHERE m.attempt_id=w.attempt_id ORDER BY m.seq DESC LIMIT 1),
-             (SELECT report FROM toolkit_worker_reports f WHERE f.operation_id=t.source_operation)
-         FROM toolkit_leader_turns t JOIN lifecycle_worker_attempts w USING(build_id,attempt_id)
-         WHERE t.build_id=? ORDER BY t.seq DESC LIMIT 8")?;
-    q.query_map([build], |r| {
-        let excerpt = |i| -> Result<Option<String>> {
-            Ok(r.get::<_, Option<String>>(i)?
-                .map(|s| s.chars().take(512).collect()))
-        };
-        Ok(
-            json!({"slice_id":r.get::<_,String>(0)?,"attempt_id":r.get::<_,String>(1)?,
-            "message":excerpt(2)?,"state":r.get::<_,String>(3)?,"blocker":excerpt(4)?,
-            "reply_status":excerpt(5)?,"report":excerpt(6)?}),
-        )
-    })?
-    .collect()
 }
 
 struct Worker<'a> {

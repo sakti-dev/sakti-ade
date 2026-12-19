@@ -24,6 +24,7 @@ assert json.loads(os.environ["VIBE_DISABLED_TOOLS"]) == ["*"]
 assert "worktrees" not in Path.cwd().parts
 session = "same-session"
 role_case = (root / "role-proof").is_file()
+codemode = os.environ.get("SAKTI_VIBE_CODEMODE_ONLY") == "1"
 settings = {"model": "small", "thinking": "low"}
 
 
@@ -227,6 +228,105 @@ def workflow_rpc(method, params, rejected=False):
             return reply["result"]
 
 
+def script(code):
+    result = workflow_rpc("tools/call", {
+        "name": "sakti_codemode",
+        "arguments": {"code": code},
+    })
+    assert not result["isError"], result
+    return result["content"][0]["text"]
+
+
+def wait_at(current):
+    hold = root / f"hold-{current}"
+    if hold.exists():
+        (root / f"reached-{current}").touch()
+        end = time.monotonic() + 18
+        while hold.exists():
+            assert time.monotonic() < end
+            time.sleep(0.02)
+
+
+def specify(current):
+    if current == "spec-draft":
+        result = script('return await tools.propose_specification({markdown:"Structured draft.",projects:[]});')
+        assert "staged" in result, result
+        return "Let's discuss the spec."
+    if current in ("cancel", "stale", "review", "repeat", "current"):
+        revision = 2 if current == "current" else 1
+        result = script(f'return await tools.request_build_approval({{revision:{revision}}});')
+        if current != "repeat":
+            assert "review_requested" in result, result
+        wait_at(current)
+        return "Review requested."
+    if current == "recover-build":
+        result = script("return await tools.retry_build_preparation({});")
+        assert "queued" in result, result
+        return "The Host queued the preparation retry."
+    if current.startswith("refs-"):
+        item = {
+            "id": "workflow", "purpose": "acceptance_criteria", "audience_project_ids": [],
+            "source": {"kind": "project", "project_id": "33333333-3333-4333-8333-333333333333",
+                       "path": "missing.txt" if current == "refs-missing" else "source.txt"},
+            "input": {"kind": "worktree"},
+        }
+        if current == "refs-replace":
+            item["source"] = {"kind": "mission", "name": "plan.md"}
+            item["input"] = {"kind": "text", "text": "Only in preview."}
+        if current == "refs-invalid":
+            item["source"]["project_id"] = other
+            code = """try { await tools.propose_references(ARGS); }
+                      catch (_) { return 'rejected'; }
+                      throw Error('Invalid reference accepted');"""
+        else:
+            code = "return await tools.propose_references(ARGS);"
+        result = script(code.replace("ARGS", json.dumps({"references": [item]})))
+        if current == "refs-invalid":
+            assert "rejected" in result, result
+        else:
+            assert "staged" in result, result
+        if current == "refs-fail":
+            sys.exit(7)
+        wait_at(current)
+        return "Pending."
+    return "Which API response should change?"
+
+
+def captain(current):
+    if not current.startswith("plan-"):
+        return "Which API response should change?"
+    if current == "plan-stage":
+        script("""const {projects} = await tools.project_list({});
+            const [project] = projects;
+            const explore = await tools.subagent({
+                preset:"explore", projects:[project.project_id], task:"source", title:"Trace source"
+            });
+            if (!explore.summary.includes("working tree")) throw Error(explore.summary);
+            const general = await tools.subagent({
+                preset:"general", task:"Compare these tradeoffs.", title:"Independent assessment"
+            });
+            if (!general.summary.includes("easier to review")) throw Error(general.summary);
+            return "Children completed";""")
+    code = """const {projects} = await tools.project_list({});
+        const result = await tools.create_mission({
+            brief: {
+                title:"Scoped draft", objective:"Update the API.", constraints:[],
+                acceptance_criteria:["One response."], exploration_ids:[]
+            },
+            projects:[{project_id:PROJECT, base_branch:"refs/heads/main"}],
+            leader_selection:null
+        });
+        if (Boolean(result.staged) !== VALID) throw Error(JSON.stringify(result));
+        return result;"""
+    valid = current != "plan-invalid"
+    script(code.replace("PROJECT", "projects[0].project_id" if valid else json.dumps(other))
+                .replace("VALID", json.dumps(valid)))
+    if current == "plan-fail":
+        sys.exit(7)
+    wait_at(current)
+    return "Review requested."
+
+
 onboarding = Path.cwd().name.startswith("onboarding-")
 draft_tool = "propose_onboarding_setup"
 
@@ -248,7 +348,10 @@ for line in sys.stdin:
         result = {"authenticated": True, "configError": None}
     elif method == "session/new":
         assert p == {"cwd": os.getcwd(), "mcpServers": []}
-        rpc("_sakti/tools/list", {"sessionId": session}, -32601)
+        if codemode and not any((root / name).exists() for name in ("legacy", "legacy-specify")):
+            workflow_rpc("_sakti/ready", {"names": ["sakti_codemode"]})
+        elif not codemode:
+            rpc("_sakti/tools/list", {"sessionId": session}, -32601)
         result = {"sessionId": session}
         if onboarding:
             assert os.environ["SAKTI_VIBE_WORKFLOW_BRIDGE"] == "1"
@@ -266,10 +369,36 @@ for line in sys.stdin:
         result = {"configOptions": options()}
     elif method == "session/prompt":
         assert p["sessionId"] == session
-        probe()
+        if not codemode:
+            probe()
         current = json.loads(p["prompt"][-1]["text"].split(": ", 1)[1])
         instructions = p["prompt"][0]["text"]
-        if "Sakti's Project Onboarding agent" in instructions:
+        if codemode and role_case and Path.cwd().name == "plan-cwd":
+            history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
+            if current == "first":
+                assert history == [] and settings == {"model": "large", "thinking": "high"}
+                result = script('return await tools.read_skill({name:"plan-fixture"});')
+                assert "Example skill" in result, result
+            elif current == "custom-model":
+                assert settings["model"] == "hosted/custom"
+            else:
+                assert current == "next" and settings == {"model": "small", "thinking": "low"}
+                assert history == [{"user": "first", "assistant": "large:high"}]
+            text = settings["model"] + ":" + settings["thinking"]
+        elif codemode and Path.cwd().name == "specify-runtime":
+            text = specify(current)
+        elif codemode and Path.cwd().name == "plan-cwd":
+            text = captain(current)
+        elif codemode and Path.cwd().name.startswith("subagent-"):
+            if current == "source":
+                result = script('return await tools.read({path:"source.txt"});')
+                assert "uncommitted" in result, result
+                wait_at("explore-child")
+                text = "Found source.txt in the working tree."
+            else:
+                assert current == "Compare these tradeoffs."
+                text = "The smaller change is easier to review."
+        elif "Sakti's Project Onboarding agent" in instructions:
             assert "Research first" in instructions
             assert Path.cwd().name.startswith("onboarding-")
             assert not any(Path.cwd().iterdir())

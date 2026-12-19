@@ -152,7 +152,11 @@ impl Specify {
                 _ => return Ok(t),
             }
             tokio::select! {_=tokio::time::sleep(Duration::from_millis(40))=>(),_=async { drop(stop.wait_for(|s| *s).await); }=>{
-                self.write(move|c|{c.execute("UPDATE specify_turns SET cancel_requested=1,state=CASE state WHEN 'queued' THEN 'cancelled' ELSE state END,error=CASE state WHEN 'queued' THEN 'user_cancelled' ELSE error END,dispatch_evidence=CASE state WHEN 'queued' THEN 'not_dispatched' ELSE dispatch_evidence END WHERE turn_id=? AND state IN ('queued','running')",[id])?;Ok(())}).await.map_err(|e|e.code().to_owned())?;
+                self.write(move|c| {
+                    c.execute("UPDATE specify_turns SET state='interrupted',error='host_interrupted',
+                        dispatch_evidence='not_dispatched' WHERE turn_id=? AND state='queued'", [id])?;
+                    Ok(())
+                }).await.map_err(|e|e.code().to_owned())?;
                 return Err("host_interrupted".into());
             }}
         }

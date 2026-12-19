@@ -6,6 +6,7 @@ mod gate;
 pub(crate) mod scopes;
 mod systemd;
 use scopes::Scope;
+#[cfg(test)]
 pub(crate) use scopes::worker_scope_available;
 pub(crate) use scopes::{recover_owned_scopes, worker_scope_proven_empty};
 use std::{

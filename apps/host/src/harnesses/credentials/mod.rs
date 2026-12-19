@@ -6,15 +6,11 @@ mod store;
 mod wire;
 
 use axum::Router;
+#[cfg(test)]
 use sakti_runtime_contract::RunErrorCode;
-use std::{
-    future::Future,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
+#[cfg(test)]
+use std::path::Path;
+use std::{future::Future, net::SocketAddr, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -72,6 +68,8 @@ pub(crate) fn router_with(
 
 /// The caller is the blocking launch preparer. Missing key is not a reason to
 /// inherit the Host environment or borrow a different agent's credential.
+#[cfg(test)]
+#[allow(dead_code, reason = "Retained for the standalone credential suite")]
 pub(crate) fn read_pi_key(
     data_root: &Path,
     provider_id: &str,
@@ -80,32 +78,4 @@ pub(crate) fn read_pi_key(
         return Ok(None);
     };
     store::read(data_root, SLOTS[i]).map_err(|_| RunErrorCode::Unavailable)
-}
-
-/// Keep the null-model scan coherent with in-process settings writes. No
-/// provider operation or network await takes place inside this critical section.
-pub(crate) fn pi_launch_key(
-    data_root: &Path,
-    selected: Option<&str>,
-) -> Result<(&'static str, &'static str, String), RunErrorCode> {
-    let _guard = store::PI_FILES
-        .lock()
-        .map_err(|_| RunErrorCode::Unavailable)?;
-    let mut found = None;
-    for slot in SLOTS {
-        if slot.agent != "pi" || selected.is_some_and(|p| p != slot.provider) {
-            continue;
-        }
-        if let Some(key) = read_pi_key(data_root, slot.provider)? {
-            if found.is_some() {
-                return Err(RunErrorCode::UnsupportedConfiguration);
-            }
-            found = Some((
-                slot.provider,
-                slot.field.ok_or(RunErrorCode::Unavailable)?,
-                key,
-            ));
-        }
-    }
-    found.ok_or(RunErrorCode::AuthRequired)
 }

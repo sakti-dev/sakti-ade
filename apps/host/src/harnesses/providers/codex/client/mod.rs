@@ -47,7 +47,6 @@ impl Policy {
 }
 
 pub(crate) enum Owner {
-    Slot,
     Login { user: String, workspace: String },
 }
 
@@ -57,9 +56,6 @@ impl Owner {
             return false;
         }
         match self {
-            Self::Slot => {
-                reply["account"]["type"] == "apiKey" && reply["workspaceRouting"].is_null()
-            }
             Self::Login { user, workspace } => {
                 reply["account"]["type"] == "chatgpt"
                     && reply["userId"].as_str() == Some(user.as_str())
@@ -71,24 +67,16 @@ impl Owner {
     }
 
     fn update(&self, p: &Value, verified: bool) -> Result<(), E> {
-        let mode = match self {
-            Self::Slot => "apiKey",
-            Self::Login { user, workspace } => {
-                if p.get("userId")
-                    .is_some_and(|v| v.as_str() != Some(user.as_str()))
-                    || p.get("workspaceRouting").is_some_and(|v| {
-                        !v.is_null() && v["chatgptAccountId"].as_str() != Some(workspace.as_str())
-                    })
-                    || p.get("chatgptAccountId")
-                        .is_some_and(|v| v.as_str() != Some(workspace.as_str()))
-                {
-                    return Err(E::AuthRequired);
-                }
-                "chatgpt"
-            }
-        };
-        if p["authMode"] != mode
-            || verified && (mode != "chatgpt" || p["reason"] != "workspaceRoutingReady")
+        let Self::Login { user, workspace } = self;
+        if p.get("userId")
+            .is_some_and(|v| v.as_str() != Some(user.as_str()))
+            || p.get("workspaceRouting").is_some_and(|v| {
+                !v.is_null() && v["chatgptAccountId"].as_str() != Some(workspace.as_str())
+            })
+            || p.get("chatgptAccountId")
+                .is_some_and(|v| v.as_str() != Some(workspace.as_str()))
+            || p["authMode"] != "chatgpt"
+            || verified && p["reason"] != "workspaceRoutingReady"
         {
             return Err(E::AuthRequired);
         }
@@ -244,6 +232,7 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn before_dispatch(&mut self, io: &mut Wire<'_>) -> Result<(), E> {
         match self.next(io).await? {
             Frame::Notice(n) => {

@@ -5,6 +5,7 @@
 
 pub(crate) mod approvals;
 pub(crate) mod artifacts_http;
+pub(crate) mod assessment;
 pub(crate) mod catalog;
 #[path = "../codedb/binding.rs"]
 pub(crate) mod codedb_tools;

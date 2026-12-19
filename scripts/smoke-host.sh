@@ -17,7 +17,7 @@ if [ "${SAKTI_SMOKE_HOST_BIN+x}" = x ]; then
     [ -f "$host_binary" ] && [ -x "$host_binary" ] ||
         fail "SAKTI_SMOKE_HOST_BIN is not an executable file: $host_binary"
 else
-    cargo build --locked -p sakti-host
+    cargo build --locked -p sakti-host -p sakti-codemode-helper
     cargo_metadata=$(cargo metadata --locked --no-deps --format-version 1)
     target_directory=$(printf '%s\n' "$cargo_metadata" | jq -er '.target_directory')
     host_binary="$target_directory/debug/sakti-host"

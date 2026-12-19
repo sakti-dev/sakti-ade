@@ -167,7 +167,7 @@ impl Drop for Case {
 pub struct Host {
     child: Child,
     log: PathBuf,
-    origin: String,
+    pub origin: String,
     http: Client,
 }
 
@@ -241,7 +241,12 @@ impl Host {
             if ready(&value) {
                 return value;
             }
-            assert!(Instant::now() < end, "timeout at {path}: {value}");
+            assert!(
+                Instant::now() < end,
+                "timeout at {path}: {value}\n{}\n{}",
+                fs::read_to_string(&self.log).unwrap_or_default(),
+                fs::read_to_string(self.log.with_file_name("peer-error")).unwrap_or_default()
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
@@ -273,6 +278,23 @@ pub const EXPLORATION: &str = "20000001-1111-4111-8111-111111111111";
 impl Case {
     pub fn schema4(&self) -> Value {
         self.seed(false)
+    }
+
+    pub fn schema4_with_checkouts(&self, failed: bool) -> Value {
+        self.repositories();
+        let mut mission = self.seed(failed);
+        let db = rusqlite::Connection::open(self.database()).unwrap();
+        for member in mission["projects"].as_array_mut().unwrap() {
+            let path = self.0.join(member["name"].as_str().unwrap());
+            let commit = git(&path, &["rev-parse", "refs/heads/main"]);
+            member["base_commit"] = json!(commit);
+            db.execute(
+                "UPDATE mission_members SET project_json=? WHERE project_id=?",
+                rusqlite::params![member.to_string(), member["project_id"].as_str().unwrap()],
+            )
+            .unwrap();
+        }
+        mission
     }
 
     pub fn seed(&self, failed: bool) -> Value {

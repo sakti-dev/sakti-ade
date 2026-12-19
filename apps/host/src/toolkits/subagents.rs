@@ -1,14 +1,23 @@
 //! Host-owned child runs. A preset supplies tools and instructions; the parent supplies a task.
+#[cfg(test)]
 use super::{Grant, Role, bind, bounded, exact};
-use crate::{db, projects::git};
-use rusqlite::{Connection, Error, OptionalExtension, TransactionBehavior, params};
-use sakti_runtime_contract::{RunEvent, RunPurpose, RunRequest, prompts};
+use crate::db;
+#[cfg(test)]
+use crate::projects::git;
+#[cfg(test)]
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Error, params};
+#[cfg(test)]
+use sakti_runtime_contract::prompts;
+use sakti_runtime_contract::{RunEvent, RunPurpose, RunRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::DirBuilderExt, sync::Arc, time::Duration};
+#[cfg(test)]
+use tokio::time::sleep_until;
 use tokio::{
     sync::{mpsc, watch},
-    time::{Instant, sleep_until},
+    time::Instant,
 };
 use uuid::Uuid;
 
@@ -16,12 +25,14 @@ const MAX_REPLY: usize = 8192;
 const MAX_CHILDREN: usize = 8;
 const RUN_TIMEOUT: Duration = Duration::from_secs(90);
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) enum Preset {
     General,
     Explore,
 }
 
+#[cfg(test)]
 impl Preset {
     pub(super) fn parse(value: &Value) -> Option<Self> {
         match value.as_str()? {
@@ -46,6 +57,7 @@ impl Preset {
     }
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Task {
@@ -55,18 +67,21 @@ struct Task {
     handoff: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct Pin {
     project_id: String,
     commit: String,
 }
 
+#[cfg(test)]
 pub(super) struct Access {
     pub(super) preset: Preset,
     pub(super) parent: Arc<Grant>,
     pins: Vec<Pin>,
 }
 
+#[cfg(test)]
 impl Access {
     pub(super) async fn inspect(
         &self,
@@ -139,6 +154,7 @@ impl Access {
     }
 }
 
+#[cfg(test)]
 struct Run {
     id: String,
     title: String,
@@ -147,11 +163,13 @@ struct Run {
     preset: Preset,
 }
 
+#[cfg(test)]
 enum Reservation {
     Replay(Value),
     Start(Run),
 }
 
+#[cfg(test)]
 fn reserve(
     parent: &Grant,
     preset: Preset,
@@ -169,10 +187,6 @@ fn reserve(
         {
             ("plan", None, *explore)
         }
-        Role::Leader {
-            mission, explore, ..
-        } => ("specify", Some(mission.as_str()), *explore),
-        Role::Build { mission, ports, .. } => ("build", Some(mission.as_str()), ports.explore),
         _ => return Err(Error::InvalidQuery),
     };
     let key = args.to_string();
@@ -258,6 +272,7 @@ fn reserve(
     }))
 }
 
+#[cfg(test)]
 pub(super) async fn delegate(
     parent: &Arc<Grant>,
     preset: Preset,
@@ -310,6 +325,7 @@ pub(super) async fn delegate(
     result.ok().flatten()
 }
 
+#[cfg(test)]
 async fn execute(
     parent: Arc<Grant>,
     host: super::Harnesses,
@@ -346,6 +362,7 @@ async fn execute(
     Some(result)
 }
 
+#[cfg(test)]
 async fn invoke(
     parent: Arc<Grant>,
     host: super::Harnesses,
@@ -625,6 +642,9 @@ pub(crate) async fn run_child(
     let supervisor = supervisor.clone();
     let parent = parent_turn_id.to_owned();
     let ordinal = CALL_ORDINAL.try_with(|v| *v).ok();
+    let parent_conversation = super::codemode::supervisor::PARENT_CONVERSATION
+        .try_with(Clone::clone)
+        .ok();
     let fence = super::codemode::supervisor::PARENT_DOMAIN
         .try_with(Arc::clone)
         .ok();
@@ -632,10 +652,11 @@ pub(crate) async fn run_child(
     let owned=tokio::spawn(async move {
         let root=host.root();let id=Uuid::new_v4().to_string();
         let store=root.join("host.sqlite3");let scope=parent_scope.key();
+        let started_ms=db::activity::now();
         let title=spec.title.clone().unwrap_or_else(||spec.task.chars().take(96).collect());
         let prompt=spec.handoff.as_deref().map_or_else(||spec.task.clone(),|h|format!("{}\n\nContext from parent:\n{h}",spec.task));
         {
-            let (id,store,prompt,stop)=(id.clone(),store.clone(),prompt.clone(),cancel.clone());
+            let (id,store,prompt,stop,title,parent)=(id.clone(),store.clone(),prompt.clone(),cancel.clone(),title.clone(),parent.clone());
             let preset=spec.preset.clone();
             tokio::task::spawn_blocking(move||->Result<(),String>{
                 let c=db::open(store,db::Policy::Worker).map_err(|_|"Store unavailable")?;
@@ -644,9 +665,28 @@ pub(crate) async fn run_child(
                 let n:usize=tx.query_row("SELECT count(*) FROM subagent_runs WHERE parent_scope=? AND parent_id=?",params![scope,parent],|r|r.get(0)).map_err(|_|"Store unavailable")?;
                 if n>=MAX_CHILDREN{return Err("subagent_limit".into());}
                 tx.execute("INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms) VALUES(?,?,?,?,?,?,?,?,'running',?)",
-                    params![id,scope,parent,ordinal,preset,args.to_string(),title,prompt,db::activity::now()]).map_err(|_|"Duplicate or unavailable child")?;
+                    params![id,scope,parent,ordinal,preset,args.to_string(),title,prompt,started_ms]).map_err(|_|"Duplicate or unavailable child")?;
                 tx.commit().map_err(|_|"Store unavailable".into())
             }).await.map_err(|_|"Store unavailable")??;
+        }
+        if let Some(conv) = &parent_conversation {
+            host.ws_publish(
+                super::codemode::supervisor::ws_scope(parent_scope),
+                conv,
+                &parent,
+                sakti_protocol::CodemodeWsEvent::SubagentUpdated {
+                    run: sakti_protocol::SubagentRun {
+                        id: id.clone(),
+                        preset: spec.preset.clone(),
+                        title: title.clone(),
+                        task: prompt.clone(),
+                        reply: String::new(),
+                        status: sakti_protocol::ToolStatus::Running,
+                        started_ms,
+                        ended_ms: None,
+                    },
+                },
+            );
         }
         let cwd=root.join(format!("subagent-{id}"));
         let started=fs::DirBuilder::new().mode(0o700).create(&cwd).is_ok();
@@ -654,7 +694,7 @@ pub(crate) async fn run_child(
             let cfg=CodemodePortConfig {scope:Scope::Subagent,conversation_id:id.clone(),turn_id:id.clone(),policy,registry:Arc::new(CodemodeRegistry::default()),domain:fence.map(|parent|Arc::new(ParentFence(parent)) as Arc<dyn super::codemode::supervisor::DomainDispatcher>),index:None,events:Arc::new(NoopEvents),supervisor};
             let instructions=render_turn_instructions(&cfg,"sakti_codemode");
             let port=bind_child(&host,&id,parent_selection.clone(),cfg);
-            let req=RunRequest{attempt_id:id.clone(),data_dir:root,cwd:cwd.clone(),selection:parent_selection,purpose:RunPurpose::Subagent,history:vec![],instructions,prompt};
+            let req=RunRequest{attempt_id:id.clone(),data_dir:root,cwd:cwd.clone(),selection:parent_selection,purpose:RunPurpose::Subagent,history:vec![],instructions,prompt:prompt.clone()};
             let (tx,mut rx)=mpsc::channel(16);let (stop,token)=watch::channel(false);
             let producer=port(req,tx,token);
             let drain=async {
@@ -681,12 +721,37 @@ pub(crate) async fn run_child(
         }else{("failed",String::new(),false)};
         let value=json!({"summary":reply,"child_run_id":id,"truncated":truncated});
         let stored=value.to_string();
+        let ended_ms=db::activity::now().max(started_ms);
+        let (done_id,done_reply)=(id.clone(),reply.clone());
         tokio::task::spawn_blocking(move||->rusqlite::Result<()> {
             let c=db::open(store,db::Policy::Delivery)?;let tx=db::begin_immediate(&c)?;
-            db::activity::finish(&tx,Scope::Subagent,&id)?;
-            if tx.execute("UPDATE subagent_runs SET status=?2,reply=?3,result_json=?4,ended_ms=max(started_ms,?5) WHERE id=?1 AND status='running'",params![id,status,reply,stored,db::activity::now()])?!=1{return Err(Error::InvalidQuery);}
+            db::activity::finish(&tx,Scope::Subagent,&done_id)?;
+            if tx.execute("UPDATE subagent_runs SET status=?2,reply=?3,result_json=?4,ended_ms=max(started_ms,?5) WHERE id=?1 AND status='running'",params![done_id,status,done_reply,stored,ended_ms])?!=1{return Err(Error::InvalidQuery);}
             tx.commit()
         }).await.map_err(|_|"Child receipt unavailable")?.map_err(|_|"Child receipt unavailable")?;
+        if let Some(conv) = &parent_conversation {
+            host.ws_publish(
+                super::codemode::supervisor::ws_scope(parent_scope),
+                conv,
+                &parent,
+                sakti_protocol::CodemodeWsEvent::SubagentUpdated {
+                    run: sakti_protocol::SubagentRun {
+                        id,
+                        preset: spec.preset,
+                        title,
+                        task: prompt,
+                        reply,
+                        status: if status == "completed" {
+                            sakti_protocol::ToolStatus::Completed
+                        } else {
+                            sakti_protocol::ToolStatus::Failed
+                        },
+                        started_ms,
+                        ended_ms: Some(ended_ms),
+                    },
+                },
+            );
+        }
         if status=="completed"{Ok(value)}else{Err(format!("Child {status}"))}
     }).await;
     drop(lifetime);

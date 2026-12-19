@@ -1,10 +1,16 @@
 //! One direct, attempt-bound identity. No discovery or proxy on the MCP side;
 //! no dependencies on the Verify service in standalone harness mounts.
-use super::{Grant, Harnesses, Role, Submission, Submitted, bind, bounded, exact};
+use super::Grant;
+#[cfg(test)]
+use super::{Harnesses, Role, Submission, bind, bounded, exact};
 use rusqlite::{Connection, params};
+#[cfg(test)]
 use sakti_protocol::AgentSelection;
+#[cfg(test)]
 use sakti_runtime_contract::RunPort;
+#[cfg(test)]
 use serde_json::{Value, json};
+#[cfg(test)]
 use std::{
     future::Future,
     pin::Pin,
@@ -16,12 +22,14 @@ use std::{
 
 // Structurally identical to mission_verify::SnapshotRead; Services checks the
 // two boundaries together. The reader alone resolves Project and commit pins.
+#[cfg(test)]
 pub(crate) type SnapshotRead = Arc<
     dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Result<String, &'static str>> + Send>>
         + Send
         + Sync,
 >;
 
+#[cfg(test)]
 #[allow(
     dead_code,
     reason = "Standalone snapshot tests exercise a read-only grant"
@@ -35,26 +43,7 @@ pub(crate) fn verify_snapshot(
     bind_snapshot(host, attempt_id, selection, read, None)
 }
 
-pub(crate) fn verify_submission(
-    host: &Harnesses,
-    attempt_id: &str,
-    selection: &AgentSelection,
-    read: SnapshotRead,
-    receipt: Submitted,
-) -> RunPort {
-    let submission = Submission {
-        name: super::VERDICT,
-        description: "Submit the verdict on the exact pinned review candidate. Use findings when acceptance evidence is missing.",
-        schema: super::schema::review_verdict(),
-        validate: Arc::new(|args| {
-            super::typed::<crate::lifecycle_contract::ReviewVerdict>(args).is_some()
-        }),
-        result: receipt,
-        human_approval: false,
-    };
-    bind_snapshot(host, attempt_id, selection, read, Some(submission))
-}
-
+#[cfg(test)]
 fn bind_snapshot(
     host: &Harnesses,
     attempt_id: &str,
@@ -74,6 +63,7 @@ fn bind_snapshot(
     )
 }
 
+#[cfg(test)]
 pub(super) struct Access {
     read: SnapshotRead,
     pub(super) verdict: Option<Submission>,
@@ -82,17 +72,32 @@ pub(super) struct Access {
 
 impl Grant {
     pub(in super::super) fn is_snapshot(&self) -> bool {
-        matches!(self.role, Role::Verify(_))
+        #[cfg(test)]
+        {
+            matches!(self.role, Role::Verify(_))
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     pub(super) fn reject_snapshot_read(&self) {
+        #[cfg(test)]
         if let Role::Verify(access) = &self.role {
             access.rejected.store(true, Ordering::Release);
         }
     }
 
     pub(in super::super) fn snapshot_rejected(&self) -> bool {
-        matches!(&self.role, Role::Verify(access) if access.rejected.load(Ordering::Acquire))
+        #[cfg(test)]
+        {
+            matches!(&self.role, Role::Verify(access) if access.rejected.load(Ordering::Acquire))
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 }
 
@@ -115,6 +120,7 @@ pub(super) fn current(db: &Connection, run: &str, selection: &str) -> rusqlite::
     )
 }
 
+#[cfg(test)]
 fn arguments(args: &Value) -> Option<(&str, &str)> {
     if !exact(args, &["project_id", "path"]) {
         return None;
@@ -131,6 +137,7 @@ fn arguments(args: &Value) -> Option<(&str, &str)> {
     .then_some((project, path))
 }
 
+#[cfg(test)]
 impl Access {
     pub(super) async fn invoke(
         &self,

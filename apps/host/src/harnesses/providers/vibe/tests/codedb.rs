@@ -1,7 +1,7 @@
 //! Drive both real launchers with an isolated ACP peer, not a mock wire.
 use super::{Case, Scope, candidates, case, exchange, fixture, id, scopes};
 use crate::{
-    harnesses::{self, worker_rpc::codedb_vibe},
+    harnesses::{self, codedb_vibe},
     worker_execution::{WorkerEvent, managed_port},
 };
 use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure};

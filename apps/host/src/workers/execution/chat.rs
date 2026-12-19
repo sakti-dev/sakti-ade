@@ -11,6 +11,20 @@ use serde_json::json;
 const HISTORY: usize = 24 * 1024;
 
 impl WorkerRun {
+    pub(crate) async fn interacting_with_user(&self) -> Result<bool, RunErrorCode> {
+        let root = self.data_root.clone();
+        let attempt = self.attempt.attempt_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = crate::db::open(root.join("host.sqlite3"), crate::db::Policy::Observation)?;
+            active(&c, &attempt)
+        })
+        .await
+        .map_err(|_| RunErrorCode::Unavailable)?
+        .map_err(|_| RunErrorCode::Unavailable)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code, reason = "Used by the standalone Antigravity adapter suite")]
     pub(crate) async fn record_context(&self, prompt: &str, model: Option<&str>) {
         crate::db::conversation_context::input(
             &self.data_root,
@@ -171,25 +185,6 @@ impl WorkerRun {
         let prompt = self.render(base, history.as_deref())?;
         #[cfg(test)]
         let prompt = super::conformance::frame(self, prompt, history.is_some())?;
-        self.bounded_prompt(prompt)
-    }
-
-    pub(crate) fn recovery_prompt(
-        &self,
-        base: String,
-        commit: &str,
-    ) -> Result<String, RunErrorCode> {
-        if !crate::builds::git::oid(commit) || self.follow_up.is_some() {
-            return Err(RunErrorCode::UnsupportedConfiguration);
-        }
-        let role = sakti_runtime_contract::prompts::WORKER;
-        let recovery = sakti_runtime_contract::prompts::WORKER_RECOVERY;
-        let instructions = format!("{recovery}\nExisting clean commit: {commit}.");
-        let prompt = if base.contains(role) {
-            base.replacen(role, &instructions, 1)
-        } else {
-            format!("{instructions}\n\n{base}")
-        };
         self.bounded_prompt(prompt)
     }
 

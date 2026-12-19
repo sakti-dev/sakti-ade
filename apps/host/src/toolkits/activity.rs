@@ -1,18 +1,22 @@
 //! Records bounded Sakti toolkit activity against an active conversation turn.
-use super::{Grant, Role};
-use crate::db::{
-    self,
-    activity::{self, Scope},
-};
+use super::Grant;
+#[cfg(test)]
+use super::Role;
+#[cfg(test)]
+use crate::db::activity;
+use crate::db::{self, activity::Scope};
 use std::sync::Arc;
 
 impl Grant {
+    #[cfg(not(test))]
+    pub(super) async fn start_activity(self: &Arc<Self>, _name: &str) -> Option<(Scope, u32)> {
+        None
+    }
+
+    #[cfg(test)]
     pub(super) async fn start_activity(self: &Arc<Self>, name: &str) -> Option<(Scope, u32)> {
         let scope = match self.role {
             Role::Plan { .. } => Scope::Plan,
-            Role::Leader { .. } | Role::Adjustment(_) | Role::BuildRecovery { .. } => {
-                Scope::Specify
-            }
             _ => return None,
         };
         let grant = self.clone();

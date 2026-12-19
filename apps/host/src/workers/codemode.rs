@@ -22,13 +22,9 @@ use crate::{
     },
     worker_execution::{SlotController, WorkerEvent, WorkerPort, WorkerRun, WorkerSlot, activity},
     worker_runtime_contract::{Enforcement, Mode, ModeCapability, ProviderCapability, Resume},
-    ws::WsHub,
 };
 use rusqlite::{Connection, params};
-use sakti_protocol::{
-    ApprovalStatus, CodemodeScriptSummary, CodemodeWsEvent as Event, ConversationScope,
-    PendingApprovalCard, ToolActivity, ToolStatus,
-};
+use sakti_protocol::{ToolActivity, ToolStatus};
 use sakti_runtime_contract::{
     DispatchState, RunErrorCode as E, RunEvent, RunFailure, RunPurpose, RunRequest,
 };
@@ -101,34 +97,22 @@ impl SlotReleaser for Pause {
 }
 
 struct Events {
-    ws: Option<WsHub>,
     id: String,
     op: String,
     events: mpsc::Sender<WorkerEvent>,
 }
-impl Events {
-    fn send(&self, event: Event) {
-        if let Some(ws) = &self.ws {
-            ws.publish(ConversationScope::Worker, &self.id, &self.op, event);
-        }
-    }
-}
 impl SupervisorEvents for Events {
-    fn on_script_updated(&self, script: CodemodeScriptSummary) {
-        self.send(Event::ScriptUpdated { script });
-    }
     fn on_tool_started(&self, tool: ToolActivity) {
         // The supervisor receipt is authoritative. Do not block its progress on an optional view.
         let _ = self
             .events
             .try_send(WorkerEvent::Activity(activity::Event::Start {
                 ordinal: tool.ordinal,
-                kind: tool.kind.clone(),
+                kind: tool.kind,
                 path: tool.path.as_deref().and_then(|p| {
                     activity::relative_path(p, std::path::Path::new("/__not_external__"))
                 }),
             }));
-        self.send(Event::ToolStarted { tool });
     }
     fn on_tool_finished(&self, tool: ToolActivity) {
         let _ = self
@@ -137,16 +121,6 @@ impl SupervisorEvents for Events {
                 ordinal: tool.ordinal,
                 failed: !matches!(tool.status, ToolStatus::Completed),
             }));
-        self.send(Event::ToolFinished { tool });
-    }
-    fn on_approval_pending(&self, approval: PendingApprovalCard) {
-        self.send(Event::ApprovalPending { approval });
-    }
-    fn on_approval_resolved(&self, id: &str, status: ApprovalStatus) {
-        self.send(Event::ApprovalResolved {
-            approval_id: id.into(),
-            status,
-        });
     }
 }
 
@@ -438,15 +412,10 @@ type ProviderFactory = Arc<
         + Send
         + Sync,
 >;
-pub(crate) fn worker_port(
-    harnesses: Harnesses,
-    slots: Arc<SlotController>,
-    ws: Option<WsHub>,
-) -> WorkerPort {
+pub(crate) fn worker_port(harnesses: Harnesses, slots: Arc<SlotController>) -> WorkerPort {
     assembled(
         harnesses,
         slots,
-        ws,
         Arc::new(|h, r, c| port::codemode_port(h, &r.attempt_id, r.selection.clone(), c)),
         None,
     )
@@ -454,12 +423,11 @@ pub(crate) fn worker_port(
 fn assembled(
     harnesses: Harnesses,
     slots: Arc<SlotController>,
-    ws: Option<WsHub>,
     factory: ProviderFactory,
     helper: Option<PathBuf>,
 ) -> WorkerPort {
     Arc::new(move |run, events, stop| {
-        let (host, slots, ws) = (harnesses.clone(), slots.clone(), ws.clone());
+        let (host, slots) = (harnesses.clone(), slots.clone());
         let (factory, helper) = (factory.clone(), helper.clone());
         Box::pin(async move {
             let pre = |code| RunFailure {
@@ -507,7 +475,6 @@ fn assembled(
                 Ok((scratch,stamp,binding,prompt,roots,supervisor))
             }).await.map_err(|_|pre(E::Unavailable))?.map_err(pre)?;
             let ch = Arc::new(Events {
-                ws,
                 id: run.attempt.attempt_id.clone(),
                 op: run.operation_id.clone(),
                 events: events.clone(),
@@ -585,9 +552,7 @@ fn assembled(
                         s=sr.recv(),if open=>match s{Some(WorkerSignal::Launched(p,a))=>WorkerEvent::Launched(p,a),
                             Some(WorkerSignal::Dispatch(a))=>WorkerEvent::Dispatch(a),Some(WorkerSignal::ReapFailed)=>WorkerEvent::ReapFailed,
                             Some(WorkerSignal::Text(_))=>continue,None=>{open=false;continue}},
-                        s=rx.recv(),if texts=>match s{Some(RunEvent::TextDelta(delta))=>{
-                            ch.send(Event::TextDelta{delta:delta.clone()}); WorkerEvent::Text(delta)
-                        },None=>{texts=false;continue}},
+                        s=rx.recv(),if texts=>match s{Some(RunEvent::TextDelta(delta))=>WorkerEvent::Text(delta),None=>{texts=false;continue}},
                     };
                     if events.send(evt).await.is_err() {
                         break;
@@ -605,7 +570,7 @@ fn assembled(
                     .await
                     .map_err(|_| post(E::Cancelled))?;
                 rx.await.map_err(|_| post(E::Protocol))?;
-            } else if run.follow_up.is_none() {
+            } else if run.follow_up.is_none() && !run.interacting_with_user().await.map_err(post)? {
                 return Err(post(E::Protocol));
             }
             Ok(())
@@ -618,9 +583,12 @@ fn assembled(
 pub(crate) fn fixture_port(
     h: Harnesses,
     slots: Arc<SlotController>,
-    ws: WsHub,
+    ws: crate::ws::WsHub,
     helper: PathBuf,
     f: ProviderFactory,
 ) -> WorkerPort {
-    assembled(h, slots, Some(ws), f, Some(helper))
+    h.set_ws_publisher(Arc::new(move |scope, id, turn_id, event| {
+        ws.publish(scope, id, turn_id, event);
+    }));
+    assembled(h, slots, f, Some(helper))
 }

@@ -63,6 +63,7 @@ pub(crate) async fn run_pending(
     data_root: PathBuf,
     bind: impl Fn(
         &sakti_runtime_contract::RunRequest,
+        String,
         crate::harnesses::toolkits::Submitted,
     ) -> sakti_runtime_contract::RunPort
     + Send

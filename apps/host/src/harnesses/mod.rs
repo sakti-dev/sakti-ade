@@ -21,10 +21,17 @@ mod turn;
 use acp::session;
 #[cfg(test)]
 use installation::archive;
+#[path = "providers/vibe/worker/codedb.rs"]
+pub(crate) mod codedb_vibe;
 #[path = "../toolkits/mod.rs"]
 pub(crate) mod toolkits;
 #[path = "providers/vibe/worker/command.rs"]
 pub(crate) mod vibe_codedb_command;
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "The deferred Antigravity adapter is exercised in its standalone suite"
+)]
 pub(crate) mod worker_rpc;
 
 pub(crate) use http::router;
@@ -33,20 +40,18 @@ pub(crate) use http::router;
     reason = "Standalone harness tests omit Pi Worker production wiring"
 )]
 pub(crate) use process::{Tree as ProcessTree, worker_scope_proven_empty};
+#[cfg_attr(test, allow(unused_imports))]
+pub(crate) use providers::pi::config as pi_configured;
 #[allow(
     unused_imports,
     reason = "Entry point for opt-in Code Mode role launch"
 )]
 pub(crate) use providers::pi::session::{admit_codemode_event, codemode_launch_args};
-#[cfg_attr(test, allow(unused_imports))]
-pub(crate) use providers::pi::{
-    WorkerRuntime, config as pi_configured, wire as pi_wire, worker_pi_runtime,
-};
 use sakti_protocol::AgentCatalog;
 use sakti_runtime_contract::{DispatchState, RunErrorCode as E, RunPort, RunPurpose};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::watch;
 
@@ -60,6 +65,7 @@ pub(crate) struct Harnesses(Arc<Inner>);
 struct Inner {
     root: PathBuf,
     scripts: Arc<toolkits::scripts::Scripts>,
+    ws: OnceLock<toolkits::codemode::supervisor::WsPublish>,
     mutation: tokio::sync::Mutex<()>,
     stop: watch::Sender<bool>,
     jobs: Mutex<usize>,
@@ -81,6 +87,7 @@ pub(crate) fn open(data_dir: &Path) -> Result<Harnesses, String> {
     installation::recover(&root)?;
     Ok(Harnesses(Arc::new(Inner {
         scripts: toolkits::scripts::Scripts::open(root.clone()),
+        ws: OnceLock::new(),
         root,
         mutation: tokio::sync::Mutex::new(()),
         stop: watch::channel(false).0,
@@ -104,6 +111,22 @@ impl Harnesses {
 
     pub(crate) fn scripts(&self) -> Arc<toolkits::scripts::Scripts> {
         self.0.scripts.clone()
+    }
+
+    pub(crate) fn set_ws_publisher(&self, publish: toolkits::codemode::supervisor::WsPublish) {
+        let _ = self.0.ws.set(publish);
+    }
+
+    pub(crate) fn ws_publish(
+        &self,
+        scope: sakti_protocol::ConversationScope,
+        id: &str,
+        turn_id: &str,
+        event: sakti_protocol::CodemodeWsEvent,
+    ) {
+        if let Some(publish) = self.0.ws.get() {
+            publish(scope, id, turn_id, event);
+        }
     }
 
     fn lease(&self) -> Result<Lease, E> {

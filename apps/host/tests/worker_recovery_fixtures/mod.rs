@@ -199,38 +199,40 @@ pub struct Pump {
 impl Pump {
     pub fn start(f: &Fixture) -> Self {
         let (out, calls) = mpsc::unbounded_channel::<Call>();
-        let bind =
-            move |_: &RunRequest, capture: crate::harnesses::toolkits::Submitted| -> RunPort {
+        let bind = move |_: &RunRequest,
+                         _: String,
+                         capture: crate::harnesses::toolkits::Submitted|
+              -> RunPort {
+            let out = out.clone();
+            Arc::new(move |req, events, stop| {
+                let capture = capture.clone();
                 let out = out.clone();
-                Arc::new(move |req, events, stop| {
-                    let capture = capture.clone();
-                    let out = out.clone();
-                    Box::pin(async move {
-                        let (tx, rx) = oneshot::channel::<Reply>();
-                        out.send((req, tx)).unwrap();
-                        let reply = tokio::select! {
-                            _ = git::stopped(stop) => Err(DispatchState::Dispatched),
-                            res = rx => res.unwrap(),
-                        };
-                        let raw = reply.map_err(|dispatch| RunFailure {
-                            code: RunErrorCode::Unavailable,
-                            dispatch,
-                        })?;
-                        if let Ok(args) = serde_json::from_str(&raw) {
-                            let _ = capture.set(args);
-                        }
-                        for text in [" ", raw.as_str()] {
-                            events
-                                .send(RunEvent::TextDelta(text.to_owned()))
-                                .await
-                                .unwrap();
-                        }
-                        Ok(RunCompletion {
-                            provider_session_id: Some(SECRET.into()),
-                        })
+                Box::pin(async move {
+                    let (tx, rx) = oneshot::channel::<Reply>();
+                    out.send((req, tx)).unwrap();
+                    let reply = tokio::select! {
+                        _ = git::stopped(stop) => Err(DispatchState::Dispatched),
+                        res = rx => res.unwrap(),
+                    };
+                    let raw = reply.map_err(|dispatch| RunFailure {
+                        code: RunErrorCode::Unavailable,
+                        dispatch,
+                    })?;
+                    if let Ok(args) = serde_json::from_str(&raw) {
+                        let _ = capture.set(args);
+                    }
+                    for text in [" ", raw.as_str()] {
+                        events
+                            .send(RunEvent::TextDelta(text.to_owned()))
+                            .await
+                            .unwrap();
+                    }
+                    Ok(RunCompletion {
+                        provider_session_id: Some(SECRET.into()),
                     })
                 })
-            };
+            })
+        };
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(worker_recovery::run_pending(f.root.clone(), bind, rx));
         Self { calls, stop, task }

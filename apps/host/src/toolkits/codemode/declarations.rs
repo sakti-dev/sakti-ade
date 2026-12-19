@@ -417,6 +417,9 @@ impl CodemodeRegistry {
                 "Read-only exploration. Use only assigned Projects and explicit external paths."
             }
             SubagentGeneral => "Reason from supplied context. No workspace or workflow tools.",
+            Assessment => {
+                "Assess only the supplied evidence. Submit an advisory result with the scoped Host function when supported by the evidence."
+            }
         };
         let visible: Vec<_> = self.visible(role).collect();
         let caps = capabilities(role);

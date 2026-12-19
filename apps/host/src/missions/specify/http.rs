@@ -252,11 +252,11 @@ async fn specification(
 ) -> ResultOf<Json<ReviewState>> {
     let id = context::uuid(&id)?;
     s.mission(&id).await?;
-    let managed = s.0.tools.get().is_some();
+    let has_review_requests = s.0.unified.get().is_some() || s.0.tools.get().is_some();
     let state = s
         .read(move |c| {
             let specification = store::specification(c, &id)?;
-            let requested_build_revision = if managed {
+            let requested_build_revision = if has_review_requests {
                 use rusqlite::OptionalExtension;
                 c.query_row(
                     "SELECT revision FROM toolkit_build_requests r

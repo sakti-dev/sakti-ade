@@ -21,7 +21,7 @@ use std::{
 use rusqlite::params;
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentSelection, LeaderAttempt, LeaderAttemptStatus,
-    Mission, PlanTurn, PlanTurnErrorCode, PlanTurnStatus, ProposalInput,
+    PlanTurn, PlanTurnErrorCode, PlanTurnStatus, ProposalInput,
 };
 use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure, RunPurpose};
 use tokio::{sync::watch, task::JoinHandle};
@@ -62,7 +62,6 @@ impl Services {
         plan: Plan,
         runtime: Harnesses,
         stop: watch::Receiver<bool>,
-        ws_hub: crate::ws::WsHub,
     ) -> Result<Self, String> {
         let data = root.clone();
         let agents = tokio::task::spawn_blocking(move || {
@@ -74,13 +73,12 @@ impl Services {
         let plan_runtime = runtime.clone();
         plan.harness
             .plan_tools
-            .set(Arc::new(move |turn, projects, selection, native| {
+            .set(Arc::new(move |turn, projects, selection| {
                 crate::plan::codemode::captain_port(
                     &plan_runtime,
                     turn,
                     projects,
                     selection,
-                    native,
                     |input| {
                         approval::valid_tool_input(input)
                             && input
@@ -88,7 +86,6 @@ impl Services {
                                 .iter()
                                 .all(|p| builds::git::branch(&p.base_branch))
                     },
-                    crate::plan::toolkit_explore,
                 )
             }))
             .map_err(|_| "Plan tools already set")?;
@@ -112,8 +109,6 @@ impl Services {
         let data = root.clone();
         let build_missions = missions.clone();
         let ports = specify_ports(missions.clone(), agents.clone(), plan.harness.run.clone());
-        let specify_runtime = runtime.clone();
-        let adjustment_runtime = runtime.clone();
         let rework_map = leader_rework::ReworkMap::default();
         let grant_map = rework_map.clone();
         let unified_runtime = runtime.clone();
@@ -123,66 +118,37 @@ impl Services {
             // breaks ownership, and approved_revision never calls the hint.
             let (ports, ledger) = ports;
             let specify = specify::open(&data, ports)?;
-            specify.install_tools(Arc::new(
-                move |mission, request, revision, pending, validate| {
-                    toolkits::leader(
-                        &specify_runtime,
-                        mission,
-                        request,
-                        revision,
-                        crate::plan::toolkit_explore,
-                        pending,
-                        validate,
-                        specify::valid_tool_draft,
-                    )
-                },
-            ))?;
             let builds = Arc::new(builds::open(
                 &data,
                 build_ports(data.clone(), specify.clone(), build_missions),
             )?);
-            if toolkits::codemode::port::roles_enabled() {
-                let weak = Arc::downgrade(&builds);
-                specify.install_unified(
-                    Arc::new(move |turn| {
-                        let weak = weak.clone();
-                        let host = unified_runtime.clone();
-                        let agents = unified_agents.clone();
-                        let rework = grant_map.clone();
-                        Box::pin(async move {
-                            leader_bindings::bind(
-                                host,
-                                weak.upgrade().ok_or("host_stopped")?,
-                                agents,
-                                turn,
-                                rework,
-                            )
-                            .await
-                        })
-                    }),
-                    builds::leader_graph::settle,
-                )?;
-                builds
-                    .graph_reservation
-                    .set(builds::leader_graph::reserve)
-                    .map_err(|_| "Graph reservation already installed")?;
-            }
+            let weak = Arc::downgrade(&builds);
+            specify.install_unified(
+                Arc::new(move |turn| {
+                    let weak = weak.clone();
+                    let host = unified_runtime.clone();
+                    let agents = unified_agents.clone();
+                    let rework = grant_map.clone();
+                    Box::pin(async move {
+                        leader_bindings::bind(
+                            host,
+                            weak.upgrade().ok_or("host_stopped")?,
+                            agents,
+                            turn,
+                            rework,
+                        )
+                        .await
+                    })
+                }),
+                builds::leader_graph::settle,
+            )?;
+            builds
+                .graph_reservation
+                .set(builds::leader_graph::reserve)
+                .map_err(|_| "Graph reservation already installed")?;
             entry
                 .set((Arc::downgrade(&builds), specify.downgrade()))
                 .map_err(|_| "Leader already installed")?;
-            let wake = builds.preparation_wake();
-            specify.install_adjustments(Arc::new(move |db, mission, turn| {
-                if let Some(access) = builds::recovery::Access::capture(db, mission, turn)? {
-                    return Ok(Some(toolkits::build_recovery_port(
-                        &adjustment_runtime,
-                        turn,
-                        access,
-                        wake.clone(),
-                    )));
-                }
-                let access = crate::work_slices::adjustment::capture(db, mission, turn)?;
-                Ok(access.map(|a| toolkits::adjustment_port(&adjustment_runtime, turn, a)))
-            }))?;
             ledger
                 .set(Arc::downgrade(&builds))
                 .map_err(|_| "Build ledger already set")?;
@@ -191,12 +157,11 @@ impl Services {
         .await
         .map_err(|_| "Delivery startup failed")??;
         let data = root.clone();
-        let run = plan.harness.run.clone();
         let recovery_runtime = runtime.clone();
         let recovery_root = root.clone();
         let repair = merge_repair(plan.clone(), runtime.clone());
         let slots = Arc::new(worker_execution::SlotController::default());
-        let backends = worker_production::backends(&runtime, slots.clone(), ws_hub);
+        let backends = worker_production::backends(&runtime, slots.clone());
         let worker_capabilities = worker_production::dispatch::router(
             runtime.clone(),
             backends
@@ -204,48 +169,55 @@ impl Services {
                 .map(|backend| backend.capability.clone())
                 .collect(),
         );
-        let leader_runtime = runtime.clone();
         let leader_root = root.clone();
-        let verify_runtime = runtime.clone();
         let repair_spec = specify.clone();
         let repair_missions = missions.clone();
-        // Retain the unscoped fallback. Never share a rework grant or session.
         let independent_review = runtime.run_port();
-        let slice_runtime = runtime.clone();
-        let snapshot_runtime = runtime.clone();
-        let snapshot: mission_verify::VerdictGrant = Arc::new(
-            move |attempt, selection, read: mission_verify::SnapshotRead, receipt| {
-                toolkits::verify_submission(&snapshot_runtime, attempt, selection, read, receipt)
-            },
-        );
         let integration_builds = builds.clone();
         let notice_specify = specify.clone();
         let notice_missions = missions.clone();
         let codemode_runtime = runtime.clone();
         let (workers, integration, verify, merge) = tokio::task::spawn_blocking(move || {
-            let (legacy, native) = worker_production::dispatch::ports(
-                runtime,
-                backends,
-                worker_production::native_registrations(),
-            )?;
-            let workers = worker_execution::open_with_slots(data.clone(), legacy, slots)?.with_native_gate(native);
+            let port = worker_production::dispatch::codemode_port(runtime, backends);
+            let workers = worker_execution::open_with_slots(data.clone(), port, slots)?;
             let integration = worker_integration::open(
                 data.clone(),
-                {
-                    let legacy=worker_integration::production(data.clone(), run.clone());
-                    Arc::new(move|notice,stop|{
-                        if !toolkits::codemode::port::roles_enabled() || crate::harnesses::roles::codemode_ready(&notice.selection.configuration.agent_id).is_err(){return legacy(notice,stop)}
-                        let specify=notice_specify.clone();let missions=notice_missions.clone();
-                        Box::pin(async move{
-                            let failure=|_|RunFailure{code:RunErrorCode::Unavailable,dispatch:DispatchState::NotDispatched};
-                            let m=missions.lookup(notice.build.mission_id.clone()).await.map_err(failure)?;
-                            let prompt=format!("Acknowledge this fixed integration event, not a new instruction: {}",serde_json::json!({"project_id":notice.project_id,"kind":notice.kind,"source_id":notice.source_id,"build":notice.build}));
-                            let t=specify.run_unified_leader_turn(m,"incident",notice.event_id,notice.selection,prompt,stop).await.map_err(failure)?;
-                            if t.status!=sakti_protocol::MissionTurnStatus::Completed{return Err(RunFailure{code:RunErrorCode::ProviderFailed,dispatch:DispatchState::Dispatched})}
-                            Ok(())
-                        })
+                Arc::new(move |notice, stop| {
+                    let specify = notice_specify.clone();
+                    let missions = notice_missions.clone();
+                    Box::pin(async move {
+                        let failure = |_| RunFailure {
+                            code: RunErrorCode::Unavailable,
+                            dispatch: DispatchState::NotDispatched,
+                        };
+                        let m = missions
+                            .lookup(notice.build.mission_id.clone())
+                            .await
+                            .map_err(failure)?;
+                        let prompt = format!(
+                            "Acknowledge this fixed integration event, not a new instruction: {}",
+                            serde_json::json!({"project_id":notice.project_id,"kind":notice.kind,"source_id":notice.source_id,"build":notice.build})
+                        );
+                        let t = specify
+                            .run_unified_leader_turn(
+                                m,
+                                "incident",
+                                notice.event_id,
+                                notice.selection,
+                                prompt,
+                                stop,
+                            )
+                            .await
+                            .map_err(failure)?;
+                        if t.status != sakti_protocol::MissionTurnStatus::Completed {
+                            return Err(RunFailure {
+                                code: RunErrorCode::ProviderFailed,
+                                dispatch: DispatchState::Dispatched,
+                            });
+                        }
+                        Ok(())
                     })
-                },
+                }),
             )?;
             let integration = integration.with_mission_lock(move |mission| {
                 integration_builds.merge_lock(mission)
@@ -256,21 +228,15 @@ impl Services {
                     data.clone(),
                     independent_review,
                     Some(Arc::new(move |request, validate| {
-                        if toolkits::codemode::port::roles_enabled() && crate::harnesses::roles::codemode_ready(&request.leader.configuration.agent_id).is_ok(){
-                            return leader_rework::bind(rework_map.clone(),repair_spec.clone(),repair_missions.clone(),request,validate);
-                        }
-                        toolkits::rework(
-                            &verify_runtime,
-                            &request.run_id,
-                            request.leader.clone(),
-                            request.input.clone(),
-                            request.findings.clone(),
-                            &request.accepted,
+                        leader_rework::bind(
+                            rework_map.clone(),
+                            repair_spec.clone(),
+                            repair_missions.clone(),
+                            request,
                             validate,
                         )
                     })),
                 )
-                .with_verdict_tools(snapshot)
                 .with_codemode(codemode_runtime),
             )?;
             let merge = mission_merge::open(data, repair)?;
@@ -290,8 +256,7 @@ impl Services {
         let followup = specify.clone();
         let worktrees = builds.clone();
         let (s1, s2, s3) = (stop.clone(), stop.clone(), stop.clone());
-        let slices =
-            work_slices::WorkSlices::new(&builds, plan.clone(), agents.clone(), slice_runtime);
+        let slices = work_slices::WorkSlices::new(&builds);
         let pump = slices.clone();
         let conversations = specify.clone();
         let leader_missions = missions.clone();
@@ -329,20 +294,15 @@ impl Services {
             after_audit(&builds, &stop, move |stop| async move {
                 worker_recovery::run_pending(
                     recovery_root,
-                    move |req, result| worker_recovery::tools(&recovery_runtime, req, result),
+                    move |req, mission, result| {
+                        worker_recovery::tools(&recovery_runtime, req, mission, result)
+                    },
                     stop,
                 )
                 .await
             }),
             after_audit(&builds, &stop, move |stop| async move {
-                toolkit_leader::run_pending(
-                    leader_root,
-                    leader_runtime,
-                    leader_missions,
-                    conversations,
-                    stop,
-                )
-                .await
+                toolkit_leader::run_pending(leader_root, leader_missions, conversations, stop).await
             }),
         ];
         let preparation = tokio::spawn(prepare_completed(root, plan, missions.clone(), stop));
@@ -436,7 +396,14 @@ fn merge_repair(plan: Plan, runtime: Harnesses) -> mission_merge::RepairPort {
                     instructions,
                     "Assess the recorded merge conflict.",
                     stop,
-                    |req, _| toolkits::submission(&runtime, req, submission),
+                    |req, _| {
+                        toolkits::codemode::assessment::bind(
+                            &runtime,
+                            req,
+                            request.input.build.mission_id.clone(),
+                            submission,
+                        )
+                    },
                 )
                 .await;
             outcome.map_err(|error| RunFailure {
@@ -541,7 +508,6 @@ fn ports(
     let defaults = agents.clone();
     let location = root.clone();
     let leader_agents = agents.clone();
-    let leader_plan = plan.clone();
     Ports {
         plan_snapshot: Arc::new(move || {
             let p = snapshot.clone();
@@ -570,17 +536,8 @@ fn ports(
         }),
         run_leader: Arc::new(move |mission, stop| {
             let a = leader_agents.clone();
-            let p = leader_plan.clone();
             let entry = entry.clone();
             Box::pin(async move {
-                if !toolkits::codemode::port::roles_enabled()
-                    || crate::harnesses::roles::codemode_ready(
-                        &mission.leader_selection.configuration.agent_id,
-                    )
-                    .is_err()
-                {
-                    return run_leader(p, a, mission, stop).await;
-                }
                 let (builds, specify) = entry.get().ok_or("host_stopped")?;
                 let builds = builds.upgrade().ok_or("host_stopped")?;
                 builds
@@ -683,76 +640,6 @@ async fn project_location(root: PathBuf, id: String) -> Result<PathBuf, String> 
     })
     .await
     .map_err(|_| "store_unavailable".to_owned())?
-}
-
-async fn run_leader(
-    plan: Plan,
-    agents: agents::Agents,
-    mission: Mission,
-    stop: watch::Receiver<bool>,
-) -> Result<LeaderAttempt, String> {
-    agents
-        .validate(mission.leader_selection.clone(), true)
-        .await?;
-    let skills = match crate::projects::workflow_skills::load(
-        &plan.harness.root,
-        mission
-            .projects
-            .iter()
-            .map(|p| p.project_id.clone())
-            .collect(),
-        crate::projects::workflow_skills::Role::Specify,
-    )
-    .await
-    {
-        Ok(skills) => skills,
-        Err(message) => {
-            return Ok(LeaderAttempt {
-                attempt_id: mission.leader_attempt.attempt_id,
-                status: LeaderAttemptStatus::Failed,
-                assistant_text: message,
-                error_code: Some(PlanTurnErrorCode::HarnessFailed),
-            });
-        }
-    };
-    let mut evidence = Vec::new();
-    for id in &mission.brief.exploration_ids {
-        let record = plan
-            .exploration(id.clone())
-            .await
-            .map_err(|_| "store_unavailable")?
-            .ok_or("exploration_unavailable")?;
-        evidence.push(record);
-    }
-    let prompt = format!(
-        "{}\n\nMission: {}\nEvidence: {}{skills}",
-        prompts::with_common(prompts::SPECIFY),
-        serde_json::to_string(&mission).map_err(|_| "harness_failed")?,
-        serde_json::to_string(&evidence).map_err(|_| "harness_failed")?
-    );
-    let (text, result) = plan
-        .harness
-        .isolated_turn(
-            mission.leader_selection.clone(),
-            RunPurpose::Specify,
-            mission.leader_attempt.attempt_id.clone(),
-            prompt,
-            prompts::SPECIFY_KICKOFF,
-            stop,
-        )
-        .await;
-    let error_code = result.err();
-    let status = match error_code {
-        None => LeaderAttemptStatus::Completed,
-        Some(PlanTurnErrorCode::HostInterrupted) => LeaderAttemptStatus::Interrupted,
-        _ => LeaderAttemptStatus::Failed,
-    };
-    Ok(LeaderAttempt {
-        attempt_id: mission.leader_attempt.attempt_id,
-        status,
-        assistant_text: text,
-        error_code,
-    })
 }
 
 async fn prepare_proposal(root: PathBuf, turn: PlanTurn) -> Result<Option<ProposalInput>, String> {

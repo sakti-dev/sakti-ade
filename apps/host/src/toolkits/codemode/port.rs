@@ -9,16 +9,20 @@ use super::{
     roles::CodemodeRole,
     supervisor::{
         DomainDispatcher, LocalIndex, RunContext, Supervisor, SupervisorEvents, WriteLeaseFuture,
+        ws_scope,
     },
 };
 use crate::db::activity::Scope;
-use sakti_protocol::AgentSelection;
+use sakti_protocol::{
+    AgentSelection, ApprovalStatus, CodemodeScriptSummary, CodemodeWsEvent, ConversationScope,
+    PendingApprovalCard, ToolActivity,
+};
 use sakti_runtime_contract::{
-    DispatchState, RunErrorCode, RunFailure, RunPort, RunPurpose, RunRequest,
+    DispatchState, RunErrorCode, RunEvent, RunFailure, RunPort, RunPurpose, RunRequest,
 };
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 pub(crate) use super::super::subagents::run_codemode_subagent;
 
@@ -50,6 +54,18 @@ impl CodemodePortConfig {
 
     pub(in super::super) fn matches(&self, op: &str, req: &RunRequest) -> bool {
         use CodemodeRole::*;
+        if self.policy.role == Assessment {
+            let subdir = match req.purpose {
+                RunPurpose::Proposal => "proposal-cwd",
+                RunPurpose::Specify => "leader-cwd",
+                _ => return false,
+            };
+            return matches!(self.scope, Scope::Specify)
+                && self.turn_id == op
+                && req.history.is_empty()
+                && req.cwd.parent() == Some(req.data_dir.join(subdir).as_path())
+                && super::super::super::roles::private_empty(&req.cwd).is_ok();
+        }
         let subdir = match self.scope {
             Scope::Plan => "plan-cwd".to_owned(),
             Scope::Specify => "specify-runtime".to_owned(),
@@ -124,13 +140,159 @@ pub(crate) fn render_turn_instructions(
     instructions
 }
 
+struct WsBridgeEvents {
+    host: Harnesses,
+    scope: ConversationScope,
+    id: String,
+    turn_id: String,
+    inner: Arc<dyn SupervisorEvents>,
+}
+
+impl SupervisorEvents for WsBridgeEvents {
+    fn on_approval_pending(&self, approval: PendingApprovalCard) {
+        self.inner.on_approval_pending(approval.clone());
+        self.host.ws_publish(
+            self.scope,
+            &self.id,
+            &self.turn_id,
+            CodemodeWsEvent::ApprovalPending { approval },
+        );
+    }
+
+    fn on_approval_resolved(&self, approval_id: &str, status: ApprovalStatus) {
+        self.inner.on_approval_resolved(approval_id, status);
+        self.host.ws_publish(
+            self.scope,
+            &self.id,
+            &self.turn_id,
+            CodemodeWsEvent::ApprovalResolved {
+                approval_id: approval_id.into(),
+                status,
+            },
+        );
+    }
+
+    fn on_script_updated(&self, script: CodemodeScriptSummary) {
+        self.inner.on_script_updated(script.clone());
+        self.host.ws_publish(
+            self.scope,
+            &self.id,
+            &self.turn_id,
+            CodemodeWsEvent::ScriptUpdated { script },
+        );
+    }
+
+    fn on_tool_started(&self, tool: ToolActivity) {
+        self.inner.on_tool_started(tool.clone());
+        self.host.ws_publish(
+            self.scope,
+            &self.id,
+            &self.turn_id,
+            CodemodeWsEvent::ToolStarted { tool },
+        );
+    }
+
+    fn on_tool_finished(&self, tool: ToolActivity) {
+        self.inner.on_tool_finished(tool.clone());
+        self.host.ws_publish(
+            self.scope,
+            &self.id,
+            &self.turn_id,
+            CodemodeWsEvent::ToolFinished { tool },
+        );
+    }
+}
+
 pub(crate) fn codemode_port(
     host: &Harnesses,
     operation: &str,
     selection: AgentSelection,
-    config: CodemodePortConfig,
+    mut config: CodemodePortConfig,
 ) -> RunPort {
-    super::super::codemode(host, operation, selection, config)
+    let scope = ws_scope(config.scope);
+    let conversation_id = config.conversation_id.clone();
+    let turn_id = config.turn_id.clone();
+    config.events = Arc::new(WsBridgeEvents {
+        host: host.clone(),
+        scope,
+        id: conversation_id.clone(),
+        turn_id: turn_id.clone(),
+        inner: config.events,
+    });
+    let inner = super::super::codemode(host, operation, selection, config);
+    let ws_host = host.clone();
+    Arc::new(move |request, events, stop| {
+        let inner = inner.clone();
+        let ws_host = ws_host.clone();
+        let conversation_id = conversation_id.clone();
+        let turn_id = turn_id.clone();
+        Box::pin(async move {
+            let (tx, mut rx) = mpsc::channel(32);
+            let relay_host = ws_host.clone();
+            let relay_id = conversation_id.clone();
+            let relay_turn = turn_id.clone();
+            let relay = async move {
+                while let Some(event) = rx.recv().await {
+                    match &event {
+                        RunEvent::TextDelta(delta) => relay_host.ws_publish(
+                            scope,
+                            &relay_id,
+                            &relay_turn,
+                            CodemodeWsEvent::TextDelta {
+                                delta: delta.clone(),
+                            },
+                        ),
+                    }
+                    if events.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let run = inner(request, tx, stop);
+            let (result, ()) = tokio::join!(run, relay);
+            match &result {
+                Ok(_) => ws_host.ws_publish(
+                    scope,
+                    &conversation_id,
+                    &turn_id,
+                    CodemodeWsEvent::TurnFinished {
+                        status: "completed".into(),
+                        error: None,
+                    },
+                ),
+                Err(failure) => ws_host.ws_publish(
+                    scope,
+                    &conversation_id,
+                    &turn_id,
+                    CodemodeWsEvent::TurnFinished {
+                        status: if matches!(failure.code, RunErrorCode::Cancelled) {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        }
+                        .into(),
+                        error: Some(
+                            match failure.code {
+                                RunErrorCode::Unavailable => "unavailable",
+                                RunErrorCode::AuthRequired => "auth_required",
+                                RunErrorCode::UnsupportedConfiguration => {
+                                    "unsupported_configuration"
+                                }
+                                RunErrorCode::PolicyUnsupported => "policy_unsupported",
+                                RunErrorCode::Protocol => "protocol",
+                                RunErrorCode::ProviderFailed => "provider_failed",
+                                RunErrorCode::Timeout => "timeout",
+                                RunErrorCode::ReplyTooLarge => "reply_too_large",
+                                RunErrorCode::Cancelled => "cancelled",
+                            }
+                            .into(),
+                        ),
+                    },
+                ),
+            }
+            result
+        })
+    })
 }
 
 pub(in super::super) fn descriptor() -> Value {
@@ -206,6 +368,12 @@ impl DomainDispatcher for Fenced {
         })
     }
 
+    fn committed_receipt(&self, name: &str, value: &Value) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|domain| domain.committed_receipt(name, value))
+    }
+
     fn dispatch<'a>(
         &'a self,
         role: CodemodeRole,
@@ -223,11 +391,6 @@ impl DomainDispatcher for Fenced {
     }
 }
 
-/// Host-selected migration lane. A failed strict launch never invokes the legacy lane.
-pub(crate) fn roles_enabled() -> bool {
-    std::env::var_os("SAKTI_HOST_CODEMODE_ROLES").as_deref() == Some(std::ffi::OsStr::new("1"))
-}
-
 #[cfg(test)]
 #[allow(
     unused_imports,
@@ -240,10 +403,17 @@ pub(crate) use super::super::subagents::{BindChild, run_child};
 pub(crate) async fn fixture_call(
     host: &Harnesses,
     request: &RunRequest,
-    config: CodemodePortConfig,
+    mut config: CodemodePortConfig,
     code: &str,
 ) -> Value {
     use super::super::{Role, Session, grant_for};
+    config.events = Arc::new(WsBridgeEvents {
+        host: host.clone(),
+        scope: ws_scope(config.scope),
+        id: config.conversation_id.clone(),
+        turn_id: config.turn_id.clone(),
+        inner: config.events,
+    });
     let g = grant_for(
         host,
         &request.attempt_id,

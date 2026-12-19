@@ -464,8 +464,7 @@ fn three_worker_wires_three_modes() {
         .env("CODEX_HOME", identity)
         .env("SAKTI_PI_BIN", bin.join("pi"))
         .env("SAKTI_VIBE_ACP_BIN", bin.join("vibe-acp"))
-        .env("SAKTI_WORKER_WIRE_FIXTURES", &bin)
-        .env("SAKTI_HOST_CODEMODE_ROLES", "1");
+        .env("SAKTI_WORKER_WIRE_FIXTURES", &bin);
     for key in [
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",

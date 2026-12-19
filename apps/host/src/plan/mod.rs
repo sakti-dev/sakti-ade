@@ -4,8 +4,6 @@ pub(crate) mod native;
 mod store;
 mod vibe;
 
-pub(crate) use explore::toolkit_explore;
-
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},

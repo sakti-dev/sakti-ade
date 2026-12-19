@@ -1,19 +1,14 @@
 //! The provider dispatch boundary is the committed "dispatching" transition.
 //! A successful handling receipt and consuming the diff outbox are inseparable.
 use super::{
-    Error, LeaderPort, Res, Service, Stop, stopping,
+    Error, Res, Service, Stop, stopping,
     store::{self, Build},
     valid,
 };
-use crate::{builds::directory::Dir, lifecycle_contract::BuildKey};
+use crate::lifecycle_contract::BuildKey;
 use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::AgentSelection;
-use sakti_runtime_contract::prompts;
-use sakti_runtime_contract::{
-    DispatchState, RunErrorCode, RunFailure, RunPort, RunPurpose, RunRequest,
-};
-use std::{path::PathBuf, sync::Arc};
-use tokio::sync::mpsc;
+use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -24,49 +19,6 @@ pub(crate) struct Notice {
     pub(crate) kind: String,
     pub(crate) source_id: String,
     pub(crate) selection: AgentSelection,
-}
-
-/// Supply plan.harness.run.clone(): the same managed no-tools policy and
-/// configuration as Specify, never the Worker executor or a mutable preference.
-pub(crate) fn production(root: PathBuf, run: RunPort) -> LeaderPort {
-    Arc::new(move |notice, stop| {
-        let data_dir = root.clone();
-        let run = run.clone();
-        Box::pin(async move {
-            let unavailable = |_| RunFailure {
-                code: RunErrorCode::Unavailable,
-                dispatch: DispatchState::NotDispatched,
-            };
-            let base = data_dir.join("leader-cwd");
-            let name = Uuid::new_v4().to_string();
-            let dir = Dir::walk(&base, true).map_err(unavailable)?;
-            let _owned = dir.reserve(&name).map_err(unavailable)?;
-            let cwd = base.join(name);
-            let prompt = format!(
-                "Acknowledge this confirmed Mission incident. It may already be resolved. \
-                 Do not execute, restart, or authorize work. Event facts: {}",
-                serde_json::json!({ "event_id": notice.event_id, "build": notice.build,
-                    "project_id": notice.project_id, "kind": notice.kind, "source_id": notice.source_id })
-            );
-            let request = RunRequest {
-                attempt_id: notice.event_id,
-                selection: notice.selection,
-                data_dir,
-                cwd: cwd.clone(),
-                purpose: RunPurpose::Specify,
-                instructions: prompts::with_common(prompts::INCIDENT),
-                history: Vec::new(),
-                prompt,
-            };
-            let (tx, mut rx) = mpsc::channel(16);
-            let (result, ()) = tokio::join!(run(request, tx, stop), async {
-                while rx.recv().await.is_some() {}
-            },);
-            // Never recursively clean a provider directory containing unknown data.
-            let _ = std::fs::remove_dir(cwd);
-            result.map(|_| ())
-        })
-    })
 }
 
 pub(super) fn enqueue(

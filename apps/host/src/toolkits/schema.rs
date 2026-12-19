@@ -1,4 +1,6 @@
-use super::{ADJUST, CREATE, READ_REVIEW, REFERENCES, REQUEST, RETRY_PREPARATION};
+use super::CREATE;
+#[cfg(test)]
+use super::READ_REVIEW;
 use serde_json::{Value, json};
 
 pub(super) fn create_mission() -> Value {
@@ -61,17 +63,6 @@ pub(super) fn create_mission() -> Value {
     })
 }
 
-pub(super) fn request_build_approval(revision: u32) -> Value {
-    json!({
-        "name":REQUEST,
-        "description":"Request review of this saved revision. Does not approve, start Build or submit a graph.",
-        "inputSchema":{
-            "type":"object","additionalProperties":false,"required":["revision"],
-            "properties":{"revision":{"type":"integer","const":revision}}
-        }
-    })
-}
-
 // Both discovery protocols and the proxy use this single, ordered allowlist.
 // Never construct a second catalog from the provider's advertised abilities.
 pub(super) fn object(properties: Value, required: &[&str]) -> Value {
@@ -99,6 +90,7 @@ pub(super) fn review_verdict() -> Value {
     )
 }
 
+#[cfg(test)]
 pub(super) fn slices() -> Value {
     let worker = object(
         json!({
@@ -118,69 +110,11 @@ pub(super) fn slices() -> Value {
     json!({"type":"array","minItems":1,"maxItems":64,"items":slice})
 }
 
-fn propose_specification() -> Value {
-    tool(
-        super::SPECIFICATION,
-        "Propose a complete specification draft. This does not request approval or start Build.",
-        object(
-            json!({"markdown":text(49152),
-                "projects":{"type":"array","maxItems":8,"items":object(
-                    json!({"project_id":text(36),"markdown":text(16384)}), &["project_id","markdown"])},
-                "verification_check":object(json!({"script":text(512)}), &["script"])}),
-            &["markdown", "projects"],
-        ),
-    )
-}
-
-fn propose_references() -> Value {
-    let project_id = json!({"type":"string","format":"uuid"});
-    let project = object(
-        json!({"kind":{"const":"project"},"project_id":project_id,"path":text(512)}),
-        &["kind", "project_id", "path"],
-    );
-    let mission = object(
-        json!({"kind":{"const":"mission"},"name":text(128)}),
-        &["kind", "name"],
-    );
-    let git = object(
-        json!({"kind":{"const":"git"},
-            "commit":{"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"}}),
-        &["kind", "commit"],
-    );
-    let worktree = object(json!({"kind":{"const":"worktree"}}), &["kind"]);
-    let inline = object(
-        json!({"kind":{"const":"text"},"text":{"type":"string","maxLength":16384}}),
-        &["kind", "text"],
-    );
-    let selection = |source: Value, input: Value| {
-        object(
-            json!({
-                "id":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
-                "source":source,
-                "purpose":{"enum":["acceptance_criteria","implementation_plan","context"]},
-                "audience_project_ids":{"type":"array","maxItems":8,"uniqueItems":true,
-                    "items":project_id},
-                "input":input
-            }),
-            &["id", "source", "purpose", "audience_project_ids", "input"],
-        )
-    };
-    let from_project = selection(project, json!({"oneOf":[git,worktree]}));
-    let from_mission = selection(mission, inline);
-    tool(
-        REFERENCES,
-        "Stage one complete replacement list for a new human-reviewed draft, never approval. Use only Mission Projects. Acceptance criteria require an empty audience. Limit: 16 KiB/file, 32 KiB resolved JSON total. [] proposes clearing the list.",
-        object(
-            json!({"references":{"type":"array","maxItems":8,
-                "items":{"oneOf":[from_project,from_mission]}}}),
-            &["references"],
-        ),
-    )
-}
-
 pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
     use super::Role::*;
+    #[cfg(test)]
     let empty = || object(json!({}), &[]);
+    #[cfg(test)]
     let explore = || {
         tool(
             "explore",
@@ -210,6 +144,7 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
             }
             return tools;
         }
+        #[cfg(test)]
         Plan { .. } => vec![
             create_mission(),
             tool(
@@ -224,38 +159,7 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
             ),
             explore(),
         ],
-        Leader { revision: 0, .. } => vec![propose_references(), propose_specification()],
-        Leader { revision, .. } => vec![
-            request_build_approval(*revision),
-            explore(),
-            propose_references(),
-            propose_specification(),
-        ],
-        // Return before adding tool_search and tool_call. Discovery and
-        // execution both expose this exact one-operation capability.
-        Adjustment(_) => {
-            return vec![tool(
-                ADJUST,
-                "Record one adjustment for this exact human turn. Use approval_required for changes to pinned inputs. A holding receipt is not a publication.",
-                object(
-                    json!({"affected_slice_ids":{"type":"array","uniqueItems":true,"maxItems":64,"items":text(64)},
-                    "explanation":text(2048),
-                    "outcome":{"oneOf":[
-                        object(json!({"kind":{"const":"approval_required"}}), &["kind"]),
-                        object(json!({"kind":{"const":"supplemental"},"slices":slices()}),
-                            &["kind","slices"])
-                    ]}}),
-                    &["affected_slice_ids", "explanation", "outcome"],
-                ),
-            )];
-        }
-        BuildRecovery { .. } => {
-            return vec![tool(
-                RETRY_PREPARATION,
-                "Queue a single retry of remaining worktrees using this Build's existing approvals and pins.",
-                object(json!({}), &[]),
-            )];
-        }
+        #[cfg(test)]
         Verify(access) => {
             let mut tools = vec![tool(
                 READ_REVIEW,
@@ -268,6 +172,7 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
             tools.extend(access.verdict.iter().map(super::Submission::descriptor));
             return tools;
         }
+        #[cfg(test)]
         Subagent(_) => {
             return vec![
                 tool(
@@ -288,6 +193,7 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
                 ),
             ];
         }
+        #[cfg(test)]
         Rework { .. } => vec![
             tool(
                 "report_scope_hold",
@@ -304,31 +210,6 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
                 "Stage supplemental work within the approved specification. Only Host Verify can accept it.",
                 object(json!({"slices":slices()}), &["slices"]),
             ),
-        ],
-        Build { .. } => vec![
-            tool(
-                "orchestration_status",
-                "Read the current Build and observe exact attempts before targeting them.",
-                empty(),
-            ),
-            tool(
-                "message_worker",
-                "Queue a reply for an observed current attempt. Not a live steer.",
-                object(
-                    json!({"slice_id":text(64),"text":text(4096)}),
-                    &["slice_id", "text"],
-                ),
-            ),
-            tool(
-                "manage_work_slice",
-                "Retry, cancel downstream work, or replace one slice. Only split takes and requires subtasks.",
-                object(
-                    json!({"slice_id":text(64),"action":{"enum":["retry","cancel","split"]},
-                    "reason":text(1024),"subtasks":slices()}),
-                    &["slice_id", "action"],
-                ),
-            ),
-            explore(),
         ],
         Worker { .. } => vec![
             tool(
@@ -359,10 +240,8 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
             ),
         ],
     };
-    if matches!(
-        role,
-        Plan { .. } | Leader { revision: 1.., .. } | Build { .. }
-    ) {
+    #[cfg(test)]
+    if matches!(role, Plan { .. }) {
         tools.push(tool(
             "delegate_subagent",
             "Delegate a self-contained task to a fresh read-only subagent. Use general for analysis based on the handoff, or explore to investigate at least one assigned Project. The parent receives the result and owns decisions.",
@@ -374,7 +253,7 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
             ),
         ));
     }
-    if matches!(role, Build { .. } | Worker { .. }) {
+    if matches!(role, Worker { .. }) {
         tools.push(tool(
             "manage_script",
             "List Mission scripts and run states, or run, restart, or stop one script in its Project's Mission worktree. Status accepts an optional script_id. Other actions require an ID returned by status.",

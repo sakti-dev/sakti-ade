@@ -129,20 +129,13 @@ fn verdict_footer(selection: &AgentSelection) -> Option<&'static str> {
 
 impl Ports {
     pub(crate) fn with_codemode(mut self, host: crate::harnesses::Harnesses) -> Self {
-        if crate::harnesses::toolkits::codemode::port::roles_enabled() {
-            self.codemode = Some(host);
-        }
+        self.codemode = Some(host);
         self
     }
 
     #[cfg(test)]
     pub(crate) fn with_snapshot_read(mut self, grant: SnapshotGrant) -> Self {
         self.snapshot = Some(grant);
-        self
-    }
-
-    pub(crate) fn with_verdict_tools(mut self, grant: VerdictGrant) -> Self {
-        self.verdict = Some(grant);
         self
     }
 

@@ -399,7 +399,6 @@ async fn project_action(
 pub(super) async fn invoke(grant: Arc<Grant>, args: &Value) -> Option<Value> {
     let request = serde_json::from_value(args.clone()).ok()?;
     let (mission, worker) = match &grant.role {
-        Role::Build { mission, .. } => (mission.clone(), None),
         Role::Worker {
             mission, attempt, ..
         } => (mission.clone(), Some(attempt.clone())),

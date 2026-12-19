@@ -235,9 +235,7 @@ impl Specify {
             // Revision zero has no delivery gate yet. It can propose files,
             // but never request Build approval.
             let selections = PendingReferences::default();
-            let (run, pending, specification) = if let Some(unified) = self.0.unified.get()
-                && req.selection.configuration.agent_id == "pi"
-            {
+            let (run, pending, specification) = if let Some(unified) = self.0.unified.get() {
                 let review = PendingReview::default();
                 let draft = super::PendingDraft::default();
                 let bound = unified(super::UnifiedTurn {
@@ -252,7 +250,8 @@ impl Specify {
                     review: review.clone(),
                 })
                 .await;
-                let run = bound.unwrap_or_else(|_| {
+                let run = bound.unwrap_or_else(|reason| {
+                    tracing::warn!(event = "leader_codemode_bind_failed", turn_id = %job.id, %reason);
                     std::sync::Arc::new(|_, _, _| {
                         Box::pin(async {
                             Err(sakti_runtime_contract::RunFailure {

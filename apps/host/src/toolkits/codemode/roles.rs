@@ -7,6 +7,7 @@ pub(crate) enum CodemodeRole {
     LeaderDone,
     BuildWorker,
     Verify,
+    Assessment,
     SubagentExplore,
     SubagentGeneral,
 }
@@ -36,26 +37,29 @@ pub(crate) fn capabilities(role: CodemodeRole) -> RoleCapabilities {
     RoleCapabilities {
         single_project: matches!(role, ProjectOnboarding | BuildWorker),
         commit_pinned_only: role == Verify,
-        allow_external_read_paths: !matches!(role, Verify | SubagentGeneral),
-        allow_read_tools: role != SubagentGeneral,
+        allow_external_read_paths: !matches!(role, Verify | SubagentGeneral | Assessment),
+        allow_read_tools: !matches!(role, SubagentGeneral | Assessment),
         allow_write_tools: write,
         allow_bash: bash,
         allow_subagents: matches!(
             role,
             Captain | ProjectOnboarding | LeaderSpecify | LeaderBuild
         ),
-        allow_additive_native_tools: !matches!(role, Verify | SubagentExplore | SubagentGeneral),
+        allow_additive_native_tools: !matches!(
+            role,
+            Verify | SubagentExplore | SubagentGeneral | Assessment
+        ),
         default_timeout_ms: if bash { 120_000 } else { 60_000 },
         max_timeout_ms: if bash { 600_000 } else { 300_000 },
         hot_inline_tools: if write {
             &["read", "ls", "find", "grep", "edit", "write", "move", "rm"]
-        } else if role == SubagentGeneral {
+        } else if matches!(role, SubagentGeneral | Assessment) {
             &[]
         } else {
             &["read", "ls", "find", "grep"]
         },
         deferred_namespaces: match role {
-            SubagentGeneral => &[],
+            SubagentGeneral | Assessment => &[],
             Verify => &["git"],
             BuildWorker | SubagentExplore => &["codedb", "git"],
             Captain | ProjectOnboarding => &["codedb", "git", "project", "orchestration"],

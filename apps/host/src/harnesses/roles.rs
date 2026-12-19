@@ -154,6 +154,14 @@ pub(super) fn candidates(
         128 * 1024,
     ) {
         Ok(probe) => {
+            if matches!(role, Some(Route::Worker))
+                && record.key() == "mistral-vibe"
+                && !paths.contains(&probe.executable)
+            {
+                // Captain can probe the user's installed CLI. The Worker uses
+                // its independently verified managed executable and ACP handshake.
+                return Ok(paths);
+            }
             if record.key() == "pi" && !paths.contains(&probe.executable) {
                 // Replacing a configured Pi path invalidates the old observation.
                 return Ok(paths);

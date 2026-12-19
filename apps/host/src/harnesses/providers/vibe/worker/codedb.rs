@@ -1,6 +1,5 @@
-//! Full Access Vibe Worker profile. Mounted beside worker_rpc::acp, so the
-//! production and candidate exchanges use exactly one descriptor projection.
-use super::super::codedb::{SERVER_NAME, WorkerServer, worker_server};
+//! Shared CodeDB registration and filtering for the Vibe ACP connection.
+use super::codedb::{SERVER_NAME, WorkerServer, worker_server};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tokio::process::Command;

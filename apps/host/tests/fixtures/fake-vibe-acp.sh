@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import signal
+import socket
 import sys
 import time
 import tomllib
@@ -69,41 +70,16 @@ def project_turn():
         assert history == legacy and inventory is None and evidence is None
         chunk("Plain answer.")
         return
-    if inventory is not None:
-        assert evidence is None
-        assert len(inventory) == len(expected) and {p["name"] for p in inventory} == expected
-        candidates = []
-        for project in inventory:
-            name, paths = project["name"], project["paths"]
-            assert chosen_paths[name] in paths
-            assert len(paths) == len(set(paths)) <= 256
-            assert len(json.dumps(paths, ensure_ascii=False, separators=(",", ":")).encode()) <= 12 * 1024
-            assert not set(paths) & {"untracked.txt", "outside-link.txt", "binary.txt",
-                                     "large.txt", "vendor/module", "only-third.txt"}
-            assert "root_path" not in project
-            candidates.append({"project_id": project["project_id"], "path": chosen_paths[name]})
-        invalid = [{"project_id": inventory[0]["project_id"], "path": bad}
-                   for bad in ("../outside.txt", "outside-link.txt", "untracked.txt",
-                               "large.txt", "binary.txt", "invented.txt")]
-        invalid.append({"project_id": "00000000-0000-4000-8000-000000000001", "path": chosen_paths["api"]})
-        files = invalid if text == no_evidence else candidates + invalid
-        # Include an otherwise plausible duplicated selection; never emit a
-        # duplicate excerpt or open an arbitrary filesystem path.
-        if text != no_evidence:
-            files.append(candidates[0])
-        selection = json.dumps({"files": files})
-        if text == compare:
-            chunk(selection[:10])
-            # A response proves the preceding intermediate chunk was consumed.
-            emit(id="sync", method="session/request_permission", params={"sessionId": "fixture-session"})
-            assert receive()["result"]["outcome"]["outcome"] == "cancelled"
-            (signals / "selection-ready").touch()
-            await_marker("continue-selection")
-            selection = selection[10:]
-        chunk(selection)
+    assert inventory is None, "Captain sends pinned evidence in one streaming turn"
+    assert evidence is not None
+    if text == no_evidence:
+        assert not any(row["path"] == "missing.txt" for row in evidence)
+        chunk("The requested path is absent from the pinned evidence.")
         return
+    if text == compare:
+        (signals / "selection-ready").touch()
+        await_marker("continue-selection")
 
-    assert text != no_evidence, "invented paths must not result in an answer pass"
     assert history == legacy and evidence is not None
     assert len(evidence) == len(expected) and {r["name"] for r in evidence} == expected
     cites = []
@@ -139,6 +115,17 @@ i, _ = request("_auth/status")
 emit(id=i, result={"authenticated": True, "configError": None})
 i, new = request("session/new")
 assert new == {"cwd": str(cwd), "mcpServers": []}
+if os.environ.get("SAKTI_VIBE_CODEMODE_ONLY") == "1":
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.connect(str(pathlib.Path(os.environ["PYTHONPATH"]) / "mcp"))
+        with peer.makefile("rwb", buffering=0) as stream:
+            def frame(**fields):
+                stream.write((json.dumps(dict(jsonrpc="2.0", **fields)) + "\n").encode())
+            frame(id=1, method="initialize", params={"protocolVersion": "2025-06-18"})
+            assert "result" in json.loads(stream.readline())
+            frame(method="notifications/initialized")
+            frame(id=2, method="_sakti/ready", params={"names": ["sakti_codemode"]})
+            assert "result" in json.loads(stream.readline())
 emit(id=i, result={"sessionId": "fixture-session"})
 
 if cwd.name == "probe-cwd":

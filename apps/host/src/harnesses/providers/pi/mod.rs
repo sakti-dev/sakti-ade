@@ -140,32 +140,6 @@ pub(in super::super) fn rpc_program() -> Result<PathBuf, E> {
         .ok_or(E::Unavailable)
 }
 
-pub(crate) struct WorkerRuntime {
-    pub root: PathBuf,
-    pub executable: PathBuf,
-    pub node: Option<PathBuf>,
-    pub legacy_entry: Option<PathBuf>,
-}
-
-pub(crate) fn worker_pi_runtime(h: &super::super::Harnesses) -> Option<WorkerRuntime> {
-    if *h.0.stop.borrow() {
-        return None;
-    }
-    let executable = rpc_program().ok()?.canonicalize().ok()?;
-    let legacy_entry = legacy_entry(&executable);
-    let node = launch::trusted("node")
-        .first()
-        .and_then(|path| path.canonicalize().ok());
-    if legacy_entry.is_some() && node.is_none() {
-        return None;
-    }
-    Some(WorkerRuntime {
-        root: h.0.root.clone(),
-        executable,
-        node,
-        legacy_entry,
-    })
-}
 pub(in super::super) fn guard(
     cmd: &mut Command,
     root: &Path,

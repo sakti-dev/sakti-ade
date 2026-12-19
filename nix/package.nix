@@ -12,10 +12,10 @@ let
       fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../apps/host ../contracts ../crates ];
     };
     cargoLock.lockFile = ../Cargo.lock;
-    cargoBuildFlags = [ "-p" "sakti-host" ];
+    cargoBuildFlags = [ "-p" "sakti-host" "-p" "sakti-codemode-helper" ];
     # Host CI covers the subprocess integration tests.
     doCheck = false;
-    nativeBuildInputs = [ pkgs.makeWrapper pkgs.pkg-config ];
+    nativeBuildInputs = [ pkgs.makeWrapper pkgs.pkg-config pkgs.clang ];
     buildInputs = [ pkgs.sqlite ];
     postFixup = ''
       wrapProgram "$out/bin/sakti-host" --suffix PATH : ${lib.makeBinPath runtimeTools}

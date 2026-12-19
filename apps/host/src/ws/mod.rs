@@ -129,10 +129,6 @@ impl WsHub {
         Self(Arc::new(Mutex::new(Registry::default())))
     }
 
-    #[allow(
-        dead_code,
-        reason = "Wave 2 WebSocket hub; wired into role turn producers in Waves 3-4"
-    )]
     pub(crate) fn publish(
         &self,
         scope: ConversationScope,

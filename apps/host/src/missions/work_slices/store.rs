@@ -1,6 +1,8 @@
 use super::graph::{Declaration, Graph};
 use crate::{builds::git, db};
-use rusqlite::{Connection, Error, OptionalExtension, Result, TransactionBehavior, params};
+#[cfg(test)]
+use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, Error, OptionalExtension, Result, params};
 use sakti_protocol::AgentSelection;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -111,11 +113,13 @@ pub(crate) fn ledger(c: &Connection, build: &str) -> Result<Option<Ledger>> {
     }))
 }
 
+#[cfg(test)]
 pub(crate) struct Intent {
     pub ledger: Ledger,
     pub operation: String,
 }
 
+#[cfg(test)]
 pub(crate) fn begin(db: &mut Connection) -> Result<Option<Intent>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let candidates = tx.prepare(
@@ -141,8 +145,10 @@ pub(crate) fn begin(db: &mut Connection) -> Result<Option<Intent>> {
     Ok(Some(Intent { ledger, operation }))
 }
 
+#[cfg(test)]
 pub(crate) type Submission = std::result::Result<String, &'static str>;
 
+#[cfg(test)]
 pub(crate) fn finish(db: &mut Connection, intent: &Intent, result: &Submission) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (state, error, graph) = match result {

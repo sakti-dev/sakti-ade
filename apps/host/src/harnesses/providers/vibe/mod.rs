@@ -323,49 +323,6 @@ fn seed_model_catalog(source: &Path, home: &Path) {
     }
 }
 
-pub(crate) fn keyring_profile(home: &Path) -> Result<toml_edit::DocumentMut, Code> {
-    let config = keyring_config()?;
-    if let Some(source) = profile_source() {
-        seed_model_catalog(&source, home);
-    }
-    Ok(config)
-}
-
-pub(crate) fn keyring_config() -> Result<toml_edit::DocumentMut, Code> {
-    let source = profile_source().ok_or(Code::AuthRequired)?;
-    if env::var_os("MISTRAL_API_KEY").is_some()
-        || [".env", "oidc_tokens.json"]
-            .iter()
-            .any(|name| present(&source.join(name)))
-    {
-        return Err(Code::AuthRequired);
-    }
-    if let Some(mechanism) = read_profile(&source.join("auth_mechanism.json"), 4096)? {
-        let value: serde_json::Value =
-            serde_json::from_str(&mechanism).map_err(|_| Code::UnsupportedConfiguration)?;
-        if value["mechanism"] != "oidc" {
-            return Err(Code::AuthRequired);
-        }
-    }
-    let config = read_profile(&source.join("config.toml"), 1024 * 1024)?
-        .unwrap_or_default()
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| Code::UnsupportedConfiguration)?;
-    if config
-        .get("providers")
-        .is_some_and(|providers| !providers.as_array().is_some_and(toml_edit::Array::is_empty))
-    {
-        return Err(Code::UnsupportedConfiguration);
-    }
-    let mut imported = toml_edit::DocumentMut::new();
-    for key in ["active_model", "models"] {
-        if let Some(value) = config.get(key) {
-            imported[key] = value.clone();
-        }
-    }
-    Ok(imported)
-}
-
 pub(in super::super) fn codedb_launcher(command: &mut Command, home: &Path) -> Result<(), Code> {
     let module = home.join("sakti-vibe-python");
     disk::write(

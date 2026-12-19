@@ -58,8 +58,26 @@ pub(crate) trait SupervisorEvents: Send + Sync {
 pub(crate) struct NoopEvents;
 impl SupervisorEvents for NoopEvents {}
 
+pub(crate) type WsPublish = Arc<
+    dyn Fn(sakti_protocol::ConversationScope, &str, &str, sakti_protocol::CodemodeWsEvent)
+        + Send
+        + Sync,
+>;
+
+pub(crate) fn ws_scope(scope: Scope) -> sakti_protocol::ConversationScope {
+    match scope {
+        Scope::Plan => sakti_protocol::ConversationScope::Plan,
+        Scope::Onboarding => sakti_protocol::ConversationScope::Onboarding,
+        Scope::Specify => sakti_protocol::ConversationScope::Specify,
+        Scope::Worker => sakti_protocol::ConversationScope::Worker,
+        Scope::Verify => sakti_protocol::ConversationScope::Verify,
+        Scope::Subagent => sakti_protocol::ConversationScope::Subagent,
+    }
+}
+
 tokio::task_local! { pub(crate) static CALL_ORDINAL: u32; }
 tokio::task_local! { pub(crate) static PARENT_DOMAIN: Arc<dyn DomainDispatcher>; }
+tokio::task_local! { pub(crate) static PARENT_CONVERSATION: String; }
 /// Implementations receive only named grants; irreversible effects need an admission fence.
 pub(crate) trait DomainDispatcher: Send + Sync {
     fn approval_context(&self) -> Option<Arc<approvals::ApprovalContext>> {
@@ -79,6 +97,12 @@ pub(crate) trait DomainDispatcher: Send + Sync {
     }
     fn current(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async { true })
+    }
+
+    /// A committed transition can invalidate the grant that authorized it.
+    /// A receipt acknowledges that transaction without admitting another call.
+    fn committed_receipt(&self, _name: &str, _value: &Value) -> bool {
+        false
     }
 
     fn names(&self, role: CodemodeRole) -> Vec<String>;
@@ -167,10 +191,11 @@ fn validated(root: &Path, p: &Path) -> Result<PathBuf> {
 pub(crate) fn resolve_helper_bin(data_root: &Path) -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(err)?;
     let bin = validated(data_root, &exe.with_file_name("sakti-codemode-helper"))?;
+    let root = data_root.canonicalize().map_err(err)?;
+    if bin.starts_with(&root) {
+        return Err("Refusing to run a Code Mode helper from Host data root".into());
+    }
     for parent in bin.parent().into_iter().flat_map(Path::ancestors) {
-        if parent.join(".git").try_exists().map_err(err)? {
-            return Err("Refusing to run a production helper from a checkout".into());
-        }
         let m = std::fs::metadata(parent).map_err(err)?;
         if m.uid() != 0 && m.uid() != unsafe { libc::geteuid() }
             || m.mode() & 0o022 != 0 && !(m.uid() == 0 && m.mode() & 0o1000 != 0)
@@ -309,6 +334,7 @@ impl Supervisor {
                     CodemodeRole::LeaderSpecify
                         | CodemodeRole::LeaderBuild
                         | CodemodeRole::LeaderDone
+                        | CodemodeRole::Assessment
                 )
                 | (Scope::Worker, CodemodeRole::BuildWorker)
                 | (Scope::Verify, CodemodeRole::Verify)
@@ -1064,8 +1090,11 @@ async fn dispatch(
             let v = COMMAND_SCOPE
                 .scope(
                     command_scope,
-                    PARENT_DOMAIN
-                        .scope(d.clone(), d.dispatch(r.ctx.policy.role, name, args, cancel)),
+                    PARENT_CONVERSATION.scope(
+                        r.ctx.conversation_id.clone(),
+                        PARENT_DOMAIN
+                            .scope(d.clone(), d.dispatch(r.ctx.policy.role, name, args, cancel)),
+                    ),
                 )
                 .await;
             return match v {
@@ -1076,8 +1105,8 @@ async fn dispatch(
         }
         return tokio::select! {biased;
             _ = stopping(&mut stop) => denied("Script stopped"),
-            v = PARENT_DOMAIN.scope(d.clone(),d.dispatch(r.ctx.policy.role,name,args,cancel)) => match v {
-                Ok(value) if d.current().await && !*stop.borrow()=>ToolOutcome::Ok{value},
+            v = PARENT_CONVERSATION.scope(r.ctx.conversation_id.clone(), PARENT_DOMAIN.scope(d.clone(),d.dispatch(r.ctx.policy.role,name,args,cancel))) => match v {
+                Ok(value) if (d.committed_receipt(name, &value) || d.current().await) && !*stop.borrow()=>ToolOutcome::Ok{value},
                 Ok(_)=>denied("Grant revoked"),Err(e)=>denied(&e)
             }
         };

@@ -3,9 +3,21 @@ set -eu
 
 CDPATH='' cd "$(dirname "$0")/.."
 repo=$(pwd -P)
-cargo build --locked -p sakti-host
-target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.target_directory')
-host="$target/debug/sakti-host"
+if [ "${SAKTI_SMOKE_HOST_BIN+x}" = x ]; then
+    host=$SAKTI_SMOKE_HOST_BIN
+else
+    cargo build --locked -p sakti-host -p sakti-codemode-helper
+    target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.target_directory')
+    host="$target/debug/sakti-host"
+fi
+case "$host" in
+    /*) ;;
+    *) printf '%s\n' "SAKTI_SMOKE_HOST_BIN must be an absolute path" >&2; exit 1 ;;
+esac
+[ -x "$host" ] && [ -x "${host%/*}/sakti-codemode-helper" ] || {
+    printf '%s\n' "Expected executable Host and sibling Code Mode helper" >&2
+    exit 1
+}
 scratch=$(mktemp -d)
 data="$scratch/data"
 log="$scratch/host.ndjson"
@@ -352,7 +364,7 @@ assert_json '. == {"code":"request_id_conflict"}'
 
 tries=200
 while [ ! -f "$data/selection-ready" ]; do
-    [ "$tries" -gt 0 ] || fail 'Scoped path-selection pass did not reach rendezvous'
+    [ "$tries" -gt 0 ] || fail 'Scoped answer did not reach rendezvous'
     tries=$((tries - 1))
     sleep .1
 done
@@ -369,7 +381,7 @@ expect_body --arg link "$wide_link" --argjson scope "$scope_v1" '
 request 200 "/v1/explorations/$(printf %s "$wide_link" | tr 'a-f' 'A-F')"
 expect_body --arg link "$wide_link" '.exploration_id == $link'
 
-# Deliberately move HEAD while selection is paused. The answer must still use
+# Deliberately move HEAD while the answer is paused. The answer must still use
 # the originally recorded OIDs; the next, narrower turn must see the new commit.
 printf '%s\n' 'API-COMMITTED-v2: route still returns status.' >"$api/src/route impl.rs"
 fixture_git -C "$api" add -- 'src/route impl.rs'
@@ -437,7 +449,7 @@ expect_body --arg answer "NARROW-ANSWER api:src/route impl.rs@$api_v2" --arg id 
 
 scoped 202 "$empty_evidence" 'Try a missing evidence path.' "$api_scope"
 poll_turn '.turns[-1].status == "completed"'
-assert_json '.turns[-1].assistant_text == "No usable repository evidence was selected for this turn."'
+assert_json '.turns[-1].assistant_text == "The requested path is absent from the pinned evidence."'
 post 202 "$plain" 'Continue without Projects.'
 poll_turn '.turns[-1].status == "completed"'
 assert_json '.turns[-1] | .assistant_text == "Plain answer." and .project_scope == []'

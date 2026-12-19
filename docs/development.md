@@ -129,18 +129,12 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
 
 Run `scripts/smoke-plan.sh` for the credential-free test (requires Python 3.11+ for the fake fixture). For the real acceptance sequence, start `cargo run --locked -p sakti-host` and `nsh run apps/client --target linux` in separate terminals. Send a prompt with a distinctive label with zero Projects, close and reopen the Client mid-turn, and look for one completed exchange. Restart Host with the same data directory, ask for the label without repeating it, and check both exchanges in order. In both themes verify the composer, focus, Enter-to-send, long text, failure/reconnect feedback and the motion inventory.
 
-Managed Vibe Plan sessions with an OS-keyring login can resume after a Host
-restart. The Host saves the model and a fingerprint of the account, organization,
-and workspace with each completed unscoped turn. Before loading a session, the
-Host verifies that login again. A missing or different login produces
-`harness_auth_required` before dispatch.
-
-The opt-in test uses a disposable Host and sends two model prompts through the
-active Vibe keyring login.
+Captain reconstructs context from completed, eligible exchanges saved by the Host. The live restart test uses the active Vibe login on a disposable Host and sends two model prompts.
 
 ```sh
-nix develop -c env -u CARGO cargo test --locked -p sakti-host --test agent_toolkits \
-  stock_vibe_resumes_plan_with_keyring_after_host_restart -- --ignored --exact
+export SAKTI_LIVE_VIBE_ACP="/absolute/path/to/vibe-acp"
+nix develop -c forge test --locked -p sakti-host --test agent_toolkits -- \
+  stock_vibe_resumes_plan_with_keyring_after_host_restart --ignored --exact
 ```
 
 ## Read Host logs
@@ -163,9 +157,11 @@ tail -F "${XDG_STATE_HOME:-$HOME/.local/state}/sakti-code/dev/host.ndjson" |
 To choose your own output file, build and run the Host directly.
 
 ```sh
-forge build --locked -p sakti-host
+forge build --locked -p sakti-host -p sakti-codemode-helper
 RUST_LOG=info ./target/debug/sakti-host 2>host.ndjson
 ```
+
+The Host resolves `sakti-codemode-helper` beside its own executable. Keep both binaries together when moving a build.
 
 While Host runs, use another terminal to inspect the startup event or just the bound address.
 
@@ -265,12 +261,7 @@ existing settings screen. On a supported Linux x86_64/aarch64 Host:
    }
    ```
 
-3. `POST /v1/plan/turns` snapshots the answer selection transactionally,
-   including for zero Projects. The inventory pass is still separate Vibe
-   without a grant. A changed selection starts a new conversation with bounded
-   eligible exchanges only. Clean unscoped checkpoints keep their model,
-   identity and runtime binding; mismatches stop dispatch. A missing override
-   retains legacy Vibe/Pi behavior, not a previously cleared explicit choice.
+3. `POST /v1/plan/turns` freezes the selected runtime, model and options for that request, including when no Projects are selected. Each provider invocation gets the eligible completed exchanges from the Host. Failed and interrupted turns remain visible in history and stay out of the next prompt.
 4. New independent review runs freeze the effective choice at queue time.
    The fallback is a fresh reviewer with the Mission's frozen Leader selection.
    Retries use their own queued binding. Rework stays with the original Leader;
@@ -278,60 +269,18 @@ existing settings screen. On a supported Linux x86_64/aarch64 Host:
    remains the Work Slice declaration or inherited Mission snapshot; neither
    role preference changes its permission mode.
 
-**Production routing.** P = Plan final answer via `plan::vibe::execute` →
-`toolkits::plan` → scoped RunPort. V = independent `missions::verify` scheduler →
-fresh `RunPurpose::Verify` RunPort with pinned evidence and no grant.
-Both pass `harnesses::roles::Route::admit` before launch and require an empty
-private cwd at dispatch. W = Work Slice pump → WorkerRun → registered native
-gate or the existing WorkerPort. Worker assertions require exact Git and process
-scope, durable dispatch and reaping. **Live** below means the operator's supplied
-baseline, not a new run. Test names are offline filters or test targets; the
-paired live commands are [in the acceptance guide](../apps/host/tests/native_resume_conformance_fixtures/README.md#production-agent-role-checks).
+### Production tool transport
 
-| Provider and pins | Plan | Work Slice Worker | Independent Verify |
-|---|---|---|---|
-| Codex: ACP 2.14.0; installed CLI 0.174.0 tested, managed 0.176.0 | P: direct stock `codex app-server` runner with stripped bundled `model_catalog_json`, disabled tool/feature flags, `sandbox: "read-only"`, `approvalPolicy: "never"`, `ephemeral: true`, private empty cwd, and Host RPC tool-frame rejection. History persists via Host SQLite. `codex_role_runner_`, `available_probe_cannot_grant_`. | W: Full Access app-server, trusted installed first; managed fallback only at resolution. File-backed ChatGPT identity, process binding and explicit reasoning effort for native continuation. `codex_worker_adapter`, `managed_candidates_do_not_enroll_or_replay`. Live: both fresh turns passed on rerun; first managed `protocol_error` unexplained. Installed passed both cuts and identity, credential, runtime and worktree mismatches; managed restart in conformance Host only. | V: direct stock `codex app-server` runner with the same stripped catalog, disabled features, read-only sandbox, empty private cwd, and strict RPC frame guard; no grant or history. `codex_role_runner_`, `live_independent_verify`. |
-| Antigravity: managed ACP/CLI 1.5.29 | P: local tool policy unproven. `available_probe_cannot_grant_`. Live: Host rejected. | W: Full Access only, Google Worker Settings slot, pinned ACP and scoped Host responder. `antigravity_worker_adapter` passed in supplied baseline; `offline_role_preflight_` added. Live: missing configured slot. No production continuation without positive principal and resume proof. | V: blocked, no Worker route. `role_ports_reject_`. Live: Host rejected. |
-| Pi: installed CLI over native RPC | P: isolated RPC, no built-ins/discovery; optional scoped proposals only. Declarative profile, bound private history. `plan_freezes_selection_`, `agent_toolkits`. Live: `kei/gpt-6-luna` retained context after restart. | W: configured Full Access, native `switch_session` with thought level. Managed slots and restricted Ask/Accept Edits remain separate. `pi_worker_adapter`, `worker_restricted_permissions`. Live: `kei/glm-5.3-flash` dispatched, reaped and saved a clean boundary. | V: private fresh RPC `--no-session --no-tools --no-extensions`, no grant. `isolated_pi_verify`, `non_json_partial_timeout_`, `queued_independent_reviewer_`. Live: `kei/glm-5.3-flash` returned `invalid_response` before the exact footer fix. Other trials timed out with non-JSON partials. Post-fix live Verify passed with the same model in the local Host. |
-| Mistral Vibe: managed 3.2.1; live model `mistral-large-4-0` | P: restricted ACP, scoped proposals only if negotiated, bound keyring `session/load`. `role_plan_uses_`, `agent_toolkits`. Live: context survived restart. | W: managed Full Access ACP, keyring and thinking option for native continuation; other supported external credentials fresh only. `composed_vibe_preserves_`. Live: dispatched with clean boundary. | V: restricted fresh ACP with deny filters, no connectors, MCP or grant. `role_ports_reject_`, `restart_gap_cleanliness_`. Live: dedicated provider fixture accepted `findings`. |
+| Runtime | Transport |
+|---|---|
+| Pi | Installed Pi CLI over native RPC with the Host's Code Mode extension |
+| Codex | Stock `codex app-server` with the Host's session-scoped MCP tool |
+| Mistral Vibe | ACP with the Host's Code Mode bridge. Workers use the verified managed Vibe installation |
+| Antigravity | Deferred for Code Mode |
 
-**Read-only role isolation and remaining Antigravity gates.** A positive probe,
-existing Worker receipt, empty cwd or denied permission request alone is not
-proof that no built-in can run. Verify can read pinned implementation files
-through the Host when its transport negotiates the review grant. Plan may add
-only the Host's session-bound proposal surface, never approval, execution or
-Merge.
+Captain, Onboarding, Leader, Workers, Verify and Subagents use `sakti_codemode` for Host tools. The Host binds workspace access and transition tools to the active role and operation. Verify reads pinned candidate commits and submits its verdict with a structured tool call after inspecting evidence. The Host records permission decisions, tool activity and results under that operation.
 
-* **Codex** Plan and Verify run stock `codex app-server` directly (never
-  `codex-acp`) inside an ephemeral `0700` `CODEX_HOME` with a stripped bundled
-  `model_catalog_json` (generated from `codex debug models --bundled` with
-  `shell_type="disabled"`, `tool_mode="direct"`, `apply_patch_tool_type=null`,
-  `experimental_supported_tools=[]`, `supports_search_tool=false`, and
-  `multi_agent_version="disabled"`), disabled tool/feature flags,
-  `sandbox: "read-only"`, `approvalPolicy: "never"`, `ephemeral: true`, an
-  empty `0700` cwd, and Host RPC guards that reject tool items and
-  provider-initiated requests. Codex Verify uses the supplied evidence inline.
-  The catalog and feature overrides configure stock Codex. The app-server
-  does not attest its effective tool inventory before dispatch.
-* [AGY ACP](https://antigravity.google/docs/ide/extensions/acp/) documents
-  `--agent`. A [private main agent](https://antigravity.google/docs/build-plugins/)
-  with `subagent: false`, only `send_message` and both inheritance flags off
-  is worth testing, but this is not a pinned effective tool inventory or
-  proof of no implicit tools in 1.5.29 ACP. Ordinary hooks may
-  [fail open](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.25);
-  [1.5.30](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.30)
-  fixed ACP ignoring saved permission rules. Do not infer that saved denies
-  protected 1.5.29 or that this later fix alone suffices. Require an enforced,
-  identifiable ACP primary profile with no fallback and an exact capability
-  echo. Test missing/malformed profiles and a forbidden action before enrollment.
-  Antigravity therefore remains `policy_unsupported` for Plan and Verify.
-
-Do not give a reviewer a Worker home, credential slot, approval responder or
-native resume checkpoint.
-
-Verify retains Kei's attribution footer in the transcript. When a Pi reviewer
-uses a `kei/` model, verdict parsing strips the exact footer before validating
-the JSON and its evidence against the pinned review input.
+Run `codemode_captain_verify_subagents`, `worker_codemode`, `host_ws` and `work_slice_host_e2e` for credential-free checks. Worker containment checks require a Linux user systemd manager and cgroup v2.
 
 ## Use a configured Pi model in Plan or a Work Slice
 
@@ -344,26 +293,14 @@ The Host reads `models.json` from its `PI_CODING_AGENT_DIR`, or from
 `~/.pi/agent` when that variable is unset. List eligible configured models with
 `GET /v1/worker-runtime-capabilities/pi/models` and select the returned
 `provider/model` ID for the Pi Worker. The legacy `SAKTI_PLAN_PI_MODEL` applies when no Plan
-override or retained legacy session has priority. Both launchers verify the selected model against
+override is set. Both launchers verify the selected model against
 Pi's runtime inventory.
-
-After a completed unscoped Pi Plan turn, the Host saves its native conversation
-and selected model with the completed turn. A follow-up uses that saved
-selection across Host restarts. Restore the original profile configuration if
-the Host reports `harness_auth_required` after the profile is moved or its model
-or key changes.
 
 Sakti imports only the selected declarative model. It supports API keys set as
 literals or exact environment references, HTTPS endpoints, and local loopback HTTP.
 Pi receives the resolved key in its private process environment. The generated
 `models.json` references that variable. Extension-defined models, command-backed
-keys, and custom headers are outside this import. A selection with the runtime
-default still uses the managed Worker credential path. On Linux, a Full Access
-Worker with a configured model and an explicit `thought_level` can resume its
-saved Pi session after a clean turn and a Host restart. The Host checks the
-owned process scope, worktree, selected model and credential before dispatch.
-Changing those bindings blocks dispatch. If a restart leaves dispatch
-uncertain, Resume All does not send the interrupted message again.
+keys, and custom headers are outside this import. When a Worker continues on the same attempt, the Host supplies its saved task, worktree and eligible conversation history. Resume All leaves uncertain messages for explicit operator action.
 
 ## Use a configured Codex login in a Work Slice
 
@@ -375,7 +312,7 @@ installation when available.
 The Host reads the file-backed ChatGPT login from `CODEX_HOME` or `~/.codex`.
 Each Worker receives a private copy without the refresh token. Codex manages
 the original login. The Host checks the account, worktree and executable
-identity before dispatching a follow-up in the saved thread.
+identity before dispatching a follow-up.
 
 ## Use a configured Vibe profile in a Work Slice
 
@@ -384,12 +321,7 @@ from `VIBE_HOME` or `~/.vibe`. Vibe resolves an existing OS-keyring login and
 can also use API keys available in the Host environment. Each Worker keeps a
 private runtime directory and uses Sakti's tool and worktree policy.
 
-On Linux with systemd process containment, a Worker using the default Mistral
-provider through the OS keyring can resume its native Vibe session after a clean
-turn. Select a model and `thinking` level advertised by the managed runtime.
-The Host checks the account, organization, workspace, and Work Slice worktree
-before dispatching a follow-up. Resume All does not resend turns whose delivery
-is uncertain.
+Select a model and reasoning level advertised by the managed runtime. Worker continuation uses the recorded attempt and its worktree. Resume All leaves uncertain messages for explicit operator action.
 
 ## Provision local CodeDB for Full Access Workers (Linux)
 

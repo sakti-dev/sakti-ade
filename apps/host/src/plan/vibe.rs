@@ -32,11 +32,8 @@ use super::{
 const PROMPT_TIME: Duration = Duration::from_secs(180);
 
 type Pending = Arc<OnceLock<Option<ProposalInput>>>;
-type PlanTools = Arc<
-    dyn Fn(&PlanTurn, ProjectSnapshot, AgentSelection, Option<NativePlan>) -> (RunPort, Pending)
-        + Send
-        + Sync,
->;
+type PlanTools =
+    Arc<dyn Fn(&PlanTurn, ProjectSnapshot, AgentSelection) -> (RunPort, Pending) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct Harness {
@@ -111,11 +108,8 @@ pub(super) async fn run(
     turn: PlanTurn,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut native = NativePlan::default();
     tracing::info!(event = "plan_turn_started", request_id = %turn.request_id, project_count = turn.project_scope.len());
-    let (code, project, decision) = match execute(&harness, &store, &turn, &mut stop, &mut native)
-        .await
-    {
+    let (code, project, decision) = match execute(&harness, &store, &turn, &mut stop).await {
         Ok(decision) => (None, None, decision),
         Err(error) => {
             tracing::warn!(event = "plan_turn_ended", request_id = %turn.request_id, code = ?error.code);
@@ -128,7 +122,7 @@ pub(super) async fn run(
             code,
             project,
             decision,
-            native,
+            NativePlan::default(),
             stop,
         )
         .await
@@ -145,11 +139,11 @@ async fn execute(
     store: &Store,
     turn: &PlanTurn,
     stop: &mut watch::Receiver<bool>,
-    native: &mut NativePlan,
 ) -> Result<Decision, TurnFailure> {
     let unscoped = turn.project_scope.is_empty();
-    let (answer, previous) = store
-        .answer(turn.request_id.clone(), unscoped)
+    // Code Mode reconstructs context from completed Host exchanges.
+    let (answer, _) = store
+        .answer(turn.request_id.clone(), false)
         .await
         .map_err(|_| Code::HarnessFailed)?
         .ok_or(Code::HarnessAuthRequired)?;
@@ -209,21 +203,8 @@ async fn execute(
     request.instructions.push_str(&skills);
     request.selection = answer;
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
-        native.previous = previous.map(Arc::new);
-        let resume = (!crate::harnesses::toolkits::codemode::port::roles_enabled()
-            && unscoped
-            && matches!(
-                request.selection.configuration.agent_id.as_str(),
-                "pi" | "mistral-vibe" | "codex"
-            ))
-        .then(|| native.clone());
-        if let (Some(_), Some(prior)) = (&resume, &native.previous) {
-            // An accepted null default can resume the concrete negotiated model.
-            request.selection = prior.selection.clone();
-            request.history.clear();
-        }
         let registry = store.projects().await.map_err(|_| Code::HarnessFailed)?;
-        tools(turn, registry, request.selection.clone(), resume)
+        tools(turn, registry, request.selection.clone())
     } else {
         (harness.run.clone(), Pending::default())
     };
@@ -331,27 +312,6 @@ async fn session(
 }
 
 impl Harness {
-    pub(crate) async fn isolated_turn(
-        &self,
-        selection: AgentSelection,
-        purpose: RunPurpose,
-        attempt_id: String,
-        instructions: String,
-        prompt: &str,
-        stop: watch::Receiver<bool>,
-    ) -> (String, Result<(), Code>) {
-        self.isolated_with(
-            selection,
-            purpose,
-            attempt_id,
-            instructions,
-            prompt,
-            stop,
-            |_, run| run.clone(),
-        )
-        .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn isolated_with(
         &self,

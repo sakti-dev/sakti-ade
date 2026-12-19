@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::lifecycle_contract::RequestId;
 pub(crate) use http::router;
 pub(crate) use review::{Ports, ReviewPort, ReviewRequest, ReworkPort, ReworkRequest};
-pub(crate) use snapshot_read::{SnapshotGrant, SnapshotRead, VerdictGrant};
+pub(crate) use snapshot_read::{SnapshotGrant, SnapshotRead};
 pub(crate) use store::SCHEMA;
 pub(crate) const CHAT_SCHEMA: &str =
     include_str!("../../../sql/migrations/startup-verify-chat.sql");

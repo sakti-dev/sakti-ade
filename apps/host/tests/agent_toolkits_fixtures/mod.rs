@@ -33,11 +33,11 @@ impl Host {
         Self::launch(case, Some(model), None).await
     }
 
-    pub async fn reopen_pi(case: &Case, profile: Option<&Path>) -> Self {
-        Self::launch(case, Some("unconfigured/restart-default"), profile).await
+    pub async fn live_vibe(case: &Case, executable: &Path) -> Self {
+        Self::launch(case, None, Some(executable)).await
     }
 
-    async fn launch(case: &Case, model: Option<&str>, profile: Option<&Path>) -> Self {
+    async fn launch(case: &Case, model: Option<&str>, vibe: Option<&Path>) -> Self {
         let root = &case.0;
         let peer = root.join("agent");
         let python = fs::read_link(root.join("python3")).unwrap();
@@ -79,8 +79,25 @@ impl Host {
                 }
             }
         }
-        if let Some(profile) = profile {
-            command.env("PI_CODING_AGENT_DIR", profile);
+        if let Some(executable) = vibe {
+            assert!(executable.is_absolute() && executable.is_file());
+            command.env("SAKTI_VIBE_ACP_BIN", executable);
+            for key in [
+                "PATH",
+                "HOME",
+                "VIBE_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "PYTHON_KEYRING_BACKEND",
+                "MISTRAL_API_KEY",
+                "SSL_CERT_FILE",
+                "SSL_CERT_DIR",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
         }
         let child = command.spawn().unwrap();
         let mut host = Self {
