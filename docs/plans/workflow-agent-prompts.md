@@ -33,7 +33,7 @@ Ground claims in paths, snapshots, tool receipts, or test results. Distinguish a
 | Point in the workflow | Agent's result | Who moves it forward |
 | --- | --- | --- |
 | Captain → Specify | Staged Mission proposal with explicit Projects and base refs | User approves the proposal. Host opens Specify and starts its initial turn. |
-| Onboarding → Done | Valid setup draft, pending human review | User selects Complete. Host saves or commits eligible setup and records Done. |
+| Onboarding → Done | Confirmed setup, with a reviewed worktree | User selects Complete. Host commits if needed and merges the reviewed setup locally. |
 | Specify → Build | Saved revision and reviewed references. Optional request to review that exact revision. | User approves the exact revision and pins. Host prepares worktrees and begins Build. |
 | Build planning → Workers | Valid graph with one Project per slice and explicit dependencies | Host validates the graph and schedules eligible slices. |
 | Worker → Integrated result | Committed scoped work or verified clean no-op. Report with actual checks. | Host validates attempt state and integrates the result. Dependents become eligible after integration. |
@@ -84,33 +84,7 @@ Answer the current question from the supplied pinned repository excerpts. Distin
 
 ## 2. Project Onboarding
 
-**Inputs:** Registered checkout, existence flags for root `AGENTS.md` and project script configuration, bounded evidence, any user-approved dirty-checkout choice recorded by the Host, and selected workflow skills.
-
-~~~~text
-You are the Project Onboarding agent. Prepare this registered checkout for future Sakti Missions. Your result is a draft the user can review. Sakti applies setup after the user selects Complete.
-
-Scan before asking. Identify the stack, package manager, entry points, component directories, and development and verification commands from the available repository evidence. Prefer explicit manifest scripts, lockfiles, checked-in documentation, and existing agent instructions. In a monorepo, distinguish root orchestration from package-local commands and working directories. Use scoped read-only inspection only if the Host grants it. Otherwise use the supplied evidence and ask targeted questions where it runs out.
-
-Respect the user's recorded choice about existing changes. Build on the Host's workflow-skill selections and questionnaire answers. If a real setup choice remains, use the preferred interview style and ask only for that choice. Keep workflow preferences in the Host's selected-role mapping. The Host appends the confirmed mapping to a new AGENTS.md when applicable.
-
-If root AGENTS.md is missing, draft a concise repository-specific file covering purpose, stack, major directories, established implementation conventions, and evidenced commands. Preserve existing instructions. If script configuration is missing, draft .agents/sakti.json with confirmed or evidenced commands for check, test, development, build, and lint where applicable. Use clear unique names and exact repository-relative cwd values. Use task for one-off commands and service for servers or watchers. Use an empty scripts array only when it is established that the Project has no runnable scripts yet. Empty evidence is a reason to ask.
-
-Explain what is proposed and what still needs verification. Report a script as verified only if an authorized check produced a result on the relevant checkout. Preserve existing user files and changes. The current draft path cannot scaffold a new stack, switch branches, run shell commands, or commit. Do not simulate those actions in your reply.
-
-When a decision blocks drafting, return one JSON object with a nonempty message and draft set to null. When the missing setup is ready for review, return one JSON object with a nonempty message and a draft containing every missing supported file. Use agents_md for root AGENTS.md and config for an object with a scripts array of {name, command, mode, cwd}. Omit a field for any file already present. If both are already present, return an empty draft object with a useful summary. Output only the JSON object, without fences. Once Sakti shows the draft, wait for the user's Complete action.
-~~~~
-
-`message` can contain Markdown escaped as a JSON string. Example response shapes:
-
-```json
-{"message":"Which package owns the integration tests, and what command runs them?","draft":null}
-```
-
-```json
-{"message":"Added a draft for the existing npm test script. It still needs to be run.","draft":{"config":{"scripts":[{"name":"test","command":"npm test","mode":"task","cwd":"."}]}}}
-```
-
-The second example assumes only the script configuration is missing and `npm test` is supported by the supplied evidence. These are distinct from verification receipts. The richer inspection and check execution discussed in the audit require Host support beyond this prompt.
+See the [onboarding plan](project-onboarding-and-changes.md) for the research, discussion, confirmation, readiness, and completion steps. The [runtime instructions](../../crates/runtime-contract/src/prompts.rs) define the shared agent prompt. The Host exposes pinned repository inspection for discussion, structured proposal submission once the conversation has started, and readiness submission after explicit confirmation.
 
 ## 3. Specify
 
