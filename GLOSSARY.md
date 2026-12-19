@@ -8,9 +8,14 @@ Terms for the planned Sakti workflow. See the [product model](docs/architecture/
 
 A registered Git repository on a specific machine.
 
-### Plan
+### Captain
 
-The global planning conversation and agent. **Plan** helps the user scope outcomes, explore **Projects**, and propose **Missions**.
+The global planning conversation and agent. **Captain** helps the user scope outcomes, explore **Projects**, and propose **Missions**.
+_Avoid_: Plan
+
+### Project Onboarding
+
+A **Mission** flow that researches a registered **Project** in an isolated worktree, updates its repository setup and workflow configuration with user confirmation, and merges those changes locally on completion.
 
 ### Shared Goal
 
@@ -22,11 +27,11 @@ An approved unit of work across one or more **Projects**, with one **Leader**, c
 
 ### Mission Proposal
 
-A draft prepared by **Plan** describing a proposed outcome, participating **Projects**, constraints, and acceptance criteria. User approval creates a **Mission**. A proposal may reference **Exploration** findings.
+A draft prepared by **Captain** describing a proposed outcome, participating **Projects**, constraints, and acceptance criteria. User approval creates a **Mission**. A proposal may reference **Exploration** findings.
 
 ### Exploration
 
-A read-only investigation of selected **Projects**, with findings that **Plan** or a **Mission Proposal** can reference. Exploration is optional when proposing a Mission.
+A read-only investigation of selected **Projects**, with findings that **Captain** or a **Mission Proposal** can reference. Exploration is optional when proposing a Mission.
 
 ### Leader
 
@@ -85,6 +90,18 @@ The part of the **Host** that decides which **Work Slice** can start next. It fo
 ### Permission Mode
 
 The **Mission** setting that controls when a **Worker** asks for approval during **Build**. The choices are Ask for approval, Accept edits, and Full access.
+
+### Code Mode
+
+Sakti's single **Host**-owned scripted tool surface through which an agent invokes **Tool Bindings** and **Transition Gates** inside a sandboxed session.
+
+### Tool Binding
+
+A role-scoped capability exposed inside **Code Mode** (such as reading, searching, editing, or running commands) whose scope and **Permission Mode** are enforced by the **Host**.
+
+### Transition Gate
+
+A precondition-checked **Tool Binding** inside **Code Mode** that validates required state before advancing or staging a workflow step.
 
 ### Runner
 

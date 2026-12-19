@@ -2,17 +2,21 @@
 
 This is the planned workflow after the Client–Host scaffold.
 
-## Plan and approval
+## Captain, Project Onboarding, and approval
 
-Plan is global and available before the first Project exists. It can register a repository or help the user clone or initialize one when the source and destination are clear. It selects relevant registered Projects for scoped, read-only exploration, names what it selected, and asks when the choice materially changes the scope. The user can restrict the scope.
+**Captain** is global and available before the first Project exists. Through Host-enforced **Code Mode**, it can inspect registered Projects (or external local reference paths read-only), register an existing Git checkout, initialize or clone a repository (gated on user confirmation), open **Project Onboarding**, and launch read-only subagents. It selects relevant registered Projects for scoped exploration, names what it selected, and asks when the choice materially changes the scope. The user can restrict the scope.
 
-A proposal names the participating Projects and their base branches. One **Approve Mission** action approves the entire proposed scope. Adding a Project after approval requires the user to approve the expanded scope. One Mission can span several Projects when they share a specification and acceptance check. Independently deliverable proposals can belong to one Shared Goal, with separate approvals and progress links in Plan.
+**Project Onboarding** opens an isolated detached onboarding worktree immediately at the checkout's `HEAD` (asking naturally in chat how to handle any uncommitted main-checkout changes rather than blocking behind a pre-flight modal). The onboarding agent explores the repository through Code Mode, aligns with the user in chat, edits files directly inside the onboarding worktree, and calls a precondition-checked Transition Gate to present **Changes** and **Complete**. Completing Onboarding commits and integrates the reviewed setup into the target branch, removes the onboarding worktree, and records an LLM-authored handoff report that is injected lazily into Captain's next turn (hidden from chat UI).
 
-Plan hands the brief, findings, and constraints to the Mission. The Leader and user settle the technical approach in **Specify**. Decisions that change a Shared Goal across several Missions return to Plan.
+A Mission proposal names the participating Projects and their base branches. One **Approve Mission** action approves the entire proposed scope. Adding a Project after approval requires the user to approve the expanded scope. One Mission can span several Projects when they share a specification and acceptance check. Independently deliverable proposals can belong to one Shared Goal, with separate approvals and progress links in Captain.
+
+Captain hands the brief, findings, and constraints to the Mission. One continuous Mission **Leader** (sharing a single conversation history across Specify, Build, Conflict Recovery, and Done) settles the technical approach in **Specify** with Mission worktrees already prepared from turn 1 so specifications, ADRs, and worktree docs can be written and reviewed in **Changes** before **Approve to Build**. Decisions that change a Shared Goal across several Missions return to Captain.
 
 ## Execution
 
-A Mission has one conversation, Leader, specification, lifecycle, and dependency graph. Each participating repository has its own Mission worktree, diff, and merge outcome. Every Work Slice that writes code targets one Project. The scheduler runs eligible slices as their dependencies complete and capacity is available.
+A Mission has one conversation, one continuous Leader, specification, lifecycle, and dependency graph. Each participating repository has its own Mission worktree (prepared at Specify entry), diff, and merge outcome. Every Work Slice that writes code targets one Project. The scheduler runs eligible slices as their dependencies complete and capacity is available.
+
+All Sakti roles execute workspace, Git, CodeDB, subagent, shell, and workflow Transition Gate actions through Host-owned **Code Mode** (`sakti_codemode`), allowing Host-enforced **Permission Modes** (`Ask for approval`, `Accept edits`, `Full access`) to apply uniformly across Pi, Codex, and Mistral Vibe. In Build and Conflict Recovery, the Leader can also edit Mission worktrees and run scoped `bash` under the Mission's Permission Mode and per-Mission merge lock (supporting sequential execution, Contract Freeze before launching Workers, Worker takeover, and Conflict Recovery).
 
 The Leader presents the specification for **Approve to Build**. The user approves the exact specification revision before the first Build can dispatch Workers. When the approval shows a Work Slice graph, the first Build starts from that graph.
 
@@ -60,4 +64,4 @@ The Host records merge intent before changing Git. If it stops before recording 
 
 The planned restart workflow preserves worktrees and interrupted attempts for recovery, including an unfinished Adversarial Review through **Resume All**.
 
-See the [scope decision](../adr/0006-global-plan-and-project-missions.md) and [specification storage](data.md).
+See the [scope decision](../adr/0006-global-plan-and-project-missions.md), [Code Mode and sandbox helper decision](../adr/0008-code-mode-and-sandbox-helper.md), and [specification storage](data.md).
