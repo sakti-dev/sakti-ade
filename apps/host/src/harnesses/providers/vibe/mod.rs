@@ -130,7 +130,8 @@ pub(super) fn prepare(command: &mut Command, root: &Path) -> Result<(), Code> {
         .env("VIBE_EXPERIMENTAL_ENABLE_REGISTRY_SKILLS", "false")
         .env("VIBE_DISABLED_SKILLS", r#"["*"]"#)
         .env("VIBE_DEFAULT_AGENT", "default")
-        .env("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "false");
+        .env("VIBE_EXPERIMENTAL_TARGET_RUNTIME", "false")
+        .env_remove("SAKTI_VIBE_WORKFLOW_BRIDGE");
     Ok(())
 }
 

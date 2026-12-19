@@ -387,6 +387,16 @@ pub(in super::super) async fn exchange_inner(
     {
         lifecycle = toolkits::mcp::Bridge::prepare(&mut command, grant).ok();
     }
+    if profile == providers::Profile::RestrictedVibe
+        && rec.version == "3.2.1"
+        && worker.is_none()
+        && let Some(grant) = tools
+    {
+        lifecycle = Some(
+            toolkits::mcp::Bridge::prepare_vibe(&mut command, grant)
+                .map_err(|_| pre(E::Unavailable))?,
+        );
+    }
     let mut mcp_server = None;
     let mut command_grant = None;
     if worker.is_some() {
@@ -674,10 +684,17 @@ pub(in super::super) async fn exchange_inner(
             if hints.len() > 32768 {
                 return Err(E::Protocol);
             }
-            params["prompt"]
-                .as_array_mut()
-                .ok_or(E::Protocol)?
-                .push(json!({"type":"text","text":hints}));
+            if profile == providers::Profile::RestrictedVibe && worker.is_none() {
+                let text = params["prompt"][0]["text"].as_str().ok_or(E::Protocol)?;
+                params["prompt"][0]["text"] = json!(format!(
+                    "{text}\n\n{hints}\nUse the offered Sakti tools for this turn. The Vibe profile denies local file and shell actions."
+                ));
+            } else {
+                params["prompt"]
+                    .as_array_mut()
+                    .ok_or(E::Protocol)?
+                    .push(json!({"type":"text","text":hints}));
+            }
         } else if tools.is_some() {
             tracing::debug!(
                 event = "lifecycle_tools_unavailable",
@@ -748,7 +765,20 @@ pub(in super::super) async fn exchange_inner(
                         .tools
                         .as_ref()
                         .is_some_and(toolkits::Session::has_submission);
-                    if (!nonblank && !submitted) || v["stopReason"] != "end_turn" {
+                    if v["stopReason"] != "end_turn" {
+                        return Err(E::Protocol);
+                    }
+                    let vibe_submitted = if !nonblank
+                        && !submitted
+                        && profile == providers::Profile::RestrictedVibe
+                        && worker.is_none()
+                        && let Some(bridge) = &lifecycle
+                    {
+                        bridge.has_submission().await
+                    } else {
+                        false
+                    };
+                    if !nonblank && !submitted && !vibe_submitted {
                         return Err(E::Protocol);
                     }
                     let report = if let Some(tools) = rpc.tools.take() {

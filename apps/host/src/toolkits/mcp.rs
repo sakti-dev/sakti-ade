@@ -101,6 +101,24 @@ impl Bridge {
         Ok(bridge)
     }
 
+    pub(in super::super) fn prepare_vibe(
+        command: &mut Command,
+        grant: &Arc<Grant>,
+    ) -> io::Result<Self> {
+        let bridge = Self::listen(grant, false)?;
+        let dir = &bridge._dir.0;
+        fs::write(
+            dir.join("sitecustomize.py"),
+            include_bytes!("../harnesses/providers/vibe/workflow-site.py"),
+        )?;
+        fs::write(dir.join("tools.json"), json!(grant.catalog()).to_string())?;
+        command
+            .env("PYTHONPATH", dir)
+            .env("PYTHONNOUSERSITE", "1")
+            .env("SAKTI_VIBE_WORKFLOW_BRIDGE", "1");
+        Ok(bridge)
+    }
+
     pub(in super::super) fn stdio(grant: &Arc<Grant>) -> io::Result<Self> {
         let bridge = Self::listen(grant, true)?;
         symlink(std::env::current_exe()?, bridge._dir.0.join(RELAY))?;
@@ -191,6 +209,15 @@ impl Bridge {
 
     pub(crate) fn disarm(&self) {
         self.endpoint.armed.store(false, Ordering::Release);
+    }
+
+    pub(crate) async fn has_submission(&self) -> bool {
+        self.endpoint
+            .access
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(Session::has_submission)
     }
 
     pub(crate) async fn finish(&self) -> Option<String> {

@@ -1,0 +1,111 @@
+"""Mount Sakti's turn-scoped tools in the pinned Vibe ACP local harness."""
+
+import asyncio
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+
+from vibe import __version__
+from vibe.app_server._client_provided_tools import (
+    ClientToolDefinition,
+    ClientToolError,
+    ClientToolResult,
+    ClientTools,
+)
+from vibe.app_server.local import LocalHarnessHost
+
+MAX_REPLY = 1024 * 1024
+
+
+class SaktiTools:
+    def __init__(self, socket):
+        self.socket = socket
+
+    async def request(self, method, params):
+        async with asyncio.timeout(175):
+            reader, writer = await asyncio.open_unix_connection(
+                self.socket, limit=MAX_REPLY
+            )
+            try:
+                async def send(**frame):
+                    writer.write(json.dumps({"jsonrpc": "2.0", **frame}).encode() + b"\n")
+                    await writer.drain()
+
+                async def receive(id):
+                    response = json.loads(await reader.readline())
+                    if response.get("id") != id or "result" not in response:
+                        raise ValueError("Sakti rejected the tool request")
+                    return response["result"]
+
+                await send(id=1, method="initialize", params={
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "sakti-vibe", "version": "1"},
+                })
+                await receive(1)
+                await send(method="notifications/initialized")
+                await send(id=2, method=method, params=params)
+                return await receive(2)
+            finally:
+                writer.close()
+
+    async def call_tool(self, call):
+        scope = call.caller
+        namespace, _, name = call.name.partition(".")
+        if namespace != "sakti" or not name or not isinstance(call.input, dict) or (
+            scope is None or scope.parent_session_id is not None
+            or scope.session_id != scope.root_session_id
+        ):
+            return ClientToolResult(error=ClientToolError("Invalid Sakti tool call"))
+        try:
+            reply = await self.request("tools/call", {
+                "name": name, "arguments": call.input,
+            })
+        except (OSError, TimeoutError, ValueError):
+            return ClientToolResult(error=ClientToolError("Sakti rejected the tool request"))
+        if reply.get("isError"):
+            return ClientToolResult(error=ClientToolError(
+                "Sakti rejected the tool request", details=reply.get("structuredContent")
+            ))
+        return ClientToolResult(output=reply["structuredContent"])
+
+
+def install(socket, catalog):
+    runner = SaktiTools(socket)
+    tools = ClientTools(
+        definitions=[
+            ClientToolDefinition(
+                namespace="sakti",
+                name=tool["name"],
+                description=tool["description"],
+                input_schema=tool["inputSchema"],
+                model_access="direct",
+            )
+            for tool in catalog
+        ],
+        runner=runner,
+        timeout=175,
+    )
+    connect = LocalHarnessHost.connect
+    start = LocalHarnessHost.start
+
+    async def connect_with_sakti(self, options):
+        # ACP opens a passive account connection before the working session.
+        # Vibe requires both connections to use the same catalog object.
+        if options.client_tools is not None:
+            raise ValueError("Sakti requires an exclusive client tool catalog")
+        return await connect(self, replace(options, client_tools=tools))
+
+    async def start_with_sakti(self, options):
+        session = await start(self, options)
+        await runner.request("_sakti/ready", {"names": [tool.name for tool in tools.definitions]})
+        return session
+
+    LocalHarnessHost.connect = connect_with_sakti
+    LocalHarnessHost.start = start_with_sakti
+
+
+if os.environ.pop("SAKTI_VIBE_WORKFLOW_BRIDGE", "") == "1" and __version__ == "3.2.1":
+    directory = Path(__file__).parent
+    install(directory / "mcp", json.loads((directory / "tools.json").read_text()))

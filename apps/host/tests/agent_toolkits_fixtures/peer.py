@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import socket
 import time
 import tomllib
 
@@ -200,6 +201,29 @@ def staged(meta, current):
             invoke(args, -32602)
 
 
+def workflow_rpc(method, params, rejected=False):
+    path = Path(os.environ["PYTHONPATH"]) / "mcp"
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.connect(str(path))
+        with peer.makefile("rwb") as stream:
+            def request(**frame):
+                stream.write((json.dumps({"jsonrpc": "2.0", **frame}) + "\n").encode())
+                stream.flush()
+                if "id" in frame:
+                    return json.loads(stream.readline())
+            assert request(id=1, method="initialize", params={"protocolVersion": "2025-06-18"})["id"] == 1
+            request(method="notifications/initialized")
+            reply = request(id=2, method=method, params=params)
+            if rejected:
+                assert reply["error"]["code"] == -32602
+                return None
+            return reply["result"]
+
+
+onboarding = Path.cwd().name.startswith("onboarding-")
+draft_tool = "propose_onboarding_draft"
+
+
 for line in sys.stdin:
     req = json.loads(line)
     method, p = req["method"], req["params"]
@@ -210,7 +234,7 @@ for line in sys.stdin:
                   "agentCapabilities": {"_meta": {"saktiTools": 1}}}
         # Only the Plan adapter lacks the transport. The subsequent Proposal
         # adapter advertises it, but must not receive any role grant.
-        if ((root / "legacy").exists() and Path.cwd().name == "plan-cwd"
+        if onboarding or ((root / "legacy").exists() and Path.cwd().name == "plan-cwd"
                 or (root / "legacy-specify").exists() and Path.cwd().name == "specify-runtime"):
             result.pop("agentCapabilities")
     elif method == "_auth/status":
@@ -219,6 +243,13 @@ for line in sys.stdin:
         assert p == {"cwd": os.getcwd(), "mcpServers": []}
         rpc("_sakti/tools/list", {"sessionId": session}, -32601)
         result = {"sessionId": session}
+        if onboarding:
+            assert os.environ["SAKTI_VIBE_WORKFLOW_BRIDGE"] == "1"
+            tools = json.loads((Path(os.environ["PYTHONPATH"]) / "tools.json").read_text())
+            assert [tool["name"] for tool in tools] == [draft_tool]
+            draft = {"agents_md": "# Premature", "config": {"scripts": []}}
+            workflow_rpc("tools/call", {"name": draft_tool, "arguments": draft}, rejected=True)
+            workflow_rpc("_sakti/ready", {"names": [draft_tool]})
         if role_case:
             assert not any(Path.cwd().iterdir())
             result["configOptions"] = options()
@@ -236,13 +267,11 @@ for line in sys.stdin:
             assert "propose_onboarding_draft" in instructions
             assert Path.cwd().name.startswith("onboarding-")
             assert not any(Path.cwd().iterdir())
-            meta = p["_meta"]["saktiTools"]
-            auth = {"sessionId": session, "binding": meta["binding"]}
-            name = "propose_onboarding_draft"
-            assert {tool["name"] for tool in rpc(meta["list"], auth)["tools"]} == {name}
+            assert "saktiTools" not in p.get("_meta", {})
+            assert "Sakti tools: none" not in instructions
             history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
             if not history or current.startswith("Q1 none, Q2 none, Q3 yes, Q4 none"):
-                rpc(meta["call"], dict(auth, name=name, arguments={"agents_md": "# Incomplete"}), -32602)
+                workflow_rpc("tools/call", {"name": draft_tool, "arguments": {"agents_md": "# Incomplete"}}, rejected=True)
                 text = 'Which check command should I use?'
             else:
                 assert history[-1]["assistant"] == "Which check command should I use?"
@@ -251,7 +280,7 @@ for line in sys.stdin:
                     "agents_md": "# Project instructions\n\nRun make check.\n",
                     "config": {"scripts": [{"name": "check", "command": "make check", "mode": "task", "cwd": "."}]},
                 }
-                result = rpc(meta["call"], dict(auth, name=name, arguments=draft))
+                result = workflow_rpc("tools/call", {"name": draft_tool, "arguments": draft})["structuredContent"]
                 assert result == {"pendingTurnCompletion": True, "requiresHumanApproval": True}
                 text = "Review the instructions and check command.\n\n— Kei Inference · @KeiInferenceBot"
         elif "You are a Sakti subagent" in instructions:
