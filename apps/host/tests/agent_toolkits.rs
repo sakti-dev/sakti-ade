@@ -118,10 +118,42 @@ async fn project_onboarding_review_survives_restart_and_commits_only_pending_set
     );
     let prefs = "/v1/agent-preferences";
     let revision = host.get(prefs).await["revision"].clone();
-    host.request(Method::PUT, prefs, &json!({
-        "request_id":id(),"expected_revision":revision,"pinned_agent_ids":[],
-        "default_selection":{"profile_id":null,"configuration":{"agent_id":"mistral-vibe","model":"large","options":{"thinking":"high"}}}
-    }), 200).await;
+    let selected = json!({"profile_id":null,"configuration":{"agent_id":"mistral-vibe","model":"large","options":{"thinking":"high"}}});
+    let preferences = host
+        .request(
+            Method::PUT,
+            prefs,
+            &json!({
+                "request_id":id(),"expected_revision":revision,"pinned_agent_ids":[],
+                "default_selection":null,"plan_selection":selected
+            }),
+            200,
+        )
+        .await;
+    let rejected = host.post(&route, &json!({"action":"prepare"}), 409).await;
+    assert_eq!(
+        rejected["message"],
+        "Set an available default agent in Providers first."
+    );
+    let preflight = host.get(&route).await;
+    assert!(preflight["mission_id"].is_null());
+    let start =
+        json!({"action":"start","token":preflight["changes"]["token"],"commit_existing":false});
+    assert_eq!(host.post(&route, &start, 409).await, rejected);
+    assert_eq!(
+        host.get("/v1/missions?view=board").await["cards"],
+        json!([])
+    );
+    host.request(
+        Method::PUT,
+        prefs,
+        &json!({
+            "request_id":id(),"expected_revision":preferences["revision"],"pinned_agent_ids":[],
+            "default_selection":selected
+        }),
+        200,
+    )
+    .await;
     let preflight = host.get(&route).await;
     assert_eq!(
         preflight["changes"]["entries"],

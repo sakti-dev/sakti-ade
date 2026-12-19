@@ -309,7 +309,7 @@ async fn mutate(
     RoutePath(project): RoutePath<String>,
     Json(action): Json<Action>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let selection = if matches!(action, Action::Prepare | Action::Complete { .. }) {
+    let selection = if matches!(action, Action::Complete { .. }) {
         None
     } else {
         let preferences = service
@@ -317,10 +317,11 @@ async fn mutate(
             .preferences()
             .await
             .map_err(|_| Error::Store)?;
-        let selected = preferences
-            .default_selection
-            .or(preferences.plan_selection)
-            .ok_or(Error::Runtime)?;
+        let selected = match action {
+            Action::Message { .. } => preferences.default_selection.or(preferences.plan_selection),
+            _ => preferences.default_selection,
+        }
+        .ok_or(Error::Runtime)?;
         Some(
             service
                 .agents
