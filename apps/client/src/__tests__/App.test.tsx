@@ -16,12 +16,14 @@ const healthy = { body: { protocol_version: 1, status: "ok" } };
 const onboardingDescription =
   "Set up your project for Sakti. Create or update AGENTS.md to guide coding agents, configure project scripts, and choose workflow skills. You’ll review the draft before Sakti saves it.";
 
-test("opening a prepared clean onboarding Mission starts it with one click", async () => {
+test("opening a prepared onboarding Mission starts it and streams its reply", async () => {
   const project = { project_id: id, name: "API", root_path: "/repo/api" };
   const projectUrl = `${projectsUrl}/${id}/onboarding`;
   const missionId = "bc7afa0f-ba0a-47d0-99ce-ad902caec0de";
   const missionUrl = "http://127.0.0.1:47735/v1/missions/" + missionId;
   const actions: unknown[] = [];
+  let reply = "I found the API entry point.";
+  let finished = false;
   const status = () => ({
     mission_id: missionId,
     has_agents: false,
@@ -30,16 +32,15 @@ test("opening a prepared clean onboarding Mission starts it with one click", asy
     session: actions.length
       ? {
           attempt: "kickoff",
-          state: "discussing",
-          history: [
-            { user: "Set up this Project.", assistant: "Which scripts should I configure?" },
-          ],
+          state: finished ? "discussing" : "running",
+          history: [{ user: "Set up this Project.", assistant: reply }],
           draft: null,
           notice: null,
         }
       : null,
   });
   const app = await open("../App.tsx", {
+    clock: {},
     width: 1120,
     height: 900,
     network: {
@@ -69,7 +70,15 @@ test("opening a prepared clean onboarding Mission starts it with one click", asy
   await app.waitFor("Mission · Onboarding");
   expect(app.shows("Run onboarding")).toBe(false);
   await app.waitFor("Onboarding started");
-  expect(app.shows("Which scripts should I configure?")).toBe(true);
+  await app.waitFor(reply);
+  reply += "\n\nI also found the test runner.";
+  await app.wait(510);
+  await app.waitFor("I also found the test runner.");
+  expect(app.shows("Which scripts should I configure?")).toBe(false);
+  finished = true;
+  reply += "\n\nWhich scripts should I configure?";
+  await app.wait(510);
+  await app.waitFor("Which scripts should I configure?");
   await app.press("label:Captain");
   await app.waitFor(action);
   await app.press(action);

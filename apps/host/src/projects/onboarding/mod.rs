@@ -18,6 +18,7 @@ use std::{
     fs,
     path::PathBuf,
     sync::{Arc, Weak},
+    time::Duration,
 };
 use tokio::sync::{Mutex, mpsc, watch};
 use uuid::Uuid;
@@ -209,6 +210,7 @@ enum Turn {
 
 const INITIAL: &str = "Investigate this Project and tell me what you learned. Ask whether your understanding is correct.";
 const CONFIRMED: &str = "I confirm the exact setup proposal shown in chat. Check the prepared changes and call onboarding_ready.";
+const MAX_REPLY_BYTES: usize = 32 * 1024;
 
 pub(crate) fn router(
     root: PathBuf,
@@ -321,6 +323,56 @@ fn save(conn: &Connection, project: &str, session: &Session) -> Result<()> {
         (project, serde_json::to_string(session)?),
     )?;
     Ok(())
+}
+
+fn publish_reply(conn: &Connection, project: &str, attempt: &str, text: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE project_onboarding
+         SET document=json_set(document, '$.history[#-1].assistant', ?3)
+         WHERE project_id=?1 AND json_extract(document, '$.attempt')=?2
+           AND json_extract(document, '$.state')='running'",
+        rusqlite::params![project, attempt, text],
+    )?;
+    Ok(())
+}
+
+async fn collect_reply(
+    mut events: mpsc::Receiver<RunEvent>,
+    root: &Arc<PathBuf>,
+    project: &str,
+    attempt: &str,
+) -> (String, bool) {
+    let mut text = String::new();
+    let mut dirty = false;
+    let mut overflow = false;
+    let mut flush = tokio::time::interval(Duration::from_millis(200));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Some(RunEvent::TextDelta(delta)) if !overflow && !delta.is_empty() => {
+                    let remaining = MAX_REPLY_BYTES - text.len();
+                    overflow = delta.len() > remaining;
+                    text.push_str(&delta[..delta.floor_char_boundary(remaining.min(delta.len()))]);
+                    dirty = true;
+                }
+                Some(_) => {}
+                None => return (text, overflow),
+            },
+            _ = flush.tick(), if dirty => {
+                let (root, project, active_attempt, snapshot) =
+                    (root.clone(), project.to_owned(), attempt.to_owned(), text.clone());
+                let result = blocking(move || {
+                    let conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
+                    publish_reply(&conn, &project, &active_attempt, &snapshot)
+                }).await;
+                dirty = result.is_err();
+                if dirty {
+                    tracing::warn!(event = "onboarding_partial_save_failed", %attempt);
+                }
+            }
+        }
+    }
 }
 
 async fn status(
@@ -633,7 +685,7 @@ async fn run(
     use crate::harnesses::toolkits::{self, RepositoryInspection, Submission};
     let cwd = request.cwd.clone();
     let attempt = request.attempt_id.clone();
-    let (send, mut receive) = mpsc::channel(16);
+    let (send, receive) = mpsc::channel(16);
     let staged = toolkits::Submitted::default();
     let ready = turn == Turn::Ready;
     if !ready {
@@ -691,25 +743,15 @@ async fn run(
         },
     );
     let future = port(request, send, service.stop);
-    let collect = async {
-        let mut text = String::new();
-        while let Some(event) = receive.recv().await {
-            if let RunEvent::TextDelta(delta) = event
-                && text.len() <= 32 * 1024
-            {
-                text.push_str(&delta);
-            }
-        }
-        text
-    };
-    let (result, text) = tokio::join!(future, collect);
+    let collect = collect_reply(receive, &service.root, &key, &attempt);
+    let (result, (text, overflow)) = tokio::join!(future, collect);
     let reply = result
         .map_err(|error| {
             tracing::warn!(event = "onboarding_runtime_failed", %attempt, code = ?error.code);
             "The onboarding runtime failed. Check the selected runtime and retry."
         })
         .and_then(|_| {
-            if text.len() > 32 * 1024 {
+            if overflow {
                 return Err("The onboarding reply was too long. Ask for a shorter response.");
             }
             Ok(staged.get().cloned())
@@ -773,5 +815,62 @@ async fn run(
     let _ = fs::remove_dir(cwd);
     if saved.is_err() {
         tracing::error!(event = "onboarding_save_failed", %attempt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn onboarding_publishes_partial_replies_before_provider_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Arc::new(directory.path().to_owned());
+        let conn = Connection::open(root.join("host.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_onboarding (project_id TEXT PRIMARY KEY, document TEXT NOT NULL);",
+        )
+        .unwrap();
+        let session = serde_json::from_value(json!({
+            "branch": "refs/heads/main",
+            "attempt": "current",
+            "state": "running",
+            "history": [
+                { "user": "First request", "assistant": "Earlier reply" },
+                { "user": "New request", "assistant": "" }
+            ],
+            "notice": null
+        }))
+        .unwrap();
+        save(&conn, "project", &session).unwrap();
+
+        let (send, events) = mpsc::channel(16);
+        let collect = tokio::spawn({
+            let root = root.clone();
+            async move { collect_reply(events, &root, "project", "current").await }
+        });
+        for (delta, expected) in [("First", "First"), (" and second", "First and second")] {
+            send.send(RunEvent::TextDelta(delta.into())).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let session = load(&conn, "project").unwrap().unwrap();
+                    assert_eq!(session.state, Phase::Running);
+                    assert_eq!(session.history[0].assistant, "Earlier reply");
+                    if session.history[1].assistant == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("partial reply should be visible while the provider is still running");
+        }
+        publish_reply(&conn, "project", "previous", "Stale reply").unwrap();
+        assert_eq!(
+            load(&conn, "project").unwrap().unwrap().history[1].assistant,
+            "First and second"
+        );
+        drop(send);
+        assert_eq!(collect.await.unwrap(), ("First and second".into(), false));
     }
 }

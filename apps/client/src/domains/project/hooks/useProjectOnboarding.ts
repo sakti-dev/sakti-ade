@@ -74,7 +74,7 @@ export function useProjectOnboarding(target: { projectId: string } | { missionId
         issue.set(error instanceof Error ? error.message : "Could not check setup.");
     } finally {
       if (!life.signal.aborted && session()?.state === "running") {
-        timer = setTimeout(() => void refresh(), 1000);
+        timer = setTimeout(() => void refresh(), 500);
       }
     }
   }
