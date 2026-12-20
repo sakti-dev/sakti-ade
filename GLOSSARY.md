@@ -59,7 +59,7 @@ The **Mission** phase where **Adversarial Review** checks the combined result of
 
 ### Adversarial Review
 
-A fresh, read-only agent session in **Verify** that checks the exact **Mission** result across all participating **Projects** against the approved specification.
+An independent, read-only review in **Verify** of one exact **Mission** result across all participating **Projects**. Each new result gets a fresh review. An interrupted review can resume against the same result.
 
 ### In Review
 
@@ -86,6 +86,10 @@ The background part of Sakti that keeps conversations, **Missions**, and their p
 ### Scheduler
 
 The part of the **Host** that decides which **Work Slice** can start next. It follows the dependencies set by the **Leader** and starts eligible slices as room for more **Workers** becomes available.
+
+### Resume All
+
+The user's workspace-wide authorization to continue eligible agent work interrupted by an accidental stop or recoverable runtime failure.
 
 ### Permission Mode
 
