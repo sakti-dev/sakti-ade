@@ -36,6 +36,7 @@ struct Active<'a> {
     complete: bool,
     saw_codemode_tool: bool,
     text: String,
+    summary_bytes: usize,
 }
 
 impl Active<'_> {
@@ -147,9 +148,21 @@ impl Active<'_> {
                     && !fragment.is_empty()
                     && let Some(tx) = tx
                 {
-                    tx.send(RunEvent::TextDelta(fragment.to_owned()))
+                    crate::harnesses::turn::emit_text(tx, fragment.to_owned())
                         .await
                         .map_err(|_| E::Cancelled)?;
+                }
+            }
+            "item/reasoning/summaryTextDelta" if self.accepted => {
+                // Codex publishes this separately from item/reasoning/textDelta.
+                // Only the displayable summary belongs in the transcript.
+                if token(&p["itemId"]).is_ok()
+                    && p["summaryIndex"].as_u64().is_some()
+                    && let Some(delta) = p["delta"].as_str().filter(|delta| !delta.is_empty())
+                    && self.summary_bytes.saturating_add(delta.len()) <= 8192
+                {
+                    self.summary_bytes += delta.len();
+                    crate::harnesses::turn::emit_thought_summary(delta);
                 }
             }
             "item/commandExecution/outputDelta"
@@ -259,6 +272,7 @@ impl Client {
             complete: false,
             saw_codemode_tool: false,
             text: String::new(),
+            summary_bytes: 0,
         };
         loop {
             match self.next_in_turn(io).await? {
@@ -286,7 +300,7 @@ impl Client {
                     if let Some(tx) = tx
                         && !active.text.is_empty()
                     {
-                        tx.send(RunEvent::TextDelta(active.text.clone()))
+                        crate::harnesses::turn::emit_text(tx, active.text.clone())
                             .await
                             .map_err(|_| E::Cancelled)?;
                     }

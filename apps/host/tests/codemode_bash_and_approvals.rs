@@ -51,7 +51,7 @@ mod cases {
     }
     struct Events(mpsc::UnboundedSender<PendingApprovalCard>);
     impl SupervisorEvents for Events {
-        fn on_approval_pending(&self, card: PendingApprovalCard) {
+        fn on_approval_pending(&self, card: PendingApprovalCard, _ordinal: u32) {
             self.0.send(card).unwrap();
         }
     }

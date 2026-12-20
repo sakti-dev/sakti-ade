@@ -5,7 +5,7 @@ import { isProjectId } from "../projects-api";
 type Session = {
   attempt: string;
   state: "running" | "discussing" | "ready" | "failed" | "done";
-  history: { user: string; assistant: string }[];
+  history: { turn_id?: string; user: string; assistant: string }[];
   branch?: string;
   changes?: unknown;
   proposal?: {

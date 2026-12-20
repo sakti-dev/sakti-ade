@@ -15,6 +15,7 @@ export type WorkerMessage = {
 };
 export type WorkerReply = {
   generation: number;
+  operation_id?: string;
   message_sequence: number | null;
   text: string;
   running: boolean;
@@ -88,6 +89,7 @@ function isWorkerReply(value: unknown): value is WorkerReply {
   return (
     record(value) &&
     positive(value.generation) &&
+    (value.operation_id === undefined || uuid(value.operation_id)) &&
     nullableCounter(value.message_sequence) &&
     bounded(value.text, 32768) &&
     typeof value.running === "boolean" &&

@@ -85,12 +85,6 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
             return Err("Invalid Host data root".into());
         }
     };
-    let ws_hub = ws::WsHub::new();
-    let publish_hub = ws_hub.clone();
-    host.harnesses
-        .set_ws_publisher(std::sync::Arc::new(move |scope, id, turn_id, event| {
-            publish_hub.publish(scope, id, turn_id, event);
-        }));
     let services = match services::Services::start(
         data_dir.clone(),
         host.plan.clone(),
@@ -106,6 +100,20 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
             return Err(error);
         }
     };
+    let ws_hub = match ws::WsHub::with_history(&data_dir.join("host.sqlite3")) {
+        Ok(hub) => hub,
+        Err(error) => {
+            host.stop.send_replace(true);
+            services.shutdown().await?;
+            host.shutdown().await?;
+            return Err(format!("Could not open chat stream history: {error}"));
+        }
+    };
+    let publish_hub = ws_hub.clone();
+    host.harnesses
+        .set_ws_publisher(std::sync::Arc::new(move |scope, id, turn_id, event| {
+            publish_hub.publish(scope, id, turn_id, event);
+        }));
     let stop = host.stop.clone();
     let onboarding = onboarding::router(
         data_dir.clone(),

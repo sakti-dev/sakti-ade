@@ -3,6 +3,7 @@ import type { ChatTurnModel } from "../model";
 import type { ExploreRun } from "~/contracts/chat";
 import { TurnActivity, TurnFileChanges } from "../parts/TurnActivity";
 import { ChatMarkdown } from "./ChatMarkdown";
+import { StreamedActivity } from "../parts/StreamedActivity";
 
 export function ChatTurn(props: {
   turn: ChatTurnModel;
@@ -26,7 +27,15 @@ export function ChatTurn(props: {
           {props.provenance}
         </View>
       </If>
-      <If when={turn().reply || turn().status !== "completed" || turn().error || turn().activity}>
+      <If
+        when={
+          turn().reply ||
+          turn().status !== "completed" ||
+          turn().error ||
+          turn().activity ||
+          turn().stream?.length
+        }
+      >
         <View class="gap-2">
           <View class="flex-row items-center gap-2">
             <View class="size-7 items-center justify-center rounded-lg bg-secondary">
@@ -36,24 +45,42 @@ export function ChatTurn(props: {
             </View>
             <Text class="text-sm font-semibold text-foreground">{turn().author}</Text>
             <If
-              when={!turn().activity && (turn().status === "queued" || turn().status === "running")}
+              when={
+                !turn().stream?.length &&
+                !turn().activity &&
+                (turn().status === "queued" || turn().status === "running")
+              }
             >
               <Text class="text-xs text-muted-foreground">
                 {turn().status === "queued" ? "Queued" : "Working…"}
               </Text>
             </If>
           </View>
-          <If when={turn().activity}>
-            {(activity) => (
-              <TurnActivity
-                activity={activity()}
-                running={turn().status === "running"}
-                onOpenExplore={props.onOpenExplore}
-              />
-            )}
-          </If>
-          <If when={turn().reply}>
-            <ChatMarkdown markdown={turn().reply} streaming={turn().status === "running"} />
+          <If
+            when={turn().stream?.length}
+            else={
+              <>
+                <If when={turn().activity}>
+                  {(activity) => (
+                    <TurnActivity
+                      activity={activity()}
+                      running={turn().status === "running"}
+                      onOpenExplore={props.onOpenExplore}
+                    />
+                  )}
+                </If>
+                <If when={turn().reply}>
+                  <ChatMarkdown markdown={turn().reply} streaming={turn().status === "running"} />
+                </If>
+              </>
+            }
+          >
+            <StreamedActivity
+              frames={turn().stream ?? []}
+              running={turn().status === "running"}
+              reply={turn().reply}
+              onOpenExplore={props.onOpenExplore}
+            />
           </If>
           <If when={props.showFileActivity !== false ? turn().activity : undefined}>
             {(activity) => <TurnFileChanges activity={activity()} />}

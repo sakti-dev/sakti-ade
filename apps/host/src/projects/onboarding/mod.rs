@@ -96,6 +96,8 @@ struct Service {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Exchange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
     user: String,
     assistant: String,
 }
@@ -621,7 +623,7 @@ async fn mutate(
         session.attempt = attempt.clone();
         session.state = Phase::Running;
         session.notice = None;
-        session.history.push(Exchange { user: prompt.clone(), assistant: String::new() });
+        session.history.push(Exchange { turn_id: Some(attempt.clone()), user: prompt.clone(), assistant: String::new() });
         let request = RunRequest { attempt_id: attempt, selection: selection.ok_or(Error::Runtime)?, data_dir: (*root).clone(), cwd,
             purpose: RunPurpose::Onboarding, instructions: format!("{}\nMain checkout (evidence only): {dirty_context}\nEnabled workflow choices:\n{skills}", prompts::with_common(ROLE)), history, prompt };
         save(&conn, &key, &session)?;

@@ -6,6 +6,7 @@ import { ChatComposer } from "../chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
 import { ExploreRunTabs } from "~/domains/chat/components/ExploreRunTabs";
+import { useChatStream } from "~/domains/chat/useChatStream";
 import { useCaptainProposals } from "./hooks/useCaptainProposals";
 import type { useModelPicker } from "~/domains/agents/useModelPicker";
 
@@ -65,6 +66,9 @@ export function CaptainScreen(props: {
     }
   });
   const proposalFor = useCaptainProposals(() => !!turns().length && link() === "online");
+  const stream = useChatStream(() =>
+    turns().length ? { scope: "plan", id: "captain" } : undefined,
+  );
 
   return (
     <View
@@ -109,6 +113,7 @@ export function CaptainScreen(props: {
                   userText: turn().user_text,
                   reply: turn().assistant_text,
                   activity: turn().activity,
+                  stream: stream().get(turn().request_id),
                   status: turn().status,
                   error: failureText(turn()),
                 }}

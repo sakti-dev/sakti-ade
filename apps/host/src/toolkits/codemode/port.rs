@@ -18,11 +18,11 @@ use sakti_protocol::{
     PendingApprovalCard, ToolActivity,
 };
 use sakti_runtime_contract::{
-    DispatchState, RunErrorCode, RunEvent, RunFailure, RunPort, RunPurpose, RunRequest,
+    DispatchState, RunErrorCode, RunFailure, RunPort, RunPurpose, RunRequest,
 };
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 pub(crate) use super::super::subagents::run_codemode_subagent;
 
@@ -149,13 +149,16 @@ struct WsBridgeEvents {
 }
 
 impl SupervisorEvents for WsBridgeEvents {
-    fn on_approval_pending(&self, approval: PendingApprovalCard) {
-        self.inner.on_approval_pending(approval.clone());
+    fn on_approval_pending(&self, approval: PendingApprovalCard, ordinal: u32) {
+        self.inner.on_approval_pending(approval.clone(), ordinal);
         self.host.ws_publish(
             self.scope,
             &self.id,
             &self.turn_id,
-            CodemodeWsEvent::ApprovalPending { approval },
+            CodemodeWsEvent::ApprovalPending {
+                approval,
+                ordinal: Some(ordinal),
+            },
         );
     }
 
@@ -201,6 +204,16 @@ impl SupervisorEvents for WsBridgeEvents {
             CodemodeWsEvent::ToolFinished { tool },
         );
     }
+
+    fn on_tool_dispatched(&self, ordinal: u32) {
+        self.inner.on_tool_dispatched(ordinal);
+        self.host.ws_publish(
+            self.scope,
+            &self.id,
+            &self.turn_id,
+            CodemodeWsEvent::ToolDispatched { ordinal },
+        );
+    }
 }
 
 pub(crate) fn codemode_port(
@@ -227,29 +240,13 @@ pub(crate) fn codemode_port(
         let conversation_id = conversation_id.clone();
         let turn_id = turn_id.clone();
         Box::pin(async move {
-            let (tx, mut rx) = mpsc::channel(32);
-            let relay_host = ws_host.clone();
-            let relay_id = conversation_id.clone();
-            let relay_turn = turn_id.clone();
-            let relay = async move {
-                while let Some(event) = rx.recv().await {
-                    match &event {
-                        RunEvent::TextDelta(delta) => relay_host.ws_publish(
-                            scope,
-                            &relay_id,
-                            &relay_turn,
-                            CodemodeWsEvent::TextDelta {
-                                delta: delta.clone(),
-                            },
-                        ),
-                    }
-                    if events.send(event).await.is_err() {
-                        break;
-                    }
-                }
-            };
-            let run = inner(request, tx, stop);
-            let (result, ()) = tokio::join!(run, relay);
+            ws_host.ws_publish(
+                scope,
+                &conversation_id,
+                &turn_id,
+                CodemodeWsEvent::TurnStarted,
+            );
+            let result = inner(request, events, stop).await;
             match &result {
                 Ok(_) => ws_host.ws_publish(
                     scope,

@@ -596,6 +596,7 @@ function Panel(p: Props) {
       <View class={!showingSpecification() ? "min-h-0 flex-1" : "hidden"}>
         <SpecifyConversation
           turns={turns()}
+          conversationId={chat()?.conversation_id ?? p.mission?.conversation_id}
 
           context={{
             title: "Leader",

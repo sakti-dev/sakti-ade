@@ -49,11 +49,12 @@ pub(crate) type WriteLeaseFuture<'a> =
 type Reply<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
 
 pub(crate) trait SupervisorEvents: Send + Sync {
-    fn on_approval_pending(&self, _approval: sakti_protocol::PendingApprovalCard) {}
+    fn on_approval_pending(&self, _approval: sakti_protocol::PendingApprovalCard, _ordinal: u32) {}
     fn on_approval_resolved(&self, _approval_id: &str, _status: sakti_protocol::ApprovalStatus) {}
     fn on_script_updated(&self, _script: CodemodeScriptSummary) {}
     fn on_tool_started(&self, _tool: ToolActivity) {}
     fn on_tool_finished(&self, _tool: ToolActivity) {}
+    fn on_tool_dispatched(&self, _ordinal: u32) {}
 }
 pub(crate) struct NoopEvents;
 impl SupervisorEvents for NoopEvents {}
@@ -161,6 +162,7 @@ pub(crate) struct SupervisorOutcome {
 #[serde(deny_unknown_fields)]
 struct Input {
     code: String,
+    label: Option<String>,
     timeout_ms: Option<u64>,
     max_output_tokens: Option<u64>,
 }
@@ -276,11 +278,12 @@ struct Run {
 }
 impl Run {
     fn notify(&self, c: &Connection) -> Result<()> {
-        let summary = receipts::list_runs_for_turn(c, self.ctx.scope, &self.ctx.turn_id)
+        let mut summary = receipts::list_runs_for_turn(c, self.ctx.scope, &self.ctx.turn_id)
             .map_err(err)?
             .into_iter()
             .find(|s| s.script_id == self.id)
             .ok_or("missing script receipt")?;
+        summary.label.clone_from(&self.input.label);
         self.ctx.events.on_script_updated(summary);
         Ok(())
     }
@@ -320,7 +323,14 @@ impl Supervisor {
         cancel: watch::Receiver<bool>,
     ) -> Result<SupervisorOutcome> {
         let start = Instant::now();
-        let input: Input = serde_json::from_value(args).map_err(err)?;
+        let mut input: Input = serde_json::from_value(args).map_err(err)?;
+        input.label = input.label.take().and_then(|label| {
+            let label = label.trim();
+            (!label.is_empty()
+                && label.chars().count() <= 96
+                && !label.chars().any(char::is_control))
+            .then(|| label.to_owned())
+        });
         if input.code.trim().is_empty() || input.code.len() > 512 * 1024 {
             return Err("invalid Code Mode source".into());
         }
@@ -787,8 +797,9 @@ impl Calls {
     ) -> Result<Option<Pending>> {
         let ctx = &r.ctx;
         let kind = match name {
-            "read" | "ls" | "git_show" => ToolKind::Read,
-            "find" | "grep" => ToolKind::Search,
+            "read" | "codedb_read" | "ls" | "git_show" => ToolKind::Read,
+            "find" | "grep" | "codedb_context" | "codedb_search" | "codedb_symbol"
+            | "codedb_explain" | "codedb_callers" | "codedb_callpath" => ToolKind::Search,
             "edit" => ToolKind::Edit,
             "move" | "rm" | "write" => ToolKind::Write,
             "bash" => ToolKind::Command,
@@ -1078,6 +1089,9 @@ async fn dispatch(
         remaining: r.clock.remaining(),
         stop: stop.clone(),
     };
+    if let Ok(ordinal) = CALL_ORDINAL.try_with(|ordinal| *ordinal) {
+        r.ctx.events.on_tool_dispatched(ordinal);
+    }
     if r.domains.contains(name) {
         let Some(d) = &r.ctx.domain else {
             return denied("Missing domain grant");

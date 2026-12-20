@@ -77,6 +77,14 @@ The tool descriptor includes a compact catalog of skill names and descriptions f
 
 The routes return JSON with `Cache-Control: no-store`. Errors use `{"code":"<error>"}`. Invalid input returns `400`. Missing skills return `404`, ambiguous matches and installs already in progress return `409`, invalid skill files return `422`, a failed GitHub download returns `502`, and unavailable local storage returns `503`.
 
+## Chat activity stream
+
+The role transcript remains the source for user messages, committed turn outcomes, and Mission actions. The ordered activity feed carries assistant text and observed Code Mode work for the same turn IDs.
+
+- `GET /v1/chat-stream/{scope}/{id}` returns `{cursor, before, events}` from a single SQLite read. Scopes are `plan`, `onboarding`, `specify`, `worker`, `verify`, and `subagent`. Pages are newest first by turn, with events inside each page in ascending sequence. Pass the returned `before` to read an older page. Keep the latest page's cursor for live replay.
+- `/v1/ws` accepts `{"type":"subscribe","scope":"plan","id":"captain","after_seq":42}` and delivers newer events in order. Use the last applied sequence to fence duplicates. On a gap or `resync_required`, reload the HTTP projection before resubscribing. The ring is a replay cache. Committed sequence watermarks survive a Host restart. Adjacent historical text deltas can be coalesced, leaving cursor gaps inside the snapshot.
+- A tool's ordinal is stable within a turn. `tool_dispatched` marks admission after any applicable permission decision. Pending approvals and subagent launches carry the related ordinal so the Client can hide the admission row or the duplicate delegation tool. A script carries its optional label and a bounded preview. Codex's displayable reasoning summary can populate the Thought row. Provider-private thinking is excluded.
+
 ## Global Plan
 
 Plan is local to one Host data directory. Opening or reading it never requires a Project. Each submission may explicitly select zero to eight registered Projects. The Plan routes are JSON and use `Cache-Control: no-store`. The health payload and version remain unchanged.

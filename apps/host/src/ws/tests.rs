@@ -36,6 +36,7 @@ pub(crate) fn examples() -> Vec<Event> {
             .unwrap(),
         },
         Event::SubagentUpdated {
+            ordinal: None,
             run: serde_json::from_value(json!({
                 "id": "r", "preset": "read", "title": "Review", "task": "Review", "reply": "",
                 "status": "running", "started_ms": 12
@@ -43,6 +44,7 @@ pub(crate) fn examples() -> Vec<Event> {
             .unwrap(),
         },
         Event::ApprovalPending {
+            ordinal: None,
             approval: serde_json::from_value(json!({
                 "approval_id": "a", "scope": "plan", "conversation_id": "conv-1", "turn_id": "t",
                 "script_id": "s", "tool_name": "read", "title": "Read?", "summary": "Review",

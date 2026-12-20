@@ -7,7 +7,7 @@ use super::super::super::{
 };
 use super::{self as pi, config, wire as pi_wire};
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
-use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunEvent, RunFailure};
+use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunFailure};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -132,9 +132,7 @@ impl Rpc {
                     }
                     streamed.push_str(text);
                     if !text.is_empty() {
-                        input
-                            .tx
-                            .send(RunEvent::TextDelta(text.into()))
+                        crate::harnesses::turn::emit_text(input.tx, text.into())
                             .await
                             .map_err(|_| E::Cancelled)?;
                     }
@@ -192,9 +190,7 @@ impl Rpc {
             return Err(E::ReplyTooLarge);
         }
         if !remaining.is_empty() {
-            input
-                .tx
-                .send(RunEvent::TextDelta(remaining.into()))
+            crate::harnesses::turn::emit_text(input.tx, remaining.into())
                 .await
                 .map_err(|_| E::Cancelled)?;
         }

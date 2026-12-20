@@ -200,8 +200,74 @@ async fn production_captain_publishes_partial_text_to_its_conversation() {
     }
     let snapshot = host.get("/v1/plan").await;
     assert_eq!(snapshot["turns"][0]["status"], "running");
+    let stream = host.get("/v1/chat-stream/plan/captain").await;
+    assert!(stream["cursor"].as_u64().unwrap() > 0);
+    assert!(stream["events"].as_array().unwrap().iter().any(|frame| {
+        frame["turn_id"] == request_id && frame["event"]["delta"] == "Partial hold:stream"
+    }));
     drop(client);
     host.stop().await;
+    let reopened = case.start().await;
+    let restored = reopened.get("/v1/chat-stream/plan/captain").await;
+    assert_eq!(restored["events"][0], stream["events"][0]);
+    assert!(restored["cursor"].as_u64().unwrap() >= stream["cursor"].as_u64().unwrap());
+    reopened.stop().await;
+}
+
+#[tokio::test]
+async fn captain_replays_progress_tool_activity_and_final_reply_in_order() {
+    let case = support::Case::new();
+    let host = case.start().await;
+    let addr = host
+        .origin
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (mut client, _) = bounded(handshake(addr, "")).await;
+    client.sub(Plan, "captain", None).await;
+    client.barrier().await;
+    let request_id = support::id();
+    host.post(
+        "/v1/plan/turns",
+        &serde_json::json!({
+            "request_id": request_id, "text": "timeline:projects",
+        }),
+        202,
+    )
+    .await;
+
+    let mut live = Vec::new();
+    loop {
+        let frame = client.env().await;
+        assert_eq!(frame.turn_id, request_id);
+        let finished = matches!(frame.event, Event::TurnFinished { .. });
+        live.push(frame);
+        if finished {
+            break;
+        }
+    }
+    let progress = live.iter().position(|frame| {
+        matches!(&frame.event, Event::TextDelta { delta } if delta == "Checking the available projects.")
+    }).unwrap();
+    let tool = live
+        .iter()
+        .position(|frame| matches!(&frame.event, Event::ToolDispatched { .. }))
+        .unwrap();
+    let final_reply = live.iter().position(|frame| {
+        matches!(&frame.event, Event::TextDelta { delta } if delta == "Project check finished.")
+    }).unwrap();
+    assert!(progress < tool && tool < final_reply);
+    assert!(live.iter().any(|frame| {
+        matches!(&frame.event, Event::ScriptUpdated { script } if script.label.as_deref() == Some("List projects"))
+    }));
+    let snapshot = host.get("/v1/chat-stream/plan/captain").await;
+    assert_eq!(snapshot["events"], serde_json::to_value(&live).unwrap());
+    drop(client);
+    host.stop().await;
+    let reopened = case.start().await;
+    assert_eq!(reopened.get("/v1/chat-stream/plan/captain").await, snapshot);
+    reopened.stop().await;
 }
 
 #[tokio::test]

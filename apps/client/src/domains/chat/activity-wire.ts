@@ -63,6 +63,7 @@ function toolActivity(value: unknown): value is ChatToolActivity {
               component.toLowerCase() !== ".git",
           ))) &&
     (value.status === "running" ||
+      value.status === "pending_approval" ||
       value.status === "completed" ||
       value.status === "failed" ||
       value.status === "interrupted")

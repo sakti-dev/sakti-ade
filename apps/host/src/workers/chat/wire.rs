@@ -61,6 +61,7 @@ pub(super) struct ChatMessage {
 #[derive(Serialize)]
 pub(super) struct WorkerReply {
     pub generation: u64,
+    pub operation_id: String,
     pub message_sequence: Option<u64>,
     pub text: String,
     pub running: bool,

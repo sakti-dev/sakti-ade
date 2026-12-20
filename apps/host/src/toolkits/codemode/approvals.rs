@@ -543,7 +543,7 @@ impl Lease {
         state.pending.insert(id, p.clone());
         // Publish before allowing the competing HTTP decision to settle.
         self.notify_script(&c);
-        self.events.on_approval_pending(card);
+        self.events.on_approval_pending(card, ordinal);
         Ok(Some(Wait { p, rx }))
     }
 }

@@ -3,9 +3,9 @@ use super::{
     Subscription, WsHub,
 };
 use axum::{
-    Router,
+    Json, Router,
     extract::{
-        State,
+        Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
@@ -23,23 +23,71 @@ use tokio::{
 };
 
 pub(crate) fn router(hub: WsHub) -> Router {
-    Router::new().route(WS_PATH, get(upgrade)).with_state(hub)
+    Router::new()
+        .route(WS_PATH, get(upgrade))
+        .route("/v1/chat-stream/{scope}/{id}", get(snapshot))
+        .with_state(hub)
+}
+
+fn valid_stream_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotQuery {
+    before: Option<u64>,
+}
+
+async fn snapshot(
+    State(hub): State<WsHub>,
+    Path((scope, id)): Path<(String, String)>,
+    Query(query): Query<SnapshotQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !origin_allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(scope) = ConversationScope::parse(&scope).filter(|_| valid_stream_id(&id)) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(path) = hub.1 else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if query
+        .before
+        .is_some_and(|value| value == 0 || value > (1_u64 << 53) - 1)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        super::history::snapshot(&path, scope, &id, query.before)
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    // Native clients have no Origin. Browsers may read only from this exact
+    // numeric loopback origin; comparing unvalidated DNS names permits rebinding.
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    headers.get_all(header::ORIGIN).iter().count() == 1
+        && headers.get_all(header::HOST).iter().count() == 1
+        && host.is_some_and(|h| {
+            h.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
+                && origin.to_str().ok().and_then(|s| s.strip_prefix("http://")) == Some(h)
+        })
 }
 
 async fn upgrade(State(hub): State<WsHub>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
-    // Native clients have no Origin. Browsers may read only from this exact
-    // numeric loopback origin; comparing unvalidated DNS names permits rebinding.
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-        if headers.get_all(header::ORIGIN).iter().count() != 1
-            || headers.get_all(header::HOST).iter().count() != 1
-            || !host.is_some_and(|h| {
-                h.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
-                    && origin.to_str().ok().and_then(|s| s.strip_prefix("http://")) == Some(h)
-            })
-        {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    if !origin_allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
     }
     ws.max_message_size(MAX_CLIENT_MESSAGE_BYTES)
         .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
@@ -135,7 +183,7 @@ async fn command(
             id,
             after_seq,
         } => {
-            if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            if !valid_stream_id(&id) {
                 return send(socket, &control(None, 0, resync("invalid_stream_id"))).await;
             }
             let key = Arc::new(StreamKey { scope, id });

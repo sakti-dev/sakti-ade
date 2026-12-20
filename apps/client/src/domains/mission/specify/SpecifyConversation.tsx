@@ -4,6 +4,7 @@ import type { ExploreRun } from "~/contracts/chat";
 import type { MissionTurn } from "~/contracts/specify";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
+import { useChatStream } from "~/domains/chat/useChatStream";
 import { ExploreRunTabs } from "~/domains/chat/components/ExploreRunTabs";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ActionButton } from "~/shared/ui/plan-controls";
@@ -27,6 +28,7 @@ const recovery: Record<string, string> = {
 
 export function SpecifyConversation(props: {
   turns: readonly ConversationTurn[];
+  conversationId?: string;
   retry?: () => void;
   retryLabel?: string;
   retryBusy?: boolean;
@@ -37,6 +39,9 @@ export function SpecifyConversation(props: {
   onOpenExplore?: (run: () => ExploreRun) => void;
   context?: ContextSession;
 }) {
+  const stream = useChatStream(() =>
+    props.conversationId ? { scope: "specify", id: props.conversationId } : undefined,
+  );
   const renderChat = (openRun: (run: ExploreRun) => void) => (
     <ChatWindow
       turns={props.turns}
@@ -58,6 +63,7 @@ export function SpecifyConversation(props: {
             userText: turn().origin === "approval" ? null : turn().user_text,
             reply: turn().assistant_text,
             activity: turn().activity,
+            stream: stream().get(turn().turn_id),
             status: turn().status,
             error: turn().error_code
               ? (recovery[turn().error_code ?? ""] ?? "Leader could not finish this turn.")

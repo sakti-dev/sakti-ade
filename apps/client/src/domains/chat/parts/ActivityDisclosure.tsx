@@ -4,6 +4,9 @@ import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 
 export function ActivityDisclosure(props: {
   label: string;
+  collapsedLabel?: string;
+  trailing?: string;
+  inline?: boolean;
   icon?: JSX.Element;
   marker?: string;
   markerClass?: string;
@@ -13,10 +16,15 @@ export function ActivityDisclosure(props: {
 }) {
   const open = signal(false);
   const hovered = signal(false);
+  const focused = signal(false);
   return (
     <Collapsible
       open={open()}
-      content={<View class="ml-3 gap-1 border-l border-border pb-1 pl-2">{props.children}</View>}
+      content={
+        <View class={props.inline ? "gap-1 pb-1" : "ml-3 gap-1 border-l border-border pb-1 pl-2"}>
+          {props.children}
+        </View>
+      }
     >
       <Button
         accessibilityLabel={props.label}
@@ -37,6 +45,8 @@ export function ActivityDisclosure(props: {
           if (props.summary) hovered.set(true);
         }}
         onMouseLeave={() => hovered.set(false)}
+        onFocusIn={() => focused.set(true)}
+        onFocusOut={() => focused.set(false)}
         onPress={() => open.update((value) => !value)}
       >
         {props.icon}
@@ -59,10 +69,13 @@ export function ActivityDisclosure(props: {
             (props.failure ? "text-destructive" : "text-muted-foreground")
           }
         >
-          {props.label}
+          {!open() && props.collapsedLabel ? props.collapsedLabel : props.label}
         </Text>
+        <If when={props.trailing}>
+          <Text class="shrink-0 text-xs text-muted-foreground">{props.trailing}</Text>
+        </If>
         <DisclosureChevron expanded={open()} vertical={!!props.summary} />
-        <If when={props.summary && hovered() ? props.summary.timestamp : undefined}>
+        <If when={props.summary && (hovered() || focused()) ? props.summary.timestamp : undefined}>
           {(timestamp) => (
             <>
               <View class="flex-1" />

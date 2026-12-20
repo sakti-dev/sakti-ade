@@ -2,6 +2,7 @@ import { signal, Text, View } from "nsh";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
+import { useChatStream } from "~/domains/chat/useChatStream";
 import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import type { ReferenceScope } from "~/domains/mission/specify/references";
 import { ActionButton } from "~/shared/ui/plan-controls";
@@ -23,6 +24,9 @@ export function WorkerChatPanel(props: {
   projects: ReferenceScope["projects"];
   onOpenDocument: (document: ChatDocument) => void;
 }) {
+  const stream = useChatStream(() =>
+    props.visible ? { scope: "worker", id: props.target.attempt } : undefined,
+  );
   const chat = useWorkerConversation(
     props.target,
     () => props.visible,
@@ -109,7 +113,7 @@ export function WorkerChatPanel(props: {
         keyOf={(turn) => turn.id}
         renderTurn={(turn) => (
           <ChatTurn
-            turn={turn()}
+            turn={{ ...turn(), stream: stream().get(turn().operationId ?? "") }}
             showFileActivity={false}
             opening={
               <If when={turn().modelChange}>

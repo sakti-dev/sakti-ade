@@ -89,6 +89,14 @@ for line in sys.stdin:
             current = last
         if current.startswith("hold:"):
             answer = "Partial " + current
+        elif current == "timeline:projects" and codemode:
+            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'services-test', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Checking the available projects.'}}}})
+            result = mcp_rpc("tools/call", {"name": "sakti_codemode", "arguments": {
+                "label": "List projects",
+                "code": "return await tools.project_list({});",
+            }})
+            assert result and "result" in result and not result["result"].get("isError"), result
+            answer = "Project check finished."
         elif current.startswith("follow:"):
             answer = "Complete " + current
             hold = root / "hold-draft"

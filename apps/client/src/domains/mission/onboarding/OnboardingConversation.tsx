@@ -2,9 +2,10 @@ import { signal, Text, View } from "nsh";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
+import { useChatStream } from "~/domains/chat/useChatStream";
 import { ChatMarkdown } from "~/domains/chat/components/ChatMarkdown";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
-import type { ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
+import { ExploreTranscript, type ChatDocument } from "~/domains/chat/components/ExploreRunTabs";
 import { useProjectOnboarding } from "~/domains/project/hooks/useProjectOnboarding";
 import { ChangesCard } from "~/domains/repository/changes/ChangesCard";
 import { onboardingChanges } from "~/domains/repository/mission-git/changes";
@@ -12,6 +13,7 @@ import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
 import { ActionButton } from "~/shared/ui/plan-controls";
 
 export function OnboardingConversation(props: { missionId: string; onChanged?: () => void }) {
+  const stream = useChatStream(() => ({ scope: "onboarding", id: props.missionId }));
   const { current, busy, issue, text, session, preflight, refresh, submit, start, send } =
     useProjectOnboarding({ missionId: props.missionId });
   const tabs = signal<ChatDocument[]>([]);
@@ -28,7 +30,7 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
   const turns = () =>
     (session()?.history ?? []).map((entry, index, history) => ({
       ...entry,
-      id: String(index),
+      id: entry.turn_id ?? String(index),
       // The Host creates the first exchange when onboarding starts.
       kickoff: index === 0,
       status:
@@ -69,11 +71,19 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
           showComposer={!!session() && session()?.state !== "done"}
           renderTurn={(turn) => (
             <ChatTurn
+              onOpenExplore={(run) =>
+                open({
+                  id: "subagent:" + run.id,
+                  title: run.title,
+                  render: () => <ExploreTranscript run={run} assignedBy="Onboarding agent" />,
+                })
+              }
               turn={{
                 id: turn().id,
                 userText: turn().kickoff ? null : turn().user,
                 author: "Onboarding agent",
                 reply: turn().assistant,
+                stream: stream().get(turn().id),
                 status: turn().status,
               }}
               opening={

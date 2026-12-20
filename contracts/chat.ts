@@ -175,8 +175,13 @@ export interface ChatToolActivity {
   kind: "read" | "edit" | "write" | "search" | "command" | "other";
   name?: string;
   path: string | null;
-  status: "running" | "completed" | "failed" | "interrupted";
+  status: "running" | "pending_approval" | "completed" | "failed" | "interrupted";
   explore_run?: ExploreRun;
+  parent_script_id?: string;
+  project?: string;
+  target_summary?: string;
+  detail_preview?: string;
+  duration_ms?: number;
 }
 
 export interface ChatActivity {

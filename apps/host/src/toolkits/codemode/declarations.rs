@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CODEMODE_TOOL_NAME: &str = "sakti_codemode";
-pub(crate) const CODEMODE_TOOL_DESCRIPTION: &str = "Run a sandboxed async JavaScript body: {code, timeout_ms?, max_output_tokens?}. Call Host bindings via tools.*, discover via api(), emit text(), console.* or return, finish with exit(), keep scratch values with store()/load(). No direct filesystem or process access.";
+pub(crate) const CODEMODE_TOOL_DESCRIPTION: &str = "Run a sandboxed async JavaScript body: {code, label?, timeout_ms?, max_output_tokens?}. Use label for a short description of the work shown in chat. Call Host bindings via tools.*, discover via api(), emit text(), console.* or return, finish with exit(), keep scratch values with store()/load(). No direct filesystem or process access.";
 pub(crate) fn codemode_tool_input_schema() -> Value {
-    super::catalog::object("code:s timeout_ms?:n max_output_tokens?:n")
+    super::catalog::object("code:s label?:s timeout_ms?:n max_output_tokens?:n")
 }
 
 #[derive(Clone)]

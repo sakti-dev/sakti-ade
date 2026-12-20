@@ -58,8 +58,8 @@
           "host": "127.0.0.1",
           "port": 47735,
           "schemes": ["http"],
-          "paths": ["/v1/plan"],
-          "pathPrefixes": ["/v1/conversation-context/"],
+          "paths": ["/v1/plan", "/v1/ws"],
+          "pathPrefixes": ["/v1/conversation-context/", "/v1/chat-stream/"],
           "methods": ["GET"]
         },
         {
@@ -67,6 +67,13 @@
           "port": 47735,
           "schemes": ["http"],
           "paths": ["/v1/plan/turns"],
+          "methods": ["POST"]
+        },
+        {
+          "host": "127.0.0.1",
+          "port": 47735,
+          "schemes": ["http"],
+          "pathPrefixes": ["/v1/codemode/approvals/"],
           "methods": ["POST"]
         },
         {

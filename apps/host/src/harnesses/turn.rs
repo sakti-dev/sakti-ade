@@ -9,6 +9,52 @@ use tokio::sync::{mpsc, watch};
 
 pub(super) const NO_SAKTI_TOOLS: &str = "Capabilities for this turn\nSakti tools: none. Continue with the supplied evidence and response contract.";
 
+type ChatStream = (
+    super::Harnesses,
+    sakti_protocol::ConversationScope,
+    String,
+    String,
+);
+tokio::task_local! {
+    pub(super) static CHAT_STREAM: Option<ChatStream>;
+}
+
+pub(super) async fn emit_text(
+    tx: &mpsc::Sender<RunEvent>,
+    delta: String,
+) -> Result<(), mpsc::error::SendError<RunEvent>> {
+    // Observe accepted public text at the adapter boundary, before another
+    // provider frame can start a tool. The role still owns the text channel.
+    let _ = CHAT_STREAM.try_with(|stream| {
+        if let Some((host, scope, id, turn_id)) = stream {
+            host.ws_publish(
+                *scope,
+                id,
+                turn_id,
+                sakti_protocol::CodemodeWsEvent::TextDelta {
+                    delta: delta.clone(),
+                },
+            );
+        }
+    });
+    tx.send(RunEvent::TextDelta(delta)).await
+}
+
+pub(super) fn emit_thought_summary(delta: &str) {
+    let _ = CHAT_STREAM.try_with(|stream| {
+        if let Some((host, scope, id, turn_id)) = stream {
+            host.ws_publish(
+                *scope,
+                id,
+                turn_id,
+                sakti_protocol::CodemodeWsEvent::ThinkingDelta {
+                    delta: delta.into(),
+                },
+            );
+        }
+    });
+}
+
 pub(super) async fn stopped(mut rx: watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {

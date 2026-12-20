@@ -167,7 +167,11 @@ impl Harnesses {
                     grant.bind_stop(stop.clone());
                 }
                 let lease = h.lease().map_err(pre)?;
-                let job = tokio::spawn(async move {
+                let stream = tools
+                    .as_ref()
+                    .and_then(|grant| grant.chat_stream())
+                    .map(|(scope, id, turn)| (h.clone(), scope, id, turn));
+                let job = tokio::spawn(turn::CHAT_STREAM.scope(stream, async move {
                     let _lease = lease;
                     let rec = registry::get(&req.selection.configuration.agent_id)
                         .ok_or_else(|| pre(E::Unavailable))?;
@@ -335,7 +339,7 @@ impl Harnesses {
                         }
                     }
                     Err(last)
-                });
+                }));
                 // If the job panicked, dispatch cannot be disproved.
                 job.await
                     .unwrap_or_else(|_| Err(turn::fail(E::Protocol, true)))

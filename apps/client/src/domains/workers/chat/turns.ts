@@ -18,6 +18,7 @@ const failures: Record<string, string> = {
 
 export type WorkerTurn = ChatTurnModel & {
   workerGeneration: number | null;
+  operationId?: string;
   modelChange?: WorkerReply["model_change"];
 };
 
@@ -39,6 +40,7 @@ export function workerTurns(chat: WorkerSnapshot): WorkerTurn[] {
       turn: {
         id: "message:" + message.sequence,
         workerGeneration: reply?.generation ?? message.reply_generation,
+        operationId: reply?.operation_id,
         author: "Worker",
         userText: message.text,
         reply: reply?.text ?? "",
@@ -70,6 +72,7 @@ export function workerTurns(chat: WorkerSnapshot): WorkerTurn[] {
       turn: {
         id: "reply:" + reply.generation,
         workerGeneration: reply.generation,
+        operationId: reply.operation_id,
         author: "Worker",
         userText: null,
         reply: reply.text,

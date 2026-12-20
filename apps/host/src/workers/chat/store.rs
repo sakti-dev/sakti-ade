@@ -753,7 +753,7 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
                 AND w.state IN ('starting','running','pausing') AND w.error_code IS NULL,
                 r.error_code,r.reaped,r.dispatch,{origin},
                 CASE WHEN r.dispatch='dispatched' THEN model.previous END,
-                CASE WHEN r.dispatch='dispatched' THEN model.selection END
+                CASE WHEN r.dispatch='dispatched' THEN model.selection END,r.operation_id
          FROM worker_runs r JOIN lifecycle_worker_attempts w USING(attempt_id)
          LEFT JOIN worker_chat_messages m ON m.attempt_id=r.attempt_id AND m.operation_id=r.operation_id
          LEFT JOIN worker_operation_models model USING(operation_id)
@@ -778,6 +778,7 @@ fn transcript(db: &Connection, scope: Scope, page: Page) -> Result<WorkerChat> {
             Ok(WorkerReply {
                 context_origin,
                 generation: counter(row.get(0)?)?,
+                operation_id: row.get(10)?,
                 message_sequence: row.get::<_, Option<u64>>(1)?.map(counter).transpose()?,
                 text: row.get(2)?,
                 running,

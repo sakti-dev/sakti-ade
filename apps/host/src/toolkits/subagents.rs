@@ -675,6 +675,7 @@ pub(crate) async fn run_child(
                 conv,
                 &parent,
                 sakti_protocol::CodemodeWsEvent::SubagentUpdated {
+                    ordinal,
                     run: sakti_protocol::SubagentRun {
                         id: id.clone(),
                         preset: spec.preset.clone(),
@@ -735,6 +736,7 @@ pub(crate) async fn run_child(
                 conv,
                 &parent,
                 sakti_protocol::CodemodeWsEvent::SubagentUpdated {
+                    ordinal,
                     run: sakti_protocol::SubagentRun {
                         id,
                         preset: spec.preset,
@@ -743,6 +745,8 @@ pub(crate) async fn run_child(
                         reply,
                         status: if status == "completed" {
                             sakti_protocol::ToolStatus::Completed
+                        } else if status == "interrupted" {
+                            sakti_protocol::ToolStatus::Interrupted
                         } else {
                             sakti_protocol::ToolStatus::Failed
                         },

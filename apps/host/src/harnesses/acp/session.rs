@@ -10,7 +10,7 @@ use super::super::{
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentDescriptor, AgentModel, AgentOption,
 };
-use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunEvent, RunFailure};
+use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunFailure};
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -429,9 +429,7 @@ pub(in super::super) async fn exchange_codemode(
                     }
                     nonblank |= !t.trim().is_empty();
                     if stream_text && !t.is_empty() {
-                        input
-                            .tx
-                            .send(RunEvent::TextDelta(t))
+                        crate::harnesses::turn::emit_text(input.tx, t)
                             .await
                             .map_err(|_| E::Protocol)?;
                     }
@@ -968,9 +966,7 @@ pub(in super::super) async fn exchange_inner(
                             .await
                             .map_err(|_| E::Protocol)?;
                     } else if !t.is_empty() {
-                        input
-                            .tx
-                            .send(RunEvent::TextDelta(t))
+                        crate::harnesses::turn::emit_text(input.tx, t)
                             .await
                             .map_err(|_| E::Protocol)?;
                     }

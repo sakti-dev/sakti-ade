@@ -1,4 +1,5 @@
 import type { ChatActivity, ChatStatus } from "~/contracts/chat";
+import type { StreamFrame } from "./stream-wire";
 
 export type { ChatActivity, ChatToolActivity } from "~/contracts/chat";
 
@@ -10,4 +11,5 @@ export interface ChatTurnModel {
   status: ChatStatus;
   error?: string;
   activity?: ChatActivity;
+  stream?: readonly StreamFrame[];
 }

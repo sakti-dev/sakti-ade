@@ -3,6 +3,7 @@ import type { ChatActivity, ExploreRun } from "~/contracts/chat";
 import { WorkspaceTabs } from "~/domains/workspace/WorkspaceTabs";
 import { subagentLabel } from "../parts/ExploreRunRow";
 import { ChatTurn } from "./ChatTurn";
+import { useChatStream } from "../useChatStream";
 import { ChatWindow } from "./ChatWindow";
 
 const parent = "parent:chat";
@@ -116,6 +117,19 @@ export function ExploreRunTabs(props: {
 }
 
 export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }) {
+  const stream = useChatStream(() => ({ scope: "subagent", id: props.run.id }));
+  const status = () => {
+    if (props.run.status !== "running") return props.run.status;
+    const end = stream()
+      .get(props.run.id)
+      ?.findLast((frame) => frame.event.type === "turn_finished")?.event;
+    if (end?.type !== "turn_finished") return "running";
+    return end.status === "completed"
+      ? "completed"
+      : end.status === "cancelled"
+        ? "interrupted"
+        : "failed";
+  };
   return (
     <ChatWindow
       turns={[props.run]}
@@ -132,7 +146,8 @@ export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }
             author: subagentLabel(item()),
             userText: item().task,
             reply: item().reply,
-            status: item().status,
+            stream: stream().get(item().id),
+            status: status(),
           }}
         />
       )}

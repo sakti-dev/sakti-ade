@@ -104,6 +104,7 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
             "../../sql/migrations/startup-build-recovery.sql"
         ))?;
         tx.execute_batch(include_str!("../../sql/migrations/startup-toolkits.sql"))?;
+        tx.execute_batch(include_str!("../../sql/migrations/startup-chat-stream.sql"))?;
         tx.execute_batch(include_str!(
             "../../sql/migrations/startup-toolkit-lifecycle.sql"
         ))?;

@@ -83,6 +83,8 @@ impl CodemodeScriptStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodemodeScriptSummary {
     pub script_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub line_count: u32,
     pub status: CodemodeScriptStatus,
     pub duration_ms: Option<u64>,
@@ -227,6 +229,7 @@ pub struct CodemodeWsEnvelope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CodemodeWsEvent {
+    TurnStarted,
     TextDelta {
         delta: String,
     },
@@ -242,14 +245,21 @@ pub enum CodemodeWsEvent {
     ToolFinished {
         tool: crate::ToolActivity,
     },
+    ToolDispatched {
+        ordinal: u32,
+    },
     ScriptUpdated {
         script: CodemodeScriptSummary,
     },
     SubagentUpdated {
         run: crate::SubagentRun,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ordinal: Option<u32>,
     },
     ApprovalPending {
         approval: PendingApprovalCard,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ordinal: Option<u32>,
     },
     ApprovalResolved {
         approval_id: String,

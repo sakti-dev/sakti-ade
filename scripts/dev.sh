@@ -32,6 +32,7 @@ case "$#:${1:-}" in
     0:) ;;
     1:--prod) production=true ;;
     1:--preview-inbox) exec "$nsh_binary" run apps/client/src/domains/mission/inbox/testing/InboxPreview.tsx --target linux ;;
+    1:--preview-chat) exec "$nsh_binary" run apps/client/src/domains/chat/testing/TimelinePreview.tsx --target linux ;;
     1:--preview-release)
         preview_data=$(mktemp -d)
         trap 'rm -rf -- "$preview_data"' EXIT
@@ -39,7 +40,7 @@ case "$#:${1:-}" in
             "$nsh_binary" run apps/client/src/domains/mission/testing/ReleasePreview.tsx --target linux
         exit
         ;;
-    *) fail "Usage: ./scripts/dev.sh [--prod | --preview-inbox | --preview-release]" ;;
+    *) fail "Usage: ./scripts/dev.sh [--prod | --preview-inbox | --preview-chat | --preview-release]" ;;
 esac
 
 host_address=127.0.0.1:47735

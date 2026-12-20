@@ -161,6 +161,7 @@ pub(crate) fn list_runs_for_turn(
     q.query_map(params![scope.key(), turn_id], |r| {
         Ok(CodemodeScriptSummary {
             script_id: r.get(0)?,
+            label: None,
             line_count: r.get(1)?,
             status: CodemodeScriptStatus::parse(&r.get::<_, String>(2)?)
                 .ok_or(Error::InvalidQuery)?,

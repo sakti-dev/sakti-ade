@@ -381,6 +381,18 @@ impl Grant {
     pub(super) fn is_codemode(&self) -> bool {
         matches!(self.role, Role::Codemode(_))
     }
+    pub(super) fn chat_stream(
+        &self,
+    ) -> Option<(sakti_protocol::ConversationScope, String, String)> {
+        let Role::Codemode(config) = &self.role else {
+            return None;
+        };
+        Some((
+            config.scope.to_protocol(),
+            config.conversation_id.clone(),
+            config.turn_id.clone(),
+        ))
+    }
     pub(super) fn codemode_role(&self) -> Option<codemode::roles::CodemodeRole> {
         match &self.role {
             Role::Codemode(c) => Some(c.policy.role),
