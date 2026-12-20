@@ -16,6 +16,7 @@ import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { SpecifyConversation, type ConversationTurn } from "./SpecifyConversation";
 import type { Mission } from "../wire";
 import { useModelPicker } from "~/domains/agents/useModelPicker";
+import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
 import { MissionProjectsPopover } from "~/domains/project/ProjectsPopover";
 import { bytes, nonblank, sameSelection } from "../wire";
 import { draftKey, readDraft, saveDraft } from "./leaderDraft";
@@ -702,6 +703,13 @@ function Panel(p: Props) {
             </>
           }
           showComposer={!!p.showLeaderComposer || (!!chat() && !locked())}
+          readOnlyModel={
+            <ComposerModelPicker
+              picker={picker}
+              defaultSelection={chat()?.default_selection ?? p.mission?.leader_selection}
+              readOnly
+            />
+          }
           composer={(contextUsage) => (
             <View class="gap-2">
               <If when={p.showLeaderComposer && chat() && !chat()?.can_message_leader}>
@@ -742,6 +750,9 @@ function Panel(p: Props) {
                 label={p.showLeaderComposer ? "Message Leader" : "Message Specify"}
                 disabled={messageBlocked()}
                 value={text()}
+                permission={
+                  p.mission?.permission_mode ? { mode: p.mission.permission_mode } : undefined
+                }
                 canSend={canSend()}
                 onChange={text.set}
                 onSend={send}

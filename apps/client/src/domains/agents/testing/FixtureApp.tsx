@@ -6,6 +6,7 @@ import { hostOrigin } from "~/shared/host/host-connection";
 import { isInstallation, type AgentInstallation } from "../installation-api";
 import type {
   AgentCatalog,
+  AgentDescriptor,
   AgentPreferences,
   AgentProfile,
   AgentSelection,
@@ -36,6 +37,13 @@ function FixtureApp() {
   if (!isInstallation(notInstalled) || !isInstallation(installing) || !isInstallation(failed))
     throw new Error("Invalid adapter fixture");
   const managedId = "managed-fixture";
+  const managedAgent: AgentDescriptor = {
+    agent_id: managedId,
+    name: "Managed fixture",
+    availability: "unavailable",
+    models: [],
+    options: [],
+  };
   const blank: AgentInstallation = { ...notInstalled, agent_id: managedId },
     running: AgentInstallation = { ...installing, agent_id: managedId },
     failure: AgentInstallation = { ...failed, agent_id: managedId };
@@ -50,17 +58,15 @@ function FixtureApp() {
     wrongReceipt = false;
   function enableAdapters() {
     adapterFixtures.set(true);
+    prefs = {
+      ...prefs,
+      disabled_agent_ids: [...(prefs.disabled_agent_ids ?? []), managedId],
+    };
     catalog = {
       agents: [
         ...catalogFixture.agents,
         { agent_id: "pi", name: "Pi", availability: "unavailable", models: [], options: [] },
-        {
-          agent_id: managedId,
-          name: "Managed fixture",
-          availability: "unavailable",
-          models: [],
-          options: [],
-        },
+        managedAgent,
       ],
     };
   }
@@ -135,20 +141,13 @@ function FixtureApp() {
     if (method === "POST" && path === "/v1/agents/" + managedId + "/probe") {
       writes.update((log) => [...log, { path, body: "" }]);
       const ready = installation.state === "installed";
+      if (ready) managedAgent.availability = "available";
       return response({
         agent_id: managedId,
         status: ready ? "ready" : "unavailable",
         protocol_version: ready ? 1 : null,
         sign_in_hint: null,
-        catalog: ready
-          ? {
-              agent_id: managedId,
-              name: "Managed fixture",
-              availability: "available",
-              models: [],
-              options: [],
-            }
-          : null,
+        catalog: ready ? managedAgent : null,
       });
     }
     if (method === "POST" && path === "/v1/agents/mistral-vibe/probe") {

@@ -1,3 +1,4 @@
+import { isPermissionMode, type PermissionMode } from "~/contracts/permission-mode";
 import type { AgentSelection } from "~/contracts/agent-selection";
 export type { AgentConfiguration, AgentSelection } from "~/contracts/agent-selection";
 
@@ -45,6 +46,7 @@ export interface Mission {
   projects: ProjectBase[];
   leader_selection: AgentSelection;
   leader_attempt: Attempt;
+  permission_mode?: PermissionMode;
 }
 export interface Conflict {
   code: "stale_revision" | "base_changed" | "proposal_approved";
@@ -193,6 +195,7 @@ export function mission(x: unknown): x is Mission {
     uuid(x.proposal_id) &&
     positive(x.proposal_revision) &&
     isMissionPhase(x.phase) &&
+    (x.permission_mode === undefined || isPermissionMode(x.permission_mode)) &&
     isBrief(x.brief) &&
     projects(x.projects, base) &&
     selection(x.leader_selection) &&

@@ -121,6 +121,9 @@ try:
             assert "Sakti tools: none" not in prompt_text
             if mode == "captain_ok":
                 assert "<sakti_project_onboarded" in prompt_text
+                assert prompt_text.count("Code Mode via sakti_codemode:") == 1
+                assert "await codedb.context(" in prompt_text
+                assert prompt_text.index("Code Mode via") < prompt_text.index("Completed Host exchanges (JSON):") < prompt_text.index("Current user message (JSON string):")
             send({"id": mid, "result": {"turn": {"id": "u1", "status": "inProgress"}}})
             if mode == "forbidden_shell_item":
                 send({"method": "item/started", "params": {"threadId": "t1", "turnId": "u1",

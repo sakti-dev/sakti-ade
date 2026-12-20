@@ -19,7 +19,8 @@ mod shared;
 #[cfg(test)]
 use crate::builds::db as shared;
 pub(crate) use shared::{
-    Policy, activity, begin_immediate, codemode, contended, conversation_context, open, plan,
+    Policy, activity, begin_immediate, codemode, contended, conversation_context,
+    mission_permissions, open, plan,
 };
 
 /// Within a version, preserve the individual execute_batch calls. A failure
@@ -91,11 +92,15 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
             "UPDATE worker_leader_notices SET state='uncertain' WHERE state='dispatching'",
             [],
         )?;
-        lifecycle::park(&tx)?;
-        recover_preparations(&tx)?;
         // Feature tables are additive even on a current v15 database. Install
         // and validate them all before dispatch, or roll back the whole step.
         specify_references(&tx)?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-mission-permissions.sql"
+        ))?;
+        tx.prepare("SELECT mission_id,mode FROM mission_permission_modes")?;
+        lifecycle::park(&tx)?;
+        recover_preparations(&tx)?;
         tx.execute_batch(include_str!(
             "../../sql/migrations/startup-project-onboarding.sql"
         ))?;

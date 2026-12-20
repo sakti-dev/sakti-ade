@@ -42,6 +42,14 @@ impl CodemodePortConfig {
     fn source_catalog(&self) -> CodemodeRegistry {
         let mut registry = (*self.registry).clone();
         registry.index_scope = Some(!self.policy.projects.is_empty());
+        let has_authority = self
+            .domain
+            .as_ref()
+            .and_then(|domain| domain.approval_context())
+            .is_some();
+        registry
+            .tools
+            .retain(|name, tool| !tool.is_mcp && (name != "bash" || has_authority));
         registry
     }
 

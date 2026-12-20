@@ -128,22 +128,6 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
     };
     let mut tools = match role {
         Codemode(config) => return vec![super::codemode::port::descriptor_for(config)],
-        Submission {
-            value, inspection, ..
-        } => {
-            let Some(inspection) = inspection else {
-                return vec![value.descriptor()];
-            };
-            let mut tools = vec![tool(
-                "inspect_project",
-                "List tracked paths in a pinned Project directory, or read one tracked text file. Omit path to list the root.",
-                object(json!({"path":text(512)}), &[]),
-            )];
-            if inspection.allow_submission {
-                tools.push(value.descriptor());
-            }
-            return tools;
-        }
         #[cfg(test)]
         Plan { .. } => vec![
             create_mission(),

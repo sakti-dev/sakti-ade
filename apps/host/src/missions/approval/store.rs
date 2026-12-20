@@ -1,5 +1,5 @@
 use super::{Code, Res, STORE, conflict};
-use crate::db;
+use crate::{db, lifecycle_contract::PermissionMode};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sakti_protocol::{
     AgentSelection, ApprovalResult, ApproveMissionProposal, Exploration, LeaderAttempt, Mission,
@@ -155,11 +155,16 @@ pub(super) fn approval_state(
     c: &Connection,
     id: &str,
     review: &ApproveMissionProposal,
+    permission_mode: Option<PermissionMode>,
 ) -> Res<(MissionProposal, Option<Mission>)> {
     let p = proposal(c, id)?;
     if let Some(mid) = &p.mission_id {
         let m = mission(c, mid)?;
-        if m.leader_selection != review.leader_selection {
+        if m.leader_selection != review.leader_selection
+            || (permission_mode.is_some()
+                && db::mission_permissions::initial_mode(c, mid)?
+                    != permission_mode.as_ref().map(label).transpose()?)
+        {
             return Err(Code("request_id_conflict"));
         }
         if m.proposal_revision != review.revision {
@@ -175,6 +180,7 @@ pub(super) fn approve(
     c: &Transaction<'_>,
     mut p: MissionProposal,
     s: AgentSelection,
+    permission_mode: Option<PermissionMode>,
 ) -> Res<ApprovalResult> {
     let id = uuid();
     c.execute("INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -182,6 +188,12 @@ pub(super) fn approve(
     for (i, project) in p.projects.iter().enumerate() {
         c.execute("INSERT INTO mission_members(mission_id,ordinal,project_id,project_json) VALUES(?1,?2,?3,?4)",
             params![id, i as i64, project.project_id, json(project)?])?;
+    }
+    if let Some(mode) = permission_mode {
+        c.execute(
+            "INSERT INTO mission_permission_modes(mission_id,mode) VALUES(?,?)",
+            params![id, label(&mode)?],
+        )?;
     }
     enqueue(c, &id)?;
     let m = mission(c, &id)?;

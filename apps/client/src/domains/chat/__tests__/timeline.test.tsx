@@ -134,6 +134,19 @@ test("timeline only counts a command after approval and dispatch", () => {
   expect(batch?.kind === "work" && summarizeWork(batch.parts)).toBe("Ran 1 command");
 });
 
+test("working time advances while onboarding polls the turn status", async () => {
+  const app = await open("../testing/LiveTimerFixture.tsx", {
+    width: 950,
+    height: 850,
+    platform: "linux",
+    reducedMotion: true,
+    clock: {},
+  });
+  await app.waitFor("text:Working for <1s…");
+  await app.clock!.runFor(2200);
+  expect(app.shows("text:Working for 2s…")).toBe(true);
+});
+
 test("timeline preview uses sibling accordions and keeps the completed reply outside the fold", async () => {
   const app = await open("../testing/TimelinePreview.tsx", {
     width: 950,

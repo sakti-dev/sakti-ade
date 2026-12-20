@@ -487,6 +487,7 @@ async fn default_and_adapter_readiness_plan_proposal_and_exact_leader_options() 
     );
     let mut review = fixture("mission/approve");
     review["leader_selection"] = exact_selection();
+    review["permission_mode"] = json!("full_access");
     let approval = host.post(&url, &review, 201).await;
     let mid = &approval["mission"]["mission_id"];
     assert_eq!(
@@ -498,6 +499,9 @@ async fn default_and_adapter_readiness_plan_proposal_and_exact_leader_options() 
         .poll(&path, |m| m["leader_attempt"]["status"] == "completed")
         .await;
     assert_eq!(mission["leader_selection"], exact_selection());
+    assert_eq!(mission["permission_mode"], "full_access");
+    review["permission_mode"] = json!("ask_for_approval");
+    host.post(&url, &review, 409).await;
     let calls = case.prompts();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[0]["settings"]["model"], "small");

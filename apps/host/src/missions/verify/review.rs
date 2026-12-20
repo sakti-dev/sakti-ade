@@ -171,7 +171,7 @@ impl Ports {
                     let policy = if let Some((port, receipt)) = request.codemode {
                         adapter.harness = port;
                         adapter.verdict = Some(receipt);
-                        "Use sakti_codemode to inspect frozen Project commits. Submit exactly one verify.submit_verdict decision after inspecting evidence. No other transport or text verdict is accepted."
+                        "Use sakti_codemode to inspect frozen Project commits. Inside its code, use verify.commit({project}), verify.diff({project}), and read({project, path}) for pinned evidence. Use the assigned Project ID and omit project only when the grant resolves a single Project. After inspecting the evidence, call verify.submit_verdict exactly once inside sakti_codemode and explain the result in chat. The Host records the verdict from the tool receipt."
                     } else if let Some((grant, read)) = request.verdict {
                         let receipt = VerdictCapture::default();
                         adapter.harness =

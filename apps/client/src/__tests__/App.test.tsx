@@ -21,7 +21,7 @@ test("opening a prepared onboarding Mission starts it and streams its reply", as
   const projectUrl = `${projectsUrl}/${id}/onboarding`;
   const missionId = "bc7afa0f-ba0a-47d0-99ce-ad902caec0de";
   const missionUrl = "http://127.0.0.1:47735/v1/missions/" + missionId;
-  const actions: unknown[] = [];
+  const actions: { permission_mode?: string }[] = [];
   let reply = "I found the API entry point.";
   let finished = false;
   const status = () => ({
@@ -33,6 +33,7 @@ test("opening a prepared onboarding Mission starts it and streams its reply", as
       ? {
           attempt: "kickoff",
           state: finished ? "discussing" : "running",
+          permission_mode: actions[0]?.permission_mode,
           history: [{ user: "Set up this Project.", assistant: reply }],
           draft: null,
           notice: null,
@@ -66,6 +67,9 @@ test("opening a prepared onboarding Mission starts it and streams its reply", as
   });
   const action = "id:captain-composer-dock >> role:button[Open onboarding]";
   await app.waitFor(action);
+  await app.press("label:Permissions");
+  await app.waitFor("label:Full access");
+  await app.press("label:Full access");
   await app.press(action);
   await app.waitFor("Mission · Onboarding");
   expect(app.shows("Run onboarding")).toBe(false);
@@ -83,7 +87,14 @@ test("opening a prepared onboarding Mission starts it and streams its reply", as
   await app.waitFor(action);
   await app.press(action);
   await app.waitFor("Onboarding started");
-  expect(actions).toEqual([{ action: "start", token: "clean-snapshot", commit_existing: false }]);
+  expect(actions).toEqual([
+    {
+      action: "start",
+      token: "clean-snapshot",
+      commit_existing: false,
+      permission_mode: "full_access",
+    },
+  ]);
 });
 
 test("Project onboarding asks what to do with existing changes and confirms the proposal and opens the reviewed file diff", async () => {
@@ -199,7 +210,10 @@ test("Project onboarding asks what to do with existing changes and confirms the 
               },
       }),
       ["POST " + url]: (request) => {
-        expect(JSON.parse(request.body!)).toEqual({ action: "prepare" });
+        expect(JSON.parse(request.body!)).toEqual({
+          action: "prepare",
+          permission_mode: "accept_edits",
+        });
         prepared = true;
         return { status: 200, body: { mission_id: missionId } };
       },

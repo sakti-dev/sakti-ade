@@ -1,3 +1,4 @@
+import type { PermissionControl } from "~/contracts/permission-mode";
 import { cleanup, computed, createMotion, effect, Text, View, type JSX } from "nsh";
 import type { PlanTurn } from "./plan-api";
 import { MissionProposalCard } from "~/domains/mission/proposals/MissionProposalCard";
@@ -36,6 +37,7 @@ export function CaptainScreen(props: {
   conversation: ReturnType<typeof useCaptainConversation>;
   picker: ReturnType<typeof useModelPicker>;
   projectScope?: JSX.Element;
+  permission?: PermissionControl;
   onboardingCard?: JSX.Element;
   settingsOpen?: boolean;
   onOpenMission: (id: string) => void;
@@ -157,6 +159,7 @@ export function CaptainScreen(props: {
                             <MissionProposalCard
                               initial={proposal()}
                               compact
+                              permissionMode={props.permission?.mode}
                               onOpenDocument={openDocument}
                               onOpenMission={props.onOpenMission}
                             />
@@ -185,6 +188,7 @@ export function CaptainScreen(props: {
                   label="Message Captain"
                   value={draft()}
                   canSend={canSend()}
+                  permission={props.permission}
                   projectScope={props.projectScope}
                   picker={picker}
                   defaultSelection={availableDefault()}

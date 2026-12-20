@@ -38,6 +38,9 @@ for line in sys.stdin:
         assert (r["provider"],r["modelId"])==("fixture","large")
     elif op=="prompt":
         assert "sakti_codemode" in r["message"]
+        assert r["message"].count("Code Mode via sakti_codemode:") == 1
+        assert "await codedb.context(" in r["message"]
+        assert r["message"].index("Code Mode via") < r["message"].index("Completed Host exchanges (JSON):") < r["message"].index("Current user message (JSON string):")
     else:
         assert op in ("set_auto_compaction","set_auto_retry")
     send({"type":"response","id":r["id"],"command":op,"success":True,"data":result})

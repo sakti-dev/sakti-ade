@@ -404,15 +404,6 @@ async fn exchange_inner(
             "--offline",
         ]);
     }
-    if input.is_some_and(|input| matches!(input.role, Some(roles::Route::Onboarding))) {
-        // Keep the role in Pi's system message, ahead of provider defaults.
-        // Per-turn repository evidence and chat history remain in the RPC prompt.
-        command
-            .arg("--system-prompt")
-            .arg(sakti_runtime_contract::prompts::with_common(
-                sakti_runtime_contract::prompts::ONBOARDING,
-            ));
-    }
     let bridge = grant
         .map(|grant| toolkits::mcp::Bridge::prepare(&mut command, grant))
         .transpose()

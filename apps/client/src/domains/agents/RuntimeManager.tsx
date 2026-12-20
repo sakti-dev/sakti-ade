@@ -1,23 +1,12 @@
-import { cleanup, signal, Text, View, windowSize, type JSX } from "nsh";
+import { signal, Text, View, windowSize, type JSX } from "nsh";
 import { Button, Switch } from "nsh/base";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { ChoiceField } from "./controls";
 import { ProviderModels } from "./ProviderModels";
 import type { AgentDescriptor } from "./api";
-import {
-  InstallationError,
-  installAgent,
-  installFailure,
-  probeAgent,
-  readInstallation,
-  type AgentInstallation,
-  type AgentProbe,
-  type InstallAgentRequest,
-} from "./installation-api";
+import { installFailure, type AgentInstallation, type AgentProbe } from "./installation-api";
+import { useRuntimeSetups } from "./useRuntimeSetups";
 
-// Preserve an unconfirmed ID across navigation in this Client, not in a saved profile or selection.
-// After process restart, GET recovers any accepted operation. Mounting never submits one.
-const receipts = new Map<string, InstallAgentRequest>();
 function stateText(i: AgentInstallation) {
   switch (i.state) {
     case "not_installed":
@@ -61,45 +50,39 @@ export function RuntimeManager(props: {
 }): JSX.Element {
   const expanded = signal(!!props.embedded),
     target = signal<string | null>(null);
-  const state = signal<AgentInstallation | null>(null),
-    probe = signal<AgentProbe | null>(null);
-  const notice = signal(""),
-    working = signal<"read" | "poll" | "install" | "probe" | null>(null);
-  const enabling = signal(false);
-  const ambiguous = signal(false),
-    stale = signal(false);
-  let life = new AbortController(),
-    timer: ReturnType<typeof setTimeout> | undefined;
-  let enableAfterInstall = false;
-  function stopTimer() {
-    if (timer !== undefined) clearTimeout(timer);
-    timer = undefined;
-  }
-  function stop() {
-    stopTimer();
-    life.abort();
-  }
-  cleanup(stop);
-  const foreground = () => (working() === "poll" ? null : working());
+  const isEnabled = (id: string) => !props.disabledAgentIds?.includes(id);
+  const setups = useRuntimeSetups({
+    disabled: () => props.disabled,
+    embedded: () => !!props.embedded,
+    isEnabled,
+    onProbe: (result) => props.onProbe(result),
+    onEnablement: (id) => props.onEnablement?.(id, true),
+  });
+  const active = () => setups.get(target() ?? "");
+  const state = () => active()?.state() ?? null;
+  const probe = () => active()?.probe() ?? null;
+  const notice = () => active()?.notice() ?? "";
+  const foreground = () => active()?.foreground() ?? null;
   const locked = () => props.disabled || foreground() !== null;
+  const enabling = () => active()?.enabling() ?? false;
+  const ambiguous = () => active()?.ambiguous() ?? false;
+  const mayInstall = () => active()?.mayInstall() ?? false;
   const descriptor = () => props.agents.find((a) => a.agent_id === target());
   const name = () => descriptor()?.name ?? "";
-  const isEnabled = (id: string) => !props.disabledAgentIds?.includes(id);
   const ready = () => descriptor()?.availability === "available";
   const sideBySide = () => windowSize().width >= 960;
   function select(id: string | null) {
-    stop();
-    life = new AbortController();
-    enableAfterInstall = false;
-    enabling.set(false);
+    if (id) setups.open(id);
     target.set(id);
-    state.set(null);
-    probe.set(null);
-    notice.set("");
-    working.set(null);
-    stale.set(false);
-    ambiguous.set(!!id && id !== "pi" && receipts.has(id));
-    if (id && id !== "pi") void refresh();
+  }
+
+  function statusText(agent: AgentDescriptor) {
+    const setup = setups.get(agent.agent_id);
+    if (setup?.enabling()) return "Enabling…";
+    if (setup?.state()?.state === "installing") return "Installing…";
+    if (!isEnabled(agent.agent_id)) return "Disabled";
+    if (agent.availability === "available") return "Available";
+    return agent.availability === "unavailable" ? "Needs setup" : "Unsupported";
   }
   function show() {
     if (locked()) return;
@@ -117,167 +100,6 @@ export function RuntimeManager(props: {
           ? props.agents[0].agent_id
           : null,
     );
-  }
-  function display(i: AgentInstallation) {
-    const previous = state();
-    if (
-      !previous ||
-      previous.state !== i.state ||
-      previous.request_id !== i.request_id ||
-      previous.requested_version !== i.requested_version ||
-      previous.active_version !== i.active_version ||
-      previous.error_code !== i.error_code
-    )
-      state.set(i);
-    stale.set(false);
-    notice.set("");
-    const receipt = receipts.get(i.agent_id);
-    if (
-      receipt &&
-      i.request_id === receipt.request_id &&
-      i.requested_version === receipt.expected_version
-    ) {
-      receipts.delete(i.agent_id);
-    }
-    ambiguous.set(receipts.has(i.agent_id));
-    stopTimer();
-    if (i.state === "installing")
-      timer = setTimeout(() => {
-        timer = undefined;
-        void refresh(true);
-      }, 800);
-    else if (enableAfterInstall && !ambiguous()) {
-      enableAfterInstall = false;
-      if (i.state === "installed") {
-        const scope = life.signal;
-        queueMicrotask(() => {
-          if (!scope.aborted) void check(true);
-        });
-      } else enabling.set(false);
-    }
-  }
-  async function refresh(background = false) {
-    const id = target(),
-      scope = life.signal;
-    if (!id || working() || scope.aborted) return;
-    stopTimer();
-    working.set(background ? "poll" : "read");
-    try {
-      const next = await readInstallation(id, scope);
-      if (!scope.aborted) display(next);
-    } catch (err) {
-      if (!scope.aborted) {
-        enabling.set(false);
-        enableAfterInstall = false;
-        stale.set(true);
-        notice.set(
-          err instanceof InstallationError
-            ? err.message
-            : "Could not read installation status. Refresh to check again.",
-        );
-      }
-    } finally {
-      if (!scope.aborted) working.set(null);
-    }
-  }
-  function mayInstall() {
-    const i = state();
-    return (
-      !!i &&
-      !stale() &&
-      i.state !== "installing" &&
-      (ambiguous() ||
-        (i.state !== "unsupported_platform" &&
-          (i.active_version !== i.requested_version || i.state === "failed")))
-    );
-  }
-  async function install(turnOn = false) {
-    const id = target(),
-      i = state(),
-      scope = life.signal;
-    if (!id || !i || locked() || scope.aborted || !mayInstall()) return;
-    enableAfterInstall = turnOn;
-    const request = receipts.get(id) ?? {
-      request_id: crypto.randomUUID(),
-      expected_version: i.requested_version,
-    };
-    receipts.set(id, request);
-    working.set("install");
-    stopTimer();
-    notice.set("");
-    probe.set(null);
-    try {
-      const next = await installAgent(id, request, scope);
-      if (!scope.aborted) display(next);
-    } catch (err) {
-      if (scope.aborted) return;
-      enabling.set(false);
-      enableAfterInstall = false;
-      if (err instanceof InstallationError && err.code !== "store_unavailable") {
-        receipts.delete(id);
-        ambiguous.set(false);
-        stale.set(true);
-        notice.set(err.message);
-      } else {
-        ambiguous.set(true);
-        notice.set(
-          props.embedded
-            ? "Installation was not confirmed. Refresh status or use the switch to retry."
-            : "Installation was not confirmed. Refresh status or retry the same request.",
-        );
-      }
-    } finally {
-      if (!scope.aborted) working.set(null);
-    }
-  }
-  async function check(turnOn = false) {
-    const id = target(),
-      scope = life.signal;
-    if (!id || locked() || ambiguous() || state()?.state === "installing" || scope.aborted) return;
-    stopTimer();
-    working.set("probe");
-    notice.set("");
-    probe.set(null);
-    let installMissing = false;
-    try {
-      const result = await probeAgent(id, scope);
-      if (!scope.aborted) {
-        installMissing =
-          turnOn &&
-          (result.status === "unavailable" ||
-            (id === "mistral-vibe" && result.status === "incompatible")) &&
-          state()?.active_version == null &&
-          mayInstall();
-        if (!installMissing) {
-          probe.set(result);
-          props.onProbe(result);
-          if (turnOn && result.status === "ready" && !isEnabled(id))
-            await props.onEnablement?.(id, true);
-        }
-      }
-    } catch (err) {
-      if (!scope.aborted)
-        notice.set(
-          err instanceof InstallationError
-            ? err.message
-            : "Could not check this runtime. Try again.",
-        );
-    } finally {
-      if (!scope.aborted) {
-        working.set(null);
-        if (turnOn && !installMissing) enabling.set(false);
-      }
-    }
-    if (installMissing && !scope.aborted) await install(true);
-  }
-  function turnOn() {
-    if (enabling() || (ambiguous() && !mayInstall())) return;
-    enabling.set(true);
-    if (ambiguous()) {
-      void install(true);
-    } else {
-      void check(true);
-    }
   }
   if (props.embedded) {
     const agents = props.agents;
@@ -331,7 +153,6 @@ export function RuntimeManager(props: {
                   <Button
                     accessibilityLabel={"Manage " + agent().name}
                     selected={target() === agent().agent_id}
-                    disabled={props.disabled || working() === "install"}
                     class={
                       "min-h-[56px] gap-0.5 border-b border-border px-3 py-2 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-safe:transition-colors motion-safe:duration-[120ms] " +
                       (target() === agent().agent_id ? "bg-accent" : "hover:bg-accent")
@@ -341,17 +162,7 @@ export function RuntimeManager(props: {
                     }}
                   >
                     <Text class="text-sm font-medium text-foreground">{agent().name}</Text>
-                    <Text class="text-xs text-muted-foreground">
-                      {target() === agent().agent_id && enabling()
-                        ? "Enabling…"
-                        : !isEnabled(agent().agent_id)
-                          ? "Disabled"
-                          : agent().availability === "available"
-                            ? "Available"
-                            : agent().availability === "unavailable"
-                              ? "Needs setup"
-                              : "Unsupported"}
-                    </Text>
+                    <Text class="text-xs text-muted-foreground">{statusText(agent())}</Text>
                   </Button>
                 )}
               </Each>
@@ -364,15 +175,18 @@ export function RuntimeManager(props: {
                 accessibilityLabel={"Enable " + name()}
                 checked={enabling() || (isEnabled(target()!) && ready())}
                 disabled={
-                  !props.onEnablement || locked() || enabling() || state()?.state === "installing"
+                  !props.onEnablement ||
+                  locked() ||
+                  setups.enabling() ||
+                  state()?.state === "installing"
                 }
                 class="min-h-8 flex-row items-center gap-2 rounded-md focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                 trackClass="h-[18px] w-8 justify-center rounded-full bg-input px-[3px] checked:bg-primary"
                 thumbClass="size-3 rounded-full bg-foreground checked:translate-x-[14px] checked:bg-primary-foreground motion-safe:transition-transform motion-safe:duration-[120ms]"
                 onChange={({ checked }) => {
                   const id = target();
-                  if (!id || locked()) return;
-                  if (checked) turnOn();
+                  if (!id || locked() || setups.enabling()) return;
+                  if (checked) active()?.turnOn();
                   else props.onEnablement?.(id, false);
                 }}
               >
@@ -441,7 +255,7 @@ export function RuntimeManager(props: {
                     label="Refresh installation status"
                     variant={props.embedded ? "secondary" : undefined}
                     disabled={locked() || enabling()}
-                    onPress={() => void refresh()}
+                    onPress={() => void active()?.refresh()}
                   />
                 </If>
                 <ActionButton
@@ -450,7 +264,7 @@ export function RuntimeManager(props: {
                   disabled={
                     locked() || enabling() || ambiguous() || state()?.state === "installing"
                   }
-                  onPress={() => void check()}
+                  onPress={() => void active()?.check()}
                 />
                 <If when={!props.embedded && mayInstall()}>
                   <ActionButton
@@ -460,7 +274,7 @@ export function RuntimeManager(props: {
                         : "Install " + name() + " " + state()?.requested_version
                     }
                     disabled={locked()}
-                    onPress={() => void install()}
+                    onPress={() => void active()?.install()}
                   />
                 </If>
               </View>

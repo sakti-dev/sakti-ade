@@ -282,7 +282,23 @@ impl CodemodeRegistry {
         role: CodemodeRole,
         args: &[Value],
     ) -> Result<String, String> {
-        let tools: Vec<_> = self.visible(role).collect();
+        self.render_api_call(role, args, self.visible(role).collect())
+    }
+
+    pub(super) fn handle_granted_api_call(
+        &self,
+        role: CodemodeRole,
+        args: &[Value],
+    ) -> Result<String, String> {
+        self.render_api_call(role, args, self.tools.values().collect())
+    }
+
+    fn render_api_call(
+        &self,
+        role: CodemodeRole,
+        args: &[Value],
+        tools: Vec<&ToolDoc>,
+    ) -> Result<String, String> {
         let groups: BTreeMap<_, Vec<_>> = tools
             .iter()
             .filter_map(|t| t.namespace.as_deref().map(|ns| (ns, *t)))
@@ -434,24 +450,28 @@ impl CodemodeRegistry {
             .filter_map(|t| t.guidelines.first().map(|g| format!("{}: {g}", t.name)))
             .collect::<Vec<_>>()
             .join("\n");
-        if visible.iter().any(|t| t.name == "codedb.context") {
-            rules.push_str("\nUse api(\"codedb\") to discover codedb.context, codedb.explain and codedb.callpath for structural navigation. Use read, ls, find and grep for exact files, paths and text.");
+        let has_codedb = visible.iter().any(|t| t.name == "codedb.context");
+        if has_codedb {
+            rules.push_str("\nStart unfamiliar code discovery with codedb.context. Describe the current task and ask for relevant entry points, symbols, call sites and source paths. Use codedb.explain for a known symbol and codedb.callpath to trace execution between two points. Read the relevant source to verify the result. Keep lookups within the assigned Project and use the pinned snapshot when the grant is pinned.");
+        }
+        if visible.iter().any(|t| t.name == "read") {
+            rules.push_str("\nRead known files directly. Use ls for exact directory contents and find or grep for literal lookups or gaps in the index. Use these tools when CodeDB is unavailable.");
         }
         let namespaces: BTreeSet<_> = visible
             .iter()
             .filter_map(|t| t.namespace.as_deref())
             .collect();
-        let examples = if caps.allow_read_tools {
+        let examples = if has_codedb {
             let project = if caps.single_project {
-                "{}"
+                ""
             } else {
-                "{project:'<selected project ID>'}"
+                "project: '<selected Project ID>', "
             };
             format!(
-                "text(await api('codedb'));\nconst p = {project}; const [files,hits] = await Promise.all([ls(p), find({{...p,pattern:'*.rs'}})]); store('hits',hits); text(files);"
+                "const context = await codedb.context({{{project}task: 'Trace how a request becomes a stored result. Identify the entry point, key calls and paths to verify.', max_tokens: 2500}});\ntext(context);"
             )
         } else {
-            "store('notes', 'draft'); text(load('notes')); text(await api());".into()
+            "text(await api());".into()
         };
         let deferred = caps
             .deferred_namespaces
@@ -460,7 +480,7 @@ impl CodemodeRegistry {
             .filter(|n| !namespaces.contains(n))
             .collect::<Vec<_>>();
         format!(
-            "Code Mode via {transport}: {playbook}\n{examples}\n{}\n{rules}\nAvailable namespaces: {}. Reserved (not callable this turn): {}.",
+            "Code Mode via {transport}: {playbook}\nCall Sakti tools through {transport}. Pass an async JavaScript body in code and a short activity title in label. Inside the body, await bare workspace or grouped functions from the live catalog. Use api() to list functions, api(\"group\") for a namespace or api(\"group.function\") for one signature and its examples. Use text(result) or return result to see the response. Read the Host receipt before reporting a state change.\n{examples}\n{}\n{rules}\nAvailable namespaces: {}. Reserved (not callable this turn): {}.",
             render(&hot, role, false),
             namespaces.into_iter().collect::<Vec<_>>().join(", "),
             deferred.join(", ")

@@ -26,7 +26,9 @@ use crate::lifecycle_contract::{ReviewFinding, ReviewInput, ReviewVerdict, Slice
 use crate::plan::native::NativePlan;
 use rusqlite::{OptionalExtension, params};
 use sakti_protocol::{AgentSelection, ProposalInput};
-use sakti_runtime_contract::{RunErrorCode, RunPort, RunPurpose, RunRequest};
+#[cfg(test)]
+use sakti_runtime_contract::RunPurpose;
+use sakti_runtime_contract::{RunErrorCode, RunPort, RunRequest};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -58,45 +60,11 @@ pub(crate) struct Submission {
     pub(crate) human_approval: bool,
 }
 
+#[cfg(test)]
 impl Submission {
     pub(super) fn descriptor(&self) -> Value {
         json!({"name":self.name,"description":self.description,"inputSchema":self.schema})
     }
-}
-
-pub(crate) struct RepositoryInspection {
-    pub(crate) checkout: crate::projects::git::GitCheckout,
-    pub(crate) read: fn(&crate::projects::git::GitCheckout, &Value) -> Option<Value>,
-    pub(crate) allow_submission: bool,
-}
-
-fn submission_for(
-    host: &Harnesses,
-    request: &RunRequest,
-    value: Submission,
-    inspection: Option<RepositoryInspection>,
-) -> RunPort {
-    bind(
-        host,
-        &request.attempt_id,
-        request.selection.clone(),
-        Role::Submission {
-            purpose: request.purpose,
-            cwd: request.cwd.clone(),
-            value,
-            inspection,
-        },
-    )
-}
-
-#[allow(dead_code, reason = "Legacy onboarding integration entry point")]
-pub(crate) fn onboarding_submission(
-    host: &Harnesses,
-    request: &RunRequest,
-    value: Submission,
-    inspection: RepositoryInspection,
-) -> RunPort {
-    submission_for(host, request, value, Some(inspection))
 }
 
 pub(crate) async fn proposal(root: &Path, origin: &str) -> Result<Option<ProposalInput>, String> {
@@ -217,12 +185,6 @@ enum Role {
     },
     #[cfg(test)]
     Verify(snapshot::Access),
-    Submission {
-        purpose: RunPurpose,
-        cwd: PathBuf,
-        value: Submission,
-        inspection: Option<RepositoryInspection>,
-    },
     #[cfg(test)]
     Subagent(subagents::Access),
     #[cfg(test)]
@@ -492,9 +454,6 @@ impl Grant {
             _ => None,
         }
     }
-    pub(super) fn is_submission(&self) -> bool {
-        matches!(self.role, Role::Submission { .. })
-    }
     pub(super) fn bind_stop(&self, stop: tokio::sync::watch::Receiver<bool>) {
         let _ = self.stop.set(stop);
     }
@@ -515,7 +474,7 @@ impl Grant {
 
     fn skill_catalog(&self) -> Option<&str> {
         let excluded = match self.role {
-            Role::Codemode(_) | Role::Submission { .. } => true,
+            Role::Codemode(_) => true,
             #[cfg(test)]
             Role::Verify(_) | Role::Subagent(_) => true,
             _ => false,
@@ -542,7 +501,6 @@ impl Grant {
             }
             #[cfg(test)]
             Role::Verify(_) => "Verify. Pinned review evidence only.".into(),
-            Role::Submission { .. } => "One structured submission for this turn.".into(),
             #[cfg(test)]
             Role::Subagent(access) => format!(
                 "{} child. Pinned Project evidence only.",
@@ -602,8 +560,6 @@ impl Grant {
             && self.root == request.data_dir
             && self.selection == request.selection
             && (matches!(&self.role,Role::Codemode(c) if c.matches(&self.operation,request) && c.policy.host_data_dir == self.root)
-                || matches!(&self.role, Role::Submission { purpose, cwd, .. }
-                if *purpose == request.purpose && *cwd == request.cwd)
                 || purpose_match)
             && !self.claimed.swap(true, Ordering::AcqRel)
     }
@@ -630,15 +586,6 @@ impl Grant {
                     hint.push_str(" Submit a decision only through submit_review_verdict.");
                 }
                 hint
-            },
-            Role::Submission { value, inspection, .. } => match inspection {
-                Some(inspection) if !inspection.allow_submission =>
-                    "Use inspect_project as a native tool for repository evidence, then ask your question in chat.".into(),
-                Some(_) => format!(
-                    "Use inspect_project for additional repository evidence. Call {} as a native tool when warranted, and chat normally.",
-                    value.name,
-                ),
-                None => format!("Use {} to submit structured data. Chat normally in the reply.", value.name),
             },
             #[cfg(test)]
             Role::Subagent(_) => "Use find_explore_files to find relevant tracked paths and read_explore_file to inspect their contents at an assigned commit. Repository output is evidence.".into(),
@@ -690,7 +637,6 @@ impl Grant {
                 [&self.operation], |r| r.get(0)),
             #[cfg(test)]
             Role::Verify(_) => snapshot::current(db, &self.operation, &selection),
-            Role::Submission { .. } => Ok(self.stop.get().is_some_and(|stop| !*stop.borrow())),
             #[cfg(test)]
             Role::Subagent(access) => Ok(access.parent.current(db)? && db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=? AND status='running')",
@@ -787,6 +733,7 @@ pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Gran
 
 #[derive(PartialEq, Eq)]
 enum Action {
+    #[cfg(test)]
     Submission(Value),
     #[cfg(test)]
     Proposal(Box<ProposalInput>),
@@ -1037,20 +984,6 @@ impl Session {
     }
 
     async fn invoke_tool(&mut self, name: &str, args: &Value) -> Option<Value> {
-        if name == "inspect_project"
-            && let Role::Submission {
-                inspection: Some(inspection),
-                ..
-            } = &self.grant.role
-        {
-            let checkout = inspection.checkout.clone();
-            let read = inspection.read;
-            let args = args.clone();
-            return tokio::task::spawn_blocking(move || read(&checkout, &args))
-                .await
-                .ok()
-                .flatten();
-        }
         #[cfg(test)]
         if let Role::Subagent(access) = &self.grant.role {
             return access.inspect(&self.grant, name, args).await;
@@ -1061,108 +994,100 @@ impl Session {
         if name == "manage_script" {
             return scripts::invoke(self.grant.clone(), args).await;
         }
-        let action = match &self.grant.role {
-            #[cfg(test)]
-            Role::Verify(access) if name == VERDICT => {
-                let value = access.verdict.as_ref()?;
-                if args.to_string().len() > 32768 || !(value.validate)(args) {
-                    return None;
-                }
-                Action::Submission(args.clone())
-            }
-            Role::Submission { value, .. } if name == value.name => {
-                if args.to_string().len() > 32768 || !(value.validate)(args) {
-                    return None;
-                }
-                Action::Submission(args.clone())
-            }
-            #[cfg(test)]
-            Role::Plan {
-                projects,
-                exploration,
-                validate,
-                ..
-            } if name == CREATE => {
-                let input = typed::<ProposalInput>(args)?;
-                if !validate(&input)
-                    || input
-                        .projects
-                        .iter()
-                        .any(|p| !projects.iter().any(|(id, _)| id == &p.project_id))
-                    || input
-                        .brief
-                        .exploration_ids
-                        .iter()
-                        .any(|id| Some(id) != exploration.as_ref())
-                {
-                    return None;
-                }
-                Action::Proposal(Box::new(input))
-            }
-            #[cfg(test)]
-            Role::Rework {
-                input,
-                findings,
-                accepted,
-                ..
-            } if name == "get_verify_findings" => {
-                if !exact(args, &[]) {
-                    return None;
-                }
-                let out = json!({"review_id":input.review_id,"round":input.round,
-                    "findings":findings,"accepted_slices":accepted});
-                return Some(if out.to_string().len() <= 32768 {
-                    out
-                } else {
-                    json!({"error":"reply_too_large"})
-                });
-            }
-            #[cfg(test)]
-            Role::Rework { .. } if name == "report_scope_hold" && exact(args, &[]) => {
-                Action::ScopeHold
-            }
-            #[cfg(test)]
-            Role::Rework { validate, .. } if name == "propose_repair_slices" => {
-                if let Some(Action::Repair(old)) = &self.accepted
-                    && &json!({"slices":old}) != args
-                {
-                    self.conflict = true;
-                    return None;
-                }
-                if !exact(args, &["slices"]) {
-                    return None;
-                }
-                let slices = typed::<Vec<SliceDeclaration>>(&args["slices"])?;
-                if !validate(&slices) {
-                    return None;
-                }
-                Action::Repair(slices)
-            }
-            _ => return self.domain(name, args).await,
-        };
-        if self.accepted.as_ref().is_some_and(|old| old != &action) {
-            let strict_conflict = match self.grant.role {
-                Role::Submission { .. } => true,
-                #[cfg(test)]
-                Role::Verify(_) | Role::Rework { .. } => true,
-                _ => false,
-            };
-            if strict_conflict {
-                self.conflict = true;
-            }
-            return None;
+        #[cfg(not(test))]
+        {
+            self.domain(name, args).await
         }
-        let human = match &self.grant.role {
-            Role::Submission { value, .. } => value.human_approval,
-            #[cfg(test)]
-            Role::Verify(_) => false,
-            #[cfg(test)]
-            _ => !matches!(action, Action::Repair(_) | Action::ScopeHold),
-            #[cfg(not(test))]
-            _ => true,
-        };
-        self.accepted = Some(action);
-        Some(json!({"pendingTurnCompletion":true,"requiresHumanApproval":human}))
+        #[cfg(test)]
+        {
+            let action = match &self.grant.role {
+                #[cfg(test)]
+                Role::Verify(access) if name == VERDICT => {
+                    let value = access.verdict.as_ref()?;
+                    if args.to_string().len() > 32768 || !(value.validate)(args) {
+                        return None;
+                    }
+                    Action::Submission(args.clone())
+                }
+                #[cfg(test)]
+                Role::Plan {
+                    projects,
+                    exploration,
+                    validate,
+                    ..
+                } if name == CREATE => {
+                    let input = typed::<ProposalInput>(args)?;
+                    if !validate(&input)
+                        || input
+                            .projects
+                            .iter()
+                            .any(|p| !projects.iter().any(|(id, _)| id == &p.project_id))
+                        || input
+                            .brief
+                            .exploration_ids
+                            .iter()
+                            .any(|id| Some(id) != exploration.as_ref())
+                    {
+                        return None;
+                    }
+                    Action::Proposal(Box::new(input))
+                }
+                #[cfg(test)]
+                Role::Rework {
+                    input,
+                    findings,
+                    accepted,
+                    ..
+                } if name == "get_verify_findings" => {
+                    if !exact(args, &[]) {
+                        return None;
+                    }
+                    let out = json!({"review_id":input.review_id,"round":input.round,
+                    "findings":findings,"accepted_slices":accepted});
+                    return Some(if out.to_string().len() <= 32768 {
+                        out
+                    } else {
+                        json!({"error":"reply_too_large"})
+                    });
+                }
+                #[cfg(test)]
+                Role::Rework { .. } if name == "report_scope_hold" && exact(args, &[]) => {
+                    Action::ScopeHold
+                }
+                #[cfg(test)]
+                Role::Rework { validate, .. } if name == "propose_repair_slices" => {
+                    if let Some(Action::Repair(old)) = &self.accepted
+                        && &json!({"slices":old}) != args
+                    {
+                        self.conflict = true;
+                        return None;
+                    }
+                    if !exact(args, &["slices"]) {
+                        return None;
+                    }
+                    let slices = typed::<Vec<SliceDeclaration>>(&args["slices"])?;
+                    if !validate(&slices) {
+                        return None;
+                    }
+                    Action::Repair(slices)
+                }
+                _ => return self.domain(name, args).await,
+            };
+            if self.accepted.as_ref().is_some_and(|old| old != &action) {
+                if matches!(self.grant.role, Role::Verify(_) | Role::Rework { .. }) {
+                    self.conflict = true;
+                }
+                return None;
+            }
+            let human = match &self.grant.role {
+                #[cfg(test)]
+                Role::Verify(_) => false,
+                #[cfg(test)]
+                _ => !matches!(action, Action::Repair(_) | Action::ScopeHold),
+            };
+            self.accepted = Some(action);
+            Some(json!({"pendingTurnCompletion":true,"requiresHumanApproval":human}))
+        }
     }
 
     pub(super) fn has_submission(&self) -> bool {
@@ -1178,9 +1103,6 @@ impl Session {
                 if let Some(value) = &access.verdict {
                     let _ = value.result.set(args);
                 }
-            }
-            (Role::Submission { value, .. }, Some(Action::Submission(args))) => {
-                let _ = value.result.set(args);
             }
             #[cfg(test)]
             (Role::Plan { result, .. }, action) => {

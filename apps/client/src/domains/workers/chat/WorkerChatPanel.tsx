@@ -1,4 +1,5 @@
 import { signal, Text, View } from "nsh";
+import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
 import { ChatWindow } from "~/domains/chat/components/ChatWindow";
@@ -255,6 +256,9 @@ export function WorkerChatPanel(props: {
           chat.showComposer() ||
           (props.current && userState() === "stopped" && !!model.current())
         }
+        readOnlyModel={
+          <ComposerModelPicker picker={model.picker} defaultSelection={model.current()} readOnly />
+        }
         empty={
           <Text class="text-sm text-muted-foreground">
             {chat.data() ? "No messages in this attempt." : "Loading Worker chat…"}
@@ -338,7 +342,7 @@ export function WorkerChatPanel(props: {
               canSend={model.canSend()}
               canStop={chat.canStop()}
               onStop={() => void chat.control("stop")}
-              picker={model.current() ? model.picker : undefined}
+              picker={model.picker}
               defaultSelection={model.current()}
               onChange={chat.draft.set}
               onSend={() => model.send()}

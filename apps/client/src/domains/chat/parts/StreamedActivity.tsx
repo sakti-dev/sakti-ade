@@ -112,9 +112,7 @@ function PermissionCard(props: { approval: Approval; running: boolean }) {
       <If when={props.approval.command || props.approval.path}>
         {(target) => <Detail text={target()} />}
       </If>
-      <If when={props.approval.diff_preview}>
-        {(preview) => <Detail text={preview()} />}
-      </If>
+      <If when={props.approval.diff_preview}>{(preview) => <Detail text={preview()} />}</If>
       <If when={issue()}>
         {(message) => <Text class="text-xs text-destructive">{message()}</Text>}
       </If>
@@ -282,10 +280,13 @@ export function StreamedActivity(props: {
   reply: string;
   onOpenExplore?: (run: ExploreRun) => void;
 }) {
-  const timeline = computed(() => projectTimeline(props.frames, props.running));
+  const running = computed(() => props.running);
+  const timeline = computed(() => projectTimeline(props.frames, running()));
   const now = signal(Date.now());
   effect(() => {
-    if (!props.running) return;
+    // Status polling can replace the turn while it is still running.
+    if (!running()) return;
+    now.set(Date.now());
     const timer = setInterval(() => now.set(Date.now()), 1000);
     cleanup(() => clearInterval(timer));
   });

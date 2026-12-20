@@ -57,6 +57,24 @@ mod cases {
     }
     struct Domain(Arc<ApprovalContext>, PathBuf);
     impl DomainDispatcher for Domain {
+        fn docs(
+            &self,
+            _: CodemodeRole,
+        ) -> Vec<harnesses::toolkits::codemode::declarations::ToolDoc> {
+            use harnesses::toolkits::codemode::catalog::{doc, manage_script_doc, object};
+            vec![
+                manage_script_doc(),
+                doc(
+                    "wait_marker",
+                    None,
+                    "Wait for the fixture marker.",
+                    "",
+                    "{}",
+                    object(""),
+                    json!({}),
+                ),
+            ]
+        }
         fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
             Some(self.0.clone())
         }
@@ -245,6 +263,34 @@ mod cases {
     }
     async fn join(j: tokio::task::JoinHandle<SupervisorOutcome>) -> SupervisorOutcome {
         timeout(Duration::from_secs(30), j).await.unwrap().unwrap()
+    }
+    #[tokio::test]
+    async fn onboard_approval_resumes_without_a_build_permission_record() {
+        let mut h = Host::new(Mode::AcceptEdits).await;
+        h.ctx.scope = db::activity::Scope::Onboarding;
+        Arc::make_mut(&mut h.ctx.policy).role = CodemodeRole::ProjectOnboarding;
+        h.ctx.domain = Some(Arc::new(Domain(
+            Arc::new(ApprovalContext {
+                broker: h.broker.clone(),
+                initial_mode: Mode::AcceptEdits,
+                mission_id: "onboarding-mission".into(),
+                can_switch_mode: false,
+                slot_releaser: None,
+                mode_switcher: None,
+            }),
+            h.tree.clone(),
+        )));
+        let (_keep, job) = h.start("return await script.manage({action:'status'})", 10000);
+        let card = h.card().await;
+        assert!(!card.can_switch_mode);
+        assert_eq!(
+            h.post(&card.approval_id, json!({"decision":"approve_once"}))
+                .await,
+            200
+        );
+        let outcome = join(job).await;
+        assert_eq!(outcome.status, CodemodeScriptStatus::Completed);
+        assert!(outcome.model_text.contains("managed"));
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fifo_deny_note_resume_without_rerunning_and_pause_both_clocks() {

@@ -374,11 +374,12 @@ impl Supervisor {
         };
         let mut namespaces = BTreeSet::new();
         let authority = ctx.domain.as_ref().and_then(|d| d.approval_context());
-        for t in ctx
+        let core_tools = ctx
             .registry
             .visible(role)
             .filter(|t| !t.is_mcp && (t.name != "bash" || authority.is_some()))
-        {
+            .collect::<Vec<_>>();
+        for t in &core_tools {
             catalog.tools.push(t.name.clone());
             namespaces.extend(t.namespace.clone());
         }
@@ -443,20 +444,22 @@ impl Supervisor {
         // Discovery is per-run and separate from the core executor. Documented domain
         // names never enter the registry which authorizes a core filesystem binding.
         let mut discovery = CodemodeRegistry {
-            tools: ctx.registry.tools.clone(),
+            tools: core_tools
+                .into_iter()
+                .map(|tool| (tool.name.clone(), tool.clone()))
+                .collect(),
             namespaces: ctx.registry.namespaces.clone(),
             locks: Default::default(),
             edits: Default::default(),
             index_scope: ctx.registry.index_scope,
         };
-        if authority.is_none() {
-            discovery.tools.remove("bash");
-        }
         if let Some(d) = &ctx.domain {
+            let mut documented = BTreeSet::new();
             for doc in d.docs(role) {
                 if !domains.contains(&doc.name)
                     || doc.is_mcp
                     || discovery.tools.contains_key(&doc.name)
+                    || doc.namespace.as_deref() != doc.name.split_once('.').map(|(ns, _)| ns)
                 {
                     return Err("invalid domain declaration".into());
                 }
@@ -470,7 +473,11 @@ impl Supervisor {
                         )
                     });
                 }
+                documented.insert(doc.name.clone());
                 discovery.tools.insert(doc.name.clone(), doc);
+            }
+            if documented != domains {
+                return Err("missing domain declaration".into());
             }
         }
         catalog.namespaces.extend(namespaces);
@@ -790,7 +797,7 @@ impl Calls {
                     HelperToHost::Finished(result) => return Ok(result),
                     HelperToHost::DiscoveryCall{call_id,args} => {
                         self.check_id(call_id)?;
-                        let outcome = match r.discovery.handle_api_call(r.ctx.policy.role,&args) {
+                        let outcome = match r.discovery.handle_granted_api_call(r.ctx.policy.role,&args) {
                             Ok(text)=> DiscoveryOutcome::Ok{text}, Err(message)=>DiscoveryOutcome::Err{message}
                         };
                         input.send(HostToHelper::DiscoveryResult{call_id,outcome}).await.map_err(err)?;

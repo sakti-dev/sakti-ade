@@ -3,6 +3,7 @@ mod board;
 mod checks;
 mod http;
 mod store;
+use crate::lifecycle_contract::PermissionMode;
 pub(crate) use http::router;
 use rusqlite::{Transaction, TransactionBehavior};
 use sakti_protocol::{
@@ -354,12 +355,13 @@ impl Missions {
         &self,
         id: String,
         req: ApproveMissionProposal,
+        permission_mode: Option<PermissionMode>,
     ) -> Res<(bool, ApprovalResult)> {
         checks::id(&id)?;
         let key = id.clone();
         let reviewed = req.clone();
         let (proposal, replay) = self
-            .read(move |c| store::approval_state(c, &key, &reviewed))
+            .read(move |c| store::approval_state(c, &key, &reviewed, permission_mode))
             .await?;
         if let Some(mission) = replay {
             return Ok((false, ApprovalResult { proposal, mission }));
@@ -368,7 +370,7 @@ impl Missions {
         let result = self
             .write(move |c| {
                 // A concurrent successful approval wins, even if our Git/profile check failed.
-                let (p, replay) = store::approval_state(c, &id, &req)?;
+                let (p, replay) = store::approval_state(c, &id, &req, permission_mode)?;
                 if let Some(mission) = replay {
                     return Ok((
                         false,
@@ -382,7 +384,10 @@ impl Missions {
                 if !changes.is_empty() {
                     return Err(conflict(ProposalConflictCode::BaseChanged, &p, changes));
                 }
-                Ok((true, store::approve(c, p, req.leader_selection)?))
+                Ok((
+                    true,
+                    store::approve(c, p, req.leader_selection, permission_mode)?,
+                ))
             })
             .await?;
         if result.0 {

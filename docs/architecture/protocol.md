@@ -52,6 +52,10 @@ Prepare and Start require an available default agent before creating the Mission
 
 Complete rechecks the review and fast-forwards the local branch used to start onboarding. A changed target, conflicting local edits, or changed reviewed worktree returns `409` with a user-facing message. Unrelated changes in the original checkout remain separate. Role preferences take effect when the Mission reaches Done. Runtime startup loads the selected installations only for the role and Project in scope.
 
+The Captain card includes its selected `permission_mode` in Onboarding Prepare or Start. Accepted values are `ask_for_approval`, `accept_edits`, and `full_access`. A new Onboarding session snapshots the value and returns it in `session.permission_mode`. Opening an existing session keeps its saved choice. Between turns, send `{"action":"set_permission_mode","attempt":"<current attempt>","permission_mode":"full_access"}` to change the mode. A stale attempt or active turn returns `409`. Individual tool approval and the human Complete action are independent.
+
+The Client includes the same Captain preference in the human `POST /v1/mission-proposals/{id}/approval` request. The Host saves it with the resulting Mission and applies it during Specify. When the Build lifecycle starts, the saved mode seeds the Worker permission policy. Mission detail exposes the effective `permission_mode`, including later Build mode changes made through the Worker permission endpoint.
+
 ## Sakti-managed skills
 
 The loopback Host accepts explicit installs from a public GitHub repository. The request selects a skill by its catalog slug. Client responses include `id`, `source`, `slug`, `name`, and `enabled`. Managed files live in the Host data directory. Enablement is a local preference for later runtime delivery.

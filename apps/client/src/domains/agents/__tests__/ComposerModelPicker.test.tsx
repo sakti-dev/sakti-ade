@@ -118,7 +118,13 @@ test("Captain sends the selected model and options and keeps a rejected draft", 
   await app.waitFor("label:Search models", { state: "gone" });
   await app.press("label:Permissions");
   await app.waitFor("Ask for approval");
-  expect(app.enabled("label:Full access")).toBe(false);
+  expect(app.accessibility("label:Accept edits")?.selected).toBe(true);
+  expect(app.enabled("label:Full access")).toBe(true);
+  await app.press("label:Full access");
+  await app.waitFor("Ask for approval", { state: "gone" });
+  await app.press("label:Permissions");
+  await app.waitFor("label:Full access");
+  expect(app.accessibility("label:Full access")?.selected).toBe(true);
   await app.keyboard.press("escape");
   await app.waitFor("Ask for approval", { state: "gone" });
   expect(app.value("id:plan-message")).toBe("Keep this draft");

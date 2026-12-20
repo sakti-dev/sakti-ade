@@ -1,3 +1,6 @@
+import type { PermissionMode } from "~/contracts/permission-mode";
+import { useModelPicker } from "~/domains/agents/useModelPicker";
+import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
 import { signal, Text, View } from "nsh";
 import { ChatComposer } from "~/domains/chat/components/ChatComposer";
 import { ChatTurn } from "~/domains/chat/components/ChatTurn";
@@ -18,6 +21,9 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
     useProjectOnboarding({ missionId: props.missionId });
   const tabs = signal<ChatDocument[]>([]);
   const selected = signal("chat");
+  const picker = useModelPicker(undefined, ({ agent_id }) =>
+    ["pi", "codex", "mistral-vibe"].includes(agent_id),
+  );
   function open(document: ChatDocument) {
     tabs.update((items) => [...items.filter((tab) => tab.id !== document.id), document]);
     selected.set(document.id);
@@ -27,6 +33,22 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
     const run = session();
     return run && (run.state === "discussing" || run.state === "failed") ? run.proposal : null;
   };
+  const permission = () => {
+    const run = session();
+    if (!run) return undefined;
+    const editable = !busy() && ["ready", "discussing", "failed"].includes(run.state);
+    return {
+      mode: run.permission_mode ?? "accept_edits",
+      onChange: editable
+        ? (mode: PermissionMode) =>
+            void submit({
+              action: "set_permission_mode",
+              attempt: run.attempt,
+              permission_mode: mode,
+            })
+        : undefined,
+    } as const;
+  };
   const turns = () =>
     (session()?.history ?? []).map((entry, index, history) => ({
       ...entry,
@@ -34,9 +56,11 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
       // The Host creates the first exchange when onboarding starts.
       kickoff: index === 0,
       status:
-        index === history.length - 1 && session()?.state === "running"
-          ? ("running" as const)
-          : ("completed" as const),
+        index === history.length - 1 && session()?.state === "failed"
+          ? ("failed" as const)
+          : index === history.length - 1 && session()?.state === "running"
+            ? ("running" as const)
+            : ("completed" as const),
     }));
 
   return (
@@ -68,7 +92,26 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
           transcriptId="onboarding-transcript"
           composerId="onboarding-composer-dock"
           label="Project Onboarding conversation"
+          context={{
+            title: "Project Onboarding",
+            turns: turns()
+              .filter((turn) => turn.turn_id)
+              .map((turn) => ({
+                id: turn.id,
+                userText: turn.user,
+                reply: turn.assistant,
+                status: turn.status,
+                selection: turn.selection,
+              })),
+          }}
           showComposer={!!session() && session()?.state !== "done"}
+          readOnlyModel={
+            <ComposerModelPicker
+              picker={picker}
+              defaultSelection={turns().at(-1)?.selection}
+              readOnly
+            />
+          }
           renderTurn={(turn) => (
             <ChatTurn
               onOpenExplore={(run) =>
@@ -83,7 +126,12 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
                 userText: turn().kickoff ? null : turn().user,
                 author: "Onboarding agent",
                 reply: turn().assistant,
-                stream: stream().get(turn().id),
+                stream:
+                  turn().status === "failed" && !turn().assistant
+                    ? stream()
+                        .get(turn().id)
+                        ?.filter(({ event }) => event.type !== "text_delta")
+                    : stream().get(turn().id),
                 status: turn().status,
               }}
               opening={
@@ -234,7 +282,7 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
               </If>
             </If>
           }
-          composer={() => (
+          composer={(contextUsage) => (
             <View class="gap-2">
               <If when={issue() || session()?.notice}>
                 <Text class="text-sm text-destructive">{issue() || session()?.notice}</Text>
@@ -242,11 +290,15 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
               <ChatComposer
                 inputId="onboarding-message"
                 label="Message Onboarding agent"
+                picker={picker}
+                defaultSelection={turns().at(-1)?.selection}
+                contextUsage={contextUsage}
                 value={text()}
+                permission={permission()}
                 disabled={busy() || session()?.state === "running"}
                 canSend={!busy() && session()?.state !== "running" && !!text().trim()}
                 onChange={text.set}
-                onSend={send}
+                onSend={() => send(picker.selection() ?? turns().at(-1)?.selection)}
               />
             </View>
           )}

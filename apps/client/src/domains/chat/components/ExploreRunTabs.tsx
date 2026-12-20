@@ -5,6 +5,9 @@ import { subagentLabel } from "../parts/ExploreRunRow";
 import { ChatTurn } from "./ChatTurn";
 import { useChatStream } from "../useChatStream";
 import { ChatWindow } from "./ChatWindow";
+import { ComposerModelPicker } from "~/domains/agents/ComposerModelPicker";
+import { useModelPicker } from "~/domains/agents/useModelPicker";
+import { ChatContextMode } from "~/domains/context/chat-context-mode";
 
 const parent = "parent:chat";
 
@@ -118,6 +121,8 @@ export function ExploreRunTabs(props: {
 
 export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }) {
   const stream = useChatStream(() => ({ scope: "subagent", id: props.run.id }));
+  const picker = useModelPicker();
+  const contextOpen = signal(false);
   const status = () => {
     if (props.run.status !== "running") return props.run.status;
     const end = stream()
@@ -131,26 +136,40 @@ export function ExploreTranscript(props: { run: ExploreRun; assignedBy: string }
         : "failed";
   };
   return (
-    <ChatWindow
-      turns={[props.run]}
-      keyOf={(item) => item.id}
-      transcriptId={"explore-transcript-" + props.run.id}
-      label={subagentLabel(props.run) + " transcript: " + props.run.title}
-      composerId={"explore-composer-" + props.run.id}
-      showComposer={false}
-      renderTurn={(item) => (
-        <ChatTurn
-          userLabel={"Assigned by " + props.assignedBy}
-          turn={{
-            id: item().id,
-            author: subagentLabel(item()),
-            userText: item().task,
-            reply: item().reply,
-            stream: stream().get(item().id),
-            status: status(),
-          }}
-        />
-      )}
-    />
+    <ChatContextMode.Provider value={contextOpen}>
+      <ChatWindow
+        turns={[props.run]}
+        keyOf={(item) => item.id}
+        transcriptId={"explore-transcript-" + props.run.id}
+        label={subagentLabel(props.run) + " transcript: " + props.run.title}
+        composerId={"explore-composer-" + props.run.id}
+        showComposer={false}
+        readOnlyModel={<ComposerModelPicker picker={picker} readOnly />}
+        context={{
+          title: props.run.title,
+          turns: [
+            {
+              id: props.run.id,
+              userText: props.run.task,
+              reply: props.run.reply,
+              status: status(),
+            },
+          ],
+        }}
+        renderTurn={(item) => (
+          <ChatTurn
+            userLabel={"Assigned by " + props.assignedBy}
+            turn={{
+              id: item().id,
+              author: subagentLabel(item()),
+              userText: item().task,
+              reply: item().reply,
+              stream: stream().get(item().id),
+              status: status(),
+            }}
+          />
+        )}
+      />
+    </ChatContextMode.Provider>
   );
 }

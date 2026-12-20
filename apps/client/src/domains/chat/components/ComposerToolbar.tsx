@@ -1,10 +1,12 @@
 import { colorScheme, Image, signal, Text, View, windowSize, type JSX } from "nsh";
 import { Button } from "nsh/base";
+import type { PermissionControl } from "~/contracts/permission-mode";
 import theme from "~/theme.json";
 import { Tooltip } from "~/shared/ui/Tooltip";
 import { InWindowPopover } from "~/shared/ui/InWindowPopover";
 
 const glyphs = {
+  check: "M5 12l4 4L19 6",
   clip: "M20 11.5l-7.8 7.8a4.4 4.4 0 0 1-6.2-6.2l8.3-8.3a2.8 2.8 0 0 1 4 4l-8.1 8.1a1.2 1.2 0 0 1-1.7-1.7l7.4-7.4",
   shield: "m12 3 7 3v5c0 4-3.5 7.5-7 10-3.5-2.5-7-6-7-10V6l7-3Zm0 5v4m0 3h.01",
   hand: "M7 11V6a1.5 1.5 0 0 1 3 0v4-6a1.5 1.5 0 0 1 3 0v6-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 1 1 3 0v5a7 7 0 0 1-14 1l-1-2a1.5 1.5 0 0 1 3-1Z",
@@ -20,9 +22,12 @@ type IconName = keyof typeof glyphs;
 function ComposerIcon(props: { name: IconName; emphasized?: boolean; size?: number }) {
   const source = () => {
     const colors = theme.cssVars[colorScheme()];
-    const stroke = props.emphasized
-      ? colors[props.name === "stop" ? "foreground" : "primary-foreground"]
-      : colors["muted-foreground"];
+    const stroke =
+      props.name === "check"
+        ? colors.primary
+        : props.emphasized
+          ? colors[props.name === "stop" ? "foreground" : "primary-foreground"]
+          : colors["muted-foreground"];
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="${glyphs[props.name]}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     return "data:image/svg+xml," + encodeURIComponent(svg);
   };
@@ -38,13 +43,14 @@ function ComposerIcon(props: { name: IconName; emphasized?: boolean; size?: numb
 const iconButton =
   "size-[29px] shrink-0 items-center justify-center rounded-md hover:bg-muted aria-expanded:bg-muted focus-visible:ring-2 focus-visible:ring-ring";
 const permissions = [
-  { label: "Ask for approval", icon: "hand" },
-  { label: "Accept edits", icon: "edit" },
-  { label: "Full access", icon: "shield" },
+  { mode: "ask_for_approval", label: "Ask for approval", icon: "hand" },
+  { mode: "accept_edits", label: "Accept edits", icon: "edit" },
+  { mode: "full_access", label: "Full access", icon: "shield" },
 ] as const;
 
-function PermissionsMenu() {
+function PermissionsMenu(props: { permission?: PermissionControl }) {
   const open = signal(false);
+  const selectedMode = () => permissions.find(({ mode }) => mode === props.permission?.mode);
   return (
     <InWindowPopover
       width={206}
@@ -53,24 +59,44 @@ function PermissionsMenu() {
       open={open()}
       onOpenChange={open.set}
       triggerClass={iconButton}
-      trigger={<ComposerIcon name="shield" />}
+      trigger={<ComposerIcon name={selectedMode()?.icon ?? "shield"} />}
     >
-      <View class="p-[5px]">
+      <View class="gap-0.5 p-[5px]">
         <Each of={permissions} key={(mode) => mode.label}>
-          {(mode) => (
-            <Button
-              disabled
-              accessibilityLabel={mode().label}
-              class="min-h-7 flex-row items-center gap-[7px] rounded-md px-[7px] py-1"
-            >
-              <ComposerIcon name={mode().icon} size={14} />
-              <Text class="text-xs text-muted-foreground">{mode().label}</Text>
-            </Button>
-          )}
+          {(mode) => {
+            const selected = () => props.permission?.mode === mode().mode;
+            return (
+              <Button
+                disabled={!props.permission?.onChange}
+                selected={selected()}
+                accessibilityLabel={mode().label}
+                class={
+                  "min-h-7 flex-row items-center gap-[7px] rounded-md px-[7px] py-1 " +
+                  (selected() ? "bg-accent" : "hover:bg-muted")
+                }
+                onPress={() => {
+                  if (!props.permission?.onChange) return;
+                  if (!selected()) props.permission.onChange(mode().mode);
+                  open.set(false);
+                }}
+              >
+                <ComposerIcon name={mode().icon} size={14} />
+                <Text
+                  class={
+                    selected()
+                      ? "grow text-xs font-semibold text-foreground"
+                      : "grow text-xs text-muted-foreground"
+                  }
+                >
+                  {mode().label}
+                </Text>
+                <If when={selected()}>
+                  <ComposerIcon name="check" size={14} />
+                </If>
+              </Button>
+            );
+          }}
         </Each>
-        <Text class="px-[7px] py-1 text-xs text-muted-foreground">
-          Permissions are set by the Host.
-        </Text>
       </View>
     </InWindowPopover>
   );
@@ -84,6 +110,7 @@ export function ComposerToolbar(props: {
   onSend: () => void;
   modelPicker: JSX.Element;
   projectScope?: JSX.Element;
+  permission?: PermissionControl;
   contextUsage?: JSX.Element;
 }) {
   const wide = () => windowSize().width >= 560;
@@ -102,7 +129,7 @@ export function ComposerToolbar(props: {
           <Button accessibilityLabel="Attach a file" disabled class={iconButton}>
             <ComposerIcon name="clip" />
           </Button>
-          <PermissionsMenu />
+          <PermissionsMenu permission={props.permission} />
         </If>
         {props.projectScope}
       </View>

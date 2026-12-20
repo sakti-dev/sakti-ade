@@ -15,6 +15,7 @@ export function ChatWindow<T>(props: {
   composerId: string;
   composer?: (contextUsage?: JSX.Element) => JSX.Element;
   showComposer: boolean;
+  readOnlyModel?: JSX.Element;
   checkpoint?: JSX.Element;
   introduction?: JSX.Element;
   empty?: JSX.Element;
@@ -56,7 +57,9 @@ export function ChatWindow<T>(props: {
           renderTurn={props.renderTurn}
           testID={props.transcriptId}
           label={props.label}
-          clearance={props.showComposer ? dockHeight() : hasContext() ? 48 : 12}
+          clearance={
+            props.showComposer ? dockHeight() : hasContext() || props.readOnlyModel ? 48 : 12
+          }
           checkpoint={props.checkpoint}
           introduction={props.introduction}
           empty={props.empty}
@@ -73,8 +76,11 @@ export function ChatWindow<T>(props: {
             </View>
           </View>
         </If>
-        <If when={hasContext() && !props.showComposer}>
-          <View class="absolute bottom-3 right-4">{contextUsage()}</View>
+        <If when={!props.showComposer && (hasContext() || props.readOnlyModel)}>
+          <View class="absolute bottom-3 right-4 flex-row items-center gap-1">
+            {props.readOnlyModel}
+            <If when={hasContext()}>{contextUsage()}</If>
+          </View>
         </If>
       </View>
       <If when={contextOpen() ? props.context : undefined}>

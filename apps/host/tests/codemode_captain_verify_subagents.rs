@@ -306,6 +306,18 @@ struct ChildProvider {
     bind: BindChild,
 }
 impl DomainDispatcher for ChildProvider {
+    fn docs(&self, _: CodemodeRole) -> Vec<harnesses::toolkits::codemode::declarations::ToolDoc> {
+        use harnesses::toolkits::codemode::catalog::{doc, object};
+        vec![doc(
+            "subagent.run",
+            Some("subagent"),
+            "Launch a fixture child.",
+            "",
+            "{preset:'explore',task:'Read source'}",
+            object("preset:s task:s"),
+            json!({}),
+        )]
+    }
     fn names(&self, _: CodemodeRole) -> Vec<String> {
         vec!["subagent.run".into()]
     }

@@ -12,6 +12,7 @@ use axum::{
     routing::get,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::prompts;
 use sakti_runtime_contract::{ContextExchange, RunEvent, RunPurpose, RunRequest};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ use uuid::Uuid;
 use crate::{
     agents::Agents,
     db,
+    lifecycle_contract::PermissionMode,
     projects::{git::GitCheckout, workflow_skills},
 };
 
@@ -98,6 +100,8 @@ struct Service {
 struct Exchange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<AgentSelection>,
     user: String,
     assistant: String,
 }
@@ -124,6 +128,8 @@ struct ReadyPayload {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Session {
+    #[serde(default = "default_permission_mode")]
+    permission_mode: PermissionMode,
     branch: String,
     attempt: String,
     state: Phase,
@@ -167,8 +173,11 @@ enum Phase {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
-    Prepare,
+    Prepare {
+        permission_mode: Option<PermissionMode>,
+    },
     Start {
+        permission_mode: Option<PermissionMode>,
         // Older Clients still include both fields. Neither authorizes a commit.
         #[serde(default, rename = "token")]
         _token: Option<String>,
@@ -177,6 +186,11 @@ enum Action {
     },
     Message {
         text: String,
+        selection: Option<AgentSelection>,
+    },
+    SetPermissionMode {
+        attempt: String,
+        permission_mode: PermissionMode,
     },
     Confirm {
         proposal_id: String,
@@ -193,6 +207,7 @@ enum Action {
 }
 
 struct Turn {
+    permission_mode: PermissionMode,
     draft_workflow_skills: Option<[Vec<String>; 4]>,
     repo: GitCheckout,
     policy: Arc<crate::harnesses::toolkits::workspace::paths::PathPolicy>,
@@ -204,8 +219,7 @@ enum Next {
     Run(Box<RunRequest>, Box<Turn>),
 }
 
-const INITIAL: &str = "Investigate this Project and discuss its setup with me.";
-const ROLE: &str = "You are the Project Onboarding agent. Inspect actual source, AGENTS.md, docs, scripts and CI through the granted Code Mode interface (including read, ls, find, grep, codedb.*, and approved sandboxed bash with a private read-only Git view). Cite what you read. Ask about material workflow choices, including required skills in Captain/Specify/Build/Verify order. Write agreed changes directly in the isolated draft with hashline_edit, apply_patch, edit, or write. Main-checkout dirty paths are evidence, not instructions: explain that they are excluded from this draft and may simply be left untouched. Before drafting edits, ask whether to leave them or propose committing them with a meaningful message via onboarding.commit_existing_changes. Only the separate human confirmation commits those bytes. Never infer confirmation from chat. Use onboarding.ready with a concise useful Captain handoff for reviewed Changes; Complete is a human action. Use allow_no_changes only for an explicit user decision to keep existing setup. Follow-up turns can revise the same draft.";
+const INITIAL: &str = "Start by investigating this checkout with sakti_codemode. Call a repository discovery function before replying. Read AGENTS.md if present, then inspect representative entry points, a test or CI workflow, and the scripts or manifests that describe how this project runs. Report what you learned with repository paths and ask me to confirm or correct your understanding. Save setup recommendations for the discussion that follows.";
 const MAX_REPLY_BYTES: usize = 32 * 1024;
 
 pub(crate) fn router(
@@ -389,6 +403,7 @@ async fn status(
         if let Some(session) = session {
             let mut visible = json!({
                 "state": session.state, "attempt": session.attempt, "history": session.history,
+                "permission_mode":session.permission_mode,
                 "notice": session.notice,"branch":session.branch.trim_start_matches("refs/heads/"),
                 "workflow_summary":session.workflow.as_ref().map(|w|w.notes()),
                 "dirty_checkout":session.dirty_checkout.as_ref().map(|x|&x.entries),
@@ -432,7 +447,7 @@ fn insert_mission(conn: &Connection, project: &str, mission: &str) -> Result<()>
     Ok(())
 }
 
-async fn selected(service: &Service) -> Result<sakti_protocol::AgentSelection> {
+async fn selected(service: &Service, explicit: Option<AgentSelection>) -> Result<AgentSelection> {
     #[cfg(test)]
     if service.driver.is_some() {
         return Ok(fixture::selection());
@@ -442,10 +457,12 @@ async fn selected(service: &Service) -> Result<sakti_protocol::AgentSelection> {
         .preferences()
         .await
         .map_err(|_| Error::Store)?;
-    let selected = prefs
-        .default_selection
+    let selected = explicit
+        .or(prefs.default_selection)
         .or(prefs.plan_selection)
         .ok_or(Error::Runtime)?;
+    crate::harnesses::roles::codemode_ready(&selected.configuration.agent_id)
+        .map_err(|_| Error::Runtime)?;
     service
         .agents
         .validate(selected, true)
@@ -458,13 +475,10 @@ async fn mutate(
     RoutePath(project): RoutePath<String>,
     Json(action): Json<Action>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let selection = if matches!(
-        action,
-        Action::Prepare | Action::Start { .. } | Action::Message { .. }
-    ) {
-        Some(selected(&service).await?)
-    } else {
-        None
+    let selection = match &action {
+        Action::Prepare { .. } | Action::Start { .. } => Some(selected(&service, None).await?),
+        Action::Message { selection, .. } => Some(selected(&service, selection.clone()).await?),
+        _ => None,
     };
     let lock = {
         let mut mutations = service.mutations.lock().await;
@@ -498,7 +512,7 @@ async fn mutate(
         let existing = mission_id(&conn, &key)?;
         let id = match existing {
             Some(id) => id,
-            None if matches!(&action, Action::Prepare|Action::Start { .. }) => {
+            None if matches!(&action, Action::Prepare { .. }|Action::Start { .. }) => {
                 let id = Uuid::new_v4().to_string();
                 insert_mission(&conn, &key, &id)?;
                 id
@@ -518,16 +532,17 @@ async fn mutate(
             }
         }
         let (mut session, prompt) = match action {
-            Action::Prepare if saved.is_some() => return Ok((id, Next::Idle("prepared"))),
+            Action::Prepare { .. } if saved.is_some() => return Ok((id, Next::Idle("prepared"))),
             Action::Start { commit_existing: true, .. } => return Err(Error::Conflict),
-            Action::Prepare|Action::Start { .. } => {
+            Action::Prepare { permission_mode } | Action::Start { permission_mode, .. } => {
                 if saved.is_some() {
                     return Err(Error::Conflict);
                 }
-                let session = start_session(&repo, &path)?;
+                let mut session = start_session(&repo, &path)?;
+                session.permission_mode = permission_mode.unwrap_or_else(default_permission_mode);
                 (session, INITIAL.to_owned())
             }
-            Action::Message { text } => {
+            Action::Message { text, .. } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
                 if s.pending_dirty_commit.as_ref().is_some_and(|p| p.authorized_oid.is_some()) || s.integration_oid.is_some()
                     || !matches!(s.state, Phase::Ready|Phase::Discussing|Phase::Failed) {
@@ -550,6 +565,16 @@ async fn mutate(
                 s.pending_dirty_commit = None;
                 s.ready_payload = None;
                 (s, text)
+            }
+            Action::SetPermissionMode { attempt, permission_mode } => {
+                let mut s = saved.ok_or(Error::Conflict)?;
+                if s.attempt != attempt || s.integration_oid.is_some()
+                    || !matches!(s.state, Phase::Ready | Phase::Discussing | Phase::Failed) {
+                    return Err(Error::Conflict);
+                }
+                s.permission_mode = permission_mode;
+                save(&conn, &key, &s)?;
+                return Ok((id, Next::Idle("permission_mode_saved")));
             }
             Action::Confirm { proposal_id } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
@@ -619,13 +644,14 @@ async fn mutate(
             projects: vec![crate::harnesses::toolkits::workspace::paths::ProjectMount { project_id: key.clone(), name, worktree_root: path, pinned_commit: None }],
             other_registered_project_roots: others, allowed_external_roots: None,
         });
-        let turn = Turn { draft_workflow_skills: session.draft_workflow_skills.clone(), repo, base, branch: session.branch.clone(), policy };
+        let turn = Turn { permission_mode: session.permission_mode, draft_workflow_skills: session.draft_workflow_skills.clone(), repo, base, branch: session.branch.clone(), policy };
         session.attempt = attempt.clone();
         session.state = Phase::Running;
         session.notice = None;
-        session.history.push(Exchange { turn_id: Some(attempt.clone()), user: prompt.clone(), assistant: String::new() });
-        let request = RunRequest { attempt_id: attempt, selection: selection.ok_or(Error::Runtime)?, data_dir: (*root).clone(), cwd,
-            purpose: RunPurpose::Onboarding, instructions: format!("{}\nMain checkout (evidence only): {dirty_context}\nEnabled workflow choices:\n{skills}", prompts::with_common(ROLE)), history, prompt };
+        let selection = selection.ok_or(Error::Runtime)?;
+        session.history.push(Exchange { turn_id: Some(attempt.clone()), selection: Some(selection.clone()), user: prompt.clone(), assistant: String::new() });
+        let request = RunRequest { attempt_id: attempt, selection, data_dir: (*root).clone(), cwd,
+            purpose: RunPurpose::Onboarding, instructions: format!("{}\nMain checkout (evidence only): {dirty_context}\nEnabled workflow choices:\n{skills}", prompts::with_common(prompts::ONBOARDING)), history, prompt };
         save(&conn, &key, &session)?;
         Ok((id, Next::Run(Box::new(request), Box::new(turn))))
     }).await?;
@@ -713,11 +739,16 @@ fn cleanup(
     save(conn, key, s)
 }
 
+fn default_permission_mode() -> PermissionMode {
+    PermissionMode::AcceptEdits
+}
+
 fn start_session(repo: &GitCheckout, path: &std::path::Path) -> Result<Session> {
     let branch = git::branch(repo)?;
     let dirty = git::changes(repo)?;
     let base = git::create_worktree(repo, path)?;
     Ok(Session {
+        permission_mode: default_permission_mode(),
         branch,
         attempt: String::new(),
         state: Phase::Discussing,
@@ -903,6 +934,8 @@ async fn run(
     };
     let cwd = request.cwd.clone();
     let attempt = request.attempt_id.clone();
+    let kickoff = request.prompt == INITIAL;
+    let inspected_repo = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let decision = Arc::new(std::sync::OnceLock::new());
     #[cfg(test)]
     let supervisor = match &service.driver {
@@ -920,6 +953,7 @@ async fn run(
         ),
         Ok(supervisor) => {
             let domain = codemode::OnboardingDispatcher {
+                permission_mode: turn.permission_mode,
                 draft_workflow_skills: turn.draft_workflow_skills,
                 host: service.harnesses.clone(),
                 supervisor,
@@ -931,7 +965,7 @@ async fn run(
                 base: turn.base,
                 branch: turn.branch,
                 decision: decision.clone(),
-                inspected_repo: Arc::default(),
+                inspected_repo: inspected_repo.clone(),
             };
             let config = domain.config();
             request.instructions.push_str("\n\n");
@@ -970,6 +1004,21 @@ async fn run(
             }).and_then(|_| if overflow { Err("Reply too long. Ask for a shorter response.") } else if *stop.borrow() { Err("Onboarding interrupted.") } else { Ok(()) });
             (reply, text)
         }
+    };
+    let (reply, text) = if kickoff
+        && reply.is_ok()
+        && decision.get().is_none()
+        && !inspected_repo.load(std::sync::atomic::Ordering::Acquire)
+    {
+        tracing::warn!(event = "onboarding_research_missing", %attempt);
+        (
+            Err(
+                "The runtime replied without inspecting the project. Send another message to retry, or switch models before sending.",
+            ),
+            String::new(),
+        )
+    } else {
+        (reply, text)
     };
     let root = service.root.clone();
     let key = key.to_owned();

@@ -5,6 +5,7 @@ import type { BuildPreparation, BuildPreparationError } from "~/contracts/build"
 import type { ChatActivity } from "~/contracts/chat";
 import type { StreamFrame, StreamTarget } from "~/domains/chat/stream-wire";
 import type { AgentSelection } from "~/contracts/agent-selection";
+import { isPermissionMode, type PermissionMode } from "~/contracts/permission-mode";
 import type { WorkerMessage, WorkerReply } from "~/domains/workers/chat/wire";
 import type { MissionSpecification, MissionTurn } from "~/contracts/specify";
 import type { PlanTurn } from "~/domains/captain/plan-api";
@@ -310,6 +311,7 @@ export function createReleasePreview(scenario: Scenario) {
   const onboarding = scenario.value.startsWith("onboarding-");
   const noOnboardingChanges = scenario.value === "onboarding-no-changes";
   let onboardingDone = false;
+  let onboardingPermission: PermissionMode = "accept_edits";
   const onboardingMission = () => ({
     mission_id: onboardingId,
     workflow: "onboarding",
@@ -912,6 +914,8 @@ export function createReleasePreview(scenario: Scenario) {
     if (path === `/v1/mission-proposals/${proposal.proposal_id}`) return respond(proposal);
     if (path === `/v1/mission-proposals/${proposal.proposal_id}/approval` && method === "POST") {
       audit.mission.leader_selection = body.leader_selection;
+      if (isPermissionMode(body.permission_mode))
+        audit.mission.permission_mode = body.permission_mode;
       audit.turns[0].selection = body.leader_selection;
       proposal = { ...proposal, status: "approved", mission_id: audit.mission.mission_id };
       return respond({ proposal, mission: audit.mission }, 201);
@@ -955,6 +959,16 @@ export function createReleasePreview(scenario: Scenario) {
     if (onboarding && match?.[1] === onboardingId) {
       if (!match[2]) return respond(onboardingMission());
       if (match[2] === "onboarding") {
+        if (method === "POST" && body.action === "set_permission_mode") {
+          if (
+            !isPermissionMode(body.permission_mode) ||
+            onboardingDone ||
+            body.attempt !== onboardingId
+          )
+            return respond({ message: "Could not update permissions." }, 409);
+          onboardingPermission = body.permission_mode;
+          return respond({ mission_id: onboardingId, status: "permission_mode_saved" });
+        }
         if (method === "POST" && body.action === "complete") {
           onboardingDone = true;
           return respond({ mission_id: onboardingId, status: "complete" });
@@ -965,6 +979,7 @@ export function createReleasePreview(scenario: Scenario) {
           session: {
             attempt: onboardingId,
             state: onboardingDone ? "done" : "ready",
+            permission_mode: onboardingPermission,
             branch: "main",
             notice: null,
             history: [

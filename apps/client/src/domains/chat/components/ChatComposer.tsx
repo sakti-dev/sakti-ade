@@ -1,3 +1,4 @@
+import type { PermissionControl } from "~/contracts/permission-mode";
 import { cleanup, colorScheme, effect, signal, Text, untracked, View, type JSX } from "nsh";
 import { Input } from "nsh/base";
 import theme from "~/theme.json";
@@ -14,6 +15,7 @@ export function ChatComposer(props: {
   picker?: ReturnType<typeof useModelPicker>;
   defaultSelection?: AgentSelection | null;
   projectScope?: JSX.Element;
+  permission?: PermissionControl;
   contextUsage?: JSX.Element;
   disabled?: boolean;
   action?: "send" | "steer" | "stop";
@@ -110,6 +112,7 @@ export function ChatComposer(props: {
             )}
           </If>
         }
+        permission={props.permission}
         projectScope={props.projectScope}
         contextUsage={props.contextUsage}
       />

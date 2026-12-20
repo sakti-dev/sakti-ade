@@ -1,11 +1,14 @@
+import type { PermissionMode } from "~/contracts/permission-mode";
+import type { AgentSelection } from "~/contracts/agent-selection";
 import { cleanup, signal } from "nsh";
 import { hostOrigin } from "~/shared/host/host-connection";
 import { isProjectId } from "../projects-api";
 
 type Session = {
   attempt: string;
+  permission_mode?: PermissionMode;
   state: "running" | "discussing" | "ready" | "failed" | "done";
-  history: { turn_id?: string; user: string; assistant: string }[];
+  history: { turn_id?: string; selection?: AgentSelection; user: string; assistant: string }[];
   branch?: string;
   changes?: unknown;
   proposal?: {
@@ -30,9 +33,10 @@ type Status = { mission_id?: string | null } & (
 );
 
 type Action =
-  | { action: "prepare" }
-  | { action: "start"; token: string; commit_existing: boolean }
-  | { action: "message"; text: string }
+  | { action: "prepare"; permission_mode?: PermissionMode }
+  | { action: "start"; token: string; commit_existing: boolean; permission_mode?: PermissionMode }
+  | { action: "set_permission_mode"; attempt: string; permission_mode: PermissionMode }
+  | { action: "message"; text: string; selection?: AgentSelection }
   | { action: "confirm"; proposal_id: string }
   | { action: "complete"; attempt: string };
 
@@ -105,17 +109,18 @@ export function useProjectOnboarding(target: { projectId: string } | { missionId
     }
   }
 
-  function start(commitExisting: boolean) {
+  function start(commitExisting: boolean, permissionMode?: PermissionMode) {
     const status = preflight();
     if (status)
       return submit({
         action: "start",
         token: status.changes.token,
         commit_existing: commitExisting,
+        permission_mode: permissionMode,
       });
   }
-  function send() {
-    if (text().trim()) void submit({ action: "message", text: text() });
+  function send(selection?: AgentSelection) {
+    if (text().trim()) void submit({ action: "message", text: text(), selection });
   }
   void refresh();
 

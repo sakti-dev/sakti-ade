@@ -339,6 +339,40 @@ test("runtime enablement checks the switch immediately and keeps the panel stead
   expect(app.accessibility(toggle)?.checked).toBe("true");
 });
 
+test("runtime enablement keeps polling and checking after switching tabs", async () => {
+  const app = await open(entry, root);
+  await manageRuntime(app, "Managed fixture", true);
+  const toggle = "role:switch[Enable Managed fixture]";
+  await app.press("Fixture: hold next install poll");
+  await app.press(toggle);
+  await app.waitFor("Fixture: release install poll");
+
+  await app.press("label:Manage Pi");
+  await app.waitFor("Uses Pi CLI installed on the Host.");
+  expect(app.shows("Enabling…")).toBe(true);
+  expect(app.shows("Enabling runtime…")).toBe(false);
+
+  await app.press("label:Manage Managed fixture");
+  await app.waitFor("Installing version 0.0.36…");
+  expect(app.accessibility(toggle)?.checked).toBe("true");
+  await app.press("label:Manage Pi");
+  await app.press("Fixture: finish installation");
+  await app.press("Fixture: release install poll");
+  await app.waitFor("Runtime enabled.");
+  await app.waitFor("Uses Pi CLI installed on the Host.");
+  expect(app.shows("Enabling…")).toBe(false);
+
+  await app.press("label:Manage Managed fixture");
+  await app.waitFor("Ready for read-only requests. No model prompt was sent.");
+  expect(app.accessibility(toggle)?.checked).toBe("true");
+  expect(
+    writes(app).filter(({ path }) => path === "/v1/agents/managed-fixture/installation").length,
+  ).toBe(1);
+  expect(writes(app).filter(({ path }) => path === "/v1/agents/managed-fixture/probe").length).toBe(
+    2,
+  );
+});
+
 test("adapter fixtures require explicit nulls, coherent installation states and scoped preflight data", () => {
   expect(
     isInstallation(notInstalled) && isInstallation(installing) && isInstallation(failedUpdate),

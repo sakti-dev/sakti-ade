@@ -146,6 +146,7 @@ export function ComposerModelPicker(props: {
   picker: Picker;
   disabled?: boolean;
   defaultSelection?: AgentSelection | null;
+  readOnly?: boolean;
   settings?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
@@ -155,7 +156,10 @@ export function ComposerModelPicker(props: {
   const configuration = () => (picker.selection() ?? props.defaultSelection)?.configuration;
   const summary = computed(() => {
     const selected = configuration();
-    if (!selected) return { text: "Choose model", label: "Choose model" };
+    if (!selected) {
+      const label = props.readOnly ? "Model unavailable" : "Choose model";
+      return { text: label, label };
+    }
     const runtime = picker.agents().find((agent) => agent.agent_id === selected.agent_id);
     const options = selected.options;
     const effort =
@@ -187,7 +191,7 @@ export function ComposerModelPicker(props: {
       align={props.settings ? "start" : undefined}
       side={props.settings ? "below" : undefined}
       label={"Model and runtime: " + summary().label}
-      disabled={props.disabled}
+      disabled={props.disabled || props.readOnly}
       open={picker.open()}
       onOpenChange={setOpen}
       triggerClass={

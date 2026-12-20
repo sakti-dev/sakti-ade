@@ -1,3 +1,4 @@
+import type { PermissionMode } from "~/contracts/permission-mode";
 import { cleanup, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
@@ -16,7 +17,12 @@ import {
 } from "../wire";
 
 type Edit = { p: Proposal; input: ProposalInput; id: string; kind: "edit" };
-type Approval = { p: Proposal; chosen: AgentSelection; kind: "approve" };
+type Approval = {
+  p: Proposal;
+  chosen: AgentSelection;
+  permissionMode?: PermissionMode;
+  kind: "approve";
+};
 const printable = (e: unknown) =>
   e instanceof ServiceError ? e.code : "Invalid or unavailable Host response";
 
@@ -52,6 +58,7 @@ function draftOf(p: Proposal): ProposalInput {
 export function MissionProposalCard(props: {
   initial: Proposal;
   compact?: boolean;
+  permissionMode?: PermissionMode;
   onOpenDocument?: (document: ChatDocument) => void;
   onOpenMission(id: string): void;
 }) {
@@ -113,7 +120,7 @@ export function MissionProposalCard(props: {
     notice.set("");
     try {
       if (op.kind === "approve") {
-        const result = await approveProposal(op.p, op.chosen, scope.signal);
+        const result = await approveProposal(op.p, op.chosen, scope.signal, op.permissionMode);
         if (scope.signal.aborted) return;
         uncertain.set(null);
         p.set(result.proposal);
@@ -184,12 +191,13 @@ export function MissionProposalCard(props: {
     )
       return;
     const proposal = p();
+    const permissionMode = props.permissionMode;
     busy.set(true);
     const chosen = await refreshDefault();
     if (scope.signal.aborted) return;
     busy.set(false);
     if (chosen && p() === proposal && !needsRevision())
-      await submit({ kind: "approve", p: proposal, chosen });
+      await submit({ kind: "approve", p: proposal, chosen, permissionMode });
   }
   function save() {
     const edited = edit();

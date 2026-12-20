@@ -46,7 +46,7 @@ impl Route {
                 Self::Verify
             }
             RunPurpose::Onboarding
-                if grant.is_none_or(|g| g.is_submission() || g.is_codemode())
+                if grant.is_none_or(|g| g.is_codemode())
                     && request.cwd
                         == request
                             .data_dir

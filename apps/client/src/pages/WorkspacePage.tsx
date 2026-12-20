@@ -1,3 +1,4 @@
+import type { PermissionMode } from "~/contracts/permission-mode";
 import { signal, View, type JSX, type ViewRef } from "nsh";
 import { ResizablePanel, ResizablePanelGroup, type TreeRef } from "nsh/base";
 import { CaptainScreen } from "../domains/captain/CaptainScreen";
@@ -51,6 +52,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
   const terminalFont = useTerminalFont();
   const projects = useCaptainProjects();
   const captainPicker = useModelPicker();
+  const onboardingPermission = signal<PermissionMode>("accept_edits");
   const captain = useCaptainConversation(
     {
       selectedIds: projects.selectedIds,
@@ -297,12 +299,17 @@ export function WorkspacePage(props: { previewMission?: string }) {
                   <CaptainScreen
                     conversation={captain}
                     picker={captainPicker}
+                    permission={{
+                      mode: onboardingPermission(),
+                      onChange: onboardingPermission.set,
+                    }}
                     projectScope={<ProjectsPopover registry={projects} />}
                     onboardingCard={
                       <Each of={onboardingCandidate()} key={(project) => project.project_id}>
                         {(project) => (
                           <ProjectOnboardingCard
                             project={project()}
+                            permissionMode={onboardingPermission()}
                             onOpen={(id) => {
                               navigation.openMission(id);
                               boardRevision.update((revision) => revision + 1);

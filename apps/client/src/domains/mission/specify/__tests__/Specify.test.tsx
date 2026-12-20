@@ -245,7 +245,7 @@ test("an explicit picker choice is sent as an immutable snapshot rather than cre
   expect(app.shows("label:Attach a file")).toBe(true);
   expect(app.shows("label:Voice input")).toBe(true);
   await app.press("label:Permissions");
-  await app.waitFor("Permissions are set by the Host.");
+  await app.waitFor("label:Ask for approval");
   await app.keyboard.press("escape");
   await app.press("label:Projects");
   await app.waitFor("Mission Projects");

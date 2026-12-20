@@ -94,9 +94,6 @@ impl Bridge {
                 command.env("SAKTI_PI_REVIEW_SCHEMA", json!(tools).to_string());
             }
             command.env_remove("SAKTI_PI_SUBMISSION_ONLY");
-            if grant.is_submission() {
-                command.env("SAKTI_PI_SUBMISSION_ONLY", "1");
-            }
             command.env("SAKTI_PI_LIFECYCLE_EXTENSION", file);
         }
         command.env(SOCKET, socket);

@@ -1,3 +1,4 @@
+import type { PermissionMode } from "~/contracts/permission-mode";
 import { hostOrigin } from "~/shared/host/host-connection";
 import {
   bytes,
@@ -216,7 +217,12 @@ export async function reviseProposal(
     throw invalid();
   return x;
 }
-export async function approveProposal(p: Proposal, chosen: AgentSelection, signal: AbortSignal) {
+export async function approveProposal(
+  p: Proposal,
+  chosen: AgentSelection,
+  signal: AbortSignal,
+  permissionMode?: PermissionMode,
+) {
   if (!selection(chosen) || !u32(p.revision) || !p.revision)
     throw new ServiceError("invalid_request");
   const x = await request(
@@ -224,7 +230,7 @@ export async function approveProposal(p: Proposal, chosen: AgentSelection, signa
     signal,
     [200, 201],
     "POST",
-    { revision: p.revision, leader_selection: chosen },
+    { revision: p.revision, leader_selection: chosen, permission_mode: permissionMode },
     p,
   );
   if (!record(x) || !proposal(x.proposal) || !mission(x.mission)) throw invalid();

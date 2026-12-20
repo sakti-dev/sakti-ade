@@ -337,8 +337,7 @@ fn playbook_and_single_project_type_projection() {
     for text in [
         "transport_execute",
         "edit(args:",
-        "api('codedb')",
-        "Promise.all",
+        "await codedb.context({project:",
         "codedb",
         "orchestration",
     ] {
@@ -350,6 +349,18 @@ fn playbook_and_single_project_type_projection() {
     );
     for role in [Verify, SubagentExplore, SubagentGeneral] {
         assert!(!capabilities(role).allow_additive_native_tools);
+    }
+    let single = r.render_prompt_instructions(ProjectOnboarding, "");
+    assert!(single.contains("await codedb.context({task:"));
+    let unscoped = CodemodeRegistry {
+        index_scope: Some(false),
+        ..r
+    };
+    for role in [Captain, Verify, SubagentGeneral, Assessment] {
+        let prompt = unscoped.render_prompt_instructions(role, "");
+        assert!(!prompt.contains("codedb.context"), "{prompt}");
+        assert!(!prompt.contains("await ls("), "{prompt}");
+        assert!(prompt.contains("text(await api());"));
     }
 }
 

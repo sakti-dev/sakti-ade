@@ -235,10 +235,9 @@ impl Harnesses {
                         RunPurpose::Specify => Some("leader"),
                         RunPurpose::Worker => Some("worker"),
                         RunPurpose::Verify => Some("verify"),
-                        RunPurpose::Proposal
-                        | RunPurpose::SpecificationDraft
-                        | RunPurpose::Subagent
-                        | RunPurpose::Onboarding => None,
+                        RunPurpose::Onboarding => Some("onboarding"),
+                        RunPurpose::Subagent => Some("subagent"),
+                        RunPurpose::Proposal | RunPurpose::SpecificationDraft => None,
                     };
                     let input = turn::Input {
                         capture: purpose.map(|purpose| (req.attempt_id.as_str(), purpose)),

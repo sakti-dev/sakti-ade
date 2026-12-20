@@ -218,6 +218,58 @@ mod cases {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn onboarding_does_not_accept_a_kickoff_reply_without_repository_research() {
+        let app = App::new().await;
+        let status = app
+            .start("return 'A generic project summary.'", "failed")
+            .await;
+        assert!(
+            status["session"]["notice"]
+                .as_str()
+                .unwrap()
+                .contains("without inspecting the project")
+        );
+        assert_eq!(status["session"]["history"][0]["assistant"], "");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_mode_is_inherited_and_changes_survive_restart() {
+        let mut app = App::new().await;
+        app.queue("await read({path:'AGENTS.md'}); return 'Review the setup together.'");
+        app.post(
+            json!({"action":"prepare","permission_mode":"full_access"}),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let status = app.wait("discussing").await;
+        assert_eq!(status["session"]["permission_mode"], "full_access");
+        // Reopening an existing mission must not replace its saved permission.
+        app.post(
+            json!({"action":"prepare","permission_mode":"ask_for_approval"}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            app.status().await["session"]["permission_mode"],
+            "full_access"
+        );
+        app.post(
+            json!({
+                "action":"set_permission_mode",
+                "attempt":status["session"]["attempt"],
+                "permission_mode":"ask_for_approval",
+            }),
+            StatusCode::OK,
+        )
+        .await;
+        app.restart().await;
+        assert_eq!(
+            app.status().await["session"]["permission_mode"],
+            "ask_for_approval"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wave3_onboarding_dirty_confirmation_and_repin() {
         let a = App::new().await;
         let base = git(&a.repo, &["rev-parse", "HEAD"]);

@@ -807,6 +807,7 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
         draft["proposal_id"].as_str().unwrap()
     );
     let mut choice = fixture("mission/approve");
+    choice["permission_mode"] = json!("accept_edits");
     choice["revision"] = json!(2);
     host.post(&approve, &choice, 409).await;
     choice["revision"] = draft["revision"].clone();
@@ -871,8 +872,21 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     build["specification_revision"] = revision["revision"].clone();
     let authorized = host.post(&endpoint, &build, 202).await;
     assert_eq!(authorized["specification_revision"], revision["revision"]);
+    assert_eq!(host.get(&path).await["permission_mode"], "accept_edits");
     let state = host.get(&spec).await;
     assert!(state.get("requested_build_revision").is_none());
+    host.stop().await;
+    let host = Host::start(&case).await;
+    let mode: String =
+        Connection::open_with_flags(case.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT mode FROM worker_modes WHERE build_id=?",
+                [authorized["build_id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(mode, "accept_edits");
     host.stop().await;
 }
 

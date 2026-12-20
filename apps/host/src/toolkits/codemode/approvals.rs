@@ -746,8 +746,7 @@ async fn decide_inner(
             tx.commit().map_err(|_| bad)?;
             return Err(conflict);
         };
-        let current = persisted(&tx, &p.lease.ctx.mission_id, p.lease.ctx.initial_mode)
-            .map_err(|_| conflict)?;
+        let current = p.lease.ctx.persisted_mode(&tx).map_err(|_| conflict)?;
         if p.stopped() || current != p.issued_mode {
             if narrower(p.issued_mode, current) {
                 p.lease.stop.send_replace(true);

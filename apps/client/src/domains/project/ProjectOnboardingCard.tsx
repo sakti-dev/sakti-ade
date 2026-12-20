@@ -1,3 +1,4 @@
+import type { PermissionMode } from "~/contracts/permission-mode";
 import { Text } from "nsh";
 import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ActionButton } from "~/shared/ui/plan-controls";
@@ -6,6 +7,7 @@ import type { Project } from "./projects-api";
 
 export function ProjectOnboardingCard(props: {
   project: Project;
+  permissionMode: PermissionMode;
   onOpen: (missionId: string) => void;
   onDismiss: () => void;
 }) {
@@ -14,10 +16,13 @@ export function ProjectOnboardingCard(props: {
   });
   async function open() {
     if (busy()) return;
-    const id = current()?.mission_id ?? (await submit({ action: "prepare" }));
+    const permissionMode = props.permissionMode;
+    const id =
+      current()?.mission_id ??
+      (await submit({ action: "prepare", permission_mode: permissionMode }));
     if (!id) return;
     if (preflight()?.changes?.entries.length === 0) {
-      const started = await start(false);
+      const started = await start(false, permissionMode);
       if (!started && !session()) return;
     }
     props.onOpen(id);

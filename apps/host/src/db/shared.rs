@@ -24,6 +24,8 @@ pub(crate) mod codemode;
     )
 )]
 pub(crate) mod conversation_context;
+#[path = "mission_permissions.rs"]
+pub(crate) mod mission_permissions;
 #[path = "plan.rs"]
 pub(crate) mod plan;
 

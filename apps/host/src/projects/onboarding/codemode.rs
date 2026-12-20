@@ -52,6 +52,7 @@ pub(super) enum Decision {
 
 #[derive(Clone)]
 pub(super) struct OnboardingDispatcher {
+    pub permission_mode: PermissionMode,
     pub draft_workflow_skills: Option<[Vec<String>; 4]>,
     pub host: Harnesses,
     pub supervisor: Supervisor,
@@ -292,7 +293,7 @@ impl DomainDispatcher for OnboardingDispatcher {
         Some(Arc::new(ApprovalContext {
             broker: ApprovalBroker::open(self.policy.host_data_dir.clone()),
             mission_id: self.mission.clone(),
-            initial_mode: PermissionMode::AcceptEdits,
+            initial_mode: self.permission_mode,
             can_switch_mode: false,
             slot_releaser: None,
             mode_switcher: None,

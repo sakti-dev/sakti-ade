@@ -83,6 +83,9 @@ for line in sys.stdin:
         assert "Sakti tools: none" not in prompt_text
         if mode == "captain_ok":
             assert "<sakti_project_onboarded" in prompt_text
+            assert prompt_text.count("Code Mode via sakti_codemode:") == 1
+            assert "await codedb.context(" in prompt_text
+            assert prompt_text.index("Code Mode via") < prompt_text.index("Completed Host exchanges (JSON):") < prompt_text.index("Current user message (JSON string):")
         call_res = mcp_rpc("tools/call", {
             "name": "sakti_codemode",
             "arguments": {"code": Path(sys.argv[0]).with_suffix(".js").read_text() if mode=="worker" else 'return await read({path:"note.txt"})'},

@@ -459,9 +459,16 @@ test("release fixture approves a Captain proposal through the native chat card",
   await app.press("role:button[Open proposal]");
   expect(app.shows("id:proposal-document")).toBe(true);
   await app.press("label:Close Proposal: Add audit events");
+  await app.press("label:Permissions");
+  await app.waitFor("label:Full access");
+  await app.press("label:Full access");
   await app.press("Create Mission");
   await app.waitFor("Mission · Specify");
   await app.waitFor("id:mission-transcript");
+  await app.press("label:Permissions");
+  await app.waitFor("label:Full access");
+  expect(app.accessibility("label:Full access")?.selected).toBe(true);
+  await app.keyboard.press("escape");
   await app.waitFor(
     "I drafted the audit event schema. Please review the retention rules before we start Build.",
   );
@@ -499,6 +506,9 @@ test("release fixture opens a distinct Explore chat tab per subagent run", async
   await app.press("label:Open Explore run: API release checks");
   await app.waitFor("Inspect the API release checklist and flag blockers for Captain.");
   expect(app.shows("id:plan-message")).toBe(false);
+  await app.waitFor("label:Context usage");
+  await app.waitFor("label:Model and runtime: Model unavailable");
+  expect(app.enabled("label:Model and runtime: Model unavailable")).toBe(false);
   await app.press("role:tab[Captain]");
   expect(app.value("id:plan-message")).toBe("Keep this Captain draft");
   await app.press("label:Open Explore run: Desktop release checks");
@@ -523,6 +533,17 @@ test("Onboarding preview shows the approved Changes card and a separate completi
   await app.press("label:Scenario");
   await app.press("Onboarding · reviewed files");
   await app.waitFor("Onboarding Ready");
+  await app.waitFor("label:Context usage");
+  await app.waitFor("label:Model and runtime: Choose model");
+  await app.press("label:Permissions");
+  await app.waitFor("label:Accept edits");
+  expect(app.accessibility("label:Accept edits")?.selected).toBe(true);
+  await app.press("label:Full access");
+  await app.waitFor("label:Full access", { state: "gone" });
+  await app.press("label:Permissions");
+  await app.waitFor("label:Full access");
+  await app.waitUntil(() => app.accessibility("label:Full access")?.selected === true);
+  await app.keyboard.press("escape");
   await app.waitFor("id:changes-card >> text:2 files");
   expect(app.shows("id:changes-card >> text:Modified")).toBe(true);
   expect(app.shows("id:changes-card >> text:Added")).toBe(true);

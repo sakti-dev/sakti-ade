@@ -250,8 +250,24 @@ text(file.content); text(hits.total_shown); text(await api("codedb")); console.l
 struct Block {
     seen: mpsc::UnboundedSender<String>,
     gate: Arc<Semaphore>,
+    documented: bool,
 }
 impl DomainDispatcher for Block {
+    fn docs(&self, _: CodemodeRole) -> Vec<harnesses::toolkits::codemode::declarations::ToolDoc> {
+        use harnesses::toolkits::codemode::catalog::{doc, object};
+        if !self.documented {
+            return Vec::new();
+        }
+        vec![doc(
+            "barrier",
+            None,
+            "Wait at the fixture barrier.",
+            "",
+            "{id:'one'}",
+            object("id:s"),
+            json!({}),
+        )]
+    }
     fn names(&self, _: CodemodeRole) -> Vec<String> {
         vec!["barrier".into()]
     }
@@ -268,6 +284,53 @@ impl DomainDispatcher for Block {
             Ok(json!("done"))
         })
     }
+}
+
+#[tokio::test]
+async fn real_vm_rejects_a_granted_tool_without_a_declaration() {
+    let _serial = PROCESSES.lock().await;
+    let mut host = Host::new();
+    let (seen, mut calls) = mpsc::unbounded_channel();
+    host.ctx.domain = Some(Arc::new(Block {
+        seen,
+        gate: Arc::new(Semaphore::new(1)),
+        documented: false,
+    }));
+    let (_stop, cancel) = watch::channel(false);
+    let outcome = host
+        .sup
+        .execute(
+            host.ctx.clone(),
+            json!({"code":"await barrier({id:'one'})"}),
+            cancel,
+        )
+        .await;
+    assert!(matches!(outcome, Err(ref error) if error == "missing domain declaration"));
+    assert!(calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn assessment_discovers_granted_domain_tool_without_workspace_access() {
+    let _serial = PROCESSES.lock().await;
+    let mut host = Host::new();
+    host.ctx.scope = db::activity::Scope::Specify;
+    Arc::make_mut(&mut host.ctx.policy).role = CodemodeRole::Assessment;
+    let (seen, mut calls) = mpsc::unbounded_channel();
+    host.ctx.domain = Some(Arc::new(Block {
+        seen,
+        gate: Arc::new(Semaphore::new(1)),
+        documented: true,
+    }));
+    let result = host
+        .run(
+            r#"const signature = await api("barrier");
+if (!signature.includes("barrier(args:")) throw Error(signature);
+if (typeof read !== "undefined" || typeof codedb !== "undefined") throw Error("workspace tools leaked");
+return await barrier({id:"one"});"#,
+        )
+        .await;
+    assert_eq!(result.status, Status::Completed, "{}", result.model_text);
+    assert_eq!(calls.try_recv().unwrap(), "one");
 }
 fn start(
     s: Supervisor,
@@ -311,6 +374,7 @@ async fn real_vm_fifo_domain_parallel_and_cancel() {
     h.ctx.domain = Some(Arc::new(Block {
         seen: tx,
         gate: gate.clone(),
+        documented: true,
     }));
     let mut running = vec![];
     for i in 0..4 {

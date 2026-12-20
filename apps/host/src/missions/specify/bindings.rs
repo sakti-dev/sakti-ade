@@ -555,7 +555,13 @@ impl DomainDispatcher for Run {
             return Some(Arc::new(ApprovalContext {
                 broker: ApprovalBroker::open(self.root.clone()),
                 mission_id: self.turn.mission.mission_id.clone(),
-                initial_mode: AcceptEdits,
+                initial_mode: match self.db().and_then(|c| {
+                    crate::db::mission_permissions::initial_mode(&c, &self.turn.mission.mission_id)
+                }) {
+                    Ok(Some(mode)) => parse_mode(&mode).unwrap_or(AskForApproval),
+                    Ok(None) => AcceptEdits,
+                    Err(_) => AskForApproval,
+                },
                 can_switch_mode: false,
                 slot_releaser: None,
                 mode_switcher: None,
@@ -574,12 +580,20 @@ impl DomainDispatcher for Run {
         let mode = self
             .db()
             .and_then(|c| {
-                c.query_row(
-                    "SELECT mode FROM worker_modes WHERE build_id=?",
-                    [&bid],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
+                let stored = c
+                    .query_row(
+                        "SELECT mode FROM worker_modes WHERE build_id=?",
+                        [&bid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?;
+                match stored {
+                    Some(mode) => Ok(Some(mode)),
+                    None => crate::db::mission_permissions::initial_mode(
+                        &c,
+                        &self.turn.mission.mission_id,
+                    ),
+                }
             })
             .ok()
             .flatten()

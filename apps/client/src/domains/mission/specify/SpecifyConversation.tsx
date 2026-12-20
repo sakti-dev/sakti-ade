@@ -37,6 +37,7 @@ export function SpecifyConversation(props: {
   proposalDocuments?: JSX.Element;
   composer?: (contextUsage?: JSX.Element) => JSX.Element;
   showComposer: boolean;
+  readOnlyModel?: JSX.Element;
   onOpenExplore?: (run: () => ExploreRun) => void;
   context?: ContextSession;
 }) {
@@ -51,6 +52,7 @@ export function SpecifyConversation(props: {
       composerId="mission-composer-dock"
       label="Mission conversation"
       showComposer={props.showComposer}
+      readOnlyModel={props.readOnlyModel}
       checkpoint={props.checkpoint}
       composer={props.composer}
       context={props.context}

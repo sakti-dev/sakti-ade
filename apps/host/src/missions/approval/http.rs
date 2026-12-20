@@ -1,4 +1,5 @@
 use super::{Code, Error, INVALID, LARGE, Missions, Res, board, checks, store};
+use crate::lifecycle_contract::PermissionMode;
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -7,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::{
     ApproveMissionProposal, CreateMissionProposal, MissionBoard, MissionDetail, MissionProposals,
     Missions as MissionList, RetryMissionLeader, ReviseMissionProposal,
@@ -146,12 +147,23 @@ async fn revise(State(s): State<Missions>, path: Key, request: Request) -> Res<R
     Ok(json(StatusCode::OK, s.revise(key(path)?, req).await?))
 }
 
+#[derive(Deserialize, Serialize)]
+struct ApproveWithPermission {
+    #[serde(flatten)]
+    approval: ApproveMissionProposal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<PermissionMode>,
+}
+
 async fn approve(State(s): State<Missions>, path: Key, request: Request) -> Res<Response> {
-    let req: ApproveMissionProposal = body(request).await?;
+    let ApproveWithPermission {
+        approval: req,
+        permission_mode,
+    } = body(request).await?;
     if req.revision == 0 {
         return Err(INVALID);
     }
-    let (new, result) = s.approve(key(path)?, req).await?;
+    let (new, result) = s.approve(key(path)?, req, permission_mode).await?;
     Ok(json(
         if new {
             StatusCode::CREATED
@@ -166,7 +178,25 @@ async fn mission(State(s): State<Missions>, path: Key) -> Res<Response> {
     let id = key(path)?;
     Ok(json(
         StatusCode::OK,
-        s.read(move |c| mission_detail(c, &id)).await?,
+        s.read(move |c| {
+            let detail = mission_detail(c, &id)?;
+            let mut value = serde_json::to_value(&detail).map_err(|_| super::STORE)?;
+            if matches!(detail, MissionDetail::Delivery(_)) {
+                let build_mode = c.query_row(
+                    "SELECT w.mode FROM mission_delivery_gate g JOIN worker_modes w USING(build_id) WHERE g.mission_id=?",
+                    [&id],
+                    |row| row.get::<_, String>(0),
+                ).optional()?;
+                let mode = match build_mode {
+                    Some(mode) => Some(mode),
+                    None => crate::db::mission_permissions::initial_mode(c, &id)?,
+                };
+                if let Some(mode) = mode {
+                    value["permission_mode"] = mode.into();
+                }
+            }
+            Ok(value)
+        }).await?,
     ))
 }
 
