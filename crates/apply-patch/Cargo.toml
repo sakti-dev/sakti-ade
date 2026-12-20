@@ -1,0 +1,13 @@
+[package]
+name = "sakti-apply-patch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+similar = "2"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

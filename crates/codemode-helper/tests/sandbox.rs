@@ -52,8 +52,10 @@ impl ChildVm {
         vm.send(HostToHelper::Eval {
             code: code.into(),
             catalog_meta: CatalogMeta {
-                tools: ["read", "grep", "slow"].map(String::from).to_vec(),
-                namespaces: vec!["git".into()],
+                tools: ["read", "grep", "slow", "codedb.explain", "codedb.symbol"]
+                    .map(String::from)
+                    .to_vec(),
+                namespaces: vec!["codedb".into()],
             },
             store_snapshot: BTreeMap::from([("seed".into(), json!(1))]),
             limits,
@@ -137,7 +139,7 @@ fn concurrent_calls_correlate_out_of_order_replies_and_preserve_emissions() {
     let mut vm = ChildVm::start(
         r#"
 text("before");
-const pair = await Promise.all([tools.read({path:"a"}), tools.grep({q:"z"})]);
+const pair = await Promise.all([read({path:"a"}), grep({q:"z"}), codedb.explain({name:"f"})]);
 console.log("pair", pair); return pair;
 "#,
         RuntimeLimits::default(),
@@ -146,16 +148,19 @@ console.log("pair", pair); return pair;
     assert_eq!(args, json!({"path":"a"}));
     let (b, args) = vm.call("grep");
     assert_eq!(args, json!({"q":"z"}));
-    assert!(b > a);
+    let (c, args) = vm.call("codedb.explain");
+    assert_eq!(args, json!({"name":"f"}));
+    assert!(b > a && c > b);
+    vm.ok(c, json!(3));
     vm.ok(b, json!(2));
     vm.ok(a, json!(1));
     let r = vm.finish(FinishStatus::Completed);
-    assert_eq!(r.items, ["before", "[1,2]"]);
+    assert_eq!(r.items, ["before", "[1,2,3]"]);
     assert_eq!(
         r.console,
         [ConsoleEntry {
             level: "log".into(),
-            text: "pair [1,2]".into()
+            text: "pair [1,2,3]".into()
         }]
     );
 }
@@ -199,8 +204,8 @@ return await Promise.all([api(), api("git"), api({query:"diff"}), api("read","gr
 fn unknown_tools_hint_and_structured_rejections_are_catchable() {
     let mut vm = ChildVm::start(
         r#"
-try { tools.raed(); } catch (e) { text(e.message); }
-try { await tools.read(null); } catch (e) { return [e.code,e.message,e.details]; }
+try { codedb.explian(); } catch (e) { text(e.message); }
+try { await read(null); } catch (e) { return [e.code,e.message,e.details]; }
 "#,
         RuntimeLimits::default(),
     );
@@ -215,7 +220,7 @@ try { await tools.read(null); } catch (e) { return [e.code,e.message,e.details];
         },
     });
     let r = vm.finish(FinishStatus::Completed);
-    assert!(r.items[0].contains("Did you mean: read"));
+    assert!(r.items[0].contains("Did you mean: codedb.explain"));
     assert_eq!(r.items[1], r#"["denied","not allowed",{"k":1}]"#);
 }
 
@@ -223,8 +228,8 @@ try { await tools.read(null); } catch (e) { return [e.code,e.message,e.details];
 fn calls_and_discovery_share_both_limits() {
     let mut vm = ChildVm::start(
         r#"
-const slow = tools.read(); try { await api(); } catch (e) { text(e.message); }
-await slow; await tools.read();
+const slow = read(); try { await api(); } catch (e) { text(e.message); }
+await slow; await read();
 try { await api(); } catch (e) { return e.message; }
 "#,
         RuntimeLimits {
@@ -317,7 +322,7 @@ fn both_busy_bytecode_and_self_replenishing_microtasks_time_out() {
 #[test]
 fn host_approval_pauses_then_resumes_the_remaining_deadline() {
     let mut vm = ChildVm::start(
-        "return await tools.read()",
+        "return await read()",
         RuntimeLimits {
             timeout_ms: 200,
             ..Default::default()
@@ -334,9 +339,9 @@ fn host_approval_pauses_then_resumes_the_remaining_deadline() {
 #[test]
 fn abort_or_eof_interrupts_a_wait_or_busy_vm() {
     for (code, eof) in [
-        ("await tools.read()", false),
-        ("tools.read(); while (true) {}", false),
-        ("await tools.read()", true),
+        ("await read()", false),
+        ("read(); while (true) {}", false),
+        ("await read()", true),
     ] {
         let mut vm = ChildVm::start(&format!("store('x',1); {code}"), RuntimeLimits::default());
         vm.call("read");
@@ -396,11 +401,11 @@ fn user_coordinates_and_partial_results_survive_failure() {
 fn sandbox_has_no_ambient_authority_and_tools_are_not_thenable() {
     let r = run(
         r#"
-const absent = ["fetch","require","process","setTimeout","SharedArrayBuffer","Atomics","eval","Function"];
+const absent = ["fetch","require","process","setTimeout","SharedArrayBuffer","Atomics","eval","Function","tools"];
 text(absent.every(k => typeof globalThis[k] === "undefined"));
 try { Object.prototype.polluted = 1; } catch (e) { text(e instanceof TypeError); }
-return [(await tools) === tools, tools.then === undefined, tools[Symbol.iterator] === undefined,
-    Object.isFrozen(tools), Object.getPrototypeOf(tools) === null, (async()=>{}).constructor === undefined];
+return [(await codedb) === codedb, codedb.then === undefined, codedb[Symbol.iterator] === undefined,
+    Object.isFrozen(codedb), Object.getPrototypeOf(codedb) === null, (async()=>{}).constructor === undefined];
 "#,
         FinishStatus::Completed,
     );
@@ -410,13 +415,13 @@ return [(await tools) === tools, tools.then === undefined, tools[Symbol.iterator
 #[test]
 fn root_settlement_ignores_unawaited_calls_and_closes_before_final_formatting() {
     let vm = ChildVm::start(
-        "tools.slow(); return {toJSON() { tools.read(); return 'done'; }}",
+        "slow(); return {toJSON() { read(); return 'done'; }}",
         RuntimeLimits::default(),
     );
     vm.call("slow");
     assert_eq!(vm.finish(FinishStatus::Completed).items, [r#""done""#]);
     let vm = ChildVm::start(
-        "tools.slow(); Promise.resolve().then(() => tools.read()); return 'done'",
+        "slow(); Promise.resolve().then(() => read()); return 'done'",
         RuntimeLimits::default(),
     );
     vm.call("slow");
@@ -465,7 +470,7 @@ fn reader_rejects_oversized_input_and_truncated_frames() {
 #[test]
 fn pause_does_not_grant_cpu_time_and_does_not_reset_the_budget() {
     let mut vm = ChildVm::start(
-        "tools.read(); while(true) {}",
+        "read(); while(true) {}",
         RuntimeLimits {
             timeout_ms: 200,
             ..Default::default()
@@ -476,7 +481,7 @@ fn pause_does_not_grant_cpu_time_and_does_not_reset_the_budget() {
     assert!(vm.finish(FinishStatus::TimedOut).duration_ms < 1500);
 
     let mut vm = ChildVm::start(
-        "await tools.read()",
+        "await read()",
         RuntimeLimits {
             timeout_ms: 800,
             ..Default::default()
@@ -500,7 +505,7 @@ fn rejected_discovery_and_non_json_arguments_are_local_to_the_caller() {
     let mut vm = ChildVm::start(
         r#"
 const cycle = {}; cycle.self = cycle;
-try { await tools.read(cycle); } catch { text("no frame"); }
+try { await read(cycle); } catch { text("no frame"); }
 try { await api("unknown"); } catch(e) { return e.message; }
 "#,
         RuntimeLimits::default(),

@@ -180,30 +180,93 @@ fn resolve(
     }
 }
 
+pub(crate) fn prompt_catalog(root: &Path) -> Option<String> {
+    catalog(root).map(|catalog| format_prompt_catalog(&catalog))
+}
+
+fn format_prompt_catalog(catalog: &Catalog) -> String {
+    const MAX_PROMPT_BYTES: usize = 4096;
+    let mut out = String::from(
+        "Available enabled skills (call skill.read({ name }) for SKILL.md, or skill.read({ name, path }) for supporting files):",
+    );
+    let mut shown = 0usize;
+    for entry in catalog.entries.iter().take(PAGE_SIZE) {
+        let desc = entry.description.trim();
+        let mut chars = desc.chars();
+        let mut short: String = chars.by_ref().take(180).collect();
+        if chars.next().is_some() {
+            short.push('…');
+        }
+        let line = format!("\n{}", json!({"name":entry.name,"description":short}));
+        if out.len() + line.len() + 96 > MAX_PROMPT_BYTES {
+            break;
+        }
+        out.push_str(&line);
+        shown += 1;
+    }
+    if catalog.entries.len() > shown {
+        let more = catalog.entries.len() - shown;
+        out.push_str(&format!(
+            "\n…and {more} more enabled skill(s); call skill.list({{ offset: {shown} }}) to browse the rest."
+        ));
+    }
+    out
+}
+
 /// Explicit single-file skill read. Never accepts a model-selected filesystem path.
 pub(crate) async fn codemode_skill(root: PathBuf, args: Value) -> Result<Value, String> {
-    if !super::exact(&args, &["name"]) {
-        return Err("Expected skill name".into());
+    let fields = args.as_object().ok_or("Expected skill arguments")?;
+    if !fields.contains_key("name")
+        || fields.len() > 2
+        || (fields.len() == 2 && !fields.contains_key("path"))
+    {
+        return Err("Expected skill name and optional relative path".into());
     }
     let name = bounded(&args["name"], 256)
         .ok_or("Invalid skill name")?
         .to_owned();
+    let path = match args.get("path") {
+        None | Some(Value::Null) => "SKILL.md".to_owned(),
+        Some(value) => bounded(value, 512)
+            .ok_or("Invalid skill file path")?
+            .to_owned(),
+    };
     tokio::task::spawn_blocking(move || {
         let roots = skill_inventory::roots();
         let db = db::open(root.join("host.sqlite3"), Policy::Observation).ok()?;
         let catalog = catalog_from(&db, &root, &roots)?;
-        let value = resolve(
-            &db,
-            &root,
-            &roots,
-            &catalog,
-            Request::Read(name, "SKILL.md".into()),
-        )?;
+        let value = resolve(&db, &root, &roots, &catalog, Request::Read(name, path))?;
         (value.to_string().len() <= 32768).then_some(value)
     })
     .await
     .map_err(|_| "Skill unavailable")?
     .ok_or_else(|| "Skill unavailable".into())
+}
+
+/// Paginated metadata listing of enabled skills for Code Mode roles.
+pub(crate) async fn codemode_skill_list(root: PathBuf, args: Value) -> Result<Value, String> {
+    let fields = args.as_object().ok_or("Expected object arguments")?;
+    if fields.len() > 1 || (fields.len() == 1 && !fields.contains_key("offset")) {
+        return Err("Expected optional offset".into());
+    }
+    let offset = match args.get("offset") {
+        None | Some(Value::Null) => 0usize,
+        Some(value) => usize::try_from(value.as_u64().ok_or("Invalid offset")?)
+            .map_err(|_| "Invalid offset")?
+            .min(8192),
+    };
+    tokio::task::spawn_blocking(move || {
+        let roots = skill_inventory::roots();
+        let db = db::open(root.join("host.sqlite3"), Policy::Observation).ok()?;
+        let Some(catalog) = catalog_from(&db, &root, &roots) else {
+            return Some(json!({"skills": [], "next_offset": Value::Null}));
+        };
+        let value = resolve(&db, &root, &roots, &catalog, Request::List(offset))?;
+        (value.to_string().len() <= 32768).then_some(value)
+    })
+    .await
+    .map_err(|_| "Skill catalog unavailable")?
+    .ok_or_else(|| "Skill catalog unavailable".into())
 }
 
 #[cfg(test)]
@@ -216,6 +279,32 @@ mod tests {
         os::unix::fs::symlink,
         sync::{OnceLock, atomic::AtomicBool},
     };
+
+    #[test]
+    fn codemode_prompt_metadata_is_bounded_and_points_to_the_next_page() {
+        let catalog = Catalog {
+            entries: (0..30)
+                .map(|i| Entry {
+                    id: i.to_string(),
+                    directory: PathBuf::new(),
+                    name: format!("skill-{i}"),
+                    description: "First line\nSecond line ".repeat(20),
+                })
+                .collect(),
+            summary: String::new(),
+        };
+        let prompt = format_prompt_catalog(&catalog);
+        assert!(prompt.len() <= 4096);
+        let rows: Vec<Value> = prompt
+            .lines()
+            .skip(1)
+            .take_while(|line| line.starts_with('{'))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(!rows.is_empty() && rows.len() <= PAGE_SIZE);
+        assert_eq!(rows[0]["name"], "skill-0");
+        assert!(prompt.contains(&format!("skill.list({{ offset: {} }})", rows.len())));
+    }
 
     #[tokio::test]
     async fn grants_list_only_enabled_skills_and_recheck_every_read() {
@@ -298,6 +387,32 @@ mod tests {
         assert!(!hint.contains(&id));
         assert!(!hint.contains("Disabled metadata."));
         assert!(!hint.contains("Duplicate metadata."));
+        let prompt = format_prompt_catalog(&catalog_from(&db, root.path(), &[]).unwrap());
+        assert!(prompt.contains(r#""name":"enabled""#));
+        assert!(!prompt.contains("Disabled metadata."));
+        let listed = codemode_skill_list(root.path().to_owned(), json!({}))
+            .await
+            .unwrap();
+        assert!(listed["skills"].as_array().unwrap().iter().any(|skill| {
+            skill["name"] == "enabled"
+                && skill["description"] == "Use when checking an enabled skill."
+        }));
+        for (path, expected) in [
+            ("references/notes.md", "Supporting notes"),
+            ("../outside.md", ""),
+        ] {
+            let result = codemode_skill(
+                root.path().to_owned(),
+                json!({"name":"enabled","path":path}),
+            )
+            .await
+            .unwrap();
+            if expected.is_empty() {
+                assert_eq!(result["error"], "skill_file_unavailable");
+            } else {
+                assert_eq!(result["content"], expected);
+            }
+        }
         let tools = session.invoke(None).await.unwrap();
         assert!(
             tools["tools"]

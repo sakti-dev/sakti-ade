@@ -246,6 +246,30 @@ pub(crate) fn default_branch(path: &Path) -> Result<Option<String>, GitError> {
     })
 }
 
+/// List up to 200 local branch refs (`refs/heads/...`), excluding internal Sakti refs.
+pub(crate) fn local_branches(path: &Path) -> Result<Vec<String>, GitError> {
+    let deadline = Instant::now() + GIT_TIME;
+    let bytes = run(
+        command()?.arg("-C").arg(path).args([
+            "for-each-ref",
+            "--count=200",
+            "--exclude=refs/heads/sakti/",
+            "--format=%(refname)",
+            "refs/heads/",
+        ]),
+        &[],
+        64 * 1024,
+        false,
+        deadline,
+    )?;
+    let text = str::from_utf8(&bytes).map_err(|_| GitError)?;
+    Ok(text
+        .lines()
+        .filter(|line| line.starts_with("refs/heads/"))
+        .map(str::to_owned)
+        .collect())
+}
+
 pub(crate) fn checkout(path: &Path) -> Result<GitCheckout, GitError> {
     if !path.is_absolute() {
         return Err(GitError);

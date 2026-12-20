@@ -48,20 +48,63 @@
         });
     }
     const table = Object.create(null);
+    const groups = Object.create(null);
+    const reserved = new Set([
+        "api", "text", "console", "store", "load", "exit", "globalThis",
+        "then", "constructor", "prototype", "__proto__",
+        "SharedArrayBuffer", "Atomics", "setTimeout", "setInterval",
+        "clearTimeout", "clearInterval", "fetch", "require", "print", "os", "std", "bjson",
+        "scriptArgs", "process", "eval", "Function", "consoleLog",
+        "Object", "Array", "Promise", "String", "Number", "Boolean", "Error",
+        "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError",
+        "AggregateError", "Map", "Set", "WeakMap", "WeakSet", "RegExp", "JSON", "Math",
+        "Reflect", "Proxy", "Symbol", "BigInt", "Date", "ArrayBuffer", "DataView", "Int8Array",
+        "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array",
+        "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
+    ]);
     for (const name of names) {
-        if (name === "then" || has(table, name)) continue;
-        locked(table, name, Object.freeze((args = {}) => issue("tool", name, args ?? {})));
+        if (typeof name !== "string" || !name.length || name === "then") continue;
+        const dot = name.indexOf(".");
+        if (dot === -1) {
+            if (reserved.has(name) || has(table, name)) continue;
+            const fn = Object.freeze((args = {}) => issue("tool", name, args ?? {}));
+            locked(table, name, fn);
+        } else {
+            const group = name.slice(0, dot);
+            const member = name.slice(dot + 1);
+            if (!group || !member || member.includes(".") || reserved.has(group)
+                || member === "then" || member === "constructor" || member === "prototype"
+                || member === "__proto__") continue;
+            if (!has(groups, group)) groups[group] = Object.create(null);
+            if (has(groups[group], member)) continue;
+            Object.defineProperty(groups[group], member, {
+                value: Object.freeze((args = {}) => issue("tool", name, args ?? {})),
+                configurable: false,
+                writable: false,
+                enumerable: true,
+            });
+        }
     }
-    Object.freeze(table);
-    expose("tools", new Proxy(table, {
-        get(target, key) {
-            if (key === "then" || typeof key === "symbol") return undefined;
-            if (has(target, key)) return target[key];
-            const suggestions = names.filter(n => n !== "then" && near(key, n)).slice(0, 3);
-            const hint = suggestions.length ? " Did you mean: " + suggestions.join(", ") + "?" : "";
-            throw new Error('Unknown tool "' + key + '".' + hint + " Call api() to inspect available tools.");
-        },
-    }));
+    for (const bare of Object.getOwnPropertyNames(table)) {
+        if (!has(groups, bare)) expose(bare, table[bare]);
+    }
+    for (const group of Object.getOwnPropertyNames(groups)) {
+        const members = groups[group];
+        const memberNames = Object.keys(members);
+        Object.freeze(members);
+        expose(group, new Proxy(members, {
+            get(target, key) {
+                if (key === "then" || typeof key === "symbol") return undefined;
+                if (has(target, key)) return target[key];
+                const suggestions = memberNames
+                    .filter(m => near(String(key), m))
+                    .slice(0, 3)
+                    .map(m => group + "." + m);
+                const hint = suggestions.length ? " Did you mean: " + suggestions.join(", ") + "?" : "";
+                throw new Error('Unknown tool "' + group + "." + String(key) + '".' + hint + ' Call api("' + group + '") to inspect available tools.');
+            },
+        }));
+    }
     expose("api", (...args) => issue("discovery", "", args));
 
     const send = (level, value) => {

@@ -111,6 +111,10 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         tx.execute_batch(include_str!(
             "../../sql/migrations/startup-toolkit-live-actions.sql"
         ))?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-work-slice-takeovers.sql"
+        ))?;
+        tx.prepare("SELECT build_id,slice_id,project_id,attempt_id,prior_version,fenced_version,owner_kind,reason,state,summary,checks_json,result_commit FROM work_slice_takeovers")?;
         tx.prepare("SELECT operation_id,tool,arguments,outcome FROM toolkit_receipts")?;
         tx.prepare(
             "SELECT build_id,slice_id,action,round,replacements FROM toolkit_slice_changes",

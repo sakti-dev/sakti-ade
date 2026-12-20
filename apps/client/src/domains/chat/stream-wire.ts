@@ -21,6 +21,7 @@ export type Approval = {
   summary: string;
   command?: string;
   path?: string;
+  diff_preview?: string;
   can_switch_mode: boolean;
   status: string;
 };
@@ -128,6 +129,7 @@ function eventMatches(event: Record<string, unknown>, target: StreamTarget, turn
         text(approval.summary) &&
         optionalText(approval.command) &&
         optionalText(approval.path) &&
+        optionalText(approval.diff_preview) &&
         typeof approval.can_switch_mode === "boolean" &&
         (event.ordinal === undefined || ordinal(event.ordinal))
       );

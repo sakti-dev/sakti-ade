@@ -112,6 +112,9 @@ function PermissionCard(props: { approval: Approval; running: boolean }) {
       <If when={props.approval.command || props.approval.path}>
         {(target) => <Detail text={target()} />}
       </If>
+      <If when={props.approval.diff_preview}>
+        {(preview) => <Detail text={preview()} />}
+      </If>
       <If when={issue()}>
         {(message) => <Text class="text-xs text-destructive">{message()}</Text>}
       </If>

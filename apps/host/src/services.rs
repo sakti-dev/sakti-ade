@@ -398,7 +398,7 @@ fn merge_repair(plan: Plan, runtime: Harnesses) -> mission_merge::RepairPort {
             );
             let candidate = toolkits::Submitted::default();
             let submission = toolkits::Submission {
-                name: "submit_merge_candidate",
+                name: "assessment.submit_merge_candidate",
                 description: "Submit an existing equivalent commit identified in the conflict evidence.",
                 schema: serde_json::json!({"type":"object", "additionalProperties":false,
                     "required":["candidate_commit"],"properties":{"candidate_commit":{"type":"string"}}}),

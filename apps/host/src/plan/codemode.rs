@@ -34,16 +34,17 @@ use tokio::sync::watch;
 
 type Capture = Arc<OnceLock<Option<ProposalInput>>>;
 const NAMES: &[&str] = &[
-    "project_list",
-    "project_open",
-    "project_init",
-    "project_clone",
-    "project_register",
-    "create_mission",
-    "list_missions",
-    "get_mission",
-    "read_skill",
-    "subagent",
+    "project.list",
+    "project.open",
+    "project.init",
+    "project.clone",
+    "project.register",
+    "mission.propose",
+    "mission.list",
+    "mission.get",
+    "skill.read",
+    "skill.list",
+    "subagent.run",
 ];
 pub(crate) struct CaptainDispatcher {
     host: Harnesses,
@@ -109,14 +110,24 @@ fn projects_in(
         if *stop.borrow() || stop.has_changed().is_err() || Instant::now() >= deadline {
             return Err("Project lookup stopped".into());
         }
-        let branch = if branches {
-            projects::git::default_branch(Path::new(&root))
-                .ok()
-                .flatten()
+        let (branch, local_branches) = if branches {
+            (
+                projects::git::default_branch(Path::new(&root))
+                    .ok()
+                    .flatten(),
+                projects::git::local_branches(Path::new(&root)).unwrap_or_default(),
+            )
         } else {
-            None
+            (None, Vec::new())
         };
-        out.push(json!({"project_id":id,"name":name,"root_path":root,"default_branch":branch,"onboarded":done}));
+        out.push(json!({
+            "project_id": id,
+            "name": name,
+            "root_path": root,
+            "default_branch": branch,
+            "branches": local_branches,
+            "onboarded": done,
+        }));
     }
     Ok(out)
 }
@@ -130,7 +141,7 @@ impl CaptainDispatcher {
         if *stop.borrow() {
             return Err("Captain stopped".into());
         }
-        if name == "subagent" {
+        if name == "subagent.run" {
             return run_codemode_subagent(
                 &self.host,
                 &self.supervisor,
@@ -143,8 +154,11 @@ impl CaptainDispatcher {
             )
             .await;
         }
-        if name == "read_skill" {
+        if name == "skill.read" {
             return toolkits::codemode_skill(self.host.root(), a).await;
+        }
+        if name == "skill.list" {
+            return toolkits::codemode_skill_list(self.host.root(), a).await;
         }
         let root = self.host.root();
         let turn = self.turn.clone();
@@ -158,8 +172,8 @@ impl CaptainDispatcher {
             let c=db::open(root.join("host.sqlite3"),db::Policy::Delivery).map_err(|_|"Store unavailable")?;
             if !current(&c,&turn,&stop).map_err(|_|"Store unavailable")? {return Err("Captain grant revoked".into());}
             match name.as_str(){
-                "project_list" if fields(&a,&[],&[])=>Ok(json!({"projects":projects_in(&c,&scoped,&stop,true)?})),
-                "project_open" if fields(&a,&["project"],&[])=>{
+                "project.list" if fields(&a,&[],&[])=>Ok(json!({"projects":projects_in(&c,&scoped,&stop,true)?})),
+                "project.open" if fields(&a,&["project"],&[])=>{
                     let key=label(&a,"project",256).ok_or("Invalid Project")?;
                     let all=projects_in(&c,&scoped,&stop,true)?;
                     if let Some(p)=all.iter().find(|p|p["project_id"]==key){return Ok(p.clone());}
@@ -167,7 +181,7 @@ impl CaptainDispatcher {
                     let project=names.next().ok_or("Unknown Project")?;
                     if names.next().is_some(){return Err("Ambiguous Project name".into());}Ok(project)
                 }
-                "project_register" if scoped.is_empty() && fields(&a,&["path"],&[])=>{
+                "project.register" if scoped.is_empty() && fields(&a,&["path"],&[])=>{
                     let raw=label(&a,"path",4096).ok_or("Invalid path")?;
                     if !Path::new(raw).is_absolute() || policy.resolve_read(raw,None).is_err(){return Err("Project path denied".into());}
                     let ck=projects::git::checkout(Path::new(raw)).map_err(|_|"Not a Git checkout")?;
@@ -185,8 +199,8 @@ impl CaptainDispatcher {
                     tx.commit().map_err(|_|"Registration failed")?;
                     Ok(json!({"project_id":id,"name":name,"root_path":path,"default_branch":projects::git::default_branch(&ck.root).ok().flatten()}))
                 }
-                "project_init" | "project_clone" if scoped.is_empty()=>{
-                    let init=name=="project_init";
+                "project.init" | "project.clone" if scoped.is_empty()=>{
+                    let init=name=="project.init";
                     if !(if init{fields(&a,&["destination","name"],&["default_branch"])}else{fields(&a,&["destination","url"],&[])}) {return Err("Invalid confirmation request".into());}
                     let dest=label(&a,"destination",4096).ok_or("Invalid destination")?;
                     let path=Path::new(dest);
@@ -202,12 +216,12 @@ impl CaptainDispatcher {
                         if !["https://","ssh://","git@"].iter().any(|p|url.strip_prefix(p).is_some_and(|v|!v.is_empty())){return Err("Invalid URL scheme".into());}}
                     a["pending_confirmation"]=json!(true);a["action"]=json!(name);Ok(a)
                 }
-                "list_missions"|"get_mission"=>{
-                    let target=if name=="get_mission" && fields(&a,&["mission_id"],&[]){Some(label(&a,"mission_id",36).ok_or("Invalid Mission")?)}else if name=="list_missions" && fields(&a,&[],&[]){None}else{return Err("Invalid arguments".into())};
+                "mission.list"|"mission.get"=>{
+                    let target=if name=="mission.get" && fields(&a,&["mission_id"],&[]){Some(label(&a,"mission_id",36).ok_or("Invalid Mission")?)}else if name=="mission.list" && fields(&a,&[],&[]){None}else{return Err("Invalid arguments".into())};
                     let members=projects_in(&c,&scoped,&stop,false)?.iter().map(|p|(p["project_id"].as_str().unwrap_or("").to_owned(),String::new())).collect::<Vec<_>>();
                     toolkits::captain_missions(&c,&members,target).map_err(|_|"Mission unavailable".into())
                 }
-                "create_mission"=>{
+                "mission.propose"=>{
                     if !fields(&a,&["brief","projects"],&["leader_selection"]){return Ok(rejected("Invalid proposal shape"));}
                     if a.get("leader_selection").is_none(){a["leader_selection"]=Value::Null;}
                     let Ok(input)=serde_json::from_value::<ProposalInput>(a.clone())else{return Ok(rejected("Invalid brief or Projects"));};
@@ -240,25 +254,81 @@ impl DomainDispatcher for CaptainDispatcher {
         self.names(r)
             .into_iter()
             .map(|n| {
-                let schema = match n.as_str() {
-                    "project_init" => object("destination:s name:s default_branch?:s"),
-                    "project_clone" => object("destination:s url:s"),
-                    "project_open" => object("project:s"),
-                    "project_register" => object("path:s"),
-                    "read_skill" => object("name:s"),
-                    "get_mission" => object("mission_id:s"),
-                    "subagent" => {
-                        object("preset:s task:s projects?:s[] paths?:s[] title?:s handoff?:s")
-                    }
-                    "create_mission" => toolkits::proposal_schema(),
-                    _ => object(""),
+                let (summary, rule, example, schema) = match n.as_str() {
+                    "project.list" => (
+                        "List registered Projects and their default branches.",
+                        "Use project IDs from this result when targeting multi-Project tools.",
+                        "{}",
+                        object(""),
+                    ),
+                    "project.open" => (
+                        "Inspect one registered Project by ID or exact name.",
+                        "Use the exact project_id or unique name.",
+                        "{project:'demo'}",
+                        object("project:s"),
+                    ),
+                    "project.init" => (
+                        "Propose initializing a new local Git repository.",
+                        "Requires human confirmation; never creates files directly.",
+                        "{destination:'/abs/path/new-repo',name:'new-repo'}",
+                        object("destination:s name:s default_branch?:s"),
+                    ),
+                    "project.clone" => (
+                        "Propose cloning a remote Git repository.",
+                        "Requires human confirmation; never runs git clone directly.",
+                        "{destination:'/abs/path/repo',url:'https://example.com/org/repo.git'}",
+                        object("destination:s url:s"),
+                    ),
+                    "project.register" => (
+                        "Register an existing permitted local Git checkout.",
+                        "Pass the exact canonical checkout root path.",
+                        "{path:'/abs/path/repo'}",
+                        object("path:s"),
+                    ),
+                    "mission.list" => (
+                        "List Missions in scope.",
+                        "Check for existing work before proposing a duplicate Mission.",
+                        "{}",
+                        object(""),
+                    ),
+                    "mission.get" => (
+                        "Read one Mission brief and status by ID.",
+                        "Pass the exact mission_id UUID.",
+                        "{mission_id:'<uuid>'}",
+                        object("mission_id:s"),
+                    ),
+                    "mission.propose" => (
+                        "Stage a Mission proposal for human review.",
+                        "A proposal is not approval; supply exact Project IDs and full refs/heads/ branches.",
+                        "{brief:{title:'...',objective:'...',constraints:[],acceptance_criteria:['...'],exploration_ids:[]},projects:[{project_id:'<uuid>',base_branch:'refs/heads/main'}]}",
+                        toolkits::proposal_schema(),
+                    ),
+                    "skill.read" => (
+                        "Read an enabled Host skill's SKILL.md or a supporting relative file by exact name.",
+                        "Use an enabled skill name listed in instructions; omit path to read SKILL.md.",
+                        "{name:'tdd'}",
+                        object("name:s path?:s"),
+                    ),
+                    "skill.list" => (
+                        "List enabled Host skills with their descriptions.",
+                        "Optional offset paginates when more than 24 skills are enabled.",
+                        "{}",
+                        object("offset?:n"),
+                    ),
+                    "subagent.run" => (
+                        "Delegate a bounded read-only task to an explore or general subagent.",
+                        "Scope explore to the smallest set of relevant Projects.",
+                        "{preset:'explore',task:'Trace request handling',projects:['<project_id>']}",
+                        object("preset:s task:s projects?:s[] paths?:s[] title?:s handoff?:s"),
+                    ),
+                    _ => (n.as_str(), "A transition proposal is not approval.", "{}", object("")),
                 };
                 doc(
                     &n,
-                    n.starts_with("project_").then_some("project"),
-                    &n,
-                    "A transition proposal is not approval.",
-                    "{}",
+                    n.split_once('.').map(|(ns, _)| ns),
+                    summary,
+                    rule,
+                    example,
                     schema,
                     json!({}),
                 )

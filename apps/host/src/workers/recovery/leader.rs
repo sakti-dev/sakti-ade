@@ -144,7 +144,7 @@ pub(crate) fn tools(
         request,
         mission,
         Submission {
-            name: "submit_worker_recovery_advice",
+            name: "assessment.submit_worker_recovery_advice",
             description: "Record non-binding recovery advice. This does not retry or change any Worker.",
             schema: json!({"type":"object","additionalProperties":false,
             "required":["action","reason","suggested_direction"],

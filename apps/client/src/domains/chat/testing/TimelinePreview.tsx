@@ -80,7 +80,9 @@ const completed: Event[] = [
 ];
 
 function TimelinePreview() {
-  const state = signal<"running" | "waiting" | "completed" | "approved" | "denied">("running");
+  const state = signal<"running" | "waiting" | "patch" | "completed" | "approved" | "denied">(
+    "running",
+  );
   const selectedRun = signal("");
   const http = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
@@ -102,6 +104,21 @@ function TimelinePreview() {
     switch (state()) {
       case "waiting":
         return waiting;
+      case "patch":
+        return [
+          {
+            type: "approval_pending",
+            approval: {
+              approval_id: "patch",
+              title: "Allow apply_patch?",
+              summary: "Apply multi-file patch",
+              path: "src/config.ts (+1 more)",
+              diff_preview: "-const retries = 2;\n+const retries = 3;",
+              can_switch_mode: false,
+              status: "pending",
+            },
+          },
+        ];
       case "completed":
         return completed;
       case "approved":
@@ -141,6 +158,7 @@ function TimelinePreview() {
       <View class="flex-row gap-2">
         <ActionButton label="Running" onPress={() => state.set("running")} />
         <ActionButton label="Waiting for approval" onPress={() => state.set("waiting")} />
+        <ActionButton label="Patch approval" onPress={() => state.set("patch")} />
         <ActionButton label="Finish demo turn" onPress={() => state.set("completed")} />
         <If when={selectedRun()}>
           <ActionButton label={"Open tab " + selectedRun()} onPress={() => selectedRun.set("")} />

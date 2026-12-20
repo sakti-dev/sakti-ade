@@ -59,6 +59,7 @@ struct Run {
     root: PathBuf,
     policy: Arc<PathPolicy>,
     mount_ids: Vec<(PathBuf, String)>,
+    dynamic_mounts: Arc<std::sync::Mutex<Vec<(ProjectMount, String)>>>,
     stamp: Stamp,
     source: String,
     scope: bool,
@@ -82,8 +83,19 @@ impl Run {
         {
             return Ok(false);
         }
+        let dynamic_ok = self
+            .dynamic_mounts
+            .lock()
+            .map(|mounts| {
+                mounts.iter().all(|(m, id)| {
+                    builds::git::exact(&m.worktree_root).is_ok()
+                        && builds::git::stamp(&m.worktree_root).is_ok_and(|s| s == *id)
+                })
+            })
+            .unwrap_or(false);
         Ok(live
             && unified::stamp(c, &t.mission.mission_id)? == self.stamp
+            && dynamic_ok
             && self.mount_ids.iter().all(|(p, id)| {
                 builds::git::exact(p).is_ok() && builds::git::stamp(p).is_ok_and(|s| s == *id)
             }))
@@ -92,7 +104,7 @@ impl Run {
         db::open(self.root.join("host.sqlite3"), db::Policy::Delivery)
     }
     fn names(&self) -> Vec<&'static str> {
-        let mut names = vec!["read_skill"];
+        let mut names = vec!["skill.read", "skill.list"];
         if !self.scope {
             return names;
         }
@@ -100,39 +112,48 @@ impl Run {
             return names;
         }
         if self.rework.is_some() {
-            return vec!["read_skill", "propose_rework_slices", "report_scope_hold"];
+            return vec![
+                "skill.read",
+                "skill.list",
+                "work_slice.propose_rework",
+                "work_slice.report_scope_hold",
+            ];
         }
         if matches!(self.stamp.delivery_phase.as_str(), "verify" | "in_review")
             && self.source == "human"
         {
-            return vec!["read_skill", "propose_leader_adjustment"];
+            return vec!["skill.read", "skill.list", "work_slice.propose_adjustment"];
         }
         match self.stamp.phase {
             LeaderPhase::Specify => {
-                names.extend(["propose_references", "propose_specification", "subagent"]);
+                names.extend([
+                    "specify.propose_references",
+                    "specify.propose",
+                    "subagent.run",
+                ]);
                 if self.stamp.revision > 0 {
-                    names.push("request_build_approval")
+                    names.push("build.request_approval")
                 }
             }
             LeaderPhase::Build | LeaderPhase::ConflictRecovery => {
                 if self.stamp.active {
                     names.extend([
-                        "subagent",
-                        "manage_script",
-                        "orchestration_status",
-                        "message_worker",
-                        "manage_work_slice",
+                        "subagent.run",
+                        "script.manage",
+                        "orchestration.status",
+                        "worker.message",
+                        "work_slice.manage",
                     ]);
                     if self.source == "graph" {
-                        names.push("launch_workers")
+                        names.push("orchestration.launch")
                     }
                 }
                 if self.source == "human" {
                     if self.stamp.preparation == "failed" || self.stamp.preparation == "interrupted"
                     {
-                        names.push("retry_build_preparation")
+                        names.push("build.retry_preparation")
                     } else if self.stamp.active {
-                        names.push("propose_leader_adjustment")
+                        names.push("work_slice.propose_adjustment")
                     }
                 }
             }
@@ -271,6 +292,28 @@ pub(crate) async fn config(
         (true, LeaderPhase::Build | LeaderPhase::ConflictRecovery) => CodemodeRole::LeaderBuild,
         _ => CodemodeRole::LeaderDone,
     };
+    let mut initial_dynamic = Vec::new();
+    if role == CodemodeRole::LeaderBuild
+        && stamp.active
+        && !stamp.merge_fenced
+        && let Some(bid) = stamp.build.as_deref()
+    {
+        let c = db::open(root.join("host.sqlite3"), db::Policy::Delivery).map_err(db_err)?;
+        for target in work_slices::toolkit::active_takeovers(&c, bid).map_err(db_err)? {
+            if builds::git::exact(&target.path).is_ok()
+                && builds::git::stamp(&target.path).is_ok_and(|s| s == target.directory_id)
+            {
+                let mount = ProjectMount {
+                    project_id: format!("slice:{}", target.slice_id),
+                    name: format!("slice:{}", target.slice_id),
+                    worktree_root: target.path,
+                    pinned_commit: None,
+                };
+                projects.push(mount.clone());
+                initial_dynamic.push((mount, target.directory_id));
+            }
+        }
+    }
     let policy = Arc::new(PathPolicy {
         role,
         host_data_dir: root.clone(),
@@ -290,6 +333,7 @@ pub(crate) async fn config(
         root,
         policy: policy.clone(),
         mount_ids,
+        dynamic_mounts: Arc::new(std::sync::Mutex::new(initial_dynamic)),
         stamp,
         source,
         scope,
@@ -417,51 +461,62 @@ pub(super) fn validate_launch(a: &Value, projects: &[String]) -> Result<Value> {
 }
 fn description(name: &str) -> (&'static str, Value) {
     match name {
-        "read_skill" => (
-            "Read one enabled skill by exact name.",
-            json!({"name":{"type":"string"}}),
+        "skill.read" => (
+            "Read one enabled skill's SKILL.md or a supporting relative file by exact name.",
+            json!({"name":{"type":"string"},"path":{"type":"string"}}),
         ),
-        "subagent" => (
+        "skill.list" => (
+            "List enabled Host skills with their descriptions.",
+            json!({"offset":{"type":"integer","minimum":0}}),
+        ),
+        "subagent.run" => (
             "Delegate a bounded task to explore or general.",
             json!({"preset":{"enum":["explore","general"]},"task":{"type":"string"},"projects":{"type":"array"},"paths":{"type":"array"},"title":{"type":"string"},"handoff":{"type":"string"}}),
         ),
-        "propose_references" => (
+        "specify.propose_references" => (
             "Stage a replacement reference list for human review.",
             json!({"references":{"type":"array"}}),
         ),
-        "propose_specification" => (
+        "specify.propose" => (
             "Stage one specification draft, never approval.",
             json!({"markdown":{"type":"string"},"projects":{"type":"array"},"verification_check":{"type":"object"}}),
         ),
-        "request_build_approval" => (
+        "build.request_approval" => (
             "Request human review of the exact saved revision; never starts Build.",
             json!({"revision":{"type":"integer"}}),
         ),
-        "propose_rework_slices" => (
+        "work_slice.propose_rework" => (
             "Stage additional repair slices for this frozen Verify finding.",
             json!({"slices":{"type":"array"}}),
         ),
-        "report_scope_hold" => (
+        "work_slice.report_scope_hold" => (
             "Report that repair needs a human to address scope.",
             json!({}),
         ),
-        "launch_workers" => (
+        "orchestration.launch" => (
             "Submit validated slices to the existing scheduler after this turn completes; max requires frozen contracts.",
             json!({"mode":{"enum":["seq","dag","max"]},"slices":{"type":"array"},"frozen_contracts":{"type":"array"}}),
         ),
-        "orchestration_status" => (
+        "orchestration.status" => (
             "Read the current approved Build and active slices.",
             json!({}),
         ),
-        "message_worker" => (
+        "worker.message" => (
             "Queue an instruction for the current attempt of this active slice.",
             json!({"slice_id":{"type":"string"},"text":{"type":"string"}}),
         ),
-        "manage_work_slice" => (
-            "Retry, cancel, or split the selected current work slice.",
-            json!({"slice_id":{"type":"string"},"action":{"enum":["retry","cancel","split"]},"reason":{"type":"string"},"subtasks":{"type":"array"}}),
+        "work_slice.manage" => (
+            "Retry, cancel, split, take over, or complete a Leader takeover of a current work slice.",
+            json!({
+                "slice_id":{"type":"string"},
+                "action":{"enum":["retry","cancel","split","take_over","complete_takeover"]},
+                "reason":{"type":"string"},
+                "subtasks":{"type":"array"},
+                "summary":{"type":"string"},
+                "checks":{"type":"array"}
+            }),
         ),
-        "retry_build_preparation" => (
+        "build.retry_preparation" => (
             "Retry only the failed Build tied to this human message.",
             json!({}),
         ),
@@ -472,18 +527,42 @@ fn description(name: &str) -> (&'static str, Value) {
     }
 }
 impl DomainDispatcher for Run {
+    fn effective_policy(&self, base: &Arc<PathPolicy>) -> Arc<PathPolicy> {
+        let mut p = (**base).clone();
+        p.projects.retain(|m| !m.project_id.starts_with("slice:"));
+        if let Ok(mounts) = self.dynamic_mounts.lock() {
+            for (mount, _) in mounts.iter() {
+                p.projects.push(mount.clone());
+            }
+        }
+        Arc::new(p)
+    }
+
     fn committed_receipt(&self, name: &str, value: &Value) -> bool {
-        name == "retry_build_preparation"
+        name == "build.retry_preparation"
             && value["status"] == "queued"
             && self.stamp.build.as_deref() == value["build_id"].as_str()
     }
 
     fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
-        use crate::lifecycle_contract::PermissionMode::AskForApproval;
+        use crate::lifecycle_contract::PermissionMode::{AcceptEdits, AskForApproval};
+        if !self.scope || self.stamp.merge_fenced {
+            return None;
+        }
+        if self.policy.role == CodemodeRole::LeaderSpecify
+            && self.stamp.phase == LeaderPhase::Specify
+        {
+            return Some(Arc::new(ApprovalContext {
+                broker: ApprovalBroker::open(self.root.clone()),
+                mission_id: self.turn.mission.mission_id.clone(),
+                initial_mode: AcceptEdits,
+                can_switch_mode: false,
+                slot_releaser: None,
+                mode_switcher: None,
+            }));
+        }
         if self.policy.role != CodemodeRole::LeaderBuild
             || !self.stamp.active
-            || !self.scope
-            || self.stamp.merge_fenced
             || !matches!(
                 self.stamp.phase,
                 LeaderPhase::Build | LeaderPhase::ConflictRecovery
@@ -530,14 +609,12 @@ impl DomainDispatcher for Run {
     }
     fn command_guard<'a>(&'a self, mut stop: watch::Receiver<bool>) -> Reply<'a, Box<dyn Send>> {
         Box::pin(async move {
-            if !self.scope
-                || !self.stamp.active
-                || self.stamp.merge_fenced
-                || !matches!(
-                    self.stamp.phase,
-                    LeaderPhase::Build | LeaderPhase::ConflictRecovery
-                )
-            {
+            let allowed_phase = match self.stamp.phase {
+                LeaderPhase::Specify => self.policy.role == CodemodeRole::LeaderSpecify,
+                LeaderPhase::Build | LeaderPhase::ConflictRecovery => self.stamp.active,
+                LeaderPhase::Done => false,
+            };
+            if !self.scope || self.stamp.merge_fenced || !allowed_phase {
                 return Err("command_denied".into());
             }
             let lock = self
@@ -565,13 +642,14 @@ impl DomainDispatcher for Run {
         <Self as DomainDispatcher>::names(self, r)
             .into_iter()
             .map(|name| {
-                if name == "manage_script" {
+                if name == "script.manage" {
                     return manage_script_doc();
                 }
                 let (summary, props) = description(&name);
+                let namespace = name.split_once('.').map(|(ns, _)| ns.to_owned());
                 ToolDoc {
                     name,
-                    namespace: None,
+                    namespace,
                     summary: summary.into(),
                     guidelines: vec![],
                     examples: vec![],
@@ -579,7 +657,7 @@ impl DomainDispatcher for Run {
                     output_schema: json!({}),
                     mcp_annotations: None,
                     is_mcp: false,
-                    inline_eligible: true,
+                    inline_eligible: false,
                     omit_project_for_single_project: false,
                 }
             })
@@ -637,7 +715,7 @@ impl DomainDispatcher for Run {
             if !self.db().and_then(|c| self.current(&c)).map_err(db_err)? {
                 return Err("stale_leader_turn".into());
             }
-            if n == "manage_script" {
+            if n == "script.manage" {
                 return crate::harnesses::toolkits::scripts::invoke_codemode(
                     self.root.clone(),
                     &self.turn.mission.mission_id,
@@ -645,7 +723,7 @@ impl DomainDispatcher for Run {
                 )
                 .await;
             }
-            if n == "subagent" {
+            if n == "subagent.run" {
                 return port::run_codemode_subagent(
                     &self.host,
                     &self.supervisor,
@@ -658,35 +736,106 @@ impl DomainDispatcher for Run {
                 )
                 .await;
             }
-            if n == "read_skill" {
-                args(&a, &["name"])?;
-                let name = arg(&a, "name")?;
-                let c = self.db().map_err(db_err)?;
-                use crate::projects::{skill_access, skill_inventory};
-                let mut matched =
-                    skill_access::enabled_skills(&c, &self.root, &skill_inventory::roots())
-                        .ok_or("skill_unavailable")?
-                        .into_iter()
-                        .filter(|(s, p)| skill_access::metadata(s, p).0 == name);
-                let (_, p) = matched.next().ok_or("skill_unavailable")?;
-                if matched.next().is_some() {
-                    return Err("ambiguous_skill".into());
+            if n == "skill.read" {
+                return crate::harnesses::toolkits::codemode_skill(self.root.clone(), a).await;
+            }
+            if n == "skill.list" {
+                return crate::harnesses::toolkits::codemode_skill_list(self.root.clone(), a).await;
+            }
+            if n == "work_slice.manage"
+                && a.get("action").and_then(Value::as_str) == Some("complete_takeover")
+            {
+                let Ok(req) = work_slices::toolkit::parse_complete_takeover(&a) else {
+                    return Ok(json!({"error":"invalid"}));
+                };
+                let mid = &self.turn.mission.mission_id;
+                let bid = self.stamp.build.as_deref().unwrap_or("");
+                let target = {
+                    let c = self.db().map_err(db_err)?;
+                    if !self.current(&c).map_err(db_err)? {
+                        return Err("stale_leader_turn".into());
+                    }
+                    let Some(target) =
+                        work_slices::toolkit::active_takeover(&c, bid, &req.slice_id)
+                            .map_err(db_err)?
+                    else {
+                        return Ok(json!({"error":"blocked","reason":"no_active_takeover"}));
+                    };
+                    target
+                };
+                let lock = self.builds.upgrade().ok_or("host_stopped")?.merge_lock(mid);
+                let mut stop_wait = stop.clone();
+                let _guard = tokio::select! {
+                    biased;
+                    _ = stop_wait.wait_for(|s| *s) => return Err("cancelled".into()),
+                    l = lock.lock_owned() => l,
+                };
+                let this = self.clone();
+                let bid_owned = bid.to_owned();
+                let slice_owned = req.slice_id.clone();
+                let attempt_owned = target.attempt_id.clone();
+                let expected_version = target.fenced_version;
+                let result_commit = crate::workers::codemode::checkpoint::seal_worktree(
+                    &self.root,
+                    mid,
+                    bid,
+                    &target.project_id,
+                    &target.attempt_id,
+                    &target.path,
+                    &target.directory_id,
+                    "Complete Build Leader slice takeover",
+                    move |c| {
+                        this.current(c).unwrap_or(false)
+                            && work_slices::toolkit::active_takeover(c, &bid_owned, &slice_owned)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|t| {
+                                    t.attempt_id == attempt_owned
+                                        && t.fenced_version == expected_version
+                                })
+                    },
+                    &stop,
+                )
+                .await?;
+                let mut c = self.db().map_err(db_err)?;
+                let tx = c
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+                if *stop.borrow() || !self.current(&tx).map_err(db_err)? {
+                    return Err("stale_leader_turn".into());
                 }
-                return skill_access::read_file(&p, "SKILL.md")
-                    .map(|s| json!({"name":name,"text":s}))
-                    .ok_or_else(|| "skill_unavailable".into());
+                let result = work_slices::toolkit::complete_takeover(
+                    &tx,
+                    mid,
+                    bid,
+                    &req.slice_id,
+                    &result_commit,
+                    &req.summary,
+                    req.checks.as_deref(),
+                    target.fenced_version,
+                )
+                .map_err(db_err)?;
+                if result.get("error").is_some() {
+                    return Ok(result);
+                }
+                tx.commit().map_err(db_err)?;
+                if let Ok(mut mounts) = self.dynamic_mounts.lock() {
+                    let mount_id = format!("slice:{}", req.slice_id);
+                    mounts.retain(|(m, _)| m.project_id != mount_id);
+                }
+                return Ok(result);
             }
             let mut gate = self.gate.lock().await;
             let terminal = matches!(
                 n,
-                "propose_references"
-                    | "propose_specification"
-                    | "request_build_approval"
-                    | "propose_leader_adjustment"
-                    | "retry_build_preparation"
-                    | "launch_workers"
-                    | "propose_rework_slices"
-                    | "report_scope_hold"
+                "specify.propose_references"
+                    | "specify.propose"
+                    | "build.request_approval"
+                    | "work_slice.propose_adjustment"
+                    | "build.retry_preparation"
+                    | "orchestration.launch"
+                    | "work_slice.propose_rework"
+                    | "work_slice.report_scope_hold"
             );
             if terminal && *gate {
                 return Err("gate_already_used".into());
@@ -698,7 +847,7 @@ impl DomainDispatcher for Run {
                 .iter()
                 .map(|p| p.project_id.clone())
                 .collect::<Vec<_>>();
-            let launch = if n == "launch_workers" {
+            let launch = if n == "orchestration.launch" {
                 let input = validate_launch(&a, &projects)?;
                 let slices: Vec<SliceDeclaration> = typed(&input["slices"])?;
                 for slice in slices {
@@ -727,10 +876,12 @@ impl DomainDispatcher for Run {
             let t = &self.turn;
             let mid = &t.mission.mission_id;
             let bid = self.stamp.build.as_deref().unwrap_or("");
+            let is_cancel_slice = n == "work_slice.manage"
+                && a.get("action").and_then(Value::as_str) == Some("cancel");
             let result = match n {
-                "propose_rework_slices" | "report_scope_hold" => {
+                "work_slice.propose_rework" | "work_slice.report_scope_hold" => {
                     let grant = self.rework.as_ref().ok_or("no_rework_grant")?;
-                    let value = if n == "report_scope_hold" {
+                    let value = if n == "work_slice.report_scope_hold" {
                         args(&a, &[])?;
                         None
                     } else {
@@ -744,7 +895,7 @@ impl DomainDispatcher for Run {
                     grant.result.set(value).map_err(|_| "gate_already_used")?;
                     json!({"status":"staged"})
                 }
-                "propose_specification" => {
+                "specify.propose" => {
                     let content = typed(&a)?;
                     if !specify::valid_tool_draft(&content, &projects) {
                         return Err("invalid_draft".into());
@@ -752,14 +903,14 @@ impl DomainDispatcher for Run {
                     t.draft.set(content).map_err(|_| "gate_already_used")?;
                     json!({"status":"staged"})
                 }
-                "propose_references" => {
+                "specify.propose_references" => {
                     if !(t.validate)(&a) {
                         return Err("invalid_references".into());
                     }
                     t.references.set(Some(a)).map_err(|_| "gate_already_used")?;
                     json!({"status":"staged"})
                 }
-                "request_build_approval" => {
+                "build.request_approval" => {
                     args(&a, &["revision"])?;
                     if t.revision == 0 || a["revision"] != t.revision {
                         return Err("stale_revision".into());
@@ -767,28 +918,28 @@ impl DomainDispatcher for Run {
                     t.review.set(t.revision).map_err(|_| "gate_already_used")?;
                     json!({"status":"review_requested","approved":false})
                 }
-                "launch_workers" => {
+                "orchestration.launch" => {
                     if !tx.query_row("SELECT EXISTS(SELECT 1 FROM slice_generations WHERE build_id=? AND operation_id=? AND state='planning')",params![bid,t.turn.turn_id],|r|r.get::<_,bool>(0)).map_err(db_err)?{return Err("graph_already_claimed".into())}
                     t.launch
                         .set(launch.ok_or("invalid_graph")?)
                         .map_err(|_| "gate_already_used")?;
                     json!({"status":"staged","launch_after":"successful_turn"})
                 }
-                "orchestration_status" => {
+                "orchestration.status" => {
                     args(&a, &[])?;
                     work_slices::toolkit::status(&tx, mid, bid).map_err(db_err)?
                 }
-                "manage_work_slice" => {
+                "work_slice.manage" => {
                     work_slices::toolkit::manage(&tx, mid, bid, &a).map_err(db_err)?
                 }
-                "message_worker" => {
+                "worker.message" => {
                     args(&a, &["slice_id", "text"])?;
                     let sid = arg(&a, "slice_id")?;
                     let attempt:String=tx.query_row("SELECT attempt_id FROM lifecycle_current_workers WHERE build_id=? AND slice_id=?",params![bid,sid],|r|r.get(0)).optional().map_err(db_err)?.ok_or("no_active_attempt")?;
                     chat::toolkit_message(&tx, mid, sid, &attempt, arg(&a, "text")?)
                         .map_err(db_err)?
                 }
-                "propose_leader_adjustment" => {
+                "work_slice.propose_adjustment" => {
                     let grant = work_slices::adjustment::capture(&tx, &t.mission, &t.turn)
                         .map_err(db_err)?
                         .ok_or("adjustment_not_authorized")?;
@@ -804,7 +955,7 @@ impl DomainDispatcher for Run {
                     }
                     grant.submit(&tx, &a).map_err(db_err)?
                 }
-                "retry_build_preparation" => {
+                "build.retry_preparation" => {
                     args(&a, &[])?;
                     let grant = builds::recovery::Access::capture(&tx, &t.mission, &t.turn)
                         .map_err(db_err)?
@@ -826,8 +977,44 @@ impl DomainDispatcher for Run {
             if result.get("error").is_some() {
                 return Ok(result);
             }
+            let takeover_mount = if n == "work_slice.manage"
+                && result.get("taken_over").and_then(Value::as_bool) == Some(true)
+                && let Some(sid) = result.get("slice_id").and_then(Value::as_str)
+            {
+                work_slices::toolkit::active_takeover(&tx, bid, sid).map_err(db_err)?
+            } else {
+                None
+            };
             tx.commit().map_err(db_err)?;
-            if n == "retry_build_preparation"
+            if let Some(target) = takeover_mount
+                && builds::git::exact(&target.path).is_ok()
+                && builds::git::stamp(&target.path).is_ok_and(|s| s == target.directory_id)
+                && let Ok(mut mounts) = self.dynamic_mounts.lock()
+            {
+                let mount_id = format!("slice:{}", target.slice_id);
+                mounts.retain(|(m, _)| m.project_id != mount_id);
+                mounts.push((
+                    ProjectMount {
+                        project_id: mount_id.clone(),
+                        name: mount_id,
+                        worktree_root: target.path,
+                        pinned_commit: None,
+                    },
+                    target.directory_id,
+                ));
+            }
+            if is_cancel_slice
+                && let Some(affected) = result.get("affected_slice_ids").and_then(Value::as_array)
+                && let Ok(mut mounts) = self.dynamic_mounts.lock()
+            {
+                let cancelled: BTreeSet<String> = affected
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|id| format!("slice:{id}"))
+                    .collect();
+                mounts.retain(|(m, _)| !cancelled.contains(&m.project_id));
+            }
+            if n == "build.retry_preparation"
                 && let Some(b) = self.builds.upgrade()
             {
                 b.preparation_wake().notify_one()

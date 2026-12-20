@@ -76,22 +76,24 @@ for line in sys.stdin:
         answer = (case / "answer").read_text()
         if codemode:
             prompt = params["prompt"][0]["text"]
-            if "submit_verdict" in prompt:
-                script = """const evidence = await tools.read({project:"33333333-3333-4333-8333-333333333333",path:"source.txt"});
+            if "verify.submit_verdict" in prompt:
+                script = """const evidence = await read({project:"33333333-3333-4333-8333-333333333333",path:"source.txt"});
                     if (evidence.content !== "API") throw Error("Unexpected pinned evidence");
-                    return await tools.submit_verdict(""" + answer + ");"
-            elif "submit_worker_recovery_advice" in prompt:
-                script = "return await tools.submit_worker_recovery_advice(" + answer + ");"
-            elif "launch_workers" in prompt:
+                    return await verify.submit_verdict(""" + answer + ");"
+            elif "assessment.submit_worker_recovery_advice" in prompt:
+                script = "return await assessment.submit_worker_recovery_advice(" + answer + ");"
+            elif "orchestration.launch" in prompt:
                 try:
                     graph = json.loads(answer)
                 except ValueError:
                     graph = None
                 script = None if not graph else (
-                    "return await tools.launch_workers(" + json.dumps(
+                    "return await orchestration.launch(" + json.dumps(
                         dict(mode="dag", slices=graph["slices"])
                     ) + ");"
                 )
+            elif (case / "leader-script.js").exists():
+                script = (case / "leader-script.js").read_text()
             else:
                 script = None
             if script:

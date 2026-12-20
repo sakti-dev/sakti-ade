@@ -1,6 +1,6 @@
 //! One live Worker operation, one assigned checkout, one explicit provider tool.
 #[path = "codemode/checkpoint.rs"]
-mod checkpoint;
+pub(crate) mod checkpoint;
 use crate::{
     builds::git,
     db::{self, activity::Scope},
@@ -267,11 +267,12 @@ impl DomainDispatcher for WorkerDispatcher {
     }
     fn names(&self, _: CodemodeRole) -> Vec<String> {
         [
-            "read_skill",
-            "update_todos",
-            "message_leader",
-            "manage_script",
-            "complete_task",
+            "skill.read",
+            "skill.list",
+            "worker.update_todos",
+            "worker.message_leader",
+            "script.manage",
+            "worker.complete",
         ]
         .map(str::to_owned)
         .into()
@@ -279,17 +280,26 @@ impl DomainDispatcher for WorkerDispatcher {
     fn docs(&self, _: CodemodeRole) -> Vec<ToolDoc> {
         vec![
             doc(
-                "read_skill",
-                None,
-                "Read an enabled skill.",
-                "Use its exact name.",
+                "skill.read",
+                Some("skill"),
+                "Read an enabled skill's SKILL.md or a supporting relative file.",
+                "Use its exact name; omit path to read SKILL.md.",
                 "{name:'lint'}",
-                object("name:s"),
+                object("name:s path?:s"),
                 json!({}),
             ),
             doc(
-                "update_todos",
-                None,
+                "skill.list",
+                Some("skill"),
+                "List enabled Host skills with their descriptions.",
+                "Optional offset paginates when more than 24 skills are enabled.",
+                "{}",
+                object("offset?:n"),
+                json!({}),
+            ),
+            doc(
+                "worker.update_todos",
+                Some("worker"),
                 "Replace this attempt's checklist.",
                 "At most 32 items.",
                 "{todos:[{text:'Compile',done:false}]}",
@@ -297,8 +307,8 @@ impl DomainDispatcher for WorkerDispatcher {
                 json!({}),
             ),
             doc(
-                "message_leader",
-                None,
+                "worker.message_leader",
+                Some("worker"),
                 "Queue a note for the Mission Leader.",
                 "kind: progress, blocker, or question.",
                 "{kind:'progress',text:'Ready'}",
@@ -307,8 +317,8 @@ impl DomainDispatcher for WorkerDispatcher {
             ),
             catalog::manage_script_doc(),
             doc(
-                "complete_task",
-                None,
+                "worker.complete",
+                Some("worker"),
                 "Checkpoint this slice and submit one report.",
                 "Only a clean, identified slice or safe tracked changes may finish.",
                 "{report:'Finished tests'}",
@@ -332,10 +342,13 @@ impl DomainDispatcher for WorkerDispatcher {
             {
                 return Err("Worker grant closed".into());
             }
-            if name == "read_skill" {
+            if name == "skill.read" {
                 return toolkits::codemode_skill(self.run.data_root.clone(), args).await;
             }
-            if name == "manage_script" {
+            if name == "skill.list" {
+                return toolkits::codemode_skill_list(self.run.data_root.clone(), args).await;
+            }
+            if name == "script.manage" {
                 return toolkits::scripts::invoke_codemode(
                     self.run.data_root.clone(),
                     &self.run.build.mission_id,
@@ -347,7 +360,7 @@ impl DomainDispatcher for WorkerDispatcher {
             if self.completed.get().is_some() || *cancel.borrow() || !self.valid() {
                 return Err("Worker grant closed".into());
             }
-            if name == "complete_task" {
+            if name == "worker.complete" {
                 if !exact(&args, &["report"]) {
                     return Err("Expected report".into());
                 }
@@ -381,7 +394,7 @@ impl DomainDispatcher for WorkerDispatcher {
                 return Err("Worker grant closed".into());
             }
             let result = match name {
-                "update_todos"
+                "worker.update_todos"
                     if exact(&args, &["todos"])
                         && args["todos"].as_array().is_some_and(|xs| {
                             xs.len() <= 32
@@ -396,7 +409,7 @@ impl DomainDispatcher for WorkerDispatcher {
                         params![self.run.attempt.attempt_id,self.run.operation_id,args["todos"].to_string()]).map_err(|_|"Cannot save checklist")?;
                     json!({"updated":true})
                 }
-                "message_leader"
+                "worker.message_leader"
                     if exact(&args, &["kind", "text"])
                         && field(&args, "text", 4096).is_ok()
                         && matches!(
@@ -546,7 +559,7 @@ fn assembled(
             };
             let req=RunRequest{attempt_id:ch.op.clone(),selection:run.selection.clone(),data_dir:run.data_root.clone(),
                 cwd:scratch.0.clone(),purpose:RunPurpose::Worker,history:vec![],prompt,
-                instructions:"Work only on the assigned slice. Use tools.complete_task({report}) when ready; the Host checkpoints the assigned Worker branch. No provider-local tools.".into()};
+                instructions:"Work only on the assigned slice. Use worker.complete({report}) when ready; the Host checkpoints the assigned Worker branch. No provider-local tools.".into()};
             let (signals, mut sr) = mpsc::channel(8);
             let provider = toolkits::WORKER_BINDING.sync_scope(
                 toolkits::WorkerChannel {

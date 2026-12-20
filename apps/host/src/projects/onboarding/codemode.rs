@@ -7,15 +7,17 @@ use crate::{
         Harnesses,
         toolkits::{
             codemode::{
+                approvals::{ApprovalBroker, ApprovalContext},
                 declarations::ToolDoc,
                 port::{CodemodePortConfig, run_codemode_subagent},
                 roles::CodemodeRole,
-                supervisor::{DomainDispatcher, Supervisor, SupervisorEvents},
+                supervisor::{DomainDispatcher, Supervisor, SupervisorEvents, WriteLeaseFuture},
             },
             workspace::paths::PathPolicy,
         },
     },
-    projects::{git::GitCheckout, skill_access, skill_inventory, workflow_skills},
+    lifecycle_contract::PermissionMode,
+    projects::{git::GitCheckout, workflow_skills},
 };
 use rusqlite::Connection;
 use sakti_protocol::{AgentSelection, ToolActivity, ToolStatus};
@@ -34,11 +36,12 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub(super) const ROLE: CodemodeRole = CodemodeRole::ProjectOnboarding;
-const NAMES: [&str; 4] = [
-    "read_skill",
-    "subagent",
-    "commit_existing_changes",
-    "onboarding_ready",
+const NAMES: [&str; 5] = [
+    "skill.read",
+    "skill.list",
+    "subagent.run",
+    "onboarding.commit_existing_changes",
+    "onboarding.ready",
 ];
 
 #[derive(Clone, Debug)]
@@ -65,7 +68,9 @@ pub(super) struct OnboardingDispatcher {
 
 fn inspected(name: &str, path: Option<&str>) -> bool {
     (matches!(name, "read" | "ls" | "find" | "grep")
+        || name.starts_with("git.")
         || name.starts_with("git_")
+        || name.starts_with("codedb.")
         || name.starts_with("codedb_"))
         && !path.is_some_and(|p| Path::new(p).is_absolute())
 }
@@ -93,7 +98,7 @@ fn prior_inspection(
         ON r.script_id=t.parent_script_id AND r.scope=t.scope AND r.turn_id=t.turn_id
         WHERE t.scope='onboarding' AND r.conversation_id=?1 AND t.project IN (?2,?3) AND t.failed=0
         AND (t.path IS NULL OR substr(t.path,1,1)!='/')
-        AND (t.name IN ('read','ls','find','grep') OR t.name GLOB 'git_*' OR t.name GLOB 'codedb_*'))",
+        AND (t.name IN ('read','ls','find','grep') OR t.name GLOB 'git.*' OR t.name GLOB 'git_*' OR t.name GLOB 'codedb.*' OR t.name GLOB 'codedb_*'))",
         (mission, project, project_name), |r| r.get(0))
 }
 
@@ -110,11 +115,6 @@ struct ReadyArgs {
 #[serde(deny_unknown_fields)]
 struct DirtyArgs {
     message: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SkillArgs {
-    name: String,
 }
 
 fn reject(reason: &str) -> Value {
@@ -152,21 +152,6 @@ impl OnboardingDispatcher {
             return Err("Onboarding turn stopped".into());
         }
         let c = self.db()?;
-        if name == "read_skill" {
-            let a: SkillArgs = serde_json::from_value(args).map_err(|_| "Expected a skill name")?;
-            let found = skill_access::enabled_skills(
-                &c,
-                &self.policy.host_data_dir,
-                &skill_inventory::roots(),
-            )
-            .into_iter()
-            .flatten()
-            .find(|(item, p)| skill_access::metadata(item, p).0 == a.name)
-            .and_then(|(_, p)| skill_access::read_file(&p, "SKILL.md"));
-            return found
-                .map(|s| json!({"name": a.name, "instructions": s }))
-                .ok_or_else(|| "Enabled skill not found".into());
-        }
         if self.decision.get().is_some() {
             return Ok(reject(
                 "A transition or dirty-commit proposal was already recorded this turn.",
@@ -183,7 +168,7 @@ impl OnboardingDispatcher {
             return Ok(reject("The pinned onboarding worktree changed."));
         }
         let (decision, result) = match name {
-            "commit_existing_changes" => {
+            "onboarding.commit_existing_changes" => {
                 let Ok(a) = serde_json::from_value::<DirtyArgs>(args) else {
                     return Ok(reject("Expected { message: string }."));
                 };
@@ -217,7 +202,7 @@ impl OnboardingDispatcher {
                     result,
                 )
             }
-            "onboarding_ready" => {
+            "onboarding.ready" => {
                 let Ok(a) = serde_json::from_value::<ReadyArgs>(args) else {
                     return Ok(reject(
                         "Expected summary, captain_handoff, optional four skill lists and optional allow_no_changes.",
@@ -303,6 +288,24 @@ impl OnboardingDispatcher {
 }
 
 impl DomainDispatcher for OnboardingDispatcher {
+    fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
+        Some(Arc::new(ApprovalContext {
+            broker: ApprovalBroker::open(self.policy.host_data_dir.clone()),
+            mission_id: self.mission.clone(),
+            initial_mode: PermissionMode::AcceptEdits,
+            can_switch_mode: false,
+            slot_releaser: None,
+            mode_switcher: None,
+        }))
+    }
+    fn command_guard<'a>(&'a self, stop: watch::Receiver<bool>) -> WriteLeaseFuture<'a> {
+        Box::pin(async move {
+            if *stop.borrow() {
+                return Err("Onboarding turn stopped".into());
+            }
+            Ok(Box::new(()) as Box<dyn Send>)
+        })
+    }
     fn names(&self, role: CodemodeRole) -> Vec<String> {
         if role == ROLE {
             NAMES.iter().map(|n| (*n).into()).collect()
@@ -328,7 +331,21 @@ impl DomainDispatcher for OnboardingDispatcher {
             if role != ROLE || *cancel.borrow() {
                 return Err("Onboarding grant unavailable".into());
             }
-            if name == "subagent" {
+            if name == "skill.read" {
+                return crate::harnesses::toolkits::codemode_skill(
+                    self.policy.host_data_dir.clone(),
+                    args,
+                )
+                .await;
+            }
+            if name == "skill.list" {
+                return crate::harnesses::toolkits::codemode_skill_list(
+                    self.policy.host_data_dir.clone(),
+                    args,
+                )
+                .await;
+            }
+            if name == "subagent.run" {
                 if args["preset"] != "explore" {
                     return Err("Onboarding only permits explore".into());
                 }
@@ -358,38 +375,51 @@ pub(super) fn onboarding_tool_docs() -> Vec<ToolDoc> {
     let strings = json!({"type": "array", "items": string });
     let docs = [
         (
-            "read_skill",
-            "Read an enabled skill.",
-            json!({"name": string }),
+            "skill.read",
+            "skill",
+            "Read an enabled skill's SKILL.md or a supporting relative file.",
+            json!({"name": string, "path": string }),
             vec!["name"],
-            "Use the exact enabled skill name.",
-            "await tools.read_skill({name:'tdd'})",
+            "Use the exact enabled skill name; omit path to read SKILL.md.",
+            "await skill.read({name:'tdd'})",
         ),
         (
+            "skill.list",
+            "skill",
+            "List enabled skills with their descriptions.",
+            json!({"offset": {"type": "integer", "minimum": 0} }),
+            vec![],
+            "Optional offset paginates when more than 24 skills are enabled.",
+            "await skill.list({})",
+        ),
+        (
+            "subagent.run",
             "subagent",
             "Delegate read-only repository exploration.",
             json!({"preset": {"enum": ["explore"] }, "task": string, "paths": strings, "title": string, "handoff": string }),
             vec!["preset", "task"],
             "Only explore is granted.",
-            "await tools.subagent({preset:'explore',task:'Identify documented test commands'})",
+            "await subagent.run({preset:'explore',task:'Identify documented test commands'})",
         ),
         (
-            "commit_existing_changes",
+            "onboarding.commit_existing_changes",
+            "onboarding",
             "Propose a separate main-checkout commit.",
             json!({"message": string }),
             vec!["message"],
             "Explicit human confirmation is required. Never claim a pending proposal was committed.",
-            "await tools.commit_existing_changes({message:'Document the local development setup'})",
+            "await onboarding.commit_existing_changes({message:'Document the local development setup'})",
         ),
         (
-            "onboarding_ready",
+            "onboarding.ready",
+            "onboarding",
             "Freeze one review of the isolated draft.",
             json!({"summary": string, "captain_handoff": string, "workflow_skills": {"type": "array", "items": strings, "minItems": 4, "maxItems": 4 }, "allow_no_changes": {"type": "boolean" } }),
             vec!["summary", "captain_handoff"],
             "Inspect the repo first; fix any precondition_failed and retry within this script. Only Complete integrates.",
-            "await tools.onboarding_ready({summary:'Set up workflows',captain_handoff:'Run the smoke task before release.'})",
+            "await onboarding.ready({summary:'Set up workflows',captain_handoff:'Run the smoke task before release.'})",
         ),
     ];
-    docs.into_iter().map(|(n, s, props, req, g, e)|ToolDoc { name: n.into(), namespace: None, summary: s.into(), guidelines: vec![g.into()], examples: vec![e.into()],
-        input_schema: json!({"type": "object", "properties": props, "required": req, "additionalProperties": false }), output_schema: json!({"type": "object" }), mcp_annotations: None, is_mcp: false, inline_eligible: true, omit_project_for_single_project: true }).collect()
+    docs.into_iter().map(|(n, ns, s, props, req, g, e)|ToolDoc { name: n.into(), namespace: Some(ns.into()), summary: s.into(), guidelines: vec![g.into()], examples: vec![e.into()],
+        input_schema: json!({"type": "object", "properties": props, "required": req, "additionalProperties": false }), output_schema: json!({"type": "object" }), mcp_annotations: None, is_mcp: false, inline_eligible: false, omit_project_for_single_project: true }).collect()
 }

@@ -625,7 +625,7 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
         .unwrap();
     assert!(adapter.contains("sakti_codemode"));
     assert!(adapter.contains("Additional scoped Host functions"));
-    assert!(adapter.contains("read_skill"));
+    assert!(adapter.contains("skill.read"));
     assert_eq!(
         saved["prepared_input"]["adapter_input"][1]["text"],
         "Completed Host exchanges (JSON): []"
@@ -637,7 +637,7 @@ async fn role_plan_uses_real_preferences_without_projects_and_retains_history() 
         [first["request_id"].as_str().unwrap()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
-    assert!(code.contains("read_skill") && code.contains("plan-fixture"));
+    assert!(code.contains("skill.read") && code.contains("plan-fixture"));
     assert!(result.contains("Example skill"));
     assert!(saved["prepared_input"]["usage"].is_null());
     reopened
@@ -754,7 +754,10 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     assert_eq!(running["status"], "running");
     assert!(running["activity"]["ended_ms"].is_null());
     let calls = running["activity"]["calls"].as_array().unwrap();
-    for (name, status) in [("subagent", "completed"), ("create_mission", "completed")] {
+    for (name, status) in [
+        ("subagent.run", "completed"),
+        ("mission.propose", "completed"),
+    ] {
         assert!(
             calls
                 .iter()
@@ -826,7 +829,7 @@ async fn codemode_decisions_survive_restart_and_require_exact_human_approval() {
     assert!(
         calls
             .iter()
-            .any(|call| call["name"] == "request_build_approval" && call["status"] == "completed")
+            .any(|call| call["name"] == "build.request_approval" && call["status"] == "completed")
     );
     let again = host.post(&turns, &turn("repeat"), 202).await;
     completed(&host, &path, &again).await;
@@ -1148,7 +1151,7 @@ async fn stock_pi_proposes_one_specify_reference() {
         "request_id":id(),"selection":{"profile_id":null,"configuration":{
             "agent_id":"pi","model":model,"options":{"thought_level":"off"}
         }},
-        "text":format!("Use Code Mode to call tools.propose_references once with these exact arguments: {args}. Reply only after its result. Do not request Build approval.")
+        "text":format!("Use Code Mode to call specify.propose_references once with these exact arguments: {args}. Reply only after its result. Do not request Build approval.")
     }), 202).await;
     let observed = tokio::time::timeout(std::time::Duration::from_secs(195), async {
         loop {
@@ -1202,7 +1205,7 @@ async fn stock_pi_stages_create_mission_through_scoped_mcp() {
         "projects":[{"project_id":project["project_id"],"base_branch":"refs/heads/main"}],
         "leader_selection":null});
     host.post(PLAN,&json!({"request_id":origin,"text":format!(
-        "Use Code Mode to call tools.create_mission once with exactly these arguments: {args}. Then briefly confirm staging only. Never approve or use another tool.")}),202).await;
+        "Use Code Mode to call mission.propose once with exactly these arguments: {args}. Then briefly confirm staging only. Never approve or use another tool.")}),202).await;
     tokio::time::timeout(std::time::Duration::from_secs(200), async {
         loop {
             let plan = host.get("/v1/plan").await;

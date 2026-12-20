@@ -121,6 +121,8 @@ export function useWorkSlices(missionId: string, buildId: () => string | undefin
 }
 
 export function sliceStatus(slice: WorkSlice) {
+  if (slice.worker_blocker === "leader_takeover" || slice.attempt?.error_code === "leader_takeover")
+    return "Leader took over";
   if (slice.worker_blocker || slice.attempt?.error_code) return "Needs attention";
   switch (slice.state) {
     case "preparing":

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CODEMODE_TOOL_NAME: &str = "sakti_codemode";
-pub(crate) const CODEMODE_TOOL_DESCRIPTION: &str = "Run a sandboxed async JavaScript body: {code, label?, timeout_ms?, max_output_tokens?}. Use label for a short description of the work shown in chat. Call Host bindings via tools.*, discover via api(), emit text(), console.* or return, finish with exit(), keep scratch values with store()/load(). No direct filesystem or process access.";
+pub(crate) const CODEMODE_TOOL_DESCRIPTION: &str = "Run a sandboxed async JavaScript body: {code, label?, timeout_ms?, max_output_tokens?}. Use label for a short description of the work shown in chat. Call bare workspace tools directly and grouped bindings as group.name(args), discover signatures/examples via api(), emit text(), console.* or return, finish with exit(), keep scratch values with store()/load(). No direct filesystem or process access.";
 pub(crate) fn codemode_tool_input_schema() -> Value {
     super::catalog::object("code:s label?:s timeout_ms?:n max_output_tokens?:n")
 }
@@ -206,7 +206,7 @@ impl ToolDoc {
         if self.is_mcp {
             o = format!("CallToolResult<{o}>");
         }
-        format!("tools.{}(args: {i}): Promise<{o}>", self.name)
+        format!("{}(args: {i}): Promise<{o}>", self.name)
     }
 }
 
@@ -400,7 +400,7 @@ impl CodemodeRegistry {
                 "Select relevant Projects; prefer an explore subagent for deep dives when orchestration is available."
             }
             ProjectOnboarding => {
-                "Edit the isolated onboarding worktree. When available, call onboarding_ready to present the review, not to self-approve."
+                "Edit the isolated onboarding worktree. When available, call onboarding.ready to present the review, not to self-approve."
             }
             LeaderSpecify => "Prepare the proposal; changes to scope require the human's approval.",
             LeaderBuild => {
@@ -434,8 +434,8 @@ impl CodemodeRegistry {
             .filter_map(|t| t.guidelines.first().map(|g| format!("{}: {g}", t.name)))
             .collect::<Vec<_>>()
             .join("\n");
-        if visible.iter().any(|t| t.name == "codedb_context") {
-            rules.push_str("\nUse api(\"codedb\") to discover codedb_context, codedb_explain and codedb_callpath for structural navigation. Use read, ls, find and grep for exact files, paths and text.");
+        if visible.iter().any(|t| t.name == "codedb.context") {
+            rules.push_str("\nUse api(\"codedb\") to discover codedb.context, codedb.explain and codedb.callpath for structural navigation. Use read, ls, find and grep for exact files, paths and text.");
         }
         let namespaces: BTreeSet<_> = visible
             .iter()
@@ -448,7 +448,7 @@ impl CodemodeRegistry {
                 "{project:'<selected project ID>'}"
             };
             format!(
-                "text(await api('git'));\nconst p = {project}; const [files,hits] = await Promise.all([tools.ls(p), tools.find({{...p,pattern:'*.rs'}})]); store('hits',hits); text(files);"
+                "text(await api('codedb'));\nconst p = {project}; const [files,hits] = await Promise.all([ls(p), find({{...p,pattern:'*.rs'}})]); store('hits',hits); text(files);"
             )
         } else {
             "store('notes', 'draft'); text(load('notes')); text(await api());".into()

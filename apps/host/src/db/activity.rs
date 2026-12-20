@@ -280,7 +280,10 @@ pub(crate) fn read(
                 Some("other") | None => ToolKind::Other,
                 _ => return Err(rusqlite::Error::InvalidQuery),
             },
-            explore_run: if matches!(name.as_str(), "explore" | "delegate_subagent" | "subagent") {
+            explore_run: if matches!(
+                name.as_str(),
+                "explore" | "delegate_subagent" | "subagent" | "subagent.run"
+            ) {
                 subagent(c, scope, id, ordinal)?
             } else {
                 None

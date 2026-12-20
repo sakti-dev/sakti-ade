@@ -228,7 +228,7 @@ mod cases {
                 .unwrap()
                 .is_empty()
         );
-        let s = a.start("const p=await tools.commit_existing_changes({message:'Save my draft notes'}); if(!p.pending_confirmation) throw Error(JSON.stringify(p)); return p.message;", "discussing").await;
+        let s = a.start("const p=await onboarding.commit_existing_changes({message:'Save my draft notes'}); if(!p.pending_confirmation) throw Error(JSON.stringify(p)); return p.message;", "discussing").await;
         let tree = a.draft(&s);
         assert_eq!(git(&tree, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
         assert_eq!(git(&tree, &["rev-parse", "HEAD"]), base);
@@ -261,15 +261,15 @@ mod cases {
 
     const DRAFT: &str = r#"
 const ready={summary:"Configure scripts and docs",captain_handoff:"Use the check task locally.",workflow_skills:[[],[],["tdd"],[]]};
-const err=async(x,term)=>{const r=await tools.onboarding_ready(x);if(r.code!=="precondition_failed"||!r.reason.includes(term))throw Error(JSON.stringify(r));};
+const err=async(x,term)=>{const r=await onboarding.ready(x);if(r.code!=="precondition_failed"||!r.reason.includes(term))throw Error(JSON.stringify(r));};
 await err(ready,"Inspect");
-const large=await tools.read({path:"big.txt",limit:5000});if(large.content.length<=32768)throw Error("short page");
-await tools.write({path:"docs/guide.md",content:"Local guide\n"});
-await tools.write({path:".agents/sakti.json",content:"{"});await err(ready,"sakti.json");
-await tools.write({path:".agents/sakti.json",content:JSON.stringify({scripts:[{name:"check",command:"make check",mode:"task",cwd:"."}]})});
+const large=await read({path:"big.txt",limit:5000});if(large.content.length<=32768)throw Error("short page");
+await write({path:"docs/guide.md",content:"Local guide\n"});
+await write({path:".agents/sakti.json",content:"{"});await err(ready,"sakti.json");
+await write({path:".agents/sakti.json",content:JSON.stringify({scripts:[{name:"check",command:"make check",mode:"task",cwd:"."}]})});
 await err({...ready,workflow_skills:[["unknown"],[],[],[]]},"enabled");
 await err({...ready,captain_handoff:"é".repeat(8193)},"16384");
-const result=await tools.onboarding_ready(ready);if(result.ready!==true)throw Error(JSON.stringify(result));
+const result=await onboarding.ready(ready);if(result.ready!==true)throw Error(JSON.stringify(result));
 await err(ready,"already");return "Reviewed";
 "#;
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -298,7 +298,7 @@ await err(ready,"already");return "Reviewed";
         let mut a = App::new().await;
         let s = a.start(DRAFT, "ready").await;
         let path = a.draft(&s);
-        a.queue("await tools.edit({path:'AGENTS.md',old_text:'Initial',new_text:'Updated'}); const r=await tools.onboarding_ready({summary:'Update guidance',captain_handoff:'Read AGENTS.md'}); if(!r.ready)throw Error(JSON.stringify(r)); return 'Updated';");
+        a.queue("await edit({path:'AGENTS.md',old_text:'Initial',new_text:'Updated'}); const r=await onboarding.ready({summary:'Update guidance',captain_handoff:'Read AGENTS.md'}); if(!r.ready)throw Error(JSON.stringify(r)); return 'Updated';");
         a.post(
             json!({"action": "message", "text": "Update AGENTS.md too" }),
             StatusCode::ACCEPTED,
@@ -396,7 +396,7 @@ await err(ready,"already");return "Reviewed";
     async fn wave3_onboarding_unchanged_keeps_head_and_requires_opt_in() {
         let a = App::new().await;
         let head = git(&a.repo, &["rev-parse", "HEAD"]);
-        let s = a.start("await tools.ls({}); const x={summary:'Existing setup',captain_handoff:'Use existing settings'}; const r=await tools.onboarding_ready(x); if(r.code!=='precondition_failed')throw Error('empty diff accepted');const ok=await tools.onboarding_ready({...x,allow_no_changes:true});if(!ok.ready)throw Error(JSON.stringify(ok));", "ready").await;
+        let s = a.start("await ls({}); const x={summary:'Existing setup',captain_handoff:'Use existing settings'}; const r=await onboarding.ready(x); if(r.code!=='precondition_failed')throw Error('empty diff accepted');const ok=await onboarding.ready({...x,allow_no_changes:true});if(!ok.ready)throw Error(JSON.stringify(ok));", "ready").await;
         a.post(
             json!({"action": "complete", "attempt": s["session"]["attempt"] }),
             StatusCode::OK,

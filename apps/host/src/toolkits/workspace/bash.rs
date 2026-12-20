@@ -10,7 +10,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -98,6 +99,207 @@ fn tree_ok(root: &Path, active: &impl Fn() -> bool) -> io::Result<()> {
     Ok(())
 }
 
+const SANITIZED_GIT_CONFIG: &[u8] =
+    b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[safe]\n\tdirectory = /workspace\n";
+
+fn data_fd(bytes: &[u8]) -> io::Result<fs::File> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(bytes)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+
+fn read_bounded_text(path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > 4096 {
+        return Err(invalid());
+    }
+    let mut buf = String::new();
+    fs::File::open(path)?.take(4097).read_to_string(&mut buf)?;
+    if buf.len() > 4096 {
+        return Err(invalid());
+    }
+    Ok(buf)
+}
+
+fn ro_bind_if_regular(cmd: &mut Command, src: &Path, dst: &str) -> io::Result<()> {
+    match fs::symlink_metadata(src) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
+            cmd.arg("--ro-bind").arg(src).arg(dst);
+            Ok(())
+        }
+        Ok(_) => Err(invalid()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn ro_bind_if_dir(cmd: &mut Command, src: &Path, dst: &str) -> io::Result<()> {
+    match fs::symlink_metadata(src) {
+        Ok(meta) if meta.is_dir() => {
+            cmd.arg("--ro-bind").arg(src).arg(dst);
+            Ok(())
+        }
+        Ok(_) => Err(invalid()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn mount_ro_git_view(
+    cmd: &mut Command,
+    project: &Path,
+    pin: &fs::File,
+    keep_fds: &mut Vec<fs::File>,
+) -> io::Result<()> {
+    let dot_git = paths::fd_path(pin).join(".git");
+    let git = match fs::symlink_metadata(&dot_git) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    cmd.args([
+        "--setenv",
+        "GIT_CONFIG_NOSYSTEM",
+        "1",
+        "--setenv",
+        "GIT_CONFIG_GLOBAL",
+        "/dev/null",
+        "--setenv",
+        "GIT_TERMINAL_PROMPT",
+        "0",
+    ]);
+    if git.is_dir() {
+        let git_dir = project.join(".git").canonicalize()?;
+        if !git_dir.starts_with(project) || !git_dir.is_dir() {
+            return Err(invalid());
+        }
+        let cfg = data_fd(SANITIZED_GIT_CONFIG)?;
+        let cfg_fd = cfg.as_raw_fd();
+        keep_fds.push(cfg);
+        cmd.args(["--tmpfs", "/workspace/.git"]);
+        ro_bind_if_regular(cmd, &git_dir.join("HEAD"), "/workspace/.git/HEAD")?;
+        ro_bind_if_regular(cmd, &git_dir.join("index"), "/workspace/.git/index")?;
+        ro_bind_if_dir(cmd, &git_dir.join("objects"), "/workspace/.git/objects")?;
+        ro_bind_if_dir(cmd, &git_dir.join("refs"), "/workspace/.git/refs")?;
+        ro_bind_if_regular(
+            cmd,
+            &git_dir.join("packed-refs"),
+            "/workspace/.git/packed-refs",
+        )?;
+        cmd.args([
+            "--ro-bind-data",
+            &cfg_fd.to_string(),
+            "/workspace/.git/config",
+        ]);
+        cmd.args(["--remount-ro", "/workspace/.git"]);
+        Ok(())
+    } else if git.is_file() && git.nlink() == 1 {
+        let raw = read_bounded_text(&dot_git)?;
+        let Some(target) = raw
+            .lines()
+            .next()
+            .and_then(|l| l.trim().strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            cmd.args(["--ro-bind", "/dev/null", "/workspace/.git"]);
+            return Ok(());
+        };
+        let worktree_git = {
+            let p = Path::new(target);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                project.join(p)
+            }
+            .canonicalize()?
+        };
+        if !worktree_git.is_dir() {
+            return Err(invalid());
+        }
+        let common_git = match read_bounded_text(&worktree_git.join("commondir")) {
+            Ok(rel) => {
+                let rel = rel.trim();
+                let p = Path::new(rel);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    worktree_git.join(p)
+                }
+                .canonicalize()?
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => worktree_git.clone(),
+            Err(err) => return Err(err),
+        };
+        if !common_git.is_dir() {
+            return Err(invalid());
+        }
+        let cfg = data_fd(SANITIZED_GIT_CONFIG)?;
+        let commondir = data_fd(b"../common\n")?;
+        let gitdir = data_fd(b"/workspace/.git\n")?;
+        let dotgit_data = data_fd(b"gitdir: /run/sakti-git/worktree\n")?;
+        let (cfg_fd, commondir_fd, gitdir_fd, dotgit_fd) = (
+            cfg.as_raw_fd(),
+            commondir.as_raw_fd(),
+            gitdir.as_raw_fd(),
+            dotgit_data.as_raw_fd(),
+        );
+        keep_fds.extend([cfg, commondir, gitdir, dotgit_data]);
+
+        cmd.args([
+            "--tmpfs",
+            "/run/sakti-git",
+            "--dir",
+            "/run/sakti-git/worktree",
+            "--dir",
+            "/run/sakti-git/common",
+        ]);
+        ro_bind_if_regular(
+            cmd,
+            &worktree_git.join("HEAD"),
+            "/run/sakti-git/worktree/HEAD",
+        )?;
+        ro_bind_if_regular(
+            cmd,
+            &worktree_git.join("index"),
+            "/run/sakti-git/worktree/index",
+        )?;
+        cmd.args([
+            "--ro-bind-data",
+            &commondir_fd.to_string(),
+            "/run/sakti-git/worktree/commondir",
+            "--ro-bind-data",
+            &gitdir_fd.to_string(),
+            "/run/sakti-git/worktree/gitdir",
+            "--ro-bind-data",
+            &cfg_fd.to_string(),
+            "/run/sakti-git/common/config",
+        ]);
+        ro_bind_if_dir(
+            cmd,
+            &common_git.join("objects"),
+            "/run/sakti-git/common/objects",
+        )?;
+        ro_bind_if_dir(cmd, &common_git.join("refs"), "/run/sakti-git/common/refs")?;
+        ro_bind_if_regular(
+            cmd,
+            &common_git.join("packed-refs"),
+            "/run/sakti-git/common/packed-refs",
+        )?;
+        cmd.args([
+            "--remount-ro",
+            "/run/sakti-git",
+            "--ro-bind-data",
+            &dotgit_fd.to_string(),
+            "/workspace/.git",
+        ]);
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
 pub(in super::super) fn sandbox(
     project: &Path,
     cwd: &Path,
@@ -181,19 +383,8 @@ pub(in super::super) fn sandbox(
             cmd.args(["--setenv", key]).arg(v);
         }
     }
-    let git = fs::symlink_metadata(paths::fd_path(&pin).join(".git"))?;
-    if git.is_dir() {
-        cmd.args([
-            "--tmpfs",
-            "/workspace/.git",
-            "--remount-ro",
-            "/workspace/.git",
-        ]);
-    } else if git.is_file() && git.nlink() == 1 {
-        cmd.args(["--ro-bind", "/dev/null", "/workspace/.git"]);
-    } else {
-        return Err(invalid());
-    }
+    let mut keep_fds = Vec::new();
+    mount_ro_git_view(&mut cmd, project, &pin, &mut keep_fds)?;
     cmd.arg("--chdir")
         .arg(Path::new("/workspace").join(rel))
         .arg("--")
@@ -203,12 +394,18 @@ pub(in super::super) fn sandbox(
         cmd.args(["-c","IFS= read -r gate && [ \"$gate\" = go ] || exit 125; printf '%s\\n' \"$1\"; shift; exec \"$@\"", "sakti-shell",id]).arg(&shell);
     }
     cmd.args(argv);
-    // SAFETY: only the child's FD_CLOEXEC flag is changed. Bubblewrap consumes
-    // this fd with --bind-fd and compares the mounted inode after namespace setup.
+    // SAFETY: only the child's FD_CLOEXEC flags are cleared on owned FDs kept alive
+    // in the closure until exec. Bubblewrap consumes pin via --bind-fd and data FDs
+    // via --ro-bind-data.
     unsafe {
         cmd.pre_exec(move || {
             if libc::fcntl(pin.as_raw_fd(), libc::F_SETFD, 0) < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            for f in &keep_fds {
+                if libc::fcntl(f.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -389,4 +586,149 @@ pub(crate) async fn execute(
         json!({"output":output,"exit_code":status.code().unwrap_or_else(||128+status.signal().unwrap_or(0)),
         "truncated":artifact.is_some(),"overflow_id":artifact,"wall_time_ms":now.elapsed().as_millis().min(u64::MAX as u128) as u64}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    async fn run_in_sandbox(root: &Path, script: &str) -> std::process::Output {
+        let argv = vec![OsString::from("-c"), OsString::from(script)];
+        let mut cmd = sandbox(root, root, &argv, None, false, || true).unwrap();
+        cmd.output().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn bwrap_private_ro_git_view_allows_inspection_and_blocks_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("hello.txt"), "one\n").unwrap();
+        git(&repo, &["add", "hello.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "initial commit",
+            ],
+        );
+        // Inject sensitive host-only git config entries to verify they are hidden.
+        git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://secret-token@example.com/private.git",
+            ],
+        );
+        git(&repo, &["config", "core.fsmonitor", "/bin/false"]);
+
+        // Create a linked worktree on a separate branch.
+        let wt = tmp.path().join("wt-feature");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/demo",
+                wt.to_str().unwrap(),
+            ],
+        );
+        fs::write(repo.join("hello.txt"), "one\ntwo\n").unwrap();
+        fs::write(wt.join("hello.txt"), "one\nworktree-edit\n").unwrap();
+
+        // Check whether bwrap user namespaces work in this environment.
+        let probe = run_in_sandbox(&repo.canonicalize().unwrap(), "true").await;
+        if !probe.status.success() {
+            let err = String::from_utf8_lossy(&probe.stderr);
+            if err.contains("setting up uid map")
+                || err.contains("No permissions to creating new namespace")
+                || err.contains("Operation not permitted")
+            {
+                return;
+            }
+            panic!("unexpected bwrap probe failure: {err}");
+        }
+
+        for (label, checkout, expected_branch, expected_diff) in [
+            ("standard", repo.canonicalize().unwrap(), "main", "+two"),
+            (
+                "worktree",
+                wt.canonicalize().unwrap(),
+                "feature/demo",
+                "+worktree-edit",
+            ),
+        ] {
+            let inspect = run_in_sandbox(
+                &checkout,
+                "set -e
+printf 'BRANCH=%s\\n' \"$(git branch --show-current)\"
+printf 'STATUS=%s\\n' \"$(git status --short)\"
+printf 'LOG=%s\\n' \"$(git log -n 1 --pretty=%s)\"
+printf 'SHOW=%s\\n' \"$(git show --stat HEAD | head -n 1)\"
+printf 'DIFF=%s\\n' \"$(git diff)\"
+if git config --get remote.origin.url >/dev/null 2>&1; then echo LEAK_REMOTE; exit 91; fi
+if git config --get core.fsmonitor >/dev/null 2>&1; then echo LEAK_FSMONITOR; exit 92; fi
+",
+            )
+            .await;
+            let stdout = String::from_utf8_lossy(&inspect.stdout);
+            let stderr = String::from_utf8_lossy(&inspect.stderr);
+            assert!(
+                inspect.status.success(),
+                "{label} inspection failed:\nstdout={stdout}\nstderr={stderr}"
+            );
+            assert!(
+                stdout.contains(&format!("BRANCH={expected_branch}")),
+                "{label}: {stdout}"
+            );
+            assert!(stdout.contains("STATUS= M hello.txt"), "{label}: {stdout}");
+            assert!(stdout.contains("LOG=initial commit"), "{label}: {stdout}");
+            assert!(stdout.contains("SHOW=commit "), "{label}: {stdout}");
+            assert!(stdout.contains(expected_diff), "{label}: {stdout}");
+
+            let mutate = run_in_sandbox(
+                &checkout,
+                "
+if git add hello.txt >/dev/null 2>&1; then echo ADD_SUCCEEDED; exit 81; fi
+if git -c user.name=X -c user.email=x@x commit -m nope >/dev/null 2>&1; then echo COMMIT_SUCCEEDED; exit 82; fi
+if git config user.name evil >/dev/null 2>&1; then echo CONFIG_SUCCEEDED; exit 83; fi
+if touch .git/pwned >/dev/null 2>&1; then echo TOUCH_SUCCEEDED; exit 84; fi
+echo RO_ENFORCED
+",
+            )
+            .await;
+            let m_stdout = String::from_utf8_lossy(&mutate.stdout);
+            let m_stderr = String::from_utf8_lossy(&mutate.stderr);
+            assert!(
+                mutate.status.success() && m_stdout.contains("RO_ENFORCED"),
+                "{label} ro-enforcement failed:\nstdout={m_stdout}\nstderr={m_stderr}"
+            );
+        }
+    }
 }

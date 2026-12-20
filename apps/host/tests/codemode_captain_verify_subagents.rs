@@ -206,17 +206,20 @@ async fn captain_discovers_projects_and_stages_one_validated_proposal() {
     let b = f.dir.path().join("cloned");
     let script=r#"
 const docs=await api("project");
-if (!docs.includes("project_register") || (await tools.project_list({})).projects.length!==0) throw Error("scope");
-const init=await tools.project_init({destination:INIT,name:"new"});
-const clone=await tools.project_clone({destination:CLONE,url:"https://invalid.example/project.git"});
+if (!docs.includes("project.register") || (await project.list({})).projects.length!==0) throw Error("scope");
+const init=await project.init({destination:INIT,name:"new"});
+const clone=await project.clone({destination:CLONE,url:"https://invalid.example/project.git"});
 if (!init.pending_confirmation || !clone.pending_confirmation) throw Error("missing confirmation");
-const p=await tools.project_register({path:REPO});
-if ((await tools.project_open({project:p.name})).project_id!==p.project_id) throw Error("open");
+const p=await project.register({path:REPO});
+const opened=await project.open({project:p.name});
+if (opened.project_id!==p.project_id || !Array.isArray(opened.branches) || !opened.branches.includes("refs/heads/main")) throw Error("open");
+const listed=await project.list({});
+if (listed.projects.length!==1 || !listed.projects[0].branches.includes("refs/heads/main")) throw Error("list");
 const brief={title:"Demo",objective:"Show gate",constraints:[],acceptance_criteria:["Pass"],exploration_ids:[]};
 const body={brief,projects:[{project_id:p.project_id,base_branch:"refs/heads/absent"}]};
-if ((await tools.create_mission(body)).code!=="precondition_failed") throw Error("nonexistent branch");
+if ((await mission.propose(body)).code!=="precondition_failed") throw Error("nonexistent branch");
 body.projects[0].base_branch="refs/heads/main";
-if (!(await tools.create_mission(body)).staged || (await tools.create_mission(body)).code!=="precondition_failed") throw Error("single commit");
+if (!(await mission.propose(body)).staged || (await mission.propose(body)).code!=="precondition_failed") throw Error("single commit");
 return "captain passed";
 "#.replace("INIT",&json!(a).to_string()).replace("CLONE",&json!(b).to_string()).replace("REPO",&json!(f.repo).to_string());
     let out = fixture_call(&f.host, &f.request(&f.turn.request_id), cfg, &script).await;
@@ -304,7 +307,7 @@ struct ChildProvider {
 }
 impl DomainDispatcher for ChildProvider {
     fn names(&self, _: CodemodeRole) -> Vec<String> {
-        vec!["subagent".into()]
+        vec!["subagent.run".into()]
     }
     fn dispatch<'a>(
         &'a self,
@@ -359,11 +362,11 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
                 assert!(req.history.is_empty());
                 barrier.wait().await;
                 let code = if ctx.policy.role == CodemodeRole::SubagentExplore {
-                    r#"if (Object.hasOwn(tools,"subagent") || Object.hasOwn(tools,"edit")) throw Error("nested");
-                    let rejected=false;try{await tools.read({path:DENY});}catch{rejected=true;}
-                    if (!rejected) throw Error("secret allowed"); return (await tools.read({path:EXTERNAL})).content;"#.replace("EXTERNAL",&path).replace("DENY",&deny)
+                    r#"if (typeof globalThis.subagent !== "undefined" || typeof globalThis.edit !== "undefined" || typeof globalThis.tools !== "undefined") throw Error("nested");
+                    let rejected=false;try{await read({path:DENY});}catch{rejected=true;}
+                    if (!rejected) throw Error("secret allowed"); return (await read({path:EXTERNAL})).content;"#.replace("EXTERNAL",&path).replace("DENY",&deny)
                 } else {
-                    r#"if (Object.hasOwn(tools,"read") || Object.hasOwn(tools,"subagent")) throw Error("extra authority"); return "general reasoning";"#.into()
+                    r#"if (typeof globalThis.read !== "undefined" || typeof globalThis.subagent !== "undefined" || typeof globalThis.tools !== "undefined") throw Error("extra authority"); return "general reasoning";"#.into()
                 };
                 let out = sup
                     .execute(ctx, json!({"code":code}), cancel)
@@ -390,7 +393,7 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
         turn: f.turn.request_id.clone(),
         bind,
     }));
-    let js=r#"const [x,y]=await Promise.all([tools.subagent({preset:"explore",task:"inspect",paths:[EXT]}),tools.subagent({preset:"general",task:"reason"})]);
+    let js=r#"const [x,y]=await Promise.all([subagent.run({preset:"explore",task:"inspect",paths:[EXT]}),subagent.run({preset:"general",task:"reason"})]);
     if (!x.summary.includes("child evidence")||!y.summary.includes("general reasoning")||x.child_run_id===y.child_run_id||x.truncated||y.truncated) throw Error("child failures");return "parallel complete";"#.replace("EXT",&json!(ext).to_string());
     assert!(f.run(&cfg, &js).await.contains("parallel complete"));
     let c = f.db();
@@ -404,7 +407,7 @@ async fn parallel_children_obey_external_roots_and_have_durable_activity() {
         .unwrap(),
         2
     );
-    assert_eq!(c.query_row("SELECT count(DISTINCT parallel_group) FROM conversation_tool_calls WHERE scope='plan' AND name='subagent'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(c.query_row("SELECT count(DISTINCT parallel_group) FROM conversation_tool_calls WHERE scope='plan' AND name='subagent.run'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     let (_keep, rx) = watch::channel(false);
     let secret = run_codemode_subagent(
         &f.host,
@@ -465,15 +468,14 @@ async fn verify_inspects_exact_pin_and_rejects_uninspected_or_invalid_verdict() 
     .unwrap();
     let js=r#"
 const pass={verdict:"passed",summary:"Pinned implementation checked"};
-if ((await tools.submit_verdict(pass)).code!=="precondition_failed") throw Error("early verdict");
-await tools.git_status({});
-let noopDenied=false;try {await tools.git_log({limit:0});} catch {noopDenied=true;}
-if (!noopDenied || (await tools.submit_verdict(pass)).code!=="precondition_failed") throw Error("empty inspection");
-for(const n of ["subagent","codedb_context","write","edit","bash","read_review_file"]) if(Object.hasOwn(tools,n))throw Error("extra tool");
-let denied=false;try{await tools.read({path:OUT});}catch{denied=true;}if(!denied) throw Error("external allowed");
-const frozen=await tools.read({path:"note.txt"});if(frozen.content!=="frozen rock") throw Error("unfrozen");
-if((await tools.submit_verdict({verdict:"findings",findings:[]})).code!=="precondition_failed")throw Error("bad schema");
-if(!(await tools.submit_verdict(pass)).submitted || (await tools.submit_verdict(pass)).code!=="precondition_failed")throw Error("bad gate");
+if ((await verify.submit_verdict(pass)).code!=="precondition_failed") throw Error("early verdict");
+for(const n of ["subagent","codedb","git","write","edit","bash","web_fetch","read_review_file","tools"]) if(typeof globalThis[n]!=="undefined")throw Error("extra tool "+n);
+let denied=false;try{await read({path:OUT});}catch{denied=true;}if(!denied) throw Error("external allowed");
+const commit=await verify.commit({}); if(!commit.oid || !Array.isArray(commit.changed_files)) throw Error("missing commit evidence");
+const diff=await verify.diff({}); if(typeof diff.diff !== "string") throw Error("missing diff evidence");
+const frozen=await read({path:"note.txt"});if(frozen.content!=="frozen rock") throw Error("unfrozen");
+if((await verify.submit_verdict({verdict:"findings",findings:[]})).code!=="precondition_failed")throw Error("bad schema");
+if(!(await verify.submit_verdict(pass)).submitted || (await verify.submit_verdict(pass)).code!=="precondition_failed")throw Error("bad gate");
 return "checked frozen candidate";
 "#.replace("OUT",&json!(f.repo.join("note.txt")).to_string());
     assert!(f.run(&cfg, &js).await.contains("checked frozen candidate"));

@@ -85,7 +85,7 @@ for line in sys.stdin:
             assert "<sakti_project_onboarded" in prompt_text
         call_res = mcp_rpc("tools/call", {
             "name": "sakti_codemode",
-            "arguments": {"code": Path(sys.argv[0]).with_suffix(".js").read_text() if mode=="worker" else 'return await tools.read({path:"note.txt"})'},
+            "arguments": {"code": Path(sys.argv[0]).with_suffix(".js").read_text() if mode=="worker" else 'return await read({path:"note.txt"})'},
         })
         assert "result" in call_res and call_res["result"].get("isError") is False, call_res
         out_text = call_res["result"]["content"][0]["text"]

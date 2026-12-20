@@ -407,7 +407,7 @@ mod unified_cases {
                     "GLOSSARY.md"
                 };
                 let a = json!({"project":p.project_id,"path":f,"content":"reviewed bytes\n"});
-                h.js(&c, &format!("return await tools.write({a})")).await;
+                h.js(&c, &format!("return await write({a})")).await;
             }
             h.finish(&c);
             let changes = value(
@@ -449,7 +449,7 @@ mod unified_cases {
     async fn specify_build_conflict_done_share_conversation_and_order() {
         let h = Case::new(1).await;
         let (c, _) = h.turn("human", LeaderPhase::Specify).await;
-        h.js(&c, "return await tools.read({path:'README'})").await;
+        h.js(&c, "return await read({path:'README'})").await;
         h.finish(&c);
         let bid = h.approve(false).await;
         let (b, _) = h.turn("human", LeaderPhase::Build).await;
@@ -484,7 +484,7 @@ mod unified_cases {
         let prior = specify::unified_history_for_test(&db, &h.m, &d.turn_id).unwrap();
         let prior = prior.iter().map(|e| e.user.as_str()).collect::<Vec<_>>();
         assert!(prior.ends_with(&["ask Specify", "ask Build", "ask ConflictRecovery"]));
-        h.js(&d, "return await tools.read({path:'README'})").await;
+        h.js(&d, "return await read({path:'README'})").await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn gate_rejections_are_recoverable_and_build_write_waits_for_merge_lock() {
@@ -496,7 +496,7 @@ mod unified_cases {
             let row = |id: &str| json!({"id":id,"title":id,"objective":"objective","project_id":p.project_id,"depends_on":[]});
             let good =
                 json!({"mode":mode,"slices":[row("a"),row("b")],"frozen_contracts":["API v1"]});
-            let out=h.js(&c,&format!("const g={good}; let rejected=0; for(const invalid of [{{...g,mode:'max',frozen_contracts:[]}},{{...g,slices:g.slices.map(s=>({{...s,depends_on:[s.id]}}))}}]){{try{{await tools.launch_workers(invalid)}}catch{{rejected++}}}} if(rejected!==2)throw Error('bad gate');return await tools.launch_workers(g)")).await;
+            let out=h.js(&c,&format!("const g={good}; let rejected=0; for(const invalid of [{{...g,mode:'max',frozen_contracts:[]}},{{...g,slices:g.slices.map(s=>({{...s,depends_on:[s.id]}}))}}]){{try{{await orchestration.launch(invalid)}}catch{{rejected++}}}} if(rejected!==2)throw Error('bad gate');return await orchestration.launch(g)")).await;
             assert!(out.model_text.contains("staged"));
             let staged = launch.get().unwrap();
             assert_eq!(
@@ -508,7 +508,7 @@ mod unified_cases {
                 }
             );
             let lock = h.builds.merge_lock(&h.m.mission_id).lock_owned().await;
-            let write = h.js(&c, "return await tools.write({path:'held',content:'ok'})");
+            let write = h.js(&c, "return await write({path:'held',content:'ok'})");
             tokio::pin!(write);
             // A human can see and decide the card while another operation owns the
             // Mission lock. Only AFTER approval may the write wait on that lock.
@@ -562,14 +562,14 @@ mod unified_cases {
         let lock = h.builds.merge_lock(&h.m.mission_id).lock_owned().await;
         let run = h.js(
             &c,
-            "const r=await tools.manage_script({action:'status'});return r.projects.map(p=>p.id)",
+            "const r=await script.manage({action:'status'});return r.projects.map(p=>p.id)",
         );
         tokio::pin!(run);
         let id = tokio::select! {
             _=&mut run=>panic!("script status ran without approval"),
             id=tokio::time::timeout(Duration::from_secs(15),async{
                 loop{if let Some(card)=db::codemode::active_pending_approval_for_turn(&h.db(),db::activity::Scope::Specify,&c.turn_id).unwrap(){
-                    assert_eq!(card.tool_name,"manage_script");break card.approval_id
+                    assert_eq!(card.tool_name,"script.manage");break card.approval_id
                 } tokio::time::sleep(Duration::from_millis(10)).await;}
             })=>id.unwrap()
         };
@@ -612,7 +612,7 @@ mod unified_cases {
                 .is_err()
         );
         let (c, _) = h.turn("human", LeaderPhase::Done).await;
-        let out=h.js(&c,"const x=await tools.read({path:'README'});for(const n of ['write','edit','move','rm','bash','subagent','launch_workers']){try{await tools[n]({path:'nope',content:'x'});throw Error('authorized '+n)}catch(e){if(String(e).includes('authorized '+n))throw e}}return x.content").await;
+        let out=h.js(&c,"const x=await read({path:'README'});for(const n of ['write','edit','move','rm','bash','subagent','orchestration']){try{await globalThis[n]({path:'nope',content:'x'});throw Error('authorized '+n)}catch(e){if(String(e).includes('authorized '+n))throw e}}return x.content").await;
         assert!(out.model_text.contains("pristine"));
         assert!(!h.tree(0).join("nope").exists());
     }

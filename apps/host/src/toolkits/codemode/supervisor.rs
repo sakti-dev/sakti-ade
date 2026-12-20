@@ -97,6 +97,9 @@ pub(crate) trait DomainDispatcher: Send + Sync {
     fn filter_core(&self, _name: &str, _args: &Value, value: Value) -> Result<Value> {
         Ok(value)
     }
+    fn effective_policy(&self, base: &Arc<PathPolicy>) -> Arc<PathPolicy> {
+        base.clone()
+    }
     fn docs(&self, _role: CodemodeRole) -> Vec<super::declarations::ToolDoc> {
         Vec::new()
     }
@@ -380,21 +383,54 @@ impl Supervisor {
             namespaces.extend(t.namespace.clone());
         }
         let mut domains = BTreeSet::new();
+        let valid_seg = |s: &str| {
+            !s.is_empty()
+                && s.as_bytes()[0].is_ascii_lowercase()
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        let reserved_global = |s: &str| {
+            matches!(
+                s,
+                "sakti_codemode"
+                    | "codemode"
+                    | "api"
+                    | "text"
+                    | "console"
+                    | "store"
+                    | "load"
+                    | "exit"
+                    | "tools"
+                    | "then"
+                    | "constructor"
+                    | "prototype"
+                    | "__proto__"
+            )
+        };
+        let reserved_member =
+            |s: &str| matches!(s, "then" | "constructor" | "prototype" | "__proto__");
+        let valid_domain_name = |n: &str| {
+            if n.is_empty() || n.len() > 64 {
+                return false;
+            }
+            if let Some((group, member)) = n.split_once('.') {
+                !member.contains('.')
+                    && valid_seg(group)
+                    && valid_seg(member)
+                    && !reserved_global(group)
+                    && !reserved_member(member)
+            } else {
+                valid_seg(n) && !reserved_global(n)
+            }
+        };
         if let Some(d) = &ctx.domain {
             for n in d.names(role) {
-                if n.is_empty()
-                    || n.len() > 64
-                    || !n.as_bytes()[0].is_ascii_lowercase()
-                    || !n
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                    || matches!(
-                        n.as_str(),
-                        "sakti_codemode" | "codemode" | "then" | "constructor" | "prototype"
-                    )
+                if !valid_domain_name(&n)
                     || (n == "bash" && !caps.allow_bash)
-                    || (matches!(n.as_str(), "subagent" | "delegate_subagent")
-                        && !caps.allow_subagents)
+                    || (matches!(
+                        n.as_str(),
+                        "subagent" | "subagent.run" | "delegate_subagent"
+                    ) && !caps.allow_subagents)
                     || ctx.registry.tools.get(&n).is_some_and(|t| !t.is_mcp)
                     || (ctx.registry.tools.contains_key(&n) && !caps.allow_additive_native_tools)
                     || !domains.insert(n.clone())
@@ -410,6 +446,7 @@ impl Supervisor {
             tools: ctx.registry.tools.clone(),
             namespaces: ctx.registry.namespaces.clone(),
             locks: Default::default(),
+            edits: Default::default(),
             index_scope: ctx.registry.index_scope,
         };
         if authority.is_none() {
@@ -802,15 +839,16 @@ impl Calls {
     ) -> Result<Option<Pending>> {
         let ctx = &r.ctx;
         let kind = match name {
-            "read" | "codedb_read" | "ls" | "git_show" => ToolKind::Read,
-            "find" | "grep" | "codedb_context" | "codedb_search" | "codedb_symbol"
-            | "codedb_explain" | "codedb_callers" | "codedb_callpath" => ToolKind::Search,
-            "edit" => ToolKind::Edit,
-            "move" | "rm" | "write" => ToolKind::Write,
-            "bash" => ToolKind::Command,
+            "read" | "ls" | "web_fetch" | "verify.commit" | "verify.diff" | "skill.read"
+            | "skill.list" => ToolKind::Read,
+            "find" | "grep" | "codedb.context" | "codedb.symbol" | "codedb.explain"
+            | "codedb.callers" | "codedb.callpath" | "codedb.outline" => ToolKind::Search,
+            "edit" | "hashline_edit" | "apply_patch" => ToolKind::Edit,
+            "write" => ToolKind::Write,
+            "bash" | "script.manage" => ToolKind::Command,
             _ => ToolKind::Other,
         };
-        let path = args["path"].as_str().map(|s| clipped(s, 256));
+        let path = approvals::target_label(name, args).map(|s| clipped(&s, 256));
         let project = args["project"]
             .as_str()
             .map(|s| clipped(s, 128))
@@ -982,13 +1020,17 @@ async fn dispatch(
     } else {
         None
     };
+    let effective_policy = r.ctx.domain.as_ref().map_or_else(
+        || r.ctx.policy.clone(),
+        |d| d.effective_policy(&r.ctx.policy),
+    );
     if let (Some(lease), Some(_ticket)) = (&r.approval, ticket) {
         loop {
             let line = (r.input.code.lines().count() == 1).then_some(1);
             let mut display = args.clone();
             if let Some(o) = display.as_object_mut()
                 && !o.contains_key("project")
-                && let [p] = r.ctx.policy.projects.as_slice()
+                && let [p] = effective_policy.projects.as_slice()
             {
                 o.insert("project".into(), Value::String(p.project_id.clone()));
             }
@@ -1053,7 +1095,7 @@ async fn dispatch(
             }
         }
     }
-    let command = matches!(name, "bash" | "manage_script");
+    let command = matches!(name, "bash" | "script.manage");
     if command && r.approval.is_none() {
         return denied("No command approval authority");
     }
@@ -1090,7 +1132,7 @@ async fn dispatch(
         conversation: r.ctx.conversation_id.clone(),
         turn: r.ctx.turn_id.clone(),
         script: r.id.clone(),
-        policy: r.ctx.policy.clone(),
+        policy: effective_policy.clone(),
         remaining: r.clock.remaining(),
         stop: stop.clone(),
     };
@@ -1102,7 +1144,7 @@ async fn dispatch(
             return denied("Missing domain grant");
         };
         let cancel = stop.clone();
-        if name == "manage_script" {
+        if name == "script.manage" {
             // Do not detach an admitted restart. Keep the Mission lock until the
             // script manager has actually finished admission or observed cancel.
             let _guard = command_guard;
@@ -1132,7 +1174,7 @@ async fn dispatch(
     }
     let guard = if command {
         command_guard
-    } else if matches!(name, "edit" | "write" | "move" | "rm")
+    } else if matches!(name, "edit" | "hashline_edit" | "apply_patch" | "write")
         && let Some(d) = &r.ctx.domain
     {
         match d.core_write_guard(stop.clone()).await {
@@ -1154,7 +1196,7 @@ async fn dispatch(
         .scope(
             command_scope,
             r.ctx.registry.execute_core_leased(
-                &r.ctx.policy,
+                &effective_policy,
                 name,
                 args.clone(),
                 &Index(r.ctx.index.clone()),

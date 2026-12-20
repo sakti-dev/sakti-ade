@@ -249,18 +249,18 @@ def wait_at(current):
 
 def specify(current):
     if current == "spec-draft":
-        result = script('return await tools.propose_specification({markdown:"Structured draft.",projects:[]});')
+        result = script('return await specify.propose({markdown:"Structured draft.",projects:[]});')
         assert "staged" in result, result
         return "Let's discuss the spec."
     if current in ("cancel", "stale", "review", "repeat", "current"):
         revision = 2 if current == "current" else 1
-        result = script(f'return await tools.request_build_approval({{revision:{revision}}});')
+        result = script(f'return await build.request_approval({{revision:{revision}}});')
         if current != "repeat":
             assert "review_requested" in result, result
         wait_at(current)
         return "Review requested."
     if current == "recover-build":
-        result = script("return await tools.retry_build_preparation({});")
+        result = script("return await build.retry_preparation({});")
         assert "queued" in result, result
         return "The Host queued the preparation retry."
     if current.startswith("refs-"):
@@ -275,11 +275,11 @@ def specify(current):
             item["input"] = {"kind": "text", "text": "Only in preview."}
         if current == "refs-invalid":
             item["source"]["project_id"] = other
-            code = """try { await tools.propose_references(ARGS); }
+            code = """try { await specify.propose_references(ARGS); }
                       catch (_) { return 'rejected'; }
                       throw Error('Invalid reference accepted');"""
         else:
-            code = "return await tools.propose_references(ARGS);"
+            code = "return await specify.propose_references(ARGS);"
         result = script(code.replace("ARGS", json.dumps({"references": [item]})))
         if current == "refs-invalid":
             assert "rejected" in result, result
@@ -294,8 +294,8 @@ def specify(current):
 
 def captain(current):
     if current == "plan-indexed":
-        result = script("""const {text} = await tools.codedb_explain({name:"IndexFixture"});
-            const source = await tools.read({path:"indexed.ts"});
+        result = script("""const {text} = await codedb.explain({name:"IndexFixture"});
+            const source = await read({path:"indexed.ts"});
             if (!text.includes("function IndexFixture") || !source.content.includes("IndexFixture"))
                 throw Error("missing current checkout evidence");
             return "Indexed checkout inspected";""")
@@ -304,19 +304,19 @@ def captain(current):
     if not current.startswith("plan-"):
         return "Which API response should change?"
     if current == "plan-stage":
-        script("""const {projects} = await tools.project_list({});
-            const [project] = projects;
-            const explore = await tools.subagent({
-                preset:"explore", projects:[project.project_id], task:"source", title:"Trace source"
+        script("""const {projects} = await project.list({});
+            const [first] = projects;
+            const explore = await subagent.run({
+                preset:"explore", projects:[first.project_id], task:"source", title:"Trace source"
             });
             if (!explore.summary.includes("working tree")) throw Error(explore.summary);
-            const general = await tools.subagent({
+            const general = await subagent.run({
                 preset:"general", task:"Compare these tradeoffs.", title:"Independent assessment"
             });
             if (!general.summary.includes("easier to review")) throw Error(general.summary);
             return "Children completed";""")
-    code = """const {projects} = await tools.project_list({});
-        const result = await tools.create_mission({
+    code = """const {projects} = await project.list({});
+        const result = await mission.propose({
             brief: {
                 title:"Scoped draft", objective:"Update the API.", constraints:[],
                 acceptance_criteria:["One response."], exploration_ids:[]
@@ -385,7 +385,7 @@ for line in sys.stdin:
             history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
             if current == "first":
                 assert history == [] and settings == {"model": "large", "thinking": "high"}
-                result = script('return await tools.read_skill({name:"plan-fixture"});')
+                result = script('return await skill.read({name:"plan-fixture"});')
                 assert "Example skill" in result, result
             elif current == "custom-model":
                 assert settings["model"] == "hosted/custom"
@@ -399,7 +399,7 @@ for line in sys.stdin:
             text = captain(current)
         elif codemode and Path.cwd().name.startswith("subagent-"):
             if current == "source":
-                result = script('return await tools.read({path:"source.txt"});')
+                result = script('return await read({path:"source.txt"});')
                 assert "uncommitted" in result, result
                 wait_at("explore-child")
                 text = "Found source.txt in the working tree."

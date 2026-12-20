@@ -1,16 +1,18 @@
 use super::{
-    Result, ToolError,
-    paths::{PathPolicy, ResolvedWriteTarget, fd_path, open_object, write_parent},
+    Result, ToolError, apply_patch,
+    paths::{PathPolicy, ResolvedWriteTarget, fd_path, write_parent},
     scan,
+};
+use sakti_hashline_edit::{
+    EditStore, Location, apply_single_file_edit, peek_single_section_path, text as hl_text,
 };
 use serde_json::{Value, json};
 use similar::TextDiff;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::CString,
-    fs::{self, File},
+    fs,
     io::{self, Write},
-    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
@@ -36,24 +38,31 @@ impl FileLockMap {
         name: &str,
         a: &Value,
     ) -> Result<Mutation> {
-        let keys: &[&str] = match name {
-            "edit" | "write" | "rm" => &["path"],
-            "move" => &["from", "to"],
-            _ => &[],
-        };
-        let targets: Vec<_> = keys
-            .iter()
-            .map(|k| {
-                let path = a[*k].as_str().ok_or("missing path")?;
+        let targets: Vec<_> = match name {
+            "apply_patch" => apply_patch::resolve_targets(policy, a)?,
+            "hashline_edit" => {
+                let input = a["input"].as_str().ok_or("missing input")?;
+                let path = peek_single_section_path(input)
+                    .map_err(|err| ToolError::from(err.to_string()))?;
                 let selector = a["project"].as_str();
-                (if matches!(name, "move" | "rm") {
-                    policy.resolve_entry(path, selector)
-                } else {
-                    policy.resolve_write(path, selector)
-                })
-                .map_err(ToolError::from)
-            })
-            .collect::<Result<_>>()?;
+                vec![policy.resolve_write(&path, selector)?]
+            }
+            _ => {
+                let keys: &[&str] = match name {
+                    "edit" | "write" => &["path"],
+                    _ => &[],
+                };
+                keys.iter()
+                    .map(|k| {
+                        let path = a[*k].as_str().ok_or("missing path")?;
+                        let selector = a["project"].as_str();
+                        policy
+                            .resolve_write(path, selector)
+                            .map_err(ToolError::from)
+                    })
+                    .collect::<Result<_>>()?
+            }
+        };
         let paths: BTreeSet<_> = targets.iter().map(|t| t.resolved.clone()).collect();
         let locks: Vec<_> = {
             let mut map = self.0.lock().map_err(|_| "file lock unavailable")?;
@@ -127,7 +136,7 @@ fn stat(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
-fn persist(t: &ResolvedWriteTarget, data: &[u8]) -> Result<bool> {
+pub(super) fn persist(t: &ResolvedWriteTarget, data: &[u8]) -> Result<bool> {
     let (dir, name) = write_parent(t, true)?;
     let parent = fd_path(&dir);
     let dest = parent.join(name);
@@ -145,7 +154,12 @@ fn persist(t: &ResolvedWriteTarget, data: &[u8]) -> Result<bool> {
     Ok(old.is_none())
 }
 
-fn edits(t: &ResolvedWriteTarget, a: &Value, _mode: EditMode) -> Result<Value> {
+fn edits(
+    t: &ResolvedWriteTarget,
+    a: &Value,
+    _mode: EditMode,
+    edit_store: &EditStore,
+) -> Result<Value> {
     let path = a["path"].as_str().ok_or("missing path")?;
     let source = scan::regular_bytes(&t.root, &t.resolved)?;
     let source = std::str::from_utf8(&source).map_err(|_| "edit requires UTF-8 text")?;
@@ -236,61 +250,39 @@ fn edits(t: &ResolvedWriteTarget, a: &Value, _mode: EditMode) -> Result<Value> {
         disk.push_str(&after);
     }
     persist(t, disk.as_bytes())?;
+    edit_store.record_edit(&Location::from(t.resolved.clone()), &before, &after);
     Ok(json!({"path":path,"diff":diff,"first_changed_line":first,"edits_applied":spans.len()}))
 }
 
-fn rename(src: (&File, &str), dst: (&File, &str), replace: bool) -> Result<()> {
-    let from = CString::new(src.1).map_err(|_| "invalid file name")?;
-    let to = CString::new(dst.1).map_err(|_| "invalid file name")?;
-    // SAFETY: both live directory FDs and NUL-terminated basenames are retained.
-    let rc = unsafe {
-        libc::renameat2(
-            src.0.as_raw_fd(),
-            from.as_ptr(),
-            dst.0.as_raw_fd(),
-            to.as_ptr(),
-            if replace { 0 } else { libc::RENAME_NOREPLACE },
+fn hashline_edit(t: &ResolvedWriteTarget, a: &Value, edit_store: &EditStore) -> Result<Value> {
+    let input = a["input"].as_str().ok_or("missing input")?;
+    let source_bytes = scan::regular_bytes(&t.root, &t.resolved)?;
+    let source =
+        std::str::from_utf8(&source_bytes).map_err(|_| "hashline_edit requires UTF-8 text")?;
+    if source.contains('\0') {
+        return Err("hashline_edit requires text".into());
+    }
+    let canonical = Location::from(t.resolved.clone());
+    let outcome = apply_single_file_edit(input, &canonical, source, edit_store, true)
+        .map_err(|err| ToolError::from(err.to_string()))?;
+    persist(t, outcome.disk_text.as_bytes())?;
+    let diff = if outcome.diff.len() > scan::PAGE {
+        format!(
+            "{}\n[diff truncated]",
+            &outcome.diff[..outcome.diff.floor_char_boundary(scan::PAGE)]
         )
+    } else {
+        outcome.diff
     };
-    if rc != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-// Preflight before destructive traversal. No symlink following, mount crossing,
-// worktree roots or nested repository metadata. Recheck names again on removal.
-fn visit(
-    t: &ResolvedWriteTarget,
-    path: &Path,
-    delete: bool,
-    budget: &mut usize,
-    depth: usize,
-) -> Result<()> {
-    if depth > 64 || *budget == 0 {
-        return Err("directory exceeds mutation budget".into());
-    }
-    *budget -= 1;
-    let dir = open_object(&t.root, path)?;
-    if !dir.metadata()?.is_dir() {
-        return Err("expected directory".into());
-    }
-    for entry in fs::read_dir(fd_path(&dir))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == ".git" {
-            return Err("nested repository metadata is protected".into());
-        }
-        if entry.file_type()?.is_dir() {
-            visit(t, &path.join(&name), delete, budget, depth + 1)?;
-            if delete {
-                fs::remove_dir(fd_path(&dir).join(&name))?;
-            }
-        } else if delete {
-            fs::remove_file(fd_path(&dir).join(&name))?;
-        }
-    }
-    Ok(())
+    Ok(json!({
+        "path": outcome.path,
+        "tag": outcome.tag,
+        "first_changed_line": outcome.first_changed_line.unwrap_or(0),
+        "edits_applied": outcome.edits_applied,
+        "diff": diff,
+        "updated_excerpt": outcome.updated_excerpt,
+        "warnings": outcome.warnings,
+    }))
 }
 
 pub(crate) fn execute(
@@ -298,41 +290,21 @@ pub(crate) fn execute(
     name: &str,
     a: &Value,
     state: &Mutation,
+    edit_store: &EditStore,
 ) -> Result<Value> {
     match (name, state.targets.as_slice()) {
-        ("edit", [t]) => edits(t, a, EditMode::ExactReplace),
+        ("edit", [t]) => edits(t, a, EditMode::ExactReplace, edit_store),
+        ("hashline_edit", [t]) => hashline_edit(t, a, edit_store),
+        ("apply_patch", targets) => apply_patch::execute(a, targets, edit_store),
         ("write", [t]) => {
             let content = a["content"].as_str().ok_or("missing content")?;
             let created = persist(t, content.as_bytes())?;
+            let (_, without_bom) = hl_text::strip_bom(content);
+            let normalized = hl_text::normalize_to_lf(without_bom);
+            edit_store.record(&Location::from(t.resolved.clone()), &normalized, Some(&[]));
             Ok(json!({"path":a["path"],"bytes_written":content.len(),"created":created}))
         }
-        ("move", [s, t]) => {
-            let (src, from) = write_parent(s, false)?;
-            let (dst, to) = write_parent(t, true)?;
-            if s.resolved == t.resolved {
-                return Err("source equals destination".into());
-            }
-            if fs::symlink_metadata(fd_path(&src).join(&from))?.is_dir() {
-                visit(s, &s.resolved, false, &mut 30_000, 0)?;
-            }
-            rename((&src, &from), (&dst, &to), a["overwrite"] == true)?;
-            Ok(json!({"from":a["from"],"to":a["to"]}))
-        }
-        ("rm", [t]) => {
-            let (dir, leaf) = write_parent(t, false)?;
-            let path = fd_path(&dir).join(leaf);
-            if fs::symlink_metadata(&path)?.is_dir() {
-                if a["recursive"] == true {
-                    visit(t, &t.resolved, false, &mut 30_000, 0)?;
-                    visit(t, &t.resolved, true, &mut 30_000, 0)?;
-                }
-                fs::remove_dir(path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
-            Ok(json!({"path":a["path"],"removed":true}))
-        }
-        ("read" | "ls" | "find" | "grep", []) => scan::execute(policy, name, a),
+        ("read" | "ls" | "find" | "grep", []) => scan::execute(policy, name, a, edit_store),
         _ => Err("unknown binding".into()),
     }
 }

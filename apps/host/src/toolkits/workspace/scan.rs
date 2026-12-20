@@ -1,3 +1,4 @@
+use super::super::codemode::roles::capabilities;
 use super::{
     Result, git as git_tools,
     paths::{PathPolicy, ResolvedReadTarget, fd_path, open_object},
@@ -8,6 +9,7 @@ use ignore::{
     gitignore::{Gitignore, GitignoreBuilder},
 };
 use regex::RegexBuilder;
+use sakti_hashline_edit::{EditStore, Location, format_anchored_read};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -51,8 +53,14 @@ pub(super) fn read_bytes(t: &ResolvedReadTarget) -> Result<Vec<u8>> {
     }
 }
 
-fn read(t: &ResolvedReadTarget, a: &Value) -> Result<Value> {
+fn read(
+    policy: &PathPolicy,
+    t: &ResolvedReadTarget,
+    a: &Value,
+    edits: &EditStore,
+) -> Result<Value> {
     let path = a["path"].as_str().ok_or("missing path")?;
+    let format = a["format"].as_str();
     let data = read_bytes(t)?;
     let text = std::str::from_utf8(&data)
         .ok()
@@ -72,6 +80,7 @@ fn read(t: &ResolvedReadTarget, a: &Value) -> Result<Value> {
     }
     let limit = a["limit"].as_u64().unwrap_or(2000);
     let mut content = String::new();
+    let mut displayed: Vec<(u32, &str)> = Vec::new();
     let mut total = 0u64;
     let mut shown = 0u64;
     let mut cut = false;
@@ -88,13 +97,35 @@ fn read(t: &ResolvedReadTarget, a: &Value) -> Result<Value> {
             content.push('\n');
         }
         let n = line.floor_char_boundary((PAGE - content.len()).min(line.len()));
-        content.push_str(&line[..n]);
+        let slice = &line[..n];
+        content.push_str(slice);
+        if n == line.len()
+            && let Ok(line_no) = u32::try_from(total)
+        {
+            displayed.push((line_no, slice));
+        }
         shown += 1;
         cut |= n < line.len();
     }
-    Ok(
-        json!({"path":path,"content":content,"start_line":start,"end_line":start.saturating_sub(1).saturating_add(shown),"total_lines":total,"truncated":cut}),
-    )
+    let mut response = json!({
+        "path": path,
+        "content": content,
+        "start_line": start,
+        "end_line": start.saturating_sub(1).saturating_add(shown),
+        "total_lines": total,
+        "truncated": cut,
+    });
+    if capabilities(policy.role).allow_write_tools
+        && format != Some("raw")
+        && let ResolvedReadTarget::WorktreeFile { resolved, .. } = t
+    {
+        let canonical = Location::from(resolved.clone());
+        let (tag, anchored_content) =
+            format_anchored_read(path, text, &displayed, edits, &canonical);
+        response["tag"] = json!(tag);
+        response["anchored_content"] = json!(anchored_content);
+    }
+    Ok(response)
 }
 
 #[derive(Debug)]
@@ -336,11 +367,16 @@ fn snippet(s: &str) -> String {
     s[..s.floor_char_boundary(4096.min(s.len()))].into()
 }
 
-pub(super) fn execute(policy: &PathPolicy, name: &str, a: &Value) -> Result<Value> {
+pub(super) fn execute(
+    policy: &PathPolicy,
+    name: &str,
+    a: &Value,
+    edits: &EditStore,
+) -> Result<Value> {
     let path = a["path"].as_str().unwrap_or(".");
     let t = policy.resolve_read(path, a["project"].as_str())?;
     if name == "read" {
-        return read(&t, a);
+        return read(policy, &t, a, edits);
     }
     let single = name == "grep"
         && match &t {

@@ -171,7 +171,7 @@ impl Ports {
                     let policy = if let Some((port, receipt)) = request.codemode {
                         adapter.harness = port;
                         adapter.verdict = Some(receipt);
-                        "Use sakti_codemode to inspect frozen Project commits. Submit exactly one tools.submit_verdict decision after inspecting evidence. No other transport or text verdict is accepted."
+                        "Use sakti_codemode to inspect frozen Project commits. Submit exactly one verify.submit_verdict decision after inspecting evidence. No other transport or text verdict is accepted."
                     } else if let Some((grant, read)) = request.verdict {
                         let receipt = VerdictCapture::default();
                         adapter.harness =

@@ -152,10 +152,16 @@ impl Host {
 async fn real_vm_workspace_store_activity_and_overflow_http() {
     let _serial = PROCESSES.lock().await;
     let h = Host::new();
-    let first=h.run(r#"const [file,hits]=await Promise.all([tools.read({path:"note"}), tools.grep({pattern:"mountain",path:"."})]);
-text(file.content); text(hits.total_shown); text(await api("git")); console.log("logged"); store("k",{v:1}); return "end";"#).await;
+    let first=h.run(r#"const [file,hits]=await Promise.all([read({path:"note"}), grep({pattern:"mountain",path:"."})]);
+text(file.content); text(hits.total_shown); text(await api("codedb")); console.log("logged"); store("k",{v:1}); return "end";"#).await;
     assert_eq!(first.status, Status::Completed, "{}", first.model_text);
-    for word in ["cold mountain", "git_", "logged", "<console_output>", "end"] {
+    for word in [
+        "cold mountain",
+        "codedb.",
+        "logged",
+        "<console_output>",
+        "end",
+    ] {
         assert!(first.model_text.contains(word), "{word}");
     }
     let activity = db::activity::read(&h.conn(), h.ctx.scope, &h.ctx.turn_id, true)
@@ -309,7 +315,7 @@ async fn real_vm_fifo_domain_parallel_and_cancel() {
     let mut running = vec![];
     for i in 0..4 {
         let id = i.to_string();
-        let code = format!("return await tools.barrier({{id:'{id}'}});");
+        let code = format!("return await barrier({{id:'{id}'}});");
         running.push(start(h.sup.clone(), h.ctx.clone(), code, 60_000));
         assert_eq!(
             timeout(Duration::from_secs(15), rx.recv())
@@ -322,7 +328,7 @@ async fn real_vm_fifo_domain_parallel_and_cancel() {
     let (_expired, queued) = start(
         h.sup.clone(),
         h.ctx.clone(),
-        "return await tools.barrier({id:'expired'});".into(),
+        "return await barrier({id:'expired'});".into(),
         1000,
     );
     assert_eq!(queued.await.unwrap().status, Status::TimedOut);
@@ -332,7 +338,7 @@ async fn real_vm_fifo_domain_parallel_and_cancel() {
     let (_keep, fifth) = start(
         other,
         h.ctx.clone(),
-        "return await tools.barrier({id:'fifth'});".into(),
+        "return await barrier({id:'fifth'});".into(),
         60_000,
     );
     running[0].0.send_replace(true);
@@ -358,7 +364,7 @@ async fn real_vm_fifo_domain_parallel_and_cancel() {
     let (_keep, job) = start(
         h.sup.clone(),
         h.ctx.clone(),
-        "return await Promise.all([tools.barrier({id:'a'}),tools.barrier({id:'b'})]);".into(),
+        "return await Promise.all([barrier({id:'a'}),barrier({id:'b'})]);".into(),
         60_000,
     );
     for _ in 0..2 {

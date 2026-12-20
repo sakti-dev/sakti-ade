@@ -57,16 +57,88 @@ pub(crate) struct ApprovalContext {
     pub(crate) mode_switcher: Option<ModeSwitcher>,
     pub(crate) slot_releaser: Option<Arc<dyn SlotReleaser>>,
 }
+pub(super) fn target_label(name: &str, args: &Value) -> Option<String> {
+    match name {
+        "hashline_edit" => args
+            .get("input")
+            .and_then(Value::as_str)
+            .and_then(|input| sakti_hashline_edit::peek_single_section_path(input).ok()),
+        "apply_patch" => {
+            let input = args.get("input").and_then(Value::as_str)?;
+            let parsed = sakti_apply_patch::parse_patch(input).ok()?;
+            let mut paths = Vec::new();
+            for hunk in &parsed.hunks {
+                let p = match hunk {
+                    sakti_apply_patch::Hunk::AddFile { path, .. }
+                    | sakti_apply_patch::Hunk::DeleteFile { path } => path.to_string_lossy(),
+                    sakti_apply_patch::Hunk::UpdateFile {
+                        path, move_path, ..
+                    } => move_path.as_ref().unwrap_or(path).to_string_lossy(),
+                };
+                if !paths.iter().any(|existing: &String| existing == p.as_ref()) {
+                    paths.push(p.into_owned());
+                }
+            }
+            match paths.as_slice() {
+                [] => None,
+                [one] => Some(one.clone()),
+                [first, rest @ ..] => Some(format!("{first} (+{} more)", rest.len())),
+            }
+        }
+        "web_fetch" => args.get("url").and_then(Value::as_str).map(str::to_owned),
+        "skill.read" => {
+            let skill = args.get("name").and_then(Value::as_str)?;
+            match args
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty() && *p != "SKILL.md")
+            {
+                Some(path) => Some(format!("{skill}/{path}")),
+                None => Some(skill.to_owned()),
+            }
+        }
+        _ => args.get("path").and_then(Value::as_str).map(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn edit_and_web_activity_targets_follow_tool_arguments() {
+    assert_eq!(
+        target_label(
+            "hashline_edit",
+            &serde_json::json!({"input":"[src/lib.rs#1234]\nPUT 1.=1:\n+new"})
+        )
+        .as_deref(),
+        Some("src/lib.rs")
+    );
+    assert_eq!(
+        target_label("apply_patch", &serde_json::json!({
+            "input":"*** Begin Patch\n*** Add File: a.txt\n+a\n*** Add File: b.txt\n+b\n*** End Patch"
+        }))
+        .as_deref(),
+        Some("a.txt (+1 more)")
+    );
+    assert_eq!(
+        target_label(
+            "web_fetch",
+            &serde_json::json!({"url":"https://example.org/docs"})
+        )
+        .as_deref(),
+        Some("https://example.org/docs")
+    );
+}
+
 pub(super) fn mutation(tool: &str) -> bool {
     matches!(
         tool,
-        "edit" | "write" | "move" | "rm" | "bash" | "manage_script"
+        "edit" | "hashline_edit" | "apply_patch" | "write" | "bash" | "script.manage"
     )
 }
 pub(crate) fn needs_approval(mode: PermissionMode, tool: &str) -> bool {
     match mode {
         PermissionMode::AskForApproval => mutation(tool),
-        PermissionMode::AcceptEdits => matches!(tool, "bash" | "manage_script"),
+        PermissionMode::AcceptEdits => matches!(tool, "bash" | "script.manage"),
         PermissionMode::FullAccess => false,
     }
 }
@@ -174,6 +246,15 @@ fn persisted(
         None => Err(rusqlite::Error::QueryReturnedNoRows),
     }
 }
+impl ApprovalContext {
+    fn persisted_mode(&self, c: &Connection) -> rusqlite::Result<PermissionMode> {
+        if self.can_switch_mode || self.mode_switcher.is_some() {
+            persisted(c, &self.mission_id, self.initial_mode)
+        } else {
+            Ok(self.initial_mode)
+        }
+    }
+}
 impl ApprovalBroker {
     pub(crate) fn open(root: PathBuf) -> Arc<Self> {
         let root = root.canonicalize().unwrap_or(root);
@@ -213,12 +294,9 @@ impl ApprovalBroker {
         state.queues.insert(key, Arc::downgrade(&queue));
         // Reconcile a mode PUT that committed after dispatch but before this
         // script registered. A missing row retains the adapter's initial default.
-        let mode = persisted(
-            &broker.conn().map_err(db_err)?,
-            &ctx.mission_id,
-            ctx.initial_mode,
-        )
-        .map_err(db_err)?;
+        let mode = ctx
+            .persisted_mode(&broker.conn().map_err(db_err)?)
+            .map_err(db_err)?;
         if narrower(ctx.initial_mode, mode) {
             return Err("permission mode narrowed before dispatch".into());
         }
@@ -249,12 +327,9 @@ impl ApprovalBroker {
             let observed = self.conn().and_then(|c| persisted(&c, mid, new)).ok();
             let mode = observed.unwrap_or(PermissionMode::AskForApproval);
             let narrow = narrower(old, new) || observed.is_none() || narrower(new, mode);
-            for r in state
-                .runs
-                .values()
-                .filter_map(Weak::upgrade)
-                .filter(|r| r.ctx.mission_id == mid)
-            {
+            for r in state.runs.values().filter_map(Weak::upgrade).filter(|r| {
+                r.ctx.mission_id == mid && (r.ctx.can_switch_mode || r.ctx.mode_switcher.is_some())
+            }) {
                 *r.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
                 if narrow {
                     r.stop.send_replace(true);
@@ -413,7 +488,7 @@ impl Lease {
         self.ctx
             .broker
             .conn()
-            .and_then(|c| persisted(&c, &self.ctx.mission_id, self.ctx.initial_mode))
+            .and_then(|c| self.ctx.persisted_mode(&c))
             .is_ok_and(|now| !narrower(old, now))
     }
     pub(super) async fn script_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -451,7 +526,7 @@ impl Lease {
         let c = broker.conn().map_err(db_err)?;
         let tx = db::begin_immediate(&c).map_err(db_err)?;
         let prior = *self.mode.lock().map_err(db_err)?;
-        let mode = persisted(&tx, &self.ctx.mission_id, self.ctx.initial_mode).map_err(db_err)?;
+        let mode = self.ctx.persisted_mode(&tx).map_err(db_err)?;
         if narrower(prior, mode) {
             self.stop.send_replace(true);
             return Err("mission permission mode narrowed".into());
@@ -476,18 +551,9 @@ impl Lease {
             p
         };
         let summary = match name {
-            "move" => format!(
-                "Move {} to {} (overwrite: {})",
-                field("from").unwrap_or_default(),
-                field("to").unwrap_or_default(),
-                args["overwrite"].as_bool().unwrap_or(false)
-            ),
-            "rm" => format!(
-                "Remove {} (recursive: {})",
-                field("path").unwrap_or_default(),
-                args["recursive"].as_bool().unwrap_or(false)
-            ),
-            "manage_script" => format!(
+            "hashline_edit" => "Apply anchored hashline edit".into(),
+            "apply_patch" => "Apply multi-file patch".into(),
+            "script.manage" => format!(
                 "{} {}",
                 field("action").unwrap_or_default(),
                 field("script_id").unwrap_or_default()
@@ -497,6 +563,7 @@ impl Lease {
         let diff_preview = match name {
             "write" => field("content").map(|s| excerpt(Value::String(s).to_string())),
             "edit" => Some(excerpt(args.get("edits").unwrap_or(args).to_string())),
+            "hashline_edit" | "apply_patch" => field("input").map(excerpt),
             _ => None,
         };
         let card = Card {
@@ -515,7 +582,14 @@ impl Lease {
                 None
             },
             cwd: field("cwd"),
-            path: field("path"),
+            path: target_label(name, args).map(|s| {
+                let mut chars = s.chars();
+                let mut out: String = chars.by_ref().take(256).collect();
+                if chars.next().is_some() {
+                    out.push('…');
+                }
+                out
+            }),
             diff_preview,
             paused_line: line,
             current_mode: Some(mode_key(mode).into()),

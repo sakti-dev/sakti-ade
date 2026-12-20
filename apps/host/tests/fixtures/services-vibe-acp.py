@@ -93,7 +93,7 @@ for line in sys.stdin:
             send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'services-test', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Checking the available projects.'}}}})
             result = mcp_rpc("tools/call", {"name": "sakti_codemode", "arguments": {
                 "label": "List projects",
-                "code": "return await tools.project_list({});",
+                "code": "return await project.list({});",
             }})
             assert result and "result" in result and not result["result"].get("isError"), result
             answer = "Project check finished."
@@ -110,14 +110,14 @@ for line in sys.stdin:
                     time.sleep(.02)
                 if codemode:
                     res = mcp_rpc("tools/call", {"name": "sakti_codemode", "arguments": {
-                        "code": 'return await tools.propose_specification({markdown:"Superseded Leader draft.",projects:[]});'
+                        "code": 'return await specify.propose({markdown:"Superseded Leader draft.",projects:[]});'
                     }})
                     assert res and "result" in res, res
         elif current in ("Implement the shared API and desktop feature with a shared acceptance check.",
                          "Implement the shared change in API and Desktop"):
             if codemode:
                 code = """
-                const listed = await tools.project_list({});
+                const listed = await project.list({});
                 const projects = (listed.projects || []).map(p => ({project_id: p.project_id, base_branch: "refs/heads/main"}));
                 const draft = {
                   brief: {
@@ -130,7 +130,7 @@ for line in sys.stdin:
                   projects,
                   leader_selection: null
                 };
-                const res = await tools.create_mission(draft);
+                const res = await mission.propose(draft);
                 if (!res.staged || !res.requires_human_approval) throw new Error(JSON.stringify(res));
                 return res;
                 """

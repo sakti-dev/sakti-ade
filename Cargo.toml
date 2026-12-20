@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/host", "crates/codemode-helper", "crates/protocol", "crates/runtime-contract", "crates/scheduler"]
+members = ["apps/host", "crates/apply-patch", "crates/codemode-helper", "crates/hashline-edit", "crates/protocol", "crates/runtime-contract", "crates/scheduler", "crates/web-reader"]
 exclude = ["crates/mission-diff"]
 resolver = "3"
 

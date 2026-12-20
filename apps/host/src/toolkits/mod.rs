@@ -1204,7 +1204,9 @@ impl Session {
     }
 }
 
-pub(crate) use skill_reader::codemode_skill;
+pub(crate) use skill_reader::{
+    codemode_skill, codemode_skill_list, prompt_catalog as skill_prompt_catalog,
+};
 
 pub(crate) fn proposal_schema() -> Value {
     let mut s = schema::create_mission()["inputSchema"].clone();

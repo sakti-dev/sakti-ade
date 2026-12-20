@@ -61,7 +61,7 @@ mod cases {
             Some(self.0.clone())
         }
         fn names(&self, _: CodemodeRole) -> Vec<String> {
-            vec!["manage_script".into(), "wait_marker".into()]
+            vec!["script.manage".into(), "wait_marker".into()]
         }
         fn dispatch<'a>(
             &'a self,
@@ -71,7 +71,7 @@ mod cases {
             _: watch::Receiver<bool>,
         ) -> Reply<'a, Result<Value, String>> {
             Box::pin(async move {
-                if n == "manage_script" {
+                if n == "script.manage" {
                     Ok(json!("managed"))
                 } else if n == "wait_marker" {
                     timeout(Duration::from_secs(15), async {
@@ -249,7 +249,7 @@ mod cases {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fifo_deny_note_resume_without_rerunning_and_pause_both_clocks() {
         let mut h = Host::new(Mode::AskForApproval).await;
-        let (_keep,j)=h.start("const r=await Promise.all([tools.write({path:'a',content:'first'}).catch(e=>e.code+':'+e.details.note),tools.write({path:'b',content:'second'})]);return r[0]",2000);
+        let (_keep,j)=h.start("const r=await Promise.all([write({path:'a',content:'first'}).catch(e=>e.code+':'+e.details.note),write({path:'b',content:'second'})]);return r[0]",2000);
         let a = h.card().await;
         assert_eq!(a.path.as_deref(), Some("a"));
         assert_eq!(a.paused_line, Some(1));
@@ -302,7 +302,7 @@ mod cases {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn switch_is_one_transaction_and_a_still_gated_call_is_presented_again() {
         let mut h = Host::new(Mode::AskForApproval).await;
-        let (_keep, j) = h.start("return await tools.manage_script({action:'status'})", 10000);
+        let (_keep, j) = h.start("return await script.manage({action:'status'})", 10000);
         let a = h.card().await;
         assert_eq!(
             h.post(
@@ -353,9 +353,9 @@ mod cases {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn external_narrowing_and_restart_never_resume_a_mutation() {
         let mut h = Host::new(Mode::AcceptEdits).await;
-        let (_keep,j)=h.start("await tools.write({path:'safe',content:'retained'});await tools.manage_script({action:'status'});await tools.rm({path:'safe'})",15000);
+        let (_keep,j)=h.start("await write({path:'safe',content:'retained'});await script.manage({action:'status'});await rm({path:'safe'})",15000);
         let a = h.card().await;
-        assert_eq!(a.tool_name, "manage_script");
+        assert_eq!(a.tool_name, "script.manage");
         h.c()
             .execute(
                 "UPDATE worker_modes SET mode='ask_for_approval' WHERE build_id='b'",
@@ -401,7 +401,7 @@ mod cases {
     async fn broadening_rechecks_queued_calls_and_stale_switch_cannot_repeat() {
         let mut h = Host::new(Mode::AskForApproval).await;
         let (_k, j) = h.start(
-            "return await Promise.all(['a','b'].map(path=>tools.write({path,content:'ok'})))",
+            "return await Promise.all(['a','b'].map(path=>write({path,content:'ok'})))",
             15000,
         );
         let card = h.card().await;
@@ -431,7 +431,7 @@ mod cases {
     async fn narrowing_aborts_a_live_helper_without_any_approval_card() {
         let h = Host::new(Mode::FullAccess).await;
         let (_keep, j) = h.start(
-            "await tools.write({path:'entered',content:'yes'}); while(true){}",
+            "await write({path:'entered',content:'yes'}); while(true){}",
             15000,
         );
         timeout(Duration::from_secs(12), async {
@@ -498,21 +498,22 @@ mod cases {
     fn permission_matrix() {
         for tool in [
             "edit",
+            "hashline_edit",
+            "apply_patch",
             "write",
-            "move",
-            "rm",
             "bash",
-            "manage_script",
+            "script.manage",
             "read",
             "grep",
+            "web_fetch",
         ] {
             assert_eq!(
                 approvals::needs_approval(Mode::AskForApproval, tool),
-                !matches!(tool, "read" | "grep")
+                !matches!(tool, "read" | "grep" | "web_fetch")
             );
             assert_eq!(
                 approvals::needs_approval(Mode::AcceptEdits, tool),
-                matches!(tool, "bash" | "manage_script")
+                matches!(tool, "bash" | "script.manage")
             );
             assert!(!approvals::needs_approval(Mode::FullAccess, tool));
         }
@@ -524,7 +525,7 @@ mod cases {
         let sentinel = h.root.join("private-sentinel");
         fs::write(&sentinel, "private").unwrap();
         let code = format!(
-            "const r=await tools.bash({{command:{}}}); return [r.exit_code,r.truncated,r.overflow_id,r.output.slice(0,64)]",
+            "const r=await bash({{command:{}}}); return [r.exit_code,r.truncated,r.overflow_id,r.output.slice(0,64)]",
             json!(format!(
                 "test ! -e '{}' && test -z \"$(env | grep -E '^(SAKTI_|OPENAI_|ANTHROPIC_|AWS_|.*_TOKEN=|.*_API_KEY=)')\" || exit 101; test ! -w .git || exit 102; printf 'SANDBOX\\n'; head -c 60000 /dev/zero | tr '\\000' x; printf ending >&2; exit 37",
                 sentinel.display()
@@ -560,17 +561,17 @@ mod cases {
         for (tag, body, cancel) in [
             (
                 "timeout",
-                "await tools.bash({command:\"(printf yes > entered-timeout; sleep 6; touch leak-timeout)& sleep 15\",timeout_ms:3000})",
+                "await bash({command:\"(printf yes > entered-timeout; sleep 6; touch leak-timeout)& sleep 15\",timeout_ms:3000})",
                 false,
             ),
             (
                 "cancel",
-                "await tools.bash({command:\"(printf yes > entered-cancel; sleep 6; touch leak-cancel)& sleep 15\"})",
+                "await bash({command:\"(printf yes > entered-cancel; sleep 6; touch leak-cancel)& sleep 15\"})",
                 true,
             ),
             (
                 "root",
-                "const p=tools.bash({command:\"(printf yes > entered-root; sleep 6; touch leak-root)& sleep 15\"});await tools.wait_marker({});return 'root settled'",
+                "const p=bash({command:\"(printf yes > entered-root; sleep 6; touch leak-root)& sleep 15\"});await wait_marker({});return 'root settled'",
                 false,
             ),
         ] {

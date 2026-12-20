@@ -83,23 +83,23 @@ fn helper() -> PathBuf {
 const JS: &str = r#"
 const refused = async f => {try {const r=await f(); return !!r?.error || r?.code==="precondition_failed";}catch {return true;}};
 if (/\bproject\??\s*:/.test(await api("read"))) throw Error("single-worktree declaration widened");
-if (!(await api("manage_script")).includes("manage_script")) throw Error("missing script binding");
-if ((await tools.read({path:EXTERNAL})).content!=="external-ok") throw Error("external read");
-if ("subagent" in tools || "spawn_agent" in tools) throw Error("delegation");
-for (const p of [SECRET, HOSTDB]) if (!await refused(()=>tools.read({path:p}))) throw Error("sensitive read");
-if (!JSON.stringify(await tools.read_skill({name:"wave4-skill"})).includes("worker-skill-proof")) throw Error("enabled skill");
-if (!await refused(()=>tools.read_skill({name:"not-enabled-wave4"}))) throw Error("unapproved skill");
-const scripts=await tools.manage_script({action:"status"});
+if (!(await api("script.manage")).includes("script.manage")) throw Error("missing script binding");
+if ((await read({path:EXTERNAL})).content!=="external-ok") throw Error("external read");
+if (typeof globalThis.subagent !== "undefined" || typeof globalThis.spawn_agent !== "undefined" || typeof globalThis.tools !== "undefined") throw Error("delegation");
+for (const p of [SECRET, HOSTDB]) if (!await refused(()=>read({path:p}))) throw Error("sensitive read");
+if (!JSON.stringify(await skill.read({name:"wave4-skill"})).includes("worker-skill-proof")) throw Error("enabled skill");
+if (!await refused(()=>skill.read({name:"not-enabled-wave4"}))) throw Error("unapproved skill");
+const scripts=await script.manage({action:"status"});
 if (!Array.isArray(scripts.projects) || scripts.projects.length!==1 || !Array.isArray(scripts.runs)) throw Error("project script scope");
-if (!await refused(()=>tools.manage_script({action:"bogus"}))) throw Error("invalid script action");
-if (!await refused(()=>tools.complete_task({report:" "}))) throw Error("invalid completion");
-if (!(await tools.update_todos({todos:[{text:"test",done:true}]})).updated) throw Error("todo");
-if (!(await tools.message_leader({kind:"progress",text:"exercising slice"})).queued) throw Error("message");
-if (!await refused(()=>tools.write({path:EXTERNAL,content:"unsafe"}))) throw Error("external write");
-if (!await refused(()=>tools.write({path:".git/config",content:"unsafe"}))) throw Error(".git write");
-await tools.write({path:"tracked",content:"changed by worker\n"});
-if (!(await tools.complete_task({report:"exact worker report"})).recorded) throw Error("no completion");
-if (!await refused(()=>tools.complete_task({report:"replacement"}))) throw Error("duplicate report");
+if (!await refused(()=>script.manage({action:"bogus"}))) throw Error("invalid script action");
+if (!await refused(()=>worker.complete({report:" "}))) throw Error("invalid completion");
+if (!(await worker.update_todos({todos:[{text:"test",done:true}]})).updated) throw Error("todo");
+if (!(await worker.message_leader({kind:"progress",text:"exercising slice"})).queued) throw Error("message");
+if (!await refused(()=>write({path:EXTERNAL,content:"unsafe"}))) throw Error("external write");
+if (!await refused(()=>write({path:".git/config",content:"unsafe"}))) throw Error(".git write");
+await write({path:"tracked",content:"changed by worker\n"});
+if (!(await worker.complete({report:"exact worker report"})).recorded) throw Error("no completion");
+if (!await refused(()=>worker.complete({report:"replacement"}))) throw Error("duplicate report");
 return "wave4-worker-ok";
 "#;
 
@@ -384,8 +384,8 @@ async fn two_real_suspensions_admit_a_third_slice_then_all_resume() {
     let svc = service(
         &f,
         controlled(
-            r#"await tools.write({path:'tracked',content:'third can run\n'});
-        await tools.complete_task({report:'exact worker report'}); return 'wave4-worker-ok';"#
+            r#"await write({path:'tracked',content:'third can run\n'});
+        await worker.complete({report:'exact worker report'}); return 'wave4-worker-ok';"#
                 .into(),
             false,
             "pi",
@@ -488,8 +488,8 @@ async fn narrowing_interrupts_suspended_worker_and_rejects_stale_decision() {
     let svc = service(
         &f,
         controlled(
-            r#"await tools.manage_script({action:'status'});
-        await tools.write({path:'tracked',content:'must not run'});return 'wave4-worker-ok';"#
+            r#"await script.manage({action:'status'});
+        await write({path:'tracked',content:'must not run'});return 'wave4-worker-ok';"#
                 .into(),
             true,
             "pi",

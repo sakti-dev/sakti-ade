@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -544,7 +544,7 @@ async fn same_project_roots_are_isolated_and_prepared_is_not_success() {
         context.contains("Shared search") && context.contains(&pin) && context.contains(API),
         "{context}"
     );
-    assert!(context.contains("launch_workers"));
+    assert!(context.contains("orchestration.launch"));
     assert!(context.contains("sakti_codemode"));
     assert!(prompts[0]["params"]["_meta"]["saktiTools"].is_null());
     assert!(!context.contains(repo.to_str().unwrap()));
@@ -874,5 +874,191 @@ async fn worker_failure_gets_one_read_only_leader_recommendation() {
         "{reopened}"
     );
     assert_eq!(c.prompts().len(), 2);
+    host.exit(false).await;
+}
+
+#[tokio::test]
+async fn leader_takeover_fences_worker_finishes_slice_and_runs_fresh_verify() {
+    let c = one_project_case();
+    let bin = provision_worker(&c);
+    fs::write(bin.join("hold-initial"), "").unwrap();
+    fs::write(bin.join("fail-turn"), "").unwrap();
+    let host = Host::start(&c).await;
+    host.build().await;
+    host.poll_route("workers", |row| {
+        let worker = &row["workers"][0];
+        assert!(
+            worker["error_code"].is_null(),
+            "{worker}\n{}\n{}",
+            fs::read_to_string(bin.join("worker-error")).unwrap_or_default(),
+            host.diagnostics(),
+        );
+        bin.join("sent").exists()
+    })
+    .await;
+
+    let snapshot = host.get("work-slices").await;
+    let attempt = snapshot["slices"][0]["attempt"]["attempt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Simulate partial Worker work left behind in the Worker's worktree before failing.
+    let worker_cwd: String = rusqlite::Connection::open(c.database())
+        .unwrap()
+        .query_row(
+            "SELECT path FROM lifecycle_worker_attempts WHERE attempt_id=?",
+            [&attempt],
+            |r| r.get(0),
+        )
+        .unwrap();
+    fs::write(
+        PathBuf::from(&worker_cwd).join("partial.txt"),
+        "worker-partial\n",
+    )
+    .unwrap();
+    let recovery_route = format!("work-slices/api/attempts/{attempt}/recovery");
+    let advice = json!({
+        "action": "ask_user",
+        "reason": "The worker stopped after writing partial.txt.",
+        "suggested_direction": "Take over the small remaining change."
+    });
+    fs::write(c.0.join("answer"), advice.to_string()).unwrap();
+    fs::remove_file(bin.join("hold-initial")).unwrap();
+    host.poll_route(&recovery_route, |v| v["state"] == "ready")
+        .await;
+
+    // Switch Build permission mode to accept_edits so the Leader's file edits auto-execute.
+    host.request(
+        Method::PUT,
+        &format!("{MISSION}/workers/permission-mode"),
+        json!({"request_id": id(), "permission_mode": "accept_edits"}),
+        202,
+    )
+    .await;
+
+    // Leader script: take over failed Worker slice, verify preserved partial.txt, confirm
+    // retry is blocked while taken over, finish the slice, and complete takeover.
+    let leader_script = r#"
+const taken = await work_slice.manage({
+    slice_id: "api",
+    action: "take_over",
+    reason: "Worker failed after partial progress; finishing small remainder directly"
+});
+if (!taken.taken_over || taken.project !== "slice:api" || taken.owner_kind !== "leader") {
+    throw Error("unexpected take_over receipt: " + JSON.stringify(taken));
+}
+let partial;
+try {
+    partial = await read({ project: taken.project, path: "partial.txt" });
+} catch (err) {
+    throw Error("read_failed: " + JSON.stringify({ message: err.message, code: err.code, details: err.details }));
+}
+if (!partial.content.includes("worker-partial")) {
+    throw Error("missing preserved worker file: " + JSON.stringify(partial));
+}
+const blockedRetry = await work_slice.manage({ slice_id: "api", action: "retry" });
+if (blockedRetry.error !== "blocked" || blockedRetry.reason !== "leader_takeover_active") {
+    throw Error("expected retry to be blocked during takeover: " + JSON.stringify(blockedRetry));
+}
+const statusDuring = await orchestration.status({});
+const apiSlice = statusDuring.slices.find((s) => s.id === "api");
+if (!apiSlice || apiSlice.owner_kind !== "leader" || apiSlice.takeover.state !== "active") {
+    throw Error("unexpected status during takeover: " + JSON.stringify(apiSlice));
+}
+await write({
+    project: taken.project,
+    path: "leader_finished.txt",
+    content: "finished-by-leader\n"
+});
+const done = await work_slice.manage({
+    slice_id: "api",
+    action: "complete_takeover",
+    summary: "Finished remaining work on api slice after Worker failure",
+    checks: [{ command: "true", exit_code: 0 }]
+});
+if (!done.completed || !done.integration_queued || done.owner_kind !== "leader") {
+    throw Error("unexpected complete_takeover receipt: " + JSON.stringify(done));
+}
+return "takeover_complete:" + done.result_commit;
+"#;
+    fs::write(c.0.join("leader-script.js"), leader_script).unwrap();
+    fs::write(
+        c.0.join("answer"),
+        r#"{"verdict":"passed","summary":"Leader takeover result verified."}"#,
+    )
+    .unwrap();
+
+    // Send a human message to the Build Leader to execute the takeover turn.
+    let turn = host
+        .request(
+            Method::POST,
+            &format!("{MISSION}/turns"),
+            json!({
+                "request_id": id(),
+                "text": "Take over the failed api slice and finish it.",
+                "selection": null
+            }),
+            202,
+        )
+        .await;
+    let turn_id = turn["turn_id"].as_str().unwrap().to_owned();
+    host.poll_route("conversation", |doc| {
+        doc["turns"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|t| t["turn_id"] == turn_id))
+            .is_some_and(|t| {
+                assert_ne!(
+                    t["status"],
+                    "failed",
+                    "leader turn failed: {t}\n{}",
+                    host.diagnostics()
+                );
+                t["status"] == "completed"
+            })
+    })
+    .await;
+    assert!(
+        !c.0.join("script-error").exists(),
+        "Leader script error: {}\n{}",
+        fs::read_to_string(c.0.join("script-error")).unwrap_or_default(),
+        host.diagnostics()
+    );
+    fs::remove_file(c.0.join("leader-script.js")).unwrap();
+
+    // A late Worker retry HTTP command against the fenced attempt must be rejected.
+    host.request(
+        Method::POST,
+        &format!("{MISSION}/workers/{attempt}/retry"),
+        json!({"request_id": id()}),
+        409,
+    )
+    .await;
+
+    // Host integrates the Leader-finished slice and runs fresh Verify before entering in_review.
+    host.poll_route("lifecycle", |state| state["phase"] == "in_review")
+        .await;
+
+    // Confirm the integrated Mission branch contains BOTH the Worker's preserved partial file
+    // and the Leader's finishing edit, and no second Worker attempt was spawned.
+    let mission_id = MISSION.rsplit('/').next().unwrap();
+    let mission_branch = format!("sakti/m/{mission_id}/{API}");
+    let partial_blob = git(
+        &c.0.join("API"),
+        &["show", &format!("{mission_branch}:partial.txt")],
+    );
+    let finished_blob = git(
+        &c.0.join("API"),
+        &["show", &format!("{mission_branch}:leader_finished.txt")],
+    );
+    assert_eq!(partial_blob, "worker-partial");
+    assert_eq!(finished_blob, "finished-by-leader");
+    assert_eq!(
+        fs::read_to_string(bin.join("tasks"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "takeover must not spawn a second Worker attempt"
+    );
     host.exit(false).await;
 }

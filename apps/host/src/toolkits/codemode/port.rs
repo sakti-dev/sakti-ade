@@ -42,15 +42,28 @@ impl CodemodePortConfig {
     fn source_catalog(&self) -> CodemodeRegistry {
         let mut registry = (*self.registry).clone();
         registry.index_scope = Some(!self.policy.projects.is_empty());
-        for duplicate in [
-            "codedb_list_dir",
-            "codedb_read",
-            "codedb_search",
-            "codedb_status",
-        ] {
-            registry.tools.remove(duplicate);
-        }
         registry
+    }
+
+    pub(crate) fn descriptor_description(&self) -> String {
+        let role = self.policy.role;
+        let has_authority = self
+            .domain
+            .as_ref()
+            .and_then(|d| d.approval_context())
+            .is_some();
+        let domain_names = self
+            .domain
+            .as_ref()
+            .map(|d| d.names(role))
+            .unwrap_or_default();
+        render_descriptor_description(
+            &self.registry,
+            role,
+            !self.policy.projects.is_empty(),
+            has_authority,
+            &domain_names,
+        )
     }
 
     pub(crate) fn context(&self) -> RunContext {
@@ -150,9 +163,16 @@ pub(crate) fn render_turn_instructions(
         .source_catalog()
         .render_prompt_instructions(config.policy.role, transport_tool_name);
     if let Some(domain) = &config.domain {
+        let names = domain.names(config.policy.role);
         instructions
             .push_str("\nAdditional scoped Host functions (discover signatures with api()): ");
-        instructions.push_str(&domain.names(config.policy.role).join(", "));
+        instructions.push_str(&names.join(", "));
+        if names.iter().any(|n| n == "skill.read")
+            && let Some(skills) = super::super::skill_prompt_catalog(&config.policy.host_data_dir)
+        {
+            instructions.push('\n');
+            instructions.push_str(&skills);
+        }
     }
     instructions
 }
@@ -315,8 +335,54 @@ pub(crate) fn codemode_port(
     })
 }
 
-pub(in super::super) fn descriptor() -> Value {
-    json!({"name": CODEMODE_TOOL_NAME, "description": CODEMODE_TOOL_DESCRIPTION, "inputSchema": codemode_tool_input_schema()})
+pub(crate) fn render_descriptor_description(
+    base_registry: &CodemodeRegistry,
+    role: CodemodeRole,
+    has_projects: bool,
+    has_authority: bool,
+    domain_names: &[String],
+) -> String {
+    let mut registry = base_registry.clone();
+    registry.index_scope = Some(has_projects);
+    let mut bare = std::collections::BTreeSet::new();
+    let mut groups = std::collections::BTreeSet::new();
+    for t in registry
+        .visible(role)
+        .filter(|t| !t.is_mcp && (t.name != "bash" || has_authority))
+    {
+        if let Some(ns) = &t.namespace {
+            groups.insert(ns.clone());
+        } else {
+            bare.insert(t.name.clone());
+        }
+    }
+    for name in domain_names {
+        if let Some((group, _)) = name.split_once('.') {
+            groups.insert(group.to_owned());
+        } else {
+            bare.insert(name.clone());
+        }
+    }
+    let mut out = String::from(CODEMODE_TOOL_DESCRIPTION);
+    if !bare.is_empty() {
+        out.push_str("\nTools: ");
+        out.push_str(&bare.into_iter().collect::<Vec<_>>().join(", "));
+        out.push('.');
+    }
+    if !groups.is_empty() {
+        out.push_str("\nGroups: ");
+        out.push_str(&groups.into_iter().collect::<Vec<_>>().join(", "));
+        out.push('.');
+    }
+    out
+}
+
+pub(in super::super) fn descriptor_for(config: &CodemodePortConfig) -> Value {
+    json!({
+        "name": CODEMODE_TOOL_NAME,
+        "description": config.descriptor_description(),
+        "inputSchema": codemode_tool_input_schema()
+    })
 }
 
 pub(crate) fn unavailable() -> RunPort {
@@ -378,6 +444,13 @@ impl DomainDispatcher for Fenced {
         }
     }
 
+    fn effective_policy(&self, base: &Arc<PathPolicy>) -> Arc<PathPolicy> {
+        match &self.inner {
+            Some(d) => d.effective_policy(base),
+            None => base.clone(),
+        }
+    }
+
     fn current(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async {
             self.grant.active().await
@@ -434,6 +507,7 @@ pub(crate) async fn fixture_call(
         turn_id: config.turn_id.clone(),
         inner: config.events,
     });
+    let expected_descriptor = descriptor_for(&config);
     let g = grant_for(
         host,
         &request.attempt_id,
@@ -450,7 +524,7 @@ pub(crate) async fn fixture_call(
     let mut session = Session::new(&g, "fixture");
     assert_eq!(
         session.invoke(None).await.unwrap()["tools"],
-        json!([descriptor()])
+        json!([expected_descriptor])
     );
     assert!(
         session

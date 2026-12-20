@@ -3,11 +3,13 @@
     reason = "Wave 1 workspace tool bindings; wired by Wave 2 Code Mode supervisor"
 )]
 
+pub(crate) mod apply_patch;
 pub(crate) mod bash;
 pub(crate) mod fs;
 pub(crate) mod git;
 pub(crate) mod paths;
 pub(crate) mod scan;
+pub(crate) mod web_fetch;
 
 use serde_json::{Value, json};
 use std::io;

@@ -1,6 +1,6 @@
 //! Build Leader authority over the current graph, inside the tool receipt's
 //! IMMEDIATE transaction. The accepted baseline and repair-round rows are immutable.
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use rusqlite::{Connection, Error, OptionalExtension, Result, Transaction, params};
 use sakti_scheduler::{Mission, SliceState, schedule};
@@ -21,6 +21,122 @@ pub(super) fn installed(db: &Connection) -> Result<bool> {
         [],
         |row| row.get(0),
     )
+}
+
+pub(crate) fn takeovers_installed(db: &Connection) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+         AND name='work_slice_takeovers')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TakeoverTarget {
+    pub slice_id: String,
+    pub project_id: String,
+    pub attempt_id: String,
+    pub path: PathBuf,
+    pub directory_id: String,
+    pub fenced_version: u64,
+}
+
+pub(crate) fn active_takeovers(db: &Connection, build: &str) -> Result<Vec<TakeoverTarget>> {
+    if !takeovers_installed(db)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT t.slice_id, t.project_id, t.attempt_id, a.path, a.directory_id, t.fenced_version
+         FROM work_slice_takeovers t
+         JOIN lifecycle_worker_attempts a
+           ON a.attempt_id = t.attempt_id
+          AND a.build_id = t.build_id
+          AND a.slice_id = t.slice_id
+          AND a.project_id = t.project_id
+         WHERE t.build_id = ? AND t.state = 'active'
+         ORDER BY t.slice_id",
+    )?;
+    stmt.query_map([build], |r| {
+        Ok(TakeoverTarget {
+            slice_id: r.get(0)?,
+            project_id: r.get(1)?,
+            attempt_id: r.get(2)?,
+            path: PathBuf::from(r.get::<_, String>(3)?),
+            directory_id: r.get(4)?,
+            fenced_version: r.get(5)?,
+        })
+    })?
+    .collect()
+}
+
+pub(crate) fn active_takeover(
+    db: &Connection,
+    build: &str,
+    slice_id: &str,
+) -> Result<Option<TakeoverTarget>> {
+    if !takeovers_installed(db)? {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT t.slice_id, t.project_id, t.attempt_id, a.path, a.directory_id, t.fenced_version
+         FROM work_slice_takeovers t
+         JOIN lifecycle_worker_attempts a
+           ON a.attempt_id = t.attempt_id
+          AND a.build_id = t.build_id
+          AND a.slice_id = t.slice_id
+          AND a.project_id = t.project_id
+         WHERE t.build_id = ? AND t.slice_id = ? AND t.state = 'active'",
+        params![build, slice_id],
+        |r| {
+            Ok(TakeoverTarget {
+                slice_id: r.get(0)?,
+                project_id: r.get(1)?,
+                attempt_id: r.get(2)?,
+                path: PathBuf::from(r.get::<_, String>(3)?),
+                directory_id: r.get(4)?,
+                fenced_version: r.get(5)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn has_active_takeover(db: &Connection, build: &str, slice_id: &str) -> Result<bool> {
+    if !takeovers_installed(db)? {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_slice_takeovers WHERE build_id=? AND slice_id=? AND state='active')",
+        params![build, slice_id],
+        |r| r.get(0),
+    )
+}
+
+fn takeover_view(db: &Connection, build: &str, slice_id: &str) -> Result<Option<Value>> {
+    if !takeovers_installed(db)? {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT owner_kind, state, reason, attempt_id, prior_version, fenced_version, summary, result_commit
+         FROM work_slice_takeovers WHERE build_id=? AND slice_id=?",
+        params![build, slice_id],
+        |r| {
+            let state: String = r.get(1)?;
+            Ok(json!({
+                "owner_kind": r.get::<_, String>(0)?,
+                "state": state,
+                "reason": r.get::<_, String>(2)?,
+                "attempt_id": r.get::<_, String>(3)?,
+                "prior_version": r.get::<_, u64>(4)?,
+                "fenced_version": r.get::<_, u64>(5)?,
+                "project": format!("slice:{slice_id}"),
+                "summary": r.get::<_, Option<String>>(6)?,
+                "result_commit": r.get::<_, Option<String>>(7)?,
+            }))
+        },
+    )
+    .optional()
 }
 
 pub(crate) fn retired_ids(db: &Connection, build: &str) -> Result<BTreeSet<String>> {
@@ -283,6 +399,7 @@ pub(crate) fn status(tx: &Transaction<'_>, mission: &str, build: &str) -> Result
     let mut slices = Vec::new();
     for s in &snapshot.slices {
         let observed = observe(tx, build, s)?;
+        let takeover = takeover_view(tx, build, &s.declaration.id)?;
         let mut item = serde_json::to_value(s).map_err(|_| Error::InvalidQuery)?;
         item["worker_state"] = json!(observed.state);
         item["worker_version"] = json!(observed.version);
@@ -291,6 +408,14 @@ pub(crate) fn status(tx: &Transaction<'_>, mission: &str, build: &str) -> Result
         item["integrated"] = json!(observed.integrated);
         item["unsettled"] = json!(observed.unsettled() || s.state == "preparing");
         item["retired"] = json!(s.retired);
+        item["owner_kind"] = json!(if takeover.is_some() {
+            "leader"
+        } else {
+            "worker"
+        });
+        if let Some(info) = takeover {
+            item["takeover"] = info;
+        }
         slices.push(item);
     }
     Ok(json!({"build_id":build,"graph_state":snapshot.graph_state,
@@ -308,6 +433,40 @@ struct Request {
     subtasks: Option<Vec<Declaration>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompleteTakeoverRequest {
+    pub slice_id: String,
+    pub action: String,
+    pub summary: String,
+    #[serde(default)]
+    pub checks: Option<Vec<Value>>,
+}
+
+pub(crate) fn parse_complete_takeover(
+    args: &Value,
+) -> std::result::Result<CompleteTakeoverRequest, &'static str> {
+    if !args.is_object() {
+        return Err("invalid");
+    }
+    let req: CompleteTakeoverRequest =
+        serde_json::from_value(args.clone()).map_err(|_| "invalid")?;
+    if req.action != "complete_takeover"
+        || req.slice_id.trim().is_empty()
+        || req.summary.trim().is_empty()
+        || req.summary.len() > 4096
+    {
+        return Err("invalid");
+    }
+    if let Some(checks) = &req.checks {
+        let raw = serde_json::to_string(checks).map_err(|_| "invalid")?;
+        if raw.len() > 16 * 1024 {
+            return Err("invalid");
+        }
+    }
+    Ok(req)
+}
+
 pub(crate) fn manage(
     tx: &Transaction<'_>,
     mission: &str,
@@ -320,11 +479,14 @@ pub(crate) fn manage(
     let Ok(request) = serde_json::from_value::<Request>(args.clone()) else {
         return Ok(json!({"error":"invalid"}));
     };
-    if !matches!(request.action.as_str(), "retry" | "cancel" | "split")
-        || request
-            .reason
-            .as_ref()
-            .is_some_and(|s| s.trim().is_empty() || s.len() > 1024)
+    if !matches!(
+        request.action.as_str(),
+        "retry" | "cancel" | "split" | "take_over"
+    ) || request
+        .reason
+        .as_ref()
+        .is_some_and(|s| s.trim().is_empty() || s.len() > 1024)
+        || (request.action == "take_over" && request.reason.is_none())
         || (request.action == "split") != request.subtasks.is_some()
         || (request.action != "split" && args.get("subtasks").is_some())
         || request
@@ -387,11 +549,237 @@ pub(crate) fn manage(
             observed,
             request.subtasks.unwrap_or_default(),
         ),
+        "take_over" => take_over(
+            tx,
+            build,
+            slice,
+            observed,
+            request.reason.as_deref().unwrap_or(""),
+        ),
         _ => Ok(json!({"error":"invalid"})),
     }
 }
 
+fn take_over(
+    tx: &Transaction<'_>,
+    build: &str,
+    slice: &Published,
+    o: Observed,
+    reason: &str,
+) -> Result<Value> {
+    if !takeovers_installed(tx)? {
+        return Ok(json!({"error":"stale"}));
+    }
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT state FROM work_slice_takeovers WHERE build_id=? AND slice_id=?",
+            params![build, slice.declaration.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(json!({"error":"blocked","reason":"takeover_already_recorded"}));
+    }
+    let stopped_worker = matches!(
+        o.state.as_deref(),
+        Some("failed" | "cancelled" | "interrupted" | "paused")
+    ) || (o.state.as_deref() == Some("needs_attention") && o.safe);
+    if o.unsettled() || o.intent.is_some() || !stopped_worker {
+        return Ok(json!({"error":"blocked","reason":"worker_not_stopped_for_takeover"}));
+    }
+    let Some(attempt_id) = o.attempt else {
+        return Ok(json!({"error":"blocked","reason":"no_worker_attempt"}));
+    };
+    let Some(prior_version) = o.version else {
+        return Err(Error::InvalidQuery);
+    };
+    let Some(attempt) = &slice.attempt else {
+        return Ok(json!({"error":"blocked","reason":"no_worker_attempt"}));
+    };
+    let Some(directory_id) = attempt.directory_id.as_deref() else {
+        return Ok(json!({"error":"blocked","reason":"worktree_unavailable"}));
+    };
+    if directory_id == "unreserved" || attempt.path.is_empty() {
+        return Ok(json!({"error":"blocked","reason":"worktree_unavailable"}));
+    }
+    let fenced_version = prior_version.checked_add(1).ok_or(Error::InvalidQuery)?;
+    if tx.execute(
+        "UPDATE lifecycle_worker_attempts
+            SET state='cancelled', version=?, error_code='leader_takeover'
+          WHERE attempt_id=? AND build_id=? AND slice_id=? AND project_id=? AND version=?",
+        params![
+            fenced_version,
+            attempt_id,
+            build,
+            slice.declaration.id,
+            slice.declaration.project_id,
+            prior_version
+        ],
+    )? != 1
+    {
+        return Err(Error::InvalidQuery);
+    }
+    tx.execute(
+        "UPDATE worker_control SET intent=NULL, safe=0 WHERE attempt_id=?",
+        [&attempt_id],
+    )?;
+    tx.execute(
+        "INSERT INTO work_slice_takeovers
+            (build_id, slice_id, project_id, attempt_id, prior_version, fenced_version, owner_kind, reason, state)
+         VALUES (?, ?, ?, ?, ?, ?, 'leader', ?, 'active')",
+        params![
+            build,
+            slice.declaration.id,
+            slice.declaration.project_id,
+            attempt_id,
+            prior_version,
+            fenced_version,
+            reason
+        ],
+    )?;
+    Ok(json!({
+        "taken_over": true,
+        "slice_id": slice.declaration.id,
+        "project_id": slice.declaration.project_id,
+        "project": format!("slice:{}", slice.declaration.id),
+        "attempt_id": attempt_id,
+        "branch": attempt.branch,
+        "base_commit": attempt.base_commit,
+        "prior_version": prior_version,
+        "fenced_version": fenced_version,
+        "owner_kind": "leader",
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_takeover(
+    tx: &Transaction<'_>,
+    mission: &str,
+    build: &str,
+    slice_id: &str,
+    result_commit: &str,
+    summary: &str,
+    checks: Option<&[Value]>,
+    expected_fenced_version: u64,
+) -> Result<Value> {
+    if !takeovers_installed(tx)?
+        || summary.trim().is_empty()
+        || summary.len() > 4096
+        || !crate::builds::git::oid(result_commit)
+    {
+        return Ok(json!({"error":"invalid"}));
+    }
+    let checks_json = match checks {
+        Some(list) => {
+            let raw = serde_json::to_string(list).map_err(|_| Error::InvalidQuery)?;
+            if raw.len() > 16 * 1024 {
+                return Ok(json!({"error":"invalid"}));
+            }
+            Some(raw)
+        }
+        None => None,
+    };
+    let active_build: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_state l
+         JOIN build_authorizations b USING(build_id)
+         JOIN mission_delivery_gate g USING(build_id,mission_id)
+         WHERE b.mission_id=? AND b.build_id=? AND b.state='ready'
+           AND b.revision=g.spec_revision AND b.revision=g.approved_revision
+           AND l.phase='build' AND l.resume_required=0)",
+        params![mission, build],
+        |r| r.get(0),
+    )?;
+    if !active_build {
+        return Ok(json!({"error":"stale"}));
+    }
+    let Lookup::Found(snapshot) = store::lookup(tx, mission)? else {
+        return Ok(json!({"error":"stale"}));
+    };
+    if !installed(tx)? || snapshot.build_id != build || snapshot.graph_state != "ready" {
+        return Ok(json!({"error":"stale"}));
+    }
+    if super::adjustment::pending(tx, build)? {
+        return Ok(json!({"error":"blocked","reason":"leader_adjustment_pending"}));
+    }
+    let Some(slice) = snapshot
+        .slices
+        .iter()
+        .find(|s| s.declaration.id == slice_id && !s.retired)
+    else {
+        return Ok(json!({"error":"stale"}));
+    };
+    let merged: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_merged_projects WHERE build_id=? AND project_id=?)",
+        params![build, slice.declaration.project_id],
+        |r| r.get(0),
+    )?;
+    let observed = observe(tx, build, slice)?;
+    if merged || observed.integrated || observed.integration || observed.unsettled() {
+        return Ok(json!({"error":"blocked","reason":"result_integrated_or_unsettled"}));
+    }
+    let Some(target) = active_takeover(tx, build, slice_id)? else {
+        return Ok(json!({"error":"blocked","reason":"no_active_takeover"}));
+    };
+    if target.fenced_version != expected_fenced_version
+        || observed.attempt.as_deref() != Some(target.attempt_id.as_str())
+        || observed.version != Some(expected_fenced_version)
+    {
+        return Ok(json!({"error":"stale"}));
+    }
+    let next_version = expected_fenced_version
+        .checked_add(1)
+        .ok_or(Error::InvalidQuery)?;
+    tx.execute(
+        "INSERT INTO lifecycle_completed_attempts(attempt_id, result_commit) VALUES(?, ?)",
+        params![target.attempt_id, result_commit],
+    )?;
+    if tx.execute(
+        "UPDATE lifecycle_worker_attempts
+            SET state='completed', error_code=NULL, version=?
+          WHERE attempt_id=? AND build_id=? AND slice_id=? AND project_id=? AND version=?",
+        params![
+            next_version,
+            target.attempt_id,
+            build,
+            slice_id,
+            target.project_id,
+            expected_fenced_version
+        ],
+    )? != 1
+    {
+        return Err(Error::InvalidQuery);
+    }
+    if tx.execute(
+        "UPDATE work_slice_takeovers
+            SET state='completed', summary=?, checks_json=?, result_commit=?
+          WHERE build_id=? AND slice_id=? AND attempt_id=? AND state='active'",
+        params![
+            summary,
+            checks_json,
+            result_commit,
+            build,
+            slice_id,
+            target.attempt_id
+        ],
+    )? != 1
+    {
+        return Err(Error::InvalidQuery);
+    }
+    Ok(json!({
+        "completed": true,
+        "slice_id": slice_id,
+        "project_id": target.project_id,
+        "attempt_id": target.attempt_id,
+        "result_commit": result_commit,
+        "owner_kind": "leader",
+        "integration_queued": true,
+    }))
+}
+
 fn retry(tx: &Transaction<'_>, build: &str, slice: &Published, o: Observed) -> Result<Value> {
+    if has_active_takeover(tx, build, &slice.declaration.id)? {
+        return Ok(json!({"error":"blocked","reason":"leader_takeover_active"}));
+    }
     if o.unsettled()
         || o.intent.is_some()
         || !matches!(
@@ -484,6 +872,12 @@ fn cancel(
                 )?;
             }
         }
+        if takeovers_installed(tx)? {
+            tx.execute(
+                "UPDATE work_slice_takeovers SET state='cancelled' WHERE build_id=? AND slice_id=? AND state='active'",
+                params![build, s.declaration.id],
+            )?;
+        }
         tx.execute(
             "INSERT INTO toolkit_slice_changes(build_id,slice_id,action,round)
              VALUES(?,?,'cancel',?)",
@@ -502,6 +896,9 @@ fn split(
     o: Observed,
     proposed: Vec<Declaration>,
 ) -> Result<Value> {
+    if has_active_takeover(tx, build, &slice.declaration.id)? {
+        return Ok(json!({"error":"blocked","reason":"leader_takeover_active"}));
+    }
     if o.unsettled()
         || o.intent.is_some()
         || (slice.attempt.is_some()
@@ -579,7 +976,8 @@ mod tests {
                 "CREATE TABLE toolkit_slice_changes (
                       build_id TEXT NOT NULL, slice_id TEXT NOT NULL,
                       action TEXT NOT NULL, round INTEGER NOT NULL, replacements TEXT,
-                      PRIMARY KEY(build_id,slice_id));"
+                      PRIMARY KEY(build_id,slice_id));",
+                include_str!("../../../sql/migrations/startup-work-slice-takeovers.sql"),
             )).unwrap();
             let mission = Uuid::new_v4().to_string();
             let build = Uuid::new_v4().to_string();
@@ -836,5 +1234,137 @@ mod tests {
         assert!(item("b").retired);
         assert_eq!(item("b").attempt.as_ref().unwrap().attempt_id, b);
         assert!(!item("d").retired);
+    }
+
+    #[test]
+    fn leader_takeover_fences_worker_blocks_retry_and_completes_for_integration() {
+        let mut f = Fixture::new();
+        let a = f.reserve("a", "running");
+        // Cannot steal an actively running Worker.
+        let denied = f.call(json!({
+            "slice_id": "a",
+            "action": "take_over",
+            "reason": "Want to take over while running"
+        }));
+        assert_eq!(denied["error"], "blocked");
+        assert_eq!(denied["reason"], "worker_not_stopped_for_takeover");
+
+        // Once the Worker fails and stops cleanly, Leader may take over.
+        f.db.execute(
+            "UPDATE lifecycle_worker_attempts SET state='failed', error_code='protocol_error' WHERE attempt_id=?",
+            [&a],
+        )
+        .unwrap();
+        let taken = f.call(json!({
+            "slice_id": "a",
+            "action": "take_over",
+            "reason": "Worker failed after partial progress; finishing small remainder"
+        }));
+        assert_eq!(taken["taken_over"], true);
+        assert_eq!(taken["slice_id"], "a");
+        assert_eq!(taken["project"], "slice:a");
+        assert_eq!(taken["attempt_id"], a);
+        assert_eq!(taken["owner_kind"], "leader");
+        assert_eq!(taken["prior_version"], 1);
+        assert_eq!(taken["fenced_version"], 2);
+
+        // Prior Worker attempt is now fenced at version 2 with state='cancelled'.
+        let (state, version, err): (String, u64, Option<String>) = f
+            .db
+            .query_row(
+                "SELECT state, version, error_code FROM lifecycle_worker_attempts WHERE attempt_id=?",
+                [&a],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "cancelled");
+        assert_eq!(version, 2);
+        assert_eq!(err.as_deref(), Some("leader_takeover"));
+
+        // Retry and split are blocked while takeover is active.
+        assert_eq!(
+            f.call(json!({"slice_id":"a","action":"retry"}))["reason"],
+            "leader_takeover_active"
+        );
+        assert_eq!(
+            f.call(json!({
+                "slice_id":"a",
+                "action":"split",
+                "subtasks":[Fixture::decl(&f.project,"a1",&[])]
+            }))["reason"],
+            "leader_takeover_active"
+        );
+
+        // orchestration.status surfaces owner_kind='leader' and active takeover details.
+        let tx =
+            f.db.transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+        let st = status(&tx, &f.mission, &f.build).unwrap();
+        let slice_a = st["slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "a")
+            .unwrap();
+        assert_eq!(slice_a["owner_kind"], "leader");
+        assert_eq!(slice_a["takeover"]["state"], "active");
+        assert_eq!(slice_a["takeover"]["project"], "slice:a");
+        tx.commit().unwrap();
+
+        // Stale fenced version cannot complete takeover.
+        let commit = "c".repeat(40);
+        {
+            let tx =
+                f.db.transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+            let stale = complete_takeover(
+                &tx,
+                &f.mission,
+                &f.build,
+                "a",
+                &commit,
+                "Finished slice",
+                None,
+                1,
+            )
+            .unwrap();
+            assert_eq!(stale["error"], "stale");
+        }
+
+        // Exact fenced version completes takeover and feeds lifecycle_completed_attempts.
+        {
+            let tx =
+                f.db.transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+            let done = complete_takeover(
+                &tx,
+                &f.mission,
+                &f.build,
+                "a",
+                &commit,
+                "Finished remaining edit and ran tests",
+                Some(&[json!({"command":"cargo test","exit_code":0})]),
+                2,
+            )
+            .unwrap();
+            assert_eq!(done["completed"], true);
+            assert_eq!(done["result_commit"], commit);
+            assert_eq!(done["integration_queued"], true);
+            tx.commit().unwrap();
+        }
+        let (final_state, final_version, recorded_commit): (String, u64, String) =
+            f.db.query_row(
+                "SELECT a.state, a.version, c.result_commit
+                   FROM lifecycle_worker_attempts a
+                   JOIN lifecycle_completed_attempts c USING(attempt_id)
+                  WHERE a.attempt_id=?",
+                [&a],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(final_state, "completed");
+        assert_eq!(final_version, 3);
+        assert_eq!(recorded_commit, commit);
+        assert!(active_takeovers(&f.db, &f.build).unwrap().is_empty());
     }
 }

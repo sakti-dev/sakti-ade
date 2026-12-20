@@ -38,78 +38,63 @@ fn field(name: &str) -> Value {
         "path" | "from_path" | "to_path" => string(1, 2048),
         "semantic" => json!({"type":"string","enum":["local"]}),
         "task" => string(3, 1024),
-        "query" => string(1, 512),
         "from" | "to" | "name" => string(1, 256),
         "max_tokens" => range(256, 8192),
         "max_results" => range(1, 50),
         "max_hops" => range(1, 24),
-        "offset" => range(0, 10_000),
-        "line_start" | "line_end" => range(1, 2_000_000),
         _ => json!({"type":"boolean"}),
+    }
+}
+
+fn wire_name(name: &str) -> Option<&'static str> {
+    match name {
+        "codedb.context" => Some("codedb_context"),
+        "codedb.explain" => Some("codedb_explain"),
+        "codedb.callpath" => Some("codedb_callpath"),
+        "codedb.symbol" => Some("codedb_symbol"),
+        "codedb.callers" => Some("codedb_callers"),
+        "codedb.outline" => Some("codedb_outline"),
+        _ => None,
     }
 }
 
 pub(super) fn documents() -> Vec<ToolDoc> {
     let rows = [
         (
-            "codedb_context",
+            "codedb.context",
             "Find relevant definitions, snippets and neighboring symbols for a task. Local only.",
             &["task"][..],
             &["max_tokens", "semantic"][..],
         ),
         (
-            "codedb_explain",
+            "codedb.explain",
             "Explain a symbol's definition and call sites by exact name.",
             &["name"][..],
             &[][..],
         ),
         (
-            "codedb_callpath",
+            "codedb.callpath",
             "Find the shortest resolved call chain from one symbol to another.",
             &["from", "to"][..],
             &["from_path", "to_path", "max_hops"][..],
         ),
         (
-            "codedb_list_dir",
-            "List an indexed worktree folder. Omit path for the root.",
-            &[][..],
-            &["path"][..],
-        ),
-        (
-            "codedb_status",
-            "Check local worktree scan and index readiness.",
-            &[][..],
-            &[][..],
-        ),
-        (
-            "codedb_search",
-            "Find literal text in visible worktree sources.",
-            &["query"][..],
-            &["max_results", "offset", "paths_only"][..],
-        ),
-        (
-            "codedb_symbol",
+            "codedb.symbol",
             "Find definitions of a named symbol in this worktree.",
             &["name"][..],
             &["max_results", "body"][..],
         ),
         (
-            "codedb_callers",
+            "codedb.callers",
             "Find call sites of an exact symbol name.",
             &["name"][..],
             &["max_results"][..],
         ),
         (
-            "codedb_outline",
+            "codedb.outline",
             "Inspect the symbols in one worktree-relative file.",
             &["path"][..],
             &["compact", "skeleton"][..],
-        ),
-        (
-            "codedb_read",
-            "Read one worktree-relative file, optionally by 1-based inclusive line range.",
-            &["path"][..],
-            &["line_start", "line_end", "compact"][..],
         ),
     ];
     rows.into_iter().map(|(name,summary,required,optional)| {
@@ -118,12 +103,12 @@ pub(super) fn documents() -> Vec<ToolDoc> {
         for key in required.iter().chain(optional) { props[*key] = field(key); }
         for key in required {
             example[*key] = json!(match *key {
-                "task" => "trace request handling", "path" => "src/main.rs", "query" => "dispatch",
+                "task" => "trace request handling", "path" => "src/main.rs",
                 "from" => "dispatch", "to" => "handle", _ => "Handler",
             });
         }
         doc(name, Some("codedb"), summary,
-            "Uses the selected Project's local index. If indexed is false, switch to grep/find/read.",
+            "Uses the selected Project's local index. If indexed is false or empty, verify with grep, find and read.",
             &example.to_string(), json!({"type":"object","properties":props,"required":required,"additionalProperties":false}),
             json!({"type":"object","additionalProperties":true}))
     }).collect()
@@ -135,6 +120,7 @@ pub(super) async fn call<I: CodeDbInvoker>(
     name: &str,
     mut args: Value,
 ) -> Result<Value, ToolError> {
+    let wire = wire_name(name).ok_or("unknown CodeDB tool")?;
     let project = policy.project(args["project"].as_str())?;
     let obj = args.as_object_mut().ok_or("expected an argument object")?;
     obj.remove("project");
@@ -147,27 +133,25 @@ pub(super) async fn call<I: CodeDbInvoker>(
     }
     for key in ["path", "from_path", "to_path"] {
         if let Some(path) = obj.get(key).and_then(Value::as_str) {
-            let directory_root = name == "codedb_list_dir" && path == ".";
-            if !directory_root
-                && (path.len() > 2048
-                    || path.contains(['\\', ':'])
-                    || path.chars().any(char::is_control)
-                    || path.split('/').count() > 64
-                    || path.split('/').any(|n| {
-                        matches!(
-                            n,
-                            "" | "."
-                                | ".."
-                                | ".git"
-                                | ".gitattributes"
-                                | ".gitignore"
-                                | ".gitmodules"
-                                | "codedb.snapshot"
-                                | ".sakti"
-                                | "CACHEDIR.TAG"
-                        ) || n.starts_with(".codedb")
-                            || n.starts_with(".env")
-                    }))
+            if path.len() > 2048
+                || path.contains(['\\', ':'])
+                || path.chars().any(char::is_control)
+                || path.split('/').count() > 64
+                || path.split('/').any(|n| {
+                    matches!(
+                        n,
+                        "" | "."
+                            | ".."
+                            | ".git"
+                            | ".gitattributes"
+                            | ".gitignore"
+                            | ".gitmodules"
+                            | "codedb.snapshot"
+                            | ".sakti"
+                            | "CACHEDIR.TAG"
+                    ) || n.starts_with(".codedb")
+                        || n.starts_with(".env")
+                })
             {
                 return Err("invalid CodeDB worktree path".into());
             }
@@ -175,17 +159,11 @@ pub(super) async fn call<I: CodeDbInvoker>(
             let _ = policy.resolve_read(path, Some(&project.project_id))?;
         }
     }
-    if args["line_end"]
-        .as_u64()
-        .is_some_and(|end| end < args["line_start"].as_u64().unwrap_or(1))
-    {
-        return Err("invalid line range".into());
-    }
-    if name == "codedb_context" {
+    if wire == "codedb_context" {
         args["semantic"] = json!("local");
     }
     invoker
-        .invoke(&project.worktree_root, name, args)
+        .invoke(&project.worktree_root, wire, args)
         .await
         .map_err(|e| ToolError::from(e.0))
 }

@@ -351,13 +351,26 @@ fn issue(c: &Connection, mid: &str, request: &str, action: Action) -> Outcome<bo
             } else {
                 match (op.as_str(), state.as_str()) {
                     ("retry", "cancelled" | "failed" | "needs_attention") if intent.is_none() => {
-                        if c.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM lifecycle_current_workers x
+                        let leader_taken_over = c
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_slice_takeovers')",
+                                [],
+                                |r| r.get::<_, bool>(0),
+                            )?
+                            && c.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM work_slice_takeovers WHERE attempt_id=? AND state='active')",
+                                [&id],
+                                |r| r.get::<_, bool>(0),
+                            )?;
+                        if leader_taken_over
+                            || c.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM lifecycle_current_workers x
                         JOIN lifecycle_integrations i USING(build_id,slice_id) WHERE x.attempt_id=?)
                         OR EXISTS(SELECT 1 FROM worker_runs WHERE attempt_id=? AND reaped=0)",
-                            [&id, &id],
-                            |r| r.get::<_, bool>(0),
-                        )? {
+                                [&id, &id],
+                                |r| r.get::<_, bool>(0),
+                            )?
+                        {
                             return Ok(Err(STALE));
                         }
                         c.execute(

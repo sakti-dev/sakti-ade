@@ -347,3 +347,33 @@ async fn verify_chat_installs_on_current_database_and_rejects_a_collision_atomic
     verify_boot(&case, &original).await;
     verify_boot(&case, &original).await;
 }
+
+#[tokio::test]
+async fn work_slice_takeovers_installs_on_current_database_and_rejects_a_collision_atomically() {
+    let case = Case::v13();
+    let original = history(&case.db());
+    verify_boot(&case, &original).await;
+    let db = case.db();
+    assert!(schema(&db).contains_key("table:work_slice_takeovers"));
+    db.execute_batch(
+        "DROP TABLE work_slice_takeovers;
+         CREATE TABLE work_slice_takeovers(sentinel TEXT);
+         INSERT INTO work_slice_takeovers VALUES('keep');",
+    )
+    .unwrap();
+    drop(db);
+    case.launch().expect_migration_failure().await;
+    let db = case.db();
+    assert_eq!(version(&db), 15);
+    let sentinel: String = db
+        .query_row("SELECT sentinel FROM work_slice_takeovers", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(sentinel, "keep");
+    unchanged(&db, &original);
+    db.execute_batch("DROP TABLE work_slice_takeovers").unwrap();
+    drop(db);
+    verify_boot(&case, &original).await;
+    assert!(schema(&case.db()).contains_key("table:work_slice_takeovers"));
+}

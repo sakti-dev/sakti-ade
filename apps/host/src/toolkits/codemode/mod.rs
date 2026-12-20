@@ -17,7 +17,7 @@ pub(crate) mod supervisor;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use super::workspace::{Result, ToolError, fs as fs_tools, git as git_tools, paths};
+pub(crate) use super::workspace::{Result, ToolError, fs as fs_tools, paths};
 use codedb_tools::CodeDbInvoker;
 use declarations::{NamespaceDoc, ToolDoc};
 use paths::PathPolicy;
@@ -30,23 +30,17 @@ pub(crate) struct CodemodeRegistry {
     tools: BTreeMap<String, ToolDoc>,
     namespaces: BTreeMap<String, NamespaceDoc>,
     locks: std::sync::Arc<fs_tools::FileLockMap>,
+    edits: std::sync::Arc<sakti_hashline_edit::EditStore>,
     index_scope: Option<bool>,
 }
 
 impl Default for CodemodeRegistry {
     fn default() -> Self {
-        let namespaces = [
-            catalog::ns(
-                "git",
-                "Read-only repository history and changes.",
-                "Select a Project. Verify uses only its pinned snapshot.",
-            ),
-            catalog::ns(
-                "codedb",
-                "Project-local semantic index.",
-                "Start with codedb_context. Fall back to grep, find and read when not indexed.",
-            ),
-        ];
+        let namespaces = [catalog::ns(
+            "codedb",
+            "Project-local semantic index.",
+            "Start with codedb.context, codedb.explain or codedb.callpath. Fall back to grep, find and read when not indexed.",
+        )];
         Self {
             tools: catalog::builtins()
                 .into_iter()
@@ -57,6 +51,7 @@ impl Default for CodemodeRegistry {
                 .map(|n| (n.name.clone(), n))
                 .collect(),
             locks: Default::default(),
+            edits: Default::default(),
             index_scope: None,
         }
     }
@@ -69,8 +64,14 @@ impl CodemodeRegistry {
         let valid = |s: &str| {
             !s.is_empty()
                 && s.len() <= 128
+                && !s.as_bytes()[0].is_ascii_digit()
                 && s.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        let valid_mcp_member = |ns_name: &str, tool_name: &str| {
+            tool_name
+                .strip_prefix(&format!("{ns_name}."))
+                .is_some_and(valid)
         };
         let mut seen = std::collections::BTreeSet::new();
         if !ns.is_mcp
@@ -80,8 +81,7 @@ impl CodemodeRegistry {
             || tools.iter().any(|t| {
                 !t.is_mcp
                     || t.namespace.as_ref() != Some(&ns.name)
-                    || !valid(&t.name)
-                    || !t.name.starts_with(&format!("{}_", ns.name))
+                    || !valid_mcp_member(&ns.name, &t.name)
                     || self.tools.contains_key(&t.name)
                     || !seen.insert(t.name.clone())
             })
@@ -105,7 +105,8 @@ impl CodemodeRegistry {
             }
             match t.name.as_str() {
                 "bash" => cap.allow_bash,
-                "edit" | "write" | "move" | "rm" => cap.allow_write_tools,
+                "web_fetch" => cap.allow_web_fetch,
+                "edit" | "hashline_edit" | "apply_patch" | "write" => cap.allow_write_tools,
                 _ if t.namespace.as_deref() == Some("codedb") => {
                     self.index_scope.unwrap_or(!cap.commit_pinned_only)
                 }
@@ -180,6 +181,20 @@ impl CodemodeRegistry {
             )
             .await;
         }
+        if name == "web_fetch" {
+            let _lease = guard;
+            let remaining = supervisor::COMMAND_SCOPE
+                .try_with(|c| c.remaining)
+                .unwrap_or(std::time::Duration::from_secs(60));
+            return super::workspace::web_fetch::execute(
+                &policy.host_data_dir,
+                policy,
+                &args,
+                remaining,
+                stop,
+            )
+            .await;
+        }
         if doc.namespace.as_deref() == Some("codedb") {
             return tokio::select! { biased;
                 _ = cancelled(&mut stop) => Err("script stopped".into()),
@@ -192,6 +207,7 @@ impl CodemodeRegistry {
         };
         let policy = policy.clone();
         let name = name.to_owned();
+        let edits = self.edits.clone();
         tokio::task::spawn_blocking(move || {
             // Own guards in the blocking job. A dropped caller must not unlock a mutation mid-write.
             let _lease = guard;
@@ -199,11 +215,7 @@ impl CodemodeRegistry {
             if *stop.borrow() {
                 return Err("script stopped".into());
             }
-            if name.starts_with("git_") {
-                git_tools::execute(&policy, &name, &args)
-            } else {
-                fs_tools::execute(&policy, &name, &args, &held)
-            }
+            fs_tools::execute(&policy, &name, &args, &held, &edits)
         })
         .await
         .map_err(|_| ToolError::from("Host binding interrupted"))?

@@ -38,13 +38,24 @@ type Check = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send +
 struct Evidence(AtomicBool, AtomicUsize);
 impl SupervisorEvents for Evidence {
     fn on_tool_finished(&self, t: ToolActivity) {
-        // Status, branches and diff are synthetic for a single-OID grant; they
-        // cannot turn an otherwise unexamined review into a pass.
         if t.status == ToolStatus::Completed
             && t.parent_script_id.is_some()
             && matches!(
                 t.name.as_deref(),
-                Some("read" | "ls" | "grep" | "find" | "git_show" | "git_log")
+                Some(
+                    "read"
+                        | "ls"
+                        | "grep"
+                        | "find"
+                        | "verify.commit"
+                        | "verify.diff"
+                        | "codedb.context"
+                        | "codedb.explain"
+                        | "codedb.callpath"
+                        | "codedb.symbol"
+                        | "codedb.callers"
+                        | "codedb.outline"
+                )
             )
         {
             self.0.store(true, Ordering::Release);
@@ -54,14 +65,233 @@ impl SupervisorEvents for Evidence {
 pub(crate) struct VerifyDispatcher {
     root: PathBuf,
     input: ReviewInput,
+    mounts: Vec<ProjectMount>,
     evidence: Arc<Evidence>,
     capture: Arc<OnceLock<ReviewVerdict>>,
     check: Check,
 }
+impl VerifyDispatcher {
+    fn select_pin(
+        &self,
+        selector: Option<&str>,
+    ) -> Result<(&crate::lifecycle_contract::ReviewedProject, &ProjectMount), String> {
+        let idx = match selector {
+            None if self.input.projects.len() == 1 => 0,
+            None => return Err("Multiple projects in review; pass project".into()),
+            Some(sel) => self
+                .input
+                .projects
+                .iter()
+                .position(|p| p.project_id == sel)
+                .or_else(|| {
+                    self.mounts
+                        .iter()
+                        .position(|m| m.project_id == sel || m.name == sel)
+                })
+                .ok_or_else(|| "Unknown project in pinned review".to_owned())?,
+        };
+        let pin = self
+            .input
+            .projects
+            .get(idx)
+            .ok_or("Missing pinned project")?;
+        let mount = self
+            .mounts
+            .iter()
+            .find(|m| m.project_id == pin.project_id)
+            .ok_or("Missing pinned mount")?;
+        Ok((pin, mount))
+    }
+
+    fn charge_evidence(&self, bytes: usize) -> Result<(), String> {
+        self.evidence
+            .1
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+                    .filter(|&total| total <= snapshot_read::TOTAL)
+            })
+            .map(|_| ())
+            .map_err(|_| "Review evidence budget exhausted".into())
+    }
+
+    fn git_pinned(
+        &self,
+        repo_root: &std::path::Path,
+        args: &[&str],
+        limit: usize,
+    ) -> Result<String, String> {
+        let mut cmd = crate::projects::git::command().map_err(|_| "Git unavailable")?;
+        cmd.current_dir(repo_root)
+            .args([
+                "--literal-pathspecs",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.renames=false",
+                "-c",
+                "log.showSignature=false",
+            ])
+            .args(args);
+        let bytes = crate::projects::git::run(
+            &mut cmd,
+            &[],
+            limit,
+            false,
+            std::time::Instant::now() + std::time::Duration::from_secs(12),
+        )
+        .map_err(|_| "Pinned Git inspection failed or exceeded budget")?;
+        String::from_utf8(bytes).map_err(|_| "Non-UTF-8 pinned Git metadata".into())
+    }
+
+    fn inspect_commit(&self, a: &Value) -> Result<Value, String> {
+        let (pin, mount) = self.select_pin(a["project"].as_str())?;
+        let raw = self.git_pinned(
+            &mount.worktree_root,
+            &[
+                "show",
+                "--no-patch",
+                "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b",
+                &pin.mission_commit,
+            ],
+            64 * 1024,
+        )?;
+        let mut parts = raw.splitn(6, '\x1f');
+        let oid = parts.next().unwrap_or("").trim();
+        let short_oid = parts.next().unwrap_or("").trim();
+        let author = parts.next().unwrap_or("").trim();
+        let date = parts.next().unwrap_or("").trim();
+        let subject = parts.next().unwrap_or("").trim();
+        let body = parts.next().unwrap_or("").trim();
+        let base_range = format!("{}..{}", pin.target_commit, pin.mission_commit);
+        let changed_raw = self
+            .git_pinned(
+                &mount.worktree_root,
+                &[
+                    "diff-tree",
+                    "--no-commit-id",
+                    "--name-only",
+                    "-r",
+                    &base_range,
+                ],
+                64 * 1024,
+            )
+            .or_else(|_| {
+                self.git_pinned(
+                    &mount.worktree_root,
+                    &[
+                        "diff-tree",
+                        "--no-commit-id",
+                        "--name-only",
+                        "-r",
+                        "--root",
+                        &pin.mission_commit,
+                    ],
+                    64 * 1024,
+                )
+            })
+            .unwrap_or_default();
+        let changed_files: Vec<String> = changed_raw
+            .lines()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && snapshot_read::allowed(p))
+            .take(500)
+            .map(str::to_owned)
+            .collect();
+        let value = json!({
+            "project_id": pin.project_id,
+            "oid": oid,
+            "short_oid": short_oid,
+            "author": author,
+            "date": date,
+            "subject": subject,
+            "body": body,
+            "changed_files": changed_files,
+        });
+        let encoded = value.to_string();
+        if !review::evidence_safe(&encoded) {
+            return Err("Unsafe review evidence".into());
+        }
+        self.charge_evidence(encoded.len())?;
+        Ok(value)
+    }
+
+    fn inspect_diff(&self, a: &Value) -> Result<Value, String> {
+        let (pin, mount) = self.select_pin(a["project"].as_str())?;
+        let requested_path = a["path"].as_str().map(|p| p.trim_start_matches("./"));
+        if let Some(p) = requested_path
+            && (!snapshot_read::allowed(p) || p.starts_with('-') || p.contains(".."))
+        {
+            return Err("Path denied by review policy".into());
+        }
+        let changed_raw = self
+            .git_pinned(
+                &mount.worktree_root,
+                &[
+                    "diff",
+                    "--name-only",
+                    &pin.target_commit,
+                    &pin.mission_commit,
+                    "--",
+                ],
+                64 * 1024,
+            )
+            .unwrap_or_default();
+        let allowed_paths: Vec<String> = match requested_path {
+            Some(p) => vec![p.to_owned()],
+            None => changed_raw
+                .lines()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && snapshot_read::allowed(p))
+                .take(200)
+                .map(str::to_owned)
+                .collect(),
+        };
+        let diff = if allowed_paths.is_empty() {
+            String::new()
+        } else {
+            let mut args: Vec<&str> = vec![
+                "diff",
+                "--no-ext-diff",
+                &pin.target_commit,
+                &pin.mission_commit,
+                "--",
+            ];
+            for p in &allowed_paths {
+                args.push(p.as_str());
+            }
+            self.git_pinned(&mount.worktree_root, &args, 128 * 1024)?
+        };
+        const MAX_DIFF_BYTES: usize = 64 * 1024;
+        let truncated = diff.len() > MAX_DIFF_BYTES;
+        let bounded = if truncated {
+            diff[..diff.floor_char_boundary(MAX_DIFF_BYTES)].to_owned()
+        } else {
+            diff
+        };
+        if !review::evidence_safe(&bounded) {
+            return Err("Unsafe review evidence".into());
+        }
+        self.charge_evidence(bounded.len())?;
+        Ok(json!({
+            "project_id": pin.project_id,
+            "base_commit": pin.target_commit,
+            "head_commit": pin.mission_commit,
+            "paths": allowed_paths,
+            "diff": bounded,
+            "truncated": truncated,
+        }))
+    }
+}
 impl DomainDispatcher for VerifyDispatcher {
     fn names(&self, r: CodemodeRole) -> Vec<String> {
         if r == CodemodeRole::Verify {
-            vec!["read_skill".into(), "submit_verdict".into()]
+            vec![
+                "skill.read".into(),
+                "skill.list".into(),
+                "verify.commit".into(),
+                "verify.diff".into(),
+                "verify.submit_verdict".into(),
+            ]
         } else {
             vec![]
         }
@@ -72,20 +302,49 @@ impl DomainDispatcher for VerifyDispatcher {
         }
         vec![
             doc(
-                "read_skill",
-                None,
-                "Read an enabled Host skill.",
-                "Use its exact name.",
-                "{}",
-                object("name:s"),
+                "skill.read",
+                Some("skill"),
+                "Read an enabled Host skill's SKILL.md or a supporting relative file.",
+                "Use its exact name; omit path to read SKILL.md.",
+                "{name:'code-review'}",
+                object("name:s path?:s"),
                 json!({}),
             ),
             doc(
-                "submit_verdict",
-                None,
+                "skill.list",
+                Some("skill"),
+                "List enabled Host skills with their descriptions.",
+                "Optional offset paginates when more than 24 skills are enabled.",
+                "{}",
+                object("offset?:n"),
+                json!({}),
+            ),
+            doc(
+                "verify.commit",
+                Some("verify"),
+                "Inspect the pinned review commit metadata and allowed changed file list.",
+                "Pass project when reviewing multiple projects.",
+                "{}",
+                object("project?:s"),
+                object(
+                    "project_id:s oid:s short_oid:s author:s date:s subject:s body:s changed_files:s[]",
+                ),
+            ),
+            doc(
+                "verify.diff",
+                Some("verify"),
+                "Inspect the bounded policy-filtered diff between the pinned target and mission commits.",
+                "Optional path restricts the diff to one allowed file.",
+                "{}",
+                object("project?:s path?:s"),
+                object("project_id:s base_commit:s head_commit:s paths:s[] diff:s truncated:b"),
+            ),
+            doc(
+                "verify.submit_verdict",
+                Some("verify"),
                 "Submit one verdict on this inspected review.",
                 "Inspect the pinned commits first.",
-                "{}",
+                "{verdict:'passed',summary:'Verified changes.'}",
                 toolkits::verdict_schema(),
                 json!({}),
             ),
@@ -99,9 +358,7 @@ impl DomainDispatcher for VerifyDispatcher {
         // reader to search/list. Filter before any result reaches the helper.
         // A zero-page log is a successful synthetic reply from the core, not
         // an object inspection. Never record it as a completed evidence call.
-        if a["limit"].as_u64() == Some(0)
-            || (name == "git_log" && value["commits"].as_array().is_none_or(Vec::is_empty))
-        {
+        if a["limit"].as_u64() == Some(0) {
             return Err("No pinned evidence was requested or returned".into());
         }
         let rel = a["path"].as_str().unwrap_or(".");
@@ -129,15 +386,10 @@ impl DomainDispatcher for VerifyDispatcher {
             let count = rows.len();
             value["total_shown"] = json!(count);
         }
-        // git_show is allowed to inspect the exact commit message; a whole-tree
-        // patch can include hidden files not discoverable by the file reader.
-        if name == "git_show" {
-            value["diff"] = json!("");
-        }
         if !review::evidence_safe(&value.to_string()) {
             return Err("Unsafe review evidence".into());
         }
-        if name.starts_with("codedb_") {
+        if name.starts_with("codedb.") {
             let bytes = value["text"]
                 .as_str()
                 .ok_or("Missing indexed evidence")?
@@ -163,10 +415,19 @@ impl DomainDispatcher for VerifyDispatcher {
             if r != CodemodeRole::Verify || *stop.borrow() || !(self.check)().await {
                 return Err("Review revoked".into());
             }
-            if n == "read_skill" {
+            if n == "skill.read" {
                 return toolkits::codemode_skill(self.root.clone(), a).await;
             }
-            if n != "submit_verdict" {
+            if n == "skill.list" {
+                return toolkits::codemode_skill_list(self.root.clone(), a).await;
+            }
+            if n == "verify.commit" {
+                return self.inspect_commit(&a);
+            }
+            if n == "verify.diff" {
+                return self.inspect_diff(&a);
+            }
+            if n != "verify.submit_verdict" {
                 return Err("Unknown Verify binding".into());
             }
             let bad = |reason: &str| Ok(json!({"code":"precondition_failed","reason":reason}));
@@ -220,6 +481,7 @@ pub(crate) fn config(
     let domain = VerifyDispatcher {
         root: root.clone(),
         input,
+        mounts: mounts.clone(),
         evidence: evidence.clone(),
         capture: capture.clone(),
         check,

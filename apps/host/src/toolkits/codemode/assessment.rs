@@ -86,7 +86,7 @@ impl DomainDispatcher for Assessment {
             .map(|name| {
                 doc(
                     &name,
-                    None,
+                    name.split_once('.').map(|(ns, _)| ns),
                     self.0.description,
                     "Submit one result from the supplied evidence.",
                     "{}",

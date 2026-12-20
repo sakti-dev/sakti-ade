@@ -143,7 +143,7 @@ try:
                 "item": {"id": "cm1", "type": "mcpToolCall", "server": "sakti", "tool": "sakti_codemode"}}})
             call_res = mcp_rpc(mcp_socket, [("tools/call", {
                 "name": "sakti_codemode",
-                "arguments": {"code": Path(sys.argv[0]).with_suffix(".js").read_text() if mode=="worker" else 'return await tools.read({path:"note.txt"})'},
+                "arguments": {"code": Path(sys.argv[0]).with_suffix(".js").read_text() if mode=="worker" else 'return await read({path:"note.txt"})'},
             })])[0]
             assert "result" in call_res and call_res["result"].get("isError") is False, call_res
             out_text = call_res["result"]["content"][0]["text"]

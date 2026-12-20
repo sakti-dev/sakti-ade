@@ -83,7 +83,7 @@ pub(super) async fn run_pending(
             let mission = missions.lookup(mid).await?;
             let selection = mission.leader_selection.clone();
             let prompt = format!(
-                "Plan the approved Build {bid}. Submit one launch_workers graph. Validate and correct structured errors in this turn. {}",
+                "Plan the approved Build {bid}. Submit one orchestration.launch graph. Validate and correct structured errors in this turn. {}",
                 crate::lifecycle_contract::WORKER_INSTRUCTIONS
             );
             match specify

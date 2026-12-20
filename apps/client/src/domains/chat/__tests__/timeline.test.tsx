@@ -35,6 +35,8 @@ test("tool icons distinguish actions that share a timeline kind", () => {
 
 test("tool icons resolve aliases, unnamed actions and unknown provider tools", () => {
   expect(resolveActivityIcon("delegate_subagent")).toBe(resolveActivityIcon("subagent"));
+  expect(resolveActivityIcon("verify.commit")).toBe(resolveActivityIcon("git_show"));
+  expect(resolveActivityIcon("verify.diff")).toBe(resolveActivityIcon("git_diff"));
   expect(resolveActivityIcon(null, "command")).toBe(resolveActivityIcon("bash"));
   expect(resolveActivityIcon("provider_custom", "read")).toBe(resolveActivityIcon());
   expect(resolveActivityIcon("constructor")).toBe(resolveActivityIcon());
@@ -149,6 +151,10 @@ test("timeline preview uses sibling accordions and keeps the completed reply out
   await app.press("label:2 subagents");
   await app.press("label:Open Explore run: Check the API verifier");
   await app.waitFor("text:Open tab Check the API verifier");
+
+  await app.press("Patch approval");
+  await app.waitFor("src/config.ts (+1 more)");
+  await app.waitFor("-const retries = 2;\n+const retries = 3;");
 
   await app.press("Waiting for approval");
   await app.waitFor("Permission requested");

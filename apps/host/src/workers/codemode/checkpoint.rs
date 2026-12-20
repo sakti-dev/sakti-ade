@@ -153,31 +153,68 @@ pub(super) async fn seal(
     stamp: &str,
     stop: &watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let _ = seal_worktree(
+        &r.data_root,
+        &r.build.mission_id,
+        &r.build.build_id,
+        &r.attempt.project_id,
+        &r.attempt.attempt_id,
+        &r.cwd,
+        stamp,
+        "Checkpoint assigned Worker slice",
+        |c| live(c, r).unwrap_or(false),
+        stop,
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn seal_worktree(
+    data_root: &Path,
+    mission_id: &str,
+    build_id: &str,
+    project_id: &str,
+    attempt_id: &str,
+    cwd: &Path,
+    stamp: &str,
+    commit_message: &str,
+    still_valid: impl Fn(&rusqlite::Connection) -> bool,
+    stop: &watch::Receiver<bool>,
+) -> Result<String, String> {
     if *stop.borrow() || stop.has_changed().is_err() {
         return Err(BLOCK.into());
     }
-    let cwd = &r.cwd;
     let (root, common, pin, branch, directory) = {
-        let c =
-            db::open(r.data_root.join("host.sqlite3"), db::Policy::Worker).map_err(|_| BLOCK)?;
-        if !live(&c, r).unwrap_or(false) {
+        let c = db::open(data_root.join("host.sqlite3"), db::Policy::Worker).map_err(|_| BLOCK)?;
+        if !still_valid(&c) {
             return Err(BLOCK.into());
         }
-        c.query_row("SELECT p.root_path,p.common_dir,a.base_commit,a.branch,a.directory_id FROM lifecycle_worker_attempts a
+        c.query_row(
+            "SELECT p.root_path,p.common_dir,a.base_commit,a.branch,a.directory_id FROM lifecycle_worker_attempts a
             JOIN projects p USING(project_id) WHERE a.attempt_id=?1 AND a.project_id=?2 AND a.build_id=?3 AND a.path=?4",
-            params![r.attempt.attempt_id,r.attempt.project_id,r.build.build_id,cwd.to_str()],
-            |row|Ok((PathBuf::from(row.get::<_,String>(0)?),PathBuf::from(row.get::<_,String>(1)?),row.get::<_,String>(2)?,
-                row.get::<_,String>(3)?,row.get::<_,String>(4)?))).map_err(|_|BLOCK)?
+            params![attempt_id, project_id, build_id, cwd.to_str()],
+            |row| {
+                Ok((
+                    PathBuf::from(row.get::<_, String>(0)?),
+                    PathBuf::from(row.get::<_, String>(1)?),
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .map_err(|_| BLOCK)?
     };
     if !git::oid(&pin)
         || directory != stamp
-        || branch != format!("sakti/w/{}/{}", r.build.mission_id, r.attempt.attempt_id)
+        || branch != format!("sakti/w/{mission_id}/{attempt_id}")
     {
         return Err(BLOCK.into());
     }
     let reference = format!("refs/heads/{branch}");
     let loc = git::location(root.clone(), stop).await.map_err(|_| BLOCK)?;
-    if loc.common != common || root == *cwd {
+    if loc.common != common || root == cwd {
         return Err(BLOCK.into());
     }
     let parent = git::tip(&root, &reference, stop).await.map_err(|_| BLOCK)?;
@@ -185,7 +222,7 @@ pub(super) async fn seal(
         .await
         .map_err(|_| BLOCK)?;
     let tree = BuildWorktree {
-        project_id: r.attempt.project_id.clone(),
+        project_id: project_id.to_owned(),
         base_branch: String::new(),
         base_commit: parent.clone(),
         branch,
@@ -219,7 +256,7 @@ pub(super) async fn seal(
         .await
         .map_err(|_| BLOCK)?;
     if base_tree == tree_id {
-        return Ok(());
+        return Ok(parent);
     }
     let target = git::indexed(
         cwd,
@@ -231,7 +268,7 @@ pub(super) async fn seal(
             "-p",
             &parent,
             "-m",
-            "Checkpoint assigned Worker slice",
+            commit_message,
         ],
         stop,
         &index,
@@ -258,9 +295,8 @@ pub(super) async fn seal(
         return Err("Worker changed while checkpointing".into());
     }
     {
-        let c =
-            db::open(r.data_root.join("host.sqlite3"), db::Policy::Worker).map_err(|_| BLOCK)?;
-        if !live(&c, r).unwrap_or(false) || *stop.borrow() {
+        let c = db::open(data_root.join("host.sqlite3"), db::Policy::Worker).map_err(|_| BLOCK)?;
+        if !still_valid(&c) || *stop.borrow() {
             return Err(BLOCK.into());
         }
     }
@@ -287,5 +323,5 @@ pub(super) async fn seal(
     }
     fs::rename(&lock.index, admin.join("index")).map_err(|_| BLOCK)?;
     lock.uncertain = false;
-    Ok(())
+    Ok(target.to_owned())
 }
