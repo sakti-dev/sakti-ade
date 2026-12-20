@@ -3,7 +3,8 @@ import { mount, signal, Text, View } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { AgentPicker, AgentsSettings } from "../AgentPicker";
 import { hostOrigin } from "~/shared/host/host-connection";
-import { isInstallation, type AgentInstallation } from "../installation-api";
+import { isInstallation, isProbe, type AgentInstallation } from "../installation-api";
+import { isCatalog } from "../api";
 import type {
   AgentCatalog,
   AgentDescriptor,
@@ -51,6 +52,9 @@ function FixtureApp() {
   const polling = signal(false);
   let finishPoll: (() => void) | undefined;
   let holdPoll = false;
+  const savingRuntime = signal(false);
+  let finishRuntimeSave: (() => void) | undefined;
+  let holdRuntimeSave = false;
   let probe: unknown = auth,
     failOnRead = false,
     installOnRead = false,
@@ -136,6 +140,12 @@ function FixtureApp() {
     if (method === "POST" && path === probePath) {
       if (init?.body != null) throw new Error("Probe must not submit config or a prompt");
       writes.update((log) => [...log, { path, body: "" }]);
+      if (isProbe(probe) && probe.status === "ready" && probe.catalog && isCatalog(catalog)) {
+        const advertised = probe.catalog;
+        catalog = {
+          agents: catalog.agents.map((agent) => (agent.agent_id === "pi" ? advertised : agent)),
+        };
+      }
       return response(probe);
     }
     if (method === "POST" && path === "/v1/agents/" + managedId + "/probe") {
@@ -218,6 +228,7 @@ function FixtureApp() {
         return response(staleFixture, 409);
       }
       if (replay === undefined) {
+        if (payload.expected_revision !== prefs.revision) return response(staleFixture, 409);
         if (payload.runtime_enablement) {
           const { agent_id, enabled } = payload.runtime_enablement;
           const next = new Set(prefs.disabled_agent_ids ?? []);
@@ -238,6 +249,14 @@ function FixtureApp() {
         }
       }
       result = response(prefs);
+      if (payload.runtime_enablement && holdRuntimeSave) {
+        holdRuntimeSave = false;
+        await new Promise<void>((resolve) => {
+          finishRuntimeSave = resolve;
+          savingRuntime.set(true);
+        });
+        savingRuntime.set(false);
+      }
     } else throw new Error("Unexpected test route");
     completed.set(payload.request_id, method + path + body);
     if (lose) {
@@ -281,6 +300,12 @@ function FixtureApp() {
         />
         <ActionButton label="Advertise choices" onPress={advanced} />
         <ActionButton label="Use adapter fixtures" onPress={enableAdapters} />
+        <ActionButton
+          label="Fixture: start with Pi disabled"
+          onPress={() => {
+            prefs = { ...prefs, disabled_agent_ids: ["pi"] };
+          }}
+        />
       </If>
       <If when={page() === "picker"}>
         <AgentPicker value={chosen()} onChange={(s) => chosen.set(s)} />
@@ -289,6 +314,18 @@ function FixtureApp() {
         <AgentsSettings />
       </If>
       <If when={adapterFixtures()}>
+        <ActionButton
+          label="Fixture: hold next runtime save"
+          onPress={() => {
+            holdRuntimeSave = true;
+          }}
+        />
+        <If when={savingRuntime()}>
+          <ActionButton
+            label="Fixture: release runtime save"
+            onPress={() => finishRuntimeSave?.()}
+          />
+        </If>
         <ActionButton
           label="Fixture: hold next install poll"
           onPress={() => {

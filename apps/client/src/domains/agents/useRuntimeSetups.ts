@@ -13,7 +13,6 @@ import {
 // After process restart, GET recovers any accepted operation. Mounting never submits one.
 const receipts = new Map<string, InstallAgentRequest>();
 type Options = {
-  disabled: () => boolean;
   embedded: () => boolean;
   isEnabled: (id: string) => boolean;
   onProbe: (result: AgentProbe) => void;
@@ -40,7 +39,7 @@ function createRuntimeSetup(id: string, options: Options) {
     life.abort();
   }
   const foreground = () => (working() === "poll" ? null : working());
-  const locked = () => options.disabled() || foreground() !== null;
+  const locked = () => foreground() !== null;
   function display(i: AgentInstallation) {
     const previous = state();
     if (
@@ -231,7 +230,6 @@ export function useRuntimeSetups(options: Options) {
 
   return {
     get: (id: string) => setups().get(id),
-    enabling: () => Array.from(setups().values()).some((setup) => setup.enabling()),
     open,
   };
 }

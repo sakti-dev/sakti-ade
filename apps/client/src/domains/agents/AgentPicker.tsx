@@ -77,7 +77,11 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
   const dirty = signal(false);
   const life = new AbortController();
   let pending: Job | undefined;
-  cleanup(() => life.abort());
+  const runtimeSaves: { enablement: RuntimeEnablement; done: () => void }[] = [];
+  cleanup(() => {
+    life.abort();
+    for (const { done } of runtimeSaves.splice(0)) done();
+  });
 
   const locked = () => busy() || retry();
   const current = () =>
@@ -179,7 +183,10 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
         notice.set("Could not load agent settings. Check the Host and reload.");
       }
     } finally {
-      if (!life.signal.aborted) busy.set(false);
+      if (!life.signal.aborted) {
+        busy.set(false);
+        saveNextRuntime();
+      }
     }
   }
   async function attempt() {
@@ -209,7 +216,10 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
         notice.set("Could not confirm this action. Retry the same request.");
       }
     } finally {
-      if (!life.signal.aborted) busy.set(false);
+      if (!life.signal.aborted) {
+        busy.set(false);
+        saveNextRuntime();
+      }
     }
   }
   function start(job: Job) {
@@ -229,8 +239,9 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
     return start(async (signal) => {
       const prefs = await savePreferences(id, revision, selection, pins, signal, enablement);
       return () => {
+        const preserveDraft = enablement && changed();
         writePrefs(prefs);
-        if (props.settings) draft.set(prefs.default_selection);
+        if (props.settings && !preserveDraft) draft.set(prefs.default_selection);
         notice.set(
           enablement
             ? enablement.enabled
@@ -240,6 +251,19 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
         );
         if (enablement) void refreshRuntimeCatalog(prefs.revision);
       };
+    });
+  }
+  function saveNextRuntime() {
+    if (life.signal.aborted || pending || locked() || !data()) return;
+    const next = runtimeSaves.shift();
+    // Build the request after the previous save supplies its confirmed revision.
+    if (next) void persist(current(), pinned(), next.enablement)?.then(next.done);
+  }
+  function saveRuntime(agent_id: string, enabled: boolean) {
+    return new Promise<void>((done) => {
+      if (life.signal.aborted) return done();
+      runtimeSaves.push({ enablement: { agent_id, enabled }, done });
+      saveNextRuntime();
     });
   }
   async function refreshRuntimeCatalog(revision: number) {
@@ -535,11 +559,8 @@ function AgentEditor(props: AgentPickerProps & { settings: boolean }): JSX.Eleme
                 disabled={locked()}
                 onProbe={applyProbe}
                 disabledAgentIds={disabledRuntimes()}
-                onEnablement={
-                  props.settings && !changed()
-                    ? (agent_id, enabled) => persist(current(), pinned(), { agent_id, enabled })
-                    : undefined
-                }
+                onEnablement={props.settings ? saveRuntime : undefined}
+                enablementDisabled={changed()}
                 initialAgent={(editing() ? picked() : current())?.configuration.agent_id ?? null}
               />
             </If>

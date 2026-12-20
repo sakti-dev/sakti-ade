@@ -44,6 +44,7 @@ export function RuntimeManager(props: {
   initialAgent: string | null;
   embedded?: boolean;
   disabledAgentIds?: string[];
+  enablementDisabled?: boolean;
   onEnablement?: (agentId: string, enabled: boolean) => void | Promise<void>;
   disabled: boolean;
   onProbe: (result: AgentProbe) => void;
@@ -52,7 +53,6 @@ export function RuntimeManager(props: {
     target = signal<string | null>(null);
   const isEnabled = (id: string) => !props.disabledAgentIds?.includes(id);
   const setups = useRuntimeSetups({
-    disabled: () => props.disabled,
     embedded: () => !!props.embedded,
     isEnabled,
     onProbe: (result) => props.onProbe(result),
@@ -65,6 +65,12 @@ export function RuntimeManager(props: {
   const foreground = () => active()?.foreground() ?? null;
   const locked = () => props.disabled || foreground() !== null;
   const enabling = () => active()?.enabling() ?? false;
+  const switchDisabled = () =>
+    !props.onEnablement ||
+    props.enablementDisabled ||
+    locked() ||
+    enabling() ||
+    state()?.state === "installing";
   const ambiguous = () => active()?.ambiguous() ?? false;
   const mayInstall = () => active()?.mayInstall() ?? false;
   const descriptor = () => props.agents.find((a) => a.agent_id === target());
@@ -174,18 +180,13 @@ export function RuntimeManager(props: {
               <Switch
                 accessibilityLabel={"Enable " + name()}
                 checked={enabling() || (isEnabled(target()!) && ready())}
-                disabled={
-                  !props.onEnablement ||
-                  locked() ||
-                  setups.enabling() ||
-                  state()?.state === "installing"
-                }
+                disabled={switchDisabled()}
                 class="min-h-8 flex-row items-center gap-2 rounded-md focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                 trackClass="h-[18px] w-8 justify-center rounded-full bg-input px-[3px] checked:bg-primary"
                 thumbClass="size-3 rounded-full bg-foreground checked:translate-x-[14px] checked:bg-primary-foreground motion-safe:transition-transform motion-safe:duration-[120ms]"
                 onChange={({ checked }) => {
                   const id = target();
-                  if (!id || locked() || setups.enabling()) return;
+                  if (!id || switchDisabled()) return;
                   if (checked) active()?.turnOn();
                   else props.onEnablement?.(id, false);
                 }}
