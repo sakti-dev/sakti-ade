@@ -76,6 +76,8 @@ pub enum DispatchState {
 /// Actionable errors without provider stderr, credentials, or private paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunErrorCode {
+    /// The authorized source index could not be prepared before dispatch.
+    IndexUnavailable,
     /// No supported executable/bridge is available.
     Unavailable,
     /// Provider requires user authentication.

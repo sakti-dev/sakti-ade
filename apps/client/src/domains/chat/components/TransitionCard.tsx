@@ -4,6 +4,7 @@ export function TransitionCard(props: {
   title: string;
   eyebrow?: string;
   marker?: string;
+  icon?: JSX.Element;
   meta?: string;
   description?: string;
   children?: JSX.Element;
@@ -13,9 +14,11 @@ export function TransitionCard(props: {
     <View class="my-1 min-w-0 overflow-hidden rounded-xl border border-border bg-card">
       <View class="min-w-0 flex-row items-center gap-2 border-b border-border px-3 py-2">
         <View class="size-7 shrink-0 items-center justify-center rounded-lg bg-secondary">
-          <Text accessible={false} class="text-sm text-primary">
-            {props.marker ?? "◇"}
-          </Text>
+          {props.icon ?? (
+            <Text accessible={false} class="text-sm text-primary">
+              {props.marker ?? "◇"}
+            </Text>
+          )}
         </View>
         <View class="min-w-0 flex-1 flex-row flex-wrap items-baseline gap-x-2">
           <Text class="text-sm font-semibold text-foreground">{props.title}</Text>

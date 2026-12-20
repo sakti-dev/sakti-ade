@@ -57,6 +57,7 @@ impl Case {
         File::create(&calls).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_sakti-host"))
             .env_clear()
+            .envs(std::env::var_os("SAKTI_CODEDB_BIN").map(|bin| ("SAKTI_CODEDB_BIN", bin)))
             .env("HOME", &self.0)
             .env("PATH", &self.0)
             .env("TOKIO_WORKER_THREADS", "2")

@@ -10,6 +10,7 @@ const requestTimeoutMs = 5_000;
 
 const failures = [
   "harness_unavailable",
+  "index_unavailable",
   "harness_auth_required",
   "harness_failed",
   "harness_timeout",

@@ -99,6 +99,7 @@ exec "${{0%/*}}/real-git" "$@"
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/services-vibe-acp.py");
         let child = Command::new(env!("CARGO_BIN_EXE_sakti-host"))
             .env_clear()
+            .envs(std::env::var_os("SAKTI_CODEDB_BIN").map(|bin| ("SAKTI_CODEDB_BIN", bin)))
             .env("HOME", &self.0)
             .env("TOKIO_WORKER_THREADS", "2")
             .env("PATH", &self.0)

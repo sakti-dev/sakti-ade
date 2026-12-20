@@ -325,10 +325,12 @@ Select a model and reasoning level advertised by the managed runtime. Worker con
 
 ## Provision local CodeDB for Full Access Workers (Linux)
 
-CodeDB is optional. Full Access Pi Workers use the Host's private stdio bridge.
-Vibe 3.2.1 keeps its existing profile with MCP disabled pending provider conformance.
-Sakti reads the managed binary below and configures MCP for the Worker automatically.
-With Host stopped, select its real absolute data directory. Run as the Host user, with
+Sakti waits for the authorized CodeDB views before starting a project-scoped Code Mode turn.
+The Nix package and default development shell supply the same pinned binary through
+`SAKTI_CODEDB_BIN`. A manually launched Host can use the managed binary in its data directory.
+This path also supplies the older Full Access Worker bridge.
+
+With the Host stopped, select its real absolute data directory. Run as the Host user, with
 a private, trusted directory and no symlinks in the installation path. These digests
 come from the [0.2.5866 release assets](https://github.com/justrach/codedb/releases/expanded_assets/v0.2.5866).
 The Host verifies the binary itself, not the output of an arbitrary version probe.

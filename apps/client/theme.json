@@ -21,7 +21,13 @@
       "primary-foreground": "#ffffff",
       "border": "#e1deda",
       "input": "#c7c3bf",
-      "ring": "#775342"
+      "ring": "#775342",
+      "activity-files": "#715744",
+      "activity-git": "#8b4c38",
+      "activity-search": "#465e68",
+      "activity-project": "#715b36",
+      "activity-workflow": "#595981",
+      "activity-timeline": "#606057"
     },
     "dark": {
       "background": "#000000",
@@ -44,7 +50,13 @@
       "primary-foreground": "#21160f",
       "border": "#24211e",
       "input": "#484848",
-      "ring": "#ffe0c2"
+      "ring": "#ffe0c2",
+      "activity-files": "#d7c6b5",
+      "activity-git": "#e2aa92",
+      "activity-search": "#afc5ce",
+      "activity-project": "#d1b899",
+      "activity-workflow": "#b9bbdb",
+      "activity-timeline": "#c8c5bb"
     }
   }
 }

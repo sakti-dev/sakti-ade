@@ -146,13 +146,13 @@ pub(super) fn list() -> Vec<Value> {
         .collect()
 }
 
-pub(super) struct Call {
+pub(crate) struct Call {
     pub(super) name: &'static str,
     pub(super) args: Value,
 }
 
 impl Call {
-    pub(super) fn parse(params: &Value) -> Option<Self> {
+    pub(crate) fn parse(params: &Value) -> Option<Self> {
         let p = params.as_object()?;
         if p.keys()
             .any(|key| !matches!(key.as_str(), "name" | "arguments" | "_meta"))

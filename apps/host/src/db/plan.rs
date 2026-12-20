@@ -30,6 +30,11 @@ pub(crate) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             "../../sql/migrations/startup-plan-explicit-selection.sql"
         ))?;
     }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS plan_index_failures(
+            request_id TEXT PRIMARY KEY NOT NULL REFERENCES plan_turns(request_id)
+        )",
+    )?;
     Ok(())
 }
 

@@ -427,12 +427,16 @@ impl CodemodeRegistry {
             .iter()
             .copied()
             .filter(|t| t.inline_eligible && caps.hot_inline_tools.contains(&t.name.as_str()))
+            .filter(|t| !caps.allow_bash || !matches!(t.name.as_str(), "find" | "grep"))
             .collect();
-        let rules = hot
+        let mut rules = hot
             .iter()
             .filter_map(|t| t.guidelines.first().map(|g| format!("{}: {g}", t.name)))
             .collect::<Vec<_>>()
             .join("\n");
+        if visible.iter().any(|t| t.name == "codedb_context") {
+            rules.push_str("\nUse api(\"codedb\") to discover codedb_context, codedb_explain and codedb_callpath for structural navigation. Use read, ls, find and grep for exact files, paths and text.");
+        }
         let namespaces: BTreeSet<_> = visible
             .iter()
             .filter_map(|t| t.namespace.as_deref())

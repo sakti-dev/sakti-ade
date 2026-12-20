@@ -34,6 +34,8 @@ pub enum MissionTurnOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissionTurnError {
+    /// The project index could not be prepared before dispatch.
+    IndexUnavailable,
     /// HarnessUnavailable failure reason.
     HarnessUnavailable,
     /// HarnessAuthRequired failure reason.

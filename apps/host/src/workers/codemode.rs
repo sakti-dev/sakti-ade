@@ -204,15 +204,23 @@ impl WorkerDispatcher {
             .map_err(|_| "Worker data unavailable".into())
     }
     fn valid(&self) -> bool {
+        self.valid_dispatch("dispatched")
+    }
+
+    fn valid_dispatch(&self, dispatch: &str) -> bool {
         self.db()
             .ok()
-            .is_some_and(|c| live(&c, &self.run).unwrap_or(false))
+            .is_some_and(|c| live_dispatch(&c, &self.run, dispatch).unwrap_or(false))
             && git::exact(&self.run.cwd).is_ok()
             && git::stamp(&self.run.cwd).ok().as_ref() == Some(&self.stamp)
             && self.binding.current(&self.run)
     }
 }
 fn live(c: &Connection, r: &WorkerRun) -> rusqlite::Result<bool> {
+    live_dispatch(c, r, "dispatched")
+}
+
+fn live_dispatch(c: &Connection, r: &WorkerRun, dispatch: &str) -> rusqlite::Result<bool> {
     let selection =
         serde_json::to_string(&r.selection).map_err(|_| rusqlite::Error::InvalidQuery)?;
     c.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs r JOIN worker_control k USING(attempt_id)
@@ -220,13 +228,13 @@ fn live(c: &Connection, r: &WorkerRun) -> rusqlite::Result<bool> {
       JOIN lifecycle_state s USING(build_id) JOIN build_authorizations b USING(build_id)
       LEFT JOIN worker_operation_models m ON m.operation_id=r.operation_id
       WHERE r.operation_id=?1 AND r.attempt_id=?2 AND x.build_id=?3 AND b.mission_id=?4 AND x.project_id=?5 AND x.slice_id=?6
-      AND a.state='running' AND r.generation=a.version AND r.reaped=0 AND r.dispatch='dispatched'
+      AND a.state='running' AND r.generation=a.version AND r.reaped=0 AND r.dispatch=?9
       AND k.intent IS NULL AND s.phase='build' AND s.resume_required=0 AND coalesce(m.selection,k.selection_json)=?7
       AND CASE coalesce((SELECT mode FROM worker_modes WHERE build_id=x.build_id),'full_access')
           WHEN 'full_access' THEN 2 WHEN 'accept_edits' THEN 1 WHEN 'ask_for_approval' THEN 0 ELSE -1 END >= ?8)",
       params![r.operation_id,r.attempt.attempt_id,r.build.build_id,r.build.mission_id,r.attempt.project_id,r.slice.id,selection,match r.permission_mode {
           crate::lifecycle_contract::PermissionMode::FullAccess=>2,crate::lifecycle_contract::PermissionMode::AcceptEdits=>1,
-          crate::lifecycle_contract::PermissionMode::AskForApproval=>0}],|r|r.get(0))
+          crate::lifecycle_contract::PermissionMode::AskForApproval=>0}, dispatch],|r|r.get(0))
 }
 
 fn field<'a>(a: &'a Value, k: &str, max: usize) -> Result<&'a str, String> {
@@ -239,6 +247,9 @@ fn exact(a: &Value, keys: &[&str]) -> bool {
         .is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
 }
 impl DomainDispatcher for WorkerDispatcher {
+    fn admission_current(&self) -> Reply<'_, bool> {
+        Box::pin(async { self.valid_dispatch("unknown") })
+    }
     fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
         Some(self.approved.clone())
     }

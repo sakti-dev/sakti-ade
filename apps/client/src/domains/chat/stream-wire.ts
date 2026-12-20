@@ -27,6 +27,7 @@ export type Approval = {
 
 type Event =
   | { type: "turn_started" }
+  | { type: "index_preparing" | "index_ready" }
   | { type: "text_delta" | "thinking_delta"; delta: string }
   | { type: "tool_started" | "tool_updated" | "tool_finished"; tool: ChatToolActivity }
   | { type: "tool_dispatched"; ordinal: number }
@@ -60,6 +61,8 @@ const ordinal = (value: unknown) => counter(value) && value > 0 && value <= 512;
 function eventMatches(event: Record<string, unknown>, target: StreamTarget, turnId: string) {
   switch (event.type) {
     case "turn_started":
+    case "index_preparing":
+    case "index_ready":
       return true;
     case "text_delta":
     case "thinking_delta":

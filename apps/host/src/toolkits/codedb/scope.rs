@@ -81,6 +81,22 @@ fn regular(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
+fn pinned_binary(path: &Path) -> io::Result<File> {
+    if !path.starts_with("/nix/store") {
+        return regular(path);
+    }
+    // Store optimization can hard-link identical immutable outputs.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o222 != 0 {
+        return Err(io::Error::other("mutable CodeDB store binary"));
+    }
+    Ok(file)
+}
+
 fn bounded(f: &File, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     f.take(limit + 1).read_to_end(&mut bytes)?;
@@ -167,14 +183,71 @@ fn binding(data: &Path, tree: &Path, git: &Path) -> Result<Binding> {
     })
 }
 
-pub(super) struct Scope {
+fn checkout(data: &Path, tree: &Path, git: &Path, commit: Option<&str>) -> Result<Binding> {
+    if !safe_directory(data) || !safe_directory(tree) || !trusted_git(data, git) {
+        return Err(Failure::Scope);
+    }
+    let mut marker = tree.join(".git");
+    let (admin, common) = if commit.is_some() && safe_directory(&tree.join("objects")) {
+        marker = tree.join("objects");
+        (tree.to_owned(), tree.to_owned())
+    } else if safe_directory(&marker) {
+        (marker.clone(), marker.clone())
+    } else {
+        let link = line(&marker)?;
+        let admin = tree
+            .join(link.strip_prefix("gitdir: ").ok_or(Failure::Scope)?)
+            .canonicalize()?;
+        if !safe_directory(&admin) {
+            return Err(Failure::Scope);
+        }
+        let common = match admin.join("commondir").symlink_metadata() {
+            Ok(_) => admin.join(line(&admin.join("commondir"))?).canonicalize()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => admin.clone(),
+            Err(e) => return Err(e.into()),
+        };
+        (admin, common)
+    };
+    if !safe_directory(&common) {
+        return Err(Failure::Scope);
+    }
+    if commit.is_some()
+        && !common
+            .join("objects/info/alternates")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(Failure::Scope);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"authorized-checkout");
+    hash.update(commit.unwrap_or_default());
+    for path in [data, tree, &marker, &admin, &common, git] {
+        let m = path.symlink_metadata()?;
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(m.dev().to_le_bytes());
+        hash.update(m.ino().to_le_bytes());
+    }
+    Ok(Binding {
+        stamp: format!("{:x}", hash.finalize()),
+        common,
+    })
+}
+
+type ProjectPinned = fn(&Path, &str, &Path) -> Result<std::collections::BTreeSet<String>>;
+
+pub(crate) struct Scope {
     pub(super) data: PathBuf,
     pub(super) tree: PathBuf,
     pub(super) anchor: File,
     pub(super) git: PathBuf,
-    pub(super) stamp: String,
+    pub(crate) stamp: String,
     pub(super) pin: File,
     common: PathBuf,
+    managed_binary: PathBuf,
+    pub(super) commit: Option<String>,
+    pub(super) project_pinned: Option<ProjectPinned>,
+    worker: bool,
     binary_stamp: Stamp,
     #[cfg(test)]
     pub(super) peer: Option<PathBuf>,
@@ -182,10 +255,28 @@ pub(super) struct Scope {
 
 impl Scope {
     pub(super) fn open(data: &Path, tree: &Path, git: &Path) -> Result<Self> {
-        let pin = checksum()?;
-        let scope = Self::bind(data, tree, git)?;
+        Self::checked(Self::bind(data, tree, git)?)
+    }
+
+    pub(crate) fn authorized(
+        data: &Path,
+        tree: &Path,
+        commit: Option<String>,
+        project_pinned: ProjectPinned,
+    ) -> Result<Self> {
+        let git = host_git(data).ok_or(Failure::Unavailable)?;
+        let bound = checkout(data, tree, &git, commit.as_deref())?;
+        let binary = env::var_os("SAKTI_CODEDB_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data.join("tools/bin/codedb"));
+        let mut scope = Self::new(data, tree, &git, binary, bound, commit, false)?;
+        scope.project_pinned = Some(project_pinned);
+        Self::checked(scope)
+    }
+
+    fn checked(scope: Self) -> Result<Self> {
         let bytes = bounded(&scope.pin, 8 * 1024 * 1024)?;
-        if format!("{:x}", Sha256::digest(&bytes)) != pin || !isolation::available() {
+        if format!("{:x}", Sha256::digest(&bytes)) != checksum()? || !isolation::available() {
             return Err(Failure::Unavailable);
         }
         scope.verify()?;
@@ -193,12 +284,30 @@ impl Scope {
     }
 
     fn bind(data: &Path, tree: &Path, git: &Path) -> Result<Self> {
-        let path = data.join("tools/bin/codedb");
-        if !executable(&path) {
+        Self::new(
+            data,
+            tree,
+            git,
+            data.join("tools/bin/codedb"),
+            binding(data, tree, git)?,
+            None,
+            true,
+        )
+    }
+
+    fn new(
+        data: &Path,
+        tree: &Path,
+        git: &Path,
+        managed_binary: PathBuf,
+        bound: Binding,
+        commit: Option<String>,
+        worker: bool,
+    ) -> Result<Self> {
+        if !executable(&managed_binary) {
             return Err(Failure::Unavailable);
         }
-        let bound = binding(data, tree, git)?;
-        let pin = regular(&path)?;
+        let pin = pinned_binary(&managed_binary)?;
         let binary_stamp = stamp(&pin.metadata()?);
         Ok(Self {
             data: data.to_owned(),
@@ -208,6 +317,10 @@ impl Scope {
             stamp: bound.stamp,
             pin,
             common: bound.common,
+            managed_binary,
+            commit,
+            project_pinned: None,
+            worker,
             binary_stamp,
             #[cfg(test)]
             peer: None,
@@ -215,12 +328,17 @@ impl Scope {
     }
 
     pub(super) fn verify(&self) -> Result<()> {
-        let path = self.data.join("tools/bin/codedb");
+        let path = &self.managed_binary;
         let anchor = self.anchor.metadata()?;
         let tree = self.tree.symlink_metadata()?;
-        if binding(&self.data, &self.tree, &self.git)?.stamp != self.stamp
+        let bound = if self.worker {
+            binding(&self.data, &self.tree, &self.git)?
+        } else {
+            checkout(&self.data, &self.tree, &self.git, self.commit.as_deref())?
+        };
+        if bound.stamp != self.stamp
             || (anchor.dev(), anchor.ino()) != (tree.dev(), tree.ino())
-            || !executable(&path)
+            || !executable(path)
             || stamp(&path.symlink_metadata()?) != self.binary_stamp
             || stamp(&self.pin.metadata()?) != self.binary_stamp
         {
@@ -250,4 +368,9 @@ impl Scope {
         scope.peer = Some(peer);
         Ok(scope)
     }
+}
+
+pub(crate) fn checkout_identity(data: &Path, tree: &Path, commit: Option<&str>) -> Result<String> {
+    let git = host_git(data).ok_or(Failure::Unavailable)?;
+    Ok(checkout(data, tree, &git, commit)?.stamp)
 }

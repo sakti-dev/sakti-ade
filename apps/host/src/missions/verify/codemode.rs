@@ -28,14 +28,14 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::watch;
 
 type Check = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 #[derive(Default)]
-struct Evidence(AtomicBool);
+struct Evidence(AtomicBool, AtomicUsize);
 impl SupervisorEvents for Evidence {
     fn on_tool_finished(&self, t: ToolActivity) {
         // Status, branches and diff are synthetic for a single-OID grant; they
@@ -136,6 +136,19 @@ impl DomainDispatcher for VerifyDispatcher {
         }
         if !review::evidence_safe(&value.to_string()) {
             return Err("Unsafe review evidence".into());
+        }
+        if name.starts_with("codedb_") {
+            let bytes = value["text"]
+                .as_str()
+                .ok_or("Missing indexed evidence")?
+                .len();
+            self.evidence
+                .1
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(bytes)
+                        .filter(|&total| total <= snapshot_read::TOTAL)
+                })
+                .map_err(|_| "Review index evidence budget exhausted")?;
         }
         Ok(value)
     }
@@ -264,6 +277,7 @@ pub(super) async fn build_verify_codemode_port(
         objects.push(source);
     }
     let objects = Arc::new(objects);
+    host.warm_indexes(&mounts);
     let service = service.clone();
     let s = s.clone();
     let run = run.clone();

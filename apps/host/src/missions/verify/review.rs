@@ -415,28 +415,7 @@ pub(super) fn valid_selection(s: &AgentSelection) -> bool {
 
 // Runtime diagnostics are never public. Reject path/credential-like content even
 // if it appears split across deltas or escaped in the final typed response.
-pub(super) fn evidence_safe(text: &str) -> bool {
-    let v = text.to_lowercase();
-    !v.contains('\0')
-        && ![
-            "-----begin ",
-            "authorization:",
-            "bearer ",
-            "api_key=",
-            "api_key:",
-            "password=",
-            "token=",
-            "sk-proj-",
-            "ghp_",
-            "file://",
-            "private_key=",
-        ]
-        .iter()
-        .any(|s| v.contains(*s))
-        && !v
-            .split_whitespace()
-            .any(|s| s.contains("://") && s.contains('@'))
-}
+pub(super) use super::evidence::safe_text as evidence_safe;
 
 pub(super) fn safe(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -568,6 +547,7 @@ fn failed(error: RunFailure) -> Outcome {
     use RunErrorCode as E;
     let code = match error.code {
         E::Unavailable => "harness_unavailable",
+        E::IndexUnavailable => "index_unavailable",
         E::AuthRequired => "harness_auth_required",
         E::UnsupportedConfiguration => "unsupported_configuration",
         E::PolicyUnsupported => "policy_unsupported",

@@ -46,9 +46,10 @@ const GRACE: Duration = Duration::from_secs(2);
 type Result<T> = std::result::Result<T, String>;
 pub(crate) type WriteLeaseFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Box<dyn Send>>> + Send + 'a>>;
-type Reply<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+pub(crate) type Reply<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
 
 pub(crate) trait SupervisorEvents: Send + Sync {
+    fn index_status(&self, _event: sakti_protocol::CodemodeWsEvent) {}
     fn on_approval_pending(&self, _approval: sakti_protocol::PendingApprovalCard, _ordinal: u32) {}
     fn on_approval_resolved(&self, _approval_id: &str, _status: sakti_protocol::ApprovalStatus) {}
     fn on_script_updated(&self, _script: CodemodeScriptSummary) {}
@@ -81,6 +82,9 @@ tokio::task_local! { pub(crate) static PARENT_DOMAIN: Arc<dyn DomainDispatcher>;
 tokio::task_local! { pub(crate) static PARENT_CONVERSATION: String; }
 /// Implementations receive only named grants; irreversible effects need an admission fence.
 pub(crate) trait DomainDispatcher: Send + Sync {
+    fn admission_current(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        self.current()
+    }
     fn approval_context(&self) -> Option<Arc<approvals::ApprovalContext>> {
         None
     }
@@ -406,6 +410,7 @@ impl Supervisor {
             tools: ctx.registry.tools.clone(),
             namespaces: ctx.registry.namespaces.clone(),
             locks: Default::default(),
+            index_scope: ctx.registry.index_scope,
         };
         if authority.is_none() {
             discovery.tools.remove("bash");

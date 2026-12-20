@@ -20,6 +20,7 @@ const recovery: Record<string, string> = {
   harness_unavailable: "This runtime is unavailable. Choose an available agent for a new turn.",
   harness_auth_required: "Sign in to the selected runtime before sending another message.",
   harness_timeout: "The runtime timed out. Review the partial reply before trying again.",
+  index_unavailable: "Could not index the project. Check the checkout and try again.",
   harness_failed: "The runtime stopped before it finished. The message was not resent.",
   reply_too_large: "The reply reached the output limit.",
   unsupported_configuration: "Choose a model and options supported by this runtime.",

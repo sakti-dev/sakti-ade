@@ -635,6 +635,7 @@ async fn mutate(
             Json(json!({"status": status, "mission_id": id })),
         )),
         Next::Run(request, turn) => {
+            service.harnesses.warm_indexes(&turn.policy.projects);
             let (cancel, rx) = watch::channel(*service.stop.borrow());
             let (done, finished) = watch::channel(false);
             service.active.lock().await.insert(
@@ -961,7 +962,11 @@ async fn run(
             );
             let reply = result.map_err(|e|{
                 tracing::warn!(event = "onboarding_codemode_unavailable", %attempt, code = ?e.code);
-                "The selected runtime did not finish a Code Mode turn. Check its policy, credentials and availability."
+                if e.code == sakti_runtime_contract::RunErrorCode::IndexUnavailable {
+                    "Could not index the onboarding worktree. Check the checkout and try again."
+                } else {
+                    "The selected runtime did not finish a Code Mode turn. Check its policy, credentials and availability."
+                }
             }).and_then(|_| if overflow { Err("Reply too long. Ask for a shorter response.") } else if *stop.borrow() { Err("Onboarding interrupted.") } else { Ok(()) });
             (reply, text)
         }

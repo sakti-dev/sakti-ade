@@ -404,6 +404,7 @@ pub(in super::super) async fn exchange_codemode(
         }
         rpc.usage = None;
         // Set BEFORE the first prompt byte can reach the process.
+        grant.confirm_index().await?;
         grant.worker_gate(None).await?;
         sent.store(true, Ordering::Release);
         bridge.arm();

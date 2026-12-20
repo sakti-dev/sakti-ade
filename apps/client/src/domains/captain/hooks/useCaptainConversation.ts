@@ -97,11 +97,20 @@ export function useCaptainConversation(
     }
   }
 
-  async function send() {
-    if (disposed || active || !canSend()) return;
-    const text = draft();
-    const ids = scope.selectedIds();
-    const selection = selectedAgent() ?? undefined;
+  const canRetryIndex = (turn: PlanTurn) =>
+    link() === "online" &&
+    !running() &&
+    !sending() &&
+    turn.error_code === "index_unavailable" &&
+    turns().at(-1)?.request_id === turn.request_id;
+
+  async function send(previous?: PlanTurn) {
+    if (disposed || active || !(previous ? canRetryIndex(previous) : canSend())) return;
+    const text = previous?.user_text ?? draft();
+    const ids = previous
+      ? previous.project_scope.map((project) => project.project_id)
+      : scope.selectedIds();
+    const selection = previous ? previous.agent_selection : (selectedAgent() ?? undefined);
     const retry =
       uncertain?.text === text &&
       sameIds(uncertain.project_ids ?? [], ids) &&
@@ -124,9 +133,10 @@ export function useCaptainConversation(
         }
         // An edit during reconciliation is a different submission.
         if (
-          draft() !== text ||
-          !sameIds(ids, scope.selectedIds()) ||
-          !sameAgentSelection(selection, selectedAgent() ?? undefined)
+          !previous &&
+          (draft() !== text ||
+            !sameIds(ids, scope.selectedIds()) ||
+            !sameAgentSelection(selection, selectedAgent() ?? undefined))
         )
           return;
       }
@@ -214,5 +224,17 @@ export function useCaptainConversation(
   void refresh();
   const defaultSelection = () =>
     (scope.selectedIds().length ? models()?.scoped : models()?.unscoped) ?? null;
-  return { turns, draft, link, sending, notice, running, canSend, send, defaultSelection, refresh };
+  return {
+    turns,
+    draft,
+    link,
+    sending,
+    notice,
+    running,
+    canSend,
+    canRetryIndex,
+    send,
+    defaultSelection,
+    refresh,
+  };
 }

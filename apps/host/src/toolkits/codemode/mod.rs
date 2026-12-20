@@ -25,10 +25,12 @@ use roles::{CodemodeRole, capabilities};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[derive(Clone)]
 pub(crate) struct CodemodeRegistry {
     tools: BTreeMap<String, ToolDoc>,
     namespaces: BTreeMap<String, NamespaceDoc>,
-    locks: fs_tools::FileLockMap,
+    locks: std::sync::Arc<fs_tools::FileLockMap>,
+    index_scope: Option<bool>,
 }
 
 impl Default for CodemodeRegistry {
@@ -55,6 +57,7 @@ impl Default for CodemodeRegistry {
                 .map(|n| (n.name.clone(), n))
                 .collect(),
             locks: Default::default(),
+            index_scope: None,
         }
     }
 }
@@ -103,7 +106,9 @@ impl CodemodeRegistry {
             match t.name.as_str() {
                 "bash" => cap.allow_bash,
                 "edit" | "write" | "move" | "rm" => cap.allow_write_tools,
-                _ if t.namespace.as_deref() == Some("codedb") => !cap.commit_pinned_only,
+                _ if t.namespace.as_deref() == Some("codedb") => {
+                    self.index_scope.unwrap_or(!cap.commit_pinned_only)
+                }
                 _ => true,
             }
         })

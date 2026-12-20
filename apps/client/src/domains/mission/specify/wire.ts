@@ -49,6 +49,7 @@ export function isScope(x: unknown, id: string): x is Scope {
 }
 const failures = [
   "harness_unavailable",
+  "index_unavailable",
   "harness_auth_required",
   "harness_failed",
   "harness_timeout",

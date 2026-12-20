@@ -126,11 +126,11 @@ async fn verify_boot(case: &Case, original: &History) {
         chat["replies"],
         json!([
             {"generation":2,"message_sequence":null,"text":"Inspected.",
-             "running":false,"error_code":null},
+             "operation_id":"00000010-1111-4111-8111-111111111111","running":false,"error_code":null},
             {"generation":4,"message_sequence":7,"text":"No rows dropped.",
-             "running":false,"error_code":null},
+             "operation_id":"00000011-1111-4111-8111-111111111111","running":false,"error_code":null},
             {"generation":6,"message_sequence":8,"text":"Partial.",
-             "running":false,"error_code":"protocol_error"}
+             "operation_id":"00000012-1111-4111-8111-111111111111","running":false,"error_code":"protocol_error"}
         ])
     );
     host.stop().await;
@@ -207,9 +207,13 @@ async fn late_native_ddl_failure_rolls_back_recovery_schema_and_version() {
     let db = case.db();
     assert_eq!(version(&db), 13);
     let mut after = schema(&db);
-    // Plan owns these two tables in the earlier startup transaction.
+    // Plan owns these tables in the earlier startup transaction.
     // A late Services failure still rolls back *all* of Services, not Plan.
-    for table in ["plan_answer_selections", "plan_native_checkpoints"] {
+    for table in [
+        "plan_answer_selections",
+        "plan_native_checkpoints",
+        "plan_index_failures",
+    ] {
         let key = format!("table:{table}");
         if !before.contains_key(&key) {
             assert!(after.remove(&key).is_some());

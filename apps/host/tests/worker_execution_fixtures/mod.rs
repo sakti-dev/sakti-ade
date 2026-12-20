@@ -298,6 +298,7 @@ impl Case {
     pub async fn claim(&self) -> Attempt {
         let root = self.project.clone();
         let scheduler = Scheduler {
+            warm_indexes: Arc::default(),
             store: Store(Arc::new(self.data.clone())),
             ports: builds::Ports {
                 mission: Arc::new(|_| unreachable!()),

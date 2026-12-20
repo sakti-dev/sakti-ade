@@ -221,6 +221,7 @@ fn reason(code: RunErrorCode) -> &'static str {
         RunErrorCode::Timeout => "timeout",
         RunErrorCode::AuthRequired => "auth_required",
         RunErrorCode::Unavailable => "unavailable",
+        RunErrorCode::IndexUnavailable => "index_unavailable",
         RunErrorCode::UnsupportedConfiguration => "unsupported_configuration",
         RunErrorCode::PolicyUnsupported => "policy_unsupported",
         RunErrorCode::Protocol => "protocol",

@@ -34,12 +34,14 @@ const PROMPT_TIME: Duration = Duration::from_secs(180);
 type Pending = Arc<OnceLock<Option<ProposalInput>>>;
 type PlanTools =
     Arc<dyn Fn(&PlanTurn, ProjectSnapshot, AgentSelection) -> (RunPort, Pending) + Send + Sync>;
+type ProjectWarmup = Arc<dyn Fn(&sakti_protocol::Project) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct Harness {
     pub(crate) root: PathBuf,
     pub(crate) run: RunPort,
     pub(crate) plan_tools: Arc<OnceLock<PlanTools>>,
+    pub(crate) warm_index: Arc<OnceLock<ProjectWarmup>>,
 }
 
 impl Harness {
@@ -53,6 +55,7 @@ impl Harness {
             root,
             run,
             plan_tools: Arc::default(),
+            warm_index: Arc::default(),
         })
     }
 }
@@ -251,6 +254,7 @@ fn normalize(failure: RunFailure) -> Code {
             Code::HarnessUnavailable
         }
         Error::AuthRequired => Code::HarnessAuthRequired,
+        Error::IndexUnavailable => Code::IndexUnavailable,
         Error::Cancelled => Code::HostInterrupted,
         Error::Timeout => Code::HarnessTimeout,
         Error::ReplyTooLarge => Code::ReplyTooLarge,

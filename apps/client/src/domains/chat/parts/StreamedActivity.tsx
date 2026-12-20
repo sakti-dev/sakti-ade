@@ -79,6 +79,7 @@ function PermissionCard(props: { approval: Approval; running: boolean }) {
   return (
     <TransitionCard
       title={label()}
+      icon={<ActivityIcon name="permission" failed={label() === "Permission denied"} />}
       description={props.approval.summary}
       actions={
         pending() ? (
@@ -135,7 +136,7 @@ function TimelineItem(props: {
           <ActivityDisclosure
             label="Thought"
             collapsedLabel={item().markdown.replace(/\s+/g, " ")}
-            icon={<ActivityIcon name="thinking" />}
+            icon={<ActivityIcon name="thought" />}
           >
             <ChatMarkdown markdown={item().markdown} streaming={props.streaming} />
           </ActivityDisclosure>
@@ -147,7 +148,7 @@ function TimelineItem(props: {
         {(item) => (
           <ActivityDisclosure
             label={summarizeWork(item().parts)}
-            icon={<ActivityIcon name="other" />}
+            icon={<ActivityIcon name="work" />}
             inline
           >
             <Each of={item().parts} key={(part) => part.id}>
@@ -168,7 +169,7 @@ function TimelineItem(props: {
                       return (
                         <ActivityDisclosure
                           label={script()?.label ? "codemode · " + script()?.label : "codemode"}
-                          icon={<ActivityIcon name="codemode" failed={!!failure()} />}
+                          icon={<ActivityIcon name="sakti_codemode" failed={!!failure()} />}
                           failure={failure()}
                         >
                           <Detail text={script()?.code ?? ""} />
@@ -214,7 +215,13 @@ function TimelineItem(props: {
                                 : tool()?.duration_ms + "ms"
                           }
                           failure={failed() ? "failed" : undefined}
-                          icon={<ActivityIcon name={tool()?.kind ?? "other"} failed={failed()} />}
+                          icon={
+                            <ActivityIcon
+                              name={tool()?.name}
+                              kind={tool()?.kind}
+                              failed={failed()}
+                            />
+                          }
                         >
                           <Detail text={tool()?.detail_preview ?? tool()?.status ?? ""} />
                         </ActivityDisclosure>
@@ -238,7 +245,7 @@ function TimelineItem(props: {
           <ActivityDisclosure
             label={item().runs.length + (item().runs.length === 1 ? " subagent" : " subagents")}
             trailing={item().runs.filter((run) => run.status === "completed").length + " done"}
-            icon={<ActivityIcon name="explore" />}
+            icon={<ActivityIcon name="subagent" />}
             inline
           >
             <Each of={item().runs} key={(run) => run.id}>
@@ -324,11 +331,13 @@ export function StreamedActivity(props: {
       >
         <View class="gap-2">
           <Text class="border-b border-border pb-2 text-xs text-muted-foreground">
-            {timeline().pausedAt
-              ? "Paused for approval" + (duration() ? " · " + duration() : "")
-              : duration()
-                ? "Working for " + duration() + "…"
-                : "Working…"}
+            {timeline().indexing
+              ? "Indexing project…"
+              : timeline().pausedAt
+                ? "Paused for approval" + (duration() ? " · " + duration() : "")
+                : duration()
+                  ? "Working for " + duration() + "…"
+                  : "Working…"}
           </Text>
           {body()}
         </View>

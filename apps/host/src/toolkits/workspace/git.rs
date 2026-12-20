@@ -249,7 +249,7 @@ impl Snapshot {
 }
 
 #[derive(Debug)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub name: String,
     pub kind: &'static str,
     pub size: Option<usize>,
@@ -294,7 +294,7 @@ fn parse_tree(data: &[u8]) -> Result<Vec<Entry>> {
         .collect()
 }
 
-pub(super) fn tree(root: &Path, pin: &str, rel: &str, recursive: bool) -> Result<Vec<Entry>> {
+pub(crate) fn tree(root: &Path, pin: &str, rel: &str, recursive: bool) -> Result<Vec<Entry>> {
     if !full_oid(pin) {
         return Err("invalid review pin".into());
     }
@@ -327,6 +327,55 @@ pub(super) fn blob(root: &Path, pin: &str, rel: &str) -> Result<Vec<u8>> {
         return Err("not an inspectable pinned blob".into());
     }
     query(root, &["cat-file", "blob", &e.oid], MAX_BLOB)
+}
+
+/// Read a bounded batch of regular files selected from an immutable Git tree.
+pub(crate) fn blobs(
+    root: &Path,
+    entries: &[Entry],
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<Vec<u8>>> {
+    let mut request = Vec::new();
+    let mut limit = 0;
+    for entry in entries {
+        let size = entry.size.ok_or("missing pinned blob size")?;
+        if entry.kind != "file" || !full_oid(&entry.oid) || size > MAX_BLOB {
+            return Err("not an inspectable pinned blob".into());
+        }
+        limit += size + 100;
+        if limit > max_bytes {
+            return Err("pinned blob batch exceeds its budget".into());
+        }
+        request.extend_from_slice(entry.oid.as_bytes());
+        request.push(b'\n');
+    }
+    let response = git::run(
+        cmd(root)?.args(["cat-file", "--batch"]),
+        &request,
+        limit,
+        false,
+        deadline,
+    )
+    .map_err(|_| "pinned blob batch unavailable")?;
+    let mut rest = response.as_slice();
+    let mut blobs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let size = entry.size.ok_or("missing pinned blob size")?;
+        let header = format!("{} blob {size}\n", entry.oid);
+        rest = rest
+            .strip_prefix(header.as_bytes())
+            .ok_or("unexpected pinned blob metadata")?;
+        if rest.get(size) != Some(&b'\n') {
+            return Err("incomplete pinned blob".into());
+        }
+        blobs.push(rest[..size].to_vec());
+        rest = &rest[size + 1..];
+    }
+    if !rest.is_empty() {
+        return Err("unexpected pinned blob output".into());
+    }
+    Ok(blobs)
 }
 
 fn bounded(b: &[u8], limit: usize) -> (String, bool) {

@@ -69,10 +69,13 @@ pub(crate) struct Builds {
     wake: Arc<Notify>,
     locks: Arc<std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>>,
     pub(crate) graph_reservation: Arc<std::sync::OnceLock<ReserveGraph>>,
+    pub(crate) warm_indexes: Arc<std::sync::OnceLock<WarmIndexes>>,
     worker: Arc<Mutex<()>>,
     #[cfg(test)]
     pub(crate) inject: Arc<std::sync::Mutex<Option<&'static str>>>,
 }
+
+pub(crate) type WarmIndexes = Arc<dyn Fn(String, PathBuf) + Send + Sync>;
 
 #[derive(Debug)]
 enum Error {
@@ -133,6 +136,7 @@ pub(crate) fn open(data_dir: &Path, ports: Ports) -> Result<Builds, String> {
         wake: Arc::new(Notify::new()),
         locks: Arc::default(),
         graph_reservation: Arc::default(),
+        warm_indexes: Arc::default(),
         worker: Arc::new(Mutex::new(())),
         #[cfg(test)]
         inject: Arc::default(),

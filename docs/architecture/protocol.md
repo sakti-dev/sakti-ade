@@ -245,4 +245,9 @@ Build and Worker grants expose these actions through `manage_script`. A Worker c
 
 ## Reconnect direction
 
+Project-scoped Code Mode turns publish `index_preparing` followed by `index_ready`
+on the conversation stream as the Host prepares the authorized source views.
+Cancellation can end the turn during preparation. An index failure ends the turn
+with `index_unavailable` before the model prompt is dispatched.
+
 The live product protocol will deliver state updates and let a reconnecting Client recover from durable Host state. It must support reopening a conversation after the Client disconnects and reading the latest Mission state while work continues on the Host. Establish the reconnect and authentication contract when the first remote Client or Runner flow is implemented.

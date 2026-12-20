@@ -780,6 +780,7 @@ async fn exchange_with_login(
                 return Err(E::PolicyUnsupported);
             }
             if let Tools::Codemode(g) = tools {
+                g.confirm_index().await?;
                 g.worker_gate(None).await?;
             }
             bridge.arm();

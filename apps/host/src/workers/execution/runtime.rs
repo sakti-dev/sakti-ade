@@ -273,6 +273,7 @@ pub(super) fn code(e: Code) -> &'static str {
         Code::Timeout => "runtime_timeout",
         Code::ReplyTooLarge => "reply_too_large",
         Code::Cancelled => "runtime_cancelled",
+        Code::IndexUnavailable => "index_unavailable",
     }
 }
 

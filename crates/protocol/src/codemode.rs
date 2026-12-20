@@ -230,6 +230,8 @@ pub struct CodemodeWsEnvelope {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CodemodeWsEvent {
     TurnStarted,
+    IndexPreparing,
+    IndexReady,
     TextDelta {
         delta: String,
     },

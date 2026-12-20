@@ -493,6 +493,7 @@ async fn exchange_inner(
                     prompt.push_str("\n\n");
                     prompt.push_str(&grant.guidance());
                 }
+                grant.confirm_index().await?;
                 grant.worker_gate(None).await?;
                 bridge.arm();
             } else {

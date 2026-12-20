@@ -18,17 +18,20 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::json;
+use std::sync::Arc;
 use store::{Lookup, Store};
 
 #[derive(Clone)]
 pub(crate) struct WorkSlices {
     store: Store,
     ports: builds::Ports,
+    warm_indexes: Arc<std::sync::OnceLock<builds::WarmIndexes>>,
 }
 
 pub(crate) struct Scheduler {
     pub(crate) store: Store,
     pub(crate) ports: builds::Ports,
+    pub(crate) warm_indexes: Arc<std::sync::OnceLock<builds::WarmIndexes>>,
 }
 
 fn stopping(stop: &git::Stop) -> bool {
@@ -91,6 +94,7 @@ impl WorkSlices {
         Self {
             store: Store(builds.data.clone()),
             ports: builds.ports.clone(),
+            warm_indexes: builds.warm_indexes.clone(),
         }
     }
 
@@ -98,6 +102,7 @@ impl WorkSlices {
         let scheduler = Scheduler {
             store: self.store,
             ports: self.ports,
+            warm_indexes: self.warm_indexes,
         };
         scheduler.pump(&stop).await;
         Ok(())

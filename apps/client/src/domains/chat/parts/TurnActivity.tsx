@@ -14,14 +14,6 @@ const labels: Record<ChatToolActivity["kind"], string> = {
   command: "Run command",
   other: "Tool call",
 };
-const namedToolIcons: ReadonlyMap<string, ChatToolActivity["kind"]> = new Map([
-  ["explore", "search"],
-  ["list_missions", "search"],
-  ["get_mission", "read"],
-  ["get_verify_findings", "read"],
-  ["read_review_file", "read"],
-  ["run_tests", "command"],
-]);
 
 function title(activity: ChatActivity, running: boolean) {
   if (running) return "Working…";
@@ -64,7 +56,11 @@ export function TurnActivity(props: {
     >
       <If when={props.activity.thinking}>
         {(thinking) => (
-          <ActivityDisclosure label="Thinking" icon={<ActivityIcon name="thinking" />}>
+          <ActivityDisclosure
+            label="Thought"
+            collapsedLabel={thinking().replace(/\s+/g, " ")}
+            icon={<ActivityIcon name="thought" />}
+          >
             <ChatMarkdown markdown={thinking()} streaming={false} />
           </ActivityDisclosure>
         )}
@@ -84,12 +80,7 @@ export function TurnActivity(props: {
                 (tool().name ?? labels[tool().kind]) + (tool().path ? " · " + tool().path : "")
               }
               failure={failure()}
-              icon={
-                <ActivityIcon
-                  name={namedToolIcons.get(tool().name ?? "") ?? tool().kind}
-                  failed={!!failure()}
-                />
-              }
+              icon={<ActivityIcon name={tool().name} kind={tool().kind} failed={!!failure()} />}
             >
               <View selectable class="min-w-0 rounded-md bg-dock p-2">
                 <Text class="font-mono text-xs text-foreground">
@@ -111,7 +102,7 @@ export function TurnActivity(props: {
       <If when={runs().length > 0}>
         <ActivityDisclosure
           label={runs().length === 1 ? "1 subagent" : `${runs().length} subagents`}
-          icon={<ActivityIcon name="explore" />}
+          icon={<ActivityIcon name="subagent" />}
         >
           <Text class="px-2 text-xs text-muted-foreground">
             {completed()} done{active() > 0 ? ` · ${active()} running` : ""}

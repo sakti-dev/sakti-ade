@@ -111,6 +111,12 @@ impl Scheduler {
             Err(E::GitFailed) => ("needs_attention", Some("preparation_failed")),
             Err(_) => ("needs_attention", Some("needs_attention")),
         };
+        let warm = (state == "prepared").then(|| {
+            (
+                job.target.member().map(|member| member.id.clone()),
+                PathBuf::from(&job.attempt.path),
+            )
+        });
         self.store
             .db(move |db| {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -138,7 +144,11 @@ impl Scheduler {
                 }
                 tx.commit()
             })
-            .await
+            .await?;
+        if let (Some(warm_indexes), Some((Some(project), path))) = (self.warm_indexes.get(), warm) {
+            warm_indexes(project, path);
+        }
+        Ok(())
     }
 
     async fn reconcile(&self, job: &Job, stop: &Stop) -> G<()> {

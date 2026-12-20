@@ -265,7 +265,7 @@ async fn independent_pages_are_bounded_and_uncertain_partial_text_is_retained() 
     assert_eq!(second["next_reply_cursor"], Value::Null);
     assert_eq!(
         second["replies"],
-        json!([{"generation":4,"message_sequence":1,
+        json!([{"generation":4,"message_sequence":1,"operation_id":op,
         "text":"partial","running":false,"error_code":"needs_attention"}])
     );
     assert_eq!(second["can_send"], false);

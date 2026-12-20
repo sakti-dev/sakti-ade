@@ -21,11 +21,18 @@ export function projectTimeline(frames: readonly StreamFrame[], running: boolean
   const delegated = new Set<number>();
   let lastText: TextRow | undefined;
   let ended: number | undefined;
+  let indexing = false;
 
   for (const frame of frames) {
     const { event } = frame;
     const id = String(frame.seq);
     switch (event.type) {
+      case "index_preparing":
+        indexing = true;
+        break;
+      case "index_ready":
+        indexing = false;
+        break;
       case "text_delta":
       case "thinking_delta": {
         const kind = event.type === "text_delta" ? "text" : "thought";
@@ -131,6 +138,7 @@ export function projectTimeline(frames: readonly StreamFrame[], running: boolean
     hasText: [...parts.values()].some((part) => part.kind === "text"),
     started: frames[0]?.ts_ms,
     ended,
+    indexing: running && indexing,
     pausedAt: rows.flatMap((row) =>
       row.kind === "approval" && row.approval.status === "pending" ? [row.created] : [],
     )[0],

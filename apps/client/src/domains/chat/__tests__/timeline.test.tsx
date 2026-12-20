@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { ChatToolActivity } from "~/contracts/chat";
 import type { StreamFrame } from "../stream-wire";
+import { resolveActivityIcon } from "../parts/activity-icons";
 import { projectTimeline, summarizeWork } from "../timeline";
 
 type Event = StreamFrame["event"];
@@ -23,6 +24,31 @@ function tool(
 ): ChatToolActivity {
   return { ordinal, kind, path, status: "running" };
 }
+
+test("tool icons distinguish actions that share a timeline kind", () => {
+  const reads = ["read", "ls", "codedb_read", "git_show"];
+  const writes = ["write", "move", "rm"];
+  expect(new Set(reads.map((name) => resolveActivityIcon(name, "read")[1])).size).toBe(4);
+  expect(new Set(writes.map((name) => resolveActivityIcon(name, "write")[1])).size).toBe(3);
+  expect(resolveActivityIcon("git_show", "read")[0]).toBe("activity-git");
+});
+
+test("tool icons resolve aliases, unnamed actions and unknown provider tools", () => {
+  expect(resolveActivityIcon("delegate_subagent")).toBe(resolveActivityIcon("subagent"));
+  expect(resolveActivityIcon(null, "command")).toBe(resolveActivityIcon("bash"));
+  expect(resolveActivityIcon("provider_custom", "read")).toBe(resolveActivityIcon());
+  expect(resolveActivityIcon("constructor")).toBe(resolveActivityIcon());
+});
+
+test("index preparation stays visible across replay and clears on ready or failure", () => {
+  const pending: Event[] = [{ type: "turn_started" }, { type: "index_preparing" }];
+  expect(projectTimeline(frames(pending), true).indexing).toBe(true);
+  expect(projectTimeline(frames([...pending, { type: "index_ready" }]), true).indexing).toBe(false);
+  expect(
+    projectTimeline(frames([...pending, { type: "turn_finished", status: "failed" }]), false)
+      .indexing,
+  ).toBe(false);
+});
 
 test("timeline keeps progress, tool batches and parallel child launches in order", () => {
   const read = tool(2, "read", "src/chat.ts");

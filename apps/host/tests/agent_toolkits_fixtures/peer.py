@@ -293,6 +293,14 @@ def specify(current):
 
 
 def captain(current):
+    if current == "plan-indexed":
+        result = script("""const {text} = await tools.codedb_explain({name:"IndexFixture"});
+            const source = await tools.read({path:"indexed.ts"});
+            if (!text.includes("function IndexFixture") || !source.content.includes("IndexFixture"))
+                throw Error("missing current checkout evidence");
+            return "Indexed checkout inspected";""")
+        assert "Indexed checkout inspected" in result, result
+        return "Indexed checkout inspected."
     if not current.startswith("plan-"):
         return "Which API response should change?"
     if current == "plan-stage":

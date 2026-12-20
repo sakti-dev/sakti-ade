@@ -52,6 +52,7 @@ impl End {
                 "failed",
                 Some(match code {
                     E::Unavailable => "harness_unavailable",
+                    E::IndexUnavailable => "index_unavailable",
                     E::AuthRequired => "harness_auth_required",
                     E::UnsupportedConfiguration => "unsupported_configuration",
                     E::PolicyUnsupported => "policy_unsupported",

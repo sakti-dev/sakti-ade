@@ -111,6 +111,7 @@ impl Host {
         let mut host = Self {
             child: Command::new(env!("CARGO_BIN_EXE_sakti-host"))
                 .env_clear()
+                .envs(std::env::var_os("SAKTI_CODEDB_BIN").map(|bin| ("SAKTI_CODEDB_BIN", bin)))
                 .env("HOME", &c.0)
                 .env("TOKIO_WORKER_THREADS", "2")
                 .env("PATH", &c.0)

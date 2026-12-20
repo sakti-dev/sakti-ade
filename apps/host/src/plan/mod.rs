@@ -203,6 +203,9 @@ async fn supervise(
                     Some(Command::Register(registration, reply)) => {
                         // A disconnected client cannot detach a database write from the lock owner.
                         let result = store.register(registration).await.map_err(|_| ProjectError::StoreUnavailable);
+                        if let (Ok((_, project)), Some(warm)) = (&result, harness.warm_index.get()) {
+                            warm(project);
+                        }
                         let _ = reply.send(result);
                         continue;
                     }

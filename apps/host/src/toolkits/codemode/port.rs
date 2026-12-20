@@ -39,6 +39,20 @@ pub(crate) struct CodemodePortConfig {
 }
 
 impl CodemodePortConfig {
+    fn source_catalog(&self) -> CodemodeRegistry {
+        let mut registry = (*self.registry).clone();
+        registry.index_scope = Some(!self.policy.projects.is_empty());
+        for duplicate in [
+            "codedb_list_dir",
+            "codedb_read",
+            "codedb_search",
+            "codedb_status",
+        ] {
+            registry.tools.remove(duplicate);
+        }
+        registry
+    }
+
     pub(crate) fn context(&self) -> RunContext {
         RunContext {
             scope: self.scope,
@@ -103,6 +117,9 @@ impl CodemodePortConfig {
         grant: Arc<Grant>,
     ) -> Value {
         let mut ctx = self.context();
+        if let Some(index) = grant.index.get() {
+            ctx.index = Some(index.clone());
+        }
         ctx.domain = Some(Arc::new(Fenced {
             grant,
             inner: ctx.domain,
@@ -130,7 +147,7 @@ pub(crate) fn render_turn_instructions(
     transport_tool_name: &str,
 ) -> String {
     let mut instructions = config
-        .registry
+        .source_catalog()
         .render_prompt_instructions(config.policy.role, transport_tool_name);
     if let Some(domain) = &config.domain {
         instructions
@@ -149,6 +166,10 @@ struct WsBridgeEvents {
 }
 
 impl SupervisorEvents for WsBridgeEvents {
+    fn index_status(&self, event: CodemodeWsEvent) {
+        self.host
+            .ws_publish(self.scope, &self.id, &self.turn_id, event);
+    }
     fn on_approval_pending(&self, approval: PendingApprovalCard, ordinal: u32) {
         self.inner.on_approval_pending(approval.clone(), ordinal);
         self.host.ws_publish(
@@ -222,6 +243,7 @@ pub(crate) fn codemode_port(
     selection: AgentSelection,
     mut config: CodemodePortConfig,
 ) -> RunPort {
+    config.registry = Arc::new(config.source_catalog());
     let scope = ws_scope(config.scope);
     let conversation_id = config.conversation_id.clone();
     let turn_id = config.turn_id.clone();
@@ -270,6 +292,7 @@ pub(crate) fn codemode_port(
                         .into(),
                         error: Some(
                             match failure.code {
+                                RunErrorCode::IndexUnavailable => "index_unavailable",
                                 RunErrorCode::Unavailable => "unavailable",
                                 RunErrorCode::AuthRequired => "auth_required",
                                 RunErrorCode::UnsupportedConfiguration => {

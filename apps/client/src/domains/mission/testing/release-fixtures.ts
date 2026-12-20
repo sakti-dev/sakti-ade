@@ -3,6 +3,7 @@ import base from "~/fixtures/protocol/mission/mission.json";
 import exploration from "~/fixtures/protocol/exploration/completed.json";
 import type { BuildPreparation, BuildPreparationError } from "~/contracts/build";
 import type { ChatActivity } from "~/contracts/chat";
+import type { StreamFrame, StreamTarget } from "~/domains/chat/stream-wire";
 import type { AgentSelection } from "~/contracts/agent-selection";
 import type { WorkerMessage, WorkerReply } from "~/domains/workers/chat/wire";
 import type { MissionSpecification, MissionTurn } from "~/contracts/specify";
@@ -359,6 +360,8 @@ export function createReleasePreview(scenario: Scenario) {
             ? "The provider disconnected after I reproduced the export cancellation crash."
             : "I reproduced the crash when cancelling an export. I’m updating the cancellation path and running the focused tests.";
   let permissionPending = scenario.value === "permission";
+  let permissionResult: "approved" | "denied" | undefined;
+  const permissionId = id(1800);
   let proposal: Proposal = {
     proposal_id: audit.mission.proposal_id,
     origin_request_id: id(11),
@@ -489,11 +492,12 @@ export function createReleasePreview(scenario: Scenario) {
       replies: [
         {
           generation: 1,
+          operation_id: previewWorkerOperation(attempt, 1),
           message_sequence: null,
           text: historical
             ? "The provider dropped the connection. The reproduction is in the API fixture."
             : workerState,
-          running: false,
+          running: !historical && seed === seeds[1] && permissionPending,
           error_code: historical ? "host_interrupted" : null,
           activity: historical
             ? { ...activity("run_tests", 8, "interrupted"), ended_ms: null }
@@ -517,7 +521,7 @@ export function createReleasePreview(scenario: Scenario) {
     turnsByAttempt.set(attempt, snapshot);
     return snapshot;
   }
-  function drainWorker(chat: PreviewWorkerChat) {
+  function drainWorker(chat: PreviewWorkerChat, attempt: string) {
     if (chat.paused || chat.messages.some(({ status }) => status === "dispatching")) return;
     const next = chat.messages.find(({ status }) => status === "queued");
     if (!next) return;
@@ -534,13 +538,14 @@ export function createReleasePreview(scenario: Scenario) {
       next.reply_generation = chat.replies.length + 1;
       chat.replies.push({
         generation: next.reply_generation,
+        operation_id: previewWorkerOperation(attempt, next.reply_generation),
         message_sequence: next.sequence,
         text: "I ran the focused tests in the simulated worktree.",
         running: false,
         error_code: null,
         model_change: to ? { from, to } : undefined,
       });
-      drainWorker(chat);
+      drainWorker(chat, attempt);
     }, 800);
   }
   const respond = (body: unknown, status = 200) =>
@@ -563,6 +568,178 @@ export function createReleasePreview(scenario: Scenario) {
   // Context uses the same operation identity and cursor shapes as the Host.
   const previewWorkerOperation = (attempt: string, generation: number) =>
     id(100_000 + Number(attempt.slice(-6)) * 100 + generation);
+  const onboardingReply = noOnboardingChanges
+    ? "We agreed the existing instructions and scripts already match the Project."
+    : "I updated the agreed instructions and added the check script in the onboarding worktree.";
+
+  function changePermission(allowed: boolean) {
+    permissionPending = false;
+    permissionResult = allowed ? "approved" : "denied";
+    workerState = allowed
+      ? "Permission granted. I ran the fixture generator and resumed the focused tests."
+      : "Permission denied. I’ll continue with the checked-in fixtures.";
+    const initial = turnsByAttempt.get(activeAttempt(seeds[1]))?.replies[0];
+    if (initial) Object.assign(initial, { text: workerState, running: false });
+  }
+
+  function stream(target: StreamTarget) {
+    const events: StreamFrame[] = [];
+    function turn(
+      turn_id: string,
+      text: string,
+      status: string,
+      evidence?: ChatActivity,
+      label?: string,
+      progress?: string,
+      permission = false,
+    ) {
+      if (status === "queued") return;
+      const started = permission ? permissionStarted : evidence?.started_ms || 1000;
+      const emit = (event: StreamFrame["event"], ts_ms = started) =>
+        events.push({ ...target, seq: events.length + 1, turn_id, ts_ms, event });
+      emit({ type: "turn_started" });
+      if (progress) emit({ type: "text_delta", delta: progress });
+      if (evidence?.thinking) emit({ type: "thinking_delta", delta: evidence.thinking });
+      if (label)
+        emit({
+          type: "script_updated",
+          script: {
+            script_id: turn_id,
+            label,
+            code:
+              (evidence?.calls ?? [])
+                .filter((call) => call.kind === "read" && call.path)
+                .map((call) => "await tools.read({ path: " + JSON.stringify(call.path) + " });")
+                .join("\n") || "return await tools.list_missions({});",
+            status: "completed",
+          },
+        });
+      for (const tool of evidence?.calls ?? []) {
+        if (tool.explore_run) continue;
+        if (permission && tool.kind === "command") continue;
+        if (tool.kind === "command") emit({ type: "tool_dispatched", ordinal: tool.ordinal });
+        emit({ type: "tool_finished", tool: { ...tool, name: tool.name ?? tool.kind } });
+      }
+      for (const { explore_run: run } of evidence?.calls ?? []) {
+        if (run) emit({ type: "subagent_updated", run });
+      }
+      if (permission) {
+        const tool = {
+          ordinal: 3,
+          kind: "command",
+          name: "bash",
+          path: null,
+          status: "running",
+        } as const;
+        const approval = {
+          approval_id: permissionId,
+          title: "Run fixture generator?",
+          summary: "Generate the export test fixtures.",
+          scope: target.scope,
+          conversation_id: target.id,
+          turn_id,
+          command: "bun run generate-fixtures",
+          can_switch_mode: false,
+          status: "pending",
+        };
+        emit({ type: "tool_started", tool });
+        emit({ type: "approval_pending", ordinal: tool.ordinal, approval }, started + 6000);
+        if (!permissionResult) return;
+        emit(
+          { type: "approval_resolved", approval_id: permissionId, status: permissionResult },
+          started + 7000,
+        );
+        if (permissionResult === "approved") {
+          emit({ type: "tool_dispatched", ordinal: tool.ordinal });
+          emit({ type: "tool_finished", tool: { ...tool, status: "completed" } });
+        }
+      }
+      if (text) emit({ type: "text_delta", delta: text });
+      if (status !== "running")
+        emit(
+          { type: "turn_finished", status },
+          permission ? started + 7000 : (evidence?.ended_ms ?? started + 7000),
+        );
+    }
+
+    if (target.scope === "plan" && target.id === "captain") {
+      plan.forEach((entry, index) =>
+        turn(
+          entry.request_id,
+          entry.assistant_text,
+          entry.status,
+          entry.activity,
+          index === 0 ? "Inspect release readiness" : undefined,
+          index === 0
+            ? "I’ll review the release notes and ask two Explore agents to check the projects."
+            : undefined,
+        ),
+      );
+    } else if (target.scope === "specify") {
+      const seed = seeds.find(({ mission }) => mission.conversation_id === target.id);
+      if (seed) {
+        turn(target.id, seed.mission.leader_attempt.assistant_text, "completed");
+        for (const entry of seed.turns)
+          turn(
+            entry.turn_id,
+            entry.assistant_text,
+            entry.status,
+            entry.activity,
+            entry.activity ? "Review Mission requirements" : undefined,
+          );
+      }
+    } else if (target.scope === "worker") {
+      const seed = seeds.find((item) =>
+        [activeAttempt(item), oldAttempt(item)].includes(target.id),
+      );
+      if (seed) {
+        for (const reply of workerChat(seed, target.id).replies) {
+          if (!reply.operation_id) continue;
+          const permission =
+            scenario.value === "permission" &&
+            target.id === activeAttempt(seeds[1]) &&
+            reply.generation === 1;
+          turn(
+            reply.operation_id,
+            reply.text,
+            reply.running ? "running" : reply.error_code ? "failed" : "completed",
+            reply.activity,
+            reply.activity ? "Inspect the export cancellation path" : undefined,
+            undefined,
+            permission,
+          );
+        }
+      }
+    } else if (target.scope === "onboarding" && target.id === onboardingId) {
+      turn(
+        onboardingId,
+        onboardingReply,
+        "completed",
+        {
+          ...activity("inspect_project", 9),
+          calls: [{ ordinal: 1, kind: "read", path: "AGENTS.md", status: "completed" }],
+        },
+        "Review the project instructions",
+      );
+    } else if (target.scope === "subagent") {
+      const child = plan
+        .flatMap((entry) => entry.activity?.calls ?? [])
+        .find((call) => call.explore_run?.id === target.id)?.explore_run;
+      if (child)
+        turn(
+          child.id,
+          child.reply,
+          child.status,
+          {
+            ...activity("read", 5),
+            calls: [{ ordinal: 1, kind: "read", path: "docs/release.md", status: "completed" }],
+          },
+          "Read the release checklist",
+        );
+    }
+    return events;
+  }
+  const permissionStarted = Date.now() - 6000;
   function contextRecord(
     operation: string,
     selection: AgentSelection,
@@ -625,6 +802,19 @@ export function createReleasePreview(scenario: Scenario) {
     const method = init?.method ?? "GET";
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
     if (path === "/v1/health") return respond({ protocol_version: 1, status: "ok" });
+    const streamPath = path.match(
+      /^\/v1\/chat-stream\/(plan|specify|worker|onboarding|subagent)\/([^/]+)$/,
+    );
+    if (streamPath && method === "GET") {
+      const events = stream({ scope: streamPath[1] as StreamTarget["scope"], id: streamPath[2]! });
+      return respond({ cursor: events.length, before: null, events });
+    }
+    if (path === "/v1/codemode/approvals/" + permissionId && method === "POST") {
+      if (!permissionPending || !["approve_once", "deny"].includes(body.decision))
+        return respond({ code: "stale_approval" }, 409);
+      changePermission(body.decision === "approve_once");
+      return respond({ approval_id: permissionId, status: permissionResult });
+    }
     const workerContext = path.match(/^\/v1\/conversation-context\/workers\/([^/]+)$/);
     if (workerContext) {
       const attempt = workerContext[1]!;
@@ -779,10 +969,9 @@ export function createReleasePreview(scenario: Scenario) {
             notice: null,
             history: [
               {
+                turn_id: onboardingId,
                 user: "Investigate this project.",
-                assistant: noOnboardingChanges
-                  ? "We agreed the existing instructions and scripts already match the Project."
-                  : "I updated the agreed instructions and added the check script in the onboarding worktree.",
+                assistant: onboardingReply,
               },
             ],
             changes: {
@@ -1164,7 +1353,7 @@ export function createReleasePreview(scenario: Scenario) {
       if (action === "help") chat.helpRequested = true;
       else {
         chat.paused = action === "stop";
-        if (!chat.paused) drainWorker(chat);
+        if (!chat.paused) drainWorker(chat, attempt);
       }
       return respond({ request_id: body.request_id }, 202);
     }
@@ -1295,7 +1484,7 @@ export function createReleasePreview(scenario: Scenario) {
         };
         chat.messages.push(queued);
         const receipt = respond(queued, 202);
-        drainWorker(chat);
+        drainWorker(chat, attempt);
         return receipt;
       }
       if (route === "chat/finish" && method === "POST") {
@@ -1308,14 +1497,6 @@ export function createReleasePreview(scenario: Scenario) {
   return {
     fetch,
     initialMission: onboarding ? onboardingId : (seeds[scenario.mission]?.mission.mission_id ?? ""),
-    permissionPending,
-    changePermission(allowed: boolean) {
-      permissionPending = false;
-      workerState = allowed
-        ? "Permission granted. I ran the fixture generator and resumed the focused tests."
-        : "Permission denied. I’ll continue with the checked-in fixtures.";
-      for (const [key, chat] of turnsByAttempt)
-        if (key === activeAttempt(seeds[1])) Object.assign(chat.replies[0], { text: workerState });
-    },
+    stream,
   };
 }

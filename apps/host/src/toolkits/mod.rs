@@ -1,5 +1,7 @@
 //! One Host-owned catalog, validator and grant across private ACP and MCP.
 mod activity;
+#[path = "codedb/turns.rs"]
+pub(super) mod codedb_turns;
 pub(crate) mod codemode;
 mod domain;
 pub(crate) use domain::missions as captain_missions;
@@ -24,7 +26,7 @@ use crate::lifecycle_contract::{ReviewFinding, ReviewInput, ReviewVerdict, Slice
 use crate::plan::native::NativePlan;
 use rusqlite::{OptionalExtension, params};
 use sakti_protocol::{AgentSelection, ProposalInput};
-use sakti_runtime_contract::{RunPort, RunPurpose, RunRequest};
+use sakti_runtime_contract::{RunErrorCode, RunPort, RunPurpose, RunRequest};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -142,6 +144,7 @@ fn grant_for(
         revoked: AtomicBool::new(false),
         skills: OnceLock::new(),
         notifications: OnceLock::new(),
+        index: OnceLock::new(),
     })
 }
 
@@ -254,6 +257,7 @@ pub(super) struct Grant {
     revoked: AtomicBool,
     skills: OnceLock<Option<skill_reader::Catalog>>,
     notifications: OnceLock<Vec<String>>,
+    index: OnceLock<Arc<codedb_turns::TurnIndex>>,
 }
 
 /// Captured while constructing a particular operation's grant, never process-global.
@@ -290,6 +294,95 @@ pub(crate) async fn active_timeout<F: std::future::Future>(
 }
 
 impl Grant {
+    pub(super) async fn prepare_index(
+        self: &Arc<Self>,
+        indexes: &Arc<codedb_turns::Indexes>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), RunErrorCode> {
+        let Role::Codemode(config) = &self.role else {
+            return Ok(());
+        };
+        if config.policy.projects.is_empty()
+            || !codemode::roles::capabilities(config.policy.role).allow_read_tools
+        {
+            return Ok(());
+        }
+        // Standalone fixture harnesses can inject a backend and drive the real gate.
+        #[cfg(test)]
+        if !self.root.join("tools/bin/codedb").is_file() {
+            return Ok(());
+        }
+        if *stop.borrow() || *shutdown.borrow() || !self.active().await {
+            return Err(RunErrorCode::Cancelled);
+        }
+        let index = indexes
+            .bind(&self.root, &config.policy.projects)
+            .map_err(|_| RunErrorCode::IndexUnavailable)?;
+        let publish = |event| config.events.index_status(event);
+        publish(sakti_protocol::CodemodeWsEvent::IndexPreparing);
+        let began = std::time::Instant::now();
+        let result = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stop| *stop) => return Err(RunErrorCode::Cancelled),
+            _ = shutdown.wait_for(|stop| *stop) => return Err(RunErrorCode::Cancelled),
+            result = tokio::time::timeout(codedb_turns::WAIT, index.prepare()) => result,
+        };
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err((project_id, reason))) => {
+                tracing::warn!(
+                    event = "codedb_turn_blocked",
+                    operation = self.operation,
+                    project_id,
+                    reason
+                );
+                return Err(RunErrorCode::IndexUnavailable);
+            }
+            Err(_) => return Err(RunErrorCode::IndexUnavailable),
+        }
+        if *stop.borrow() || *shutdown.borrow() || !self.active().await {
+            return Err(RunErrorCode::Cancelled);
+        }
+        if let Some(domain) = &config.domain
+            && !domain.admission_current().await
+        {
+            return Err(RunErrorCode::Cancelled);
+        }
+        tracing::debug!(
+            event = "codedb_turn_ready",
+            operation = self.operation,
+            elapsed_ms = began.elapsed().as_millis() as u64
+        );
+        publish(sakti_protocol::CodemodeWsEvent::IndexReady);
+        self.index.set(index).map_err(|_| RunErrorCode::Protocol)
+    }
+
+    pub(super) async fn confirm_index(self: &Arc<Self>) -> Result<(), RunErrorCode> {
+        let Some(index) = self.index.get() else {
+            return Ok(());
+        };
+        index.prepare().await.map_err(|(project_id, reason)| {
+            tracing::warn!(
+                event = "codedb_dispatch_blocked",
+                operation = self.operation,
+                project_id,
+                reason
+            );
+            RunErrorCode::IndexUnavailable
+        })?;
+        if !self.active().await {
+            return Err(RunErrorCode::Cancelled);
+        }
+        if let Role::Codemode(config) = &self.role
+            && let Some(domain) = &config.domain
+            && !domain.admission_current().await
+        {
+            return Err(RunErrorCode::Cancelled);
+        }
+        Ok(())
+    }
+
     pub(super) fn worker_operation(&self) -> Option<&str> {
         matches!(&self.role, Role::Codemode(c) if matches!(c.scope,db::activity::Scope::Worker))
             .then_some(&self.operation)
@@ -688,7 +781,7 @@ pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Gran
         ).ok()?;
         let selection = serde_json::from_str(&raw).ok()?;
         Some(Arc::new(Grant { root,#[cfg(test)] host:None,stop:OnceLock::new(),operation,selection,role,#[cfg(test)] started_ms:0,worker_channel:None,
-            claimed:AtomicBool::new(true),revoked:AtomicBool::new(false),skills:OnceLock::new(),notifications:OnceLock::new() }))
+            claimed:AtomicBool::new(true),revoked:AtomicBool::new(false),skills:OnceLock::new(),notifications:OnceLock::new(),index:OnceLock::new() }))
     }).await.ok().flatten()
 }
 

@@ -65,6 +65,7 @@ pub(crate) struct Harnesses(Arc<Inner>);
 struct Inner {
     root: PathBuf,
     scripts: Arc<toolkits::scripts::Scripts>,
+    indexes: Arc<toolkits::codedb_turns::Indexes>,
     ws: OnceLock<toolkits::codemode::supervisor::WsPublish>,
     mutation: tokio::sync::Mutex<()>,
     stop: watch::Sender<bool>,
@@ -87,6 +88,7 @@ pub(crate) fn open(data_dir: &Path) -> Result<Harnesses, String> {
     installation::recover(&root)?;
     Ok(Harnesses(Arc::new(Inner {
         scripts: toolkits::scripts::Scripts::open(root.clone()),
+        indexes: Arc::default(),
         ws: OnceLock::new(),
         root,
         mutation: tokio::sync::Mutex::new(()),
@@ -105,6 +107,19 @@ impl Drop for Lease {
     }
 }
 impl Harnesses {
+    pub(crate) fn warm_indexes(&self, projects: &[toolkits::workspace::paths::ProjectMount]) {
+        if *self.0.stop.borrow() || projects.is_empty() {
+            return;
+        }
+        if let Ok(index) = self.0.indexes.bind(&self.0.root, projects) {
+            tokio::spawn(async move {
+                if let Err((project_id, reason)) = index.prepare().await {
+                    tracing::debug!(event = "codedb_warmup_failed", project_id, reason);
+                }
+            });
+        }
+    }
+
     pub(crate) fn root(&self) -> PathBuf {
         self.0.root.clone()
     }
@@ -197,6 +212,12 @@ impl Harnesses {
                     }
                     if tools.as_ref().is_some_and(|g| g.is_codemode()) {
                         roles::codemode_ready(rec.key()).map_err(pre)?;
+                    }
+                    if let Some(grant) = &tools {
+                        grant
+                            .prepare_index(&h.0.indexes, stop.clone(), h.0.stop.subscribe())
+                            .await
+                            .map_err(pre)?;
                     }
                     let req = if let Some(grant) = &tools {
                         grant
@@ -360,6 +381,7 @@ impl Harnesses {
             counts.changed().await.map_err(|_| "store_unavailable")?;
         }
         self.0.scripts.shutdown().await?;
+        self.0.indexes.clear();
         Ok(())
     }
 }
@@ -432,5 +454,97 @@ impl Harnesses {
         )
         .await
         .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod index_gate_tests {
+    use super::toolkits::codemode::{
+        CodemodeRegistry,
+        port::{CodemodePortConfig, codemode_port},
+        roles::CodemodeRole,
+        supervisor::{NoopEvents, Supervisor},
+    };
+    use super::toolkits::workspace::paths::{PathPolicy, ProjectMount};
+    use super::*;
+    use crate::db::activity::Scope;
+
+    #[tokio::test]
+    async fn invalid_source_fails_before_provider_dispatch() {
+        let dir = tempfile::tempdir().expect("Host root");
+        let root = dir.path().canonicalize().expect("canonical Host root");
+        let host = super::open(&root).expect("fixture Host");
+        let source = root.join("checkout");
+        std::fs::create_dir(&source).expect("checkout directory without a Git view");
+        std::fs::create_dir_all(root.join("tools/bin")).expect("tool directory");
+        std::fs::write(root.join("tools/bin/codedb"), b"fixture").expect("enable test admission");
+        let db = rusqlite::Connection::open(root.join("host.sqlite3")).expect("fixture database");
+        db.execute_batch(
+            "CREATE TABLE subagent_runs(id TEXT PRIMARY KEY, status TEXT);
+             INSERT INTO subagent_runs VALUES ('run', 'running');",
+        )
+        .expect("active subagent grant");
+        drop(db);
+        let cwd = root.join("subagent-run");
+        std::fs::create_dir(&cwd).expect("provider scratch");
+        let selection = sakti_protocol::AgentSelection {
+            profile_id: None,
+            configuration: sakti_protocol::AgentConfiguration {
+                agent_id: "pi".into(),
+                model: None,
+                options: Default::default(),
+            },
+        };
+        let config = CodemodePortConfig {
+            scope: Scope::Subagent,
+            conversation_id: "run".into(),
+            turn_id: "run".into(),
+            policy: Arc::new(PathPolicy {
+                role: CodemodeRole::SubagentExplore,
+                host_data_dir: root.clone(),
+                home_dir: None,
+                projects: vec![ProjectMount {
+                    project_id: "project".into(),
+                    name: "Project".into(),
+                    worktree_root: source,
+                    pinned_commit: None,
+                }],
+                other_registered_project_roots: vec![],
+                allowed_external_roots: Some(vec![]),
+            }),
+            registry: Arc::new(CodemodeRegistry::default()),
+            domain: None,
+            index: None,
+            events: Arc::new(NoopEvents),
+            supervisor: Supervisor::with_helper_bin(
+                &root,
+                &std::env::current_exe().expect("trusted fixture executable"),
+            )
+            .expect("helper placeholder never launches"),
+        };
+        let port = codemode_port(&host, "run", selection.clone(), config);
+        let (_cancel, stop) = tokio::sync::watch::channel(false);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let error = port(
+            sakti_runtime_contract::RunRequest {
+                attempt_id: "run".into(),
+                selection,
+                data_dir: root,
+                cwd,
+                purpose: RunPurpose::Subagent,
+                instructions: String::new(),
+                history: vec![],
+                prompt: "Inspect the project.".into(),
+            },
+            tx,
+            stop,
+        )
+        .await
+        .expect_err("an invalid source cannot admit a provider");
+        assert_eq!(error.code, E::IndexUnavailable);
+        assert_eq!(
+            error.dispatch,
+            sakti_runtime_contract::DispatchState::NotDispatched
+        );
     }
 }

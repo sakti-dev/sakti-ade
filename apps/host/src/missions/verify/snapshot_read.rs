@@ -10,7 +10,7 @@ use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::RunPort;
 use tokio::sync::watch;
 
-use super::{Service, git, id, review, stopped, store::Snapshot};
+use super::{Service, git, id, stopped, store::Snapshot};
 
 pub(crate) type SnapshotRead = Arc<
     dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Result<String, &'static str>> + Send>>
@@ -24,7 +24,7 @@ pub(crate) type SnapshotGrant =
     Arc<dyn Fn(&str, &AgentSelection, SnapshotRead) -> RunPort + Send + Sync>;
 
 const CALLS: usize = 8;
-const TOTAL: usize = 48 * 1024;
+pub(super) const TOTAL: usize = 48 * 1024;
 const REVOKED: &str = "review_read_revoked";
 const BUDGET: &str = "review_read_budget";
 const DENIED: &str = "review_read_denied";
@@ -163,61 +163,4 @@ impl Scope {
     }
 }
 
-// Model-selected paths follow the stricter visible-source policy, not the
-// broader policy for a human attaching a known hidden workflow document.
-pub(super) fn allowed(path: &str) -> bool {
-    if path.len() > 512
-        || path.contains(['\\', ':'])
-        || path.chars().any(char::is_control)
-        || !review::evidence_safe(path)
-    {
-        return false;
-    }
-    path.to_ascii_lowercase().split('/').all(|part| {
-        let ext = part.rsplit_once('.').map_or("", |(_, ext)| ext);
-        let config = matches!(
-            ext,
-            "ini" | "cfg" | "conf" | "json" | "jsonc" | "toml" | "yaml" | "yml" | "properties"
-        ) && (part.starts_with("config.")
-            || part.starts_with("settings.")
-            || part.starts_with("appsettings.")
-            || part.contains(".local."));
-        !config
-            && !part.is_empty()
-            && part.trim() == part
-            && !part.starts_with(['.', '~'])
-            && !part.starts_with("id_")
-            && !part.starts_with("auth.")
-            && ![
-                "secret",
-                "credential",
-                "password",
-                "token",
-                "api_key",
-                "api-key",
-                "apikey",
-                "private_key",
-            ]
-            .iter()
-            .any(|marker| part.contains(*marker))
-            && !matches!(part, "config" | "passwd" | "kubeconfig")
-            && !matches!(
-                ext,
-                "env"
-                    | "tfstate"
-                    | "pem"
-                    | "der"
-                    | "key"
-                    | "p8"
-                    | "p12"
-                    | "pfx"
-                    | "kdbx"
-                    | "jks"
-                    | "crt"
-                    | "cer"
-                    | "sqlite"
-                    | "sqlite3"
-                    | "db"
-            )
-    })
-}
+pub(super) use super::evidence::allowed_path as allowed;

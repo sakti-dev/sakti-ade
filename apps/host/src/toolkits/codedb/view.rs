@@ -17,15 +17,16 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
 };
 use tokio::{io::AsyncReadExt, process::Command};
 
 const PATH_BYTES: usize = 2 * 1024 * 1024;
-const FILE_BYTES: u64 = 2 * 1024 * 1024;
-const TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_FILES: usize = 16_384;
+pub(crate) const FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_FILES: usize = 16_384;
 
-pub(super) fn allowed(path: &str) -> bool {
+pub(crate) fn allowed(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 2048
         && path.split('/').count() <= 64
@@ -66,6 +67,10 @@ pub(super) struct Manifest {
 }
 
 impl Manifest {
+    pub(super) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
     pub(super) fn contains(&self, path: &str, directory: bool) -> bool {
         if !directory {
             return self.files.contains(path);
@@ -83,12 +88,23 @@ pub(super) struct Lease {
 impl Lease {
     pub(super) fn acquire(scope: &Scope) -> Result<Self> {
         scope.verify()?;
-        let cache = scope.data.join("tools/codedb");
+        let tools = scope.data.join("tools");
+        match fs::DirBuilder::new().mode(0o700).create(&tools) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        if !safe_directory(&tools) {
+            return Err(Failure::Scope);
+        }
+        let cache = tools.join("codedb");
         directory(&cache)?;
-        let key = format!(
-            "{:x}",
-            Sha256::digest(scope.tree.as_os_str().as_encoded_bytes())
-        );
+        let mut key = Sha256::new();
+        key.update(scope.tree.as_os_str().as_encoded_bytes());
+        if let Some(commit) = &scope.commit {
+            key.update([0]);
+            key.update(commit);
+        }
+        let key = format!("{:x}", key.finalize());
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
@@ -196,7 +212,7 @@ impl Lease {
                 Ok(())
             }
         )?;
-        if !output.ends_with(&[0]) || !child.wait().await?.success() {
+        if (!output.is_empty() && !output.ends_with(&[0])) || !child.wait().await?.success() {
             return Err(Failure::Cold);
         }
         Ok(output)
@@ -232,13 +248,46 @@ impl Lease {
         Ok(visible)
     }
 
-    pub(super) async fn capture(&self, scope: &Scope, publish: bool) -> Result<Manifest> {
+    pub(super) async fn unchanged(
+        self: &Arc<Self>,
+        scope: &Scope,
+        manifest: &Manifest,
+    ) -> Result<bool> {
+        if scope.commit.is_some() {
+            scope.verify()?;
+            return Ok(true);
+        }
+        Ok(self.capture(scope, false).await? == *manifest)
+    }
+
+    pub(super) async fn capture(
+        self: &Arc<Self>,
+        scope: &Scope,
+        publish: bool,
+    ) -> Result<Manifest> {
         scope.verify()?;
         let source = self.source();
         if publish {
             directory(&source)?;
             directory(&self.home())?;
             fs::write(self.home().join("config"), b"max_versions = 1\n")?;
+        }
+        if let Some(pin) = &scope.commit {
+            let root = scope.tree.clone();
+            let pin = pin.clone();
+            let lease = self.clone();
+            let project = scope.project_pinned.ok_or(Failure::Scope)?;
+            let manifest = tokio::task::spawn_blocking(move || {
+                let files = project(&root, &pin, &lease.source())?;
+                Ok::<_, Failure>(Manifest {
+                    files,
+                    digest: Sha256::digest(pin).into(),
+                })
+            })
+            .await
+            .map_err(|_| Failure::Unavailable)??;
+            scope.verify()?;
+            return Ok(manifest);
         }
         let candidates = self.visible(scope).await?;
         let mut cache_dirs = BTreeMap::new();
@@ -289,9 +338,6 @@ impl Lease {
                 File::create_new(target)?.write_all(&bytes)?;
             }
             files.insert(path.to_owned());
-        }
-        if files.is_empty() {
-            return Err(Failure::Cold);
         }
         scope.verify()?;
         Ok(Manifest {

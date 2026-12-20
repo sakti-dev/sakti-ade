@@ -71,6 +71,18 @@ impl Services {
         .await
         .map_err(|_| "Service startup failed")??;
         let plan_runtime = runtime.clone();
+        let project_index_host = runtime.clone();
+        plan.harness
+            .warm_index
+            .set(Arc::new(move |project| {
+                project_index_host.warm_indexes(&[toolkits::workspace::paths::ProjectMount {
+                    name: project.name.clone(),
+                    project_id: project.project_id.clone(),
+                    worktree_root: project.root_path.clone().into(),
+                    pinned_commit: None,
+                }]);
+            }))
+            .map_err(|_| "Plan index Host already set")?;
         plan.harness
             .plan_tools
             .set(Arc::new(move |turn, projects, selection| {
@@ -122,6 +134,18 @@ impl Services {
                 &data,
                 build_ports(data.clone(), specify.clone(), build_missions),
             )?);
+            let index_host = unified_runtime.clone();
+            builds
+                .warm_indexes
+                .set(Arc::new(move |project_id, worktree_root| {
+                    index_host.warm_indexes(&[toolkits::workspace::paths::ProjectMount {
+                        name: project_id.clone(),
+                        project_id,
+                        worktree_root,
+                        pinned_commit: None,
+                    }]);
+                }))
+                .map_err(|_| "Build index Host already set")?;
             let weak = Arc::downgrade(&builds);
             specify.install_unified(
                 Arc::new(move |turn| {

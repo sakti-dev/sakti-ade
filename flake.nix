@@ -83,6 +83,7 @@
       in {
         devShells.default = shell [ pkgs.forge pkgs.uv pkgs.oxfmt pkgs.oxlint pkgs.util-linux ] {
           CARGO = "${nshCargo}";
+          SAKTI_CODEDB_BIN = "${production.codedb}/bin/codedb";
           # pkg-config inputs for the custom NSH Linux host and its GTK picker.
           buildInputs = nshRuntimeLibraries;
           shellHook = ''
@@ -92,7 +93,9 @@
             export XDG_DATA_DIRS="${pkgs.gtk4}/share/gsettings-schemas/${pkgs.gtk4.name}''${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
           '';
         };
-        devShells.cargo = shell [] {};
+        devShells.cargo = shell [] {
+          SAKTI_CODEDB_BIN = "${production.codedb}/bin/codedb";
+        };
       } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
         packages = {
           default = production.sakti;

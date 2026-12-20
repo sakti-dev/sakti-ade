@@ -3,6 +3,7 @@
 mod chat;
 mod check;
 pub(crate) mod codemode;
+use crate::harnesses::codedb::evidence;
 mod git;
 mod http;
 mod review;
@@ -20,6 +21,7 @@ use crate::lifecycle_contract::RequestId;
 pub(crate) use http::router;
 pub(crate) use review::{Ports, ReviewPort, ReviewRequest, ReworkPort, ReworkRequest};
 pub(crate) use snapshot_read::{SnapshotGrant, SnapshotRead};
+
 pub(crate) use store::SCHEMA;
 pub(crate) const CHAT_SCHEMA: &str =
     include_str!("../../../sql/migrations/startup-verify-chat.sql");

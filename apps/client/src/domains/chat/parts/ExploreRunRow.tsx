@@ -33,7 +33,7 @@ export function ExploreRunRow(props: { run: ExploreRun; onOpen: (run: ExploreRun
       class="min-w-0 flex-row items-center gap-2 rounded-md border border-border bg-card px-2 py-1.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
       onPress={() => props.onOpen(props.run)}
     >
-      <ActivityIcon name="explore" failed={failed()} />
+      <ActivityIcon name="subagent" failed={failed()} />
       <View class="min-w-0 flex-1">
         <Text
           class={

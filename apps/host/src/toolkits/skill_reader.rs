@@ -289,6 +289,7 @@ mod tests {
             revoked: AtomicBool::new(false),
             skills: OnceLock::new(),
             notifications: OnceLock::new(),
+            index: OnceLock::new(),
         });
         let mut session = Session::new(&grant, "session");
         let hint = grant.command_skill_hint().unwrap();

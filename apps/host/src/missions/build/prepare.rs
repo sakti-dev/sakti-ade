@@ -218,7 +218,19 @@ impl Builds {
                 break;
             }
             match self.member(&b, p, stop).await {
-                Ok(()) => store::mark(self, &b.build_id, &p.project_id, S::Ready, None).await?,
+                Ok(()) => {
+                    store::mark(self, &b.build_id, &p.project_id, S::Ready, None).await?;
+                    if let Some(warm) = self.warm_indexes.get() {
+                        warm(
+                            p.project_id.clone(),
+                            self.data
+                                .join("missions")
+                                .join(mid)
+                                .join("worktrees")
+                                .join(&p.project_id),
+                        );
+                    }
+                }
                 Err(E::HostInterrupted) => {
                     interrupted = true;
                     break;

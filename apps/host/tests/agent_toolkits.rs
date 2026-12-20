@@ -12,6 +12,51 @@ use support::{Case, MISSION, fixture, id, turn, until};
 const PLAN: &str = "/v1/plan/turns";
 
 #[tokio::test]
+async fn scoped_captain_uses_the_ready_index_and_workspace_reader() {
+    let case = Case::new();
+    case.repositories();
+    std::fs::write(
+        case.0.join("API/indexed.ts"),
+        "export function IndexFixture() { return 1; }\n",
+    )
+    .unwrap();
+    let host = Host::start(&case).await;
+    let project = host
+        .post("/v1/projects", &json!({"path":case.0.join("API")}), 201)
+        .await;
+    let request = id();
+    host.post(
+        PLAN,
+        &json!({
+            "request_id":request, "text":"plan-indexed", "project_ids":[project["project_id"]]
+        }),
+        202,
+    )
+    .await;
+    let state = host
+        .poll("/v1/plan", |v| {
+            v["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|turn| turn["request_id"] == request && turn["status"] != "running")
+        })
+        .await;
+    let turn = state["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|turn| turn["request_id"] == request)
+        .unwrap();
+    assert_eq!(
+        turn["assistant_text"], "Indexed checkout inspected.",
+        "{turn}"
+    );
+    assert_eq!(turn["status"], "completed", "{turn}");
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn model_preferences_persist_and_a_custom_id_is_selected_by_the_provider() {
     let case = Case::new();
     std::fs::write(case.0.join("role-proof"), "").unwrap();

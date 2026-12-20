@@ -309,6 +309,7 @@ fn code(value: String) -> &'static str {
     const KNOWN: &[&str] = &[
         "auth_required",
         "runtime_unavailable",
+        "index_unavailable",
         "unsupported_configuration",
         "policy_unsupported",
         "protocol_error",

@@ -381,7 +381,24 @@ impl Fixture {
             )
             .await;
         assert_eq!(code as u64, row["status"].as_u64().unwrap(), "{row}");
-        assert_eq!(body, row["response_body"], "{}", row["name"]);
+        let mut expected = row["response_body"].clone();
+        let attempt = expected["attempt_id"].as_str().map(str::to_owned);
+        if let Some(attempt) = attempt
+            && let Some(replies) = expected.get_mut("replies").and_then(Value::as_array_mut)
+        {
+            for reply in replies {
+                let operation: String = self
+                    .db
+                    .query_row(
+                        "SELECT operation_id FROM worker_runs WHERE attempt_id=? AND generation=?",
+                        rusqlite::params![attempt, reply["generation"].as_u64().unwrap()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                reply["operation_id"] = json!(operation);
+            }
+        }
+        assert_eq!(body, expected, "{}", row["name"]);
     }
 }
 

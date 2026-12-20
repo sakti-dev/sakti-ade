@@ -69,6 +69,7 @@ pub enum PlanTurnStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanTurnErrorCode {
+    IndexUnavailable,
     HarnessUnavailable,
     HarnessAuthRequired,
     HarnessFailed,

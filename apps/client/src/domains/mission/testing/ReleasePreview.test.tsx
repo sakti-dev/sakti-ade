@@ -369,6 +369,28 @@ test("release fixture lets the Leader recover interrupted Build preparation", as
   expect(app.shows("Retry remaining worktrees")).toBe(false);
 });
 
+test("Worker release preview resolves permission inside the streamed timeline", async () => {
+  const app = await open("./ReleasePreview.tsx", {
+    width: 1120,
+    height: 1050,
+    platform: "linux",
+    reducedMotion: true,
+  });
+  await app.press("label:Scenario");
+  await app.press("Worker · waiting for permission");
+  await app.press("label:Open Worker: API implementation");
+  await app.waitFor("Permission requested");
+  await app.waitFor("label:Read 1 file, changed 1 file");
+  expect(app.shows("label:Ran 1 command")).toBe(false);
+  await app.press("Approve once");
+  await app.waitFor("label:Worked for 7s");
+  await app.waitFor(
+    "Permission granted. I ran the fixture generator and resumed the focused tests.",
+  );
+  await app.press("label:Worked for 7s");
+  await app.waitFor("label:Ran 1 command");
+});
+
 test("release fixture shows activity details and the hover timestamp", async () => {
   const app = await open("./ReleasePreview.tsx", {
     width: 1120,
@@ -387,17 +409,19 @@ test("release fixture shows activity details and the hover timestamp", async () 
   await app.press("Worked for 2m 9s");
   expect(app.shows("Completed")).toBe(false);
   expect(app.texts().filter((text) => text === "Interrupted").length).toBe(interruptionNotices);
-  await app.press("Read file · desktop/release.md");
-  expect(app.texts().some((text) => text.includes('"status": "interrupted"'))).toBe(true);
-  await app.press("Read file · desktop/release.md");
-  await app.press("Thinking");
+  await app.press("label:Read 2 files");
+  await app.press("label:read · desktop/release.md");
+  expect(app.shows("interrupted")).toBe(true);
+  await app.press("label:read · desktop/release.md");
+  await app.press("label:Thought");
   await app.waitFor("I’ll check the API and Desktop release blockers before proposing work.");
-  await app.press("Thinking");
+  await app.press("label:Thought");
   expect(app.shows("I’ll check the API and Desktop release blockers before proposing work.")).toBe(
-    false,
+    true,
   );
-  await app.press("Read file · docs/release.md");
-  expect(app.texts().some((text) => text.includes('"path": "docs/release.md"'))).toBe(true);
+  await app.waitFor("label:codemode · Inspect release readiness");
+  await app.press("label:read · docs/release.md");
+  expect(app.shows("completed")).toBe(true);
   await app.press("Worked for 2m 9s");
 });
 

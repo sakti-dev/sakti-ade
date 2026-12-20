@@ -7,7 +7,7 @@ use super::{
     view::{Lease, Manifest},
 };
 use serde_json::{Value, json};
-use std::{os::fd::AsRawFd, process::Stdio, time::Duration};
+use std::{os::fd::AsRawFd, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -19,13 +19,13 @@ pub(super) const DEADLINE: Duration = Duration::from_secs(12);
 const RESPONSE: usize = 512 * 1024;
 const REVISION: &str = "2025-06-18";
 
-pub(super) struct Broker {
+pub(crate) struct Broker {
     scope: Option<Scope>,
     active: Option<Backend>,
 }
 
 impl Broker {
-    pub(super) fn new(scope: Option<Scope>) -> Self {
+    pub(crate) fn new(scope: Option<Scope>) -> Self {
         Self {
             scope,
             active: None,
@@ -39,31 +39,43 @@ impl Broker {
         }
     }
 
-    pub(super) async fn call(
-        &mut self,
-        call: Call,
-        dispatched: Option<oneshot::Sender<()>>,
-    ) -> Result<String> {
-        if let Some(active) = self.active.as_ref() {
+    pub(crate) async fn prepare(&mut self) -> Result<()> {
+        if let Some(active) = self.active.as_mut() {
             let scope = self.scope.as_ref().ok_or(Failure::Unavailable)?;
-            if active.lease.capture(scope, false).await? != active.manifest {
+            if active.child.try_wait()?.is_some()
+                || !active.lease.unchanged(scope, &active.manifest).await?
+                || !active.ready().await.unwrap_or(false)
+            {
                 self.stop().await;
             }
         }
         let scope = self.scope.as_ref().ok_or(Failure::Unavailable)?;
         if self.active.is_none() {
-            let lease = Lease::acquire(scope)?;
+            let lease = Arc::new(Lease::acquire(scope)?);
             let manifest = lease.capture(scope, true).await?;
-            call.check_paths(&manifest)?;
-            let active = self.active.insert(Backend::start(scope, lease, manifest)?);
+            let mut active = Backend::start(scope, lease, manifest)?;
             active.initialize().await?;
+            if !active.lease.unchanged(scope, &active.manifest).await? {
+                return Err(Failure::Stale);
+            }
+            self.active = Some(active);
         }
+        Ok(())
+    }
+
+    pub(crate) async fn call(
+        &mut self,
+        call: Call,
+        dispatched: Option<oneshot::Sender<()>>,
+    ) -> Result<String> {
+        self.prepare().await?;
+        let scope = self.scope.as_ref().ok_or(Failure::Unavailable)?;
         let active = self.active.as_mut().ok_or(Failure::Unavailable)?;
         call.check_paths(&active.manifest)?;
         let text = active.tool(call.name, call.args, dispatched).await?;
         // Includes rechecking .git, current linked checkout, pin, the ignore
         // inventory, file identities and bytes, even for global symbol queries.
-        if active.lease.capture(scope, false).await? != active.manifest {
+        if !active.lease.unchanged(scope, &active.manifest).await? {
             return Err(Failure::Stale);
         }
         Ok(text)
@@ -74,7 +86,7 @@ struct Backend {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    lease: Lease,
+    lease: Arc<Lease>,
     manifest: Manifest,
     seq: u64,
 }
@@ -95,7 +107,7 @@ fn command(scope: &Scope, lease: &Lease) -> Result<Command> {
 }
 
 impl Backend {
-    fn start(scope: &Scope, lease: Lease, manifest: Manifest) -> Result<Self> {
+    fn start(scope: &Scope, lease: Arc<Lease>, manifest: Manifest) -> Result<Self> {
         scope.verify()?;
         let source = lease.source();
         let home = lease.home();
@@ -191,23 +203,26 @@ impl Backend {
         }
         self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .await?;
-        // The pin serves MCP before its scan completes. A "ready" phase
-        // alone can precede the first scan or describe an empty index.
         for _ in 0..60 {
-            let status = self.tool("codedb_status", json!({}), None).await?;
-            if status.lines().any(|line| line.trim() == "scan: ready")
-                && status.lines().any(|line| {
-                    line.trim()
-                        .strip_prefix("outlines:")
-                        .and_then(|count| count.trim().parse::<usize>().ok())
-                        .is_some_and(|count| count > 0)
-                })
-            {
+            if self.ready().await? {
                 return Ok(());
             }
             sleep(Duration::from_millis(100)).await;
         }
         Err(Failure::Cold)
+    }
+
+    async fn ready(&mut self) -> Result<bool> {
+        // The MCP handshake can finish while the initial scan is still walking.
+        let status = self.tool("codedb_status", json!({}), None).await?;
+        Ok(status.lines().any(|line| line.trim() == "scan: ready")
+            && status.lines().any(|line| {
+                line.trim()
+                    .strip_prefix("files:")
+                    .or_else(|| line.trim().strip_prefix("outlines:"))
+                    .and_then(|count| count.trim().parse::<usize>().ok())
+                    .is_some_and(|count| count > 0 || self.manifest.is_empty())
+            }))
     }
 
     async fn tool(

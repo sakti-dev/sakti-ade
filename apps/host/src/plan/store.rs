@@ -138,7 +138,7 @@ impl Store {
                         request_id: row.get(1)?,
                         status: decode_enum(2, row.get(2)?)?,
                         findings_text: row.get(3)?,
-                        error_code: decode_error(row)?,
+                        error_code: decode_error(&tx, row, &row.get::<_, String>(1)?)?,
                         error_project_id: row.get(5)?,
                         project_scope: read_scope(&tx, &id)?,
                     })
@@ -347,6 +347,8 @@ impl Store {
             Some(HarnessTimeout) => ("failed", Some("harness_timeout")),
             Some(ReplyTooLarge) => ("failed", Some("reply_too_large")),
             Some(ProjectUnavailable) => ("failed", Some("project_unavailable")),
+            // Older Plan tables admit a fixed set of transport error codes.
+            Some(IndexUnavailable) => ("failed", Some("harness_unavailable")),
         };
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -366,6 +368,12 @@ impl Store {
                  WHERE request_id=?1 AND status='running'",
                 params![request_id, status, code, project],
             )?)?;
+            if error == Some(IndexUnavailable) {
+                tx.execute(
+                    "INSERT INTO plan_index_failures(request_id) VALUES (?)",
+                    [&request_id],
+                )?;
+            }
             db::activity::finish(&tx, db::activity::Scope::Plan, &request_id)?;
             if let Some(link) = exploration {
                 // The composite FK checks that a Project error identifies a saved member.
@@ -621,10 +629,24 @@ fn read_scope(conn: &Connection, id: &str) -> rusqlite::Result<Vec<PlanProject>>
         .collect()
 }
 
-fn decode_error(row: &Row<'_>) -> rusqlite::Result<Option<PlanTurnErrorCode>> {
-    row.get::<_, Option<String>>(4)?
-        .map(|text| decode_enum(4, text))
-        .transpose()
+fn decode_error(
+    conn: &Connection,
+    row: &Row<'_>,
+    request_id: &str,
+) -> rusqlite::Result<Option<PlanTurnErrorCode>> {
+    let Some(code) = row.get::<_, Option<String>>(4)? else {
+        return Ok(None);
+    };
+    if code == "harness_unavailable"
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plan_index_failures WHERE request_id=?)",
+            [request_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(Some(PlanTurnErrorCode::IndexUnavailable));
+    }
+    decode_enum(4, code).map(Some)
 }
 
 fn decode_turn(conn: &Connection, row: &Row<'_>, observed: bool) -> rusqlite::Result<PlanTurn> {
@@ -646,12 +668,12 @@ fn decode_turn(conn: &Connection, row: &Row<'_>, observed: bool) -> rusqlite::Re
         None => Vec::new(),
     };
     Ok(PlanTurn {
+        error_code: decode_error(conn, row, &id)?,
         request_id: id,
         status,
         activity,
         user_text: row.get(2)?,
         assistant_text: row.get(3)?,
-        error_code: decode_error(row)?,
         error_project_id: row.get(5)?,
         project_scope,
         exploration_id,
@@ -785,6 +807,46 @@ mod tests {
         store.accept(matching.clone()).await?;
         let (_, resume) = store.answer(matching.request_id, true).await?.unwrap();
         assert_eq!(resume.unwrap().session_id, "opaque");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn index_failure_commits_without_losing_the_accepted_message() -> rusqlite::Result<()> {
+        let (_db, store) = Database::create()?;
+        let project = register(&store, "member").await?;
+        let request = SubmitPlanTurn {
+            request_id: Uuid::new_v4().to_string(),
+            text: "read project".into(),
+            project_ids: vec![project],
+            agent_selection: None,
+        };
+        let Acceptance::New(turn) = store.accept(request.clone()).await? else {
+            panic!("scoped turn must be accepted");
+        };
+        let exploration = turn.exploration_id.expect("scoped exploration");
+        store
+            .finish(
+                request.request_id.clone(),
+                Some(PlanTurnErrorCode::IndexUnavailable),
+                None,
+                Decision::Automatic,
+                NativePlan::default(),
+                tokio::sync::watch::channel(false).1,
+            )
+            .await?;
+        let Acceptance::Replay(saved) = store.accept(request).await? else {
+            panic!("completed admission failure must replay without dispatch");
+        };
+        assert_eq!(saved.user_text, "read project");
+        assert_eq!(saved.error_code, Some(PlanTurnErrorCode::IndexUnavailable));
+        assert_eq!(
+            store
+                .exploration(exploration)
+                .await?
+                .expect("exploration")
+                .error_code,
+            Some(PlanTurnErrorCode::IndexUnavailable),
+        );
         Ok(())
     }
 

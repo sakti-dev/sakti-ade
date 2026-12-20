@@ -9,12 +9,14 @@ import { ExploreRunTabs } from "~/domains/chat/components/ExploreRunTabs";
 import { useChatStream } from "~/domains/chat/useChatStream";
 import { useCaptainProposals } from "./hooks/useCaptainProposals";
 import type { useModelPicker } from "~/domains/agents/useModelPicker";
+import { ActionButton } from "~/shared/ui/plan-controls";
 
 const turnFeedback = {
   harness_unavailable:
     "The selected runtime is unavailable. Check Providers or choose another model.",
   harness_auth_required:
     "The selected runtime needs authentication. Check Providers before sending again.",
+  index_unavailable: "Could not index the project. Check the checkout and try again.",
   harness_failed: "The runtime couldn’t finish the reply. You can send a new message.",
   harness_timeout: "The runtime took too long. You can send a new message.",
   reply_too_large: "The reply exceeded the limit. Try asking a narrower question.",
@@ -40,8 +42,19 @@ export function CaptainScreen(props: {
 }) {
   const entrance = createMotion({ enter: "fadeInUp", duration: 240 });
   const picker = props.picker;
-  const { turns, draft, link, sending, notice, running, canSend, send, defaultSelection, refresh } =
-    props.conversation;
+  const {
+    turns,
+    draft,
+    link,
+    sending,
+    notice,
+    running,
+    canSend,
+    canRetryIndex,
+    send,
+    defaultSelection,
+    refresh,
+  } = props.conversation;
   const defaultRuntime = computed(() => defaultSelection()?.configuration.agent_id);
   const availableDefault = () => {
     const agentId = defaultRuntime();
@@ -127,20 +140,31 @@ export function CaptainScreen(props: {
                   </Each>
                 }
                 afterReply={
-                  <If when={proposalFor(turn().request_id)}>
-                    {(proposal) => (
-                      <Each of={[proposal().proposal_id]} key={(id) => id}>
-                        {() => (
-                          <MissionProposalCard
-                            initial={proposal()}
-                            compact
-                            onOpenDocument={openDocument}
-                            onOpenMission={props.onOpenMission}
-                          />
-                        )}
-                      </Each>
-                    )}
-                  </If>
+                  <>
+                    <If when={canRetryIndex(turn())}>
+                      <View class="items-start">
+                        <ActionButton
+                          label="Retry message"
+                          variant="secondary"
+                          onPress={() => void send(turn())}
+                        />
+                      </View>
+                    </If>
+                    <If when={proposalFor(turn().request_id)}>
+                      {(proposal) => (
+                        <Each of={[proposal().proposal_id]} key={(id) => id}>
+                          {() => (
+                            <MissionProposalCard
+                              initial={proposal()}
+                              compact
+                              onOpenDocument={openDocument}
+                              onOpenMission={props.onOpenMission}
+                            />
+                          )}
+                        </Each>
+                      )}
+                    </If>
+                  </>
                 }
               />
             )}

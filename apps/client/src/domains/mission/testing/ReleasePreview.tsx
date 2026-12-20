@@ -4,6 +4,7 @@ import { ChoiceField } from "~/domains/agents/controls";
 import { WorkspacePage } from "~/pages/WorkspacePage";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { createReleasePreview, scenarios, type Scenario } from "./release-fixtures";
+import type { StreamTarget } from "~/domains/chat/stream-wire";
 
 const outcomes: Record<string, { label: string; next: string }> = {
   "mission-3": { label: "Simulate findings", next: "rework" },
@@ -26,20 +27,60 @@ function ReleasePreview() {
     scenario: initialScenario,
     data: createReleasePreview(initialScenario),
   });
-  const permission = signal(false);
   globalThis.fetch = (input, init) => state().data.fetch(input, init);
+  Object.defineProperty(globalThis, "WebSocket", {
+    configurable: true,
+    value: class PreviewSocket {
+      readyState = 0;
+      onopen?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      private timer?: ReturnType<typeof setInterval>;
+      private readonly fixture = state().data;
+
+      constructor() {
+        queueMicrotask(() => {
+          if (this.readyState !== 0) return;
+          this.readyState = 1;
+          this.onopen?.();
+        });
+      }
+
+      send(data: string) {
+        const message: StreamTarget & { type: string; after_seq?: number } = JSON.parse(data);
+        if (message.type === "ping") {
+          this.deliver({ event: { type: "pong" } });
+          return;
+        }
+        if (message.type !== "subscribe") return;
+        clearInterval(this.timer);
+        let cursor = message.after_seq ?? 0;
+        const publish = () => {
+          const events = this.fixture.stream(message);
+          for (const event of events.slice(cursor)) {
+            cursor = event.seq;
+            this.deliver(event);
+          }
+        };
+        this.timer = setInterval(publish, 100);
+        publish();
+      }
+
+      private deliver(frame: unknown) {
+        if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(frame) });
+      }
+
+      close() {
+        this.readyState = 3;
+        clearInterval(this.timer);
+      }
+    },
+  });
 
   function select(value: string) {
     const scenario = scenarios.find((entry) => entry.value === value);
     if (!scenario) return;
     const data = createReleasePreview(scenario);
     state.update(({ version }) => ({ version: version + 1, scenario, data }));
-    permission.set(data.permissionPending);
-  }
-
-  function permissionDecision(allowed: boolean) {
-    state().data.changePermission(allowed);
-    permission.set(false);
   }
 
   return (
@@ -53,14 +94,6 @@ function ReleasePreview() {
           disabled={false}
           onChange={select}
         />
-        <If when={permission()}>
-          <ActionButton label="Simulate allow once" onPress={() => permissionDecision(true)} />
-          <ActionButton
-            label="Simulate deny"
-            variant="secondary"
-            onPress={() => permissionDecision(false)}
-          />
-        </If>
         <If when={outcomes[state().scenario.value]}>
           {(outcome) => (
             <ActionButton label={outcome().label} onPress={() => select(outcome().next)} />

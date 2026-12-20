@@ -3,6 +3,20 @@ let
   inherit (pkgs) lib;
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
   runtimeTools = with pkgs; [ git uv nodejs bubblewrap libsecret ];
+  codedbAsset = if pkgs.stdenv.hostPlatform.isAarch64 then {
+    name = "codedb-linux-arm64";
+    sha256 = "2d22727fc19df2e361ba200ff6fddfeaa68a32c866ea8a4bd7f74ffd2e216b54";
+  } else {
+    name = "codedb-linux-x86_64";
+    sha256 = "c79f0175b3e32fb45f4991bb6721b4b9ceb26419831a1baeddddf2b5c920f5d8";
+  };
+  codedbSource = pkgs.fetchurl {
+    url = "https://github.com/justrach/codedb/releases/download/v0.2.5866/${codedbAsset.name}";
+    inherit (codedbAsset) sha256;
+  };
+  codedb = pkgs.runCommand "sakti-codedb-0.2.5866" {} ''
+    install -Dm755 ${codedbSource} "$out/bin/codedb"
+  '';
 
   host = pkgs.rustPlatform.buildRustPackage {
     pname = "sakti-host";
@@ -18,7 +32,8 @@ let
     nativeBuildInputs = [ pkgs.makeWrapper pkgs.pkg-config pkgs.clang ];
     buildInputs = [ pkgs.sqlite ];
     postFixup = ''
-      wrapProgram "$out/bin/sakti-host" --suffix PATH : ${lib.makeBinPath runtimeTools}
+      wrapProgram "$out/bin/sakti-host" --suffix PATH : ${lib.makeBinPath runtimeTools} \
+        --set-default SAKTI_CODEDB_BIN ${codedb}/bin/codedb
     '';
     meta.mainProgram = "sakti-host";
   };
@@ -134,5 +149,5 @@ let
   '';
 in
 {
-  inherit sakti host;
+  inherit sakti host codedb;
 }

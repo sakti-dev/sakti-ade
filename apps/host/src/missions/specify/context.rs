@@ -57,6 +57,7 @@ pub(super) fn initial(m: &Mission) -> MissionTurn {
         Some(P::HarnessAuthRequired) => Some(E::HarnessAuthRequired),
         Some(P::HarnessTimeout) => Some(E::HarnessTimeout),
         Some(P::ReplyTooLarge) => Some(E::ReplyTooLarge),
+        Some(P::IndexUnavailable) => Some(E::IndexUnavailable),
         Some(P::HostInterrupted) => Some(E::HostInterrupted),
         Some(P::ProjectUnavailable | P::HarnessFailed) => Some(E::HarnessFailed),
         None => None,

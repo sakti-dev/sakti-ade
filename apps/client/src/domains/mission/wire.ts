@@ -161,6 +161,7 @@ export function proposal(x: unknown): x is Proposal {
 }
 const failures = [
   "harness_unavailable",
+  "index_unavailable",
   "harness_auth_required",
   "harness_failed",
   "harness_timeout",

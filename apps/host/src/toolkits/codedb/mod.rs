@@ -1,12 +1,13 @@
 //! A separate stdio endpoint, not a grant to the Plan/Specify toolkit port.
 //! Discovery is local. Only checked calls can start the upstream process.
-mod backend;
+pub(super) mod backend;
+pub(crate) mod evidence;
 mod isolation;
 mod protocol;
-mod schema;
-mod scope;
+pub(super) mod schema;
+pub(super) mod scope;
 pub(crate) mod terminal;
-mod view;
+pub(super) mod view;
 
 use std::{
     ffi::OsString,
@@ -108,7 +109,7 @@ pub(crate) async fn entry() -> Option<ExitCode> {
 
 // Only these stable classifications may cross the provider boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Failure {
+pub(crate) enum Failure {
     Unavailable,
     Busy,
     Cold,
@@ -123,7 +124,7 @@ impl From<io::Error> for Failure {
     }
 }
 
-type Result<T> = std::result::Result<T, Failure>;
+pub(crate) type Result<T> = std::result::Result<T, Failure>;
 
 #[cfg(test)]
 pub(crate) async fn controlled(
