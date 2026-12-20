@@ -106,6 +106,10 @@ mod cases {
                 "../sql/migrations/startup-project-onboarding.sql"
             ))
             .unwrap();
+            c.execute_batch(include_str!(
+                "../sql/migrations/startup-workspace-recovery.sql"
+            ))
+            .unwrap();
             c.execute_batch(include_str!("../sql/migrations/startup-managed-skills.sql"))
                 .unwrap();
             db::activity::install(&c).unwrap();
@@ -154,6 +158,11 @@ mod cases {
         }
         async fn restart(&mut self) {
             self.server.abort();
+            self.conn_for_startup()
+                .execute_batch(include_str!(
+                    "../sql/migrations/startup-workspace-recovery.sql"
+                ))
+                .unwrap();
             let (url, server, stop) = Self::serve(&self.root, self.driver.clone(), &self.id).await;
             self.url = url;
             self.server = server;
@@ -161,6 +170,9 @@ mod cases {
         }
         fn queue(&self, code: &str) {
             self.driver.scripts.lock().unwrap().push_back(code.into());
+        }
+        fn conn_for_startup(&self) -> rusqlite::Connection {
+            db::open(self.root.join("host.sqlite3"), db::Policy::ServiceStartup).unwrap()
         }
         fn conn(&self) -> rusqlite::Connection {
             db::open(self.root.join("host.sqlite3"), db::Policy::Observation).unwrap()
@@ -230,6 +242,119 @@ mod cases {
                 .contains("without inspecting the project")
         );
         assert_eq!(status["session"]["history"][0]["assistant"], "");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_rejects_invalid_envelopes_and_reconciles_legacy_and_stopped_rows() {
+        const GET: &str = "/v1/workspace/recovery";
+        const POST: &str = "/v1/workspace/recovery/resume-all";
+        let mut app = App::new().await;
+        let legacy = app.start("return 'No research.'", "failed").await;
+        let origin = |app: &App| app.url.split("/v1/").next().unwrap().to_owned();
+        let get = |app: &App| app.client.get(format!("{}{GET}", origin(app)));
+        // A semantic refusal is not a provider outage.
+        let response = get(&app).send().await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            serde_json::from_str::<Value>(&response.text().await.unwrap()).unwrap()["items"],
+            json!([])
+        );
+        let target = json!({"scope":"onboarding","mission_id":legacy["mission_id"],"attempt_id":legacy["session"]["attempt"]});
+        let id = Uuid::new_v4().to_string();
+        for body in [
+            json!({"request_id":id,"items":[]}),
+            json!({"request_id":id,"items":[target,target]}),
+            json!({"request_id":"00000000-0000-0000-0000-000000000000","items":[target]}),
+            json!({"request_id":id,"items":[target],"prompt":"do not accept"}),
+            json!({"request_id":id,"items":[{"scope":"worker","mission_id":target["mission_id"],"attempt_id":target["attempt_id"]}]}),
+        ] {
+            let r = app
+                .client
+                .post(format!("{}{POST}", origin(&app)))
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            assert!(
+                serde_json::from_str::<Value>(&r.text().await.unwrap()).unwrap()["message"]
+                    .is_string()
+            );
+        }
+        let prompts = app.driver.prompts.lock().unwrap().len();
+        // Simulate a legacy disk image with an unacknowledged, partial turn:
+        // startup is allowed to classify, never to invoke it.
+        app.conn_for_startup().execute("UPDATE project_onboarding SET document=json_set(json_remove(document,'$.recovery'),
+            '$.state','running','$.history[#-1].assistant','partial') WHERE project_id=?",[&app.id]).unwrap();
+        app.restart().await;
+        let r = get(&app).send().await.unwrap();
+        let rows: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        assert_eq!(rows["items"][0]["state"], "blocked");
+        assert_eq!(
+            app.status().await["session"]["history"][0]["assistant"],
+            "partial"
+        );
+        // Durable claim committed, then Host lost before dispatch/response.
+        // Replaying that exact receipt must not launch; the abandoned successor
+        // remains blocked, never inferred to have been undispatched.
+        let next = Uuid::new_v4().to_string();
+        let req = json!({"request_id":id,"items":[target]});
+        {
+            let c = app.conn_for_startup();
+            let canonical = format!(
+                r#"[{{"scope":"onboarding","mission_id":{},"attempt_id":{}}}]"#,
+                target["mission_id"], target["attempt_id"]
+            );
+            c.execute(
+                "INSERT INTO workspace_recovery_requests VALUES (?,?)",
+                (&id, &canonical),
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO workspace_recovery_results VALUES (?,?,?,'resumed',NULL)",
+                (
+                    &id,
+                    target["mission_id"].as_str().unwrap(),
+                    target["attempt_id"].as_str().unwrap(),
+                ),
+            )
+            .unwrap();
+            c.execute("UPDATE project_onboarding SET document=json_set(document,'$.attempt',?,'$.state','running') WHERE project_id=?",
+                (&next,&app.id)).unwrap();
+        }
+        app.restart().await;
+        let r = app
+            .client
+            .post(format!("{}{POST}", origin(&app)))
+            .header("content-type", "application/json")
+            .body(req.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let receipt: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        assert_eq!(receipt["results"][0]["outcome"], "resumed");
+        let r = get(&app).send().await.unwrap();
+        let rows: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        assert_eq!(rows["items"][0]["attempt_id"], next);
+        assert_eq!(rows["items"][0]["state"], "blocked");
+        // Lost human cancel waiter: the durable stop fence survives restart.
+        app.conn_for_startup()
+            .execute(
+                "UPDATE project_onboarding SET document=json_set(document,'$.state','running',
+            '$.stop_requested',json('true')) WHERE project_id=?",
+                [&app.id],
+            )
+            .unwrap();
+        app.restart().await;
+        let r = get(&app).send().await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&r.text().await.unwrap()).unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(app.driver.prompts.lock().unwrap().len(), prompts);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

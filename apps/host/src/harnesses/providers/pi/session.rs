@@ -6,6 +6,7 @@ use super::super::super::{
     turn::{self, Input, Ready},
 };
 use super::{self as pi, config, wire as pi_wire};
+use crate::plan::native::PiPreOffer;
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
 use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunFailure};
 use serde_json::{Value, json};
@@ -16,6 +17,57 @@ use tokio::{
     sync::watch,
     time::timeout,
 };
+
+type ProviderKeys = std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>;
+
+fn configured(model: Option<&str>) -> Result<Option<config::Model>, E> {
+    Ok(model
+        .and_then(config::model)
+        .map(|(provider, model)| config::configured(provider, model))
+        .transpose()?
+        .flatten())
+}
+
+fn profile_id(model: Option<&config::Model>, salt: &str, keys: &ProviderKeys) -> Result<String, E> {
+    use sha2::{Digest, Sha256};
+    if let Some(model) = model {
+        return model.identity(salt);
+    }
+    // Same sorted env subset and domain as the private Pi launch in prepare_role.
+    let mut h = Sha256::new();
+    h.update(b"sakti.pi.onboarding.ambient.v1");
+    h.update(salt.as_bytes());
+    for (key, value) in keys {
+        h.update(key.as_encoded_bytes());
+        let bytes = value.as_encoded_bytes();
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+
+impl PiPreOffer {
+    /// Read local runtime/profile bindings only. No process, provider probe,
+    /// session preparation or credential material leaves this check.
+    pub(crate) fn validate(&self, root: &Path, model: Option<&str>) -> Result<(), E> {
+        let record = super::super::super::registry::get("pi").ok_or(E::Unavailable)?;
+        let exe = roles::candidates(root, record, Some(roles::Route::Onboarding))?
+            .into_iter()
+            .next()
+            .ok_or(E::Unavailable)?;
+        if roles::runtime(record, &[&exe])? != self.runtime {
+            return Err(E::Unavailable);
+        }
+        let keys = pi::PROVIDER_KEYS
+            .iter()
+            .filter_map(|&key| std::env::var_os(key).map(|value| (key.into(), value)))
+            .collect();
+        if profile_id(configured(model)?.as_ref(), &self.salt, &keys)? != self.profile {
+            return Err(E::AuthRequired);
+        }
+        Ok(())
+    }
+}
 
 /// Call after private home/socket preparation; no other extensions or native tools.
 pub(crate) fn codemode_launch_args(cmd: &mut Command, lifecycle: &Path) -> Result<(), E> {
@@ -424,7 +476,50 @@ async fn exchange_inner(
     )
     .map_err(pre)?
     .ok_or_else(|| pre(E::PolicyUnsupported))?;
+    let mut pre_offer = None;
     if pi_onboarding {
+        let proof = native.and_then(|(_, p)| p.required_onboarding_identity.as_ref());
+        if let Some((profile, salt)) = &session.profile {
+            let stamp = roles::runtime(record, &[executable]);
+            if let Some(old) = proof {
+                if stamp.as_ref().ok() != Some(&old.runtime) {
+                    return Err(pre(E::PolicyUnsupported));
+                }
+                // prepare_role generated a fresh salt for a replacement without
+                // a checkpoint. Bind the *same* loaded credential profile under
+                // the original salt, without exposing either key in a receipt.
+                let matches = if salt == &old.salt {
+                    profile == &old.profile
+                } else {
+                    let model = configured(selected).map_err(pre)?;
+                    let keys = command
+                        .as_std()
+                        .get_envs()
+                        .filter_map(|(key, value)| {
+                            if pi::PROVIDER_KEYS.iter().any(|name| key == *name) {
+                                value.map(|v| (key.to_owned(), v.to_owned()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    profile_id(model.as_ref(), salt, &keys).map_err(pre)? == *profile
+                        && profile_id(model.as_ref(), &old.salt, &keys).map_err(pre)? == old.profile
+                };
+                if !matches {
+                    return Err(pre(E::AuthRequired));
+                }
+            }
+            if let Ok(runtime) = stamp {
+                pre_offer = Some(crate::plan::native::PiPreOffer {
+                    runtime,
+                    salt: salt.clone(),
+                    profile: profile.clone(),
+                });
+            }
+        } else if proof.is_some() {
+            return Err(pre(E::AuthRequired));
+        }
         let instructions = input
             .and_then(|input| input.prompt[0]["text"].as_str())
             .ok_or_else(|| pre(E::Protocol))?;
@@ -499,6 +594,7 @@ async fn exchange_inner(
         bridge.bind(tree.child.id().ok_or_else(|| pre(E::Protocol))?);
     }
     let mut sent = false;
+    let mut offered_tools = false;
     let mut effective_model = None;
     let result = tokio::select! {
         biased;
@@ -539,6 +635,7 @@ async fn exchange_inner(
                 }
                 grant.confirm_index().await?;
                 grant.worker_gate(None).await?;
+                offered_tools = true;
                 bridge.arm();
             } else {
                 prompt.push_str("\n\n");
@@ -599,6 +696,15 @@ async fn exchange_inner(
             grant.worker_reap_failed().await;
         }
         return Err(turn::fail(error, sent));
+    }
+    if pi_onboarding
+        && result.is_err()
+        && !sent
+        && !offered_tools
+        && let Some((_, plan)) = native
+        && let Some(boundary) = pre_offer
+    {
+        let _ = plan.stopped_before_offer.set(boundary);
     }
     let result = result.map_err(|error| turn::fail(error, sent))?;
     if let Some((selection, plan)) = native

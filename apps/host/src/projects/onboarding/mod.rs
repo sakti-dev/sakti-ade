@@ -3,6 +3,7 @@ mod codemode;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod git;
+mod recovery;
 
 use axum::{
     Json, Router,
@@ -105,6 +106,8 @@ struct Exchange {
     selection: Option<AgentSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    continuation_ids: Vec<String>,
     user: String,
     assistant: String,
 }
@@ -138,6 +141,12 @@ struct Session {
     state: Phase,
     #[serde(default)]
     history: Vec<Exchange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<recovery::Evidence>,
+    #[serde(default)]
+    restart_interrupted: bool,
+    #[serde(default)]
+    stop_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pi_checkpoint: Option<Checkpoint>,
     #[serde(default)]
@@ -212,6 +221,7 @@ enum Action {
 }
 
 struct Turn {
+    continuation: bool,
     permission_mode: PermissionMode,
     draft_workflow_skills: Option<[Vec<String>; 4]>,
     repo: GitCheckout,
@@ -247,7 +257,7 @@ pub(crate) fn router(
 }
 
 fn routes(service: Service) -> Router {
-    Router::new()
+    recovery::routes()
         .route(
             "/v1/projects/{project}/onboarding",
             get(status).post(mutate),
@@ -476,28 +486,46 @@ async fn selected(service: &Service, explicit: Option<AgentSelection>) -> Result
         .map_err(|_| Error::Runtime)
 }
 
+async fn project_lock(service: &Service, project: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut mutations = service.mutations.lock().await;
+        mutations.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = mutations.get(project).and_then(Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::new(Mutex::new(()));
+            mutations.insert(project.into(), Arc::downgrade(&lock));
+            lock
+        }
+    };
+    lock.lock_owned().await
+}
+
 async fn mutate(
     State(service): State<Service>,
     RoutePath(project): RoutePath<String>,
     Json(action): Json<Action>,
+) -> Result<(StatusCode, Json<Value>)> {
+    if matches!(action, Action::Cancel { .. }) {
+        // A lost HTTP connection doesn't cancel the stop or reaping work.
+        return tokio::spawn(mutate_owned(service, project, action))
+            .await
+            .map_err(|_| Error::Store)?;
+    }
+    mutate_owned(service, project, action).await
+}
+
+async fn mutate_owned(
+    service: Service,
+    project: String,
+    action: Action,
 ) -> Result<(StatusCode, Json<Value>)> {
     let selection = match &action {
         Action::Prepare { .. } | Action::Start { .. } => Some(selected(&service, None).await?),
         Action::Message { selection, .. } => Some(selected(&service, selection.clone()).await?),
         _ => None,
     };
-    let lock = {
-        let mut mutations = service.mutations.lock().await;
-        mutations.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = mutations.get(&project).and_then(Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(Mutex::new(()));
-            mutations.insert(project.clone(), Arc::downgrade(&lock));
-            lock
-        }
-    };
-    let _mutation = lock.lock_owned().await;
+    let _mutation = project_lock(&service, &project).await;
     // Stop the caller and wait for the run owner (including helper children)
     // before removing a live worktree. No further turn can start under this lock.
     if let Action::Cancel { attempt } = &action {
@@ -505,6 +533,15 @@ async fn mutate(
         if let Some((id, cancel, mut finished)) = active
             && &id == attempt
         {
+            // Persist the human stop *before* notifying the owner. A disconnected
+            // HTTP waiter or a Host crash must not turn Cancel into a retry.
+            let (root, key, id) = (service.root.clone(), project.clone(), id);
+            blocking(move || {
+                let c = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
+                c.execute("UPDATE project_onboarding SET document=json_set(document,'$.stop_requested',json('true'))
+                    WHERE project_id=? AND json_extract(document,'$.attempt')=?", (&key,&id))?;
+                Ok(())
+            }).await?;
             cancel.send_replace(true);
             let _ = finished.wait_for(|done| *done).await;
         }
@@ -624,61 +661,9 @@ async fn mutate(
                 return Ok((id, Next::Idle("cancelled")));
             }
         };
-        let base = session.base_commit.clone().ok_or(Error::Conflict)?;
-        if git::identify(&repo, &path)?.commit != base {
-            return Err(Error::Conflict);
-        }
-        let dirty = git::changes(&repo)?;
-        let dirty_context = json!({"branch": git::branch(&repo)?, "main_head": repo.commit, "draft_base": base,
-            "dirty_count": dirty.entries.len(), "dirty_entries": dirty.entries.iter().take(32).map(|s| s.chars().take(240).collect::<String>()).collect::<Vec<_>>() });
-        session.dirty_checkout = (!dirty.entries.is_empty()).then_some(dirty);
-        let skills = workflow_skills::round(&conn, &root).map_or_else(|| "No enabled managed skills.".into(), |(_, text)|text);
-        let selection = selection.ok_or(Error::Runtime)?;
-        let onboarding_pi = (selection.configuration.agent_id == "pi").then(|| NativePlan {
-            previous: session.pi_checkpoint.take()
-                .filter(|p| p.selection == selection && session.state != Phase::Failed)
-                .map(Arc::new),
-            ..NativePlan::default()
-        });
-        // A Pi checkpoint is bound to its original cwd. Use the Mission's
-        // private empty path for each turn and never run Pi in the worktree.
-        let attempt = Uuid::new_v4().to_string();
-        let cwd = if onboarding_pi.is_some() {
-            crate::harnesses::toolkits::codemode::port::onboarding_pi_cwd(&root, mission)
-        } else {
-            root.join(format!("onboarding-{attempt}"))
-        };
-        use std::os::unix::fs::DirBuilderExt;
-        match fs::DirBuilder::new().mode(0o700).create(&cwd) {
-            Ok(()) => (),
-            Err(e) if onboarding_pi.is_some() && e.kind() == std::io::ErrorKind::AlreadyExists =>
-                crate::harnesses::roles::private_empty(&cwd).map_err(|_| Error::Conflict)?,
-            Err(_) => return Err(Error::Store),
-        }
-        let mut history = session.history.iter().rev()
-            .filter(|entry| onboarding_pi.is_none() || entry.completed == Some(true))
-            .scan(0, |bytes, entry|{
-            *bytes += entry.user.len()+entry.assistant.len();
-            (*bytes<=64*1024).then(|| ContextExchange { user: entry.user.clone(), assistant: entry.assistant.clone() })
-        }).collect::<Vec<_>>();
-        history.reverse();
-        let name = project_name(&conn, &key)?;
-        let others = conn.prepare("SELECT root_path FROM projects")?.query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let policy = Arc::new(crate::harnesses::toolkits::workspace::paths::PathPolicy {
-            role: codemode::ROLE, host_data_dir: (*root).clone(), home_dir: std::env::var_os("HOME").map(PathBuf::from),
-            projects: vec![crate::harnesses::toolkits::workspace::paths::ProjectMount { project_id: key.clone(), name, worktree_root: path, pinned_commit: None }],
-            other_registered_project_roots: others, allowed_external_roots: None,
-        });
-        let turn = Turn { permission_mode: session.permission_mode, draft_workflow_skills: session.draft_workflow_skills.clone(), repo, base, branch: session.branch.clone(), policy, onboarding_pi };
-        session.attempt = attempt.clone();
-        session.state = Phase::Running;
-        session.notice = None;
-        session.pi_checkpoint = None;
-        session.history.push(Exchange { turn_id: Some(attempt.clone()), selection: Some(selection.clone()), completed: Some(false), user: prompt.clone(), assistant: String::new() });
-        let request = RunRequest { attempt_id: attempt, selection, data_dir: (*root).clone(), cwd,
-            purpose: RunPurpose::Onboarding, instructions: format!("{}\nMain checkout (evidence only): {dirty_context}\nEnabled workflow choices:\n{skills}", prompts::with_common(prompts::ONBOARDING)), history, prompt };
+        let next = prepare_turn(&conn, &root, &key, mission, path, repo, &mut session, selection.ok_or(Error::Runtime)?, prompt, false)?;
         save(&conn, &key, &session)?;
-        Ok((id, Next::Run(Box::new(request), Box::new(turn))))
+        Ok((id, next))
     }).await?;
     match next {
         Next::Idle(status) => Ok((
@@ -686,41 +671,201 @@ async fn mutate(
             Json(json!({"status": status, "mission_id": id })),
         )),
         Next::Run(request, turn) => {
-            service.harnesses.warm_indexes(&turn.policy.projects);
-            let (cancel, rx) = watch::channel(*service.stop.borrow());
-            let (done, finished) = watch::channel(false);
-            service.active.lock().await.insert(
-                project.clone(),
-                (request.attempt_id.clone(), cancel.clone(), finished),
-            );
-            let mission = id.clone();
-            let mut stop = service.stop.clone();
-            tokio::spawn(async move {
-                let f = run(&service, &project, &mission, *request, *turn, rx);
-                tokio::pin!(f);
-                tokio::select! {
-                    _ = &mut f => (),
-                    _ = async {
-                        let _ = stop.wait_for(|v|*v).await;
-                    } => { cancel.send_replace(true);
-                        f.await;
-                    }
-                }
-                let mut active = service.active.lock().await;
-                if active
-                    .get(&project)
-                    .is_some_and(|(_, sender, _)| sender.same_channel(&cancel))
-                {
-                    active.remove(&project);
-                }
-                done.send_replace(true);
-            });
+            launch(service, project, id.clone(), *request, *turn).await;
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({"status": "running", "mission_id": id })),
             ))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_turn(
+    conn: &Connection,
+    root: &std::path::Path,
+    key: &str,
+    mission: Uuid,
+    path: PathBuf,
+    repo: GitCheckout,
+    session: &mut Session,
+    selection: AgentSelection,
+    prompt: String,
+    continuation: bool,
+) -> Result<Next> {
+    let base = session.base_commit.clone().ok_or(Error::Conflict)?;
+    if git::identify(&repo, &path)?.commit != base {
+        return Err(Error::Conflict);
+    }
+    let dirty = git::changes(&repo)?;
+    let dirty_context = json!({"branch": git::branch(&repo)?, "main_head": repo.commit, "draft_base": base,
+        "dirty_count": dirty.entries.len(), "dirty_entries": dirty.entries.iter().take(32).map(|s| s.chars().take(240).collect::<String>()).collect::<Vec<_>>() });
+    if !continuation
+        && (session.state == Phase::Failed
+            || session
+                .pi_checkpoint
+                .as_ref()
+                .is_some_and(|p| p.selection != selection))
+    {
+        session.pi_checkpoint = None;
+    }
+    let seal = recovery::Seal::capture(session, &repo, &path, &dirty, &selection);
+    if continuation
+        && session
+            .recovery
+            .as_ref()
+            .and_then(|e| e.seal.as_ref())
+            .is_none_or(|old| Some(old) != seal.as_ref())
+    {
+        return Err(Error::Conflict);
+    }
+    session.dirty_checkout = (!dirty.entries.is_empty()).then_some(dirty);
+    let skills = workflow_skills::round(conn, root)
+        .map_or_else(|| "No enabled managed skills.".into(), |(_, text)| text);
+    let onboarding_pi = (selection.configuration.agent_id == "pi").then(|| NativePlan {
+        required_onboarding_identity: if continuation {
+            session.recovery.as_ref().and_then(|e| e.witness.clone())
+        } else {
+            None
+        },
+        previous: session
+            .pi_checkpoint
+            .clone()
+            .filter(|p| {
+                p.selection == selection && (continuation || session.state != Phase::Failed)
+            })
+            .map(Arc::new),
+        ..NativePlan::default()
+    });
+    // A Pi checkpoint is bound to its original cwd. Use the Mission's
+    // private empty path for each turn and never run Pi in the worktree.
+    let attempt = Uuid::new_v4().to_string();
+    let cwd = if onboarding_pi.is_some() {
+        crate::harnesses::toolkits::codemode::port::onboarding_pi_cwd(root, mission)
+    } else {
+        root.join(format!("onboarding-{attempt}"))
+    };
+    use std::os::unix::fs::DirBuilderExt;
+    match fs::DirBuilder::new().mode(0o700).create(&cwd) {
+        Ok(()) => (),
+        Err(e) if onboarding_pi.is_some() && e.kind() == std::io::ErrorKind::AlreadyExists => {
+            crate::harnesses::roles::private_empty(&cwd).map_err(|_| Error::Conflict)?
+        }
+        Err(_) => return Err(Error::Store),
+    }
+    let mut history = session
+        .history
+        .iter()
+        .rev()
+        .filter(|entry| onboarding_pi.is_none() || entry.completed == Some(true))
+        .scan(0, |bytes, entry| {
+            *bytes += entry.user.len() + entry.assistant.len();
+            (*bytes <= 64 * 1024).then(|| ContextExchange {
+                user: entry.user.clone(),
+                assistant: entry.assistant.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    history.reverse();
+    let name = project_name(conn, key)?;
+    let others = conn
+        .prepare("SELECT root_path FROM projects")?
+        .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let policy = Arc::new(crate::harnesses::toolkits::workspace::paths::PathPolicy {
+        role: codemode::ROLE,
+        host_data_dir: root.to_owned(),
+        home_dir: std::env::var_os("HOME").map(PathBuf::from),
+        projects: vec![crate::harnesses::toolkits::workspace::paths::ProjectMount {
+            project_id: key.to_owned(),
+            name,
+            worktree_root: path,
+            pinned_commit: None,
+        }],
+        other_registered_project_roots: others,
+        allowed_external_roots: None,
+    });
+    let turn = Turn {
+        continuation,
+        permission_mode: session.permission_mode,
+        draft_workflow_skills: session.draft_workflow_skills.clone(),
+        repo,
+        base,
+        branch: session.branch.clone(),
+        policy,
+        onboarding_pi,
+    };
+    session.attempt = attempt.clone();
+    session.state = Phase::Running;
+    session.notice = None;
+    session.restart_interrupted = false;
+    session.stop_requested = false;
+    session.recovery = Some(recovery::Evidence::armed(seal));
+    if continuation {
+        let entry = session.history.last_mut().ok_or(Error::Conflict)?;
+        entry.continuation_ids.push(attempt.clone());
+    } else {
+        session.history.push(Exchange {
+            continuation_ids: vec![],
+            turn_id: Some(attempt.clone()),
+            selection: Some(selection.clone()),
+            completed: Some(false),
+            user: prompt.clone(),
+            assistant: String::new(),
+        });
+    }
+    let request = RunRequest {
+        attempt_id: attempt,
+        selection,
+        data_dir: root.to_owned(),
+        cwd,
+        purpose: RunPurpose::Onboarding,
+        instructions: format!(
+            "{}\nMain checkout (evidence only): {dirty_context}\nEnabled workflow choices:\n{skills}",
+            prompts::with_common(prompts::ONBOARDING)
+        ),
+        history,
+        prompt,
+    };
+    Ok(Next::Run(Box::new(request), Box::new(turn)))
+}
+
+async fn launch(
+    service: Service,
+    project: String,
+    mission: String,
+    request: RunRequest,
+    turn: Turn,
+) {
+    service.harnesses.warm_indexes(&turn.policy.projects);
+    let (cancel, rx) = watch::channel(*service.stop.borrow());
+    let (done, finished) = watch::channel(false);
+    service.active.lock().await.insert(
+        project.clone(),
+        (request.attempt_id.clone(), cancel.clone(), finished),
+    );
+
+    let mut stop = service.stop.clone();
+    tokio::spawn(async move {
+        let f = run(&service, &project, &mission, request, turn, rx);
+        tokio::pin!(f);
+        tokio::select! {
+            _ = &mut f => (),
+            _ = async {
+                let _ = stop.wait_for(|v|*v).await;
+            } => { cancel.send_replace(true);
+                f.await;
+            }
+        }
+        let mut active = service.active.lock().await;
+        if active
+            .get(&project)
+            .is_some_and(|(_, sender, _)| sender.same_channel(&cancel))
+        {
+            active.remove(&project);
+        }
+        done.send_replace(true);
+    });
 }
 
 fn project_name(conn: &Connection, key: &str) -> Result<String> {
@@ -778,6 +923,9 @@ fn start_session(repo: &GitCheckout, path: &std::path::Path) -> Result<Session> 
         attempt: String::new(),
         state: Phase::Discussing,
         history: vec![],
+        recovery: None,
+        restart_interrupted: false,
+        stop_requested: false,
         pi_checkpoint: None,
         worktree_path: Some(path.into()),
         worktree_identity: Some(worktree_identity(path)?),
@@ -970,72 +1118,86 @@ async fn run(
     };
     #[cfg(not(test))]
     let supervisor = Supervisor::new(&service.root);
-    let (reply, text) = match supervisor {
-        Err(_) => (
-            Err(
-                "The trusted Code Mode helper is unavailable. Install it beside the Host and retry.",
-            ),
+    let mut failure = None;
+    let helper_available = supervisor.is_ok();
+    // Checked again after durable admission; no provider, bridge, or helper
+    // is entered until the exact scope/selection and prior exchange still match.
+    let gate = !turn.continuation
+        || recovery::dispatchable(service, key, mission, &attempt, &request.selection).await;
+    let (reply, text) = if !gate {
+        (
+            Err("The recovery selection or worktree changed before dispatch."),
             String::new(),
-        ),
-        Ok(supervisor) => {
-            let domain = codemode::OnboardingDispatcher {
-                permission_mode: turn.permission_mode,
-                draft_workflow_skills: turn.draft_workflow_skills,
-                host: service.harnesses.clone(),
-                supervisor,
-                mission: mission.into(),
-                turn: attempt.clone(),
-                selection: request.selection.clone(),
-                policy: turn.policy,
-                repo: turn.repo,
-                base: turn.base,
-                branch: turn.branch,
-                decision: decision.clone(),
-                inspected_repo: inspected_repo.clone(),
-            };
-            let config = domain.config();
-            request.instructions.push_str("\n\n");
-            request
-                .instructions
-                .push_str(&render_turn_instructions(&config, "sakti_codemode"));
-            #[cfg(test)]
-            let port = match &service.driver {
-                Some(driver) => driver.port(config),
-                None => codemode_port_with_session(
+        )
+    } else {
+        match supervisor {
+            Err(_) => (
+                Err(
+                    "The trusted Code Mode helper is unavailable. Install it beside the Host and retry.",
+                ),
+                String::new(),
+            ),
+            Ok(supervisor) => {
+                let domain = codemode::OnboardingDispatcher {
+                    permission_mode: turn.permission_mode,
+                    draft_workflow_skills: turn.draft_workflow_skills,
+                    host: service.harnesses.clone(),
+                    supervisor,
+                    mission: mission.into(),
+                    turn: attempt.clone(),
+                    selection: request.selection.clone(),
+                    policy: turn.policy,
+                    repo: turn.repo,
+                    base: turn.base,
+                    branch: turn.branch,
+                    decision: decision.clone(),
+                    inspected_repo: inspected_repo.clone(),
+                };
+                let config = domain.config();
+                request.instructions.push_str("\n\n");
+                request
+                    .instructions
+                    .push_str(&render_turn_instructions(&config, "sakti_codemode"));
+                #[cfg(test)]
+                let port = match &service.driver {
+                    Some(driver) => driver.port(config),
+                    None => codemode_port_with_session(
+                        &service.harnesses,
+                        &attempt,
+                        request.selection.clone(),
+                        config,
+                        turn.onboarding_pi.clone(),
+                    ),
+                };
+                #[cfg(not(test))]
+                let port = codemode_port_with_session(
                     &service.harnesses,
                     &attempt,
                     request.selection.clone(),
                     config,
                     turn.onboarding_pi.clone(),
-                ),
-            };
-            #[cfg(not(test))]
-            let port = codemode_port_with_session(
-                &service.harnesses,
-                &attempt,
-                request.selection.clone(),
-                config,
-                turn.onboarding_pi.clone(),
-            );
-            let (send, receive) = mpsc::channel(16);
-            let (result, (text, overflow)) = tokio::join!(
-                port(request, send, stop.clone()),
-                collect_reply(receive, &service.root, key, &attempt)
-            );
-            let reply = result.map_err(|e|{
-                tracing::warn!(event = "onboarding_codemode_unavailable", %attempt, code = ?e.code);
-                if e.code == sakti_runtime_contract::RunErrorCode::IndexUnavailable {
-                    "Could not index the onboarding worktree. Check the checkout and try again."
-                } else {
-                    "The selected runtime did not finish a Code Mode turn. Check its policy, credentials and availability."
-                }
-            }).and_then(|_| if overflow { Err("Reply too long. Ask for a shorter response.") } else if *stop.borrow() { Err("Onboarding interrupted.") } else { Ok(()) });
-            (reply, text)
+                );
+                let (send, receive) = mpsc::channel(16);
+                let (result, (text, overflow)) = tokio::join!(
+                    port(request, send, stop.clone()),
+                    collect_reply(receive, &service.root, key, &attempt)
+                );
+                let reply = result.map_err(|e|{
+                    failure = Some(e.clone());
+                    tracing::warn!(event = "onboarding_codemode_unavailable", %attempt, code = ?e.code);
+                    if e.code == sakti_runtime_contract::RunErrorCode::IndexUnavailable {
+                        "Could not index the onboarding worktree. Check the checkout and try again."
+                    } else {
+                        "The selected runtime did not finish a Code Mode turn. Check its policy, credentials and availability."
+                    }
+                }).and_then(|_| if overflow { Err("Reply too long. Ask for a shorter response.") } else if *stop.borrow() { Err("Onboarding interrupted.") } else { Ok(()) });
+                (reply, text)
+            }
         }
     };
     let (reply, text) = if kickoff
         && reply.is_ok()
-        && decision.get().is_none()
+        && (turn.continuation || decision.get().is_none())
         && !inspected_repo.load(std::sync::atomic::Ordering::Acquire)
     {
         tracing::warn!(event = "onboarding_research_missing", %attempt);
@@ -1052,7 +1214,8 @@ async fn run(
     let key = key.to_owned();
     let mission = mission.to_owned();
     let saved = blocking(move || {
-        let conn = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
+        let mut db = db::open(root.join("host.sqlite3"), db::Policy::Delivery)?;
+        let conn = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut s = load(&conn, &key)?.ok_or(Error::Conflict)?;
         if s.state != Phase::Running || s.attempt != attempt {
             return Err(Error::Conflict);
@@ -1064,9 +1227,23 @@ async fn run(
         match reply {
             Err(reason) => {
                 s.state = Phase::Failed;
+                let witnessed = turn
+                    .onboarding_pi
+                    .as_ref()
+                    .and_then(|p| p.stopped_before_offer.get())
+                    .cloned();
+                if let Some(evidence) = &mut s.recovery {
+                    evidence.finish(failure.as_ref(), witnessed, reason);
+                    // A semantic refusal, oversized successful response, or human cancellation
+                    // isn't an interrupted invocation. Never offer to repeat it.
+                    if gate && helper_available && failure.is_none() {
+                        s.recovery = None;
+                    }
+                }
                 s.notice = Some(reason.into());
             }
             Ok(()) => {
+                s.recovery = None;
                 s.pi_checkpoint = turn
                     .onboarding_pi
                     .as_ref()
@@ -1098,7 +1275,9 @@ async fn run(
             }
         }
         let _ = fs::remove_dir(cwd);
-        save(&conn, &key, &s)
+        save(&conn, &key, &s)?;
+        conn.commit()?;
+        Ok(())
     })
     .await;
     if saved.is_err() {

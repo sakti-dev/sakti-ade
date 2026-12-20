@@ -173,12 +173,9 @@ async fn registered_checkout_serves_files_git_and_controls_its_scripts() {
     host.stop().await;
 }
 
-#[tokio::test]
-async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_restart() {
+async fn onboarding_peer(case: &Case) -> Host {
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    let case = Case::new();
-    case.repositories();
     let python = fs::read_link(case.0.join("python3")).unwrap();
     let peer = case.0.join("onboarding-pi-peer");
     fs::write(
@@ -204,15 +201,17 @@ async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_rest
         .to_string(),
     )
     .unwrap();
-    let checkout = case.0.join("API");
-    fs::write(
-        checkout.join("AGENTS.md"),
-        "Onboarding fixture instructions\n",
-    )
-    .unwrap();
-    support::git(&checkout, &["add", "AGENTS.md"]);
-    support::git(&checkout, &["commit", "-m", "Add fixture guidance"]);
-    let host = Host::start(&case).await;
+    for name in ["API", "Desktop"] {
+        let checkout = case.0.join(name);
+        fs::write(
+            checkout.join("AGENTS.md"),
+            "Onboarding fixture instructions\n",
+        )
+        .unwrap();
+        support::git(&checkout, &["add", "AGENTS.md"]);
+        support::git(&checkout, &["commit", "-m", "Add fixture guidance"]);
+    }
+    let host = Host::start(case).await;
     let probe = host.post("/v1/agents/pi/probe", &Value::Null, 200).await;
     assert_eq!(probe["status"], "ready", "{probe}");
     let preferences = "/v1/agent-preferences";
@@ -229,6 +228,15 @@ async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_rest
         200,
     )
     .await;
+    host
+}
+
+#[tokio::test]
+async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_restart() {
+    let case = Case::new();
+    case.repositories();
+    let host = onboarding_peer(&case).await;
+    let checkout = case.0.join("API");
     let project = host
         .post("/v1/projects", &json!({"path":checkout}), 201)
         .await;
@@ -266,19 +274,40 @@ async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_rest
         host.get(&session).await["session"]["history"][0]["turn_id"],
         first
     );
+    let mission = started["mission_id"].as_str().unwrap();
+    let fault = case.0.join(format!("before-offer-{mission}"));
+    std::fs::write(&fault, "").unwrap();
     host.post(&session, &json!({"action":"message","text":"hi?"}), 202)
         .await;
+    let failed = host
+        .poll(&session, |v| v["session"]["state"] == "failed")
+        .await;
+    host.poll("/v1/workspace/recovery", |v| {
+        v["items"][0]["state"] == "resumable"
+    })
+    .await;
+    std::fs::remove_file(fault).unwrap();
+    let request = json!({"request_id":id(),"items":[{"scope":"onboarding","mission_id":mission,"attempt_id":failed["session"]["attempt"]}]});
+    let receipt = host
+        .post("/v1/workspace/recovery/resume-all", &request, 200)
+        .await;
+    assert_eq!(receipt["results"][0]["outcome"], "resumed", "{receipt}");
     let state = host
         .poll(&session, |value| value["session"]["state"] != "running")
         .await;
     assert_eq!(state["session"]["state"], "discussing", "{state}");
     let last = &state["session"]["history"][1];
+    assert_eq!(last["turn_id"], failed["session"]["attempt"]);
+    assert_eq!(
+        last["continuation_ids"],
+        json!([state["session"]["attempt"]])
+    );
     assert_eq!(last["assistant"], "Hi! I still have the project guidance.");
     assert_eq!(last["user"], "hi?");
     let context = host
         .get(&format!(
             "/v1/conversation-context/{}",
-            last["turn_id"].as_str().unwrap()
+            state["session"]["attempt"].as_str().unwrap()
         ))
         .await;
     assert_eq!(
@@ -287,6 +316,179 @@ async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_rest
     );
     assert_eq!(context["prepared_input"]["adapter_input"]["prompt"], "hi?");
     assert_eq!(count(&case, "codemode_runs"), 2);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn recovery_fences_exact_snapshot_and_never_replays_an_accepted_pi_prompt() {
+    use std::fs;
+    const LIST: &str = "/v1/workspace/recovery";
+    const RESUME: &str = "/v1/workspace/recovery/resume-all";
+    let case = Case::new();
+    case.repositories();
+    let host = onboarding_peer(&case).await;
+    fs::write(case.0.join("before-offer-all"), "").unwrap();
+    for name in ["API", "Desktop"] {
+        let p = host
+            .post("/v1/projects", &json!({"path":case.0.join(name)}), 201)
+            .await;
+        let route = format!(
+            "/v1/projects/{}/onboarding",
+            p["project_id"].as_str().unwrap()
+        );
+        host.post(&route, &json!({"action":"start"}), 202).await;
+        host.poll(&route, |v| v["session"]["state"] == "failed")
+            .await;
+    }
+    let rows = host
+        .poll(LIST, |v| {
+            v["items"].as_array().is_some_and(|a| a.len() == 2)
+        })
+        .await;
+    assert!(
+        rows["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "resumable")
+    );
+    assert_eq!(count(&case, "codemode_runs"), 0);
+    host.stop().await;
+    fs::remove_file(case.0.join("before-offer-all")).unwrap();
+    let host = Host::start(&case).await;
+    assert_eq!(host.get(LIST).await, rows);
+    let targets: Vec<Value> = rows["items"].as_array().unwrap().iter().map(|r|
+        json!({"scope":"onboarding","mission_id":r["mission_id"],"attempt_id":r["attempt_id"]})).collect();
+    let first = targets[0]["mission_id"].as_str().unwrap();
+    let second = targets[1]["mission_id"].as_str().unwrap();
+    let first_route = format!("/v1/missions/{first}/onboarding");
+    let second_route = format!("/v1/missions/{second}/onboarding");
+    let prompts = case.0.join(format!("prompts-{second}"));
+    assert!(!prompts.exists());
+    // First sorted target is no longer eligible: no widening after a click.
+    host.post(
+        &first_route,
+        &json!({"action":"set_permission_mode","attempt":targets[0]["attempt_id"],
+              "permission_mode":"full_access"}),
+        200,
+    )
+    .await;
+    let request = json!({"request_id":id(),"items":[targets[1],targets[0]]});
+    let (a, b) = tokio::join!(
+        host.post(RESUME, &request, 200),
+        host.post(RESUME, &request, 200)
+    );
+    assert_eq!(a, b);
+    assert_eq!(a["results"][0]["outcome"], "blocked");
+    assert_eq!(a["results"][1]["outcome"], "resumed");
+    assert_eq!(a["results"][1]["attempt_id"], targets[1]["attempt_id"]);
+    let success = host
+        .poll(&second_route, |v| v["session"]["state"] == "discussing")
+        .await;
+    assert_eq!(success["session"]["history"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        success["session"]["history"][0]["turn_id"],
+        targets[1]["attempt_id"]
+    );
+    assert_eq!(
+        success["session"]["history"][0]["continuation_ids"],
+        json!([success["session"]["attempt"]])
+    );
+    assert_eq!(count(&case, "codemode_runs"), 1);
+    assert_eq!(fs::read_to_string(&prompts).unwrap().lines().count(), 1);
+    let canonical = json!({"request_id":request["request_id"],"items":targets});
+    assert_eq!(host.post(RESUME, &canonical, 200).await, a);
+    host.post(
+        RESUME,
+        &json!({"request_id":request["request_id"],"items":[targets[1]]}),
+        409,
+    )
+    .await;
+    let alias = host
+        .post(
+            RESUME,
+            &json!({"request_id":id(),"items":[targets[1]]}),
+            200,
+        )
+        .await;
+    assert_eq!(alias["results"][0]["outcome"], "stale");
+    // An explicit human message can try again, but login requirements cannot
+    // be silently converted to a replayable transport interruption.
+    fs::write(case.0.join(format!("require-login-{first}")), "").unwrap();
+    host.post(
+        &first_route,
+        &json!({"action":"message","text":"Check sign-in"}),
+        202,
+    )
+    .await;
+    let login = host
+        .poll(&first_route, |v| v["session"]["state"] == "failed")
+        .await;
+    let login_target =
+        json!({"scope":"onboarding","mission_id":first,"attempt_id":login["session"]["attempt"]});
+    let rows = host
+        .poll(LIST, |v| {
+            v["items"].as_array().is_some_and(|a| {
+                a.iter().any(|r| {
+                    r["attempt_id"] == login["session"]["attempt"] && r["state"] == "blocked"
+                })
+            })
+        })
+        .await;
+    assert!(
+        rows["items"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Sign in")
+    );
+    host.post(
+        &first_route,
+        &json!({"action":"cancel","attempt":login["session"]["attempt"]}),
+        200,
+    )
+    .await;
+    let cancelled = host
+        .post(
+            RESUME,
+            &json!({"request_id":id(),"items":[login_target]}),
+            200,
+        )
+        .await;
+    assert_eq!(cancelled["results"][0]["outcome"], "stale");
+    // Previous successful kickoff checkpoint does NOT prove this follow-up
+    // wasn't accepted. Kill the real Host after a tool call and persisted text.
+    fs::write(case.0.join(format!("hold-after-tool-{second}")), "").unwrap();
+    host.post(
+        &second_route,
+        &json!({"action":"message","text":"hi?"}),
+        202,
+    )
+    .await;
+    let partial = host
+        .poll(&second_route, |v| {
+            v["session"]["history"][1]["assistant"] == "Partial after project read."
+        })
+        .await;
+    drop(host);
+    let host = Host::start(&case).await;
+    let blocked = host.get(LIST).await;
+    assert_eq!(blocked["items"].as_array().unwrap().len(), 1);
+    assert_eq!(blocked["items"][0]["state"], "blocked");
+    assert_eq!(
+        blocked["items"][0]["attempt_id"],
+        partial["session"]["attempt"]
+    );
+    assert_eq!(
+        host.get(&second_route).await["session"]["history"],
+        partial["session"]["history"]
+    );
+    let ask = json!({"request_id":id(),"items":[{"scope":"onboarding","mission_id":second,"attempt_id":partial["session"]["attempt"]}]});
+    let denial = host.post(RESUME, &ask, 200).await;
+    assert_eq!(denial["results"][0]["outcome"], "blocked");
+    assert_eq!(host.post(RESUME, &canonical, 200).await, a);
+    assert_eq!(count(&case, "codemode_runs"), 2);
+    assert_eq!(fs::read_to_string(prompts).unwrap().lines().count(), 2);
+    assert!(!case.0.join(format!("prompts-{first}")).exists());
     host.stop().await;
 }
 

@@ -24,8 +24,20 @@ pub(crate) struct VibeSession {
     pub files: std::collections::BTreeMap<String, String>,
 }
 
+/// Salted identity only; never store raw model configuration or credentials.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct PiPreOffer {
+    pub runtime: String,
+    pub salt: String,
+    pub profile: String,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct NativePlan {
+    // Set only after Pi and its bridge are stopped, before either a tool grant
+    // or the prompt was offered. A pre-turn checkpoint is not this evidence.
+    pub stopped_before_offer: Arc<OnceLock<PiPreOffer>>,
+    pub required_onboarding_identity: Option<PiPreOffer>,
     pub previous: Option<Arc<Checkpoint>>,
     pub completed: Arc<OnceLock<Checkpoint>>,
 }

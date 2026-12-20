@@ -104,7 +104,9 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         tx.execute_batch(include_str!(
             "../../sql/migrations/startup-project-onboarding.sql"
         ))?;
-        tx.execute("UPDATE project_onboarding SET document=json_set(document,'$.state','failed','$.notice','Host restarted. Send a message to continue.') WHERE json_extract(document,'$.state')='running'", [])?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-workspace-recovery.sql"
+        ))?;
         tx.execute_batch(include_str!(
             "../../sql/migrations/startup-build-recovery.sql"
         ))?;

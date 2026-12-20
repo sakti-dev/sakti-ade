@@ -257,3 +257,27 @@ Cancellation can end the turn during preparation. An index failure ends the turn
 with `index_unavailable` before the model prompt is dispatched.
 
 The live product protocol will deliver state updates and let a reconnecting Client recover from durable Host state. It must support reopening a conversation after the Client disconnects and reading the latest Mission state while work continues on the Host. Establish the reconnect and authentication contract when the first remote Client or Runner flow is implemented.
+
+### Explicit workspace recovery (v1)
+
+`GET /v1/workspace/recovery` lists interrupted **Project Onboarding** only:
+`{"items":[{"scope":"onboarding","mission_id":"<uuid>","attempt_id":"<uuid>","title":"API","state":"resumable","reason":null}]}`.
+Items are ordered by Mission ID, at most one per Mission. A `blocked` item always has a human-facing reason.
+Neither opening the workspace, refreshing this list, nor starting the Host dispatches a turn.
+
+On an explicit click, send `POST /v1/workspace/recovery/resume-all` with
+`{"request_id":"<uuid>","items":[{"scope":"onboarding","mission_id":"<uuid>","attempt_id":"<original uuid>"}]}`.
+Use canonical lowercase v4 UUIDs. Only the exact, nonempty target set seen and approved is eligible.
+The HTTP 200 receipt contains `request_id` and sorted `results`, each echoing the target plus
+`outcome` (`resumed`, `blocked`, or `stale`) and `reason` (required for blocked/stale, otherwise nullable).
+Resumed means accepted, **not** completed. Preserve an unconfirmed request's exact ID and targets
+for the next explicit retry; do not POST automatically. A confirmed replay returns the same receipt.
+Duplicate Missions or unsupported shapes are 400; reuse of an ID for different targets is 409;
+unconfirmed storage/service errors are 503. Request-level errors are JSON `{"message":"..."}`.
+Both routes send `Cache-Control: no-store`.
+
+A Pi continuation requires positive evidence of reaping before both prompt delivery and tool access,
+a matching runtime and credential profile, unchanged draft and permissions, and no recorded tool effects.
+A pre-turn checkpoint alone is insufficient. An abandoned accepted reservation is not relaunched on startup.
+Conversation history keeps its original `turn_id`; `continuation_ids` in chronological order address each
+separate activity/context record. Done, cancelled, active and semantically rejected turns are not retried.

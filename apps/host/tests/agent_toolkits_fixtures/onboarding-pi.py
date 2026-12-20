@@ -24,6 +24,13 @@ assert "You are Sakti's Project Onboarding agent." in instructions
 assert "--no-builtin-tools" in sys.argv and "--no-context-files" in sys.argv
 assert Path.cwd().name.startswith("onboarding-pi-")
 history = [json.loads(line) for line in session.read_text().splitlines()] if session.exists() else []
+# Fault controls belong to this disposable peer only; never Host code or prompts.
+case = Path(__file__).resolve().parent
+mission = Path.cwd().name.removeprefix("onboarding-pi-")
+def marked(kind):
+    return (case / (kind + "-all")).exists() or (case / (kind + "-" + mission)).exists()
+
+
 resumed = bool(history)
 header = {"type": "session", "version": 3, "id": session_id, "cwd": str(Path.cwd())}
 if resumed:
@@ -62,6 +69,13 @@ for line in sys.stdin:
     elif method == "set_model":
         assert (request["provider"], request["modelId"]) == ("fixture", "onboarding")
     elif method == "get_state":
+        if marked("before-offer"):
+            # Process exits before the singleton bridge is armed or prompt is sent.
+            sys.exit(6)
+        if marked("require-login"):
+            send({"type": "response", "id": request["id"], "command": method,
+                  "success": False, "error": "authentication failed"})
+            continue
         assert [tool["name"] for tool in call("tools/list", {})["tools"]] == ["sakti_codemode"]
         call("_sakti/ready", {"names": ["sakti_codemode"]})
         result = {
@@ -70,6 +84,8 @@ for line in sys.stdin:
         }
     elif method == "prompt":
         message = request["message"]
+        with (case / ("prompts-" + mission)).open("a") as log:
+            log.write(json.dumps(message) + "\n")
         if resumed:
             assert message == "hi?"
         else:
@@ -88,6 +104,13 @@ for line in sys.stdin:
     assert output["structuredContent"]["status"] == "completed", output
     assert "Onboarding fixture instructions" in output["content"][0]["text"], output
     send({"type": "tool_execution_end", "toolName": "sakti_codemode"})
+    if marked("hold-after-tool"):
+        send({"type": "message_update", "assistantMessageEvent": {
+            "type": "text_delta", "delta": "Partial after project read."}})
+        # Test kills Host only after the HTTP transcript shows this partial.
+        for _ in sys.stdin:
+            pass
+        sys.exit(0)
     text = "Hi! I still have the project guidance." if resumed else "Read AGENTS.md and found the fixture project."
     answer = {
         "role": "assistant", "provider": model["provider"], "model": model["id"],
