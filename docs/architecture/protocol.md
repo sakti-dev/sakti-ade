@@ -45,10 +45,12 @@ Outside a Mission, the active Project tab determines the checkout for `GET /v1/p
 | --- | --- |
 | `{"action":"start","token":"…","commit_existing":false}` | `202` after accepting a setup turn. Set `commit_existing` to `true` only after the user approves a separate commit for the changes in the snapshot. |
 | `{"action":"message","text":"…"}` | `202` after accepting a follow-up in the same conversation. A new message supersedes a pending proposal. |
-| `{"action":"confirm","proposal_id":"…"}` | `202` after applying that exact proposal to its isolated worktree and starting the readiness turn. A stale proposal returns `409`. |
+| `{"action":"confirm","proposal_id":"…"}` | `200` after confirming the exact proposal to commit changes already in the registered checkout. A stale proposal returns `409`. |
 | `{"action":"complete","attempt":"…"}` | `200` after the reviewed commit reaches the local target branch. Repeating completion for the same review is safe. |
 
-Prepare and Start require an available default agent before creating the Mission. The onboarding transcript survives Client and Host restarts. The initial turns expose `inspect_project` for pinned repository reads. A discussion turn can use `propose_onboarding_setup` to record a summary, scoped edits, and preferences for required skills by role. The agent replies in normal chat. Only the explicit confirmation action authorizes writing the proposal to its worktree. The confirmed turn can use `onboarding_ready` to save the actual Git diff. The Client opens that diff separately from **Onboarding Ready**.
+Prepare and Start require an available default agent before creating the Mission. The onboarding transcript survives Client and Host restarts. The kickoff asks the agent to inspect the isolated Project through Code Mode before reporting its understanding. After discussing setup and receiving user confirmation to proceed, the agent can write scoped changes in the draft worktree and call `onboarding.ready` to stage their Git diff for review. The Client opens that diff separately from **Onboarding Ready**.
+
+Pi receives Sakti's role instructions through its native system prompt. A compatible Pi checkpoint is saved with the completed turn and survives Host restart. Each resumed dispatch gets a fresh Project grant and the current user message. Leading input that Pi could interpret as a local command is delivered as literal user text. The Context Inspector records native system instructions separately from the Pi RPC prompt.
 
 Complete rechecks the review and fast-forwards the local branch used to start onboarding. A changed target, conflicting local edits, or changed reviewed worktree returns `409` with a user-facing message. Unrelated changes in the original checkout remain separate. Role preferences take effect when the Mission reaches Done. Runtime startup loads the selected installations only for the role and Project in scope.
 

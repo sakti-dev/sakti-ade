@@ -147,6 +147,7 @@ impl Guard {
             profile,
             binding_salt: String::new(),
             runtime: None,
+            effective_model: None,
             history: String::new(),
             vibe_session: Some(VibeSession { files }),
         })

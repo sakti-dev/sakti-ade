@@ -205,6 +205,41 @@ fn required_string(value: &Value) -> Result<&str, E> {
         .ok_or(E::Protocol)
 }
 
+fn onboarding_checkpoint_advanced(history: &str, previous: Option<&str>, prompt: &str) -> bool {
+    // A successful RPC reply alone cannot prove the session file flushed.
+    // The restored prefix must still be present, followed by this exchange.
+    let suffix = match previous {
+        Some(prior) => history.strip_prefix(prior),
+        None => history.split_once('\n').map(|(_, entries)| entries),
+    };
+    let Some(suffix) = suffix else {
+        return false;
+    };
+    let mut user_matches = false;
+    let mut finished = false;
+    for line in suffix.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        if entry["type"] != "message" {
+            continue;
+        }
+        let message = &entry["message"];
+        match message["role"].as_str() {
+            Some("user") => {
+                user_matches = message["content"].as_str() == Some(prompt)
+                    || message["content"].as_array().is_some_and(|blocks| {
+                        matches!(blocks.as_slice(), [text] if text["type"] == "text" && text["text"].as_str() == Some(prompt))
+                    });
+                finished = false;
+            }
+            Some("assistant") if user_matches => finished = message["stopReason"] == "stop",
+            _ => (),
+        }
+    }
+    finished
+}
+
 async fn describe(rpc: &mut Rpc, record: &Record) -> Result<AgentDescriptor, E> {
     let result = rpc.call("get_available_models", json!({})).await?;
     let mut models = Vec::<AgentModel>::new();
@@ -361,6 +396,7 @@ async fn exchange_inner(
     };
     let native = grant.and_then(|grant| grant.native_plan());
     let previous = native.and_then(|(_, plan)| plan.previous.as_deref());
+    let pi_onboarding = grant.is_some_and(|g| g.is_pi_onboarding());
     if previous.is_some_and(|prior| prior.vibe_session.is_some()) {
         return Err(pre(E::PolicyUnsupported));
     }
@@ -380,10 +416,22 @@ async fn exchange_inner(
         record,
         executable,
         (selected, native.map(|(_, plan)| plan)),
-        true,
+        if pi_onboarding {
+            pi::LaunchMode::OnboardingRpc
+        } else {
+            pi::LaunchMode::NativeRpc
+        },
     )
     .map_err(pre)?
     .ok_or_else(|| pre(E::PolicyUnsupported))?;
+    if pi_onboarding {
+        let instructions = input
+            .and_then(|input| input.prompt[0]["text"].as_str())
+            .ok_or_else(|| pre(E::Protocol))?;
+        session
+            .system_prompt(&mut command, instructions)
+            .map_err(pre)?;
+    }
     if let Some(prior) = previous
         && prior
             .runtime
@@ -451,6 +499,7 @@ async fn exchange_inner(
         bridge.bind(tree.child.id().ok_or_else(|| pre(E::Protocol))?);
     }
     let mut sent = false;
+    let mut effective_model = None;
     let result = tokio::select! {
         biased;
         _ = turn::stopped(cancellation.0) => Err(E::Cancelled),
@@ -469,9 +518,13 @@ async fn exchange_inner(
             if previous.is_some_and(|prior| prior.session_id != id) {
                 return Err(E::PolicyUnsupported);
             }
-            let mut prompt = input.prompt.as_array().ok_or(E::Protocol)?.iter()
-                .map(|block| block["text"].as_str().ok_or(E::Protocol))
-                .collect::<Result<Vec<_>, _>>()?.join("\n\n");
+            let mut prompt = if pi_onboarding {
+                input.prompt[1]["text"].as_str().ok_or(E::Protocol)?.to_owned()
+            } else {
+                input.prompt.as_array().ok_or(E::Protocol)?.iter()
+                    .map(|block| block["text"].as_str().ok_or(E::Protocol))
+                    .collect::<Result<Vec<_>, _>>()?.join("\n\n")
+            };
             let active_grant = grant.filter(|_| bridge.as_ref().is_some_and(|bridge| bridge.ready()));
             if code_only && active_grant.is_none() { return Err(E::PolicyUnsupported); }
             tracing::debug!(
@@ -499,8 +552,16 @@ async fn exchange_inner(
                 roles::private_empty(cwd)?;
             }
             let model = format!("{}/{}", required_string(&state["model"]["provider"])?, required_string(&state["model"]["id"])?);
+            if previous.and_then(|p|p.effective_model.as_ref()).is_some_and(|prior|prior != &model) {
+                return Err(E::UnsupportedConfiguration);
+            }
             if !grant.is_some_and(|g|g.private_instructions()){
-                input.record(root, &json!(prompt), Some(&model)).await;
+                let capture = if pi_onboarding {
+                    json!({"instruction_delivery":"pi_system_prompt","session":if previous.is_some() {"resumed"} else {"new"},"prompt":prompt})
+                } else {
+                    json!(prompt)
+                };
+                input.record(root, &capture, Some(&model)).await;
             }
             sent = true;
             let mut usage = None;
@@ -509,6 +570,9 @@ async fn exchange_inner(
                 crate::db::conversation_context::usage(root, operation, usage).await;
             }
             outcome?;
+            if pi_onboarding {
+                effective_model = Some(model);
+            }
             if let Some(bridge) = &bridge {
                 bridge.finish().await;
             }
@@ -542,13 +606,64 @@ async fn exchange_inner(
             .completion
             .as_ref()
             .and_then(|value| value.provider_session_id.as_deref())
-        && let Some(checkpoint) = session
+        && let Some(mut checkpoint) = session
             .checkpoint(cwd, id, selection)
             .map_err(|error| turn::fail(error, sent))?
     {
+        if pi_onboarding
+            && !input
+                .and_then(|input| input.prompt[1]["text"].as_str())
+                .is_some_and(|prompt| {
+                    onboarding_checkpoint_advanced(
+                        &checkpoint.history,
+                        previous.map(|p| p.history.as_str()),
+                        prompt,
+                    )
+                })
+        {
+            return Err(turn::fail(E::Protocol, sent));
+        }
+        checkpoint.effective_model = effective_model;
         plan.completed
             .set(checkpoint)
             .map_err(|_| turn::fail(E::Protocol, sent))?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::onboarding_checkpoint_advanced;
+
+    #[test]
+    fn onboarding_checkpoint_requires_a_persisted_current_exchange() {
+        let prior = concat!(
+            "{\"type\":\"session\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi?\"}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}\n",
+        );
+        let pending = format!(
+            "{prior}{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi?\"}}]}}}}\n"
+        );
+        let complete = format!(
+            "{pending}{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\"}}}}\n"
+        );
+        assert!(onboarding_checkpoint_advanced(prior, None, "hi?"));
+        assert!(!onboarding_checkpoint_advanced(prior, Some(prior), "hi?"));
+        assert!(!onboarding_checkpoint_advanced(
+            &pending,
+            Some(prior),
+            "hi?"
+        ));
+        assert!(onboarding_checkpoint_advanced(
+            &complete,
+            Some(prior),
+            "hi?"
+        ));
+        assert!(!onboarding_checkpoint_advanced(
+            &complete,
+            Some(prior),
+            "different input"
+        ));
+    }
 }

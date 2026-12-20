@@ -87,8 +87,9 @@ pub(crate) async fn proposal(root: &Path, origin: &str) -> Result<Option<Proposa
         .transpose()
 }
 
+#[cfg(test)]
 fn bind(host: &Harnesses, operation: &str, selection: AgentSelection, role: Role) -> RunPort {
-    host.scoped_port(Some(grant_for(host, operation, selection, role)))
+    host.scoped_port(Some(grant_for(host, operation, selection, role, None)))
 }
 
 fn grant_for(
@@ -96,6 +97,7 @@ fn grant_for(
     operation: &str,
     selection: AgentSelection,
     role: Role,
+    onboarding_pi: Option<NativePlan>,
 ) -> Arc<Grant> {
     Arc::new(Grant {
         root: host.0.root.clone(),
@@ -105,6 +107,7 @@ fn grant_for(
         operation: operation.to_owned(),
         selection,
         role,
+        onboarding_pi,
         #[cfg(test)]
         started_ms: db::activity::now(),
         worker_channel: WORKER_BINDING.try_with(Clone::clone).ok(),
@@ -158,8 +161,15 @@ pub(crate) fn codemode(
     operation: &str,
     selection: AgentSelection,
     config: codemode::port::CodemodePortConfig,
+    onboarding_pi: Option<NativePlan>,
 ) -> RunPort {
-    bind(host, operation, selection, Role::Codemode(Arc::new(config)))
+    host.scoped_port(Some(grant_for(
+        host,
+        operation,
+        selection,
+        Role::Codemode(Arc::new(config)),
+        onboarding_pi,
+    )))
 }
 
 #[cfg(test)]
@@ -169,7 +179,13 @@ pub(super) fn test_codemode_grant(
     selection: AgentSelection,
     config: codemode::port::CodemodePortConfig,
 ) -> Arc<Grant> {
-    grant_for(host, operation, selection, Role::Codemode(Arc::new(config)))
+    grant_for(
+        host,
+        operation,
+        selection,
+        Role::Codemode(Arc::new(config)),
+        None,
+    )
 }
 
 enum Role {
@@ -212,6 +228,7 @@ pub(super) struct Grant {
     operation: String,
     selection: AgentSelection,
     role: Role,
+    onboarding_pi: Option<NativePlan>,
     #[cfg(test)]
     started_ms: u64,
     worker_channel: Option<WorkerChannel>,
@@ -538,6 +555,10 @@ impl Grant {
 
     pub(super) fn native_plan(&self) -> Option<(&AgentSelection, &NativePlan)> {
         match &self.role {
+            Role::Codemode(_) if self.is_pi_onboarding() => self
+                .onboarding_pi
+                .as_ref()
+                .map(|plan| (&self.selection, plan)),
             #[cfg(test)]
             Role::Plan {
                 native: Some(native),
@@ -545,6 +566,12 @@ impl Grant {
             } => Some((&self.selection, native)),
             _ => None,
         }
+    }
+
+    pub(super) fn is_pi_onboarding(&self) -> bool {
+        self.onboarding_pi.is_some()
+            && self.selection.configuration.agent_id == "pi"
+            && matches!(&self.role, Role::Codemode(config) if matches!(config.scope, db::activity::Scope::Onboarding))
     }
 
     pub(super) fn claim(&self, request: &RunRequest) -> bool {
@@ -559,7 +586,7 @@ impl Grant {
         self.operation == request.attempt_id
             && self.root == request.data_dir
             && self.selection == request.selection
-            && (matches!(&self.role,Role::Codemode(c) if c.matches(&self.operation,request) && c.policy.host_data_dir == self.root)
+            && (matches!(&self.role,Role::Codemode(c) if c.matches(&self.operation,request,self.is_pi_onboarding()) && c.policy.host_data_dir == self.root)
                 || purpose_match)
             && !self.claimed.swap(true, Ordering::AcqRel)
     }
@@ -726,7 +753,7 @@ pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Gran
                 r.get::<_,String>(4)?)),
         ).ok()?;
         let selection = serde_json::from_str(&raw).ok()?;
-        Some(Arc::new(Grant { root,#[cfg(test)] host:None,stop:OnceLock::new(),operation,selection,role,#[cfg(test)] started_ms:0,worker_channel:None,
+        Some(Arc::new(Grant { root,#[cfg(test)] host:None,stop:OnceLock::new(),operation,selection,role,onboarding_pi:None,#[cfg(test)] started_ms:0,worker_channel:None,
             claimed:AtomicBool::new(true),revoked:AtomicBool::new(false),skills:OnceLock::new(),notifications:OnceLock::new(),index:OnceLock::new() }))
     }).await.ok().flatten()
 }

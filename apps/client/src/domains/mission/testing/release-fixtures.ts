@@ -750,6 +750,7 @@ export function createReleasePreview(scenario: Scenario) {
     status: string,
     instructions: string,
     after: number,
+    piSystem = false,
   ) {
     const captured = new Date(2026, 3, 24, 21, 4, 51).getTime();
     const tools = [
@@ -769,10 +770,12 @@ export function createReleasePreview(scenario: Scenario) {
         captured_ms: captured,
         effective_model: selection.configuration.model,
         host_instructions: instructions,
-        adapter_input: [
-          { type: "text", text: instructions },
-          { type: "text", text: user },
-        ],
+        adapter_input: piSystem
+          ? { instruction_delivery: "pi_system_prompt", session: "new", prompt: user }
+          : [
+              { type: "text", text: instructions },
+              { type: "text", text: user },
+            ],
         usage: {
           source: "codex",
           last: {
@@ -837,6 +840,20 @@ export function createReleasePreview(scenario: Scenario) {
     if (operationContext) {
       const operation = operationContext[1]!;
       const after = Number(new URLSearchParams(query).get("after_tool"));
+      if (onboarding && operation === onboardingId)
+        return contextRecord(
+          operation,
+          {
+            profile_id: null,
+            configuration: { agent_id: "pi", model: "fixture/onboarding", options: {} },
+          },
+          "Investigate this project.",
+          onboardingReply,
+          "completed",
+          "Read Project guidance and confirm the setup with the user.",
+          after,
+          true,
+        );
       const turn = plan.find(({ request_id }) => request_id === operation);
       if (turn)
         return contextRecord(

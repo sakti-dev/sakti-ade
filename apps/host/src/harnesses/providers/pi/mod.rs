@@ -8,6 +8,7 @@ use crate::plan::native::{Checkpoint, NativePlan};
 use sakti_protocol::AgentSelection;
 use sakti_runtime_contract::RunErrorCode as E;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
@@ -21,6 +22,20 @@ pub(super) fn prepare(c: &mut Command) {
     c.env("PI_SKIP_VERSION_CHECK", "1");
 }
 const WRAPPER: &[u8] = include_bytes!("legacy-acp-rpc.sh");
+const PROVIDER_KEYS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "MISTRAL_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LaunchMode {
+    LegacyAcp,
+    NativeRpc,
+    OnboardingRpc,
+}
 pub(in super::super) struct Guard {
     dir: PathBuf,
     pub(in super::super) runtime: String,
@@ -95,6 +110,7 @@ impl Guard {
             profile: profile.clone(),
             binding_salt: salt.clone(),
             runtime: Some(self.runtime.clone()),
+            effective_model: None,
             history,
             vibe_session: None,
         }))
@@ -102,6 +118,13 @@ impl Guard {
 
     fn session(&self) -> PathBuf {
         self.dir.join("agent/sessions/plan.jsonl")
+    }
+
+    pub(super) fn system_prompt(&self, command: &mut Command, instructions: &str) -> Result<(), E> {
+        let path = self.dir.join("system-prompt.md");
+        disk::write(&path, instructions.as_bytes()).map_err(|_| E::Unavailable)?;
+        command.arg("--system-prompt").arg(path);
+        Ok(())
     }
     pub(in super::super) fn used(&self, scoped: bool) -> bool {
         let expected: &[u8] = if scoped {
@@ -166,18 +189,19 @@ pub(in super::super) fn guard(
     if active.canonicalize().ok() != exe.canonicalize().ok() {
         return Ok(None);
     }
-    prepare_role(cmd, root, cwd, rec, exe, settings, false)
+    prepare_role(cmd, root, cwd, rec, exe, settings, LaunchMode::LegacyAcp)
 }
 
-pub(in super::super) fn prepare_role(
+fn prepare_role(
     cmd: &mut Command,
     root: &Path,
     cwd: &Path,
     rec: &Record,
     exe: &Path,
     settings: (Option<&str>, Option<&NativePlan>),
-    direct: bool,
+    mode: LaunchMode,
 ) -> Result<Option<Guard>, E> {
+    let direct = mode != LaunchMode::LegacyAcp;
     let base = root.join("harnesses/pi");
     let program = rpc_program()?;
     let entry = legacy_entry(&program);
@@ -267,16 +291,10 @@ pub(in super::super) fn prepare_role(
     }
     // Forward known provider keys and TLS settings. An explicitly selected
     // declarative model can supply its own key through the shared Pi importer.
-    for k in [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "MISTRAL_API_KEY",
-        "GEMINI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "LANG",
-    ] {
+    for &k in PROVIDER_KEYS
+        .iter()
+        .chain(&["SSL_CERT_FILE", "SSL_CERT_DIR", "LANG"])
+    {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }
@@ -295,13 +313,33 @@ pub(in super::super) fn prepare_role(
             }
         })?
         .flatten();
-    if let Some(configured) = configured {
-        if native.is_some() {
+    if native.is_some() {
+        if configured.is_some() || mode == LaunchMode::OnboardingRpc {
             let salt = previous.map_or_else(
                 || Uuid::new_v4().to_string(),
                 |prior| prior.binding_salt.clone(),
             );
-            let profile = configured.identity(&salt)?;
+            let profile = match configured.as_ref() {
+                Some(model) => model.identity(&salt)?,
+                None => {
+                    // The private agent directory has no user auth files. The
+                    // forwarded keys are the only ambient provider credentials.
+                    let mut hash = Sha256::new();
+                    hash.update(b"sakti.pi.onboarding.ambient.v1");
+                    hash.update(salt.as_bytes());
+                    for (key, value) in cmd.as_std().get_envs() {
+                        if PROVIDER_KEYS.iter().any(|name| key == *name)
+                            && let Some(value) = value
+                        {
+                            let bytes = value.as_encoded_bytes();
+                            hash.update(key.as_encoded_bytes());
+                            hash.update((bytes.len() as u64).to_be_bytes());
+                            hash.update(bytes);
+                        }
+                    }
+                    format!("{:x}", hash.finalize())
+                }
+            };
             let session = g.session();
             disk::directory(session.parent().ok_or(E::Unavailable)?).map_err(|_| E::Unavailable)?;
             if let Some(prior) = previous {
@@ -327,10 +365,12 @@ pub(in super::super) fn prepare_role(
                 cmd.env("SAKTI_PI_PLAN_SESSION", session);
             }
             g.profile = Some((profile, salt));
+        } else if previous.is_some() {
+            return Err(E::AuthRequired);
         }
+    }
+    if let Some(configured) = configured {
         configured.configure(&agent, cmd)?;
-    } else if previous.is_some() {
-        return Err(E::AuthRequired);
     }
     if direct && g.profile.is_none() {
         cmd.arg("--no-session");

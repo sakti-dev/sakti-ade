@@ -38,6 +38,10 @@ pub(crate) struct CodemodePortConfig {
     pub(crate) supervisor: Supervisor,
 }
 
+pub(crate) fn onboarding_pi_cwd(root: &std::path::Path, mission: uuid::Uuid) -> std::path::PathBuf {
+    root.join(format!("onboarding-pi-{mission}"))
+}
+
 impl CodemodePortConfig {
     fn source_catalog(&self) -> CodemodeRegistry {
         let mut registry = (*self.registry).clone();
@@ -87,7 +91,12 @@ impl CodemodePortConfig {
         }
     }
 
-    pub(in super::super) fn matches(&self, op: &str, req: &RunRequest) -> bool {
+    pub(in super::super) fn matches(
+        &self,
+        op: &str,
+        req: &RunRequest,
+        pi_onboarding: bool,
+    ) -> bool {
         use CodemodeRole::*;
         if self.policy.role == Assessment {
             let subdir = match req.purpose {
@@ -101,16 +110,22 @@ impl CodemodePortConfig {
                 && req.cwd.parent() == Some(req.data_dir.join(subdir).as_path())
                 && super::super::super::roles::private_empty(&req.cwd).is_ok();
         }
-        let subdir = match self.scope {
-            Scope::Plan => "plan-cwd".to_owned(),
-            Scope::Specify => "specify-runtime".to_owned(),
-            Scope::Onboarding => format!("onboarding-{op}"),
-            Scope::Verify => format!("verify-{op}"),
-            Scope::Subagent => format!("subagent-{op}"),
-            Scope::Worker => format!("worker-{op}"),
+        let cwd = match self.scope {
+            Scope::Plan => req.data_dir.join("plan-cwd"),
+            Scope::Specify => req.data_dir.join("specify-runtime"),
+            Scope::Onboarding if pi_onboarding => {
+                let Ok(mission) = uuid::Uuid::parse_str(&self.conversation_id) else {
+                    return false;
+                };
+                onboarding_pi_cwd(&req.data_dir, mission)
+            }
+            Scope::Onboarding => req.data_dir.join(format!("onboarding-{op}")),
+            Scope::Verify => req.data_dir.join(format!("verify-{op}")),
+            Scope::Subagent => req.data_dir.join(format!("subagent-{op}")),
+            Scope::Worker => req.data_dir.join(format!("worker-{op}")),
         };
         self.turn_id == op
-            && req.cwd == req.data_dir.join(subdir)
+            && req.cwd == cwd
             && (!matches!(self.scope, Scope::Verify | Scope::Subagent) || req.history.is_empty())
             && matches!(
                 (self.scope, self.policy.role, req.purpose),
@@ -269,7 +284,17 @@ pub(crate) fn codemode_port(
     host: &Harnesses,
     operation: &str,
     selection: AgentSelection,
+    config: CodemodePortConfig,
+) -> RunPort {
+    codemode_port_with_session(host, operation, selection, config, None)
+}
+
+pub(crate) fn codemode_port_with_session(
+    host: &Harnesses,
+    operation: &str,
+    selection: AgentSelection,
     mut config: CodemodePortConfig,
+    onboarding_pi: Option<crate::plan::native::NativePlan>,
 ) -> RunPort {
     config.registry = Arc::new(config.source_catalog());
     let scope = ws_scope(config.scope);
@@ -282,7 +307,7 @@ pub(crate) fn codemode_port(
         turn_id: turn_id.clone(),
         inner: config.events,
     });
-    let inner = super::super::codemode(host, operation, selection, config);
+    let inner = super::super::codemode(host, operation, selection, config, onboarding_pi);
     let ws_host = host.clone();
     Arc::new(move |request, events, stop| {
         let inner = inner.clone();
@@ -521,6 +546,7 @@ pub(crate) async fn fixture_call(
         &request.attempt_id,
         request.selection.clone(),
         Role::Codemode(Arc::new(config)),
+        None,
     );
     let (_keep, stop) = watch::channel(false);
     g.bind_stop(stop);

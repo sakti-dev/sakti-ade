@@ -174,6 +174,123 @@ async fn registered_checkout_serves_files_git_and_controls_its_scripts() {
 }
 
 #[tokio::test]
+async fn pi_onboarding_keeps_native_history_and_clean_followups_across_host_restart() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let case = Case::new();
+    case.repositories();
+    let python = fs::read_link(case.0.join("python3")).unwrap();
+    let peer = case.0.join("onboarding-pi-peer");
+    fs::write(
+        &peer,
+        format!(
+            "#!{}\n{}",
+            python.display(),
+            include_str!("agent_toolkits_fixtures/onboarding-pi.py")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
+    let pi = case.0.join(".pi/agent");
+    fs::create_dir_all(&pi).unwrap();
+    fs::write(
+        pi.join("models.json"),
+        json!({"providers":{"fixture":{
+            "baseUrl":"http://127.0.0.1:1/v1",
+            "api":"openai-completions",
+            "apiKey":"fixture-only",
+            "models":[{"id":"onboarding","name":"Onboarding Fixture"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let checkout = case.0.join("API");
+    fs::write(
+        checkout.join("AGENTS.md"),
+        "Onboarding fixture instructions\n",
+    )
+    .unwrap();
+    support::git(&checkout, &["add", "AGENTS.md"]);
+    support::git(&checkout, &["commit", "-m", "Add fixture guidance"]);
+    let host = Host::start(&case).await;
+    let probe = host.post("/v1/agents/pi/probe", &Value::Null, 200).await;
+    assert_eq!(probe["status"], "ready", "{probe}");
+    let preferences = "/v1/agent-preferences";
+    let revision = host.get(preferences).await["revision"].clone();
+    host.request(
+        Method::PUT,
+        preferences,
+        &json!({
+            "request_id":id(),"expected_revision":revision,"pinned_agent_ids":[],
+            "default_selection":{"profile_id":null,"configuration":{
+                "agent_id":"pi","model":"fixture/onboarding","options":{}
+            }}
+        }),
+        200,
+    )
+    .await;
+    let project = host
+        .post("/v1/projects", &json!({"path":checkout}), 201)
+        .await;
+    let route = format!(
+        "/v1/projects/{}/onboarding",
+        project["project_id"].as_str().unwrap()
+    );
+    let started = host.post(&route, &json!({"action":"prepare"}), 202).await;
+    let state = host
+        .poll(&route, |value| value["session"]["state"] != "running")
+        .await;
+    assert_eq!(state["session"]["state"], "discussing", "{state}");
+    let first = state["session"]["history"][0]["turn_id"].as_str().unwrap();
+    let context = host.get(&format!("/v1/conversation-context/{first}")).await;
+    assert_eq!(context["prepared_input"]["adapter_input"]["session"], "new");
+    assert_eq!(
+        context["prepared_input"]["adapter_input"]["instruction_delivery"],
+        "pi_system_prompt"
+    );
+    assert!(
+        context["prepared_input"]["host_instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Project Onboarding agent")
+    );
+    assert_eq!(count(&case, "codemode_runs"), 1);
+    host.stop().await;
+
+    let host = Host::start(&case).await;
+    let session = format!(
+        "/v1/missions/{}/onboarding",
+        started["mission_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        host.get(&session).await["session"]["history"][0]["turn_id"],
+        first
+    );
+    host.post(&session, &json!({"action":"message","text":"hi?"}), 202)
+        .await;
+    let state = host
+        .poll(&session, |value| value["session"]["state"] != "running")
+        .await;
+    assert_eq!(state["session"]["state"], "discussing", "{state}");
+    let last = &state["session"]["history"][1];
+    assert_eq!(last["assistant"], "Hi! I still have the project guidance.");
+    assert_eq!(last["user"], "hi?");
+    let context = host
+        .get(&format!(
+            "/v1/conversation-context/{}",
+            last["turn_id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(
+        context["prepared_input"]["adapter_input"]["session"],
+        "resumed"
+    );
+    assert_eq!(context["prepared_input"]["adapter_input"]["prompt"], "hi?");
+    assert_eq!(count(&case, "codemode_runs"), 2);
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn project_onboarding_review_survives_restart_and_commits_only_pending_setup() {
     use std::fs;
     use support::git;

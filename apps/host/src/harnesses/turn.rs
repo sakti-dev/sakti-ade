@@ -151,6 +151,27 @@ pub(super) fn text_input(r: &RunRequest, root: &Path) -> Result<Value, E> {
     }
     Ok(payload)
 }
+
+pub(super) fn pi_onboarding_input(r: &RunRequest, root: &Path, resumed: bool) -> Result<Value, E> {
+    // Reuse the existing path and envelope bounds before building the Pi input.
+    text_input(r, root)?;
+    let mut prompt = String::new();
+    if !resumed && !r.history.is_empty() {
+        prompt.push_str("Prior completed exchanges (conversation history)\n\n");
+        for exchange in &r.history {
+            prompt.push_str(&format!(
+                "User\n{}\n\nAssistant\n{}\n\n",
+                exchange.user, exchange.assistant
+            ));
+        }
+        prompt.push_str("Current user message\n");
+    } else if r.prompt.trim_start().starts_with(['/', '!', '@']) {
+        // Pi RPC can execute built-in slash commands before it invokes the model.
+        prompt.push_str("Current user message\n");
+    }
+    prompt.push_str(&r.prompt);
+    Ok(json!([{"type":"text","text":r.instructions},{"type":"text","text":prompt}]))
+}
 pub(super) struct Ready {
     pub descriptor: AgentDescriptor,
     pub completion: Option<RunCompletion>,

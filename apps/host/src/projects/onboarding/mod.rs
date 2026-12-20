@@ -31,6 +31,7 @@ use crate::{
     agents::Agents,
     db,
     lifecycle_contract::PermissionMode,
+    plan::native::{Checkpoint, NativePlan},
     projects::{git::GitCheckout, workflow_skills},
 };
 
@@ -102,6 +103,8 @@ struct Exchange {
     turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selection: Option<AgentSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    completed: Option<bool>,
     user: String,
     assistant: String,
 }
@@ -126,7 +129,7 @@ struct ReadyPayload {
     scripts: Vec<Value>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Session {
     #[serde(default = "default_permission_mode")]
     permission_mode: PermissionMode,
@@ -135,6 +138,8 @@ struct Session {
     state: Phase,
     #[serde(default)]
     history: Vec<Exchange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pi_checkpoint: Option<Checkpoint>,
     #[serde(default)]
     worktree_path: Option<PathBuf>,
     #[serde(default)]
@@ -213,6 +218,7 @@ struct Turn {
     policy: Arc<crate::harnesses::toolkits::workspace::paths::PathPolicy>,
     base: String,
     branch: String,
+    onboarding_pi: Option<NativePlan>,
 }
 enum Next {
     Idle(&'static str),
@@ -519,9 +525,8 @@ async fn mutate(
             }
             _ => return Err(Error::Unknown),
         };
-        if !Uuid::parse_str(&id).is_ok_and(|parsed| parsed.to_string() == id) {
-            return Err(Error::Conflict);
-        }
+        let mission = Uuid::parse_str(&id).ok().filter(|parsed| parsed.to_string() == id)
+            .ok_or(Error::Conflict)?;
         let path = root.join("onboarding-worktrees").join(&id);
         if let Some(s) = &saved && let Some(p) = &s.worktree_path {
             if p != &path {
@@ -628,11 +633,31 @@ async fn mutate(
             "dirty_count": dirty.entries.len(), "dirty_entries": dirty.entries.iter().take(32).map(|s| s.chars().take(240).collect::<String>()).collect::<Vec<_>>() });
         session.dirty_checkout = (!dirty.entries.is_empty()).then_some(dirty);
         let skills = workflow_skills::round(&conn, &root).map_or_else(|| "No enabled managed skills.".into(), |(_, text)|text);
+        let selection = selection.ok_or(Error::Runtime)?;
+        let onboarding_pi = (selection.configuration.agent_id == "pi").then(|| NativePlan {
+            previous: session.pi_checkpoint.take()
+                .filter(|p| p.selection == selection && session.state != Phase::Failed)
+                .map(Arc::new),
+            ..NativePlan::default()
+        });
+        // A Pi checkpoint is bound to its original cwd. Use the Mission's
+        // private empty path for each turn and never run Pi in the worktree.
         let attempt = Uuid::new_v4().to_string();
-        let cwd = root.join(format!("onboarding-{attempt}"));
+        let cwd = if onboarding_pi.is_some() {
+            crate::harnesses::toolkits::codemode::port::onboarding_pi_cwd(&root, mission)
+        } else {
+            root.join(format!("onboarding-{attempt}"))
+        };
         use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(&cwd).map_err(|_| Error::Store)?;
-        let mut history = session.history.iter().rev().scan(0, |bytes, entry|{
+        match fs::DirBuilder::new().mode(0o700).create(&cwd) {
+            Ok(()) => (),
+            Err(e) if onboarding_pi.is_some() && e.kind() == std::io::ErrorKind::AlreadyExists =>
+                crate::harnesses::roles::private_empty(&cwd).map_err(|_| Error::Conflict)?,
+            Err(_) => return Err(Error::Store),
+        }
+        let mut history = session.history.iter().rev()
+            .filter(|entry| onboarding_pi.is_none() || entry.completed == Some(true))
+            .scan(0, |bytes, entry|{
             *bytes += entry.user.len()+entry.assistant.len();
             (*bytes<=64*1024).then(|| ContextExchange { user: entry.user.clone(), assistant: entry.assistant.clone() })
         }).collect::<Vec<_>>();
@@ -644,12 +669,12 @@ async fn mutate(
             projects: vec![crate::harnesses::toolkits::workspace::paths::ProjectMount { project_id: key.clone(), name, worktree_root: path, pinned_commit: None }],
             other_registered_project_roots: others, allowed_external_roots: None,
         });
-        let turn = Turn { permission_mode: session.permission_mode, draft_workflow_skills: session.draft_workflow_skills.clone(), repo, base, branch: session.branch.clone(), policy };
+        let turn = Turn { permission_mode: session.permission_mode, draft_workflow_skills: session.draft_workflow_skills.clone(), repo, base, branch: session.branch.clone(), policy, onboarding_pi };
         session.attempt = attempt.clone();
         session.state = Phase::Running;
         session.notice = None;
-        let selection = selection.ok_or(Error::Runtime)?;
-        session.history.push(Exchange { turn_id: Some(attempt.clone()), selection: Some(selection.clone()), user: prompt.clone(), assistant: String::new() });
+        session.pi_checkpoint = None;
+        session.history.push(Exchange { turn_id: Some(attempt.clone()), selection: Some(selection.clone()), completed: Some(false), user: prompt.clone(), assistant: String::new() });
         let request = RunRequest { attempt_id: attempt, selection, data_dir: (*root).clone(), cwd,
             purpose: RunPurpose::Onboarding, instructions: format!("{}\nMain checkout (evidence only): {dirty_context}\nEnabled workflow choices:\n{skills}", prompts::with_common(prompts::ONBOARDING)), history, prompt };
         save(&conn, &key, &session)?;
@@ -753,6 +778,7 @@ fn start_session(repo: &GitCheckout, path: &std::path::Path) -> Result<Session> 
         attempt: String::new(),
         state: Phase::Discussing,
         history: vec![],
+        pi_checkpoint: None,
         worktree_path: Some(path.into()),
         worktree_identity: Some(worktree_identity(path)?),
         base_commit: Some(base),
@@ -929,7 +955,7 @@ async fn run(
     stop: watch::Receiver<bool>,
 ) {
     use crate::harnesses::toolkits::codemode::{
-        port::{codemode_port, render_turn_instructions},
+        port::{codemode_port_with_session, render_turn_instructions},
         supervisor::Supervisor,
     };
     let cwd = request.cwd.clone();
@@ -975,19 +1001,21 @@ async fn run(
             #[cfg(test)]
             let port = match &service.driver {
                 Some(driver) => driver.port(config),
-                None => codemode_port(
+                None => codemode_port_with_session(
                     &service.harnesses,
                     &attempt,
                     request.selection.clone(),
                     config,
+                    turn.onboarding_pi.clone(),
                 ),
             };
             #[cfg(not(test))]
-            let port = codemode_port(
+            let port = codemode_port_with_session(
                 &service.harnesses,
                 &attempt,
                 request.selection.clone(),
                 config,
+                turn.onboarding_pi.clone(),
             );
             let (send, receive) = mpsc::channel(16);
             let (result, (text, overflow)) = tokio::join!(
@@ -1031,6 +1059,7 @@ async fn run(
         }
         if let Some(last) = s.history.last_mut() {
             last.assistant = text;
+            last.completed = Some(reply.is_ok());
         }
         match reply {
             Err(reason) => {
@@ -1038,6 +1067,11 @@ async fn run(
                 s.notice = Some(reason.into());
             }
             Ok(()) => {
+                s.pi_checkpoint = turn
+                    .onboarding_pi
+                    .as_ref()
+                    .and_then(|p| p.completed.get())
+                    .cloned();
                 s.state = Phase::Discussing;
                 match decision.get() {
                     Some(codemode::Decision::Ready(ready)) => {

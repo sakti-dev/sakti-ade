@@ -2,6 +2,7 @@ import { cleanup, signal, Text, View, type JSX } from "nsh";
 import { Button, TextView } from "nsh/base";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import { ActionButton } from "~/shared/ui/plan-controls";
+import { record } from "~/domains/mission/wire";
 import { loadOperation, type OperationContext } from "./context-api";
 import { useOperationContext, type ContextTurn } from "./useConversationContext";
 
@@ -63,6 +64,13 @@ function OperationDetails(props: { operation: string; data: OperationContext }) 
   const extra = signal<OperationContext[]>([]);
   const busy = signal(false);
   const failed = signal(false);
+  const piInstructions = () => {
+    const capture = props.data.capture;
+    const input = capture?.adapter_input;
+    return record(input) && input.instruction_delivery === "pi_system_prompt"
+      ? capture?.host_instructions
+      : undefined;
+  };
   const cursor = () => (extra().length ? extra().at(-1)?.next : props.data.next);
   const tools = () => {
     const unique = new Map(props.data.tools.map((tool) => [tool.id, tool]));
@@ -86,6 +94,21 @@ function OperationDetails(props: { operation: string; data: OperationContext }) 
   }
   return (
     <>
+      <If when={piInstructions()}>
+        {(instructions) => (
+          <Entry
+            label="Pi system instructions"
+            content={
+              <TextView
+                markdown={instructions()}
+                options={{ html: false, images: false }}
+                selectable
+                class="min-w-0 text-xs text-foreground"
+              />
+            }
+          />
+        )}
+      </If>
       <If when={props.data.capture?.adapter_input != null}>
         <Entry
           label="Prepared runtime input"

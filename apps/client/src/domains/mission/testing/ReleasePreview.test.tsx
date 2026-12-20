@@ -535,6 +535,12 @@ test("Onboarding preview shows the approved Changes card and a separate completi
   await app.waitFor("Onboarding Ready");
   await app.waitFor("label:Context usage");
   await app.waitFor("label:Model and runtime: Choose model");
+  await app.press("label:Context usage");
+  await app.press("View details");
+  await app.press("label:Prompt breakdown >> label:Runtime input and tools >> nth=0");
+  await app.waitFor("label:Pi system instructions");
+  await app.waitFor("label:Prepared runtime input");
+  await app.press("Back to chat");
   await app.press("label:Permissions");
   await app.waitFor("label:Accept edits");
   expect(app.accessibility("label:Accept edits")?.selected).toBe(true);

@@ -47,10 +47,11 @@ impl Route {
             }
             RunPurpose::Onboarding
                 if grant.is_none_or(|g| g.is_codemode())
-                    && request.cwd
-                        == request
-                            .data_dir
-                            .join(format!("onboarding-{}", request.attempt_id)) =>
+                    && (grant.is_some_and(|g| g.is_pi_onboarding())
+                        || request.cwd
+                            == request
+                                .data_dir
+                                .join(format!("onboarding-{}", request.attempt_id))) =>
             {
                 Self::Onboarding
             }
@@ -103,7 +104,7 @@ impl Route {
     }
 }
 
-pub(super) fn private_empty(cwd: &Path) -> Result<(), E> {
+pub(crate) fn private_empty(cwd: &Path) -> Result<(), E> {
     let meta = cwd.symlink_metadata().map_err(|_| E::PolicyUnsupported)?;
     if !meta.is_dir()
         || meta.mode() & 0o077 != 0

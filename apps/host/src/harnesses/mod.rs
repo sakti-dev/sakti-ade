@@ -227,7 +227,15 @@ impl Harnesses {
                     } else {
                         req
                     };
-                    let prompt = turn::text_input(&req, &h.0.root).map_err(pre)?;
+                    let prompt = if let Some(g) = tools.as_ref().filter(|g| g.is_pi_onboarding()) {
+                        let resumed = g
+                            .native_plan()
+                            .is_some_and(|(_, plan)| plan.previous.is_some());
+                        turn::pi_onboarding_input(&req, &h.0.root, resumed)
+                    } else {
+                        turn::text_input(&req, &h.0.root)
+                    }
+                    .map_err(pre)?;
                     let role = roles::Route::admit(&req, rec, tools.as_deref()).map_err(pre)?;
                     let purpose = match req.purpose {
                         RunPurpose::Plan if tools.is_none() => None,

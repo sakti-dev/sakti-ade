@@ -352,6 +352,7 @@ mod tests {
         .unwrap();
 
         let grant = Arc::new(Grant {
+            onboarding_pi: None,
             worker_channel: None,
             root: root.path().to_owned(),
             host: None,

@@ -59,6 +59,10 @@ impl Host {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap());
+        let pi_peer = root.join("onboarding-pi-peer");
+        if pi_peer.is_file() {
+            command.env("SAKTI_PI_BIN", pi_peer);
+        }
         if let Some(model) = model {
             command
                 .env_remove("SAKTI_VIBE_ACP_BIN")

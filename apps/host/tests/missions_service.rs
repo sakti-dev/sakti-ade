@@ -5,6 +5,12 @@
 )]
 #[path = "../src/db/shared.rs"]
 mod db;
+#[allow(
+    dead_code,
+    reason = "Standalone router uses the shared permission mode"
+)]
+#[path = "../src/missions/contract/mod.rs"]
+mod lifecycle_contract;
 #[path = "../src/missions/approval/mod.rs"]
 mod missions;
 use missions::{Missions, Ports};
@@ -78,7 +84,7 @@ impl Fixture {
         let approve: ApproveMissionProposal = serde_json::from_str(APPROVE).unwrap();
         let evidence: Exploration = serde_json::from_str(EVIDENCE).unwrap();
         let connection = Connection::open(root.join("host.sqlite3")).unwrap();
-        // Version-two fixture surfaces, not another migration owner. These tables remain untouched.
+        // Mount the router's current tables without changing the fixture's schema version.
         connection.execute_batch("CREATE TABLE projects(project_id TEXT PRIMARY KEY,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);
             CREATE TABLE plan_turns(sequence INTEGER PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,status TEXT NOT NULL,user_text TEXT NOT NULL,assistant_text TEXT NOT NULL,error_code TEXT,error_project_id TEXT);
             CREATE TABLE plan_turn_projects(request_id TEXT, project_id TEXT, name TEXT, commit_id TEXT,PRIMARY KEY(request_id,project_id));
@@ -91,6 +97,14 @@ impl Fixture {
             .unwrap();
         connection
             .execute_batch(include_str!("../sql/migrations/006-specify.sql"))
+            .unwrap();
+        connection
+            .execute_batch(concat!(
+                include_str!("../sql/migrations/007-build.sql"),
+                include_str!("../sql/migrations/010a-lifecycle.sql"),
+                include_str!("../sql/migrations/010b-workers.sql"),
+                include_str!("../sql/migrations/startup-mission-permissions.sql"),
+            ))
             .unwrap();
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |r| r.get(0))

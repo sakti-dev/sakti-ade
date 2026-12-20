@@ -159,6 +159,7 @@ impl<'a> Binding<'a> {
                 profile: self.profile.clone(),
                 binding_salt: "codex-plan-v1".into(),
                 runtime: Some(self.runtime.clone()),
+                effective_model: None,
                 history: serde_json::to_string(&rollout).map_err(|_| E::Protocol)?,
                 vibe_session: None,
             })
