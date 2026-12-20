@@ -1,0 +1,276 @@
+import { expect, open, test } from "nsh/test";
+import type { RecoveryItem, RecoveryTarget, ResumeAll } from "~/contracts/workspace-recovery";
+import mission from "~/fixtures/protocol/mission/mission.json";
+import { uuid } from "~/domains/mission/wire";
+
+const origin = "http://127.0.0.1:47735";
+const list = origin + "/v1/workspace/recovery";
+const post = "POST " + list + "/resume-all";
+const key = "sakti.workspace.recovery.v1." + origin;
+const id = (n: number) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+const target = (n: number, attempt = n + 20): RecoveryTarget => ({
+  scope: "onboarding",
+  mission_id: id(n),
+  attempt_id: id(attempt),
+});
+const row = (n: number, title: string): RecoveryItem => ({
+  ...target(n),
+  title,
+  state: "resumable",
+  reason: null,
+});
+const first = row(1, "API setup");
+const second = row(2, "Desktop setup");
+const third = row(3, "CLI setup");
+const blocked: RecoveryItem = {
+  ...row(4, "Mobile setup"),
+  state: "blocked",
+  reason: "Sign in first.",
+};
+const desktop = {
+  width: 1120,
+  height: 800,
+  platform: "linux" as const,
+  reducedMotion: true,
+  clock: {},
+};
+const network = {
+  [origin + "/v1/health"]: { body: { protocol_version: 1, status: "ok" } },
+  [origin + "/v1/plan"]: { body: { turns: [] } },
+  [origin + "/v1/projects"]: {
+    body: {
+      projects: [
+        { project_id: id(41), name: "API", root_path: "/repo/api" },
+        { project_id: id(42), name: "Desktop", root_path: "/repo/desktop" },
+      ],
+    },
+  },
+  [origin + "/v1/missions?view=board&limit=100"]: { body: { cards: [], next_cursor: null } },
+};
+
+test("workspace recovery freezes the observed targets across navigation, loss and explicit replay after reopen", async () => {
+  const bodies: string[] = [];
+  const launches = new Set<string>();
+  // Later roles can be displayed by a future Client but are never ours to resume.
+  let current = [first, second, third, blocked, { ...row(5, "Other role"), scope: "verify" }];
+  const launch = (storage: Record<string, string>) =>
+    open("../../../App.tsx", {
+      ...desktop,
+      storage,
+      network: {
+        ...network,
+        [list]: () => ({ body: { items: current } }),
+        [post]: (req) => {
+          const request: ResumeAll = JSON.parse(req.body!);
+          bodies.push(req.body!);
+          launches.add(request.request_id);
+          if (bodies.length === 1) {
+            // Host accepted the request. A new attempt and new Mission replace the visible set.
+            current = [{ ...first, attempt_id: id(98) }, blocked, row(6, "New setup")];
+            return { error: "Lost response" };
+          }
+          return {
+            body: {
+              request_id: request.request_id,
+              results: [
+                { ...target(1), outcome: "resumed", reason: null },
+                { ...target(2), outcome: "stale", reason: "Attempt changed." },
+                { ...target(3), outcome: "blocked", reason: "Credentials expired." },
+              ],
+            },
+          };
+        },
+      },
+    });
+  const app = await launch({});
+  await app.waitFor("Workspace recovery · 3 eligible");
+  await app.waitFor("Mobile setup · Blocked: Sign in first.");
+  expect(app.shows("Other role · Eligible")).toBe(false);
+  await app.type("id:plan-message", "Keep my draft");
+  await app.press("role:tab[Desktop]");
+  await app.press("label:Settings");
+  await app.waitFor("Workspace recovery · 3 eligible");
+  await app.press("id:workspace-recovery >> text:Dismiss");
+  await app.waitFor("Show workspace recovery");
+  await app.wait(5100);
+  await app.press("Back to workspace");
+  await app.press("Show workspace recovery");
+  expect(app.value("id:plan-message")).toBe("Keep my draft");
+  expect(app.accessibility("role:tab[Desktop]")?.selected).toBe(true);
+  expect(bodies.length).toBe(0);
+  await app.press("Resume All");
+  await app.waitFor("Retry same request");
+  expect(app.value("id:plan-message")).toBe("Keep my draft");
+  expect(app.accessibility("role:tab[Desktop]")?.selected).toBe(true);
+  const saved = { ...app.storage() };
+  expect(saved[key]).toBe(bodies[0]);
+  const submitted = JSON.parse(bodies[0]);
+  expect(uuid(submitted.request_id)).toBe(true);
+  expect(submitted).toEqual({
+    request_id: submitted.request_id,
+    items: [target(1), target(2), target(3)],
+  });
+  app.dispose();
+
+  const reopened = await launch(saved);
+  await reopened.waitFor("Workspace recovery · 2 eligible");
+  await reopened.waitFor("Original request: 3 targets. New items are not included.");
+  await reopened.wait(5100);
+  expect(bodies.length).toBe(1);
+  await reopened.press("Retry same request");
+  await reopened.waitFor("Mission " + id(1) + " · Recovery accepted");
+  await reopened.waitFor("Mission " + id(2) + " · Stale: Attempt changed.");
+  await reopened.waitFor("Mission " + id(3) + " · Blocked: Credentials expired.");
+  await reopened.waitFor("Mobile setup · Blocked: Sign in first.");
+  await reopened.waitFor("New setup · Eligible");
+  await reopened.waitUntil(() => reopened.storage()[key] === "");
+  expect(bodies).toEqual([saved[key], saved[key]]);
+  expect(launches.size).toBe(1);
+  reopened.dispose();
+});
+
+test("workspace recovery retains the last confirmed blockers on a transient GET and never submits a blocked list", async () => {
+  let fail = false;
+  let empty = false;
+  const app = await open("../../../App.tsx", {
+    ...desktop,
+    network: {
+      ...network,
+      [list]: () =>
+        fail
+          ? { status: 503, body: { message: "Host busy" } }
+          : { body: { items: empty ? [] : [blocked] } },
+    },
+  });
+  await app.waitFor("Mobile setup · Blocked: Sign in first.");
+  expect(app.enabled("Resume All")).toBe(false);
+  fail = true;
+  await app.wait(5100);
+  await app.waitFor("Showing the last confirmed list.");
+  expect(app.shows("Mobile setup · Blocked: Sign in first.")).toBe(true);
+  await app.press("id:workspace-recovery >> text:Dismiss");
+  await app.press("Show workspace recovery");
+  expect(app.enabled("Resume All")).toBe(false);
+  fail = false;
+  empty = true;
+  await app.wait(5100);
+  await app.waitUntil(() => !app.shows("id:workspace-recovery"));
+  expect(app.shows("Show workspace recovery")).toBe(false);
+  expect(app.requests().every((req) => req.method === "GET")).toBe(true);
+  app.dispose();
+});
+
+test("workspace recovery keeps mismatched receipts and 503 unconfirmed; a valid conflict resolves and refreshes", async () => {
+  const bodies: string[] = [];
+  let cleared = false;
+  const app = await open("../../../App.tsx", {
+    ...desktop,
+    network: {
+      ...network,
+      [list]: () => ({ body: { items: cleared ? [] : [first] } }),
+      [post]: (req) => {
+        const request: ResumeAll = JSON.parse(req.body!);
+        bodies.push(req.body!);
+        if (bodies.length === 1) return { status: 503, body: { message: "Busy." } };
+        if (bodies.length === 2)
+          return {
+            body: {
+              request_id: request.request_id,
+              results: [{ ...target(1, 99), outcome: "resumed", reason: null }],
+            },
+          };
+        if (bodies.length === 3)
+          return {
+            body: {
+              request_id: id(90),
+              results: [{ ...target(1), outcome: "resumed", reason: null }],
+            },
+          };
+        if (bodies.length === 4) return { body: { request_id: request.request_id, results: [] } };
+        cleared = true;
+        return { status: 409, body: { message: "Different targets already recorded." } };
+      },
+    },
+  });
+  await app.waitFor("Workspace recovery · 1 eligible");
+  await app.press("Resume All");
+  for (let n = 1; n <= 4; n++) {
+    await app.waitFor("Retry same request");
+    expect(app.storage()[key]).toBe(bodies[0]);
+    expect(bodies.length).toBe(n);
+    await app.press("Retry same request");
+  }
+  await app.waitFor("Different targets already recorded.");
+  await app.waitFor("Workspace recovery · 0 eligible");
+  await app.waitUntil(() => app.storage()[key] === "");
+  expect(app.shows("Retry same request")).toBe(false);
+  expect(new Set(bodies).size).toBe(1);
+  app.dispose();
+});
+
+test("workspace recovery is quiet on an older Host", async () => {
+  const app = await open("../../../App.tsx", {
+    ...desktop,
+    network: {
+      ...network,
+      [list]: { status: 404, body: { message: "Not found" } },
+    },
+  });
+  await app.waitFor("id:plan-message");
+  await app.waitUntil(() => app.requests().some((req) => req.url === list));
+  expect(app.shows("id:workspace-recovery")).toBe(false);
+  expect(app.shows("Show workspace recovery")).toBe(false);
+  expect(app.requests().every((req) => req.method === "GET")).toBe(true);
+  app.dispose();
+});
+
+test("workspace recovery rapid activation leaves the current Mission open and sends at most one request", async () => {
+  const missionUrl = origin + "/v1/missions/" + mission.mission_id;
+  const selectionKey = "sakti.workspace.conversation";
+  let writes = 0;
+  const app = await open("../../../App.tsx", {
+    ...desktop,
+    storage: { [selectionKey]: mission.mission_id },
+    network: {
+      ...network,
+      [missionUrl]: { body: mission },
+      [list]: () => ({ body: { items: writes ? [] : [first] } }),
+      [post]: (req) => {
+        writes++;
+        const request: ResumeAll = JSON.parse(req.body!);
+        return {
+          body: {
+            request_id: request.request_id,
+            results: [{ ...target(1), outcome: "resumed", reason: null }],
+          },
+        };
+      },
+    },
+  });
+  await app.waitFor("Proposal approved");
+  await app.waitUntil(() => app.enabled("Resume All"));
+  // The renderer may reject the second activation because the first disables the button.
+  await Promise.allSettled([app.press("Resume All"), app.press("Resume All")]);
+  await app.waitFor("API setup · Recovery accepted");
+  await app.waitFor("Workspace recovery · 0 eligible");
+  expect(writes).toBe(1);
+  expect(app.shows("Proposal approved")).toBe(true);
+  expect(app.storage()[selectionKey]).toBe(mission.mission_id);
+  app.dispose();
+});
+
+test("workspace recovery never silently truncates or saves an oversized batch", async () => {
+  const many = Array.from({ length: 280 }, (_, index) => row(index + 1, "Setup " + index));
+  const app = await open("../../../App.tsx", {
+    ...desktop,
+    network: { ...network, [list]: { body: { items: many } } },
+  });
+  await app.waitFor("Workspace recovery · 280 eligible");
+  await app.waitUntil(() => app.enabled("Resume All"));
+  await app.press("Resume All");
+  await app.waitFor("The full recovery request exceeds the Host’s 32 KiB limit. Nothing was sent.");
+  expect(app.shows("Retry same request")).toBe(false);
+  expect(app.storage()[key] ?? "").toBe("");
+  expect(app.requests().every((req) => req.method === "GET")).toBe(true);
+  app.dispose();
+});

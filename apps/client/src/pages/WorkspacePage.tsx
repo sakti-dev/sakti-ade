@@ -18,6 +18,8 @@ import {
   workspacePaneRadius,
   workspaceSidebarWidth,
 } from "../domains/workspace/workspace-layout";
+import { useWorkspaceRecovery } from "../domains/workspace/useWorkspaceRecovery";
+import { WorkspaceRecoveryNotice } from "../domains/workspace/WorkspaceRecoveryNotice";
 import { WorkspaceStatusBar } from "../domains/workspace/WorkspaceStatusBar";
 import { SettingsPage } from "./SettingsPage";
 import { MissionInbox } from "../domains/mission/inbox/MissionInbox";
@@ -69,6 +71,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
     projects.projects().find((project) => project.project_id === activeProject()) ??
     projects.projects()[0];
   const preview = props.previewMission !== undefined;
+  const recovery = useWorkspaceRecovery(captain.link, preview);
   const addingProject = signal(false);
   const sidebarOpen = signal(true);
   const missionHeader = signal<{ render: () => JSX.Element } | null>(null);
@@ -160,7 +163,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
     });
   }
   return (
-    <View class="min-h-0 flex-1 bg-background">
+    <View class="relative min-h-0 flex-1 bg-background">
       <View class={navigation.settingsOpen() ? "hidden" : "min-h-0 flex-1 bg-sidebar"}>
         <WorkspaceHeader
           hideBrand={!sidebarOpen() && !addingProject()}
@@ -391,6 +394,7 @@ export function WorkspacePage(props: { previewMission?: string }) {
           terminalFont={terminalFont}
         />
       </If>
+      <WorkspaceRecoveryNotice model={recovery} />
     </View>
   );
 }

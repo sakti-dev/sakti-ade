@@ -268,11 +268,13 @@ test("Project onboarding asks what to do with existing changes and confirms the 
 
 test("checks Host on open and retries after a connection failure", async () => {
   let hostOnline = false;
+  const recoveryUrl = new URL("/v1/workspace/recovery", healthUrl).href;
   const app = await open("../App.tsx", {
     network: {
       [projectsUrl]: emptyRegistry,
       [healthUrl]: () => (hostOnline ? healthy : { error: "Connection refused" }),
       [planUrl]: empty,
+      [recoveryUrl]: { body: { items: [] } },
     },
   });
   await app.waitFor("Host unavailable");
@@ -292,6 +294,7 @@ test("checks Host on open and retries after a connection failure", async () => {
   expect(startup.slice(2).sort((a, b) => a[1].localeCompare(b[1]))).toEqual([
     ["GET", planUrl],
     ["GET", projectsUrl],
+    ["GET", recoveryUrl],
   ]);
 });
 
