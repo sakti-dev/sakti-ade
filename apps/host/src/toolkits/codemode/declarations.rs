@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CODEMODE_TOOL_NAME: &str = "sakti_codemode";
-pub(crate) const CODEMODE_TOOL_DESCRIPTION: &str = "Run a sandboxed async JavaScript body: {code, label?, timeout_ms?, max_output_tokens?}. Use label for a short description of the work shown in chat. Call bare workspace tools directly and grouped bindings as group.name(args), discover signatures/examples via api(), emit text(), console.* or return, finish with exit(), keep scratch values with store()/load(). No direct filesystem or process access.";
+pub(crate) const CODEMODE_TOOL_DESCRIPTION: &str = "Run a sandboxed async JavaScript body: {code, label?, timeout_ms?, max_output_tokens?}. Use label for a short description of the work shown in chat. Inside code, call workspace bindings as name(args) or group.name(args). Discover signatures and examples via api(), emit text(), console.* or return, finish with exit(), and keep scratch values with store()/load(). The JavaScript sandbox has no direct filesystem or process access.";
 pub(crate) fn codemode_tool_input_schema() -> Value {
     super::catalog::object("code:s label?:s timeout_ms?:n max_output_tokens?:n")
 }
@@ -452,10 +452,24 @@ impl CodemodeRegistry {
             .join("\n");
         let has_codedb = visible.iter().any(|t| t.name == "codedb.context");
         if has_codedb {
-            rules.push_str("\nStart unfamiliar code discovery with codedb.context. Describe the current task and ask for relevant entry points, symbols, call sites and source paths. Use codedb.explain for a known symbol and codedb.callpath to trace execution between two points. Read the relevant source to verify the result. Keep lookups within the assigned Project and use the pinned snapshot when the grant is pinned.");
-        }
-        if visible.iter().any(|t| t.name == "read") {
-            rules.push_str("\nRead known files directly. Use ls for exact directory contents and find or grep for literal lookups or gaps in the index. Use these tools when CodeDB is unavailable.");
+            rules.push_str(concat!(
+                "\nCode discovery with CodeDB\n",
+                "1. Ask one concrete question per lookup. Include any known route, error, symbol, or path. ",
+                "For example, ask where the Host registers HTTP routes. Investigate build commands or tests separately.\n",
+                "2. Choose the lookup based on what you know. Use codedb.context for unfamiliar behavior ",
+                "when you still need an entry point. Use codedb.explain for a known symbol's definition ",
+                "or callers. Use codedb.callpath to trace between two known points. Read a known file ",
+                "directly, and use ls when you need an actual directory listing.\n",
+                "3. Check what the result gives you. A relevant file, symbol, caller, or call path gives ",
+                "you a place to look next. If the matches are unrelated, narrow the question using a ",
+                "concrete anchor or inspect one likely entry point. Use find or grep for literal lookups ",
+                "or gaps in the index, and continue with granted file tools if CodeDB is unavailable.\n",
+                "4. Read the relevant source or configuration before making claims about what runs. ",
+                "Use api() inside Code Mode for exact signatures and examples. Stay within the assigned ",
+                "Project and use the pinned snapshot when the grant is pinned.",
+            ));
+        } else if visible.iter().any(|t| t.name == "read") {
+            rules.push_str("\nRead known files directly. Use ls for exact directory contents and find or grep for literal lookups when offered.");
         }
         let namespaces: BTreeSet<_> = visible
             .iter()
@@ -468,7 +482,7 @@ impl CodemodeRegistry {
                 "project: '<selected Project ID>', "
             };
             format!(
-                "const context = await codedb.context({{{project}task: 'Trace how a request becomes a stored result. Identify the entry point, key calls and paths to verify.', max_tokens: 2500}});\ntext(context);"
+                "const context = await codedb.context({{{project}task: 'Where does the Host register HTTP routes? Return the relevant file and symbol.', max_tokens: 2500}});\ntext(context);"
             )
         } else {
             "text(await api());".into()

@@ -170,6 +170,7 @@ fn outer_descriptor_reflects_active_role_authority_and_domain_groups() {
     assert!(worker_with_auth.contains(
         "Tools: apply_patch, bash, edit, find, grep, hashline_edit, ls, read, web_fetch, write."
     ));
+    assert!(worker_with_auth.contains("Run shell commands with bash({command: ...}) inside code."));
     assert!(worker_with_auth.contains("Groups: codedb, script, worker."));
     assert!(!worker_with_auth.contains("git"));
 
@@ -352,12 +353,18 @@ fn playbook_and_single_project_type_projection() {
     }
     let single = r.render_prompt_instructions(ProjectOnboarding, "");
     assert!(single.contains("await codedb.context({task:"));
+    for prompt in [&p, &single] {
+        assert!(prompt.contains("Ask one concrete question per lookup"));
+        assert!(prompt.contains("Use codedb.explain for a known symbol"));
+        assert!(prompt.contains("If the matches are unrelated, narrow the question"));
+    }
     let unscoped = CodemodeRegistry {
         index_scope: Some(false),
         ..r
     };
     for role in [Captain, Verify, SubagentGeneral, Assessment] {
         let prompt = unscoped.render_prompt_instructions(role, "");
+        assert!(!prompt.contains("Code discovery with CodeDB"), "{prompt}");
         assert!(!prompt.contains("codedb.context"), "{prompt}");
         assert!(!prompt.contains("await ls("), "{prompt}");
         assert!(prompt.contains("text(await api());"));

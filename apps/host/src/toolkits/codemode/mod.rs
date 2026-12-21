@@ -39,7 +39,7 @@ impl Default for CodemodeRegistry {
         let namespaces = [catalog::ns(
             "codedb",
             "Project-local semantic index.",
-            "Start with codedb.context, codedb.explain or codedb.callpath. Fall back to grep, find and read when not indexed.",
+            "Use codedb.context for one focused question without a known entry point, codedb.explain for a known symbol, and codedb.callpath between two known points. Verify matches in source. Read known files directly and use granted file tools when the index cannot answer.",
         )];
         Self {
             tools: catalog::builtins()

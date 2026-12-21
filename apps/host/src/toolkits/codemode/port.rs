@@ -448,6 +448,9 @@ pub(crate) fn render_descriptor_description(
         }
     }
     let mut out = String::from(CODEMODE_TOOL_DESCRIPTION);
+    if bare.contains("bash") {
+        out.push_str("\nRun shell commands with bash({command: ...}) inside code.");
+    }
     if !bare.is_empty() {
         out.push_str("\nTools: ");
         out.push_str(&bare.into_iter().collect::<Vec<_>>().join(", "));
