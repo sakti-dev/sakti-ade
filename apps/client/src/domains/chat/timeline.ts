@@ -2,10 +2,23 @@ import type { ChatToolActivity, ExploreRun } from "~/contracts/chat";
 import type { Approval, ScriptReceipt, StreamFrame } from "./stream-wire";
 
 type TextRow = { id: string; kind: "text" | "thought"; markdown: string };
-type ToolRow = { id: string; kind: "tool"; tool: ChatToolActivity };
+type ToolRow = {
+  id: string;
+  kind: "tool";
+  tool: ChatToolActivity;
+  permission?: Approval;
+  sessionApproved?: boolean;
+  dispatched?: boolean;
+};
 type ScriptRow = { id: string; kind: "script"; script: ScriptReceipt };
 type ChildRow = { id: string; kind: "child"; run: ExploreRun };
-type PermissionRow = { id: string; kind: "approval"; approval: Approval; created: number };
+type PermissionRow = {
+  id: string;
+  kind: "approval";
+  approval: Approval;
+  created: number;
+  ordinal?: number;
+};
 type Part = TextRow | ToolRow | ScriptRow | ChildRow | PermissionRow;
 export type TimelineRow =
   | TextRow
@@ -13,11 +26,16 @@ export type TimelineRow =
   | { id: string; kind: "work"; parts: (ToolRow | ScriptRow)[] }
   | { id: string; kind: "subagents"; runs: ExploreRun[] };
 
-export function projectTimeline(frames: readonly StreamFrame[], running: boolean) {
+export function projectTimeline(
+  frames: readonly StreamFrame[],
+  running: boolean,
+  decisions?: ReadonlyMap<string, string>,
+) {
   const parts = new Map<string, Part>();
   const tools = new Map<number, ChatToolActivity>();
   const admitted = new Set<number>();
-  const blocked = new Set<number>();
+  const requests = new Map<number, PermissionRow>();
+  const sessionApproved = new Set<number>();
   const delegated = new Set<number>();
   let lastText: TextRow | undefined;
   let ended: number | undefined;
@@ -62,15 +80,20 @@ export function projectTimeline(frames: readonly StreamFrame[], running: boolean
         const key = "tool:" + tool.ordinal;
         tools.set(tool.ordinal, tool);
         const show =
-          admitted.has(tool.ordinal) || (tool.kind !== "command" && !blocked.has(tool.ordinal));
+          admitted.has(tool.ordinal) ||
+          requests.has(tool.ordinal) ||
+          sessionApproved.has(tool.ordinal) ||
+          tool.kind !== "command";
         if (show) {
           if (!parts.has(key)) lastText = undefined;
           parts.set(key, { id: key, kind: "tool", tool });
         }
         break;
       }
+      case "tool_session_approved":
       case "tool_dispatched": {
-        admitted.add(event.ordinal);
+        if (event.type === "tool_session_approved") sessionApproved.add(event.ordinal);
+        else admitted.add(event.ordinal);
         const tool = tools.get(event.ordinal);
         const key = "tool:" + event.ordinal;
         if (tool && !parts.has(key)) {
@@ -87,18 +110,24 @@ export function projectTimeline(frames: readonly StreamFrame[], running: boolean
         break;
       }
       case "approval_pending": {
-        if (event.ordinal !== undefined) {
-          blocked.add(event.ordinal);
-          parts.delete("tool:" + event.ordinal);
-        }
         lastText = undefined;
         const key = "approval:" + event.approval.approval_id;
-        parts.set(key, {
+        const row: PermissionRow = {
           id: key,
           kind: "approval",
           approval: event.approval,
           created: frame.ts_ms,
-        });
+          ordinal: event.ordinal,
+        };
+        if (event.ordinal !== undefined) {
+          requests.set(event.ordinal, row);
+          const tool = tools.get(event.ordinal);
+          if (tool) {
+            const id = "tool:" + event.ordinal;
+            parts.set(id, { id, kind: "tool", tool });
+          }
+        }
+        parts.set(key, row);
         break;
       }
       case "approval_resolved": {
@@ -116,15 +145,37 @@ export function projectTimeline(frames: readonly StreamFrame[], running: boolean
 
   const rows: TimelineRow[] = [];
   for (const part of parts.values()) {
+    if (part.kind === "approval") {
+      const status =
+        part.approval.status === "pending"
+          ? (decisions?.get(part.approval.approval_id) ??
+            (running && ended === undefined ? "pending" : "interrupted"))
+          : part.approval.status;
+      part.approval = { ...part.approval, status };
+    }
+  }
+  for (const part of parts.values()) {
     const previous = rows.at(-1);
     if (part.kind === "script" || part.kind === "tool") {
-      if (part.kind === "tool" && delegated.has(part.tool.ordinal)) continue;
+      if (part.kind === "tool") {
+        const { ordinal } = part.tool;
+        if (delegated.has(ordinal)) continue;
+        part.permission = requests.get(ordinal)?.approval;
+        part.sessionApproved = sessionApproved.has(ordinal);
+        part.dispatched = admitted.has(ordinal);
+      }
       if (previous?.kind === "work") previous.parts.push(part);
       else rows.push({ id: "work:" + part.id, kind: "work", parts: [part] });
     } else if (part.kind === "child") {
       if (previous?.kind === "subagents") previous.runs.push(part.run);
       else rows.push({ id: "subagents:" + part.id, kind: "subagents", runs: [part.run] });
-    } else {
+    } else if (
+      part.kind !== "approval" ||
+      part.approval.status === "pending" ||
+      part.ordinal === undefined ||
+      !parts.has("tool:" + part.ordinal) ||
+      delegated.has(part.ordinal)
+    ) {
       rows.push(part);
     }
   }
@@ -155,9 +206,23 @@ export function summarizeWork(parts: Extract<TimelineRow, { kind: "work" }>["par
     ).size;
   const fileLabel = (count: number, verb: string) =>
     count ? verb + " " + count + (count === 1 ? " file" : " files") : "";
-  const commands = tools.filter((tool) => tool.kind === "command");
-  const running = commands.filter((tool) => tool.status === "running").length;
-  const count = commands.length - running;
+  const commands = parts.flatMap((part) =>
+    part.kind === "tool" && part.tool.kind === "command" ? [part] : [],
+  );
+  const waiting = commands.filter((part) => part.permission?.status === "pending").length;
+  const denied = commands.filter((part) => part.permission?.status === "denied").length;
+  const prevented = commands.filter(
+    (part) => (part.permission || part.sessionApproved) && !part.dispatched,
+  ).length;
+  const ran = commands.filter(
+    (part) => (!part.permission && !part.sessionApproved) || part.dispatched,
+  ).length;
+  const running = commands.filter(
+    (part) =>
+      part.tool.status === "running" &&
+      ((!part.permission && !part.sessionApproved) || part.dispatched),
+  ).length;
+  const count = ran - running;
   const countKind = (...kinds: ChatToolActivity["kind"][]) =>
     tools.filter((tool) => kinds.includes(tool.kind)).length;
   const categories = [
@@ -168,10 +233,15 @@ export function summarizeWork(parts: Extract<TimelineRow, { kind: "work" }>["par
     [running, "running " + running + (running === 1 ? " command" : " commands")],
   ] as const;
   const selected = categories.filter(([size]) => size > 0).slice(0, 2);
-  const remaining = tools.length - selected.reduce((sum, [size]) => sum + size, 0);
+  const remaining = tools.length - prevented - selected.reduce((sum, [size]) => sum + size, 0);
   const labels: string[] = selected.map(([, label]) => label);
   if (selected.length && remaining > 0)
     labels.push(remaining + (remaining === 1 ? " other action" : " other actions"));
+  if (waiting)
+    labels.push(
+      waiting + (waiting === 1 ? " command awaiting approval" : " commands awaiting approval"),
+    );
+  if (denied) labels.push(denied + (denied === 1 ? " command denied" : " commands denied"));
   const summary = labels.join(", ");
   return summary
     ? summary.charAt(0).toUpperCase() + summary.slice(1)

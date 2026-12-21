@@ -1,4 +1,4 @@
-import { signal, Text, View, type JSX } from "nsh";
+import { signal, Text, View, type JSX, type ViewRef } from "nsh";
 import { Button, Collapsible } from "nsh/base";
 import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 
@@ -6,6 +6,9 @@ export function ActivityDisclosure(props: {
   label: string;
   collapsedLabel?: string;
   trailing?: string;
+  permission?: { label: string; icon: string; color: string };
+  reveal?: boolean;
+  onAnchor?: (node: ViewRef) => void;
   inline?: boolean;
   icon?: JSX.Element;
   marker?: string;
@@ -14,7 +17,8 @@ export function ActivityDisclosure(props: {
   summary?: { timestamp?: string };
   children: JSX.Element;
 }) {
-  const open = signal(false);
+  const toggled = signal<boolean | undefined>(undefined);
+  const open = () => toggled() ?? props.reveal ?? false;
   const hovered = signal(false);
   const focused = signal(false);
   return (
@@ -27,13 +31,15 @@ export function ActivityDisclosure(props: {
       }
     >
       <Button
+        ref={props.onAnchor}
         accessibilityLabel={props.label}
         accessibilityHint={
-          props.failure === "failed"
+          props.permission?.label ??
+          (props.failure === "failed"
             ? "Tool failed"
             : props.failure === "interrupted"
               ? "Tool interrupted"
-              : undefined
+              : undefined)
         }
         expanded={open()}
         class={
@@ -47,7 +53,7 @@ export function ActivityDisclosure(props: {
         onMouseLeave={() => hovered.set(false)}
         onFocusIn={() => focused.set(true)}
         onFocusOut={() => focused.set(false)}
-        onPress={() => open.update((value) => !value)}
+        onPress={() => toggled.set(!open())}
       >
         {props.icon}
         <If when={props.marker}>
@@ -71,6 +77,13 @@ export function ActivityDisclosure(props: {
         >
           {!open() && props.collapsedLabel ? props.collapsedLabel : props.label}
         </Text>
+        <If when={props.permission}>
+          {(permission) => (
+            <Text class={"shrink-0 text-xs " + permission().color}>
+              {permission().icon + " " + permission().label}
+            </Text>
+          )}
+        </If>
         <If when={props.trailing}>
           <Text class="shrink-0 text-xs text-muted-foreground">{props.trailing}</Text>
         </If>

@@ -538,6 +538,7 @@ pub(in super::super) async fn exchange_codemode(
         if (binding.is_some() || grant.review_session().is_some()) && !grant.active().await {
             return Err(E::PolicyUnsupported);
         }
+        grant.bind_approval_session(&session);
         sent.store(true, Ordering::Release);
         bridge.arm();
         rpc.trace = input.trace(root, Some(grant));
@@ -1131,6 +1132,9 @@ pub(in super::super) async fn exchange_inner(
         // Set BEFORE the first prompt byte can reach the process.
         sent.store(true, Ordering::Release);
         if let Some(bridge) = &lifecycle {
+            if let Some(grant) = tools {
+                grant.bind_approval_session(&session);
+            }
             bridge.arm();
         }
         if rec.key() == "mistral-vibe" {

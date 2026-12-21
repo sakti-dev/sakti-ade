@@ -234,13 +234,28 @@ mod cases {
             watch::Sender<bool>,
             tokio::task::JoinHandle<SupervisorOutcome>,
         ) {
+            self.start_in_session(code, ms, None)
+        }
+        fn start_in_session(
+            &self,
+            code: &str,
+            ms: u64,
+            session: Option<&'static str>,
+        ) -> (
+            watch::Sender<bool>,
+            tokio::task::JoinHandle<SupervisorOutcome>,
+        ) {
             let (s, rx) = watch::channel(false);
             let sup = self.sup.clone();
-            let c = self.ctx.clone();
-            let v = json!({"code":code,"timeout_ms":ms});
+            let context = self.ctx.clone();
+            let input = json!({"code":code,"timeout_ms":ms});
             (
                 s,
-                tokio::spawn(async move { sup.execute(c, v, rx).await.unwrap() }),
+                tokio::spawn(async move {
+                    sup.execute_traced(context, input, rx, None, true, session)
+                        .await
+                        .unwrap()
+                }),
             )
         }
         async fn card(&mut self) -> PendingApprovalCard {
@@ -265,6 +280,59 @@ mod cases {
         timeout(Duration::from_secs(30), j).await.unwrap().unwrap()
     }
     #[tokio::test]
+    async fn session_approval_reuses_only_the_exact_command_and_working_directory() {
+        let mut host = Host::new(Mode::AcceptEdits).await;
+        fs::create_dir(host.tree.join("subdir")).unwrap();
+        let command = "return await bash({command:'git status --short'}).catch(e=>e.code)";
+        let (_keep, job) = host.start_in_session(command, 15000, Some("session-a"));
+        let card = host.card().await;
+        assert!(card.can_approve_for_session);
+        assert_eq!(
+            host.post(&card.approval_id, json!({"decision":"approve_for_session"}))
+                .await,
+            200
+        );
+        join(job).await;
+
+        host.broker
+            .interrupt_conversation(host.ctx.scope, &host.ctx.conversation_id, false);
+        host.ctx.turn_id = "next-turn".into();
+        let (_keep, repeat) = host.start_in_session(command, 15000, Some("session-a"));
+        tokio::select! {
+            card = host.cards.recv() => panic!("repeated command requested permission: {card:?}"),
+            outcome = join(repeat) => assert_eq!(outcome.status, CodemodeScriptStatus::Completed),
+        }
+        let different_dir =
+            "return await bash({command:'git status --short',cwd:'subdir'}).catch(e=>e.code)";
+        let different_command = "return await bash({command:'git status'}).catch(e=>e.code)";
+        for (code, session) in [
+            (different_dir, "session-a"),
+            (different_command, "session-a"),
+            (command, "session-b"),
+        ] {
+            let (_keep, job) = host.start_in_session(code, 15000, Some(session));
+            let card = host.card().await;
+            assert_eq!(
+                host.post(&card.approval_id, json!({"decision":"deny"}))
+                    .await,
+                200
+            );
+            assert!(join(job).await.model_text.contains("PermissionDenied"));
+        }
+
+        host.broker
+            .interrupt_conversation(host.ctx.scope, &host.ctx.conversation_id, true);
+        let (_keep, job) = host.start_in_session(command, 15000, Some("session-a"));
+        let card = host.card().await;
+        assert_eq!(
+            host.post(&card.approval_id, json!({"decision":"deny"}))
+                .await,
+            200
+        );
+        join(job).await;
+    }
+
+    #[tokio::test]
     async fn onboard_approval_resumes_without_a_build_permission_record() {
         let mut h = Host::new(Mode::AcceptEdits).await;
         h.ctx.scope = db::activity::Scope::Onboarding;
@@ -283,6 +351,12 @@ mod cases {
         let (_keep, job) = h.start("return await script.manage({action:'status'})", 10000);
         let card = h.card().await;
         assert!(!card.can_switch_mode);
+        assert!(!card.can_approve_for_session);
+        assert_eq!(
+            h.post(&card.approval_id, json!({"decision":"approve_for_session"}))
+                .await,
+            400
+        );
         assert_eq!(
             h.post(&card.approval_id, json!({"decision":"approve_once"}))
                 .await,

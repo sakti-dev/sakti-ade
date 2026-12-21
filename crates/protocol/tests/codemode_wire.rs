@@ -36,6 +36,8 @@ fn new_http_contracts_and_scope_keys_round_trip() {
     assert!(ConversationScope::parse("captain").is_none());
     wire::<ToolStatus>(json!("pending_approval"));
     wire::<ApprovalDecisionRequest>(json!({"decision":"approve_once"}));
+    wire::<ApprovalDecisionRequest>(json!({"decision":"approve_for_session"}));
+    wire::<ApprovalDecisionResponse>(json!({"approval_id":"a","status":"approved_for_session"}));
     wire::<ApprovalDecisionRequest>(json!({"decision":"deny","note":"not now"}));
     wire::<ApprovalDecisionRequest>(json!({"decision":"switch_mode","mode":"accept_edits"}));
     wire::<ApprovalDecisionResponse>(json!({"approval_id":"a","status":"mode_switched"}));

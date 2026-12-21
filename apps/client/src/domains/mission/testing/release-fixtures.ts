@@ -362,7 +362,7 @@ export function createReleasePreview(scenario: Scenario) {
             ? "The provider disconnected after I reproduced the export cancellation crash."
             : "I reproduced the crash when cancelling an export. I’m updating the cancellation path and running the focused tests.";
   let permissionPending = scenario.value === "permission";
-  let permissionResult: "approved" | "denied" | undefined;
+  let permissionResult: "approved" | "approved_for_session" | "denied" | undefined;
   const permissionId = id(1800);
   let proposal: Proposal = {
     proposal_id: audit.mission.proposal_id,
@@ -586,12 +586,13 @@ export function createReleasePreview(scenario: Scenario) {
     ? "We agreed the existing instructions and scripts already match the Project."
     : "I updated the agreed instructions and added the check script in the onboarding worktree.";
 
-  function changePermission(allowed: boolean) {
+  function changePermission(result: NonNullable<typeof permissionResult>) {
     permissionPending = false;
-    permissionResult = allowed ? "approved" : "denied";
-    workerState = allowed
-      ? "Permission granted. I ran the fixture generator and resumed the focused tests."
-      : "Permission denied. I’ll continue with the checked-in fixtures.";
+    permissionResult = result;
+    workerState =
+      result !== "denied"
+        ? "Permission granted. I ran the fixture generator and resumed the focused tests."
+        : "Permission denied. I’ll continue with the checked-in fixtures.";
     const initial = turnsByAttempt.get(activeAttempt(seeds[1]))?.replies[0];
     if (initial) Object.assign(initial, { text: workerState, running: false });
   }
@@ -652,8 +653,10 @@ export function createReleasePreview(scenario: Scenario) {
           scope: target.scope,
           conversation_id: target.id,
           turn_id,
+          tool_name: "bash",
           command: "bun run generate-fixtures",
           can_switch_mode: false,
+          can_approve_for_session: true,
           status: "pending",
         };
         emit({ type: "tool_started", tool });
@@ -663,7 +666,7 @@ export function createReleasePreview(scenario: Scenario) {
           { type: "approval_resolved", approval_id: permissionId, status: permissionResult },
           started + 7000,
         );
-        if (permissionResult === "approved") {
+        if (permissionResult !== "denied") {
           emit({ type: "tool_dispatched", ordinal: tool.ordinal });
           emit({ type: "tool_finished", tool: { ...tool, status: "completed" } });
         }
@@ -827,9 +830,18 @@ export function createReleasePreview(scenario: Scenario) {
       return respond({ cursor: events.length, before: null, events });
     }
     if (path === "/v1/codemode/approvals/" + permissionId && method === "POST") {
-      if (!permissionPending || !["approve_once", "deny"].includes(body.decision))
+      if (
+        !permissionPending ||
+        !["approve_once", "approve_for_session", "deny"].includes(body.decision)
+      )
         return respond({ code: "stale_approval" }, 409);
-      changePermission(body.decision === "approve_once");
+      changePermission(
+        body.decision === "approve_once"
+          ? "approved"
+          : body.decision === "approve_for_session"
+            ? "approved_for_session"
+            : "denied",
+      );
       return respond({ approval_id: permissionId, status: permissionResult });
     }
     const workerContext = path.match(/^\/v1\/conversation-context\/workers\/([^/]+)$/);

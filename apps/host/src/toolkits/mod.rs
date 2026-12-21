@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -104,6 +104,7 @@ fn grant_for(
         #[cfg(test)]
         host: Some(host.clone()),
         stop: OnceLock::new(),
+        approval_session: Mutex::default(),
         operation: operation.to_owned(),
         selection,
         role,
@@ -249,6 +250,7 @@ pub(super) struct Grant {
     #[cfg(test)]
     host: Option<Harnesses>,
     stop: OnceLock<tokio::sync::watch::Receiver<bool>>,
+    approval_session: Mutex<Option<String>>,
     operation: String,
     selection: AgentSelection,
     role: Role,
@@ -620,6 +622,18 @@ impl Grant {
         Some(format!("{}\n{}", self.skill_hint()?, self.skill_catalog()?))
     }
 
+    pub(super) fn bind_approval_session(&self, session: &str) {
+        if self.is_codemode()
+            && let Ok(mut slot) = self.approval_session.lock()
+        {
+            *slot = if !session.is_empty() && session.len() <= 512 {
+                serde_json::to_string(&(&self.selection, session)).ok()
+            } else {
+                None
+            };
+        }
+    }
+
     pub(super) fn native_plan(&self) -> Option<(&AgentSelection, &NativePlan)> {
         match &self.role {
             Role::Codemode(_, _) if self.is_pi_onboarding() || self.continuity_role().is_some() => {
@@ -906,7 +920,7 @@ pub(super) async fn worker(root: &Path, cwd: &Path, op: &str) -> Option<Arc<Gran
                 r.get::<_,String>(4)?)),
         ).ok()?;
         let selection = serde_json::from_str(&raw).ok()?;
-        Some(Arc::new(Grant { root,#[cfg(test)] host:None,stop:OnceLock::new(),operation,selection,role,onboarding_pi:None,#[cfg(test)] started_ms:0,worker_channel:None,
+        Some(Arc::new(Grant { root,#[cfg(test)] host:None,stop:OnceLock::new(),approval_session:Mutex::default(),operation,selection,role,onboarding_pi:None,#[cfg(test)] started_ms:0,worker_channel:None,
             claimed:AtomicBool::new(true),revoked:AtomicBool::new(false),skills:OnceLock::new(),notifications:OnceLock::new(),index:OnceLock::new() }))
     }).await.ok().flatten()
 }

@@ -624,7 +624,8 @@ fn assembled(
             };
             let invoke = async move { provider(req, tx, stop).await };
             let (result, ()) = tokio::join!(invoke, relay);
-            broker.interrupt_conversation(Scope::Worker, &run.attempt.attempt_id);
+            // A completed turn may be followed by another turn in the same native session.
+            broker.interrupt_conversation(Scope::Worker, &run.attempt.attempt_id, result.is_err());
             result?;
             if let Some(report) = domain.completed.get() {
                 let (tx, rx) = oneshot::channel();

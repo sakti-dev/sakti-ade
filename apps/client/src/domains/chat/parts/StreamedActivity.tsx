@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import type { ExploreRun } from "~/contracts/chat";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { hostOrigin } from "~/shared/host/host-connection";
@@ -37,91 +37,120 @@ function ActivityPayload(props: { label: string; text: string }) {
   );
 }
 
-function PermissionCard(props: { approval: Approval; running: boolean }) {
+function permissionStatus(status?: string) {
+  switch (status) {
+    case "pending":
+      return { label: "Awaiting approval", icon: "◇", color: "text-warning" };
+    case "approved_for_session":
+      return { label: "Approved for session", icon: "✓", color: "text-connected" };
+    case "approved":
+    case "mode_switched":
+      return { label: "Approved", icon: "✓", color: "text-connected" };
+    case "denied":
+      return { label: "Denied", icon: "×", color: "text-destructive" };
+    case "interrupted":
+      return { label: "Request ended", icon: "–", color: "text-muted-foreground" };
+  }
+}
+
+function PermissionCard(props: {
+  approval: Approval;
+  onResolved: (id: string, status: string) => void;
+}) {
   const busy = signal(false);
-  const response = signal("");
   const issue = signal("");
   const confirmSwitch = signal(false);
-  const pending = () => props.running && props.approval.status === "pending" && !response();
-  async function decide(decision: "approve_once" | "deny" | "switch_mode") {
-    if (!pending() || busy()) return;
+
+  async function decide(decision: "approve_once" | "approve_for_session" | "deny" | "switch_mode") {
+    if (busy()) return;
+    const id = props.approval.approval_id;
     busy.set(true);
     issue.set("");
     try {
-      const result = await fetch(
-        hostOrigin + "/v1/codemode/approvals/" + encodeURIComponent(props.approval.approval_id),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(
-            decision === "switch_mode" ? { decision, mode: "full_access" } : { decision },
-          ),
-        },
-      );
+      const result = await fetch(hostOrigin + "/v1/codemode/approvals/" + encodeURIComponent(id), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          decision === "switch_mode" ? { decision, mode: "full_access" } : { decision },
+        ),
+      });
       if (!result.ok) {
-        if (result.status === 404 || result.status === 409 || result.status === 410) {
-          response.set("Permission request is no longer active");
+        if ([404, 409, 410].includes(result.status)) {
+          issue.set(
+            "The Host could not confirm this decision. Waiting for the latest request status.",
+          );
           return;
         }
         throw new Error("Decision unavailable");
       }
       const receipt = await result.json();
       if (
-        receipt.approval_id !== props.approval.approval_id ||
-        !["approved", "denied", "interrupted", "mode_switched"].includes(receipt.status)
+        receipt.approval_id !== id ||
+        !["approved", "approved_for_session", "denied", "interrupted", "mode_switched"].includes(
+          receipt.status,
+        )
       )
         throw new Error("Unconfirmed decision");
-      response.set(receipt.status);
+      props.onResolved(id, receipt.status);
     } catch {
       issue.set("Could not confirm the permission decision.");
     } finally {
       busy.set(false);
     }
   }
-  const label = () => {
-    if (pending()) return "Permission requested";
-    const status = response() || props.approval.status;
-    if (status === "approved" || status === "mode_switched") return "Permission granted";
-    if (status === "denied") return "Permission denied";
-    return "Permission request ended";
-  };
+
   return (
     <TransitionCard
-      title={label()}
-      icon={<ActivityIcon name="permission" failed={label() === "Permission denied"} />}
+      title="Permission requested"
+      icon={<ActivityIcon name="permission" />}
       description={props.approval.summary}
       actions={
-        pending() ? (
-          <>
+        <>
+          <ActionButton
+            label="Deny"
+            variant="danger"
+            disabled={busy()}
+            onPress={() => void decide("deny")}
+          />
+          <If when={props.approval.can_switch_mode}>
             <ActionButton
-              label="Deny"
+              label={confirmSwitch() ? "Confirm Full access" : "Switch to Full access"}
               variant="secondary"
               disabled={busy()}
-              onPress={() => void decide("deny")}
+              onPress={() =>
+                confirmSwitch() ? void decide("switch_mode") : confirmSwitch.set(true)
+              }
             />
-            <If when={props.approval.can_switch_mode}>
-              <ActionButton
-                label={confirmSwitch() ? "Confirm Full access" : "Switch to Full access"}
-                variant="secondary"
-                disabled={busy()}
-                onPress={() =>
-                  confirmSwitch() ? void decide("switch_mode") : confirmSwitch.set(true)
-                }
-              />
-            </If>
+          </If>
+          <If when={props.approval.can_approve_for_session}>
             <ActionButton
-              label="Approve once"
+              label="Allow for this session"
+              variant="secondary"
               disabled={busy()}
-              onPress={() => void decide("approve_once")}
+              onPress={() => void decide("approve_for_session")}
             />
-          </>
-        ) : undefined
+          </If>
+          <ActionButton
+            label="Approve once"
+            disabled={busy()}
+            onPress={() => void decide("approve_once")}
+          />
+        </>
       }
     >
       <If when={props.approval.command || props.approval.path}>
         {(target) => <Detail text={target()} />}
       </If>
       <If when={props.approval.diff_preview}>{(preview) => <Detail text={preview()} />}</If>
+      <If when={props.approval.can_approve_for_session}>
+        <Text class="text-xs text-muted-foreground">
+          {"Session approval applies to this command in " +
+            (props.approval.cwd && props.approval.cwd !== "."
+              ? props.approval.cwd
+              : "the project root") +
+            "."}
+        </Text>
+      </If>
       <If when={issue()}>
         {(message) => <Text class="text-xs text-destructive">{message()}</Text>}
       </If>
@@ -132,7 +161,8 @@ function PermissionCard(props: { approval: Approval; running: boolean }) {
 function TimelineItem(props: {
   row: TimelineRow;
   streaming: boolean;
-  running: boolean;
+  onResolved: (id: string, status: string, ordinal?: number) => void;
+  onToolAnchor: (ordinal: number, anchor: ViewRef) => void;
   onOpenExplore?: (run: ExploreRun) => void;
 }) {
   const row = () => props.row;
@@ -159,6 +189,7 @@ function TimelineItem(props: {
           <ActivityDisclosure
             label={summarizeWork(item().parts)}
             icon={<ActivityIcon name="work" />}
+            reveal={item().parts.some((part) => part.kind === "tool" && !!part.permission)}
             inline
           >
             <Each of={item().parts} key={(part) => part.id}>
@@ -195,13 +226,34 @@ function TimelineItem(props: {
                         const current = value();
                         return current.kind === "tool" ? current.tool : undefined;
                       };
+                      const permission = () => {
+                        const current = value();
+                        return current.kind === "tool"
+                          ? (current.permission?.status ??
+                              (current.sessionApproved ? "approved_for_session" : undefined))
+                          : undefined;
+                      };
+                      const command = () => {
+                        const current = value();
+                        return current.kind === "tool" ? current.permission?.command : undefined;
+                      };
+                      const dispatched = () => {
+                        const current = value();
+                        return (
+                          current.kind === "tool" &&
+                          ((!current.permission && !current.sessionApproved) || current.dispatched)
+                        );
+                      };
                       const failed = () =>
                         tool()?.status === "failed" || tool()?.status === "interrupted";
                       const output = () => {
                         const receipt = tool();
                         // Earlier Hosts used bare Completed for a success with no captured output.
                         // A serialized JSON string (including its quotes) is real data.
-                        if (receipt?.status === "completed" && receipt.detail_preview === "Completed")
+                        if (
+                          receipt?.status === "completed" &&
+                          receipt.detail_preview === "Completed"
+                        )
                           return undefined;
                         return receipt?.detail_preview;
                       };
@@ -209,19 +261,27 @@ function TimelineItem(props: {
                         <ActivityDisclosure
                           label={[
                             tool()?.name ?? tool()?.kind,
-                            tool()?.path ??
+                            command() ??
+                              tool()?.path ??
                               (tool()?.target_summary === tool()?.name
                                 ? undefined
                                 : tool()?.target_summary),
                           ]
                             .filter(Boolean)
                             .join(" · ")}
+                          onAnchor={(anchor) => {
+                            const receipt = tool();
+                            if (receipt) props.onToolAnchor(receipt.ordinal, anchor);
+                          }}
+                          permission={permissionStatus(permission())}
                           trailing={
-                            tool()?.status === "running"
-                              ? "Running"
-                              : tool()?.duration_ms === undefined
-                                ? undefined
-                                : tool()?.duration_ms + "ms"
+                            !dispatched()
+                              ? undefined
+                              : tool()?.status === "running"
+                                ? "Running"
+                                : tool()?.duration_ms === undefined
+                                  ? undefined
+                                  : tool()?.duration_ms + "ms"
                           }
                           failure={failed() ? "failed" : undefined}
                           icon={
@@ -232,7 +292,7 @@ function TimelineItem(props: {
                             />
                           }
                         >
-                          <If when={output()}>
+                          <If when={output() ?? command()}>
                             {(preview) => <ActivityPayload label="Tool output" text={preview()} />}
                           </If>
                         </ActivityDisclosure>
@@ -276,7 +336,27 @@ function TimelineItem(props: {
             : undefined
         }
       >
-        {(item) => <PermissionCard approval={item().approval} running={props.running} />}
+        {(item) => (
+          <If
+            when={item().approval.status === "pending"}
+            else={
+              <ActivityDisclosure
+                label={item().approval.tool_name ?? item().approval.title}
+                permission={permissionStatus(item().approval.status)}
+                icon={<ActivityIcon name={item().approval.tool_name ?? "permission"} />}
+              >
+                <Detail
+                  text={item().approval.command ?? item().approval.path ?? item().approval.summary}
+                />
+              </ActivityDisclosure>
+            }
+          >
+            <PermissionCard
+              approval={item().approval}
+              onResolved={(id, status) => props.onResolved(id, status, item().ordinal)}
+            />
+          </If>
+        )}
       </If>
     </>
   );
@@ -291,7 +371,9 @@ export function StreamedActivity(props: {
   onOpenExplore?: (run: ExploreRun) => void;
 }) {
   const running = computed(() => props.running);
-  const timeline = computed(() => projectTimeline(props.frames, running()));
+  const toolAnchors = new Map<number, ViewRef>();
+  const decisions = signal<ReadonlyMap<string, string>>(new Map());
+  const timeline = computed(() => projectTimeline(props.frames, running(), decisions()));
   const now = signal(Date.now());
   effect(() => {
     // Status polling can replace the turn while it is still running.
@@ -311,7 +393,11 @@ export function StreamedActivity(props: {
       {(row) => (
         <TimelineItem
           row={row()}
-          running={props.running && timeline().ended === undefined}
+          onToolAnchor={(ordinal, anchor) => toolAnchors.set(ordinal, anchor)}
+          onResolved={(id, status, ordinal) => {
+            decisions.update((receipts) => new Map(receipts).set(id, status));
+            if (ordinal !== undefined) queueMicrotask(() => toolAnchors.get(ordinal)?.focus());
+          }}
           streaming={props.running && timeline().rows.at(-1)?.id === row().id}
           onOpenExplore={props.onOpenExplore}
         />

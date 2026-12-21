@@ -61,7 +61,9 @@ const waiting: Event[] = [
       approval_id: "preview",
       title: "Allow bash?",
       summary: "Run the OAuth tests.",
+      tool_name: "bash",
       command: "cargo test oauth_loopback",
+      can_approve_for_session: true,
       can_switch_mode: false,
       status: "pending",
     },
@@ -84,16 +86,23 @@ function TimelinePreview() {
     "running",
   );
   const selectedRun = signal("");
+  const approvalStatus = signal("approved");
   const http = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     if (String(input).endsWith("/v1/codemode/approvals/preview") && init?.method === "POST") {
-      const approved =
-        typeof init.body === "string" && JSON.parse(init.body).decision === "approve_once";
-      state.set(approved ? "approved" : "denied");
+      const decision = typeof init.body === "string" ? JSON.parse(init.body).decision : null;
+      const status =
+        decision === "approve_for_session"
+          ? "approved_for_session"
+          : decision === "approve_once"
+            ? "approved"
+            : "denied";
+      approvalStatus.set(status);
+      state.set(status === "denied" ? "denied" : "approved");
       return new Response(
         JSON.stringify({
           approval_id: "preview",
-          status: approved ? "approved" : "denied",
+          status,
         }),
       );
     }
@@ -124,7 +133,7 @@ function TimelinePreview() {
       case "approved":
         return [
           ...waiting,
-          { type: "approval_resolved", approval_id: "preview", status: "approved" },
+          { type: "approval_resolved", approval_id: "preview", status: approvalStatus() },
           ...completed.slice(research.length + 1),
         ];
       case "denied":

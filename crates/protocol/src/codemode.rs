@@ -108,6 +108,7 @@ pub struct CodemodeScriptSummary {
 pub enum ApprovalStatus {
     Pending,
     Approved,
+    ApprovedForSession,
     Denied,
     ModeSwitched,
     Interrupted,
@@ -118,6 +119,7 @@ impl ApprovalStatus {
         match self {
             Self::Pending => "pending",
             Self::Approved => "approved",
+            Self::ApprovedForSession => "approved_for_session",
             Self::Denied => "denied",
             Self::ModeSwitched => "mode_switched",
             Self::Interrupted => "interrupted",
@@ -128,6 +130,7 @@ impl ApprovalStatus {
         match s {
             "pending" => Some(Self::Pending),
             "approved" => Some(Self::Approved),
+            "approved_for_session" => Some(Self::ApprovedForSession),
             "denied" => Some(Self::Denied),
             "mode_switched" => Some(Self::ModeSwitched),
             "interrupted" => Some(Self::Interrupted),
@@ -161,6 +164,8 @@ pub struct PendingApprovalCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_mode: Option<String>,
     pub can_switch_mode: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_approve_for_session: bool,
     pub status: ApprovalStatus,
     pub created_ms: u64,
 }
@@ -169,6 +174,7 @@ pub struct PendingApprovalCard {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     ApproveOnce,
+    ApproveForSession,
     Deny,
     SwitchMode,
 }
@@ -246,6 +252,9 @@ pub enum CodemodeWsEvent {
     },
     ToolFinished {
         tool: crate::ToolActivity,
+    },
+    ToolSessionApproved {
+        ordinal: u32,
     },
     ToolDispatched {
         ordinal: u32,

@@ -1,5 +1,6 @@
 //! The durable row is the receipt, not authority to resume. Only its original
 //! live owner may accept one decision. Nothing here reconstructs a waiter.
+use super::super::workspace::{bash, paths::PathPolicy};
 use super::supervisor::SupervisorEvents;
 use crate::{
     db::{
@@ -25,7 +26,7 @@ use sakti_protocol::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -175,6 +176,15 @@ struct LiveState {
     runs: BTreeMap<String, Weak<Lease>>,
     pending: BTreeMap<String, Arc<Pending>>,
     queues: BTreeMap<(&'static str, String), Weak<Queue>>,
+    session_grants: VecDeque<SessionGrant>,
+}
+struct SessionGrant {
+    scope: &'static str,
+    conversation: String,
+    mission: String,
+    native_session: String,
+    mode: PermissionMode,
+    target: bash::ApprovalTarget,
 }
 #[derive(Default)]
 struct Queue {
@@ -202,6 +212,7 @@ pub(super) struct Lease {
     mode: Mutex<PermissionMode>,
     pub(super) stop: watch::Sender<bool>,
     queue: Arc<Queue>,
+    session: Option<String>,
     events: Arc<dyn SupervisorEvents>,
 }
 pub(super) enum DecisionResult {
@@ -215,6 +226,7 @@ struct Pending {
     ordinal: u32,
     id: String,
     issued_mode: PermissionMode,
+    session_target: Option<bash::ApprovalTarget>,
     answer: Mutex<Option<oneshot::Sender<DecisionResult>>>,
     claimed: AtomicBool,
     stop: watch::Receiver<bool>,
@@ -280,6 +292,7 @@ impl ApprovalBroker {
         turn: &str,
         script: &str,
         events: Arc<dyn SupervisorEvents>,
+        session: Option<&str>,
     ) -> Result<Arc<Lease>, String> {
         let broker = ctx.broker.clone();
         let mut state = broker.state.lock().map_err(db_err)?;
@@ -309,6 +322,7 @@ impl ApprovalBroker {
             mode: Mutex::new(mode),
             stop: watch::channel(false).0,
             queue,
+            session: session.map(str::to_owned),
             events,
         });
         state.runs.insert(script.to_owned(), Arc::downgrade(&run));
@@ -321,7 +335,10 @@ impl ApprovalBroker {
         new: PermissionMode,
     ) {
         let (narrow, ids) = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if old != new {
+                state.session_grants.retain(|grant| grant.mission != mid);
+            }
             // Several PUTs may commit before their notifications run. Never let an
             // older broadening notification overwrite a later, stricter database value.
             let observed = self.conn().and_then(|c| persisted(&c, mid, new)).ok();
@@ -347,9 +364,19 @@ impl ApprovalBroker {
             self.retire(&id, !narrow);
         }
     }
-    pub(crate) fn interrupt_conversation(&self, scope: Scope, cid: &str) {
+    pub(crate) fn interrupt_conversation(
+        &self,
+        scope: Scope,
+        cid: &str,
+        clear_session_grants: bool,
+    ) {
         let ids = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if clear_session_grants {
+                state
+                    .session_grants
+                    .retain(|grant| grant.scope != scope.key() || grant.conversation != cid);
+            }
             for r in state.runs.values().filter_map(Weak::upgrade) {
                 if r.scope.key() == scope.key() && r.cid == cid {
                     r.stop.send_replace(true);
@@ -516,7 +543,7 @@ impl Lease {
     pub(super) fn offer(
         self: &Arc<Self>,
         name: &str,
-        args: &Value,
+        (args, policy): (&Value, &PathPolicy),
         line: Option<u32>,
         ordinal: u32,
         stop: watch::Receiver<bool>,
@@ -536,6 +563,24 @@ impl Lease {
             return Err("run interrupted".into());
         }
         if !needs_approval(mode, name) {
+            return Ok(None);
+        }
+        let session_target = (name == "bash" && self.session.is_some())
+            .then(|| bash::approval_target(policy, args))
+            .flatten();
+        if let (Some(session), Some(target)) = (&self.session, &session_target)
+            && state.session_grants.iter().any(|grant| {
+                grant.scope == self.scope.key()
+                    && grant.conversation == self.cid
+                    && grant.mission == self.ctx.mission_id
+                    && &grant.native_session == session
+                    && grant.mode == mode
+                    && &grant.target == target
+            })
+        {
+            drop(tx);
+            drop(state);
+            self.events.on_tool_session_approved(ordinal);
             return Ok(None);
         }
         let id = Uuid::new_v4().to_string();
@@ -594,6 +639,7 @@ impl Lease {
             paused_line: line,
             current_mode: Some(mode_key(mode).into()),
             can_switch_mode: self.ctx.can_switch_mode && self.ctx.mode_switcher.is_some(),
+            can_approve_for_session: session_target.is_some(),
             status: Status::Pending,
             created_ms: activity::now(),
         };
@@ -610,6 +656,7 @@ impl Lease {
             ordinal,
             id: id.clone(),
             issued_mode: mode,
+            session_target,
             answer: Mutex::new(Some(answer)),
             claimed: AtomicBool::new(false),
             stop,
@@ -764,22 +811,44 @@ async fn decide_inner(
             return Err(conflict);
         }
         if req.decision != Decision::SwitchMode {
+            let grant = if req.decision == Decision::ApproveForSession {
+                Some(SessionGrant {
+                    scope: p.lease.scope.key(),
+                    conversation: p.lease.cid.clone(),
+                    mission: p.lease.ctx.mission_id.clone(),
+                    native_session: p.lease.session.clone().ok_or(StatusCode::BAD_REQUEST)?,
+                    mode: current,
+                    target: p.session_target.clone().ok_or(StatusCode::BAD_REQUEST)?,
+                })
+            } else {
+                None
+            };
             let status = codemode::resolve_approval(&tx, id, req, activity::now())
                 .map_err(|_| bad)?
                 .ok_or(conflict)?;
             p.clear(&tx).map_err(|_| bad)?;
             tx.commit().map_err(|_| bad)?;
             state.pending.remove(id);
+            let receipt = if let Some(grant) = grant {
+                const MAX_SESSION_GRANTS: usize = 256;
+                if state.session_grants.len() >= MAX_SESSION_GRANTS {
+                    state.session_grants.pop_front();
+                }
+                state.session_grants.push_back(grant);
+                Status::ApprovedForSession
+            } else {
+                status
+            };
             drop(state);
             p.complete(
-                status,
+                receipt,
                 if status == Status::Approved {
                     DecisionResult::Allow
                 } else {
                     DecisionResult::Deny(req.note.clone())
                 },
             );
-            return Ok(status);
+            return Ok(receipt);
         }
         p
     };

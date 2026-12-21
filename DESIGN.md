@@ -86,6 +86,7 @@ Float the single rounded composer above the bottom of the transcript. Keep the s
 | Draft wraps or resets | Grow and shrink within the composer’s height limits | Same |
 | Open or leave Add Project | Keep the header fixed and swap the content below it. Keep the workspace mounted. | Same |
 | Expand the clone form | Reveal the fields below the two actions and focus Repository URL. | Same |
+| Tool permission resolves | Update the tool row in place and remove the action card once the Host confirms the decision. Keep the activity disclosure open if the reader opened it. | Same |
 | Permissions opens or closes | Position the in-window permissions panel above the shield | Same |
 | Model picker opens or closes | Position the three-column in-window overlay above the composer button and focus Search models | Same |
 | Filter or select a model | Update the model list or options in place without moving the composer | Same |

@@ -56,6 +56,7 @@ pub(crate) trait SupervisorEvents: Send + Sync {
     fn on_tool_started(&self, _tool: ToolActivity) {}
     fn on_tool_finished(&self, _tool: ToolActivity) {}
     fn on_tool_dispatched(&self, _ordinal: u32) {}
+    fn on_tool_session_approved(&self, _ordinal: u32) {}
 }
 pub(crate) struct NoopEvents;
 impl SupervisorEvents for NoopEvents {}
@@ -332,15 +333,17 @@ impl Supervisor {
         args: Value,
         cancel: watch::Receiver<bool>,
     ) -> Result<SupervisorOutcome> {
-        self.execute_traced(ctx, args, cancel, None, true).await
+        self.execute_traced(ctx, args, cancel, None, true, None)
+            .await
     }
-    pub(super) async fn execute_traced(
+    pub(crate) async fn execute_traced(
         &self,
         ctx: RunContext,
         args: Value,
         cancel: watch::Receiver<bool>,
         trace: Option<crate::db::conversation_context::raw::Trace>,
         previews: bool,
+        session: Option<&str>,
     ) -> Result<SupervisorOutcome> {
         let start = Instant::now();
         let mut input: Input = serde_json::from_value(args).map_err(err)?;
@@ -504,6 +507,7 @@ impl Supervisor {
                     &ctx.turn_id,
                     &id,
                     ctx.events.clone(),
+                    session,
                 )
             })
             .transpose()?;
@@ -1133,7 +1137,7 @@ async fn dispatch(
             }
             let offer = lease.offer(
                 name,
-                &display,
+                (&display, &effective_policy),
                 line,
                 CALL_ORDINAL.with(|o| *o),
                 stop.clone(),

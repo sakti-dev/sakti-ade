@@ -998,6 +998,7 @@ async fn exchange_with_login(
             if let Tools::Codemode(g) = tools {
                 g.confirm_index().await?;
                 g.worker_gate(None).await?;
+                g.bind_approval_session(opened["thread"]["id"].as_str().ok_or(E::Protocol)?);
             }
             // Restored reviewer/child sessions cannot call tools during late
             // configuration/capture. Arm their fresh bridge at the actual offer.

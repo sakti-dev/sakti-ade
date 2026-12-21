@@ -266,6 +266,7 @@ fn approval(r: &Row<'_>) -> Result<PendingApprovalCard> {
         paused_line: r.get(13)?,
         current_mode: r.get(14)?,
         can_switch_mode: r.get(15)?,
+        can_approve_for_session: false,
         status: ApprovalStatus::parse(&r.get::<_, String>(16)?).ok_or(Error::InvalidQuery)?,
         created_ms: r.get(17)?,
     })
@@ -300,7 +301,9 @@ pub(crate) fn resolve_approval(
     now_ms: u64,
 ) -> Result<Option<ApprovalStatus>> {
     let status = match (request.decision, request.mode.as_deref()) {
-        (ApprovalDecision::ApproveOnce, None) => ApprovalStatus::Approved,
+        (ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveForSession, None) => {
+            ApprovalStatus::Approved
+        }
         (ApprovalDecision::Deny, None) => ApprovalStatus::Denied,
         (
             ApprovalDecision::SwitchMode,
@@ -647,6 +650,7 @@ mod tests {
             paused_line: Some(2),
             current_mode: Some("ask_for_approval".into()),
             can_switch_mode: true,
+            can_approve_for_session: false,
             status: ApprovalStatus::Pending,
             created_ms: 10,
         }

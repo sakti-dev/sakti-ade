@@ -380,15 +380,18 @@ test("Worker release preview resolves permission inside the streamed timeline", 
   await app.press("Worker · waiting for permission");
   await app.press("label:Open Worker: API implementation");
   await app.waitFor("Permission requested");
-  await app.waitFor("label:Read 1 file, changed 1 file");
+  await app.waitFor("label:Read 1 file, changed 1 file, 1 command awaiting approval");
+  await app.waitFor("text:◇ Awaiting approval");
   expect(app.shows("label:Ran 1 command")).toBe(false);
+  await app.waitFor("Allow for this session");
   await app.press("Approve once");
   await app.waitFor("label:Worked for 7s");
   await app.waitFor(
     "Permission granted. I ran the fixture generator and resumed the focused tests.",
   );
   await app.press("label:Worked for 7s");
-  await app.waitFor("label:Ran 1 command");
+  expect(app.shows("Permission requested")).toBe(false);
+  await app.waitFor("text:✓ Approved");
 });
 
 test("release fixture shows activity details and the hover timestamp", async () => {

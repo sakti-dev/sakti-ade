@@ -91,7 +91,7 @@ test("timeline keeps progress, tool batches and parallel child launches in order
   expect(agents?.kind === "subagents" && agents.runs[1]?.status).toBe("completed");
 });
 
-test("timeline only counts a command after approval and dispatch", () => {
+test("the permission card is actionable while pending and the command keeps its decision", () => {
   const command = tool(3, "command");
   const approval = {
     approval_id: "approval",
@@ -109,7 +109,9 @@ test("timeline only counts a command after approval and dispatch", () => {
   const waiting = projectTimeline(frames(pending), true);
   expect(waiting.rows.map((row) => row.kind).join(",")).toBe("work,approval");
   const held = waiting.rows[0];
-  expect(held?.kind === "work" && summarizeWork(held.parts)).toBe("Read 1 file, changed 1 file");
+  expect(held?.kind === "work" && summarizeWork(held.parts)).toBe(
+    "Read 1 file, changed 1 file, 1 command awaiting approval",
+  );
 
   const denied = projectTimeline(
     frames([
@@ -119,19 +121,43 @@ test("timeline only counts a command after approval and dispatch", () => {
     ]),
     false,
   );
-  expect(denied.rows.map((row) => row.kind).join(",")).toBe("work,approval");
+  expect(denied.rows.map((row) => row.kind).join(",")).toBe("work");
+  const deniedTool = denied.rows[0]?.kind === "work" && denied.rows[0].parts[2];
+  expect(deniedTool && deniedTool.kind === "tool" && deniedTool.permission?.status).toBe("denied");
 
   const approved = projectTimeline(
     frames([
       ...pending,
-      { type: "approval_resolved", approval_id: approval.approval_id, status: "approved" },
+      {
+        type: "approval_resolved",
+        approval_id: approval.approval_id,
+        status: "approved_for_session",
+      },
       { type: "tool_dispatched", ordinal: command.ordinal },
       { type: "tool_finished", tool: { ...command, status: "completed" } },
     ]),
     false,
   );
-  const batch = approved.rows[2];
-  expect(batch?.kind === "work" && summarizeWork(batch.parts)).toBe("Ran 1 command");
+  expect(approved.rows.map((row) => row.kind).join(",")).toBe("work");
+  const batch = approved.rows[0];
+  const approvedTool = batch?.kind === "work" && batch.parts[2];
+  expect(approvedTool && approvedTool.kind === "tool" && approvedTool.permission?.status).toBe(
+    "approved_for_session",
+  );
+  expect(approvedTool && approvedTool.kind === "tool" && approvedTool.dispatched).toBe(true);
+
+  const remembered = projectTimeline(
+    frames([
+      { type: "tool_started", tool: command },
+      { type: "tool_session_approved", ordinal: command.ordinal },
+      { type: "tool_dispatched", ordinal: command.ordinal },
+      { type: "tool_finished", tool: { ...command, status: "completed" } },
+    ]),
+    false,
+  );
+  expect(remembered.rows.map((row) => row.kind).join(",")).toBe("work");
+  const reused = remembered.rows[0]?.kind === "work" && remembered.rows[0].parts[0];
+  expect(reused && reused.kind === "tool" && reused.sessionApproved).toBe(true);
 });
 
 test("working time advances while onboarding polls the turn status", async () => {
@@ -160,7 +186,7 @@ test("timeline preview uses sibling accordions and keeps the completed reply out
   await app.press("label:Searched the codebase, read 3 files");
   await app.waitFor("label:codemode · Trace sign-in validation");
   await app.press("label:Searched the codebase, read 3 files");
-  expect(app.shows("label:codemode · Trace sign-in validation")).toBe(false);
+  await app.waitUntil(() => !app.shows("label:codemode · Trace sign-in validation"));
   await app.press("label:2 subagents");
   await app.press("label:Open Explore run: Check the API verifier");
   await app.waitFor("text:Open tab Check the API verifier");
@@ -172,7 +198,11 @@ test("timeline preview uses sibling accordions and keeps the completed reply out
   await app.press("Waiting for approval");
   await app.waitFor("Permission requested");
   expect(app.shows("label:Ran 1 command")).toBe(false);
-  await app.press("Approve once");
+  await app.waitFor("text:◇ Awaiting approval");
+  await app.press("Allow for this session");
+  await app.waitUntil(() => !app.shows("Permission requested"));
+  await app.press("label:Worked for 17s");
+  await app.waitFor("text:✓ Approved for session");
   await app.waitFor("Both clients now accept the configured audience. All four tests passed.");
 
   await app.press("Running");

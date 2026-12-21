@@ -356,6 +356,7 @@ mod tests {
             worker_channel: None,
             root: root.path().to_owned(),
             host: None,
+            approval_session: Default::default(),
             stop: OnceLock::new(),
             operation: "turn".into(),
             selection: AgentSelection {

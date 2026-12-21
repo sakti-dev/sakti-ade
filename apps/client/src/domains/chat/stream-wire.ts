@@ -19,10 +19,13 @@ export type Approval = {
   approval_id: string;
   title: string;
   summary: string;
+  tool_name?: string;
   command?: string;
+  cwd?: string;
   path?: string;
   diff_preview?: string;
   can_switch_mode: boolean;
+  can_approve_for_session?: boolean;
   status: string;
 };
 
@@ -31,7 +34,7 @@ type Event =
   | { type: "index_preparing" | "index_ready" }
   | { type: "text_delta" | "thinking_delta"; delta: string }
   | { type: "tool_started" | "tool_updated" | "tool_finished"; tool: ChatToolActivity }
-  | { type: "tool_dispatched"; ordinal: number }
+  | { type: "tool_dispatched" | "tool_session_approved"; ordinal: number }
   | { type: "script_updated"; script: ScriptReceipt }
   | { type: "subagent_updated"; run: ExploreRun; ordinal?: number }
   | { type: "approval_pending"; approval: Approval; ordinal?: number }
@@ -82,6 +85,7 @@ function eventMatches(event: Record<string, unknown>, target: StreamTarget, turn
         ].every(optionalText) &&
         (event.tool.duration_ms === undefined || counter(event.tool.duration_ms))
       );
+    case "tool_session_approved":
     case "tool_dispatched":
       return ordinal(event.ordinal);
     case "script_updated": {
@@ -127,10 +131,14 @@ function eventMatches(event: Record<string, unknown>, target: StreamTarget, turn
         approval.status === "pending" &&
         text(approval.title, 256) &&
         text(approval.summary) &&
+        optionalText(approval.tool_name) &&
         optionalText(approval.command) &&
+        optionalText(approval.cwd) &&
         optionalText(approval.path) &&
         optionalText(approval.diff_preview) &&
         typeof approval.can_switch_mode === "boolean" &&
+        (approval.can_approve_for_session === undefined ||
+          typeof approval.can_approve_for_session === "boolean") &&
         (event.ordinal === undefined || ordinal(event.ordinal))
       );
     }

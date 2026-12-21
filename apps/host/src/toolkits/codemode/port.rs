@@ -205,6 +205,11 @@ impl CodemodePortConfig {
     ) -> Value {
         let previews = !grant.private_instructions();
         let trace = grant.raw_slot().and_then(|s| s.get()).cloned();
+        let session = grant
+            .approval_session
+            .lock()
+            .ok()
+            .and_then(|key| key.clone());
         let mut ctx = self.context();
         if let Some(index) = grant.index.get() {
             ctx.index = Some(index.clone());
@@ -215,7 +220,7 @@ impl CodemodePortConfig {
         }));
         match self
             .supervisor
-            .execute_traced(ctx, args, stop, trace, previews)
+            .execute_traced(ctx, args, stop, trace, previews, session.as_deref())
             .await
         {
             Ok(out) => json!({
@@ -323,6 +328,16 @@ impl SupervisorEvents for WsBridgeEvents {
             &self.id,
             &self.turn_id,
             CodemodeWsEvent::ToolFinished { tool },
+        );
+    }
+
+    fn on_tool_session_approved(&self, ordinal: u32) {
+        self.inner.on_tool_session_approved(ordinal);
+        self.host.ws_publish(
+            self.scope,
+            &self.id,
+            &self.turn_id,
+            CodemodeWsEvent::ToolSessionApproved { ordinal },
         );
     }
 

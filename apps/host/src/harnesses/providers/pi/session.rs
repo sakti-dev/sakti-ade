@@ -1019,6 +1019,7 @@ async fn exchange_inner(
                 }
                 grant.confirm_index().await?;
                 grant.worker_gate(None).await?;
+                grant.bind_approval_session(id);
                 if !opted_in {
                     offered_tools = true;
                     bridge.arm();

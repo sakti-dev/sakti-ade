@@ -7,6 +7,7 @@ import socket
 import time
 import tomllib
 import traceback
+import xml.etree.ElementTree as ET
 
 home = Path(os.environ["VIBE_HOME"])
 root = home.parent.parent
@@ -379,10 +380,21 @@ for line in sys.stdin:
         assert p["sessionId"] == session
         if not codemode:
             probe()
-        current = json.loads(p["prompt"][-1]["text"].split(": ", 1)[1])
-        instructions = p["prompt"][0]["text"]
+        blocks = p["prompt"]
+        first = blocks[0]["text"]
+        if first.startswith(("<sakti_", "<user_message>")):
+            envelope = ET.fromstring("<prompt>" + first + "</prompt>")
+            instructions = envelope.findtext("sakti_instructions", "")
+            history = json.loads(envelope.findtext("sakti_completed_history", "[]"))
+            current = envelope.findtext("user_message")
+            assert current is not None
+        elif len(blocks) == 1:
+            current, instructions, history = first, "", []
+        else:
+            current = json.loads(blocks[-1]["text"].split(": ", 1)[1])
+            instructions = first
+            history = json.loads(blocks[1]["text"].split(": ", 1)[1])
         if codemode and role_case and Path.cwd().name == "plan-cwd":
-            history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
             if current == "first":
                 assert history == [] and settings == {"model": "large", "thinking": "high"}
                 result = script('return await skill.read({name:"plan-fixture"});')
@@ -471,7 +483,6 @@ for line in sys.stdin:
             listing = rpc(meta["list"], {"sessionId": session, "binding": meta["binding"]})
             assert listing["projects"] == []
             assert "complete_task" not in {tool["name"] for tool in listing["tools"]}
-            history = json.loads(p["prompt"][1]["text"].split(": ", 1)[1])
             if current == "first":
                 assert history == [] and settings == {"model": "large", "thinking": "high"}
                 descriptor, = [tool for tool in listing["tools"] if tool["name"] == "read_skill"]

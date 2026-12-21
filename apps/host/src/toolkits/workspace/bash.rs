@@ -35,6 +35,37 @@ struct Args {
     timeout_ms: Option<u64>,
     project: Option<String>,
 }
+#[derive(Clone, PartialEq, Eq)]
+pub(in super::super) struct ApprovalTarget {
+    command: String,
+    project_id: String,
+    mount: PathBuf,
+    cwd: PathBuf,
+    directory_identity: (u64, u64),
+}
+
+pub(in super::super) fn approval_target(
+    policy: &PathPolicy,
+    args: &Value,
+) -> Option<ApprovalTarget> {
+    let args: Args = serde_json::from_value(args.clone()).ok()?;
+    let project = policy.project(args.project.as_deref()).ok()?;
+    let mount = &project.worktree_root;
+    let cwd = mount.join(paths::relative(Path::new(args.cwd.as_deref().unwrap_or("."))).ok()?);
+    if cwd.canonicalize().ok()? != cwd {
+        return None;
+    }
+    let file = paths::open_object(mount, &cwd).ok()?;
+    let meta = file.metadata().ok()?;
+    meta.is_dir().then(|| ApprovalTarget {
+        command: args.command,
+        project_id: project.project_id.clone(),
+        mount: mount.clone(),
+        cwd,
+        directory_identity: (meta.dev(), meta.ino()),
+    })
+}
+
 fn invalid() -> io::Error {
     io::Error::other("unsupported sandbox worktree or toolchain")
 }
