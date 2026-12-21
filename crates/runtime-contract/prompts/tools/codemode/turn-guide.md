@@ -1,6 +1,7 @@
 Code Mode via {transport}: {playbook}
-Call Sakti tools through {transport}. Pass an async JavaScript body in code and a short activity title in label. Inside the body, await bare workspace or grouped functions from the live catalog. Use api() to list functions, api("group") for a namespace or api("group.function") for one signature and its examples. Use text(result) or return result to see the response. Read the Host receipt before reporting a state change.
-{examples}
+Pass an async JavaScript body in code and a short activity title in label. Call the exact bare or grouped functions shown by api(). Use api("group"), api("group.function"), api("name"), or api({{query: "keyword", limit: 3}}) for details. Return useful results with return text(...values). Pass raw values directly; text() formats them. No JSON.stringify is needed. Use plain return value only for deliberate structured output. Read the Host receipt before reporting a state change.
+One result: {single}
+Multiple results: {multiple}
 {}
 {rules}
 Available namespaces: {}. Reserved (not callable this turn): {}.

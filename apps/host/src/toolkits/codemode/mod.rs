@@ -225,7 +225,14 @@ impl CodemodeRegistry {
 }
 
 // Closed schemas for built-in arguments only; reject unknown keys before IO.
-fn check(schema: &Value, v: &Value) -> Result<()> {
+pub(super) fn check(schema: &Value, v: &Value) -> Result<()> {
+    if let Some(arms) = schema["oneOf"].as_array() {
+        return if arms.iter().filter(|arm| check(arm, v).is_ok()).count() == 1 {
+            Ok(())
+        } else {
+            Err("expected exactly one supported argument shape".into())
+        };
+    }
     let valid = match schema["type"].as_str() {
         Some("object") => {
             let m = v.as_object().ok_or("expected an object")?;

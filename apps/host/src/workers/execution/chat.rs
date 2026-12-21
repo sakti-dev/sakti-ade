@@ -179,7 +179,21 @@ impl WorkerRun {
         } else {
             base
         };
-        let prompt = self.render(base, history.as_deref())?;
+        let mut prompt = self.render(base, history.as_deref())?;
+        if let Some(update) = crate::plan::native::WORKER_TURN_UPDATE
+            .try_with(|v| {
+                (v.operation == self.operation_id
+                    && v.restored.load(std::sync::atomic::Ordering::Acquire))
+                .then(|| v.delta.clone())
+                .flatten()
+            })
+            .ok()
+            .flatten()
+        {
+            // Only after the Host's one-shot native Ready grant; keep the existing
+            // JSON task intact. No provider session or checkpoint is created here.
+            prompt = format!("{update}\n\n{prompt}");
+        }
         #[cfg(test)]
         let prompt = super::conformance::frame(self, prompt, history.is_some())?;
         self.bounded_prompt(prompt)

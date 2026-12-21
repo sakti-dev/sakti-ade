@@ -196,6 +196,12 @@ fn install<'js>(
     state: &Shared,
 ) -> rquickjs::Result<Object<'js>> {
     let native = Object::new(ctx.clone())?;
+    // JS reflection cannot inspect a Proxy without possibly calling guest traps.
+    // This private predicate only classifies a value; it cannot unwrap the proxy.
+    native.set(
+        "isProxy",
+        Function::new(ctx.clone(), |value: Value<'js>| value.is_proxy())?,
+    )?;
     let s = state.clone();
     native.set(
         "call",

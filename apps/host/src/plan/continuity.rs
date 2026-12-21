@@ -104,6 +104,7 @@ pub(crate) fn next_state(
     } else {
         None
     };
+    next.model_refresh_pending = reason.is_some();
     if delivered != Native
         && let Some(reason) = reason
     {
@@ -111,4 +112,124 @@ pub(crate) fn next_state(
         next.refresh_reason = Some(reason.into());
     }
     next
+}
+
+/// All callers own a completed exchange. Never suppress a future update on the
+/// basis of an offer alone: a rendered prompt is not a provider checkpoint.
+pub(crate) fn accepted_state(
+    prior: &ContinuityState,
+    plan: &super::native::NativePlan,
+    delivered: InstructionDelivery,
+) -> ContinuityState {
+    let mut state = next_state(
+        prior,
+        &plan.observation.get().cloned().unwrap_or_default(),
+        delivered,
+    );
+    state.native_prefix = plan
+        .completed
+        .get()
+        .and_then(|_| plan.native_prefix.get())
+        .cloned();
+    state.model_view = plan
+        .completed
+        .get()
+        .and_then(|_| plan.offered_view.get())
+        .map(|v| v.receipt.clone());
+    state
+}
+
+#[cfg(test)]
+mod model_delivery_tests {
+    use super::super::native::{Checkpoint, NativePlan, TurnView, ViewReceipt};
+    use super::*;
+    use serde_json::json;
+
+    fn view(day: &str, location: &str) -> TurnView {
+        TurnView {
+            receipt: ViewReceipt {
+                day: day.into(),
+                environment: Some(location.into()),
+                tools: [("bash".into(), "schema-1".into())].into(),
+            },
+            environment: Some(location.into()),
+            tools: [("bash".into(), "command or saved id".into())].into(),
+        }
+    }
+
+    #[test]
+    fn native_first_prefix_is_reapplied_while_only_changed_facts_enter_history() {
+        let first = NativePlan {
+            delivery: Some(InstructionDelivery::Native),
+            ..Default::default()
+        };
+        first
+            .offered_view
+            .set(view("2026-12-22", "/workspace/one"))
+            .unwrap();
+        let initial = first.native_instructions("Standing", false);
+        assert!(initial.contains("2026-12-22") && initial.contains("/workspace/one"));
+        assert!(first.with_turn_update(false).is_none());
+        let prior = first.offered_view.get().unwrap().receipt.clone();
+        let after = NativePlan {
+            delivery: first.delivery,
+            prior_view: Some(prior.clone()),
+            prior_native_prefix: first.native_prefix.get().cloned(),
+            ..Default::default()
+        };
+        after
+            .offered_view
+            .set(view("2026-12-22", "/workspace/two"))
+            .unwrap();
+        assert_eq!(after.native_instructions("Standing", true), initial);
+        assert_eq!(
+            after.with_turn_update(true).as_deref(),
+            Some("/workspace/two")
+        );
+        let replacement = NativePlan {
+            delivery: after.delivery,
+            prior_view: Some(prior),
+            prior_native_prefix: first.native_prefix.get().cloned(),
+            ..Default::default()
+        };
+        replacement
+            .offered_view
+            .set(view("2026-12-23", "/workspace/new"))
+            .unwrap();
+        assert!(
+            replacement
+                .native_instructions("Standing", false)
+                .contains("/workspace/new")
+        );
+        assert!(replacement.with_turn_update(false).is_none());
+    }
+
+    #[test]
+    fn missing_checkpoint_never_commits_receipt_and_new_metadata_defaults() {
+        let prior: ContinuityState = serde_json::from_value(json!({
+            "refresh_pending":false,"refresh_reason":null,"seen_compaction":null,"usage":null
+        }))
+        .unwrap();
+        let p = NativePlan {
+            delivery: Some(InstructionDelivery::Native),
+            ..Default::default()
+        };
+        p.offered_view
+            .set(view("2026-12-22", "/workspace/one"))
+            .unwrap();
+        p.native_instructions("Standing", false);
+        let st = accepted_state(&prior, &p, InstructionDelivery::Native);
+        assert!(st.model_view.is_none() && st.native_prefix.is_none());
+        let cp: Checkpoint = serde_json::from_value(json!({
+            "selection":{"profile_id":null,"configuration":{"agent_id":"pi","model":"fixture","options":{}}},
+            "session_id":"s","profile":"p","binding_salt":"s","history":""
+        })).unwrap();
+        assert!(p.completed.set(cp).is_ok());
+        let st = accepted_state(&prior, &p, InstructionDelivery::Native);
+        assert_eq!(
+            st.model_view,
+            Some(p.offered_view.get().unwrap().receipt.clone())
+        );
+        assert_eq!(st.native_prefix.as_ref(), p.native_prefix.get());
+    }
 }

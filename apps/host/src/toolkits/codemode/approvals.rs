@@ -1,6 +1,6 @@
 //! The durable row is the receipt, not authority to resume. Only its original
 //! live owner may accept one decision. Nothing here reconstructs a waiter.
-use super::super::workspace::{bash, paths::PathPolicy};
+use super::super::workspace::bash;
 use super::supervisor::SupervisorEvents;
 use crate::{
     db::{
@@ -60,6 +60,7 @@ pub(crate) struct ApprovalContext {
 }
 pub(super) fn target_label(name: &str, args: &Value) -> Option<String> {
     match name {
+        "bash" => None, // The supervisor writes only the resolved virtual cwd.
         "hashline_edit" => args
             .get("input")
             .and_then(Value::as_str)
@@ -543,7 +544,7 @@ impl Lease {
     pub(super) fn offer(
         self: &Arc<Self>,
         name: &str,
-        (args, policy): (&Value, &PathPolicy),
+        (args, target): (&Value, Option<&bash::ApprovalTarget>),
         line: Option<u32>,
         ordinal: u32,
         stop: watch::Receiver<bool>,
@@ -562,12 +563,10 @@ impl Lease {
         if *stop.borrow() || *self.stop.borrow() {
             return Err("run interrupted".into());
         }
-        if !needs_approval(mode, name) {
+        if !needs_approval(mode, name) || target.is_some_and(|t| t.read_only()) {
             return Ok(None);
         }
-        let session_target = (name == "bash" && self.session.is_some())
-            .then(|| bash::approval_target(policy, args))
-            .flatten();
+        let session_target = target.filter(|_| self.session.is_some()).cloned();
         if let (Some(session), Some(target)) = (&self.session, &session_target)
             && state.session_grants.iter().any(|grant| {
                 grant.scope == self.scope.key()
@@ -620,13 +619,11 @@ impl Lease {
             tool_name: name.into(),
             title: format!("Allow {name}?"),
             summary,
-            project: field("project"),
-            command: if name == "bash" {
-                field("command")
-            } else {
-                None
-            },
-            cwd: field("cwd"),
+            project: target
+                .map(|t| t.project_id.clone())
+                .or_else(|| field("project")),
+            command: target.map(|t| t.description()),
+            cwd: target.map(|t| t.alias.clone()).or_else(|| field("cwd")),
             path: target_label(name, args).map(|s| {
                 let mut chars = s.chars();
                 let mut out: String = chars.by_ref().take(256).collect();

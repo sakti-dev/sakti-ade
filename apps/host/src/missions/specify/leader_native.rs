@@ -374,6 +374,10 @@ fn prepare(
         None
     };
     let session = NativePlan {
+        owner_saves_view: true,
+        prior_view: state.model_view.clone(),
+        prior_native_prefix: state.native_prefix.clone(),
+        refresh_view: state.model_refresh_pending,
         previous: cp,
         delivery: Some(delivery),
         turn_context: (old
@@ -528,11 +532,7 @@ fn persist(
         .filter(|cp| success && cp.selection == d.seal.selection);
     let mut pos = d.seal.position.clone();
     pos.covered_exchange = id.to_owned();
-    let state = continuity::next_state(
-        &d.state,
-        &d.session.observation.get().cloned().unwrap_or_default(),
-        d.delivery,
-    );
+    let state = continuity::accepted_state(&d.state, &d.session, d.delivery);
     if c.execute("UPDATE leader_session_turns SET checkpoint=?1,position=?2,continuity=?3,witness=?4
         WHERE turn_id=?5 AND EXISTS (SELECT 1 FROM specify_turns WHERE turn_id=?5 AND state='running')",
         params![cp.map(encode).transpose()?,cp.map(|_|encode(&pos)).transpose()?,cp.map(|_|encode(&state)).transpose()?,

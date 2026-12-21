@@ -73,7 +73,7 @@ async fn setup() -> (Case, Host, String) {
 const LITERAL: &str = "literal \"hello\" <again>?";
 
 #[tokio::test]
-async fn restored_thread_gets_new_bridge_native_settings_and_only_current_message() {
+async fn restored_compacted_thread_gets_new_bridge_and_refreshed_context_without_history_replay() {
     let (case, host, route) = setup().await;
     let first = host.get(&route).await;
     let first = first["session"]["history"][0]["turn_id"].as_str().unwrap();
@@ -104,9 +104,16 @@ async fn restored_thread_gets_new_bridge_native_settings_and_only_current_messag
             .unwrap()
             .contains("sakti_codemode")
     );
+    let messages = input["adapter_input"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    let refresh = messages[0]["text"].as_str().unwrap();
+    assert!(refresh.starts_with("Changed Host turn context (data): "));
+    assert!(refresh.contains("Current Code Mode catalog (replaces any earlier catalog):"));
+    assert!(!refresh.contains("Completed Host exchanges (JSON): "));
+    assert!(!refresh.contains("Project Onboarding agent"));
     assert_eq!(
-        input["adapter_input"],
-        json!([{"type":"text","text":LITERAL,"text_elements":[]}])
+        messages[1],
+        json!({"type":"text","text":LITERAL,"text_elements":[]})
     );
     let ev = events(&case);
     assert_eq!(ev.len(), 4, "{ev:?}");

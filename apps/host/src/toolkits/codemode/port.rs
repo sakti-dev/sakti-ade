@@ -24,7 +24,10 @@ use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 
+#[path = "turn_environment.rs"]
+mod turn_environment;
 pub(crate) use super::super::subagents::run_codemode_subagent;
+pub(crate) use turn_environment::bash_environment;
 
 pub(crate) struct CodemodePortConfig {
     pub(crate) scope: Scope,
@@ -51,6 +54,10 @@ fn canonical_v4(value: &str) -> Option<uuid::Uuid> {
 }
 
 impl CodemodePortConfig {
+    pub(crate) fn model_turn_view(&self) -> Option<crate::plan::native::TurnView> {
+        turn_environment::view(self)
+    }
+
     fn source_catalog(&self) -> CodemodeRegistry {
         let mut registry = (*self.registry).clone();
         registry.index_scope = Some(!self.policy.projects.is_empty());
@@ -65,8 +72,34 @@ impl CodemodePortConfig {
         registry
     }
 
+    fn effective_policy(&self) -> Arc<PathPolicy> {
+        self.domain
+            .as_ref()
+            .map_or_else(|| self.policy.clone(), |d| d.effective_policy(&self.policy))
+    }
+
+    // Unlike the VM binding set (which may support later takeovers), this is
+    // a point-in-time *presentation* projection, matching api() discovery.
+    fn model_source(
+        &self,
+        effective: &PathPolicy,
+    ) -> (CodemodeRegistry, Option<super::paths::BashWorkdirs>) {
+        let mut registry = self.source_catalog();
+        registry.index_scope = Some(!effective.projects.is_empty());
+        let dirs = registry
+            .visible(effective.role)
+            .any(|d| d.name == "bash")
+            .then(|| effective.bash_workdirs())
+            .filter(|d| !d.choices.is_empty());
+        if dirs.is_none() {
+            registry.tools.remove("bash");
+        }
+        (registry, dirs)
+    }
+
     pub(crate) fn descriptor_description(&self) -> String {
-        let role = self.policy.role;
+        let effective = self.effective_policy();
+        let role = effective.role;
         let has_authority = self
             .domain
             .as_ref()
@@ -77,12 +110,14 @@ impl CodemodePortConfig {
             .as_ref()
             .map(|d| d.names(role))
             .unwrap_or_default();
-        render_descriptor_description(
-            &self.registry,
+        let (source, dirs) = self.model_source(&effective);
+        describe_grant(
+            &source,
             role,
-            !self.policy.projects.is_empty(),
+            !effective.projects.is_empty(),
             has_authority,
             &domain_names,
+            dirs.as_ref().is_some_and(|d| d.default_cwd.is_some()),
         )
     }
 
@@ -244,9 +279,19 @@ pub(crate) fn render_turn_instructions(
     config: &CodemodePortConfig,
     transport_tool_name: &str,
 ) -> String {
+    let effective = config.effective_policy();
     let mut instructions = config
-        .source_catalog()
-        .render_prompt_instructions(config.policy.role, transport_tool_name);
+        .model_source(&effective)
+        .0
+        .render_granted_prompt_instructions(
+            config.policy.role,
+            transport_tool_name,
+            &turn_environment::granted_docs(config),
+            effective
+                .projects
+                .first()
+                .map(|project| project.project_id.as_str()),
+        );
     if let Some(domain) = &config.domain {
         let names = domain.names(config.policy.role);
         instructions
@@ -366,8 +411,15 @@ pub(crate) fn codemode_port_with_session(
     operation: &str,
     selection: AgentSelection,
     mut config: CodemodePortConfig,
-    onboarding_pi: Option<crate::plan::native::NativePlan>,
+    mut onboarding_pi: Option<crate::plan::native::NativePlan>,
 ) -> RunPort {
+    // Some callers own only the provider Checkpoint, not a role continuity
+    // ledger. Cross a real restart without adding fields to frozen provider
+    // checkpoint formats. Never import a receipt by session ID alone.
+    let companion = onboarding_pi
+        .as_mut()
+        .filter(|p| p.delivery.is_some() && !p.owner_saves_view)
+        .map(|p| turn_environment::CheckpointViewCache::prepare(&config, p));
     config.registry = Arc::new(config.source_catalog());
     let scope = ws_scope(config.scope);
     let conversation_id = config.conversation_id.clone();
@@ -384,6 +436,7 @@ pub(crate) fn codemode_port_with_session(
     Arc::new(move |request, events, stop| {
         let inner = inner.clone();
         let ws_host = ws_host.clone();
+        let companion = companion.clone();
         let conversation_id = conversation_id.clone();
         let turn_id = turn_id.clone();
         Box::pin(async move {
@@ -394,6 +447,11 @@ pub(crate) fn codemode_port_with_session(
                 CodemodeWsEvent::TurnStarted,
             );
             let result = inner(request, events, stop).await;
+            if result.is_ok()
+                && let Some(companion) = companion
+            {
+                let _ = tokio::task::spawn_blocking(move || companion.accepted()).await;
+            }
             match &result {
                 Ok(_) => ws_host.ws_publish(
                     scope,
@@ -440,12 +498,32 @@ pub(crate) fn codemode_port_with_session(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn render_descriptor_description(
     base_registry: &CodemodeRegistry,
     role: CodemodeRole,
     has_projects: bool,
     has_authority: bool,
     domain_names: &[String],
+) -> String {
+    // Historical catalog fixture models one usable, default worktree.
+    describe_grant(
+        base_registry,
+        role,
+        has_projects,
+        has_authority,
+        domain_names,
+        has_projects,
+    )
+}
+
+fn describe_grant(
+    base_registry: &CodemodeRegistry,
+    role: CodemodeRole,
+    has_projects: bool,
+    has_authority: bool,
+    domain_names: &[String],
+    default_cwd: bool,
 ) -> String {
     let mut registry = base_registry.clone();
     registry.index_scope = Some(has_projects);
@@ -470,7 +548,10 @@ pub(crate) fn render_descriptor_description(
     }
     let mut out = String::from(CODEMODE_TOOL_DESCRIPTION);
     if bare.contains("bash") {
-        out.push_str("\nRun shell commands with bash({command: ...}) inside code.");
+        if default_cwd {
+            out.push_str("\nRun shell commands with bash({command: ...}) inside code.");
+        }
+        out.push_str("\nUse the Bash example in the current Host environment; choose an offered cwd when there is no default.");
     }
     if !bare.is_empty() {
         out.push_str("\nTools: ");
@@ -485,10 +566,17 @@ pub(crate) fn render_descriptor_description(
     out
 }
 
-pub(in super::super) fn descriptor_for(config: &CodemodePortConfig) -> Value {
+pub(in super::super) fn descriptor_for(config: &super::super::ObservedPort) -> Value {
+    let mut description = config.descriptor_description();
+    if let Some(update) = &config.timeout_descriptor_update {
+        // Timeout Ready::Recover deliberately bypasses even Worker chat
+        // reconstruction. Keep the current facts in its existing discovery channel.
+        description.push_str("\n\n");
+        description.push_str(update);
+    }
     json!({
         "name": CODEMODE_TOOL_NAME,
-        "description": config.descriptor_description(),
+        "description": description,
         "inputSchema": codemode_tool_input_schema()
     })
 }
@@ -615,15 +703,13 @@ pub(crate) async fn fixture_call(
         turn_id: config.turn_id.clone(),
         inner: config.events,
     });
+    let config = Arc::new(super::super::ObservedPort::new(config));
     let expected_descriptor = descriptor_for(&config);
     let g = grant_for(
         host,
         &request.attempt_id,
         request.selection.clone(),
-        Role::Codemode(
-            Arc::new(super::super::ObservedPort::new(config)),
-            host.0.assessment_owners.get().copied(),
-        ),
+        Role::Codemode(config, host.0.assessment_owners.get().copied()),
         None,
     );
     let (_keep, stop) = watch::channel(false);

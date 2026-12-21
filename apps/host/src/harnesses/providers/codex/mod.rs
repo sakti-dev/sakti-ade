@@ -506,7 +506,7 @@ fn render_native<'a>(
     prompt: &'a Value,
     plan: &crate::plan::native::NativePlan,
     resumed: bool,
-) -> Result<(&'a str, Vec<Value>, &'static str), E> {
+) -> Result<(String, Vec<Value>, &'static str), E> {
     let [standing, history, message] = prompt.as_array().ok_or(E::Protocol)?.as_slice() else {
         return Err(E::Protocol);
     };
@@ -516,7 +516,7 @@ fn render_native<'a>(
             .filter(|_| v["type"] == "text")
             .ok_or(E::Protocol)
     };
-    let standing = text(standing)?;
+    let standing = plan.native_instructions(text(standing)?, resumed);
     let history = text(history)?;
     let seed = history
         .strip_prefix("Completed Host exchanges (JSON): ")
@@ -532,7 +532,7 @@ fn render_native<'a>(
     if replacement {
         items.push(codex_text(history));
     }
-    if let Some(context) = &plan.turn_context {
+    if let Some(context) = plan.with_turn_update(resumed) {
         if context.len() > 64 * 1024 {
             return Err(E::ReplyTooLarge);
         }
@@ -546,7 +546,11 @@ fn render_native<'a>(
     let bytes = serde_json::to_vec(&items)
         .map_err(|_| E::Protocol)?
         .len()
-        .saturating_add(serde_json::to_vec(standing).map_err(|_| E::Protocol)?.len());
+        .saturating_add(
+            serde_json::to_vec(&standing)
+                .map_err(|_| E::Protocol)?
+                .len(),
+        );
     if bytes > 256 * 1024 {
         return Err(E::ReplyTooLarge);
     }

@@ -93,8 +93,7 @@ fn registry(c: &Connection, logical: &str) -> Result<Registry> {
             Ok((m.dev(), m.ino()))
         };
         let entry = if active {
-            let item =
-                json!({"id": p.project_id, "name": p.name, "root": p.root_path, "commit": pin});
+            let item = json!({"id": p.project_id, "name": p.name, "commit": pin});
             visible.push(item);
             ids.push(p.project_id.clone());
             let dotgit = Path::new(&p.root_path).join(".git");
@@ -413,6 +412,10 @@ pub(super) fn prepare(
         return Err(invalid());
     }
     tx.commit()?;
+    p.native.owner_saves_view = true;
+    p.native.prior_view = state.model_view;
+    p.native.prior_native_prefix = state.native_prefix;
+    p.native.refresh_view = state.model_refresh_pending;
     p.native.delivery = Some(d);
     p.native.refresh_reason = reason;
     p.native.turn_context = (!extra.is_empty()).then_some(extra);
@@ -439,11 +442,7 @@ pub(super) fn advance(c: &Connection, id: &str, native: &NativePlan) -> Result<(
     };
     let mut pos: SessionPosition = decode_json(&pos)?;
     pos.covered_exchange = id.into();
-    let st = continuity::next_state(
-        &decode_json(&st)?,
-        &native.observation.get().cloned().unwrap_or_default(),
-        d,
-    );
+    let st = continuity::accepted_state(&decode_json(&st)?, native, d);
     c.execute(
         "INSERT INTO captain_session_position VALUES(?,?,?)",
         params![id, encode(&pos)?, encode(&st)?],

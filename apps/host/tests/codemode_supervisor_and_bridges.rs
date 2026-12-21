@@ -148,6 +148,104 @@ impl Host {
             .unwrap()
     }
 }
+// Copy real guide/discovery bodies out of the model-facing strings, not
+// handwritten substitutes. The fallback invoker needs no CodeDB or API key.
+#[tokio::test]
+async fn copyable_guide_named_discovery_and_legacy_text_use_the_real_helper() {
+    let _serial = PROCESSES.lock().await;
+    let h = Host::new();
+    fs::write(
+        h.ctx.policy.projects[0].worktree_root.join("AGENTS.md"),
+        "Use the local fixture.\n",
+    )
+    .unwrap();
+    let guide = h
+        .ctx
+        .registry
+        .render_prompt_instructions(CodemodeRole::BuildWorker, "tool");
+    for prefix in ["One result: ", "Multiple results: "] {
+        let code = guide.lines().find_map(|s| s.strip_prefix(prefix)).unwrap();
+        assert!(code.starts_with("return text("));
+        let result = h.run(code).await;
+        assert_eq!(result.status, Status::Completed, "{}", result.model_text);
+        assert!(!result.model_text.contains("Script error"));
+    }
+    let discovery = h.run(r#"return text(await api("ls"));"#).await;
+    let body = discovery
+        .model_text
+        .lines()
+        .find(|s| s.starts_with("return text(await ls("))
+        .unwrap();
+    let listed = h.run(body).await;
+    assert_eq!(listed.status, Status::Completed, "{}", listed.model_text);
+    assert!(listed.model_text.contains("note"));
+    for body in ["text('once-only');", "return text('once-only');"] {
+        let result = h.run(body).await;
+        assert_eq!(result.status, Status::Completed);
+        assert_eq!(result.model_text.matches("once-only").count(), 1);
+        assert!(!result.model_text.contains("undefined"));
+    }
+}
+
+#[tokio::test]
+async fn anchored_model_view_edits_the_actual_file_and_raw_fallback_preserves_whitespace() {
+    let _serial = PROCESSES.lock().await;
+    let h = Host::new();
+    let path = h.ctx.policy.projects[0].worktree_root.join("note");
+    fs::write(&path, "alpha\n  two\n\tthree\n").unwrap();
+    let out = h.run("return text(await read({path:'note'}));").await;
+    assert_eq!(out.status, Status::Completed, "{}", out.model_text);
+    let header = out
+        .model_text
+        .lines()
+        .find(|s| s.starts_with("[note#"))
+        .unwrap();
+    assert!(out.model_text.contains("2:  two"));
+    assert_eq!(out.model_text.matches("alpha").count(), 1);
+    let raw = db::activity::read(&h.conn(), h.ctx.scope, &h.ctx.turn_id, true)
+        .unwrap()
+        .unwrap();
+    let receipt: Value =
+        serde_json::from_str(raw.calls[0].detail_preview.as_deref().unwrap()).unwrap();
+    assert_eq!(receipt["content"], "alpha\n  two\n\tthree");
+    assert!(
+        receipt["anchored_content"]
+            .as_str()
+            .unwrap()
+            .starts_with(header)
+    );
+
+    let edit = json!(format!("{header}\nPUT 2.=2:\n+  middle"));
+    let changed = h
+        .run(&format!(
+            "return text(await hashline_edit({{input:{edit}}}));"
+        ))
+        .await;
+    assert_eq!(changed.status, Status::Completed, "{}", changed.model_text);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "alpha\n  middle\n\tthree\n"
+    );
+
+    let raw = h
+        .run("return text(await read({path:'note',format:'raw',offset:3,limit:1}));")
+        .await;
+    assert!(raw.model_text.contains("\tthree") && !raw.model_text.contains("[note#"));
+    let out = h.run(r#"const r=await read({path:'note',format:'raw',offset:3,limit:1});
+if (!r.content.includes('\tthree') || r.anchored_content !== undefined) throw Error("unexpected raw page");
+const old = r.content.split('\n')[0];
+return text(await edit({path:'note',edits:[{old_text:old,new_text:'\tfinal'}]}));"#).await;
+    assert_eq!(out.status, Status::Completed, "{}", out.model_text);
+    let out = h.run(r#"const r=await read({path:'note',format:'raw',offset:2,limit:1});
+const old=r.content.split('\n')[0];
+return text(await apply_patch({input:'*** Begin Patch\n*** Update File: note\n@@\n-'+old+'\n+  patched\n*** End Patch'}));"#).await;
+    assert_eq!(out.status, Status::Completed, "{}", out.model_text);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "alpha\n  patched\n\tfinal\n"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_vm_workspace_store_activity_and_overflow_http() {
     let _serial = PROCESSES.lock().await;

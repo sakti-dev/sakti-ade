@@ -555,6 +555,7 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
         l.selection.configuration.agent_id != "mistral-vibe",
     );
     let native = NativePlan {
+        owner_saves_view: true,
         delivery: Some(delivery),
         required_onboarding_identity: witness,
         ..Default::default()
@@ -680,7 +681,7 @@ async fn execute(l: &Arc<Live>, op: &str, witness: Option<PiPreOffer>) -> Result
             else if proof.is_some() && recovery::no_effects(&tx,&op)?{("pre_offer","interrupted")}else{("ambiguous","failed")};
         let value=json!({"summary":reply,"child_run_id":l.id,"truncated":truncated});
         let (cp,position,progress)=if state=="completed" && let Some(cp)=native.completed.get(){
-            let state=instructions::next_state(&prior_state,&native.observation.get().cloned().unwrap_or_default(),delivery);
+            let state=instructions::accepted_state(&prior_state,&native,delivery);
             let position=SessionPosition{covered_exchange:op.clone(),..pos};
             (Some(json!(cp).to_string()),Some(json!(position).to_string()),Some(json!(state).to_string()))
         }else{(None,None,None)};

@@ -136,6 +136,88 @@ fn api_catalog_scoped_ranked_named_and_unknown() {
 }
 
 #[test]
+fn catalog_view_and_named_discovery_match_and_track_visible_changes_only() {
+    let mut registry = CodemodeRegistry::default();
+    let mut d = catalog::doc(
+        "example.inspect",
+        Some("example"),
+        "View this record.",
+        "Use its ID.",
+        "{id:'A'}",
+        catalog::object("id:s"),
+        catalog::object("summary:s"),
+    );
+    let first = registry.model_catalog_view(BuildWorker, &[d.clone()]);
+    assert_eq!(
+        first,
+        registry.model_catalog_view(BuildWorker, &[d.clone()])
+    );
+    assert_eq!(
+        first["example.inspect"],
+        "example.inspect(args: { id: string }): Promise<{ summary: string }> // View this record.\nUse its ID.\nreturn text(await example.inspect({id:'A'}));"
+    );
+    assert!(!first["read"].contains("project?: string"));
+    assert!(registry.model_catalog_view(Captain, &[])["read"].contains("project?: string"));
+    assert!(
+        !registry
+            .model_catalog_view(Verify, &[])
+            .contains_key("bash")
+    );
+    assert!(
+        !registry
+            .model_catalog_view(Captain, &[])
+            .contains_key("example.inspect")
+    );
+    assert!(registry.model_catalog_view(SubagentGeneral, &[]).is_empty());
+    let original =
+        |doc: &ToolDoc| registry.model_catalog_view(BuildWorker, std::slice::from_ref(doc));
+    d.input_schema = catalog::object("key:s");
+    let changed = original(&d);
+    let diff: Vec<_> = first
+        .keys()
+        .filter(|k| first[*k] != changed[*k])
+        .map(String::as_str)
+        .collect();
+    assert_eq!(diff, vec!["example.inspect"]);
+    d.guidelines.push("Rule ".repeat(500));
+    let long = original(&d);
+    assert!(long["example.inspect"].chars().count() < 1000);
+    d.guidelines.push("New trailing rule".into());
+    assert_ne!(long["example.inspect"], original(&d)["example.inspect"]);
+    registry.index_scope = Some(false);
+    assert!(
+        !registry
+            .model_catalog_view(BuildWorker, &[])
+            .contains_key("codedb.context")
+    );
+
+    // Schema, not example text, is authoritative for the callable arms.
+    let doc = registry
+        .handle_api_call(LeaderBuild, &[json!("bash")])
+        .unwrap();
+    let sig = doc.lines().find(|s| s.starts_with("bash(args:")).unwrap();
+    let (input, _) = sig.split_once("): Promise<").unwrap();
+    for field in [
+        "command: string",
+        "cwd?: string",
+        "pipe?: string",
+        "timeout_ms?: number",
+        "id: string",
+        "id?: never",
+        "command?: never",
+        " | ",
+    ] {
+        assert!(input.contains(field), "{input}");
+    }
+    assert!(!input.contains("project") && !input.contains("tools."));
+    assert!(doc.contains("return text(await bash(") && doc.contains("Search again: await bash("));
+    let schema = &registry.tools["bash"].input_schema;
+    let arms = schema["oneOf"].as_array().unwrap();
+    assert_eq!(arms.len(), 2);
+    assert!(arms.iter().all(|a| a["additionalProperties"] == false));
+}
+
+#[test]
 fn outer_descriptor_reflects_active_role_authority_and_domain_groups() {
     let r = CodemodeRegistry::default();
     let captain = port::render_descriptor_description(
@@ -170,7 +252,7 @@ fn outer_descriptor_reflects_active_role_authority_and_domain_groups() {
     assert!(worker_with_auth.contains(
         "Tools: apply_patch, bash, edit, find, grep, hashline_edit, ls, read, web_fetch, write."
     ));
-    assert!(worker_with_auth.contains("Run shell commands with bash({command: ...}) inside code."));
+    assert!(worker_with_auth.contains("return text(...values)"));
     assert!(worker_with_auth.contains("Groups: codedb, script, worker."));
     assert!(!worker_with_auth.contains("git"));
 
@@ -334,7 +416,7 @@ fn playbook_and_single_project_type_projection() {
             !capabilities(role).single_project
         );
     }
-    let p = r.render_prompt_instructions(LeaderBuild, "transport_execute");
+    let p = r.render_granted_prompt_instructions(LeaderBuild, "transport_execute", &[], Some("p1"));
     for text in [
         "transport_execute",
         "edit(args:",

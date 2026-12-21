@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 use super::{Ports, Service, router};
 use crate::builds::reference_delivery::fixtures as references;
-use crate::lifecycle_contract::{self, ReviewInput, ReviewVerdict};
+use crate::lifecycle_contract::{ReviewInput, ReviewVerdict};
 use fixtures::*;
 
 async fn http(s: &Service, suffix: &str, payload: Value, expected: u16) -> Value {
@@ -530,20 +530,19 @@ async fn supplemental_worker_is_exact_or_the_entire_response_is_discarded() {
         f.root.clone(),
         Arc::new(move |req, tx, _| {
             assert_eq!(req.selection.configuration.agent_id, "vibe");
-            let text = if req.purpose == sakti_runtime_contract::RunPurpose::Proposal {
-                assert!(
-                    req.instructions
-                        .contains(lifecycle_contract::WORKER_INSTRUCTIONS)
-                );
-                answer.clone()
-            } else {
-                assert_eq!(req.purpose, sakti_runtime_contract::RunPurpose::Verify);
-                assert!(
-                    !req.instructions
-                        .contains(lifecycle_contract::WORKER_INSTRUCTIONS)
-                );
-                cases()["fail"].to_string()
-            };
+            let text =
+                if req.purpose == sakti_runtime_contract::RunPurpose::Proposal {
+                    assert!(req.instructions.contains(
+                        sakti_runtime_contract::prompts::tools::worker::SELECTION_SCHEMA
+                    ));
+                    answer.clone()
+                } else {
+                    assert_eq!(req.purpose, sakti_runtime_contract::RunPurpose::Verify);
+                    assert!(!req.instructions.contains(
+                        sakti_runtime_contract::prompts::tools::worker::SELECTION_SCHEMA
+                    ));
+                    cases()["fail"].to_string()
+                };
             Box::pin(async move {
                 tx.send(RunEvent::TextDelta(text)).await.unwrap();
                 Ok(sakti_runtime_contract::RunCompletion {

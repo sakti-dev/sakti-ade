@@ -73,6 +73,21 @@ struct Run {
     rework: Option<Arc<Rework>>,
 }
 impl Run {
+    fn describe_bash_after_mount_change(&self, mut receipt: Value) -> Value {
+        // Recompute *after* changing dynamic_mounts and releasing its mutex. This
+        // receipt is evidence for the model, never a lease or permission.
+        if self.approval_context().is_some()
+            && let Some(fields) = receipt.as_object_mut()
+        {
+            let effective = self.effective_policy(&self.policy);
+            fields.insert(
+                "bash_environment".into(),
+                json!(port::bash_environment(&effective)),
+            );
+        }
+        receipt
+    }
+
     fn current(&self, c: &Connection) -> rusqlite::Result<bool> {
         let t = &self.turn;
         let live:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM specify_turns t JOIN mission_approvals a USING(mission_id)
@@ -835,7 +850,7 @@ impl DomainDispatcher for Run {
                     let mount_id = format!("slice:{}", req.slice_id);
                     mounts.retain(|(m, _)| m.project_id != mount_id);
                 }
-                return Ok(result);
+                return Ok(self.describe_bash_after_mount_change(result));
             }
             let mut gate = self.gate.lock().await;
             let terminal = matches!(
@@ -998,6 +1013,7 @@ impl DomainDispatcher for Run {
                 None
             };
             tx.commit().map_err(db_err)?;
+            let update_workdirs = takeover_mount.is_some() || is_cancel_slice;
             if let Some(target) = takeover_mount
                 && builds::git::exact(&target.path).is_ok()
                 && builds::git::stamp(&target.path).is_ok_and(|s| s == target.directory_id)
@@ -1034,7 +1050,11 @@ impl DomainDispatcher for Run {
             if terminal {
                 *gate = true
             }
-            Ok(result)
+            Ok(if update_workdirs {
+                self.describe_bash_after_mount_change(result)
+            } else {
+                result
+            })
         })
     }
 }

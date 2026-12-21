@@ -43,6 +43,13 @@ fn ident(s: &str) -> bool {
         && !s.as_bytes()[0].is_ascii_digit()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
+fn safe_selector(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b':' | b'.'))
+}
+
 fn prop(s: &str) -> String {
     if ident(s) {
         s.into()
@@ -135,10 +142,43 @@ impl TypeWriter {
             .into_iter()
             .find_map(|(k, sep)| s[k].as_array().map(|v| (v, sep)))
         {
-            format!(
-                "({})",
-                alts.iter().map(&mut rec).collect::<Vec<_>>().join(sep)
-            )
+            // TypeScript's ordinary object union permits mixed object literals:
+            // {command, id} could otherwise type-check against Bash's two arms.
+            // Mark sibling-only fields impossible for a closed object oneOf.
+            // The executor still validates the authoritative JSON schema.
+            let closed = s["oneOf"].is_array()
+                && alts.len() <= 8
+                && alts.iter().all(|a| {
+                    a["type"] == "object"
+                        && a["additionalProperties"] == false
+                        && a["properties"].is_object()
+                });
+            let keys: BTreeSet<_> = if closed {
+                alts.iter()
+                    .filter_map(|a| a["properties"].as_object())
+                    .flat_map(|p| p.keys())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            let arms = alts
+                .iter()
+                .map(|a| {
+                    let ty = rec(a);
+                    let forbidden = keys
+                        .iter()
+                        .take(if keys.len() <= 48 { keys.len() } else { 0 })
+                        .filter(|k| a["properties"].get(k.as_str()).is_none())
+                        .map(|k| format!("{}?: never", prop(k)))
+                        .collect::<Vec<_>>();
+                    if forbidden.is_empty() {
+                        ty
+                    } else {
+                        format!("({ty} & {{ {} }})", forbidden.join("; "))
+                    }
+                })
+                .collect::<Vec<_>>();
+            format!("({})", arms.join(sep))
         } else if let Some(types) = s["type"].as_array() {
             types
                 .iter()
@@ -213,6 +253,41 @@ impl ToolDoc {
     }
 }
 
+// ToolCopy sources contain either argument objects or direct JS calls. Preserve
+// authored examples (including MCP notes), but present each real call as a
+// complete async body rather than inventing a second `tools.*` API.
+fn examples(tool: &ToolDoc) -> Vec<String> {
+    let name = &tool.name;
+    if tool.examples.is_empty() {
+        let no_fields = tool.input_schema["properties"]
+            .as_object()
+            .is_some_and(|p| p.is_empty());
+        if no_fields {
+            return vec![format!("return text(await {name}({{}}));")];
+        }
+        // Some workflow actions consume an approved, turn-specific payload.
+        // Do not invent revisions or reuse a scratch value from an older turn.
+        return vec![format!(
+            "Use the reviewed arguments for this action in the same script:\nconst args = undefined; // replace with the current argument object\nif (!args) return text(\"Prepare current task arguments first.\");\nreturn text(await {name}(args));"
+        )];
+    }
+    tool.examples
+        .iter()
+        .map(|e| {
+            let e = e.trim();
+            if e.starts_with("text(") {
+                format!("return {e}")
+            } else if e.starts_with(&format!("await {name}(")) {
+                format!("return text({});", e.trim_end_matches(';'))
+            } else if e.starts_with('{') && e.ends_with('}') {
+                format!("return text(await {name}({e}));")
+            } else {
+                e.to_owned()
+            }
+        })
+        .collect()
+}
+
 fn render(tools: &[&ToolDoc], role: CodemodeRole, full: bool) -> String {
     let mut w = TypeWriter::default();
     let mut lines = Vec::new();
@@ -220,7 +295,8 @@ fn render(tools: &[&ToolDoc], role: CodemodeRole, full: bool) -> String {
     for t in tools {
         lines.push(format!("{} // {}", t.signature(role, &mut w), t.summary));
         if full {
-            lines.extend(t.guidelines.iter().chain(&t.examples).cloned());
+            lines.extend(t.guidelines.iter().cloned());
+            lines.extend(examples(t));
             if let Some(a) = &t.mcp_annotations {
                 lines.push(format!("MCP annotations: {a}"));
             }
@@ -280,6 +356,119 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 impl CodemodeRegistry {
+    /// A per-delivery view, never a dispatch grant. Call on the source registry
+    /// already filtered for the session, and pass only this grant's domain docs.
+    /// No filesystem data, serialized grant, or process environment is consulted.
+    pub(crate) fn model_catalog_view(
+        &self,
+        role: CodemodeRole,
+        domain_docs: &[ToolDoc],
+    ) -> BTreeMap<String, String> {
+        use sha2::{Digest, Sha256};
+        self.visible(role).filter(|t| !t.is_mcp).chain(domain_docs.iter()).map(|t| {
+            let mut line = render(&[t], role, true);
+            if let Some(ns) = t.namespace.as_ref().and_then(|n| self.namespaces.get(n)) {
+                line.push_str(&format!("\n{}: {}", ns.name, ns.summary));
+                if let Some(guide) = &ns.guide {
+                    line.push('\n');
+                    line.push_str(guide);
+                }
+            }
+            // Bound rows without overlooking a late rule/example/definition change.
+            if line.chars().count() > 950 {
+                let revision = format!("{:x}", Sha256::digest(line.as_bytes()));
+                let sig = render(&[t], role, false);
+                let heading = if sig.chars().count() <= 620 {
+                    sig
+                } else {
+                    let call = t.signature(role, &mut TypeWriter::default());
+                    if call.chars().count() <= 620 {
+                        call
+                    } else {
+                        format!("{}: {}", t.name, t.summary.chars().take(100).collect::<String>())
+                    }
+                };
+                let example = examples(t).into_iter().find(|e|
+                    e.starts_with("return text(") && e.chars().count() <= 230
+                ).map(|e| format!("\n{e}")).unwrap_or_default();
+                line = format!("{heading}{example}\nSee api({}) for complete signature and usage [rev {}].",
+                    json!(t.name), &revision[..16]);
+            }
+            (t.name.clone(), line)
+        }).collect()
+    }
+
+    /// Project examples only on a disposable discovery registry sampled for
+    /// this lookup, not on the persistent catalog. A virtual cwd is never an
+    /// in-shell path. Presentation is not used to choose the dispatch mount.
+    pub(super) fn project_examples(&mut self, policy: &super::paths::PathPolicy) {
+        if self.tools.contains_key("bash") {
+            let dirs = policy.bash_workdirs();
+            if dirs.choices.is_empty() {
+                self.tools.remove("bash");
+            } else if let Some(bash) = self.tools.get_mut("bash") {
+                if let Some(default) = dirs.default_cwd {
+                    bash.guidelines.push(format!(
+                        "Current default cwd: {}. Omit cwd to use it.",
+                        json!(default)
+                    ));
+                } else {
+                    let choices = dirs
+                        .choices
+                        .iter()
+                        .map(|d| json!(d.cwd).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    bash.guidelines.push(format!(
+                        "Current cwd choices (choose the relevant worktree): {choices}."
+                    ));
+                    let field = format!("cwd: {}, ", json!(dirs.choices[0].cwd));
+                    for e in &mut bash.examples {
+                        // Edit only the object literal of authored command calls. Never
+                        // offer cwd on the id arm or rewrite strings in a shell program.
+                        if let Some((before, after)) = e.split_once('{')
+                            && after.trim_start().starts_with("command:")
+                        {
+                            *e = format!("{before}{{{field}{after}");
+                        }
+                    }
+                }
+            }
+        }
+        if policy.projects.len() > 1 && !capabilities(policy.role).single_project {
+            let Some(id) = policy
+                .projects
+                .iter()
+                .map(|p| &p.project_id)
+                .filter(|id| safe_selector(id))
+                .min()
+            else {
+                return;
+            };
+            for t in self.tools.values_mut().filter(|t| {
+                t.omit_project_for_single_project
+                    && t.input_schema["properties"].get("project").is_some()
+            }) {
+                // The shared workspace/CodeDB ToolCopy factory owns this syntax;
+                // skip unrelated domain examples or explicit project selections.
+                let prefix = format!("text(await {}({{", t.name);
+                for e in &mut t.examples {
+                    if let Some(body) = e.strip_prefix(&prefix)
+                        && !body.contains("project:")
+                        && !body.contains("\"project\":")
+                    {
+                        let comma = if body.trim_start().starts_with('}') {
+                            ""
+                        } else {
+                            ", "
+                        };
+                        *e = format!("{prefix}project: {}{comma}{body}", json!(id));
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn handle_api_call(
         &self,
         role: CodemodeRole,
@@ -408,6 +597,16 @@ impl CodemodeRegistry {
         role: CodemodeRole,
         transport_tool_name: &str,
     ) -> String {
+        self.render_granted_prompt_instructions(role, transport_tool_name, &[], None)
+    }
+
+    pub(crate) fn render_granted_prompt_instructions(
+        &self,
+        role: CodemodeRole,
+        transport_tool_name: &str,
+        domain_docs: &[ToolDoc],
+        example_project: Option<&str>,
+    ) -> String {
         use CodemodeRole::*;
         let transport = if transport_tool_name.is_empty() {
             CODEMODE_TOOL_NAME
@@ -426,7 +625,7 @@ impl CodemodeRegistry {
             SubagentGeneral => playbooks::GENERAL,
             Assessment => playbooks::ASSESSMENT,
         };
-        let visible: Vec<_> = self.visible(role).collect();
+        let visible: Vec<_> = self.visible(role).chain(domain_docs).collect();
         let caps = capabilities(role);
         let hot: Vec<_> = visible
             .iter()
@@ -449,10 +648,19 @@ impl CodemodeRegistry {
             .iter()
             .filter_map(|t| t.namespace.as_deref())
             .collect();
-        let discovery = match (has_codedb, caps.single_project) {
-            (false, _) => DiscoveryExample::CatalogOnly,
-            (true, true) => DiscoveryExample::CodeDbSingleProject,
-            (true, false) => DiscoveryExample::CodeDbMultipleProjects,
+        let selector = example_project
+            .filter(|id| safe_selector(id))
+            .map(|id| json!(id).to_string());
+        let discovery = if has_codedb && (caps.single_project || selector.is_some()) {
+            DiscoveryExample::CodeDb {
+                project: if caps.single_project {
+                    None
+                } else {
+                    selector.as_deref()
+                },
+            }
+        } else {
+            DiscoveryExample::CatalogOnly
         };
         let deferred = caps
             .deferred_namespaces
@@ -464,6 +672,8 @@ impl CodemodeRegistry {
             transport,
             playbook,
             discovery,
+            file_pair: visible.iter().any(|t| t.name == "read")
+                && visible.iter().any(|t| t.name == "ls"),
             declarations: &render(&hot, role, false),
             rules: &rules,
             namespaces: &namespaces.into_iter().collect::<Vec<_>>().join(", "),

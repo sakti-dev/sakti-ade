@@ -179,6 +179,10 @@ impl Prepared {
         self.position.instructions_revision = rev(instructions.as_bytes());
         let prev = self.previous.as_ref();
         let delivery = continuity::delivery(prev, &self.position, &self.state, self.native_channel);
+        self.plan.owner_saves_view = true;
+        self.plan.prior_view = self.state.model_view.clone();
+        self.plan.prior_native_prefix = self.state.native_prefix.clone();
+        self.plan.refresh_view = self.state.model_refresh_pending;
         self.plan.delivery = Some(delivery);
         self.plan.refresh_reason = (delivery == InstructionDelivery::FallbackRefresh).then(|| {
             if prev.is_some_and(|p| p.instructions_revision != self.position.instructions_revision)
@@ -205,8 +209,7 @@ impl Prepared {
             && let Some(id) = &e.turn_id
         {
             self.position.covered_exchange = id.clone();
-            let observed = self.plan.observation.get().cloned().unwrap_or_default();
-            s.continuity = continuity::next_state(&self.state, &observed, delivery);
+            s.continuity = continuity::accepted_state(&self.state, &self.plan, delivery);
             s.position = Some(self.position);
             s.catalog_revision = self.catalog;
             // Pi retains its Wave 1 key so the recovery seal verifies the exact

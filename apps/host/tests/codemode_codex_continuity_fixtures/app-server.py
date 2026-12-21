@@ -104,7 +104,13 @@ for line in sys.stdin:
         prompt = [i["text"] for i in p["input"]]
         assert all("Project Onboarding agent" not in u for u in prompt)
         if records:
-            assert prompt == ['literal "hello" <again>?'], prompt
+            assert prompt[-1] == 'literal "hello" <again>?', prompt
+            # The preceding turn emitted contextCompaction. A context update
+            # can refresh the compacted view without replaying user history.
+            assert len(prompt) <= 2, prompt
+            if len(prompt) == 2:
+                assert prompt[0].startswith("Changed Host turn context (data): "), prompt
+                assert "Completed Host exchanges (JSON): " not in prompt[0], prompt
         if not records and prompt[-1] in ("switch B", "return A"):
             seed, = [u for u in prompt if u.startswith("Completed Host exchanges (JSON): ")]
             prior = json.loads(seed.split(": ", 1)[1])

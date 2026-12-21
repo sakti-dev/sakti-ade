@@ -99,18 +99,18 @@ pub mod codemode {
     pub const MCP_RESULT_GUIDE: &str =
         include_str!("../../prompts/tools/codemode/mcp-result-guide.md");
 
-    /// Repository discovery example for the current tool catalog.
-    pub enum DiscoveryExample {
+    /// Project selector already encoded as a JavaScript string literal by the Host.
+    pub enum DiscoveryExample<'a> {
         CatalogOnly,
-        CodeDbSingleProject,
-        CodeDbMultipleProjects,
+        CodeDb { project: Option<&'a str> },
     }
 
     /// The live catalog and guidance shown to an agent for one turn.
     pub struct TurnGuide<'a> {
         pub transport: &'a str,
         pub playbook: &'a str,
-        pub discovery: DiscoveryExample,
+        pub discovery: DiscoveryExample<'a>,
+        pub file_pair: bool,
         pub declarations: &'a str,
         pub rules: &'a str,
         pub namespaces: &'a str,
@@ -118,18 +118,28 @@ pub mod codemode {
     }
 
     pub fn turn_guide(guide: TurnGuide<'_>) -> String {
-        let examples = match guide.discovery {
-            DiscoveryExample::CatalogOnly => "text(await api());".into(),
-            DiscoveryExample::CodeDbSingleProject | DiscoveryExample::CodeDbMultipleProjects => {
-                let project = match guide.discovery {
-                    DiscoveryExample::CodeDbMultipleProjects => {
-                        "project: '<selected Project ID>', "
-                    }
-                    _ => "",
+        // Both samples are complete async bodies. api() is available even with
+        // no project or domain bindings; never illustrate a tool that is absent.
+        let (single, multiple) = match guide.discovery {
+            DiscoveryExample::CatalogOnly => (
+                "return text(await api());".into(),
+                r#"return text("Available functions:", await api());"#.into(),
+            ),
+            DiscoveryExample::CodeDb { project } => {
+                let selector = project
+                    .map(|id| format!("project: {id}, "))
+                    .unwrap_or_default();
+                let call = format!(
+                    "await codedb.context({{{selector}task: 'Where does the Host register HTTP routes? Return the relevant file and symbol.', max_tokens: 2500}})"
+                );
+                let multiple = if guide.file_pair {
+                    format!(
+                        r#"return text(await read({{{selector}path: "AGENTS.md"}}), await ls({{{selector}path: "."}}));"#
+                    )
+                } else {
+                    format!("return text(\"Code discovery:\", {call});")
                 };
-                format!(
-                    "const context = await codedb.context({{{project}task: 'Where does the Host register HTTP routes? Return the relevant file and symbol.', max_tokens: 2500}});\ntext(context);"
-                )
+                (format!("return text({call});"), multiple)
             }
         };
         format!(
@@ -139,7 +149,8 @@ pub mod codemode {
             guide.deferred_namespaces,
             transport = guide.transport,
             playbook = guide.playbook,
-            examples = examples,
+            single = single,
+            multiple = multiple,
             rules = guide.rules,
         )
     }

@@ -413,6 +413,7 @@ pub(super) async fn run(
         req.selection.configuration.agent_id != "mistral-vibe",
     );
     let plan = NativePlan {
+        owner_saves_view: true,
         delivery: Some(d),
         required_onboarding_identity: proof,
         ..Default::default()
@@ -490,8 +491,7 @@ pub(super) async fn run(
             (owners.get(&a.kind)?.publish)(&tx,&a.parent,value)?;
         }
         let cp=completed.then(||plan.completed.get()).flatten().map(serde_json::to_string).transpose().map_err(|_|invalid())?;
-        let obs=plan.observation.get().cloned().unwrap_or_default();
-        let next=continuity::next_state(&state,&obs,d);
+        let next=continuity::accepted_state(&state,&plan,d);
         if tx.execute("UPDATE assessment_attempts SET state=?,witness=?,checkpoint=?,position=?,continuity=?
             WHERE id=? AND state='running' AND EXISTS(SELECT 1 FROM assessment_sessions WHERE id=? AND active=?)",
             params![state_name,if state_name=="interrupted"{witness}else{None},cp,completed.then(||json!(pos).to_string()),completed.then(||json!(next).to_string()),a.physical,a.target,a.physical])?!=1{return Err(invalid())}

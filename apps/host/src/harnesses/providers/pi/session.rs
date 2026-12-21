@@ -183,7 +183,7 @@ fn native_prompt(input: &Value, plan: &NativePlan, resumed: bool) -> Result<(Str
         prompt.push_str(history);
         prompt.push_str("\n\n");
     }
-    if let Some(context) = plan.turn_context.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(context) = plan.with_turn_update(resumed).filter(|s| !s.is_empty()) {
         if context.len() > 128 * 1024 {
             return Err(E::ReplyTooLarge);
         }
@@ -804,6 +804,7 @@ async fn exchange_inner(
         }
     }
     let mut pre_offer = None;
+    let mut applied_system = None;
     if persistent {
         let role = scope.ok_or_else(|| pre(E::PolicyUnsupported))?;
         let proof = native.and_then(|(_, p)| p.required_onboarding_identity.as_ref());
@@ -846,8 +847,18 @@ async fn exchange_inner(
         let instructions = input
             .and_then(|input| input.prompt[0]["text"].as_str())
             .ok_or_else(|| pre(E::Protocol))?;
+        if opted_in && let Some((_, plan)) = native {
+            let actual = plan.native_instructions(instructions, previous.is_some());
+            if actual.len() > 128 * 1024 {
+                return Err(pre(E::ReplyTooLarge));
+            }
+            applied_system = Some(actual);
+        }
         session
-            .system_prompt(&mut command, instructions)
+            .system_prompt(
+                &mut command,
+                applied_system.as_deref().unwrap_or(instructions),
+            )
             .map_err(pre)?;
     }
     if let Some(prior) = previous
@@ -1038,7 +1049,7 @@ async fn exchange_inner(
             if opted_in && !grant.is_some_and(|g| g.private_instructions()) {
                 let transition = if previous.is_some() { "continued" } else if seeded || replacing { "replacement" } else { "started" };
                 input.record_continuity(root, &json!({"type":"prompt","message":&prompt}), Some(&model),
-                    input.prompt[0]["text"].as_str(), InstructionDelivery::Native, None, transition).await;
+                    applied_system.as_deref(), InstructionDelivery::Native, None, transition).await;
             } else if !grant.is_some_and(|g|g.private_instructions()){
                 let capture = if legacy_onboarding {
                     json!({"instruction_delivery":"pi_system_prompt","session":if previous.is_some() {"resumed"} else {"new"},"prompt":prompt})

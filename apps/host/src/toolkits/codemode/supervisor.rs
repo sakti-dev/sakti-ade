@@ -1,6 +1,7 @@
 //! One disposable VM per script. The run owner (not its caller) owns admission,
 //! the managed child, pending receipts, and the final transaction.
 use super::super::super::ProcessTree;
+use super::super::workspace::{ToolError, bash};
 use super::approvals::{self, ApprovalBroker, DecisionResult, Lease, Ticket};
 use super::{
     CodemodeRegistry,
@@ -269,8 +270,61 @@ pub(in super::super) struct CommandScope {
     pub(in super::super) script: String,
     pub(in super::super) policy: Arc<PathPolicy>,
     pub(in super::super) remaining: Duration,
+    pub(in super::super) ordinal: u32,
+    pub(in super::super) bash: Option<bash::ApprovalTarget>,
+    base: Arc<PathPolicy>,
+    domain: Option<Arc<dyn DomainDispatcher>>,
+    authority: Option<Arc<Lease>>,
     pub(in super::super) stop: watch::Receiver<bool>,
 }
+impl CommandScope {
+    // Called under the command lease immediately before release of each bootstrap
+    // (including a follow-up filter), and prior to returning replayed bytes.
+    pub(in super::super) async fn check_bash(&self, args: &Value) -> super::Result<()> {
+        let d = self.domain.as_ref().ok_or("No command grant")?;
+        let a = self
+            .authority
+            .as_ref()
+            .ok_or("No command approval authority")?;
+        if *self.stop.borrow() {
+            return Err("Grant revoked".into());
+        }
+        if !d.current().await {
+            return Err("Grant revoked".into());
+        }
+        let a = a.clone();
+        if !tokio::task::spawn_blocking(move || a.still_allowed())
+            .await
+            .unwrap_or(false)
+        {
+            return Err("Permission mode changed".into());
+        }
+        let policy = d.effective_policy(&self.base);
+        let current = bash::prepare(
+            policy.clone(),
+            self.scope,
+            self.conversation.clone(),
+            args.clone(),
+        )
+        .await?;
+        if self.bash.as_ref() != Some(&current) {
+            return Err(policy.bash_cwd_error(None).into());
+        }
+        Ok(())
+    }
+}
+
+fn tool_error(e: ToolError) -> ToolOutcome {
+    ToolOutcome::Err {
+        code: e.0["code"].as_str().unwrap_or("tool_error").into(),
+        message: e.0["message"]
+            .as_str()
+            .unwrap_or("Host binding rejected")
+            .into(),
+        details: Some(e.0),
+    }
+}
+
 tokio::task_local! {pub(in super::super) static COMMAND_SCOPE: CommandScope;}
 struct Run {
     previews: bool,
@@ -841,7 +895,10 @@ impl Calls {
                     HelperToHost::DiscoveryCall{call_id,args} => {
                         self.check_id(call_id)?;
                         if let Some(t)=&r.trace {t.record("codemode","codemode_to_host","tool_call","api",Some(&r.id),Some(&json!(call_id)),&json!(args));}
-                        let outcome = match r.discovery.handle_granted_api_call(r.ctx.policy.role,&args) {
+                        let mut discovery = r.discovery.clone();
+                        let live_policy = r.ctx.domain.as_ref().map_or_else(||r.ctx.policy.clone(),|d| d.effective_policy(&r.ctx.policy));
+                        discovery.project_examples(&live_policy);
+                        let outcome = match discovery.handle_granted_api_call(r.ctx.policy.role,&args) {
                             Ok(text)=> DiscoveryOutcome::Ok{text}, Err(message)=>DiscoveryOutcome::Err{message}
                         };
                         if let Some(t)=&r.trace {t.record("codemode","host_to_codemode","tool_result","api",Some(&r.id),Some(&json!(call_id)),&json!(outcome));}
@@ -911,16 +968,22 @@ impl Calls {
             _ => ToolKind::Other,
         };
         let path = approvals::target_label(name, args).map(|s| clipped(&s, 256));
-        let project = args["project"]
-            .as_str()
-            .map(|s| clipped(s, 128))
-            .or_else(|| {
-                if let [p] = ctx.policy.projects.as_slice() {
-                    Some(p.project_id.clone())
-                } else {
-                    None
-                }
-            });
+        // Bash receives a live resolved project after validation, not a guessed
+        // turn-start project (Leader takeover can change it within this script).
+        let project = if name == "bash" {
+            None
+        } else {
+            args["project"]
+                .as_str()
+                .map(|s| clipped(s, 128))
+                .or_else(|| {
+                    if let [p] = ctx.policy.projects.as_slice() {
+                        Some(p.project_id.clone())
+                    } else {
+                        None
+                    }
+                })
+        };
         let group = self.active.values().next().map(|p| {
             p.tool
                 .parallel_group
@@ -1003,6 +1066,24 @@ impl Calls {
                 }),
             ),
         };
+        // An output ID is a receipt, not a diagnostic preview. In particular a
+        // cancellation/mode change after admission must not replace it with a generic error.
+        let preview = if p.tool.name.as_deref() == Some("bash") {
+            let (saved, project, path): (Option<String>, Option<String>, Option<String>) = c.query_row(
+                "SELECT detail_preview, project, path FROM conversation_tool_calls WHERE scope=? AND turn_id=? AND ordinal=? AND parent_script_id=?",
+                params![r.ctx.scope.key(),r.ctx.turn_id,p.tool.ordinal,r.id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).map_err(err)?;
+            p.tool.project = project;
+            p.tool.path = path;
+            match saved.filter(|s| s.strip_prefix("Output ID: ").is_some_and(bash::valid_id)) {
+                Some(receipt) => Some(match preview {
+                    Some(detail) => format!("{receipt}\n{detail}"),
+                    None => receipt,
+                }),
+                None => preview,
+            }
+        } else {
+            preview
+        };
         let elapsed = ms(p.started.elapsed());
         activity::settle_child(
             c,
@@ -1080,17 +1161,8 @@ async fn dispatch(
     {
         return denied("Grant revoked");
     }
-    if name == "bash"
-        && args.get("command").and_then(Value::as_str).is_none_or(|c| {
-            c.trim().is_empty()
-                || c.len() > 16 * 1024
-                || c.chars()
-                    .any(|v| v.is_control() && !matches!(v, '\t' | '\n'))
-        })
-    {
-        return denied("Expected a nonempty shell command of at most 16 KiB");
-    }
-    if approvals::mutation(name)
+    if name != "bash"
+        && approvals::mutation(name)
         && [
             "project",
             "cwd",
@@ -1125,11 +1197,45 @@ async fn dispatch(
         || r.ctx.policy.clone(),
         |d| d.effective_policy(&r.ctx.policy),
     );
+    let bash_target = if name == "bash" {
+        if r.approval.is_none() || r.ctx.domain.is_none() {
+            return denied("No command grant");
+        }
+        match bash::prepare(
+            effective_policy.clone(),
+            r.ctx.scope,
+            r.ctx.conversation_id.clone(),
+            args.clone(),
+        )
+        .await
+        {
+            Ok(t) => Some(t),
+            Err(e) => return tool_error(e),
+        }
+    } else {
+        None
+    };
     if let (Some(lease), Some(_ticket)) = (&r.approval, ticket) {
         loop {
+            if let (Some(approved), Some(d)) = (&bash_target, &r.ctx.domain) {
+                let live = d.effective_policy(&r.ctx.policy);
+                match bash::prepare(
+                    live.clone(),
+                    r.ctx.scope,
+                    r.ctx.conversation_id.clone(),
+                    args.clone(),
+                )
+                .await
+                {
+                    Ok(current) if &current == approved => (),
+                    Ok(_) => return tool_error(live.bash_cwd_error(None).into()),
+                    Err(e) => return tool_error(e),
+                }
+            }
             let line = (r.input.code.lines().count() == 1).then_some(1);
             let mut display = args.clone();
-            if let Some(o) = display.as_object_mut()
+            if name != "bash"
+                && let Some(o) = display.as_object_mut()
                 && !o.contains_key("project")
                 && let [p] = effective_policy.projects.as_slice()
             {
@@ -1137,7 +1243,7 @@ async fn dispatch(
             }
             let offer = lease.offer(
                 name,
-                (&display, &effective_policy),
+                (&display, bash_target.as_ref()),
                 line,
                 CALL_ORDINAL.with(|o| *o),
                 stop.clone(),
@@ -1188,7 +1294,13 @@ async fn dispatch(
                     return ToolOutcome::Err {
                         code: "PermissionDenied".into(),
                         message: note.clone().unwrap_or_else(|| "Permission denied".into()),
-                        details: note.map(|n| serde_json::json!({"note":n})),
+                        details: if name == "bash"
+                            && let Some(id) = args["id"].as_str()
+                        {
+                            Some(json!({"output_id":id, "note":note}))
+                        } else {
+                            note.map(|n| json!({"note":n}))
+                        },
                     };
                 }
                 DecisionResult::Recheck => continue,
@@ -1235,8 +1347,35 @@ async fn dispatch(
         script: r.id.clone(),
         policy: effective_policy.clone(),
         remaining: r.clock.remaining(),
+        ordinal: CALL_ORDINAL.with(|o| *o),
+        bash: bash_target,
+        base: r.ctx.policy.clone(),
+        domain: r.ctx.domain.clone(),
+        authority: r.approval.clone(),
         stop: stop.clone(),
     };
+    if let Some(t) = &command_scope.bash {
+        if let Err(e) = command_scope.check_bash(&args).await {
+            return tool_error(e);
+        }
+        let (root, scope, turn, ordinal, script, project, cwd) = (
+            effective_policy.host_data_dir.clone(),
+            r.ctx.scope,
+            r.ctx.turn_id.clone(),
+            command_scope.ordinal,
+            r.id.clone(),
+            t.project_id.clone(),
+            t.alias.clone(),
+        );
+        let recorded = tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
+            let c=db::open(root.join("host.sqlite3"),db::Policy::Worker)?;
+            Ok(c.execute("UPDATE conversation_tool_calls SET project=?,path=? WHERE scope=? AND turn_id=? AND ordinal=? AND parent_script_id=? AND name='bash' AND failed IS NULL AND ended_ms IS NULL",
+                params![project,cwd,scope.key(),turn,ordinal,script])?==1)
+        }).await;
+        if !matches!(recorded, Ok(Ok(true))) {
+            return denied("Bash tool activity no longer current");
+        }
+    }
     if let Ok(ordinal) = CALL_ORDINAL.try_with(|ordinal| *ordinal) {
         r.ctx.events.on_tool_dispatched(ordinal);
     }

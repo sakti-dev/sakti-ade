@@ -1,12 +1,19 @@
 //! Executable commands require *both* an owned process scope and an isolated
 //! mount/network namespace. A chdir (or a scrubbed environment) is not a sandbox.
 use super::super::super::ProcessTree;
-use super::super::codemode::{roles::capabilities, supervisor::COMMAND_SCOPE};
+use super::super::codemode::{
+    self,
+    roles::capabilities,
+    supervisor::{COMMAND_SCOPE, CommandScope},
+};
 use super::{
     Result, ToolError,
     paths::{self, PathPolicy},
 };
-use serde::Deserialize;
+use crate::db::{
+    activity::Scope,
+    codemode::bash_output::{self as store, Log, Owner, Status, Writer},
+};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -14,56 +21,248 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::watch,
+    sync::{mpsc, watch},
     time::Instant,
 };
 use uuid::Uuid;
 
-const CAP: usize = 2 * 1024 * 1024;
 const PAGE: usize = 40 * 1024;
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Args {
-    command: String,
-    cwd: Option<String>,
-    timeout_ms: Option<u64>,
-    project: Option<String>,
-}
+const GONE: &str = "Saved Bash output unavailable: expired, missing, or not granted here";
+const STALE: &str = "Bash working directory changed. Choose a current cwd and submit a new call.";
+
 #[derive(Clone, PartialEq, Eq)]
+enum Input {
+    Command {
+        command: String,
+        cwd: Option<String>,
+        timeout_ms: Option<u64>,
+    },
+    Saved(String),
+}
+#[derive(Clone)]
 pub(in super::super) struct ApprovalTarget {
-    command: String,
-    project_id: String,
+    input: Input,
+    pipe: Option<String>,
+    pub(in super::super) project_id: String,
     mount: PathBuf,
     cwd: PathBuf,
-    directory_identity: (u64, u64),
+    pub(in super::super) alias: String,
+    mount_fd: Arc<fs::File>,
+    cwd_fd: Arc<fs::File>,
+    identities: [(u64, u64); 2],
 }
 
-pub(in super::super) fn approval_target(
-    policy: &PathPolicy,
-    args: &Value,
-) -> Option<ApprovalTarget> {
-    let args: Args = serde_json::from_value(args.clone()).ok()?;
-    let project = policy.project(args.project.as_deref()).ok()?;
-    let mount = &project.worktree_root;
-    let cwd = mount.join(paths::relative(Path::new(args.cwd.as_deref().unwrap_or("."))).ok()?);
-    if cwd.canonicalize().ok()? != cwd {
-        return None;
+impl PartialEq for ApprovalTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.input == other.input
+            && self.pipe == other.pipe
+            && self.project_id == other.project_id
+            && self.mount == other.mount
+            && self.cwd == other.cwd
+            && self.identities == other.identities
+            && self.alias == other.alias
     }
-    let file = paths::open_object(mount, &cwd).ok()?;
-    let meta = file.metadata().ok()?;
-    meta.is_dir().then(|| ApprovalTarget {
-        command: args.command,
-        project_id: project.project_id.clone(),
-        mount: mount.clone(),
-        cwd,
-        directory_identity: (meta.dev(), meta.ino()),
+}
+impl Eq for ApprovalTarget {}
+
+impl ApprovalTarget {
+    pub(in super::super) fn read_only(&self) -> bool {
+        matches!(self.input, Input::Saved(_)) && self.pipe.is_none()
+    }
+    pub(in super::super) fn description(&self) -> String {
+        let mut text = match &self.input {
+            Input::Saved(id) => format!("Read saved output: {id}"),
+            Input::Command { command, .. } => command.clone(),
+        };
+        if let Some(pipe) = &self.pipe {
+            text.push_str("\nFilter saved output on stdin:\n");
+            text.push_str(pipe);
+        }
+        text
+    }
+    fn owns(&self, log: &Log) -> bool {
+        self.project_id == log.owner.project_id
+            && self.mount == log.owner.worktree_root
+            && self.cwd == log.owner.cwd
+            && log.matches_dirs(&self.mount_fd, &self.cwd_fd)
+    }
+}
+
+fn identity(file: &fs::File) -> io::Result<(u64, u64)> {
+    let m = file.metadata()?;
+    if !m.is_dir() {
+        return Err(invalid());
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+pub(in super::super) fn valid_id(s: &str) -> bool {
+    s.strip_prefix("run-")
+        .and_then(|v| Uuid::parse_str(v).ok().map(|id| (id, v)))
+        .is_some_and(|(id, v)| {
+            id.get_version_num() == 4
+                && id.get_variant() == uuid::Variant::RFC4122
+                && id.to_string() == v
+        })
+}
+
+fn parse(policy: &PathPolicy, args: &Value) -> Result<(Input, Option<String>)> {
+    if args.get("id").is_some()
+        && ["cwd", "project", "timeout_ms"]
+            .iter()
+            .any(|k| args.get(*k).is_some())
+    {
+        let id = args["id"]
+            .as_str()
+            .filter(|s| valid_id(s))
+            .unwrap_or("YOUR_OUTPUT_ID");
+        let retry = format!("await bash({{ id: {} }})", json!(id));
+        return Err(ToolError(
+            json!({"code":"bash_input","message":format!("Saved output keeps its original cwd and accepts only id and optional pipe. Try: {retry}"),"retry":retry}),
+        ));
+    }
+    if args.get("project").is_some() {
+        let mut e = ToolError::from(policy.bash_cwd_error(None));
+        let m = e.0["message"]
+            .as_str()
+            .unwrap_or("Choose a current cwd.")
+            .to_owned();
+        e.0["message"] = json!(format!("Bash uses cwd, not project. {m}"));
+        return Err(e);
+    }
+    codemode::check(&codemode::catalog::bash_input(), args)?;
+    let script = |s: &str| {
+        !s.trim().is_empty()
+            && s.len() <= 16 * 1024
+            && !s
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
+    };
+    let pipe = args.get("pipe").and_then(Value::as_str).map(str::to_owned);
+    if pipe.as_deref().is_some_and(|s| !script(s)) {
+        return Err("Expected a nonempty pipe of at most 16 KiB".into());
+    }
+    let input = if let Some(command) = args["command"].as_str() {
+        if !script(command) {
+            return Err("Expected a nonempty shell command of at most 16 KiB".into());
+        }
+        Input::Command {
+            command: command.into(),
+            cwd: args["cwd"].as_str().map(str::to_owned),
+            timeout_ms: args["timeout_ms"].as_u64(),
+        }
+    } else {
+        let id = args["id"].as_str().filter(|s| valid_id(s)).ok_or(GONE)?;
+        Input::Saved(id.into())
+    };
+    Ok((input, pipe))
+}
+
+// Resolve the public selector via this grant (never via a Host path supplied by a caller).
+// Holding both FDs across a human wait also rules out inode reuse after an unlink.
+pub(in super::super) async fn prepare(
+    policy: Arc<PathPolicy>,
+    scope: Scope,
+    conversation: String,
+    args: Value,
+) -> Result<ApprovalTarget> {
+    blocking(move || {
+        if !capabilities(policy.role).allow_bash {
+            return Err("bash not granted".into());
+        }
+        let (input, pipe) = parse(&policy, &args)?;
+        let log = if let Input::Saved(id) = &input {
+            Some(
+                store::lookup(&policy.host_data_dir, scope, &conversation, id)
+                    .map_err(|_| GONE)?
+                    .ok_or(GONE)?,
+            )
+        } else {
+            None
+        };
+        let dirs = policy.bash_workdirs();
+        let resolve_root = |m: &paths::ProjectMount| -> Result<_> {
+            let fd = paths::open_object(&m.worktree_root, &m.worktree_root)
+                .map_err(|_| policy.bash_cwd_error(None))?;
+            let alias = dirs
+                .choices
+                .iter()
+                .find(|c| m.matches_bash_cwd_pin(&c.cwd, &fd))
+                .ok_or_else(|| policy.bash_cwd_error(None))?;
+            Ok((fd, alias.cwd.clone()))
+        };
+        let (mount, cwd, root_fd, alias_root) = match (&input, &log) {
+            (Input::Command { cwd, .. }, _) => {
+                let (m, selected) = policy.resolve_bash_cwd(cwd.as_deref())?;
+                let (fd, alias) = resolve_root(m)?;
+                // Replacing the root between resolution and pinning must not
+                // silently redirect an explicitly requested virtual selector.
+                if let Some(requested) = cwd.as_deref().map(Path::new)
+                    && requested.is_absolute()
+                    && !requested.starts_with(&alias)
+                {
+                    return Err(policy.bash_cwd_error(cwd.as_deref()).into());
+                }
+                (m, selected, fd, alias)
+            }
+            (Input::Saved(_), Some(saved)) => {
+                let o = &saved.owner;
+                let m = policy
+                    .projects
+                    .iter()
+                    .find(|p| p.project_id == o.project_id && p.worktree_root == o.worktree_root)
+                    .ok_or(GONE)?;
+                let (fd, alias) = resolve_root(m).map_err(|_| GONE)?;
+                let rel = o.cwd.strip_prefix(&o.worktree_root).map_err(|_| GONE)?;
+                let full = Path::new(&alias).join(rel);
+                let (selected, cwd) = policy
+                    .resolve_bash_cwd(Some(full.to_str().ok_or(GONE)?))
+                    .map_err(|_| GONE)?;
+                if selected.project_id != m.project_id || selected.worktree_root != m.worktree_root
+                {
+                    return Err(GONE.into());
+                }
+                (m, cwd, fd, alias)
+            }
+            _ => return Err(GONE.into()),
+        };
+        let root = &mount.worktree_root;
+        let alias = Path::new(&alias_root).join(cwd.strip_prefix(root).map_err(|_| STALE)?);
+        let dir_fd =
+            paths::open_object(root, &cwd).map_err(|_| policy.bash_cwd_error(Some(&alias_root)))?;
+        let target = ApprovalTarget {
+            input,
+            pipe,
+            project_id: mount.project_id.clone(),
+            mount: root.clone(),
+            alias: alias
+                .to_str()
+                .ok_or(STALE)?
+                .trim_end_matches('/')
+                .to_owned(),
+            cwd,
+            identities: [identity(&root_fd)?, identity(&dir_fd)?],
+            mount_fd: Arc::new(root_fd),
+            cwd_fd: Arc::new(dir_fd),
+        };
+        if log.as_ref().is_some_and(|l| !target.owns(l)) {
+            return Err(GONE.into());
+        }
+        Ok(target)
     })
+    .await
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| ToolError::from("Bash operation interrupted"))?
 }
 
 fn invalid() -> io::Error {
@@ -82,12 +281,18 @@ fn checked_path() -> io::Result<(Vec<PathBuf>, OsString)> {
 fn tool(bins: &[PathBuf], name: &str) -> io::Result<PathBuf> {
     bins.iter()
         .map(|p| p.join(name))
-        .filter_map(|p| p.canonicalize().ok())
         .find(|p| {
-            p.starts_with("/nix/store")
-                && fs::metadata(p).is_ok_and(|m| {
-                    m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0 && m.mode() & 0o111 != 0
-                })
+            // Keep the executable basename for multicall commands such as stat.
+            // Validate the symlink target in the immutable store before using it.
+            p.canonicalize().is_ok_and(|resolved| {
+                resolved.starts_with("/nix/store")
+                    && fs::metadata(resolved).is_ok_and(|m| {
+                        m.is_file()
+                            && m.uid() == 0
+                            && m.mode() & 0o022 == 0
+                            && m.mode() & 0o111 != 0
+                    })
+            })
         })
         .ok_or_else(invalid)
 }
@@ -339,6 +544,17 @@ pub(in super::super) fn sandbox(
     read_only: bool,
     active: impl Fn() -> bool,
 ) -> io::Result<Command> {
+    sandbox_at(project, cwd, argv, marker, None, read_only, active)
+}
+fn sandbox_at(
+    project: &Path,
+    cwd: &Path,
+    argv: &[OsString],
+    marker: Option<&str>,
+    target: Option<&ApprovalTarget>,
+    read_only: bool,
+    active: impl Fn() -> bool,
+) -> io::Result<Command> {
     if project.canonicalize()? != project || !cwd.is_dir() {
         return Err(invalid());
     }
@@ -346,6 +562,12 @@ pub(in super::super) fn sandbox(
     let rel = paths::relative(dir.strip_prefix(project).map_err(|_| invalid())?)
         .map_err(|_| invalid())?;
     let pin = paths::open_object(project, project)?;
+    if let Some(t) = target
+        && (identity(&pin)? != t.identities[0]
+            || identity(&paths::open_object(project, cwd)?)? != t.identities[1])
+    {
+        return Err(invalid());
+    }
     tree_ok(project, &active)?;
     let again = paths::open_object(project, project)?.metadata()?;
     let meta = pin.metadata()?;
@@ -421,8 +643,14 @@ pub(in super::super) fn sandbox(
         .arg("--")
         .arg(&shell);
     if let Some(id) = marker {
-        // Marker precedes command execution; bwrap setup failure is not a shell exit code.
-        cmd.args(["-c","IFS= read -r gate && [ \"$gate\" = go ] || exit 125; printf '%s\\n' \"$1\"; shift; exec \"$@\"", "sakti-shell",id]).arg(&shell);
+        // bwrap has already performed chdir. Verify the actual working inode
+        // before allowing user source to run (a concurrent rename cannot retarget ".").
+        // Emit a positive marker after consuming *only* the gate; Host sends no log
+        // bytes until it has read this marker, so shell read-ahead cannot steal stdin.
+        let t = target.ok_or_else(invalid)?;
+        let (dev, ino) = t.identities[1];
+        cmd.args(["-c",r#"[ "$("$2" -Lc '%d:%i' .)" = "$3" ] || exit 125; printf '%s:ready\n' "$1"; IFS= read -r gate && [ "$gate" = go ] || exit 125; printf '%s\n' "$1"; shift 3; exec "$@""#, "sakti-shell",id])
+            .arg(tool(&bins,"stat")?).arg(format!("{dev}:{ino}")).arg(&shell);
     }
     cmd.args(argv);
     // SAFETY: only the child's FD_CLOEXEC flags are cleared on owned FDs kept alive
@@ -444,184 +672,545 @@ pub(in super::super) fn sandbox(
     Ok(cmd)
 }
 
-async fn collect(mut input: impl AsyncRead + Unpin, out: Arc<Mutex<Vec<u8>>>) -> io::Result<()> {
-    let mut buf = [0u8; 8192];
+// Bounded independent preview: retaining a small head and tail never limits draining.
+#[derive(Default)]
+struct Preview {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    total: usize,
+}
+impl Preview {
+    fn push(&mut self, mut piece: &[u8]) {
+        let half = PAGE / 2 - 128;
+        self.total = self.total.saturating_add(piece.len());
+        let n = (half - self.head.len()).min(piece.len());
+        self.head.extend_from_slice(&piece[..n]);
+        piece = &piece[n..];
+        if piece.len() >= half {
+            self.tail.clear();
+            piece = &piece[piece.len() - half..];
+        }
+        let excess = (self.tail.len() + piece.len()).saturating_sub(half);
+        self.tail.drain(..excess);
+        self.tail.extend(piece.iter().copied());
+    }
+    fn render(mut self) -> (String, bool) {
+        let clipped = self.total > self.head.len() + self.tail.len();
+        if clipped {
+            self.head
+                .extend_from_slice(b"\n[... excerpt clipped ...]\n");
+        }
+        self.head.extend(self.tail);
+        let mut s = String::from_utf8_lossy(&self.head).into_owned();
+        // Invalid UTF-8 can expand during display; never truncate inside a scalar.
+        let expanded = s.len() > PAGE;
+        if expanded {
+            s.truncate(s.floor_char_boundary(PAGE - 8));
+            s.push_str(" […]");
+        }
+        (s, clipped || expanded)
+    }
+}
+
+async fn collect(mut input: impl AsyncRead + Unpin, tx: mpsc::Sender<Vec<u8>>) -> io::Result<()> {
+    let mut buf = [0; 8192];
     loop {
         let n = input.read(&mut buf).await?;
         if n == 0 {
             return Ok(());
         }
-        let mut o = out.lock().map_err(|_| invalid())?;
-        if o.len().saturating_add(n) > CAP {
-            return Err(io::Error::other("command output limit exceeded"));
-        }
-        o.extend_from_slice(&buf[..n]);
+        tx.send(buf[..n].to_vec()).await.map_err(|_| invalid())?;
     }
 }
-pub(crate) async fn execute(
+
+// Host keeps the flock/immutable FD. Only bytes cross the sandbox pipe, and only
+// after stdout acknowledges that the admission shell has consumed the go marker.
+async fn feed(mut stdin: tokio::process::ChildStdin, source: Option<fs::File>) -> io::Result<()> {
+    let Some(mut file) = source else {
+        return Ok(());
+    };
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
+    let reader = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let mut buf = [0; 8192];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 || tx.blocking_send(buf[..n].to_vec()).is_err() {
+                return Ok(());
+            }
+        }
+    });
+    let mut result = Ok(());
+    while let Some(bytes) = rx.recv().await {
+        if let Err(e) = stdin.write_all(&bytes).await {
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                result = Err(e);
+            }
+            break;
+        }
+    }
+    drop(rx);
+    drop(stdin);
+    reader.await.map_err(|_| invalid())??;
+    result
+}
+
+struct ShellResult {
+    log: Option<Log>,
+    status: Status,
+    exit: Option<i32>,
+    view: (String, bool),
+    capture_failed: bool,
+}
+
+fn start_log(
     root: &Path,
-    policy: &PathPolicy,
+    scope: &CommandScope,
+    t: &ApprovalTarget,
+    command: &str,
+) -> Result<Writer> {
+    let owner = Owner {
+        scope: scope.scope,
+        conversation_id: scope.conversation.clone(),
+        turn_id: scope.turn.clone(),
+        script_id: scope.script.clone(),
+        ordinal: scope.ordinal,
+        project_id: t.project_id.clone(),
+        worktree_root: t.mount.clone(),
+        cwd: t.cwd.clone(),
+    };
+    let writer =
+        Writer::start(root, owner, command).map_err(|_| "Bash output storage unavailable")?;
+    if !writer.matches_dirs(&t.mount_fd, &t.cwd_fd) {
+        return Err(STALE.into());
+    }
+    let c = crate::db::open(root.join("host.sqlite3"), crate::db::Policy::Worker)
+        .map_err(|_| "Cannot attach Bash output receipt")?;
+    let n = c
+        .execute(
+            "UPDATE conversation_tool_calls SET detail_preview=?1
+         WHERE scope=?2 AND turn_id=?3 AND ordinal=?4 AND parent_script_id=?5 AND name='bash'
+           AND failed IS NULL AND ended_ms IS NULL
+           AND EXISTS (SELECT 1 FROM codemode_runs WHERE script_id=?5 AND scope=?2
+                       AND turn_id=?3 AND conversation_id=?6 AND status='running')",
+            rusqlite::params![
+                format!("Output ID: {}", writer.id()),
+                scope.scope.key(),
+                scope.turn,
+                scope.ordinal,
+                scope.script,
+                scope.conversation
+            ],
+        )
+        .map_err(|_| "Cannot attach Bash output receipt")?;
+    if n != 1 {
+        return Err("Bash tool activity no longer current".into());
+    }
+    Ok(writer)
+}
+
+async fn run_shell(
+    scope: &CommandScope,
+    t: &ApprovalTarget,
     args: &Value,
-    remaining: Duration,
+    script: &str,
+    source: Option<fs::File>,
+    deadline: Instant,
     mut stop: watch::Receiver<bool>,
-) -> Result<Value> {
-    if !capabilities(policy.role).allow_bash || root != policy.host_data_dir {
-        return Err("bash not granted".into());
+) -> Result<ShellResult> {
+    if *stop.borrow() || Instant::now() >= deadline {
+        return Err("Command stopped before dispatch".into());
     }
-    let a: Args = serde_json::from_value(args.clone())
-        .map_err(|_| ToolError::from("invalid bash arguments"))?;
-    if a.command.trim().is_empty()
-        || a.command.len() > 16 * 1024
-        || a.command
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
-    {
-        return Err("invalid command".into());
-    }
-    let mount = policy.project(a.project.as_deref())?.worktree_root.clone();
-    let cwd = mount.join(paths::relative(Path::new(a.cwd.as_deref().unwrap_or(".")))?);
-    let limit = remaining.min(Duration::from_millis(
-        a.timeout_ms.unwrap_or(120_000).clamp(1000, 600000),
-    ));
-    let now = Instant::now();
-    let deadline = now + limit;
-    let id = Uuid::new_v4().to_string();
-    if *stop.borrow() || limit.is_zero() {
-        return Err("command stopped".into());
-    }
-    let root = root.to_owned();
+    scope.check_bash(args).await?;
+    let root = scope.policy.host_data_dir.clone();
+    let owned = t.clone();
     let r = root.clone();
+    let command = script.to_owned();
+    let id = Uuid::new_v4().to_string();
     let marker = id.clone();
     let live = stop.clone();
-    let tree = tokio::task::spawn_blocking(move || -> Result<_> {
-        let argv = vec![OsString::from("-c"), OsString::from(a.command)];
-        let cmd = sandbox(&mount, &cwd, &argv, Some(&marker), false, || {
-            !*live.borrow() && Instant::now() < deadline
-        })?;
+    let mut tree = blocking(move || {
+        let argv = [OsString::from("-c"), OsString::from(command)];
+        let cmd = sandbox_at(
+            &owned.mount,
+            &owned.cwd,
+            &argv,
+            Some(&marker),
+            Some(&owned),
+            false,
+            || !*live.borrow() && Instant::now() < deadline,
+        )?;
         if *live.borrow() || Instant::now() >= deadline {
-            return Err("command stopped".into());
+            return Err("Command stopped before dispatch".into());
         }
-        // managed() can select its legacy PGID-only path and silences stderr;
-        // only required_scope has independent drop cleanup and full tree proof.
-        let tree = ProcessTree::required_scope(cmd, &r, Some(&marker))
-            .map_err(|_| ToolError::from("required command scope unavailable"))?;
-        Ok(tree)
+        ProcessTree::required_scope(cmd, &r, Some(&marker))
+            .map_err(|_| ToolError::from("Required command scope unavailable"))
     })
-    .await
-    .map_err(|_| ToolError::from("command launch interrupted"))??;
-    let mut tree = tree;
+    .await?;
     if tree.verify().is_err() {
         let _ = tree.reap().await;
-        return Err("command process identity unavailable".into());
+        return Err("Command process identity unavailable".into());
     }
-    let Some(mut stdin) = tree.child.stdin.take() else {
+    let (Some(mut stdin), Some(mut stdout), Some(stderr)) = (
+        tree.child.stdin.take(),
+        tree.child.stdout.take(),
+        tree.child.stderr.take(),
+    ) else {
         let _ = tree.reap().await;
-        return Err("command stdin unavailable".into());
+        return Err("Command streams unavailable".into());
     };
-    // A mode change or timeout during systemd/bwrap admission must never release
-    // the command. Before this one-shot signal the sandbox waits at its bootstrap.
-    let admitted = if *stop.borrow() || Instant::now() >= deadline {
+    // No source reservation or dispatch until the contained bootstrap has
+    // positively identified its actual working directory and is waiting on us.
+    let ready = format!("{id}:ready\n");
+    let mut probe = vec![0; ready.len()];
+    let waiting = tokio::select! {biased;
+        _=stop.wait_for(|v|*v)=>false,
+        _=tokio::time::sleep_until(deadline)=>false,
+        read=stdout.read_exact(&mut probe)=>read.is_ok() && probe==ready.as_bytes(),
+    };
+    if !waiting {
+        tree.reap().await.map_err(|_| "Command cleanup unproven")?;
+        return Err("Sandbox or working directory unavailable before admission".into());
+    }
+    if let Err(e) = scope.check_bash(args).await {
+        tree.reap().await.map_err(|_| "Command cleanup unproven")?;
+        return Err(e);
+    }
+    let writer = if source.is_none() {
+        let (scope, target, command) = (scope.clone(), t.clone(), script.to_owned());
+        match blocking(move || start_log(&root, &scope, &target, &command)).await {
+            Ok(w) => Some(w),
+            Err(e) => {
+                let _ = tree.reap().await;
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
+    let spool = tokio::task::spawn_blocking(move || {
+        let mut view = Preview::default();
+        let mut writer = writer;
+        let mut failed = false;
+        while let Some(bytes) = rx.blocking_recv() {
+            view.push(&bytes);
+            // Retention cap stops storage growth, never consumption of process output.
+            if !failed
+                && let Some(w) = &mut writer
+                && w.append(&bytes).is_err()
+            {
+                failed = true;
+            }
+        }
+        (writer, view, failed)
+    });
+    let recheck = scope.check_bash(args).await;
+    let gate = if recheck.is_err() || *stop.borrow() || Instant::now() >= deadline {
         false
     } else {
         tokio::select! {biased;
             _=stop.wait_for(|v|*v)=>false,
             _=tokio::time::sleep_until(deadline)=>false,
-            r=stdin.write_all(b"go\n")=>r.is_ok()
+            x=stdin.write_all(b"go\n")=>x.is_ok()
         }
     };
-    drop(stdin);
-    if !admitted {
-        tree.reap()
-            .await
-            .map_err(|_| ToolError::from("command cleanup unproven"))?;
-        return Err("command stopped before dispatch".into());
-    }
-    let out = Arc::new(Mutex::new(Vec::new()));
-    let mut stdout = tree.child.stdout.take().ok_or("missing command stdout")?;
-    let stderr = tree.child.stderr.take().ok_or("missing command stderr")?;
-    let buffer = out.clone();
     let mut capture = tokio::spawn(async move {
-        let mut started = vec![0u8; id.len() + 1];
-        stdout.read_exact(&mut started).await?;
-        if started != format!("{id}\n").as_bytes() {
-            return Err(invalid());
-        }
-        tokio::try_join!(collect(stdout, buffer.clone()), collect(stderr, buffer)).map(|_| ())
+        let (out, err) = tokio::join!(
+            async {
+                let mut actual = vec![0; id.len() + 1];
+                stdout.read_exact(&mut actual).await?;
+                if actual != format!("{id}\n").as_bytes() || !gate {
+                    return Err(invalid());
+                }
+                tokio::try_join!(feed(stdin, source), collect(stdout, tx.clone())).map(|_| ())
+            },
+            collect(stderr, tx.clone())
+        );
+        out.and(err)
     });
-    let mut drained = false;
-    let result = loop {
-        tokio::select! {biased;
-            _=stop.wait_for(|v|*v)=>break Err(ToolError::from("command cancelled")),
-            _=tokio::time::sleep_until(deadline)=>break Err(ToolError::from("command timed out")),
-            completed=&mut capture,if !drained=>{
-                drained=true;
-                if !matches!(completed,Ok(Ok(()))){break Err(ToolError::from("command output limit exceeded or sandbox unavailable"))}
+    let mut capture_done = false;
+    let mut capture_failed = false;
+    let (status, exit) = if !gate {
+        (
+            if Instant::now() >= deadline {
+                Status::TimedOut
+            } else {
+                Status::Interrupted
+            },
+            None,
+        )
+    } else {
+        loop {
+            tokio::select! {biased;
+                _=stop.wait_for(|v|*v)=>break (Status::Interrupted,None),
+                _=tokio::time::sleep_until(deadline)=>break (Status::TimedOut,None),
+                done=&mut capture,if !capture_done=>{
+                    capture_done=true;
+                    if !matches!(done,Ok(Ok(()))) {capture_failed=true;break (Status::Interrupted,None);}
+                }
+                result=tree.child.wait()=>break match result.ok().and_then(|s| s.code()) {
+                    Some(n)=>(Status::Completed,Some(n)),None=>(Status::Interrupted,None),
+                },
             }
-            v=tree.child.wait()=>break v.map_err(ToolError::from),
         }
     };
-    // Do not wait for orphaned writers to close inherited pipes before reap.
-    // Root process settlement revokes the entire scope, even after a zero exit.
+    // Waiting for EOF before killing surviving writers can hang forever.
     let reaped = tree.reap().await.is_ok();
-    if !drained
+    if !capture_done
         && !matches!(
             tokio::time::timeout(Duration::from_secs(2), &mut capture).await,
             Ok(Ok(Ok(())))
         )
     {
         capture.abort();
-        return Err("sandbox setup or output capture failed".into());
+        capture_failed = true;
     }
-    if !reaped {
-        return Err("command process tree cleanup unproven".into());
-    }
-    let status = result?;
-    let bytes = out
-        .lock()
-        .map_err(|_| ToolError::from("missing command result"))?
-        .clone();
-    let full = String::from_utf8_lossy(&bytes).into_owned();
-    let (output, artifact) = if full.len() > PAGE {
-        let scope = COMMAND_SCOPE
-            .try_with(Clone::clone)
-            .map_err(|_| ToolError::from("missing artifact audience"))?;
-        let c = crate::db::open(root.join("host.sqlite3"), crate::db::Policy::Worker)
-            .map_err(|_| ToolError::from("artifact store unavailable"))?;
-        let id = Uuid::new_v4().to_string();
-        crate::db::codemode::save_overflow_artifact(
-            &c,
-            &root,
-            &id,
-            scope.scope,
-            &scope.conversation,
-            &scope.turn,
-            Some(&scope.script),
-            full.as_bytes(),
-            crate::db::activity::now(),
-        )?;
-        let a = full.floor_char_boundary(PAGE / 2 - 32);
-        let b = full.ceil_char_boundary(full.len() - PAGE / 2 + 32);
-        (
-            format!(
-                "{}\n[… full command output in artifact …]\n{}",
-                &full[..a],
-                &full[b..]
-            ),
-            Some(id),
+    let (writer, view, append_failed) =
+        spool.await.map_err(|_| "Bash output capture interrupted")?;
+    capture_failed |= append_failed;
+    let status = if !reaped { Status::Interrupted } else { status };
+    let exit = if reaped { exit } else { None };
+    let log = if let Some(mut writer) = writer {
+        Some(
+            blocking(move || {
+                if capture_failed {
+                    writer.mark_incomplete();
+                }
+                writer
+                    .finish(status, exit)
+                    .map_err(|_| ToolError::from("Cannot finalize Bash output receipt"))
+            })
+            .await?,
         )
     } else {
-        (full, None)
+        None
     };
-    use std::os::unix::process::ExitStatusExt;
-    Ok(
-        json!({"output":output,"exit_code":status.code().unwrap_or_else(||128+status.signal().unwrap_or(0)),
-        "truncated":artifact.is_some(),"overflow_id":artifact,"wall_time_ms":now.elapsed().as_millis().min(u64::MAX as u128) as u64}),
-    )
+    if !reaped {
+        return match log {
+            Some(log) => Err(ToolError(json!({
+                "code": "command_cleanup_unproven", "output_id": log.id,
+                "message": format!("Command cleanup unproven. Output ID: {}. Do not rerun the command.", log.id)
+            }))),
+            None => Err("Filter process tree cleanup unproven".into()),
+        };
+    }
+    recheck?;
+    Ok(ShellResult {
+        log,
+        status,
+        exit,
+        view: view.render(),
+        capture_failed,
+    })
+}
+
+fn state(s: Status) -> &'static str {
+    match s {
+        Status::Completed => "completed",
+        Status::Interrupted => "interrupted",
+        Status::TimedOut => "timed_out",
+    }
+}
+
+async fn open_saved(
+    scope: &CommandScope,
+    t: &ApprovalTarget,
+    args: &Value,
+    id: &str,
+) -> Result<(Log, fs::File)> {
+    scope.check_bash(args).await?;
+    let (root, scope_id, cid, t, id) = (
+        scope.policy.host_data_dir.clone(),
+        scope.scope,
+        scope.conversation.clone(),
+        t.clone(),
+        id.to_owned(),
+    );
+    blocking(move || {
+        let (log, file) = store::open(&root, scope_id, &cid, &id)
+            .map_err(|_| GONE)?
+            .ok_or(GONE)?;
+        if !t.owns(&log) {
+            return Err(GONE.into());
+        }
+        Ok((log, file))
+    })
+    .await
+}
+
+pub(crate) async fn execute(
+    root: &Path,
+    policy: &PathPolicy,
+    args: &Value,
+    remaining: Duration,
+    stop: watch::Receiver<bool>,
+) -> Result<Value> {
+    if !capabilities(policy.role).allow_bash || root != policy.host_data_dir {
+        return Err("bash not granted".into());
+    }
+    let scope = COMMAND_SCOPE
+        .try_with(Clone::clone)
+        .map_err(|_| "Missing supervised Bash context")?;
+    let t = scope.bash.as_ref().ok_or("Missing Bash admission")?;
+    let now = Instant::now();
+    let limit = match t.input {
+        Input::Command { timeout_ms, .. } => timeout_ms.unwrap_or(120000),
+        Input::Saved(_) => 120000,
+    };
+    let deadline = now + remaining.min(Duration::from_millis(limit));
+    let (log, mut view, mut reader) = match &t.input {
+        Input::Command { command, .. } => {
+            let done = run_shell(&scope, t, args, command, None, deadline, stop.clone()).await?;
+            (
+                done.log.ok_or("Bash output receipt unavailable")?,
+                done.view,
+                None,
+            )
+        }
+        Input::Saved(id) => {
+            let (log, file) = open_saved(&scope, t, args, id).await?;
+            if t.read_only() {
+                let view = blocking(move || {
+                    let mut file = file;
+                    let mut view = Preview::default();
+                    let mut bytes = [0; 8192];
+                    loop {
+                        let n = file.read(&mut bytes)?;
+                        if n == 0 {
+                            break;
+                        }
+                        view.push(&bytes[..n]);
+                    }
+                    Ok(view.render())
+                })
+                .await?;
+                (log, view, None)
+            } else {
+                (log, (String::new(), false), Some(file))
+            }
+        }
+    };
+    let mut receipt = json!({"output_id":log.id,"command":log.command,"command_status":state(log.status),"exit_code":log.exit_code});
+    if let Some(pipe) = &t.pipe {
+        let pipe_run = async {
+            // Interrupted newly-started commands are not permission to start another
+            // process. A later explicitly admitted replay can inspect the partial log.
+            if matches!(t.input, Input::Command { .. }) && log.status != Status::Completed {
+                return Err(ToolError::from("Original process did not complete"));
+            }
+            let file = match reader.take() {
+                Some(f) => f,
+                None => open_saved(&scope, t, args, &log.id).await?.1,
+            };
+            run_shell(&scope, t, args, pipe, Some(file), deadline, stop.clone()).await
+        }
+        .await;
+        match pipe_run {
+            Ok(done) => {
+                receipt["pipe_status"] = json!(if (done.capture_failed
+                    && done.status == Status::Completed)
+                    || done.exit.is_some_and(|n| n > 1)
+                {
+                    "failed"
+                } else {
+                    state(done.status)
+                });
+                receipt["pipe_exit_code"] = json!(done.exit);
+                view = done.view;
+                view.1 |= done.capture_failed;
+            }
+            Err(e) => {
+                receipt["pipe_status"] = json!(if *stop.borrow() {
+                    "interrupted"
+                } else if Instant::now() >= deadline {
+                    "timed_out"
+                } else {
+                    "failed"
+                });
+                receipt["pipe_exit_code"] = Value::Null;
+                let why = e.0["message"].as_str().unwrap_or("Filter unavailable");
+                view = (
+                    format!("{why}. The original output ID is unchanged."),
+                    false,
+                );
+            }
+        }
+    }
+    // A live provider turn can outlast the particular worktree grant. Do not
+    // publish bytes after revocation, even if the parent conversation is still current.
+    scope.check_bash(args).await?;
+    receipt["truncated"] = json!(log.truncated || view.1);
+    receipt["output"] = json!(view.0);
+    receipt["wall_time_ms"] = json!(u64::try_from(now.elapsed().as_millis()).unwrap_or(u64::MAX));
+    Ok(receipt)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_inputs_fail_before_any_offer_or_launcher() {
+        use super::codemode::roles::CodemodeRole;
+        let p = PathPolicy {
+            role: CodemodeRole::BuildWorker,
+            host_data_dir: PathBuf::from("/unused"),
+            home_dir: None,
+            projects: vec![],
+            other_registered_project_roots: vec![],
+            allowed_external_roots: None,
+        };
+        let id = format!("run-{}", Uuid::new_v4());
+        for args in [
+            json!({}),
+            json!({"command":"x","id":id}),
+            json!({"command":"x","unused":true}),
+            json!({"command":"  "}),
+            json!({"command":"x".repeat(16_385)}),
+            json!({"command":"x","pipe":""}),
+            json!({"command":"x","pipe":"x".repeat(16_385)}),
+            json!({"command":"x","timeout_ms":999}),
+            json!({"command":"x","timeout_ms":600_001}),
+            json!({"command":"x","timeout_ms":1000.1}),
+            json!({"command":"x","cwd":null}),
+            json!({"id":id,"cwd":"."}),
+            json!({"id":id,"timeout_ms":3000}),
+            json!({"id":Uuid::new_v4().to_string()}),
+            json!({"id":id.to_uppercase()}),
+            json!({"id":id,"pipe":"   "}),
+        ] {
+            assert!(parse(&p, &args).is_err(), "{args}");
+        }
+        assert!(
+            parse(
+                &p,
+                &json!({"command":"x","timeout_ms":1000,"pipe":"grep FAIL"})
+            )
+            .is_ok()
+        );
+        assert!(parse(&p, &json!({"id":id})).is_ok());
+        assert!(parse(&p, &json!({"id":id,"pipe":"head -c 1"})).is_ok());
+    }
+
+    #[test]
+    fn preview_preserves_small_binary_and_bounded_large_edges() {
+        let mut small = Preview::default();
+        small.push(&[0xe2]);
+        small.push(&[0x82, 0xac, b'\n']);
+        assert_eq!(small.render(), ("€\n".into(), false));
+        let mut large = Preview::default();
+        large.push(b"HEADER");
+        large.push(&vec![b'x'; PAGE * 3]);
+        large.push(b"END");
+        let (shown, cut) = large.render();
+        assert!(
+            cut && shown.starts_with("HEADER") && shown.ends_with("END") && shown.len() <= PAGE
+        );
+        let mut invalid = Preview::default();
+        invalid.push(&vec![0xff; PAGE]);
+        let (shown, cut) = invalid.render();
+        assert!(cut && shown.len() <= PAGE);
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")

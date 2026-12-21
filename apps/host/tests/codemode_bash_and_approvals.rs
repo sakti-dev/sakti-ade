@@ -106,6 +106,61 @@ mod cases {
             })
         }
     }
+    // A controllable effective-policy source at the same port used by Leader
+    // takeover. It changes mounts only; Bash still runs through all real
+    // admission, approval, receipt, storage, and process boundaries.
+    struct MountGrant {
+        auth: Arc<ApprovalContext>,
+        current_mounts: std::sync::RwLock<Vec<ProjectMount>>,
+        takeover: ProjectMount,
+    }
+    impl DomainDispatcher for MountGrant {
+        fn effective_policy(&self, initial: &Arc<PathPolicy>) -> Arc<PathPolicy> {
+            let mut p = (**initial).clone();
+            p.projects = self.current_mounts.read().unwrap().clone();
+            Arc::new(p)
+        }
+        fn approval_context(&self) -> Option<Arc<ApprovalContext>> {
+            Some(self.auth.clone())
+        }
+        fn names(&self, _: CodemodeRole) -> Vec<String> {
+            vec!["fixture_takeover".into()]
+        }
+        fn docs(
+            &self,
+            _: CodemodeRole,
+        ) -> Vec<harnesses::toolkits::codemode::declarations::ToolDoc> {
+            use harnesses::toolkits::codemode::catalog::{doc, object};
+            vec![doc(
+                "fixture_takeover",
+                None,
+                "Change fixture mounts.",
+                "",
+                "{}",
+                object(""),
+                json!({}),
+            )]
+        }
+        fn dispatch<'a>(
+            &'a self,
+            _: CodemodeRole,
+            name: &'a str,
+            _: Value,
+            _: watch::Receiver<bool>,
+        ) -> Reply<'a, Result<Value, String>> {
+            Box::pin(async move {
+                if name != "fixture_takeover" {
+                    return Err("unknown fixture".into());
+                }
+                self.current_mounts
+                    .write()
+                    .unwrap()
+                    .push(self.takeover.clone());
+                Ok(json!(true))
+            })
+        }
+    }
+
     struct Host {
         tmp: tempfile::TempDir,
         root: PathBuf,
@@ -222,6 +277,75 @@ mod cases {
                 server,
                 base,
             }
+        }
+        fn mount_fixture(&mut self) -> (Arc<MountGrant>, PathBuf, String, String) {
+            let second = self.tmp.path().join("second");
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .arg(&second)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            for (dir, marker) in [(&self.tree, "ALPHA"), (&second, "BRAVO")] {
+                fs::create_dir(dir.join("same")).unwrap();
+                for (location, d) in [("root", dir.to_path_buf()), ("sub", dir.join("same"))] {
+                    fs::write(d.join("sentinel"), format!("{marker}:{location}\n")).unwrap();
+                    fs::write(d.join("visits"), "").unwrap();
+                    fs::write(d.join("runs"), "").unwrap();
+                }
+            }
+            let original = self.ctx.policy.projects[0].clone();
+            let takeover = ProjectMount {
+                project_id: "q".into(),
+                name: original.name.clone(), // deliberate label collision
+                worktree_root: second.clone(),
+                pinned_commit: None,
+            };
+            let grant = Arc::new(MountGrant {
+                auth: self
+                    .ctx
+                    .domain
+                    .as_ref()
+                    .unwrap()
+                    .approval_context()
+                    .unwrap(),
+                current_mounts: std::sync::RwLock::new(vec![original.clone()]),
+                takeover: takeover.clone(),
+            });
+            self.ctx.scope = db::activity::Scope::Specify;
+            let base = Arc::make_mut(&mut self.ctx.policy);
+            base.role = CodemodeRole::LeaderBuild;
+            let mut expanded = base.clone();
+            expanded.projects = vec![original, takeover];
+            let dirs = expanded.bash_workdirs();
+            assert!(dirs.default_cwd.is_none());
+            assert_eq!(dirs.choices.len(), 2);
+            let alias = |dir: &std::path::Path| {
+                dirs.choices
+                    .iter()
+                    .find(|d| expanded.resolve_bash_cwd(Some(&d.cwd)).unwrap().1.as_path() == dir)
+                    .unwrap()
+                    .cwd
+                    .clone()
+            };
+            let a = alias(&self.tree);
+            let b = alias(&second);
+            assert_ne!(a, b);
+            self.ctx.domain = Some(grant.clone());
+            (grant, second, a, b)
+        }
+        async fn script(&self, code: &str) -> String {
+            let (_keep, job) = self.start(code, 30_000);
+            let out = join(job).await;
+            assert_eq!(
+                out.status,
+                CodemodeScriptStatus::Completed,
+                "{}",
+                out.model_text
+            );
+            out.model_text
         }
         fn c(&self) -> rusqlite::Connection {
             db::open(self.root.join("host.sqlite3"), db::Policy::Worker).unwrap()
@@ -638,6 +762,218 @@ mod cases {
             assert!(!approvals::needs_approval(Mode::FullAccess, tool));
         }
     }
+    // No sandbox launcher is required for these negative cases. A wrong run
+    // must not even *offer* the command; registry checks alone are insufficient.
+    #[tokio::test]
+    async fn invalid_and_stale_targets_never_offer_or_redirect() {
+        let mut h = Host::new(Mode::AskForApproval).await;
+        let (grant, other, _a, b) = h.mount_fixture();
+        grant
+            .current_mounts
+            .write()
+            .unwrap()
+            .push(grant.takeover.clone());
+        async fn reject(h: &mut Host, args: Value) -> String {
+            let body = format!(
+                "try {{await bash({args});return 'UNEXPECTED_OK'}} catch(e){{return 'DENIED:'+e.message}}"
+            );
+            let (_keep, j) = h.start(&body, 10_000);
+            tokio::select! {
+                card=h.cards.recv()=>panic!("invalid call prompted: {card:?}"),
+                out=join(j)=>{
+                    assert!(out.model_text.contains("DENIED:") && !out.model_text.contains("UNEXPECTED_OK"), "{}",out.model_text);
+                    assert!(!out.model_text.contains(h.tmp.path().to_str().unwrap()));
+                    out.model_text
+                }
+            }
+        }
+        let command = "printf wrong >> runs";
+        let message = reject(&mut h, json!({"command":command})).await;
+        assert!(message.contains("/workspace/"), "{message}");
+        for args in [
+            json!({"command":command,"cwd":"same"}),
+            json!({"project":"p","command":command}),
+            json!({"id":"not-an-id","cwd":"same"}),
+            json!({"id":"not-an-id","command":command}),
+        ] {
+            reject(&mut h, args).await;
+        }
+        grant
+            .current_mounts
+            .write()
+            .unwrap()
+            .retain(|m| m.project_id == "p");
+        reject(&mut h, json!({"command":command,"cwd":format!("{b}/same")})).await;
+        grant.current_mounts.write().unwrap().clear();
+        let d = h.script("return text(await api('bash'));").await;
+        assert!(!d.contains("bash(args:"), "{d}");
+        reject(&mut h, json!({"command":command})).await;
+        for dir in [&h.tree, &other] {
+            for counter in ["runs", "same/runs"] {
+                assert_eq!(fs::read(dir.join(counter)).unwrap(), b"");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_drift_cannot_run_original_command_in_either_worktree() {
+        let mut h = Host::new(Mode::AcceptEdits).await;
+        let (grant, other, _a, b) = h.mount_fixture();
+        grant
+            .current_mounts
+            .write()
+            .unwrap()
+            .push(grant.takeover.clone());
+        let cwd = format!("{b}/same");
+        let args = json!({"command":"printf wrong >> runs", "pipe":"grep FAIL", "cwd":cwd});
+        let body = format!("return text(await bash({args}));");
+        let (_keep, job) = h.start_in_session(&body, 10_000, Some("drift-session"));
+        let card = h.card().await;
+        assert_eq!(card.cwd.as_deref(), Some(cwd.as_str()));
+        let offered = card.command.as_deref().unwrap();
+        assert!(
+            offered.contains("printf wrong") && offered.contains("grep FAIL"),
+            "{offered}"
+        );
+        grant
+            .current_mounts
+            .write()
+            .unwrap()
+            .retain(|m| m.project_id == "p");
+        let status = h
+            .post(&card.approval_id, json!({"decision":"approve_once"}))
+            .await;
+        assert!(matches!(status, 200 | 409), "{status}");
+        if status == 409 {
+            _keep.send_replace(true);
+        }
+        let out = join(job).await;
+        assert_ne!(
+            out.status,
+            CodemodeScriptStatus::Completed,
+            "{}",
+            out.model_text
+        );
+        for dir in [&h.tree, &other] {
+            assert_eq!(fs::read(dir.join("same/runs")).unwrap(), b"");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires a real user-systemd manager, bubblewrap --bind-fd and Nix store shell"]
+    async fn retained_output_uses_exact_live_worktree_and_never_repeats_original() {
+        let mut h = Host::new(Mode::FullAccess).await;
+        let (grant, other, a, b) = h.mount_fixture();
+        // Before takeover the default root and relative directory resolve to A.
+        for (selector, suffix) in [(None, "root"), (Some("same"), "sub")] {
+            let mut args = json!({"command":"printf v >> visits; cat sentinel"});
+            if let Some(cwd) = selector {
+                args["cwd"] = json!(cwd);
+            }
+            let out = h
+                .script(&format!(
+                    "const r=await bash({args}); return text(r.output);"
+                ))
+                .await;
+            assert!(
+                out.lines().any(|l| l == format!("ALPHA:{suffix}")),
+                "{suffix}: {out}"
+            );
+        }
+        let args = json!({"cwd":format!("{b}/same"),"command":"printf x >> runs; cat sentinel; printf 'FAIL needle\nkeep source\n'; exit 1","pipe":"grep FAIL"});
+        let script = format!(
+            r#"await fixture_takeover({{}});
+const doc=await api('bash'); if (!doc.includes({a}) || !doc.includes({b})) throw Error('no offered cwd in discovery');
+const alpha=await bash({{cwd:{a}+'/same',command:'printf v >> visits; cat sentinel'}});
+if (alpha.exit_code!==0 || alpha.output.trim()!=='ALPHA:sub') throw Error('wrong explicit checkout');
+try {{ await bash({{command:'printf wrong >> runs'}}); throw Error('accepted missing cwd'); }}
+catch (e) {{ if (!e.message.includes('/workspace/')) throw e; }}
+const r=await bash({args});
+if(r.exit_code!==1 || r.command_status!=='completed' || r.pipe_exit_code!==0 || r.pipe_status!=='completed'
+    || r.output.trim()!=='FAIL needle') throw Error('wrong first receipt');
+return text(r);"#,
+            a = json!(a),
+            b = json!(b)
+        );
+        let out = h.script(&script).await;
+        let id = out
+            .lines()
+            .find_map(|l| l.strip_prefix("Output ID: "))
+            .expect(&out)
+            .trim();
+        assert!(out.contains(&format!(
+            "Search again: await bash({{ id: \"{id}\", pipe: \"grep FAIL\" }})"
+        )));
+        let source = |args: Value| {
+            format!(
+                "const r=await bash({args}); if (r.output_id!=={} || r.exit_code!==1 || r.command_status!=='completed') throw Error('identity/outcome changed'); ",
+                json!(id)
+            )
+        };
+        h.ctx.turn_id = "filter-two".into();
+        let filter = source(json!({"id":id,"pipe":"grep BRAVO"}))
+            + "if(r.pipe_exit_code!==0 || r.output.trim()!=='BRAVO:sub') throw Error('wrong repository or saved input');return text(r);";
+        let out = h.script(&filter).await;
+        assert!(!out.contains("Search again:"));
+        h.ctx.turn_id = "filter-three".into();
+        let no_match = source(json!({"id":id,"pipe":"grep NO_MATCH"}))
+            + "if(r.pipe_exit_code!==1 || r.pipe_status!=='completed' || r.output.trim()!=='') throw Error('no-match lost');return text(r);";
+        let out = h.script(&no_match).await;
+        assert!(!out.contains("Search again:"));
+        let id_only = source(json!({"id":id}))
+            + "if(r.pipe_status!=null || r.pipe_exit_code!=null || !r.output.includes('keep source') || !r.output.includes('BRAVO')) throw Error('source lost');return text(r);";
+        // Deliberately make the disposable tree non-launchable. An id-only
+        // read must require current identity but no process sandbox or shell.
+        let socket = std::os::unix::net::UnixListener::bind(other.join("fixture.sock")).unwrap();
+        assert!(!h.script(&id_only).await.contains("Search again:"));
+        drop(socket);
+        fs::remove_file(other.join("fixture.sock")).unwrap();
+        for bad in [
+            json!({"id":id,"cwd":a}),
+            json!({"id":id,"timeout_ms":500}),
+            json!({"id":id,"project":"p"}),
+        ] {
+            let denied = h
+                .script(&format!(
+                    "try {{await bash({bad}); return 'wrong'}} catch(e){{return 'refused'}}"
+                ))
+                .await;
+            assert!(denied.lines().any(|l| l == "refused"), "{denied}");
+        }
+        // Count path probes independently of the original process. Root and sub
+        // have distinct sentinels so an accidental chdir to the root is visible.
+        assert_eq!(fs::read(h.tree.join("visits")).unwrap(), b"v");
+        assert_eq!(fs::read(h.tree.join("same/visits")).unwrap(), b"vv");
+        for p in [other.join("visits"), other.join("same/visits")] {
+            assert_eq!(fs::read(p).unwrap(), b"");
+        }
+        assert_eq!(fs::read(other.join("same/runs")).unwrap(), b"x");
+        for p in [
+            h.tree.join("runs"),
+            h.tree.join("same/runs"),
+            other.join("runs"),
+        ] {
+            assert_eq!(fs::read(p).unwrap(), b"");
+        }
+        h.ctx.conversation_id = "foreign".into();
+        let probe = format!(
+            "try {{await bash({{id:{}}});return 'wrong'}} catch(e){{return 'refused'}}",
+            json!(id)
+        );
+        assert!(h.script(&probe).await.lines().any(|l| l == "refused"));
+        h.ctx.conversation_id = "c".into();
+        grant
+            .current_mounts
+            .write()
+            .unwrap()
+            .retain(|m| m.project_id == "p");
+        assert!(h.script(&probe).await.lines().any(|l| l == "refused"));
+        let recovery = h
+            .script("return text((await bash({command:'cat sentinel',cwd:'same'})).output);")
+            .await;
+        assert!(recovery.lines().any(|l| l == "ALPHA:sub"));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires a real user-systemd manager, bubblewrap --bind-fd and Nix store shell"]
     async fn shell_namespace_nonzero_overflow_and_background_reaping() {
@@ -645,7 +981,7 @@ mod cases {
         let sentinel = h.root.join("private-sentinel");
         fs::write(&sentinel, "private").unwrap();
         let code = format!(
-            "const r=await bash({{command:{}}}); return [r.exit_code,r.truncated,r.overflow_id,r.output.slice(0,64)]",
+            "const r=await bash({{command:{}}}); return text(r.exit_code,r.truncated,r.output_id,r.output.slice(0,64))",
             json!(format!(
                 "test ! -e '{}' && test -z \"$(env | grep -E '^(SAKTI_|OPENAI_|ANTHROPIC_|AWS_|.*_TOKEN=|.*_API_KEY=)')\" || exit 101; test ! -w .git || exit 102; printf 'SANDBOX\\n'; head -c 60000 /dev/zero | tr '\\000' x; printf ending >&2; exit 37",
                 sentinel.display()
@@ -666,18 +1002,18 @@ mod cases {
             "{}",
             out.model_text
         );
-        let c = h.c();
-        let id: String = c
-            .query_row(
-                "SELECT artifact_id FROM codemode_overflow_artifacts WHERE script_id=?",
-                [&out.script_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let page = db::codemode::read_overflow_slice(&c, &h.root, &id, 0, 128)
-            .unwrap()
-            .unwrap();
-        assert!(page.total_bytes >= 60000);
+        let id = out
+            .model_text
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("run-"))
+            .expect("saved Output ID");
+        let (log, file) =
+            db::codemode::bash_output::open(&h.root, h.ctx.scope, &h.ctx.conversation_id, id)
+                .unwrap()
+                .expect("finalized original bytes");
+        assert_eq!(log.exit_code, Some(37));
+        assert!(file.metadata().unwrap().len() >= 60000);
         for (tag, body, cancel) in [
             (
                 "timeout",

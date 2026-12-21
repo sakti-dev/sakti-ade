@@ -52,9 +52,25 @@ impl ChildVm {
         vm.send(HostToHelper::Eval {
             code: code.into(),
             catalog_meta: CatalogMeta {
-                tools: ["read", "grep", "slow", "codedb.explain", "codedb.symbol"]
-                    .map(String::from)
-                    .to_vec(),
+                tools: [
+                    "read",
+                    "ls",
+                    "grep",
+                    "find",
+                    "edit",
+                    "hashline_edit",
+                    "apply_patch",
+                    "write",
+                    "bash",
+                    "web_fetch",
+                    "skill.read",
+                    "subagent.run",
+                    "slow",
+                    "codedb.explain",
+                    "codedb.symbol",
+                ]
+                .map(String::from)
+                .to_vec(),
                 namespaces: vec!["codedb".into()],
             },
             store_snapshot: BTreeMap::from([("seed".into(), json!(1))]),
@@ -194,7 +210,7 @@ return await Promise.all([api(), api("git"), api({query:"diff"}), api("read","gr
     assert_eq!(
         vm.finish(FinishStatus::Completed).items,
         [
-            r#"["undefined","undefined","undefined"]"#,
+            "- undefined\n- undefined\n- undefined",
             r#"["answer","answer","answer","answer"]"#,
         ]
     );
@@ -534,4 +550,283 @@ fn json_escaping_cannot_overflow_the_terminal_frame() {
     );
     assert_eq!(r.items, ["partial"]);
     assert_eq!(r.error.unwrap().code, "output_limit");
+}
+
+#[test]
+fn text_selects_one_anchored_view_without_mutating_raw_results() {
+    let mut vm = ChildVm::start(
+        r#"
+text("start"); text(); text(undefined); console.log("outside");
+const calls = await Promise.all([read({path:"src/F"}), ls({path:"src"})]);
+const [r, l] = calls;
+store("evidence", r);
+return text(undefined, r, l, "  eof\n", 0, false, null, ["row"], {label:"yes"});
+"#,
+        RuntimeLimits::default(),
+    );
+    let (a, _) = vm.call("read");
+    let (b, _) = vm.call("ls");
+    let receipt = json!({"path":"src/F","tag":"123xyz","content":"\tx  \ny",
+        "anchored_content":"[src/F#123xyz]\n11:\tx  \n12:y",
+        "start_line":11,"end_line":12,"total_lines":15,"truncated":true});
+    vm.ok(
+        b,
+        json!({"entries":[{"name":"a","kind":"file"},{"name":"b","kind":"dir"}]}),
+    );
+    vm.ok(a, receipt.clone());
+    let r = vm.finish(FinishStatus::Completed);
+    assert_eq!(
+        r.items,
+        [
+            "start",
+            concat!(
+                "read · src/F\n[src/F#123xyz]\n11:\tx  \n12:y",
+                "\n[… page truncated; through line 12 of 15; next offset: 13 …]",
+                "\n\nls · src\na\nb/\n\n  eof\n\n\n0\n\nfalse\n\nnull\n\n- row\n\nlabel: yes"
+            )
+        ]
+    );
+    assert_eq!(r.console.len(), 1);
+    assert_eq!(r.console[0].text, "outside");
+    assert_eq!(r.store_writes.unwrap().set.get("evidence"), Some(&receipt));
+}
+
+#[test]
+fn raw_read_whitespace_binary_and_untagged_values_are_distinct() {
+    let mut vm = ChildVm::start(
+        r#"
+const r = await read({path:"F",format:"raw"});
+text(r); store("r",r); text({...r},load("r"));
+text(await read({path:"bin"})); return r;
+"#,
+        RuntimeLimits::default(),
+    );
+    let (id, _) = vm.call("read");
+    let r = json!({"content":"\tx  \n\n","path":"F"});
+    vm.ok(id, r.clone());
+    let (id, _) = vm.call("read");
+    vm.ok(
+        id,
+        json!({"path":"bin","binary":true,"bytes":4,"mime_hint":"image/png"}),
+    );
+    let items = vm.finish(FinishStatus::Completed).items;
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0], "read · F\n\tx  \n\n");
+    assert_eq!(items[1].matches("content: \tx  \n\n").count(), 2);
+    assert_eq!(items[1].matches("path: F").count(), 2);
+    assert!(!items[1].contains("read ·"));
+    assert_eq!(items[2], "read · bin\nBinary file · 4 bytes · image/png");
+    assert_eq!(serde_json::from_str::<Value>(&items[3]).unwrap(), r);
+}
+
+#[test]
+fn bash_command_and_pipe_exits_and_initial_only_copyable_hint() {
+    let mut vm = ChildVm::start(
+        r#"
+const opts = {command:"npm run test",pipe:"grep FAIL"};
+const a = bash(opts);
+delete opts.command; opts.id = "run-1";
+const b = bash(opts);
+const [first,next] = await Promise.all([a,b]);
+text(first,next);
+text(await bash({command:"old"}));
+text(await bash({command:"again"})); // initial with no pipe
+return text(await bash({id:"run-2"})); // same raw shape, not an initial command
+"#,
+        RuntimeLimits::default(),
+    );
+    let (a, args) = vm.call("bash");
+    assert_eq!(args, json!({"command":"npm run test","pipe":"grep FAIL"}));
+    let (b, args) = vm.call("bash");
+    assert_eq!(args, json!({"id":"run-1","pipe":"grep FAIL"}));
+    let first = json!({"command":"npm run test","output_id":"run-1","exit_code":1,
+        "command_status":"completed","pipe_exit_code":0,"pipe_status":"completed",
+        "output":"FAIL\n","wall_time_ms":22,"truncated":false});
+    let mut next = first.clone();
+    next["pipe_exit_code"] = json!(1);
+    next["output"] = json!("");
+    vm.ok(b, next);
+    vm.ok(a, first);
+    let (id, _) = vm.call("bash");
+    vm.ok(
+        id,
+        json!({"output":"legacy", "exit_code":2,"truncated":true,"overflow_id":"old-A"}),
+    );
+    let (id, _) = vm.call("bash");
+    let partial = json!({"command":"again","output_id":"run-2","exit_code":null,
+        "command_status":"timed_out","output":"界🙂".repeat(30000),"truncated":true});
+    vm.ok(id, partial.clone());
+    let (id, _) = vm.call("bash");
+    vm.ok(id, partial);
+    let items = vm.finish(FinishStatus::Completed).items;
+    assert_eq!(items.len(), 4);
+    assert_eq!(
+        items[0],
+        concat!(
+            "bash · npm run test\nCommand exit: 1 · Pipe exit: 0",
+            "\nOutput ID: run-1\n\nFAIL\n\n\n",
+            "Search again: await bash({ id: \"run-1\", pipe: \"grep FAIL\" })",
+            "\n\nbash · npm run test\nCommand exit: 1 · Pipe exit: 1\nOutput ID: run-1\n\n"
+        )
+    );
+    assert!(items[1].contains("Overflow artifact: old-A") && items[1].contains("legacy"));
+    assert!(!items[1].contains("Search again:"));
+    for item in &items[2..] {
+        assert!(item.len() <= 128 * 1024);
+        assert!(item.contains("Command exit: unavailable (timed_out)"));
+        assert!(item.contains("Output ID: run-2"));
+        assert!(item.contains("display clipped") && item.contains("excerpt truncated"));
+        assert!(!item.contains('\u{fffd}'));
+    }
+    assert!(items[2].ends_with("Search again: await bash({ id: \"run-2\", pipe: \"grep FAIL\" })"));
+    assert!(!items[3].contains("Search again:"));
+}
+
+#[test]
+fn text_reads_only_data_descriptors_and_bounds_shared_budget() {
+    let mut vm = ChildVm::start(
+        r#"
+let touches = 0;
+const r = await read({});
+Object.defineProperty(r, "anchored_content", { get() { touches++; return "bad" } });
+r.toJSON = () => { touches++; return "bad"; };
+const own = { get field() { touches++; }, toString() { touches++; } }; own.self = own;
+const proxy = new Proxy({}, { ownKeys() { touches++; return [] } });
+text(r,own,proxy,null,[],{},Symbol("x"),1n);
+text(Array(1000).fill("held"));
+const chain = {}; let n = chain; for (let i=0;i<40;i++) n=n.next={};
+text(chain);
+text("value", "🙂".repeat(60000));
+return touches;
+"#,
+        RuntimeLimits::default(),
+    );
+    let (id, _) = vm.call("read");
+    vm.ok(id, json!({"path":"README","content":"ok"}));
+    let items = vm.finish(FinishStatus::Completed).items;
+    assert_eq!(items.len(), 5);
+    assert_eq!(
+        items[0],
+        concat!(
+            "read · README\nok\n\nfield: [accessor]\ntoString: [function]",
+            "\nself: [cycle]\n\n[proxy]\n\nnull\n\n[]\n\n{}\n\n[symbol]\n\n[bigint]"
+        )
+    );
+    assert!(items[1].matches("held").count() < 512 && items[1].ends_with("display clipped …]"));
+    assert!(items[2].contains("[depth limit]"));
+    assert!(items[3].len() <= 128 * 1024 && !items[3].contains('\u{fffd}'));
+    assert_eq!(items[4], "0");
+}
+
+#[test]
+fn common_tool_views_use_canonical_identity_and_unknown_receipts_remain_readable() {
+    let mut vm = ChildVm::start(
+        r#"
+const results = await Promise.all([find(),grep(),edit(),codedb.explain(),web_fetch(),skill.read(),
+                                   subagent.run(),slow()]);
+return text(...results);
+"#,
+        RuntimeLimits::default(),
+    );
+    let fixtures = [
+        ("find", json!({"files":["a/b","c/d"]})),
+        (
+            "grep",
+            json!({"matches":[{"path":"a/b","line":3,"text":" x","before":[""],"after":[" done"]}]}),
+        ),
+        ("edit", json!({"diff":"@@ -1 +1 @@\n- a\n+ b","path":"a/b"})),
+        (
+            "codedb.explain",
+            json!({"text":"name → result","other":123}),
+        ),
+        (
+            "web_fetch",
+            json!({"content":" title\n","final_url":"https://example.test/"}),
+        ),
+        (
+            "skill.read",
+            json!({"skills":[{"name":"sample","description":"Useful"}],"next_offset":1}),
+        ),
+        (
+            "subagent.run",
+            json!({"status":"running","subagent_id":"child-1"}),
+        ),
+        ("slow", json!({"anchored_content":"fake","content":"raw"})),
+    ];
+    for (name, value) in fixtures {
+        let (id, _) = vm.call(name);
+        vm.ok(id, value);
+    }
+    let r = vm.finish(FinishStatus::Completed);
+    assert_eq!(r.items.len(), 1);
+    let v = &r.items[0];
+    for block in [
+        "find\na/b\nc/d",
+        "grep\n  \na/b:3:  x\n   done",
+        "edit · a/b\n@@ -1 +1 @@\n- a\n+ b",
+        "codedb.explain\nname → result",
+        "web_fetch · https://example.test/\n title\n",
+        "skill.read\nsample · Useful\nNext offset: 1",
+        "subagent.run\nrunning\nsubagent_id: child-1",
+        "anchored_content: fake",
+        "content: raw",
+    ] {
+        assert!(v.contains(block), "missing {block:?}: {v}");
+    }
+    assert!(!v.contains("other:") && !v.contains("read ·"));
+}
+
+#[test]
+fn saved_output_shape_cannot_spoof_initial_call_or_original_id() {
+    let mut vm = ChildVm::start(
+        r#"
+let reads = 0;
+const r = await bash({toJSON(){ reads++; return {id:"id-A"} }});
+text(r);
+const a = await bash({command:"cmd"}); a.output_id = "guest-id";
+text(a);
+return reads;
+"#,
+        RuntimeLimits::default(),
+    );
+    let receipt = json!({"output":"ok","output_id":"id-A","command":"cmd","exit_code":0,
+        "command_status":"completed","truncated":false});
+    let (id, args) = vm.call("bash");
+    assert_eq!(args, json!({"id":"id-A"}));
+    vm.ok(id, receipt.clone());
+    let (id, _) = vm.call("bash");
+    vm.ok(id, receipt);
+    let items = vm.finish(FinishStatus::Completed).items;
+    assert!(!items[0].contains("Search again:"));
+    assert!(items[1].ends_with("Search again: await bash({ id: \"id-A\", pipe: \"grep FAIL\" })"));
+    assert!(!items[1].contains("guest-id"));
+    assert_eq!(items[2], "1");
+}
+
+#[test]
+fn partial_last_anchor_can_be_reread_and_empty_diffs_keep_changed_paths() {
+    let mut vm = ChildVm::start(
+        r#"return text(await read({}),await apply_patch({}))"#,
+        RuntimeLimits::default(),
+    );
+    let (id, _) = vm.call("read");
+    vm.ok(
+        id,
+        json!({"path":"F","content":"one\ntw","anchored_content":"[F#TAG]\n1:one",
+        "truncated":true,"start_line":1,"end_line":2,"total_lines":7}),
+    );
+    let (id, _) = vm.call("apply_patch");
+    vm.ok(
+        id,
+        json!({"added":["empty"],"modified":[],"deleted":[],"diff":""}),
+    );
+    let r = vm.finish(FinishStatus::Completed);
+    assert_eq!(
+        r.items,
+        [concat!(
+            "read · F\n[F#TAG]\n1:one",
+            "\n[… page truncated; through line 2 of 7; next offset: 2 …]",
+            "\n\napply_patch\nadded: empty"
+        )]
+    );
 }

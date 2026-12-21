@@ -597,11 +597,28 @@ fn assembled(
                 prompt,
                 instructions: tool_prompts::worker::CODEMODE_POLICY.into(),
             };
+            let worker_view = if store.is_some() {
+                let current = config
+                    .model_turn_view()
+                    .ok_or_else(|| pre(E::PolicyUnsupported))?;
+                let r = run.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        toolkits::WorkerModelView::load(&r, current)
+                    })
+                    .await
+                    .map_err(|_| pre(E::Unavailable))?
+                    .ok_or_else(|| pre(E::Unavailable))?,
+                )
+            } else {
+                None
+            };
             let (signals, mut sr) = mpsc::channel(8);
             let provider = toolkits::WORKER_BINDING.sync_scope(
                 toolkits::WorkerChannel {
                     events: signals,
                     pause: slot.clock(),
+                    view: worker_view.clone(),
                     native: store.map(|path| Arc::new((run.clone(), path))),
                 },
                 || factory(&host, &req, config),
@@ -636,6 +653,10 @@ fn assembled(
                 rx.await.map_err(|_| post(E::Protocol))?;
             } else if run.follow_up.is_none() && !run.interacting_with_user().await.map_err(post)? {
                 return Err(post(E::Protocol));
+            }
+            if let Some(view) = worker_view {
+                let r = run.clone();
+                let _ = tokio::task::spawn_blocking(move || view.accepted(&r)).await;
             }
             Ok(())
         })

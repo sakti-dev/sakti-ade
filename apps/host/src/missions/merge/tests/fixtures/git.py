@@ -39,7 +39,9 @@ def seed(tmp, variant, existing=False):
     review = cases["passed_review"]
     mid, bid = review["build"]["mission_id"], review["build"]["build_id"]
     db = sqlite3.connect(tmp / "host.sqlite3")
-    db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+    if not existing:
+        db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA foreign_keys=ON")
     paths = json.loads((HOST / "tests/fixtures/mission-service-schema-paths.json").read_text())
     for schema in ([] if existing else paths["merge"]):
         db.executescript((HOST / schema).read_text())

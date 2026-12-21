@@ -1,0 +1,25 @@
+-- Bodies live only in private, descriptor-anchored files. No model-supplied filename.
+CREATE TABLE IF NOT EXISTS codemode_bash_output (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL CHECK(scope IN ('plan','onboarding','specify','worker','verify','subagent')),
+    conversation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    script_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    project_id TEXT NOT NULL,
+    root_path BLOB NOT NULL,
+    cwd_path BLOB NOT NULL,
+    root_identity BLOB NOT NULL,
+    cwd_identity BLOB NOT NULL,
+    file_identity BLOB NOT NULL,
+    command TEXT NOT NULL CHECK(length(CAST(command AS BLOB)) BETWEEN 1 AND 16384),
+    state TEXT NOT NULL CHECK(state IN ('writing','completed','timed_out','interrupted')),
+    exit_code INTEGER,
+    total_bytes INTEGER NOT NULL DEFAULT 0 CHECK(total_bytes BETWEEN 0 AND 2097152),
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1)),
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    CHECK ((state='writing')=(ended_ms IS NULL)),
+    CHECK (ended_ms IS NULL OR ended_ms >= started_ms),
+    UNIQUE(scope,conversation_id,turn_id,script_id,ordinal)
+) STRICT;

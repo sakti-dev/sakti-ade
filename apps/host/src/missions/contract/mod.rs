@@ -117,9 +117,6 @@ pub struct SliceDeclaration {
     pub worker: Option<sakti_protocol::AgentConfiguration>,
 }
 
-#[cfg(test)]
-pub(crate) use sakti_runtime_contract::prompts::tools::worker::SELECTION_SCHEMA as WORKER_INSTRUCTIONS;
-
 // Decode a present worker as a required object, not Option: null is not omission.
 // Protocol DTOs are more permissive; keep graph-only constraints at this boundary.
 fn declared_worker<'de, D: Deserializer<'de>>(

@@ -21,6 +21,11 @@ fn ty(s: &str) -> Value {
         "n" => json!({"type":"integer"}),
         "b" => json!({"type":"boolean"}),
         "nullable" => json!({"anyOf":[{"type":"string"},{"type":"null"}]}),
+        "exit" => json!({"anyOf":[{"type":"integer"},{"type":"null"}]}),
+        "state" => json!({"type":"string","enum":["completed","interrupted","timed_out"]}),
+        "pipe_state" => {
+            json!({"type":"string","enum":["completed","interrupted","timed_out","failed"]})
+        }
         "entry" => object("name:s kind:s size?:n"),
         "hit" => object("path:s line:n text:s before?:s[] after?:s[]"),
         "change" => object("old_text:s new_text:s"),
@@ -139,12 +144,6 @@ pub(super) fn builtins() -> Vec<ToolDoc> {
             "path:s content:s",
             "path:s bytes_written:n created:b",
         ),
-        (
-            "bash",
-            tool_prompts::workspace::BASH,
-            "command:s cwd?:s timeout_ms?:n",
-            "output:s exit_code:n truncated:b wall_time_ms:n overflow_id?:nullable",
-        ),
     ];
     let mut tools: Vec<_> = rows
         .into_iter()
@@ -158,6 +157,21 @@ pub(super) fn builtins() -> Vec<ToolDoc> {
             )
         })
         .collect();
+    let mut bash = documented(
+        "bash",
+        None,
+        tool_prompts::workspace::BASH,
+        bash_input(),
+        object(
+            "output:s output_id:s command:s exit_code:exit command_status:state pipe_exit_code?:exit pipe_status?:pipe_state truncated:b wall_time_ms:n",
+        ),
+    );
+    bash.omit_project_for_single_project = false;
+    bash.examples.extend([
+        r#"return text(await bash({ command: "npm run test", pipe: "grep FAIL" }));"#.into(),
+        r#"return text(await bash({ id: "<Output ID from the earlier receipt>", pipe: "grep -C 3 FAIL" }));"#.into(),
+    ]);
+    tools.push(bash);
     let mut web_fetch_doc = documented(
         "web_fetch",
         None,
@@ -181,4 +195,20 @@ pub(crate) fn manage_script_doc() -> ToolDoc {
         object("action:s script_id?:s"),
         json!({}),
     )
+}
+
+pub(in super::super) fn bash_input() -> Value {
+    let mut run = object("command:s cwd?:s pipe?:s timeout_ms?:n");
+    let mut replay = object("id:s pipe?:s");
+    let script = json!({"type":"string","minLength":1,"maxLength":16384,"pattern":r"\S"});
+    run["properties"]["command"] = script.clone();
+    run["properties"]["pipe"] = script.clone();
+    replay["properties"]["pipe"] = script;
+    run["properties"]["cwd"] = json!({"type":"string","maxLength":4096});
+    run["properties"]["timeout_ms"] = json!({"type":"integer","minimum":1000,"maximum":600000});
+    replay["properties"]["id"] = json!({
+        "type": "string", "minLength": 40, "maxLength": 40,
+        "pattern": "^run-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    });
+    json!({"oneOf":[run,replay]})
 }

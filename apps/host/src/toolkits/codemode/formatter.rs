@@ -102,3 +102,43 @@ pub(crate) fn format(
         overflow_full_text: Some(full),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_budget_keeps_multibyte_preview_valid_and_full_emission_available() {
+        let hint = "Search again: await bash({ id: \"run-1\", pipe: \"grep FAIL\" })";
+        let body = format!(
+            "bash · job\nCommand exit: 1 · Pipe exit: 0\nOutput ID: run-1\n\n{}\n\n{hint}",
+            "界🙂".repeat(3000),
+        );
+        let items = [body];
+        let output = |tokens| {
+            format(
+                ScriptOutput {
+                    status: Status::Completed,
+                    elapsed: Duration::ZERO,
+                    items: &items,
+                    console: &[],
+                    error: None,
+                },
+                Some(tokens),
+                Some("script-artifact"),
+            )
+        };
+        let full = output(MAX_OUTPUT_TOKENS_CAP);
+        assert!(!full.truncated);
+        assert_eq!(full.text.matches(hint).count(), 1);
+        for tokens in [1, 3, 96, 256] {
+            let r = output(tokens);
+            assert!(r.truncated && r.text.chars().count() <= tokens * CHARS_PER_TOKEN);
+            assert_eq!(r.overflow_full_text.as_deref(), Some(full.text.as_str()));
+            assert!(!r.text.contains('\u{fffd}'));
+            if tokens >= 96 {
+                assert!(r.text.contains("Output ID: run-1") && r.text.ends_with(hint));
+            }
+        }
+    }
+}

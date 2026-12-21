@@ -136,3 +136,76 @@ fn instructions_and_context_revisions_are_not_interchangeable() {
     );
     assert_eq!(delivery(Some(&prior), &next, &state, true), Native);
 }
+
+// The delivery state records what was positively shown, not the caller's
+// authority. Exercise the production view delta independently of any provider.
+#[test]
+fn retained_catalog_separates_date_worktrees_and_tool_copy() {
+    use native::{TurnView, ViewReceipt};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    let view = |day: &str, env: &str, phase: &str| {
+        let mut tools: BTreeMap<String, String> = (0..12)
+            .map(|i| {
+                (
+                    format!("kept{i}"),
+                    format!("kept{i}(args: {{}}): Promise<string>"),
+                )
+            })
+            .collect();
+        tools.insert(
+            "read".into(),
+            format!("read(args: {{ mode: '{phase}' }}): Promise<string>"),
+        );
+        let unique = if phase == "specify" {
+            "specify.propose"
+        } else {
+            "worker.message"
+        };
+        tools.insert(
+            unique.into(),
+            format!("{unique}(args: {{}}): Promise<string>"),
+        );
+        let digest = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
+        TurnView {
+            receipt: ViewReceipt {
+                day: day.into(),
+                environment: Some(digest(env)),
+                tools: tools.iter().map(|(k, v)| (k.clone(), digest(v))).collect(),
+            },
+            environment: Some(env.into()),
+            tools,
+        }
+    };
+    let prior = view("2026-10-04", "/workspace/alpha", "specify");
+    let full = prior.update(None).unwrap();
+    assert!(full.contains("specify.propose") && full.contains("/workspace/alpha"));
+    assert!(prior.update(Some(&prior.receipt)).is_none());
+    let tomorrow = view("2026-10-05", "/workspace/alpha", "specify");
+    let delta = tomorrow.update(Some(&prior.receipt)).unwrap();
+    assert!(
+        delta.contains("2026-10-05")
+            && !delta.contains("specify.propose")
+            && !delta.contains("/workspace/alpha")
+    );
+    let moved = view("2026-10-05", "/workspace/bravo", "specify");
+    let delta = moved.update(Some(&tomorrow.receipt)).unwrap();
+    assert!(delta.contains("/workspace/bravo") && !delta.contains("kept0"));
+    let changed = view("2026-10-05", "/workspace/bravo", "build");
+    let delta = changed.update(Some(&moved.receipt)).unwrap();
+    assert!(
+        delta.contains("specify.propose")
+            && delta.contains("worker.message")
+            && delta.contains("read("),
+        "{delta}"
+    );
+    assert!(
+        !delta.contains("kept0"),
+        "stable declarations repeated: {delta}"
+    );
+    assert!(changed.update(Some(&changed.receipt)).is_none());
+    assert!(
+        changed.update(None).unwrap().contains("kept0"),
+        "new session must get full view"
+    );
+}

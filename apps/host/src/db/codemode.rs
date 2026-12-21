@@ -10,6 +10,9 @@ use sakti_protocol::{
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "codemode/bash_output.rs"]
+pub(crate) mod bash_output;
+
 const SCHEMA: &str = include_str!("../../sql/migrations/startup-codemode.sql");
 
 /// Startup only, under the exclusive Host lock, before dispatch.
@@ -24,6 +27,7 @@ pub(crate) fn install(c: &Connection) -> Result<()> {
 
 fn install_inner(c: &Connection) -> Result<()> {
     c.execute_batch(SCHEMA)?;
+    bash_output::install(c)?;
     for sql in [
         "SELECT script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,
           console_output,return_preview,error_message,error_line,paused_line,overflow_artifact_id,

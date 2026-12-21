@@ -189,8 +189,12 @@ pub(super) async fn prepare(
             } else {state.refresh_reason.clone()}
         } else {None};
         let changed=previous_pos.as_ref().is_none_or(|p|p.context_revision!=pos.context_revision);
-        let plan=NativePlan {previous,required_onboarding_identity:proof,delivery:Some(d),turn_context:changed.then_some(context),
-            refresh_reason:reason,..Default::default()};
+        let plan = NativePlan {
+            owner_saves_view: true, prior_view: state.model_view.clone(),
+            prior_native_prefix: state.native_prefix.clone(), refresh_view: state.model_refresh_pending,
+            previous, required_onboarding_identity: proof, delivery: Some(d),
+            turn_context: changed.then_some(context), refresh_reason: reason, ..Default::default()
+        };
         c.execute("INSERT INTO verify_native_attempts(run_id,review_id,seal,selection,position,boundary,check_json,prompt_revision)
              VALUES(?,?,?,?,?,?,?,?)",params![run,review,snapshot.seal,serde_json::to_string(&sel)?,
                 serde_json::to_string(&pos)?,latest,check.as_ref().map(serde_json::to_string).transpose()?,prompt_revision])?;
@@ -244,9 +248,9 @@ impl Dispatch {
         let mut pos = self.position;
         let state = if completed.is_some() {
             pos.covered_exchange = id.clone();
-            Some(serde_json::to_string(&continuity::next_state(
+            Some(serde_json::to_string(&continuity::accepted_state(
                 &self.state,
-                &self.plan.observation.get().cloned().unwrap_or_default(),
+                &self.plan,
                 self.delivered,
             ))?)
         } else {

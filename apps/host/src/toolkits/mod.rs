@@ -97,8 +97,24 @@ fn grant_for(
     operation: &str,
     selection: AgentSelection,
     role: Role,
-    onboarding_pi: Option<NativePlan>,
+    mut onboarding_pi: Option<NativePlan>,
 ) -> Arc<Grant> {
+    if let (Role::Codemode(c, _), Some(plan)) = (&role, onboarding_pi.as_mut())
+        && plan.delivery.is_some()
+    {
+        plan.invalid_model_view = match c.model_turn_view() {
+            Some(view) => plan.offered_view.set(view).is_err_and(|next| {
+                plan.offered_view
+                    .get()
+                    .is_none_or(|prior| prior.receipt != next.receipt)
+            }),
+            None => true,
+        };
+        if plan.delivery == Some(crate::plan::native::InstructionDelivery::Retained) {
+            // Vibe serializes this field through its existing XML-escaped turn context.
+            plan.turn_context = plan.with_turn_update(true);
+        }
+    }
     Arc::new(Grant {
         root: host.0.root.clone(),
         #[cfg(test)]
@@ -198,10 +214,21 @@ pub(super) fn test_codemode_grant(
 struct ObservedPort {
     config: codemode::port::CodemodePortConfig,
     trace: OnceLock<db::conversation_context::raw::Trace>,
+    timeout_descriptor_update: Option<String>,
 }
 impl ObservedPort {
     fn new(config: codemode::port::CodemodePortConfig) -> Self {
+        let timeout_descriptor_update = WORKER_BINDING
+            .try_with(|ch| {
+                ch.view
+                    .as_ref()
+                    .filter(|v| v.timeout && v.update.operation == config.turn_id)
+                    .and_then(|v| v.update.delta.clone())
+            })
+            .ok()
+            .flatten();
         Self {
+            timeout_descriptor_update,
             config,
             trace: OnceLock::new(),
         }
@@ -270,10 +297,90 @@ pub(super) struct Grant {
 pub(crate) struct WorkerChannel {
     pub(crate) events: tokio::sync::mpsc::Sender<super::WorkerSignal>,
     pub(crate) pause: tokio::sync::watch::Receiver<bool>,
+    pub(crate) view: Option<Arc<WorkerModelView>>,
     pub(crate) native: Option<Arc<(crate::worker_execution::WorkerRun, std::path::PathBuf)>>,
 }
 tokio::task_local! { pub(crate) static WORKER_BINDING: WorkerChannel; }
 tokio::task_local! { pub(crate) static APPROVAL_CLOCK: tokio::sync::watch::Receiver<bool>; }
+
+/// Presentation cache outside provider stores and the worktree. A missing, stale
+/// or unreadable entry costs one full view, never authority or recovery evidence.
+pub(crate) struct WorkerModelView {
+    pub(crate) current: crate::plan::native::TurnView,
+    update: crate::plan::native::WorkerTurnUpdate,
+    timeout: bool,
+}
+
+impl WorkerModelView {
+    pub(crate) fn load(
+        run: &crate::worker_execution::WorkerRun,
+        current: crate::plan::native::TurnView,
+    ) -> Option<Arc<Self>> {
+        let previous = db::open(run.data_root.join("host.sqlite3"), db::Policy::Observation)
+            .and_then(|c| c.query_row(
+            "SELECT d.operation_id, r.reaped=1 AND r.error_code IS NULL AND b.operation_id IS NOT NULL,
+                    r.reaped=1 AND r.error_code='runtime_timeout'
+             FROM worker_native_dispatches d JOIN worker_runs r USING(operation_id)
+             LEFT JOIN worker_native_boundaries b USING(operation_id)
+             WHERE d.attempt_id=? ORDER BY d.generation DESC LIMIT 1",
+            [&run.attempt.attempt_id], |r| Ok((r.get(0)?,r.get(1)?,r.get::<_,Option<bool>>(2)?.unwrap_or(false))))
+            .optional());
+        let unknown = previous.is_err();
+        let prior: Option<(String, bool, bool)> = previous.ok().flatten();
+        let receipt = prior.as_ref().and_then(|(op, clean, _)| {
+            if !clean {
+                return None;
+            }
+            let (stored, view): (String, crate::plan::native::ViewReceipt) =
+                super::disk::read(&Self::path(run)?, 64 * 1024).ok()?;
+            (stored == *op).then_some(view)
+        });
+        let delta = current
+            .update(receipt.as_ref())
+            .map(|facts| {
+                if run.selection.configuration.agent_id == "mistral-vibe" {
+                    super::providers::vibe::continuity::worker_context(&facts)
+                } else {
+                    Ok(format!(
+                        "Current Host turn context (JSON string): {}",
+                        json!(facts)
+                    ))
+                }
+            })
+            .transpose()
+            .ok()?;
+        let update = crate::plan::native::WorkerTurnUpdate {
+            operation: run.operation_id.clone(),
+            restored: Arc::default(),
+            delta,
+        };
+        Some(Arc::new(Self {
+            current,
+            update,
+            timeout: unknown || prior.is_some_and(|(_, _, timeout)| timeout),
+        }))
+    }
+
+    fn path(run: &crate::worker_execution::WorkerRun) -> Option<PathBuf> {
+        let id = uuid::Uuid::parse_str(&run.attempt.attempt_id).ok()?;
+        (id.to_string() == run.attempt.attempt_id).then(|| {
+            run.data_root
+                .join("harnesses/worker-view-receipts")
+                .join(id.to_string())
+        })
+    }
+
+    pub(crate) fn accepted(&self, run: &crate::worker_execution::WorkerRun) {
+        // A timeout continuation's fixed recovery prompt does not persist the
+        // descriptor supplement as a turn message. Refresh at the next normal turn.
+        if !self.timeout
+            && self.update.operation == run.operation_id
+            && let Some(path) = Self::path(run)
+        {
+            let _ = super::disk::json(&path, &(&run.operation_id, &self.current.receipt));
+        }
+    }
+}
 
 /// Time spent waiting for a human or scheduler slot is not provider execution time.
 pub(crate) async fn active_timeout<F: std::future::Future>(
@@ -427,7 +534,16 @@ impl Grant {
     }
     pub(super) async fn with_clock<F: std::future::Future>(&self, future: F) -> F::Output {
         match &self.worker_channel {
-            Some(ch) => APPROVAL_CLOCK.scope(ch.pause.clone(), future).await,
+            Some(ch) => {
+                let timed = APPROVAL_CLOCK.scope(ch.pause.clone(), future);
+                if let Some(view) = &ch.view {
+                    crate::plan::native::WORKER_TURN_UPDATE
+                        .scope(view.update.clone(), timed)
+                        .await
+                } else {
+                    timed.await
+                }
+            }
             None => future.await,
         }
     }
@@ -468,6 +584,49 @@ impl Grant {
         if !request.instructions.contains(&guide) {
             request.instructions.push_str("\n\n");
             request.instructions.push_str(&guide);
+        }
+        use crate::plan::native::InstructionDelivery::*;
+        match self
+            .native_plan()
+            .map(|(_, p)| p)
+            .filter(|p| p.delivery.is_some())
+        {
+            Some(p) => {
+                if p.invalid_model_view {
+                    return Err(());
+                }
+                let view = p.offered_view.get().ok_or(())?;
+                // FallbackInitial also covers the explicitly permitted Vibe one-shot
+                // path, which has no persistent adapter to render a turn context.
+                if matches!(p.delivery, Some(FallbackInitial | FallbackRefresh))
+                    && let Some(update) = view.update(None)
+                {
+                    request.instructions.push_str("\n\n");
+                    request.instructions.push_str(&update);
+                }
+                // Pi/Codex pin the first view to their actual native setting and
+                // reuse that exact prefix on reopen. Changes are separate turn items.
+            }
+            None if self.native_worker().is_some() => {
+                let view = self
+                    .worker_channel
+                    .as_ref()
+                    .and_then(|ch| ch.view.as_ref())
+                    .ok_or(())?;
+                if let Some(update) = view.current.update(None) {
+                    // Every native Worker adapter uses these instructions only on
+                    // a new thread/explicit reconstruction, never on verified restore.
+                    request.instructions.push_str("\n\n");
+                    request.instructions.push_str(&update);
+                }
+            }
+            None => {
+                let view = c.model_turn_view().ok_or(())?;
+                if let Some(update) = view.update(None) {
+                    request.instructions.push_str("\n\n");
+                    request.instructions.push_str(&update);
+                }
+            }
         }
         if !matches!(c.scope, db::activity::Scope::Plan) {
             return Ok(request);
