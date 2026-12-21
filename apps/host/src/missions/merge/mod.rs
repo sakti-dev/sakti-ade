@@ -19,7 +19,7 @@ use crate::{
 };
 
 pub(crate) use http::router;
-pub(crate) use store::SCHEMA;
+pub(crate) use store::{SCHEMA, assessment_input, assessment_pins};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Conflict {
@@ -46,6 +46,8 @@ impl RepairRequest {
 }
 
 pub(crate) enum RepairOutcome {
+    /// No candidate and no Git effect; only an explicit human recovery may run the advisory again.
+    AssessmentParked,
     Equivalent {
         candidate_commit: String,
         evidence_id: String,

@@ -420,7 +420,9 @@ impl Service {
                     return Err("stale_state");
                 }
                 exit.launched = true;
-                if ack.send(()).is_err() && (job.run.follow_up.is_some() || exit.native.is_some()) {
+                if ack.send(()).is_err()
+                    && (job.run.follow_up.is_some() || exit.native.is_some() || job.workspace)
+                {
                     return Err("stale_state");
                 }
             }
@@ -428,7 +430,7 @@ impl Service {
                 // Setup may have taken time. Recheck at the last send barrier,
                 // outside SQLite; never trust the earlier launch observation.
                 let chat = job.run.follow_up.is_some();
-                if chat || exit.native.is_some() {
+                if chat || exit.native.is_some() || job.workspace {
                     if exit.error.is_some() || exit.reap_failed {
                         return Err("stale_state");
                     }
@@ -456,7 +458,7 @@ impl Service {
                 }
                 exit.sent = true;
                 exit.activity_start = Some(super::activity::now());
-                if ack.send(()).is_err() && (chat || exit.native.is_some()) {
+                if ack.send(()).is_err() && (chat || exit.native.is_some() || job.workspace) {
                     return Err("dispatch_uncertain");
                 }
             }
@@ -628,6 +630,24 @@ impl Service {
             }
         };
         if super::stopping(host) || super::stopping(local) {
+            return;
+        }
+        // A restarted Host can prove only the pre-port side of this marker.
+        // Record it before the adapter future can see the request.
+        let saved = job.clone();
+        let skills = super::workspace::digest(run.required_skills.as_bytes());
+        let gates = (host.clone(), local.clone());
+        if !self
+            .write(move |c| {
+                if super::stopping(&gates.0) || super::stopping(&gates.1) {
+                    return Ok(false);
+                }
+                super::workspace::offer(c, &saved, &skills)
+            })
+            .await
+            .unwrap_or(false)
+        {
+            exit.error = Some("stale_state");
             return;
         }
         let clock = self.slots().operation(&run.operation_id).map(|s| s.clock());

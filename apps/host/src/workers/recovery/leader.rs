@@ -137,23 +137,78 @@ pub(crate) fn tools(
     mission: String,
     result: crate::harnesses::toolkits::Submitted,
 ) -> RunPort {
-    use crate::harnesses::toolkits::{Submission, codemode::assessment};
-    use serde_json::json;
-    assessment::bind(
+    crate::harnesses::toolkits::codemode::assessment::bind(
         runtime,
         request,
         mission,
-        Submission {
-            name: "assessment.submit_worker_recovery_advice",
-            description: "Record non-binding recovery advice. This does not retry or change any Worker.",
-            schema: json!({"type":"object","additionalProperties":false,
+        submission(result),
+    )
+}
+
+fn submission(
+    result: crate::harnesses::toolkits::Submitted,
+) -> crate::harnesses::toolkits::Submission {
+    use crate::harnesses::toolkits::Submission;
+    use serde_json::json;
+    Submission {
+        name: "assessment.submit_worker_recovery_advice",
+        description: "Record non-binding recovery advice. This does not retry or change any Worker.",
+        schema: json!({"type":"object","additionalProperties":false,
             "required":["action","reason","suggested_direction"],
             "properties":{"action":{"enum":["retry","ask_user"]},
                 "reason":{"type":"string","maxLength":1024},
                 "suggested_direction":{"type":["string","null"],"maxLength":4096}}}),
-            validate: std::sync::Arc::new(|args| wire::validate(args).is_some()),
-            result,
-            human_approval: false,
+        validate: std::sync::Arc::new(|args| wire::validate(args).is_some()),
+        result,
+        human_approval: false,
+    }
+}
+
+pub(crate) fn assessment_owner() -> crate::harnesses::toolkits::codemode::assessment::Owner {
+    use crate::harnesses::toolkits::codemode::assessment::{Assignment, Owner, approved_inputs};
+    use rusqlite::{Error, OptionalExtension};
+    use sha2::{Digest, Sha256};
+    Owner {
+        external: None, // all Worker run evidence is in the authorized ledger, not a live mount
+        assignment: |db, id, parked| {
+            let expected = if parked { "unavailable" } else { "dispatching" };
+            // Reuse the owning service's full authorization, dependencies and generation checks.
+            let Some(job) = store::current(db, id)? else {
+                return Ok(None);
+            };
+            let identity=db.query_row("SELECT n.attempt_id,n.worker_version,n.phase_version,r.operation_id,
+                r.output,r.process_group,r.dispatch,w.permission_mode,a.base_commit,a.branch,a.path,a.directory_id,l.round,g.operation_id,g.graph,k.selection_json,w.error_code
+                FROM worker_recovery_notices n JOIN lifecycle_worker_attempts w USING(attempt_id)
+                JOIN slice_attempts a USING(attempt_id,build_id,slice_id,project_id)
+                JOIN worker_runs r ON r.attempt_id=w.attempt_id AND r.generation=w.version-1
+                JOIN lifecycle_state l USING(build_id) JOIN slice_generations g ON g.build_id=w.build_id AND g.state='ready'
+                JOIN worker_control k ON k.attempt_id=w.attempt_id WHERE n.notice_id=?1 AND n.state=?2",
+                (id,expected),|r|Ok(serde_json::json!([r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,
+                    r.get::<_,String>(3)?,format!("{:x}",Sha256::digest(r.get::<_,String>(4)?.as_bytes())),
+                    r.get::<_,Option<i64>>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,
+                    r.get::<_,String>(9)?,r.get::<_,String>(10)?,r.get::<_,String>(11)?,r.get::<_,i64>(12)?,r.get::<_,String>(13)?,
+                    format!("{:x}",Sha256::digest(r.get::<_,String>(14)?.as_bytes())),r.get::<_,String>(15)?,r.get::<_,String>(16)?]))).optional()?;
+            let Some(identity) = identity else {
+                return Ok(None);
+            };
+            let Some(inputs) = approved_inputs(db, &job.build.mission_id)? else {
+                return Ok(None);
+            };
+            Ok(Some(Assignment {
+                mission: job.build.mission_id.clone(),
+                selection: job.selection,
+                authority: serde_json::to_string(&(job.build, identity, inputs))
+                    .map_err(|_| Error::InvalidQuery)?,
+                instructions: prompts::with_common(prompts::WORKER_ADVICE),
+                prompt: serde_json::to_string(&job.evidence).map_err(|_| Error::InvalidQuery)?,
+            }))
         },
-    )
+        submission,
+        publish: |db, parent, value| {
+            let advice = wire::validate(value).ok_or(Error::InvalidQuery)?;
+            if db.execute("UPDATE worker_recovery_notices SET state='ready',advice_json=? WHERE notice_id=? AND state='unavailable'",
+                (serde_json::to_string(&advice).map_err(|_|Error::InvalidQuery)?,parent))? !=1 {return Err(Error::InvalidQuery)}
+            Ok(())
+        },
+    }
 }

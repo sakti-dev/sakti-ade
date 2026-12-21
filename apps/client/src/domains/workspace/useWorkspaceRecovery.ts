@@ -20,13 +20,21 @@ const unique = (rows: RecoveryTarget[]) =>
   new Set(rows.map((row) => row.mission_id)).size === rows.length;
 
 function reason(value: unknown, required: boolean): string | null {
-  if (nonempty(value)) return value;
+  if (required && nonempty(value)) return value;
   if (value === null && !required) return null;
   throw new Error("Invalid recovery reason");
 }
 
 function knownScope(value: unknown): value is RecoveryTarget["scope"] {
-  return value === "onboarding" || value === "captain" || value === "leader";
+  return (
+    value === "onboarding" ||
+    value === "captain" ||
+    value === "leader" ||
+    value === "worker" ||
+    value === "verify" ||
+    value === "subagent" ||
+    value === "assessment"
+  );
 }
 
 function target(row: Record<string, unknown>): RecoveryTarget {
@@ -38,8 +46,13 @@ function target(row: Record<string, unknown>): RecoveryTarget {
 function items(body: unknown): RecoveryItem[] {
   if (!record(body) || !Array.isArray(body.items)) throw new Error("Invalid recovery list");
   const known: RecoveryItem[] = [];
+  const seen = new Set<string>();
   for (const row of body.items) {
     if (!record(row) || !nonempty(row.scope)) throw new Error("Invalid recovery scope");
+    if (uuid(row.mission_id)) {
+      if (seen.has(row.mission_id)) throw new Error("Duplicate recovery target");
+      seen.add(row.mission_id);
+    }
     if (!knownScope(row.scope)) continue; // Not our authority, even if marked resumable.
     if (!nonempty(row.title) || (row.state !== "resumable" && row.state !== "blocked"))
       throw new Error("Invalid recovery item");
@@ -50,11 +63,11 @@ function items(body: unknown): RecoveryItem[] {
       reason: reason(row.reason, row.state === "blocked"),
     });
   }
-  if (!unique(known)) throw new Error("Duplicate Mission");
   return known.sort(byMission);
 }
 
 function parseEnvelope(raw: string): ResumeAll {
+  if (bytes(raw) > maxRequestBytes) throw new Error("Oversized saved request");
   const body: unknown = JSON.parse(raw);
   if (
     !record(body) ||
@@ -93,6 +106,28 @@ function results(body: unknown, request: ResumeAll): RecoveryResult[] {
       throw new Error("Invalid result for submitted target");
     return { ...id, outcome: row.outcome, reason: reason(row.reason, row.outcome !== "resumed") };
   });
+}
+
+// Keep existing Mission captions; child IDs are opaque and never imply navigation.
+export function recoveryFallback(row: RecoveryTarget): string {
+  if (row.scope === "onboarding" || row.scope === "leader") return "Mission " + row.mission_id;
+  if (row.scope === "captain") return "Captain";
+  return row.mission_id;
+}
+
+export function recoveryLabel(row: RecoveryTarget, title: string): string {
+  switch (row.scope) {
+    case "worker":
+      return "Worker · " + title;
+    case "verify":
+      return "Verify · " + title;
+    case "subagent":
+      return "Subagent · " + title;
+    case "assessment":
+      return "Assessment · " + title;
+    default:
+      return title;
+  }
 }
 
 export function useWorkspaceRecovery(link: () => ConversationLink, preview: boolean) {
@@ -238,7 +273,7 @@ export function useWorkspaceRecovery(link: () => ConversationLink, preview: bool
             ...row,
             title:
               names.get(row.scope + "/" + row.mission_id + "/" + row.attempt_id) ??
-              "Mission " + row.mission_id,
+              recoveryFallback(row),
           })),
         );
       } else if (

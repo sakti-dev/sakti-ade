@@ -42,6 +42,14 @@ pub(crate) fn onboarding_pi_cwd(root: &std::path::Path, mission: uuid::Uuid) -> 
     root.join(format!("onboarding-pi-{mission}"))
 }
 
+fn canonical_v4(value: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(value).ok().filter(|id| {
+        id.get_version_num() == 4
+            && id.get_variant() == uuid::Variant::RFC4122
+            && id.to_string() == value
+    })
+}
+
 impl CodemodePortConfig {
     fn source_catalog(&self) -> CodemodeRegistry {
         let mut registry = (*self.registry).clone();
@@ -98,43 +106,46 @@ impl CodemodePortConfig {
         stable_session_cwd: bool,
     ) -> bool {
         use CodemodeRole::*;
+        if stable_session_cwd
+            && matches!(
+                self.policy.role,
+                Verify | Assessment | SubagentExplore | SubagentGeneral
+            )
+            && canonical_v4(op).is_none()
+        {
+            return false;
+        }
         if self.policy.role == Assessment {
             let subdir = match req.purpose {
                 RunPurpose::Proposal => "proposal-cwd",
                 RunPurpose::Specify => "leader-cwd",
                 _ => return false,
             };
+            let session_matches = if stable_session_cwd {
+                canonical_v4(&self.conversation_id).is_some()
+                    && req.cwd == req.data_dir.join(subdir).join(&self.conversation_id)
+            } else {
+                req.history.is_empty()
+            };
             return matches!(self.scope, Scope::Specify)
                 && self.turn_id == op
-                && req.history.is_empty()
+                && session_matches
                 && req.cwd.parent() == Some(req.data_dir.join(subdir).as_path())
                 && super::super::super::roles::private_empty(&req.cwd).is_ok();
         }
         let cwd = match self.scope {
             Scope::Plan => req.data_dir.join("plan-cwd"),
             Scope::Specify if stable_session_cwd => {
-                let Ok(mission) = uuid::Uuid::parse_str(&self.conversation_id) else {
+                let Some(mission) = canonical_v4(&self.conversation_id) else {
                     return false;
                 };
-                if mission.get_version_num() != 4
-                    || mission.get_variant() != uuid::Variant::RFC4122
-                    || mission.to_string() != self.conversation_id
-                {
-                    return false;
-                }
                 req.data_dir.join(format!("specify-runtime-{mission}"))
             }
             Scope::Specify => req.data_dir.join("specify-runtime"),
             Scope::Onboarding if stable_session_cwd => {
-                let Ok(mission) = uuid::Uuid::parse_str(&self.conversation_id) else {
+                let Some(mission) = canonical_v4(&self.conversation_id) else {
                     return false;
                 };
-                if mission.get_version_num() != 4
-                    || mission.get_variant() != uuid::Variant::RFC4122
-                    || mission.to_string() != self.conversation_id
-                {
-                    return false;
-                }
                 match req.selection.configuration.agent_id.as_str() {
                     "pi" => onboarding_pi_cwd(&req.data_dir, mission),
                     agent @ ("codex" | "mistral-vibe") => {
@@ -144,13 +155,25 @@ impl CodemodePortConfig {
                 }
             }
             Scope::Onboarding => req.data_dir.join(format!("onboarding-{op}")),
+            Scope::Verify | Scope::Subagent if stable_session_cwd => {
+                let Some(id) = canonical_v4(&self.conversation_id) else {
+                    return false;
+                };
+                if matches!(self.scope, Scope::Verify) {
+                    req.data_dir.join(format!("verify-session-{id}"))
+                } else {
+                    req.data_dir.join(format!("subagent-{id}"))
+                }
+            }
             Scope::Verify => req.data_dir.join(format!("verify-{op}")),
             Scope::Subagent => req.data_dir.join(format!("subagent-{op}")),
             Scope::Worker => req.data_dir.join(format!("worker-{op}")),
         };
         self.turn_id == op
             && req.cwd == cwd
-            && (!matches!(self.scope, Scope::Verify | Scope::Subagent) || req.history.is_empty())
+            && (stable_session_cwd
+                || !matches!(self.scope, Scope::Verify | Scope::Subagent)
+                || req.history.is_empty())
             && matches!(
                 (self.scope, self.policy.role, req.purpose),
                 (Scope::Plan, Captain, RunPurpose::Plan)
@@ -569,7 +592,7 @@ pub(crate) async fn fixture_call(
         host,
         &request.attempt_id,
         request.selection.clone(),
-        Role::Codemode(Arc::new(config)),
+        Role::Codemode(Arc::new(config), host.0.assessment_owners.get().copied()),
         None,
     );
     let (_keep, stop) = watch::channel(false);

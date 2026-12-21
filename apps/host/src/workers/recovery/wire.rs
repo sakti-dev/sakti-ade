@@ -22,6 +22,8 @@ pub(super) struct Recovery {
     pub attempt_id: String,
     pub state: &'static str,
     pub advice: Option<Advice>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assessment_attempts: Vec<serde_json::Value>,
 }
 
 pub(super) const MAX_RESPONSE: usize = 32 * 1024;

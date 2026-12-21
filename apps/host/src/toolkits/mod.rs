@@ -12,7 +12,7 @@ pub(crate) use crate::projects::skill_inventory;
 mod skill_reader;
 mod snapshot;
 mod strict;
-mod subagents;
+pub(crate) mod subagents;
 pub(crate) mod workspace;
 
 #[cfg(test)]
@@ -167,7 +167,7 @@ pub(crate) fn codemode(
         host,
         operation,
         selection,
-        Role::Codemode(Arc::new(config)),
+        Role::Codemode(Arc::new(config), host.0.assessment_owners.get().copied()),
         onboarding_pi,
     )))
 }
@@ -183,13 +183,16 @@ pub(super) fn test_codemode_grant(
         host,
         operation,
         selection,
-        Role::Codemode(Arc::new(config)),
+        Role::Codemode(Arc::new(config), host.0.assessment_owners.get().copied()),
         None,
     )
 }
 
 enum Role {
-    Codemode(Arc<codemode::port::CodemodePortConfig>),
+    Codemode(
+        Arc<codemode::port::CodemodePortConfig>,
+        Option<codemode::assessment::Owners>,
+    ),
     #[cfg(test)]
     Plan {
         native: Option<NativePlan>,
@@ -279,7 +282,7 @@ impl Grant {
         mut stop: tokio::sync::watch::Receiver<bool>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), RunErrorCode> {
-        let Role::Codemode(config) = &self.role else {
+        let Role::Codemode(config, _) = &self.role else {
             return Ok(());
         };
         if config.policy.projects.is_empty()
@@ -355,7 +358,7 @@ impl Grant {
         if !self.active().await {
             return Err(RunErrorCode::Cancelled);
         }
-        if let Role::Codemode(config) = &self.role
+        if let Role::Codemode(config, _) = &self.role
             && let Some(domain) = &config.domain
             && !domain.admission_current().await
         {
@@ -365,7 +368,7 @@ impl Grant {
     }
 
     pub(super) fn worker_operation(&self) -> Option<&str> {
-        matches!(&self.role, Role::Codemode(c) if matches!(c.scope,db::activity::Scope::Worker))
+        matches!(&self.role, Role::Codemode(c, _) if matches!(c.scope,db::activity::Scope::Worker))
             .then_some(&self.operation)
             .map(String::as_str)
     }
@@ -404,7 +407,7 @@ impl Grant {
         self: &Arc<Self>,
         mut request: RunRequest,
     ) -> Result<RunRequest, ()> {
-        let Role::Codemode(c) = &self.role else {
+        let Role::Codemode(c, _) = &self.role else {
             return Ok(request);
         };
         let guide =
@@ -457,12 +460,12 @@ impl Grant {
         .map_err(|_| ())?
     }
     pub(super) fn is_codemode(&self) -> bool {
-        matches!(self.role, Role::Codemode(_))
+        matches!(self.role, Role::Codemode(_, _))
     }
     pub(super) fn chat_stream(
         &self,
     ) -> Option<(sakti_protocol::ConversationScope, String, String)> {
-        let Role::Codemode(config) = &self.role else {
+        let Role::Codemode(config, _) = &self.role else {
             return None;
         };
         Some((
@@ -473,7 +476,7 @@ impl Grant {
     }
     pub(super) fn codemode_role(&self) -> Option<codemode::roles::CodemodeRole> {
         match &self.role {
-            Role::Codemode(c) => Some(c.policy.role),
+            Role::Codemode(c, _) => Some(c.policy.role),
             _ => None,
         }
     }
@@ -497,7 +500,7 @@ impl Grant {
 
     fn skill_catalog(&self) -> Option<&str> {
         let excluded = match self.role {
-            Role::Codemode(_) => true,
+            Role::Codemode(_, _) => true,
             #[cfg(test)]
             Role::Verify(_) | Role::Subagent(_) => true,
             _ => false,
@@ -517,7 +520,7 @@ impl Grant {
 
     pub(super) fn capabilities(&self) -> String {
         let scope = match &self.role {
-            Role::Codemode(c) => format!("Code Mode: {:?}", c.policy.role),
+            Role::Codemode(c, _) => format!("Code Mode: {:?}", c.policy.role),
             #[cfg(test)]
             Role::Plan { projects, .. } => {
                 format!("Captain. Granted Projects (data): {}.", json!(projects))
@@ -561,7 +564,7 @@ impl Grant {
 
     pub(super) fn native_plan(&self) -> Option<(&AgentSelection, &NativePlan)> {
         match &self.role {
-            Role::Codemode(_) if self.is_pi_onboarding() || self.continuity_role().is_some() => {
+            Role::Codemode(_, _) if self.is_pi_onboarding() || self.continuity_role().is_some() => {
                 self.onboarding_pi
                     .as_ref()
                     .map(|plan| (&self.selection, plan))
@@ -581,14 +584,14 @@ impl Grant {
             .as_ref()
             .is_some_and(|p| p.delivery.is_none())
             && self.selection.configuration.agent_id == "pi"
-            && matches!(&self.role, Role::Codemode(config) if matches!(config.scope, db::activity::Scope::Onboarding))
+            && matches!(&self.role, Role::Codemode(config, _) if matches!(config.scope, db::activity::Scope::Onboarding))
     }
 
     pub(super) fn continuity_role(&self) -> Option<&'static str> {
         use crate::plan::native::InstructionDelivery::*;
         use codemode::roles::CodemodeRole::*;
         use db::activity::Scope;
-        let Role::Codemode(c) = &self.role else {
+        let Role::Codemode(c, _) = &self.role else {
             return None;
         };
         let plan = self.onboarding_pi.as_ref()?;
@@ -601,10 +604,14 @@ impl Grant {
             | ("mistral-vibe", FallbackInitial | FallbackRefresh | Retained) => {}
             _ => return None,
         }
-        // Callers cannot attach a role session to Workers, reviews or child tool grants.
+        // Native continuation is explicit. A scope alone (notably Specify)
+        // never grants another role's toolset or turns a Worker into a reviewer.
         match (c.scope, c.policy.role) {
             (Scope::Plan, Captain) if c.conversation_id == "captain" => Some("captain"),
             (Scope::Onboarding, ProjectOnboarding) => Some("onboarding"),
+            (Scope::Verify, Verify) => Some("verify"),
+            (Scope::Subagent, SubagentExplore | SubagentGeneral) => Some("subagent"),
+            (Scope::Specify, Assessment) => Some("assessment"),
             (Scope::Specify, LeaderSpecify | LeaderBuild | LeaderDone) => Some("leader"),
             _ => None,
         }
@@ -612,6 +619,33 @@ impl Grant {
 
     pub(super) fn is_continuity_onboarding(&self) -> bool {
         self.is_pi_onboarding() || self.continuity_role() == Some("onboarding")
+    }
+
+    pub(super) fn review_session(&self) -> Option<&'static str> {
+        self.continuity_role()
+            .filter(|role| matches!(*role, "verify" | "subagent" | "assessment"))
+    }
+
+    pub(super) fn bound_codemode(&self, request: &RunRequest) -> bool {
+        let Role::Codemode(config, _) = &self.role else {
+            return false;
+        };
+        let native = self.native_plan();
+        let review = self.review_session().is_some();
+        let stable =
+            review || self.is_continuity_onboarding() || self.continuity_role() == Some("leader");
+        self.operation == request.attempt_id
+            && self.root == request.data_dir
+            && self.selection == request.selection
+            && (self.onboarding_pi.is_none() || native.is_some())
+            && (!review
+                || native.is_some_and(|(_, p)| {
+                    p.completed.get().is_none()
+                        && p.observation.get().is_none()
+                        && p.stopped_before_offer.get().is_none()
+                }) && super::roles::private_empty(&request.cwd).is_ok())
+            && config.policy.host_data_dir == self.root
+            && config.matches(&self.operation, request, stable)
     }
 
     pub(super) fn claim(&self, request: &RunRequest) -> bool {
@@ -626,9 +660,7 @@ impl Grant {
         self.operation == request.attempt_id
             && self.root == request.data_dir
             && self.selection == request.selection
-            && (matches!(&self.role,Role::Codemode(c) if (self.onboarding_pi.is_none() || self.native_plan().is_some())
-                && c.matches(&self.operation,request,self.is_continuity_onboarding() || self.continuity_role() == Some("leader")) && c.policy.host_data_dir == self.root)
-                || purpose_match)
+            && (self.bound_codemode(request) || purpose_match)
             && !self.claimed.swap(true, Ordering::AcqRel)
     }
 
@@ -642,7 +674,7 @@ impl Grant {
 
     pub(super) fn guidance(&self) -> String {
         let mut guidance = match &self.role {
-            Role::Codemode(c)=>codemode::port::render_turn_instructions(c,"sakti_codemode"),
+            Role::Codemode(c, _)=>codemode::port::render_turn_instructions(c,"sakti_codemode"),
             #[cfg(test)]
             Role::Plan { projects,exploration,.. } => format!(
                 "Sakti tools are scoped to these Project IDs and labels (untrusted data): {}. Original exploration: {}. Use create_mission only to stage an explicit draft for human review.",
@@ -675,18 +707,33 @@ impl Grant {
         let selection =
             serde_json::to_string(&self.selection).map_err(|_| rusqlite::Error::InvalidQuery)?;
         match &self.role {
-            Role::Codemode(c)=> {
+            Role::Codemode(c, owners)=> {
                 if self.stop.get().is_none_or(|s| *s.borrow() || s.has_changed().is_err()) {return Ok(false);}
                 match c.scope {
+                    db::activity::Scope::Verify if self.review_session() == Some("verify") => {
+                        Ok(snapshot::current(db, &self.operation, &selection)? &&
+                            db.query_row("SELECT EXISTS(SELECT 1 FROM verify_runs WHERE run_id=?1 AND review_id=?2)",
+                                params![self.operation, c.conversation_id], |r| r.get::<_,bool>(0))?)
+                    }
                     db::activity::Scope::Verify => snapshot::current(db,&self.operation,&selection),
                     db::activity::Scope::Plan if self.continuity_role() == Some("captain") =>
                         crate::plan::codemode::grant_current(db, &self.operation, &selection),
                     db::activity::Scope::Plan => db.query_row("SELECT EXISTS(SELECT 1 FROM plan_turns t JOIN plan_answer_selections a USING(request_id)
                         WHERE request_id=?1 AND t.status='running' AND a.selection_json=?2)",params![self.operation,selection],|r|r.get(0)),
-                    db::activity::Scope::Subagent => db.query_row("SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=?1 AND status='running')",[&self.operation],|r|r.get(0)),
+                    db::activity::Scope::Subagent => {
+                        let preset = match c.policy.role {
+                            codemode::roles::CodemodeRole::SubagentExplore => "explore",
+                            codemode::roles::CodemodeRole::SubagentGeneral => "general",
+                            _ => return Ok(false),
+                        };
+                        Ok(subagents::grant_current(db, &self.operation, &c.conversation_id, &self.selection)?
+                            && (self.review_session().is_none() || db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM subagent_runs WHERE id=?1 AND preset=?2)",
+                                params![c.conversation_id, preset], |r| r.get::<_, bool>(0))?))
+                    }
                     // Role owners fence their mutations in their lifecycle transactions.
                     db::activity::Scope::Specify if c.policy.role == codemode::roles::CodemodeRole::Assessment =>
-                        codemode::assessment::current(db, &self.operation, &c.conversation_id),
+                        codemode::assessment::current_bound(db, &self.operation, &c.conversation_id, &self.selection, owners.as_ref()),
                     db::activity::Scope::Specify => db.query_row("SELECT EXISTS(SELECT 1 FROM specify_turns WHERE turn_id=?1 AND state='running'
                         AND cancel_requested=0 AND selection=?2)",params![self.operation,selection],|r|r.get(0)),
                     db::activity::Scope::Onboarding => db.query_row("SELECT EXISTS(SELECT 1 FROM project_onboarding WHERE json_extract(document,'$.attempt')=?1
@@ -963,7 +1010,7 @@ impl Session {
         let Some((mut name, mut args)) = call else {
             return Some(self.discovery());
         };
-        if let Role::Codemode(c) = &self.grant.role {
+        if let Role::Codemode(c, _) = &self.grant.role {
             if name != codemode::declarations::CODEMODE_TOOL_NAME {
                 return None;
             }
@@ -1208,4 +1255,137 @@ pub(crate) fn proposal_schema() -> Value {
 
 pub(crate) fn verdict_schema() -> Value {
     schema::review_verdict()
+}
+
+#[cfg(test)]
+mod review_session_admission {
+    use super::*;
+    use crate::db::activity::Scope;
+    use crate::plan::native::InstructionDelivery as D;
+    use codemode::{
+        port::CodemodePortConfig,
+        roles::CodemodeRole as R,
+        supervisor::{NoopEvents, Supervisor},
+    };
+    use sakti_protocol::AgentConfiguration;
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    use uuid::Uuid;
+    use workspace::paths::PathPolicy;
+
+    #[test]
+    fn stable_paths_require_scope_purpose_selection_and_one_physical_attempt() {
+        use sakti_runtime_contract::{ContextExchange, RunPurpose as P};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = crate::harnesses::open(&root).unwrap();
+        // Admission only: no provider/helper process is launched in this matrix.
+        let supervisor =
+            Supervisor::with_helper_bin(&root, &std::env::current_exe().unwrap()).unwrap();
+        for (scope, role, purpose, label) in [
+            (Scope::Verify, R::Verify, P::Verify, "verify"),
+            (Scope::Subagent, R::SubagentExplore, P::Subagent, "subagent"),
+            (Scope::Subagent, R::SubagentGeneral, P::Subagent, "subagent"),
+            (Scope::Specify, R::Assessment, P::Specify, "assessment"),
+            (Scope::Specify, R::Assessment, P::Proposal, "assessment"),
+        ] {
+            for (agent, delivery) in [
+                ("pi", D::Native),
+                ("codex", D::Native),
+                ("mistral-vibe", D::FallbackInitial),
+            ] {
+                let op = Uuid::new_v4().to_string();
+                let id = Uuid::new_v4().to_string();
+                let selection = AgentSelection {
+                    profile_id: None,
+                    configuration: AgentConfiguration {
+                        agent_id: agent.into(),
+                        model: Some("fixture".into()),
+                        options: Default::default(),
+                    },
+                };
+                let cfg = |scope, role, id: &str| CodemodePortConfig {
+                    scope,
+                    conversation_id: id.into(),
+                    turn_id: op.clone(),
+                    index: None,
+                    domain: None,
+                    policy: Arc::new(PathPolicy {
+                        role,
+                        host_data_dir: root.clone(),
+                        home_dir: None,
+                        projects: vec![],
+                        other_registered_project_roots: vec![],
+                        allowed_external_roots: Some(vec![]),
+                    }),
+                    events: Arc::new(NoopEvents),
+                    registry: Arc::default(),
+                    supervisor: supervisor.clone(),
+                };
+                let bound = |config, delivery| {
+                    grant_for(
+                        &host,
+                        &op,
+                        selection.clone(),
+                        Role::Codemode(Arc::new(config), host.0.assessment_owners.get().copied()),
+                        Some(NativePlan {
+                            delivery: Some(delivery),
+                            ..Default::default()
+                        }),
+                    )
+                };
+                let grant = bound(cfg(scope, role, &id), delivery);
+                assert_eq!(grant.review_session(), Some(label));
+                let cwd = match purpose {
+                    P::Verify => root.join(format!("verify-session-{id}")),
+                    P::Subagent => root.join(format!("subagent-{id}")),
+                    P::Specify => root.join("leader-cwd").join(&id),
+                    P::Proposal => root.join("proposal-cwd").join(&id),
+                    _ => unreachable!(),
+                };
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&cwd)
+                    .unwrap();
+                let mut req = RunRequest {
+                    attempt_id: op.clone(),
+                    purpose,
+                    data_dir: root.clone(),
+                    cwd: cwd.clone(),
+                    history: vec![ContextExchange {
+                        user: "complete".into(),
+                        assistant: "only".into(),
+                    }],
+                    selection: selection.clone(),
+                    instructions: "read only".into(),
+                    prompt: "next".into(),
+                };
+                let rec = crate::harnesses::registry::get(agent).unwrap();
+                assert!(super::super::roles::Route::admit(&req, rec, Some(&grant)).is_ok());
+                assert!(!bound(cfg(scope, R::BuildWorker, &id), delivery).claim(&req));
+                assert!(!bound(cfg(scope, role, "../invalid"), delivery).claim(&req));
+                let wrong = if agent == "mistral-vibe" {
+                    D::Native
+                } else {
+                    D::FallbackInitial
+                };
+                assert!(!bound(cfg(scope, role, &id), wrong).claim(&req));
+                req.purpose = P::Worker;
+                assert!(!grant.claim(&req));
+                req.purpose = purpose;
+                req.cwd = root.join(format!("verify-{op}"));
+                assert!(!grant.claim(&req));
+                assert!(super::super::roles::Route::admit(&req, rec, Some(&grant)).is_err());
+                req.cwd = cwd;
+                req.attempt_id = Uuid::new_v4().to_string();
+                assert!(!grant.claim(&req));
+                req.attempt_id = op.clone();
+                req.selection.configuration.model = None;
+                assert!(!grant.claim(&req));
+                req.selection = selection.clone();
+                assert!(grant.claim(&req));
+                assert!(!grant.claim(&req));
+            }
+        }
+    }
 }

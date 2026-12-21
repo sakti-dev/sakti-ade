@@ -10,7 +10,7 @@ use crate::{
             codemode::{
                 catalog::{doc, object},
                 declarations::ToolDoc,
-                port::{CodemodePortConfig, codemode_port},
+                port::{CodemodePortConfig, codemode_port_with_session},
                 roles::CodemodeRole,
                 supervisor::{DomainDispatcher, Supervisor, SupervisorEvents},
             },
@@ -510,6 +510,10 @@ pub(crate) fn config(
     ))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserve independently frozen review inputs and stop lease"
+)]
 pub(super) async fn build_verify_codemode_port(
     host: &Harnesses,
     service: &Service,
@@ -518,6 +522,8 @@ pub(super) async fn build_verify_codemode_port(
     selection: AgentSelection,
     stop: watch::Receiver<bool>,
     receipt: snapshot_read::VerdictCapture,
+    context: String,
+    check_receipt: Option<super::check::Receipt>,
 ) -> Result<RunPort, String> {
     let run = &s.run.as_ref().ok_or("Missing review")?.id;
     let ledger = s.ledger.as_ref().ok_or("Missing ledger")?;
@@ -543,6 +549,8 @@ pub(super) async fn build_verify_codemode_port(
     let service = service.clone();
     let s = s.clone();
     let run = run.clone();
+    let owner = service.clone();
+    let snapshot = s.clone();
     let check: Check = Arc::new(move || {
         let (host, scope, stores, stop) =
             (service.clone(), s.clone(), objects.clone(), stop.clone());
@@ -572,16 +580,85 @@ pub(super) async fn build_verify_codemode_port(
         mounts,
         check.clone(),
     )?;
-    let port = codemode_port(host, &run, selection, cfg);
+    // A new physical operation owns a single fresh configuration. Never
+    // clone consumed authority or reuse a port from a prior attempt.
+    let host = host.clone();
+    let cfg = std::sync::Mutex::new(Some(cfg));
     Ok(Arc::new(move |req, tx, stop| {
-        let (port, submitted, receipt, check) = (
-            port.clone(),
+        let cfg = cfg.lock().ok().and_then(|mut c| c.take());
+        let (
+            submitted,
+            receipt,
+            check,
+            service,
+            snapshot,
+            host,
+            run,
+            selection,
+            context,
+            check_receipt,
+        ) = (
             submitted.clone(),
             receipt.clone(),
             check.clone(),
+            owner.clone(),
+            snapshot.clone(),
+            host.clone(),
+            run.clone(),
+            selection.clone(),
+            context.clone(),
+            check_receipt.clone(),
         );
         Box::pin(async move {
-            let result = port(req, tx, stop).await?;
+            use sakti_runtime_contract::{DispatchState, RunErrorCode, RunFailure};
+            let reject = || RunFailure {
+                code: RunErrorCode::PolicyUnsupported,
+                dispatch: DispatchState::NotDispatched,
+            };
+            let cfg = cfg.ok_or_else(reject)?;
+            if *stop.borrow()
+                || !check().await
+                || req.attempt_id != run
+                || req.selection != selection
+            {
+                return Err(reject());
+            }
+            let session = if super::native::supported(&selection) {
+                let desc = cfg.descriptor_description();
+                Some(
+                    super::native::prepare(&service, snapshot, &req, desc, context, check_receipt)
+                        .await
+                        .map_err(|_| reject())?,
+                )
+            } else {
+                None
+            };
+            if *stop.borrow() || !check().await {
+                return Err(reject());
+            }
+            let port = codemode_port_with_session(
+                &host,
+                &run,
+                selection,
+                cfg,
+                session.as_ref().map(|s| s.plan.clone()),
+            );
+            let result = port(req, tx, stop).await;
+            if let Some(session) = session {
+                // Only the adapter's positive pre-offer witness or completed
+                // native checkpoint is recorded; errors cannot create either.
+                if session
+                    .record(&service, &run, &result, submitted.get().is_some())
+                    .await
+                    .is_err()
+                {
+                    return Err(RunFailure {
+                        code: RunErrorCode::Protocol,
+                        dispatch: DispatchState::Dispatched,
+                    });
+                }
+            }
+            let result = result?;
             if check().await
                 && let Some(value) = submitted.get()
             {

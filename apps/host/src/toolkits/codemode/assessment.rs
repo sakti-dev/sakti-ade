@@ -3,7 +3,7 @@ use super::{
     catalog::{doc, object},
     declarations::ToolDoc,
     paths::PathPolicy,
-    port::{CodemodePortConfig, codemode_port, unavailable},
+    port::{CodemodePortConfig, codemode_port_with_session, unavailable},
     roles::CodemodeRole,
     supervisor::{DomainDispatcher, NoopEvents, Supervisor},
 };
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 
-pub(crate) fn current(
+fn legacy_current(
     db: &rusqlite::Connection,
     operation: &str,
     mission: &str,
@@ -38,16 +38,50 @@ pub(crate) fn current(
     )
 }
 
+mod journal;
+mod recovery;
+use journal::Task;
+pub(crate) use journal::{Assignment, Owner, Owners, approved_inputs, install};
+pub(crate) use recovery::{list_workspace_recovery, resume_workspace_recovery};
+pub(crate) fn current_bound(
+    db: &rusqlite::Connection,
+    operation: &str,
+    target: &str,
+    selection: &sakti_protocol::AgentSelection,
+    owners: Option<&Owners>,
+) -> rusqlite::Result<bool> {
+    match owners {
+        Some(owners) => journal::current(db, owners, operation, target, selection),
+        None => legacy_current(db, operation, target),
+    }
+}
+
+// Isolated callers keep their original role and per-operation cwd. A production Host with owners
+// installed cannot fall back here if a parent is missing or its authorization changes.
 pub(crate) fn bind(
     host: &Harnesses,
     request: &RunRequest,
     mission: String,
     value: Submission,
 ) -> RunPort {
+    let Some(owners) = host.0.assessment_owners.get().copied() else {
+        return direct(host, request, mission, value, None);
+    };
+    journal::initial(host.clone(), owners, request.clone(), mission, value)
+}
+
+fn direct(
+    host: &Harnesses,
+    request: &RunRequest,
+    mission: String,
+    value: Submission,
+    run: Option<(Task, crate::plan::native::NativePlan)>,
+) -> RunPort {
     let root = host.root();
     let Ok(supervisor) = Supervisor::new(&root) else {
         return unavailable();
     };
+    let (task, plan) = run.map_or((None, None), |(t, p)| (Some(t), Some(p)));
     let config = CodemodePortConfig {
         scope: Scope::Specify,
         conversation_id: mission,
@@ -61,15 +95,21 @@ pub(crate) fn bind(
             allowed_external_roots: Some(vec![]),
         }),
         registry: Arc::default(),
-        domain: Some(Arc::new(Assessment(value))),
+        domain: Some(Arc::new(Assessment(value, task))),
         index: None,
         events: Arc::new(NoopEvents),
         supervisor,
     };
-    codemode_port(host, &request.attempt_id, request.selection.clone(), config)
+    codemode_port_with_session(
+        host,
+        &request.attempt_id,
+        request.selection.clone(),
+        config,
+        plan,
+    )
 }
 
-struct Assessment(Submission);
+struct Assessment(Submission, Option<Task>);
 
 impl DomainDispatcher for Assessment {
     fn names(&self, role: CodemodeRole) -> Vec<String> {
@@ -114,6 +154,9 @@ impl DomainDispatcher for Assessment {
             {
                 return Err("Invalid assessment submission".into());
             }
+            if let Some(task) = &self.1 {
+                task.submit(args.clone(), stop.clone()).await?;
+            }
             self.0
                 .result
                 .set(args)
@@ -121,4 +164,23 @@ impl DomainDispatcher for Assessment {
             Ok(json!({"submitted": true}))
         })
     }
+}
+
+// Older standalone fixtures can open before this feature is installed. No raw prompts,
+// provider history, credentials, instructions or private protocol frames appear here.
+pub(crate) fn history(db: &rusqlite::Connection, parent: &str) -> rusqlite::Result<Vec<Value>> {
+    let installed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assessment_attempts')",[],|r|r.get(0))?;
+    if !installed {
+        return Ok(vec![]);
+    }
+    db.prepare("SELECT a.id,a.previous,a.state,a.partial FROM assessment_attempts a JOIN assessment_sessions s ON s.id=a.session
+        WHERE s.parent=? ORDER BY a.rowid")?.query_map([parent],|r|Ok(json!({"attempt_id":r.get::<_,String>(0)?,
+            "previous_attempt_id":r.get::<_,Option<String>>(1)?,"state":r.get::<_,String>(2)?,"text":r.get::<_,String>(3)?})))?.collect()
+}
+
+pub(crate) async fn parkable(host: &Harnesses, parent: String) -> bool {
+    journal::sql(host.root(),move |c| c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assessment_sessions s JOIN assessment_attempts a ON a.id=s.active AND a.session=s.id
+         WHERE s.parent=? AND s.kind='merge' AND a.state='interrupted' AND a.witness IS NOT NULL AND a.submission IS NULL AND a.partial='')",
+        [parent],|r|r.get(0))).await.unwrap_or(false)
 }

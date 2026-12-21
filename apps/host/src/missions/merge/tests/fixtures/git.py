@@ -33,15 +33,15 @@ def commit(repo, data):
     return git(repo, "rev-parse", "HEAD")
 
 
-def seed(tmp, variant):
-    assert not any(tmp.iterdir())
+def seed(tmp, variant, existing=False):
+    assert existing or not any(tmp.iterdir())
     cases = json.loads((SRC / "missions/contract/fixtures/cases.json").read_text())
     review = cases["passed_review"]
     mid, bid = review["build"]["mission_id"], review["build"]["build_id"]
     db = sqlite3.connect(tmp / "host.sqlite3")
     db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
     paths = json.loads((HOST / "tests/fixtures/mission-service-schema-paths.json").read_text())
-    for schema in paths["merge"]:
+    for schema in ([] if existing else paths["merge"]):
         db.executescript((HOST / schema).read_text())
     db.executescript("""
       INSERT INTO mission_proposals VALUES(1,'prop','origin',1);

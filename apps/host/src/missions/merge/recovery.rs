@@ -109,6 +109,9 @@ impl Service {
             return Ok(());
         }
         let proof = match outcome {
+            Ok(RepairOutcome::AssessmentParked) => {
+                return self.fail(job, index, "assessment_parked", End::Await).await;
+            }
             Ok(RepairOutcome::Equivalent {
                 candidate_commit,
                 evidence_id,

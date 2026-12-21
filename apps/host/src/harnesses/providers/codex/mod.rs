@@ -876,7 +876,11 @@ async fn exchange_with_login(
                 g.confirm_index().await?;
                 g.worker_gate(None).await?;
             }
-            bridge.arm();
+            // Restored reviewer/child sessions cannot call tools during late
+            // configuration/capture. Arm their fresh bridge at the actual offer.
+            if !matches!(tools, Tools::Codemode(g) if g.review_session().is_some()) {
+                bridge.arm();
+            }
         }
         if !codemode {
             let capability = match (bridge.as_ref(), &tools) {
@@ -922,6 +926,9 @@ async fn exchange_with_login(
             && !g.active().await
         {
             return Err(E::Cancelled);
+        }
+        if matches!(tools, Tools::Codemode(g) if g.review_session().is_some()) {
+            bridge.as_ref().ok_or(E::PolicyUnsupported)?.arm();
         }
         sent.store(true, Ordering::Release);
         let turn_params = json!({

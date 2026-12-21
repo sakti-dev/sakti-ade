@@ -221,6 +221,13 @@ fn live(c: &Connection, r: &WorkerRun) -> rusqlite::Result<bool> {
 }
 
 fn live_dispatch(c: &Connection, r: &WorkerRun, dispatch: &str) -> rusqlite::Result<bool> {
+    if c.is_autocommit() {
+        let tx = c.unchecked_transaction()?;
+        let ok = live_dispatch(&tx, r, dispatch)?;
+        tx.commit()?;
+        return Ok(ok);
+    }
+    let phase_allowed = crate::worker_execution::workspace::dispatch_phase(c, r)?;
     let selection =
         serde_json::to_string(&r.selection).map_err(|_| rusqlite::Error::InvalidQuery)?;
     c.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs r JOIN worker_control k USING(attempt_id)
@@ -229,12 +236,12 @@ fn live_dispatch(c: &Connection, r: &WorkerRun, dispatch: &str) -> rusqlite::Res
       LEFT JOIN worker_operation_models m ON m.operation_id=r.operation_id
       WHERE r.operation_id=?1 AND r.attempt_id=?2 AND x.build_id=?3 AND b.mission_id=?4 AND x.project_id=?5 AND x.slice_id=?6
       AND a.state='running' AND r.generation=a.version AND r.reaped=0 AND r.dispatch=?9
-      AND k.intent IS NULL AND s.phase='build' AND s.resume_required=0 AND coalesce(m.selection,k.selection_json)=?7
+      AND k.intent IS NULL AND s.phase='build' AND ?10 AND coalesce(m.selection,k.selection_json)=?7
       AND CASE coalesce((SELECT mode FROM worker_modes WHERE build_id=x.build_id),'full_access')
           WHEN 'full_access' THEN 2 WHEN 'accept_edits' THEN 1 WHEN 'ask_for_approval' THEN 0 ELSE -1 END >= ?8)",
       params![r.operation_id,r.attempt.attempt_id,r.build.build_id,r.build.mission_id,r.attempt.project_id,r.slice.id,selection,match r.permission_mode {
           crate::lifecycle_contract::PermissionMode::FullAccess=>2,crate::lifecycle_contract::PermissionMode::AcceptEdits=>1,
-          crate::lifecycle_contract::PermissionMode::AskForApproval=>0}, dispatch],|r|r.get(0))
+          crate::lifecycle_contract::PermissionMode::AskForApproval=>0}, dispatch, phase_allowed],|r|r.get(0))
 }
 
 fn field<'a>(a: &'a Value, k: &str, max: usize) -> Result<&'a str, String> {

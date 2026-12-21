@@ -24,6 +24,7 @@ pub(super) enum Route {
     Verify,
     Onboarding,
     Subagent,
+    Assessment,
     Worker,
 }
 
@@ -33,7 +34,16 @@ impl Route {
         record: &Record,
         grant: Option<&super::toolkits::Grant>,
     ) -> Result<Option<Self>, E> {
+        let session = grant.and_then(|g| g.review_session());
+        if session.is_some() && !grant.is_some_and(|g| g.bound_codemode(request)) {
+            return Err(E::PolicyUnsupported);
+        }
         let role = match request.purpose {
+            RunPurpose::Verify if session == Some("verify") => Self::Verify,
+            RunPurpose::Subagent if session == Some("subagent") => Self::Subagent,
+            RunPurpose::Proposal | RunPurpose::Specify if session == Some("assessment") => {
+                Self::Assessment
+            }
             RunPurpose::Plan if request.cwd == request.data_dir.join("plan-cwd") => Self::Plan,
             RunPurpose::Verify
                 if grant.is_none_or(|g| g.is_snapshot() || g.is_codemode())

@@ -428,7 +428,8 @@ pub(super) struct Job {
     pub generation: u64,
     pub binding: Option<native_resume::Binding>,
     pub previous_selection: AgentSelection,
-    phase: (u32, u64),
+    pub(super) phase: (u32, u64),
+    pub(super) workspace: bool,
 }
 
 fn phase(c: &Connection, build: &str) -> Result<Option<(u32, u64)>> {
@@ -441,7 +442,7 @@ fn phase(c: &Connection, build: &str) -> Result<Option<(u32, u64)>> {
     .optional()
 }
 
-fn dependencies(c: &Connection, build: &str, slice: &SliceDeclaration) -> Result<bool> {
+pub(super) fn dependencies(c: &Connection, build: &str, slice: &SliceDeclaration) -> Result<bool> {
     for dep in &slice.depends_on {
         if !c.query_row(
             "SELECT EXISTS(SELECT 1 FROM lifecycle_integrations
@@ -651,6 +652,7 @@ pub(super) fn claim(c: &Connection, slot: bool, paused: &[String]) -> Result<Opt
             }
             let job = Job {
                 binding: native_resume::binding(c, &run)?,
+                workspace: false,
                 previous_selection: previous,
                 run,
                 ledger: ledger.clone(),
@@ -662,6 +664,9 @@ pub(super) fn claim(c: &Connection, slot: bool, paused: &[String]) -> Result<Opt
                 generation,
                 phase,
             };
+            if !finalize {
+                super::workspace::capture(c, &job)?;
+            }
             if finalize && !valid(c, &job, "prepared")? {
                 continue;
             }
@@ -750,7 +755,11 @@ pub(super) fn valid(c: &Connection, job: &Job, expected: &str) -> Result<bool> {
         && c.query_row("SELECT EXISTS(SELECT 1 FROM codemode_runs WHERE scope='worker' AND conversation_id=?1 AND turn_id=?2)",
              params![key.attempt_id,job.run.operation_id],|r|r.get::<_,bool>(0))?;
     if authorized(c, &job.ledger.mission)?.as_ref() != Some(&job.ledger)
-        || phase(c, &key.build_id)? != Some(job.phase)
+        || (if job.workspace {
+            !super::workspace::running_authority(c, job)? || effective != initial
+        } else {
+            phase(c, &key.build_id)? != Some(job.phase)
+        })
         || !dependencies(c, &key.build_id, &job.run.slice)?
         || (effective != initial && !broadened)
         || !chat::valid(c, job)?
@@ -984,7 +993,8 @@ pub(super) fn finish(
     } else {
         None
     };
-    let completed_before_stop = user_pause
+    let completed_before_stop = !job.workspace
+        && user_pause
         && chatting
         && !unanswered
         && !granted

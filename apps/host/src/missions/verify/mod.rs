@@ -6,6 +6,8 @@ pub(crate) mod codemode;
 use crate::harnesses::codedb::evidence;
 mod git;
 mod http;
+mod native;
+mod recovery;
 mod review;
 mod snapshot_read;
 mod store;
@@ -170,6 +172,16 @@ impl Service {
                 .await
                 .is_ok_and(|p| s.matches(&p)),
         };
+        // Production Code Mode retries, including Mission Resume, use the
+        // very same exact-attempt proof/claim as the workspace route. A
+        // custom structured-only port retains its historical fixture contract.
+        if self.ports.codemode.is_some()
+            && matches!(&intent.action, Action::Resume | Action::Retry { .. })
+            && let Some(s) = before.as_ref()
+            && s.run.as_ref().is_some_and(|r| !r.leader)
+        {
+            return self.recover_command(intent, s.clone(), unchanged).await;
+        }
         self.db(true, move |db| intent.apply(db, before, unchanged))
             .await?
     }

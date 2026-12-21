@@ -166,20 +166,66 @@ impl Evidence {
 pub(crate) use crate::db::plan::RecoveryTarget as Target;
 pub(crate) type RecoveryFuture<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<T, String>> + Send>>;
+pub(crate) type ListHook = Arc<dyn Fn() -> RecoveryFuture<Vec<Value>> + Send + Sync>;
+pub(crate) type ResumeHook = Arc<dyn Fn(String, Target) -> RecoveryFuture<Value> + Send + Sync>;
+
+pub(crate) fn callbacks<S, L, R>(
+    owner: &S,
+    list: fn(S) -> L,
+    resume: fn(S, String, Target) -> R,
+) -> (ListHook, ResumeHook)
+where
+    S: Clone + Send + Sync + 'static,
+    L: std::future::Future<Output = std::result::Result<Vec<Value>, String>> + Send + 'static,
+    R: std::future::Future<Output = std::result::Result<Value, String>> + Send + 'static,
+{
+    let l = S::clone(owner);
+    let r = S::clone(owner);
+    (
+        Arc::new(move || Box::pin(list(l.clone()))),
+        Arc::new(move |id, t| Box::pin(resume(r.clone(), id, t))),
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct RoleRecovery {
-    pub captain_list: std::sync::Arc<dyn Fn() -> RecoveryFuture<Vec<Value>> + Send + Sync>,
-    pub captain_resume:
-        std::sync::Arc<dyn Fn(String, Target) -> RecoveryFuture<Value> + Send + Sync>,
-    pub leader_list: std::sync::Arc<dyn Fn() -> RecoveryFuture<Vec<Value>> + Send + Sync>,
-    pub leader_resume:
-        std::sync::Arc<dyn Fn(String, Target) -> RecoveryFuture<Value> + Send + Sync>,
+    pub captain_list: ListHook,
+    pub captain_resume: ResumeHook,
+    pub leader_list: ListHook,
+    pub leader_resume: ResumeHook,
+    pub worker_list: ListHook,
+    pub worker_resume: ResumeHook,
+    pub verify_list: ListHook,
+    pub verify_resume: ResumeHook,
+    pub subagent_list: ListHook,
+    pub subagent_resume: ResumeHook,
+    pub assessment_list: ListHook,
+    pub assessment_resume: ResumeHook,
 }
-fn scope(s: &str) -> bool {
-    matches!(s, "onboarding" | "captain" | "leader")
+
+impl RoleRecovery {
+    fn roles(&self) -> [(&'static str, &ListHook, &ResumeHook); 6] {
+        [
+            ("captain", &self.captain_list, &self.captain_resume),
+            ("leader", &self.leader_list, &self.leader_resume),
+            ("worker", &self.worker_list, &self.worker_resume),
+            ("verify", &self.verify_list, &self.verify_resume),
+            ("subagent", &self.subagent_list, &self.subagent_resume),
+            ("assessment", &self.assessment_list, &self.assessment_resume),
+        ]
+    }
+
+    fn resume_hook(&self, scope: &str) -> Option<&ResumeHook> {
+        self.roles()
+            .into_iter()
+            .find(|(name, _, _)| *name == scope)
+            .map(|(_, _, hook)| hook)
+    }
 }
 fn valid_row(row: &Value, expected: &str) -> bool {
-    row["scope"] == expected
+    // Disallow leaking a private owner's extra fields into workspace discovery.
+    row.as_object().is_some_and(|fields| fields.len() == 6)
+        && row["scope"] == expected
         && row["mission_id"].as_str().is_some_and(valid_id)
         && row["attempt_id"].as_str().is_some_and(valid_id)
         && row["title"].as_str().is_some_and(|s| !s.trim().is_empty())
@@ -323,20 +369,25 @@ async fn list(State(service): State<Service>) -> Response {
     let roles = service.role_recovery.clone();
     let rows = blocking(move || {
         let conn = db::open(service.root.join("host.sqlite3"), db::Policy::Observation)?;
-        let mut rows = conn.prepare(
-            "SELECT m.mission_id,p.project_id,p.name FROM onboarding_missions m
-            JOIN projects p USING(project_id) JOIN project_onboarding o USING(project_id)
-            WHERE json_extract(o.document,'$.state')='failed' ORDER BY m.mission_id",
-        )?;
+        // Materialize and drop the read statement first. reason() may inspect the
+        // provider's private runtime on disk; don't pin a WAL snapshot across it.
+        let candidates = {
+            let mut stmt = conn.prepare(
+                "SELECT m.mission_id,p.project_id,p.name FROM onboarding_missions m
+                 JOIN projects p USING(project_id) JOIN project_onboarding o USING(project_id)
+                 WHERE json_extract(o.document,'$.state')='failed' ORDER BY m.mission_id",
+            )?;
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         let mut items = vec![];
-        for row in rows.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })? {
-            let (mission, project, name) = row?;
+        for (mission, project, name) in candidates {
             if active.contains(&project) || !valid_id(&mission) {
                 continue;
             }
@@ -359,11 +410,11 @@ async fn list(State(service): State<Service>) -> Response {
     response(
         async {
             let mut items = rows?;
+            if items.iter().any(|row| !valid_row(row, "onboarding")) {
+                return Err(Error::Store);
+            }
             if let Some(roles) = roles {
-                for (role, list) in [
-                    ("captain", roles.captain_list),
-                    ("leader", roles.leader_list),
-                ] {
+                for (role, list, _) in roles.roles() {
                     let more = list().await.map_err(|_| Error::Store)?;
                     if more.iter().any(|r| !valid_row(r, role)) {
                         return Err(Error::Store);
@@ -395,8 +446,12 @@ async fn resume(
     if !valid_id(&sub.request_id)
         || sub.items.is_empty()
         || sub.items.iter().any(|t| {
-            !scope(&t.scope)
-                || (t.scope != "onboarding" && service.role_recovery.is_none())
+            (t.scope != "onboarding"
+                && service
+                    .role_recovery
+                    .as_ref()
+                    .and_then(|roles| roles.resume_hook(&t.scope))
+                    .is_none())
                 || !valid_id(&t.mission_id)
                 || !valid_id(&t.attempt_id)
         })
@@ -448,50 +503,84 @@ async fn process(service: Service, sub: Submission) -> Result<Value> {
     .await?;
     let mut results = Vec::new();
     for target in sub.items {
-        let result = match target.scope.as_str() {
-            "onboarding" => one(&service, sub.request_id.clone(), target.clone()).await?,
-            role => {
-                let hooks = service.role_recovery.as_ref().ok_or(Error::Store)?;
-                let hook = match role {
-                    "captain" => &hooks.captain_resume,
-                    "leader" => &hooks.leader_resume,
-                    _ => return Err(Error::Invalid),
-                };
-                hook(sub.request_id.clone(), target.clone())
-                    .await
-                    .map_err(|_| Error::Store)?
+        // Replays need not enter a role (or even have its provider available).
+        // A failed callback can have committed before the transport failed.
+        let saved = stored(&service, &sub.request_id, &target).await?;
+        let result = if let Some(value) = saved {
+            value
+        } else {
+            let returned = match target.scope.as_str() {
+                "onboarding" => one(&service, sub.request_id.clone(), target.clone()).await?,
+                scope => {
+                    let hook = service
+                        .role_recovery
+                        .as_ref()
+                        .and_then(|r| r.resume_hook(scope))
+                        .ok_or(Error::Invalid)?;
+                    hook(sub.request_id.clone(), target.clone())
+                        .await
+                        .map_err(|_| Error::Store)?
+                }
+            };
+            // A result from the wrong registration, or an uncommitted synthetic
+            // success, must not resolve the Client's persisted request.
+            let durable = stored(&service, &sub.request_id, &target)
+                .await?
+                .ok_or(Error::Store)?;
+            if returned != durable {
+                return Err(Error::Store);
             }
+            durable
         };
-        if result["scope"] != target.scope
-            || result["mission_id"] != target.mission_id
-            || result["attempt_id"] != target.attempt_id
-            || !match result["outcome"].as_str() {
-                Some("resumed") => result.get("reason").is_some_and(Value::is_null),
-                Some("blocked" | "stale") => result["reason"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()),
-                _ => false,
-            }
-        {
-            return Err(Error::Store);
-        }
         results.push(result);
     }
     Ok(json!({"request_id":sub.request_id, "results":results}))
 }
 
+async fn stored(service: &Service, request: &str, target: &Target) -> Result<Option<Value>> {
+    let root = service.root.clone();
+    let request = request.to_owned();
+    let target = target.clone();
+    blocking(move || {
+        let c = db::open(root.join("host.sqlite3"), db::Policy::Observation)?;
+        receipt(&c, &request, &target)
+    })
+    .await
+}
+
 fn receipt(c: &Connection, id: &str, t: &Target) -> Result<Option<Value>> {
-    Ok(c.query_row(
-        "SELECT outcome,reason FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
+    // Scope lives in the immutable request, not the five-column legacy result.
+    // Check the whole tuple even on an internal call with a cached result.
+    let member: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_recovery_requests q,json_each(q.targets) j
+         WHERE q.request_id=?1 AND json_extract(j.value,'$.scope')=?2
+         AND json_extract(j.value,'$.mission_id')=?3 AND json_extract(j.value,'$.attempt_id')=?4)",
+        (id, &t.scope, &t.mission_id, &t.attempt_id),
+        |r| r.get(0),
+    )?;
+    if !member {
+        return Err(Error::Store);
+    }
+    let saved = c.query_row(
+        "SELECT attempt_id,outcome,reason FROM workspace_recovery_results WHERE request_id=? AND mission_id=?",
         (id, &t.mission_id),
-        |r| {
-            Ok(
-                json!({"scope":"onboarding","mission_id":t.mission_id,"attempt_id":t.attempt_id,
-        "outcome":r.get::<_,String>(0)?,"reason":r.get::<_,Option<String>>(1)?}),
-            )
-        },
-    )
-    .optional()?)
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+    ).optional()?;
+    let Some((attempt, outcome, reason)) = saved else {
+        return Ok(None);
+    };
+    let valid = match outcome.as_str() {
+        "resumed" => reason.is_none(),
+        "blocked" | "stale" => reason.as_ref().is_some_and(|s| !s.trim().is_empty()),
+        _ => false,
+    };
+    if attempt != t.attempt_id || !valid {
+        return Err(Error::Store);
+    }
+    Ok(Some(
+        json!({"scope":t.scope, "mission_id":t.mission_id, "attempt_id":attempt,
+        "outcome":outcome, "reason":reason}),
+    ))
 }
 
 async fn one(service: &Service, request: String, target: Target) -> Result<Value> {

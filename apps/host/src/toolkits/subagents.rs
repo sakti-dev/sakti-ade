@@ -5,7 +5,8 @@ use crate::db;
 #[cfg(test)]
 use crate::projects::git;
 #[cfg(test)]
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, OptionalExtension};
 use rusqlite::{Error, params};
 #[cfg(test)]
 use sakti_runtime_contract::prompts;
@@ -485,7 +486,7 @@ struct ChildSpec {
 }
 use super::codemode::{
     CodemodeRegistry,
-    port::{CodemodePortConfig, codemode_port, render_turn_instructions},
+    port::{CodemodePortConfig, codemode_port_with_session, render_turn_instructions},
     roles::{CodemodeRole, capabilities},
     supervisor::{CALL_ORDINAL, NoopEvents, Supervisor},
 };
@@ -576,7 +577,7 @@ pub(crate) async fn run_codemode_subagent(
     args: Value,
     cancel: watch::Receiver<bool>,
 ) -> Result<Value, String> {
-    run_child(
+    run_bound(
         host,
         supervisor,
         parent_scope,
@@ -585,10 +586,11 @@ pub(crate) async fn run_codemode_subagent(
         parent_policy,
         args,
         cancel,
-        Arc::new(codemode_port),
+        Arc::new(codemode_port_with_session),
     )
     .await
 }
+#[cfg(test)]
 pub(crate) type BindChild = Arc<
     dyn Fn(
             &super::Harnesses,
@@ -599,6 +601,7 @@ pub(crate) type BindChild = Arc<
         + Send
         + Sync,
 >;
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "Internal bound runner allows a deterministic provider in acceptance tests"
@@ -611,8 +614,63 @@ pub(crate) async fn run_child(
     parent_selection: AgentSelection,
     parent_policy: &PathPolicy,
     args: Value,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
     bind_child: BindChild,
+) -> Result<Value, String> {
+    run_bound(
+        host,
+        supervisor,
+        parent_scope,
+        parent_turn_id,
+        parent_selection,
+        parent_policy,
+        args,
+        cancel,
+        Arc::new(move |h, id, selection, config, _| bind_child(h, id, selection, config)),
+    )
+    .await
+}
+
+use super::codemode::supervisor::DomainDispatcher;
+use crate::plan::native::{NativePlan, PiPreOffer};
+use std::path::{Path, PathBuf};
+mod continuity;
+mod recovery;
+pub(crate) use continuity::grant_current;
+#[cfg_attr(
+    test,
+    allow(
+        unused_imports,
+        reason = "Standalone harness tests do not mount the workspace router"
+    )
+)]
+pub(crate) use recovery::{list_workspace_recovery, resume_workspace_recovery};
+type SessionBinder = Arc<
+    dyn Fn(
+            &super::Harnesses,
+            &str,
+            AgentSelection,
+            CodemodePortConfig,
+            Option<NativePlan>,
+        ) -> sakti_runtime_contract::RunPort
+        + Send
+        + Sync,
+>;
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Provider port and exact immutable assignment are independent"
+)]
+async fn run_bound(
+    host: &super::Harnesses,
+    supervisor: &Supervisor,
+    parent_scope: Scope,
+    parent_turn_id: &str,
+    parent_selection: AgentSelection,
+    parent_policy: &PathPolicy,
+    args: Value,
+    cancel: watch::Receiver<bool>,
+    bind: SessionBinder,
 ) -> Result<Value, String> {
     if matches!(
         parent_policy.role,
@@ -637,147 +695,39 @@ pub(crate) async fn run_child(
     ) {
         return Err("Parent scope mismatch".into());
     }
-    let deadline = Instant::now() + RUN_TIMEOUT;
-    let host = host.clone();
-    let supervisor = supervisor.clone();
     let parent = parent_turn_id.to_owned();
     let ordinal = CALL_ORDINAL.try_with(|v| *v).ok();
-    let parent_conversation = super::codemode::supervisor::PARENT_CONVERSATION
+    let conversation = super::codemode::supervisor::PARENT_CONVERSATION
         .try_with(Clone::clone)
-        .ok();
-    let fence = super::codemode::supervisor::PARENT_DOMAIN
+        .unwrap_or_default();
+    let owner = super::codemode::supervisor::PARENT_DOMAIN
         .try_with(Arc::clone)
         .ok();
-    let (lifetime, mut dropped) = watch::channel(false);
-    let owned=tokio::spawn(async move {
-        let root=host.root();let id=Uuid::new_v4().to_string();
-        let store=root.join("host.sqlite3");let scope=parent_scope.key();
-        let started_ms=db::activity::now();
-        let title=spec.title.clone().unwrap_or_else(||spec.task.chars().take(96).collect());
-        let prompt=spec.handoff.as_deref().map_or_else(||spec.task.clone(),|h|format!("{}\n\nContext from parent:\n{h}",spec.task));
-        {
-            let (id,store,prompt,stop,title,parent)=(id.clone(),store.clone(),prompt.clone(),cancel.clone(),title.clone(),parent.clone());
-            let preset=spec.preset.clone();
-            tokio::task::spawn_blocking(move||->Result<(),String>{
-                let c=db::open(store,db::Policy::Worker).map_err(|_|"Store unavailable")?;
-                let tx=db::begin_immediate(&c).map_err(|_|"Store unavailable")?;
-                if *stop.borrow() || stop.has_changed().is_err(){return Err("Parent stopped".into());}
-                let n:usize=tx.query_row("SELECT count(*) FROM subagent_runs WHERE parent_scope=? AND parent_id=?",params![scope,parent],|r|r.get(0)).map_err(|_|"Store unavailable")?;
-                if n>=MAX_CHILDREN{return Err("subagent_limit".into());}
-                tx.execute("INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms) VALUES(?,?,?,?,?,?,?,?,'running',?)",
-                    params![id,scope,parent,ordinal,preset,args.to_string(),title,prompt,started_ms]).map_err(|_|"Duplicate or unavailable child")?;
-                tx.commit().map_err(|_|"Store unavailable".into())
-            }).await.map_err(|_|"Store unavailable")??;
-        }
-        if let Some(conv) = &parent_conversation {
-            host.ws_publish(
-                super::codemode::supervisor::ws_scope(parent_scope),
-                conv,
-                &parent,
-                sakti_protocol::CodemodeWsEvent::SubagentUpdated {
-                    ordinal,
-                    run: sakti_protocol::SubagentRun {
-                        id: id.clone(),
-                        preset: spec.preset.clone(),
-                        title: title.clone(),
-                        task: prompt.clone(),
-                        reply: String::new(),
-                        status: sakti_protocol::ToolStatus::Running,
-                        started_ms,
-                        ended_ms: None,
-                    },
-                },
-            );
-        }
-        let cwd=root.join(format!("subagent-{id}"));
-        let started=fs::DirBuilder::new().mode(0o700).create(&cwd).is_ok();
-        let (status,reply,truncated)=if started {
-            let cfg=CodemodePortConfig {scope:Scope::Subagent,conversation_id:id.clone(),turn_id:id.clone(),policy,registry:Arc::new(CodemodeRegistry::default()),domain:fence.map(|parent|Arc::new(ParentFence(parent)) as Arc<dyn super::codemode::supervisor::DomainDispatcher>),index:None,events:Arc::new(NoopEvents),supervisor};
-            let instructions=render_turn_instructions(&cfg,"sakti_codemode");
-            let port=bind_child(&host,&id,parent_selection.clone(),cfg);
-            let req=RunRequest{attempt_id:id.clone(),data_dir:root,cwd:cwd.clone(),selection:parent_selection,purpose:RunPurpose::Subagent,history:vec![],instructions,prompt:prompt.clone()};
-            let (tx,mut rx)=mpsc::channel(16);let (stop,token)=watch::channel(false);
-            let producer=port(req,tx,token);
-            let drain=async {
-                let mut reply=String::new();let mut n=0;let mut cut=false;let mut saved:Option<Instant>=None;
-                while let Some(RunEvent::TextDelta(delta))=rx.recv().await {
-                    for c in delta.chars(){if n>=MAX_REPLY{cut=true;break;}reply.push(c);n+=1;}
-                    if saved.is_none_or(|last|last.elapsed()>=Duration::from_millis(200)){
-                        saved=Some(Instant::now());let (store,id,reply)=(store.clone(),id.clone(),reply.clone());
-                        let _=tokio::task::spawn_blocking(move||{let db=db::open(store,db::Policy::Delivery)?;
-                            db.execute("UPDATE subagent_runs SET reply=?2 WHERE id=?1 AND status='running'",params![id,reply])
-                        }).await;
-                    }
-                }(reply,cut)
-            };
-            let both=async{tokio::join!(producer,drain)};tokio::pin!(both);
-            let (aborted,(done,(reply,truncated)))=tokio::select!{ biased;
-                _=async { drop(cancel.wait_for(|v| *v).await); }=>{stop.send_replace(true);(true,both.await)},
-                _=dropped.changed()=>{stop.send_replace(true);(true,both.await)},
-                _=tokio::time::sleep_until(deadline)=>{stop.send_replace(true);(true,both.await)},
-                result=&mut both=>(false,result),
-            };
-            let _=fs::remove_dir(&cwd);
-            (if aborted{"interrupted"}else if done.is_ok() && !reply.trim().is_empty(){"completed"}else{"failed"},reply,truncated)
-        }else{("failed",String::new(),false)};
-        let value=json!({"summary":reply,"child_run_id":id,"truncated":truncated});
-        let stored=value.to_string();
-        let ended_ms=db::activity::now().max(started_ms);
-        let (done_id,done_reply)=(id.clone(),reply.clone());
-        tokio::task::spawn_blocking(move||->rusqlite::Result<()> {
-            let c=db::open(store,db::Policy::Delivery)?;let tx=db::begin_immediate(&c)?;
-            db::activity::finish(&tx,Scope::Subagent,&done_id)?;
-            if tx.execute("UPDATE subagent_runs SET status=?2,reply=?3,result_json=?4,ended_ms=max(started_ms,?5) WHERE id=?1 AND status='running'",params![done_id,status,done_reply,stored,ended_ms])?!=1{return Err(Error::InvalidQuery);}
-            tx.commit()
-        }).await.map_err(|_|"Child receipt unavailable")?.map_err(|_|"Child receipt unavailable")?;
-        if let Some(conv) = &parent_conversation {
-            host.ws_publish(
-                super::codemode::supervisor::ws_scope(parent_scope),
-                conv,
-                &parent,
-                sakti_protocol::CodemodeWsEvent::SubagentUpdated {
-                    ordinal,
-                    run: sakti_protocol::SubagentRun {
-                        id,
-                        preset: spec.preset,
-                        title,
-                        task: prompt,
-                        reply,
-                        status: if status == "completed" {
-                            sakti_protocol::ToolStatus::Completed
-                        } else if status == "interrupted" {
-                            sakti_protocol::ToolStatus::Interrupted
-                        } else {
-                            sakti_protocol::ToolStatus::Failed
-                        },
-                        started_ms,
-                        ended_ms: Some(ended_ms),
-                    },
-                },
-            );
-        }
-        if status=="completed"{Ok(value)}else{Err(format!("Child {status}"))}
-    }).await;
-    drop(lifetime);
-    owned.map_err(|_| "Child supervisor interrupted".to_string())?
-}
-
-struct ParentFence(Arc<dyn super::codemode::supervisor::DomainDispatcher>);
-impl super::codemode::supervisor::DomainDispatcher for ParentFence {
-    fn names(&self, _: CodemodeRole) -> Vec<String> {
-        vec![]
-    }
-    fn current(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
-        self.0.current()
-    }
-    fn dispatch<'a>(
-        &'a self,
-        _: CodemodeRole,
-        _: &'a str,
-        _: Value,
-        _: watch::Receiver<bool>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>
-    {
-        Box::pin(async { Err("No child domain tools".into()) })
-    }
+    let id = Uuid::new_v4().to_string();
+    let (wake, incoming) = mpsc::channel(1);
+    let (life, dropped) = watch::channel(false);
+    let lease = Arc::new(continuity::Live {
+        host: host.clone(),
+        supervisor: supervisor.clone(),
+        id,
+        parent_scope,
+        parent,
+        selection: parent_selection,
+        args,
+        policy,
+        parent_policy: Arc::new(parent_policy.clone()),
+        owner,
+        ordinal,
+        conversation,
+        cancel,
+        dropped,
+        wake,
+        bind,
+        started: db::activity::now(),
+        deadline: Instant::now() + RUN_TIMEOUT,
+    });
+    // Dropping the original tool call revokes its child. An HTTP receipt, alone, is not a parent.
+    let result = tokio::spawn(continuity::run(lease, incoming)).await;
+    drop(life);
+    result.map_err(|_| "Child supervisor interrupted".to_owned())?
 }

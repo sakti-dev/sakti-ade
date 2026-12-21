@@ -766,7 +766,7 @@ pub(super) fn dispatch(c: &Connection, job: &Job, turn: Option<&Turn>) -> DbResu
         "UPDATE worker_runs SET dispatch='dispatched'
          WHERE operation_id=? AND dispatch='unknown' AND reaped=0
            AND (?=0 OR process_group IS NOT NULL)",
-        params![run.operation_id, chat],
+        params![run.operation_id, chat || job.workspace],
     )? != 1
     {
         return Ok(false);
@@ -821,4 +821,10 @@ pub(super) fn advance(c: &Connection, job: &Job, turn: &Turn, oid: &str) -> DbRe
         return Err(Error::InvalidQuery);
     }
     Ok(())
+}
+
+impl Binding {
+    pub(super) fn recovers(&self, operation: &str) -> bool {
+        self.clean && !self.stopped && self.operation == operation && self.recovery.is_some()
+    }
 }

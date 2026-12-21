@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 pub(in super::super::super) struct Binding<'a> {
     guard: Guard,
+    review_role: Option<&'static str>,
     selection: &'a AgentSelection,
     pub plan: &'a NativePlan,
     pub runtime: String,
@@ -28,7 +29,6 @@ impl<'a> Binding<'a> {
         executable: &Path,
         grant: &'a toolkits::Grant,
     ) -> Result<Option<Self>, E> {
-        use toolkits::codemode::roles::CodemodeRole::*;
         command.env_remove("SAKTI_VIBE_CONTINUITY_SESSION");
         let Some((selection, plan)) = grant.native_plan() else {
             return Ok(None);
@@ -36,10 +36,8 @@ impl<'a> Binding<'a> {
         let Some(delivery) = plan.delivery else {
             return Ok(None);
         };
-        if !matches!(
-            grant.codemode_role(),
-            Some(ProjectOnboarding | Captain | LeaderSpecify | LeaderBuild | LeaderDone)
-        ) || plan.required_onboarding_identity.is_some()
+        if grant.continuity_role().is_none()
+            || plan.required_onboarding_identity.is_some()
             || plan.completed.get().is_some()
             || plan.observation.get().is_some()
             || selection.configuration.agent_id != rec.key()
@@ -76,6 +74,7 @@ impl<'a> Binding<'a> {
         );
         Ok(Some(Self {
             guard,
+            review_role: grant.review_session(),
             selection,
             plan,
             runtime,
@@ -153,10 +152,17 @@ impl<'a> Binding<'a> {
         domain: &Value,
     ) -> Result<String, E> {
         let identity = rpc.call("_identity/read", json!({"sessionId":id})).await?;
-        plan::identity(
-            &identity,
-            &json!(["sakti.vibe.codemode.v1", domain, self.guard.profile_stamp]),
-        )
+        // Existing Wave 2 account domains must remain byte-for-byte unchanged.
+        let domain = match self.review_role {
+            Some(role) => json!([
+                "sakti.vibe.review.v1",
+                role,
+                domain,
+                self.guard.profile_stamp
+            ]),
+            None => json!(["sakti.vibe.codemode.v1", domain, self.guard.profile_stamp]),
+        };
+        plan::identity(&identity, &domain)
     }
 
     pub(in super::super::super) fn persist(

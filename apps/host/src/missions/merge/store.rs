@@ -660,8 +660,115 @@ pub(super) fn snapshot(db: &Connection, mid: &str) -> Res<Value> {
         projects.push(json!({"project_id":p.project_id,"state":status,
             "merged_commit":merged,"error_code":error}));
     }
-    Ok(
-        json!({"review_id":current,"operation_id":op.as_ref().map(|o| &o.0),"state":state,
-        "projects":projects}),
-    )
+    let mut body = json!({"review_id":current,"operation_id":op.as_ref().map(|o| &o.0),"state":state,
+        "projects":projects});
+    if let Some((id,_,_))=&op
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='assessment_advisories')",[],|r|r.get::<_,bool>(0))? {
+        let history=db.prepare("SELECT a.id,a.previous,a.state,a.partial FROM assessment_attempts a JOIN assessment_sessions s ON s.id=a.session
+            WHERE s.parent=? AND s.kind='merge' ORDER BY a.rowid")?.query_map([id],|r|Ok(json!({"attempt_id":r.get::<_,String>(0)?,
+                "previous_attempt_id":r.get::<_,Option<String>>(1)?,"state":r.get::<_,String>(2)?,"text":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if !history.is_empty(){body["assessment_attempts"]=json!(history);}
+        if assessment_input(db,id,true)?.is_some()
+            && let Some(raw)=db.query_row("SELECT result FROM assessment_advisories WHERE parent=?",[id],|r|r.get::<_,String>(0)).optional()?{
+            body["assessment_advice"]=decode::<Value>(&raw)?;
+        }
+    }
+    Ok(body)
+}
+
+/// Rebuild the exact advisory input without taking merge authority. A resumed assessment
+/// accepts only the parked operation's immediate successor version, never a later approval.
+pub(crate) fn assessment_input(
+    db: &Connection,
+    op: &str,
+    parked: bool,
+) -> rusqlite::Result<Option<(super::RepairRequest, String)>> {
+    let row=db.query_row("SELECT o.mission_id,o.review_id,o.authority,o.claimed_version,o.repair_project,s.evidence_json
+        FROM mission_merge_operations o JOIN mission_merge_steps s ON s.operation_id=o.operation_id AND s.project_id=o.repair_project
+        WHERE o.operation_id=?1 AND ((?2=0 AND o.state='running' AND s.state='repairing')
+            OR (?2=1 AND o.state='awaiting_approval' AND s.state='aborted' AND s.error_code='assessment_parked'))
+        AND NOT EXISTS(SELECT 1 FROM mission_merge_operations newer WHERE newer.build_id=o.build_id AND newer.seq>o.seq)",
+        params![op,parked],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,
+            r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
+    let Some((mid, review, raw, claimed, project, evidence)) = row else {
+        return Ok(None);
+    };
+    let (current, version) = match authority(db, &mid, &review, !parked) {
+        Ok(a) => a,
+        Err(e) if e.0 == DB.0 => return Err(rusqlite::Error::InvalidQuery),
+        Err(_) => return Ok(None),
+    };
+    let saved: Authority = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if current != saved || Some(version) != claimed.checked_add(i64::from(parked)) {
+        return Ok(None);
+    }
+    let evidence: super::Conflict =
+        serde_json::from_str(&evidence).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let receipts = match receipts(db, &current) {
+        Ok(r) => r,
+        Err(e) if e.0 == DB.0 => return Err(rusqlite::Error::InvalidQuery),
+        Err(_) => return Ok(None),
+    };
+    if receipts.contains_key(&project) {
+        return Ok(None);
+    }
+    let authority = serde_json::to_string(&(claimed, raw, receipts))
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(Some((
+        super::RepairRequest {
+            operation_id: op.to_owned(),
+            input: current.input,
+            project_id: project,
+            evidence,
+            leader: current.leader,
+        },
+        authority,
+    )))
+}
+
+/// The assessment sees only frozen evidence. Check the underlying pins separately without
+/// retaining any SQLite lock and without constructing a merge candidate or writing a ref.
+pub(crate) async fn assessment_pins(
+    root: std::path::PathBuf,
+    op: String,
+    parked: bool,
+    stop: super::Stop,
+) -> bool {
+    let data = root.clone();
+    let snapshot = tokio::task::spawn_blocking(move || -> Res<_> {
+        let mut db = connect(&data)?;
+        let tx = db.transaction()?;
+        if assessment_input(&tx, &op, parked)?.is_none() {
+            return Err(STALE);
+        }
+        let saved: String = tx.query_row(
+            "SELECT authority FROM mission_merge_operations WHERE operation_id=?",
+            [&op],
+            |r| r.get(0),
+        )?;
+        let scope: Authority = decode(&saved)?;
+        let done = receipts(&tx, &scope)?;
+        tx.commit()?;
+        Ok((scope, done))
+    })
+    .await;
+    let Ok(Ok((scope, done))) = snapshot else {
+        return false;
+    };
+    for (m, p) in scope.members.iter().zip(&scope.input.projects) {
+        let expected = root
+            .join("missions")
+            .join(&scope.input.build.mission_id)
+            .join("worktrees")
+            .join(&m.project);
+        if super::stopping(&stop)
+            || m.tree != expected
+            || super::git::inspect(m, p, done.get(&m.project), &stop)
+                .await
+                .is_err()
+        {
+            return false;
+        }
+    }
+    !super::stopping(&stop)
 }

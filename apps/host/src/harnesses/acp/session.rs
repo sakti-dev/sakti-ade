@@ -427,12 +427,29 @@ pub(in super::super) async fn exchange_codemode(
             }
             read_only_settings(rpc, input.config)
         };
-        let rendered = binding
-            .map(|binding| {
+        // Unbound Vibe can use an isolated one-shot session, but all review
+        // payloads still use the same escaped data envelope. A selected
+        // checkpoint may never fall through to a different conversation.
+        let delivery_plan = if let Some(b) = binding {
+            Some((b.delivery, b.plan))
+        } else if grant.review_session().is_some() {
+            let (_, plan) = grant.native_plan().ok_or(E::PolicyUnsupported)?;
+            let delivery = plan.delivery.ok_or(E::PolicyUnsupported)?;
+            if plan.previous.is_some()
+                || delivery != crate::plan::native::InstructionDelivery::FallbackInitial
+            {
+                return Err(E::PolicyUnsupported);
+            }
+            Some((delivery, plan))
+        } else {
+            None
+        };
+        let rendered = delivery_plan
+            .map(|(delivery, plan)| {
                 providers::vibe::continuity::render(
                     &input.prompt,
-                    binding.delivery,
-                    binding.plan.turn_context.as_deref(),
+                    delivery,
+                    plan.turn_context.as_deref(),
                 )
             })
             .transpose()?;
@@ -467,15 +484,15 @@ pub(in super::super) async fn exchange_codemode(
             }
         }
         if !grant.private_instructions() {
-            if let (Some(binding), Some(rendered)) = (binding, &rendered) {
+            if let (Some((delivery, plan)), Some(rendered)) = (delivery_plan, &rendered) {
                 input
                     .record_continuity(
                         root,
                         prompt,
                         model.as_deref(),
                         input.prompt[0]["text"].as_str(),
-                        binding.delivery,
-                        binding.plan.refresh_reason.as_deref(),
+                        delivery,
+                        plan.refresh_reason.as_deref(),
                         rendered.transition,
                     )
                     .await;
@@ -487,7 +504,7 @@ pub(in super::super) async fn exchange_codemode(
         // Set BEFORE the first prompt byte can reach the process.
         grant.confirm_index().await?;
         grant.worker_gate(None).await?;
-        if binding.is_some() && !grant.active().await {
+        if (binding.is_some() || grant.review_session().is_some()) && !grant.active().await {
             return Err(E::PolicyUnsupported);
         }
         sent.store(true, Ordering::Release);

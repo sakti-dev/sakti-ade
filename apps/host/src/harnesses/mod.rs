@@ -66,6 +66,7 @@ struct Inner {
     root: PathBuf,
     scripts: Arc<toolkits::scripts::Scripts>,
     indexes: Arc<toolkits::codedb_turns::Indexes>,
+    assessment_owners: OnceLock<toolkits::codemode::assessment::Owners>,
     ws: OnceLock<toolkits::codemode::supervisor::WsPublish>,
     mutation: tokio::sync::Mutex<()>,
     stop: watch::Sender<bool>,
@@ -89,6 +90,7 @@ pub(crate) fn open(data_dir: &Path) -> Result<Harnesses, String> {
     Ok(Harnesses(Arc::new(Inner {
         scripts: toolkits::scripts::Scripts::open(root.clone()),
         indexes: Arc::default(),
+        assessment_owners: OnceLock::new(),
         ws: OnceLock::new(),
         root,
         mutation: tokio::sync::Mutex::new(()),
@@ -214,6 +216,9 @@ impl Harnesses {
                         roles::codemode_ready(rec.key()).map_err(pre)?;
                     }
                     if let Some(grant) = &tools {
+                        if grant.review_session().is_some() && !grant.active().await {
+                            return Err(pre(E::PolicyUnsupported));
+                        }
                         grant
                             .prepare_index(&h.0.indexes, stop.clone(), h.0.stop.subscribe())
                             .await
@@ -238,6 +243,13 @@ impl Harnesses {
                     .map_err(pre)?;
                     let role = roles::Route::admit(&req, rec, tools.as_deref()).map_err(pre)?;
                     let purpose = match req.purpose {
+                        RunPurpose::Proposal | RunPurpose::Specify
+                            if tools
+                                .as_ref()
+                                .is_some_and(|g| g.review_session() == Some("assessment")) =>
+                        {
+                            Some("assessment")
+                        }
                         RunPurpose::Plan if tools.is_none() => None,
                         RunPurpose::Plan => Some("captain"),
                         RunPurpose::Specify => Some("leader"),

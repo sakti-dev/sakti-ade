@@ -2,7 +2,7 @@
 //! audited dispatcher per locked Host data root, joined at shutdown.
 mod http;
 mod leader;
-pub(crate) use leader::tools;
+pub(crate) use leader::{assessment_owner, tools};
 mod store;
 mod wire;
 

@@ -20,6 +20,7 @@ mod runtime;
 mod slots;
 pub(crate) use slots::{Operation as WorkerSlot, SlotController};
 mod store;
+pub(crate) mod workspace;
 
 use crate::{
     builds::git,
@@ -131,6 +132,7 @@ pub(crate) struct Service {
     port: WorkerPort,
     native: native_resume::Gate,
     pump: Arc<Mutex<()>>,
+    workspace_jobs: Arc<std::sync::Mutex<std::collections::VecDeque<store::Job>>>,
     slots: Arc<SlotController>,
 }
 
@@ -164,6 +166,7 @@ pub(crate) fn open_with_slots(
         db: slices::Store(Arc::new(root)),
         port,
         pump: Arc::default(),
+        workspace_jobs: Arc::default(),
         slots,
         native: native_resume::Gate::default(),
     })
@@ -215,8 +218,18 @@ impl Service {
                 let slot = permit.is_some();
                 let paused = self.slots.paused();
                 let latched = stop.clone();
-                match self
-                    .write(move |c| {
+                let exact = if slot {
+                    self.workspace_jobs
+                        .lock()
+                        .map_err(|_| "worker queue unavailable")?
+                        .pop_front()
+                } else {
+                    None
+                };
+                let claimed = if let Some(job) = exact {
+                    Ok(Some(job))
+                } else {
+                    self.write(move |c| {
                         if stopping(&latched) {
                             return Ok(None);
                         }
@@ -227,7 +240,8 @@ impl Service {
                         store::claim(c, slot, &paused)
                     })
                     .await
-                {
+                };
+                match claimed {
                     Ok(Some(mut job)) => {
                         job.run.data_root = self.db.0.as_ref().clone();
                         if job.finalize {

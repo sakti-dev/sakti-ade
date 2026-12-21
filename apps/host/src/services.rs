@@ -183,6 +183,13 @@ impl Services {
         let data = root.clone();
         let recovery_runtime = runtime.clone();
         let recovery_root = root.clone();
+        toolkits::codemode::assessment::install(
+            &runtime,
+            toolkits::codemode::assessment::Owners {
+                worker: worker_recovery::assessment_owner(),
+                merge: merge_assessment_owner(),
+            },
+        )?;
         let repair = merge_repair(plan.clone(), runtime.clone());
         let slots = Arc::new(worker_execution::SlotController::default());
         let backends = worker_production::backends(&runtime, slots.clone());
@@ -382,35 +389,71 @@ where
     })
 }
 
+fn merge_instructions(request: &mission_merge::RepairRequest) -> String {
+    format!(
+        "{}\n\nEvidence: {}",
+        prompts::with_common(prompts::MERGE_ASSESSMENT),
+        serde_json::json!({"review":request.input,"project_id":request.project_id,"conflict":request.evidence})
+    )
+}
+fn merge_submission(result: toolkits::Submitted) -> toolkits::Submission {
+    toolkits::Submission {
+        name: "assessment.submit_merge_candidate",
+        description: "Submit an existing equivalent commit identified in the conflict evidence.",
+        schema: serde_json::json!({"type":"object","additionalProperties":false,
+            "required":["candidate_commit"],"properties":{"candidate_commit":{"type":"string"}}}),
+        validate: Arc::new(|v| {
+            v.as_object().is_some_and(|m| m.len() == 1)
+                && v["candidate_commit"].as_str().is_some_and(builds::git::oid)
+        }),
+        result,
+        human_approval: false,
+    }
+}
+fn merge_assessment_owner() -> toolkits::codemode::assessment::Owner {
+    use toolkits::codemode::assessment::{Assignment, Owner};
+    Owner {
+        external: Some(|root, op, parked, stop| {
+            Box::pin(mission_merge::assessment_pins(root, op, parked, stop))
+        }),
+        assignment: |c, op, parked| {
+            let Some((r, authority)) = mission_merge::assessment_input(c, op, parked)? else {
+                return Ok(None);
+            };
+            let Some(pins) =
+                toolkits::codemode::assessment::approved_inputs(c, &r.input.build.mission_id)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Assignment {
+                mission: r.input.build.mission_id.clone(),
+                selection: r.leader.clone(),
+                authority: format!("{pins}:{authority}"),
+                instructions: merge_instructions(&r),
+                prompt: "Assess the recorded merge conflict.".into(),
+            }))
+        },
+        submission: merge_submission,
+        // The original operation's advisory row is the sole publication. Never mark a
+        // candidate accepted, schedule a repair, change a phase, or touch a Git ref here.
+        publish: |c, parent, v| {
+            if mission_merge::assessment_input(c, parent, true)?.is_none()
+                || !(merge_submission(toolkits::Submitted::default()).validate)(v)
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(())
+        },
+    }
+}
 fn merge_repair(plan: Plan, runtime: Harnesses) -> mission_merge::RepairPort {
     Arc::new(move |request, stop| {
         let plan = plan.clone();
         let runtime = runtime.clone();
         Box::pin(async move {
-            let instructions = format!(
-                "{}\n\nEvidence: {}",
-                prompts::with_common(prompts::MERGE_ASSESSMENT),
-                serde_json::json!({
-                    "review": request.input,
-                    "project_id": request.project_id,
-                    "conflict": request.evidence,
-                }),
-            );
+            let instructions = merge_instructions(&request);
             let candidate = toolkits::Submitted::default();
-            let submission = toolkits::Submission {
-                name: "assessment.submit_merge_candidate",
-                description: "Submit an existing equivalent commit identified in the conflict evidence.",
-                schema: serde_json::json!({"type":"object", "additionalProperties":false,
-                    "required":["candidate_commit"],"properties":{"candidate_commit":{"type":"string"}}}),
-                validate: Arc::new(|args| {
-                    args.as_object().is_some_and(|value| value.len() == 1)
-                        && args["candidate_commit"]
-                            .as_str()
-                            .is_some_and(builds::git::oid)
-                }),
-                result: candidate.clone(),
-                human_approval: false,
-            };
+            let submission = merge_submission(candidate.clone());
             let (_, outcome) = plan
                 .harness
                 .isolated_with(
@@ -430,6 +473,12 @@ fn merge_repair(plan: Plan, runtime: Harnesses) -> mission_merge::RepairPort {
                     },
                 )
                 .await;
+            if outcome.is_err()
+                && toolkits::codemode::assessment::parkable(&runtime, request.operation_id.clone())
+                    .await
+            {
+                return Ok(mission_merge::RepairOutcome::AssessmentParked);
+            }
             outcome.map_err(|error| RunFailure {
                 code: match error {
                     PlanTurnErrorCode::HostInterrupted => RunErrorCode::Cancelled,

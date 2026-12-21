@@ -52,7 +52,7 @@ test("workspace recovery freezes the observed targets across navigation, loss an
   const bodies: string[] = [];
   const launches = new Set<string>();
   // Later roles can be displayed by a future Client but are never ours to resume.
-  let current = [first, second, third, blocked, { ...row(5, "Other role"), scope: "verify" }];
+  let current = [first, second, third, blocked, { ...row(5, "Other role"), scope: "future_role" }];
   const launch = (storage: Record<string, string>) =>
     open("../../../App.tsx", {
       ...desktop,
@@ -124,7 +124,7 @@ test("workspace recovery freezes the observed targets across navigation, loss an
   expect(bodies.length).toBe(1);
   await reopened.press("Retry same request");
   await reopened.waitFor("Mission " + id(1) + " · Recovery accepted");
-  await reopened.waitFor("Mission " + id(2) + " · Stale: Attempt changed.");
+  await reopened.waitFor("Captain · Stale: Attempt changed.");
   await reopened.waitFor("Mission " + id(3) + " · Blocked: Credentials expired.");
   await reopened.waitFor("Mobile setup · Blocked: Sign in first.");
   await reopened.waitFor("New setup · Eligible");
@@ -286,3 +286,103 @@ test("workspace recovery never silently truncates or saves an oversized batch", 
   expect(app.requests().every((req) => req.method === "GET")).toBe(true);
   app.dispose();
 });
+
+test("workspace recovery distinguishes same-Mission siblings across seven roles and keeps a lost decision frozen", async () => {
+  const scoped = (n: number, scope: RecoveryTarget["scope"]): RecoveryItem => ({
+    ...row(n, "Release"),
+    scope,
+  });
+  const original = [
+    scoped(1, "onboarding"),
+    scoped(2, "captain"),
+    scoped(3, "leader"),
+    scoped(4, "worker"),
+    scoped(5, "worker"),
+    scoped(6, "verify"),
+    scoped(7, "subagent"),
+    scoped(8, "assessment"),
+  ];
+  const excluded = { ...scoped(9, "worker"), state: "blocked", reason: "Stopped by user." };
+  let visible = [...original].reverse();
+  const bodies: string[] = [];
+  const launch = (storage: Record<string, string>) =>
+    open("../../../App.tsx", {
+      ...desktop,
+      storage,
+      network: {
+        ...network,
+        [list]: () => ({ body: { items: [...visible, excluded] } }),
+        [post]: (req) => {
+          bodies.push(req.body!);
+          const saved: ResumeAll = JSON.parse(req.body!);
+          if (bodies.length === 1) {
+            visible = [{ ...scoped(4, "worker"), attempt_id: id(99) }, scoped(10, "assessment")];
+            return { error: "Response lost after admission" };
+          }
+          return {
+            body: {
+              request_id: saved.request_id,
+              results: saved.items.map((v) => ({
+                ...v,
+                outcome:
+                  v.scope === "verify" ? "stale" : v.scope === "assessment" ? "blocked" : "resumed",
+                reason:
+                  v.scope === "verify"
+                    ? "New candidate."
+                    : v.scope === "assessment"
+                      ? "Parent ended."
+                      : null,
+              })),
+            },
+          };
+        },
+      },
+    });
+  const app = await launch({});
+  await app.waitFor("Workspace recovery · 8 eligible");
+  await app.waitFor("Subagent · Release · Eligible");
+  await app.waitFor("Worker · Release · Blocked: Stopped by user.");
+  await app.press("Resume All");
+  await app.waitFor("Retry same request");
+  expect(JSON.parse(bodies[0]).items).toEqual(
+    original.map(({ scope, mission_id, attempt_id }) => ({ scope, mission_id, attempt_id })),
+  );
+  const saved = { ...app.storage() };
+  app.dispose();
+  const again = await launch(saved);
+  await again.waitFor("Original request: 8 targets. New items are not included.");
+  await again.waitFor("Original target: Worker · " + id(4));
+  expect(bodies.length).toBe(1);
+  await again.press("Retry same request");
+  await again.waitFor("Verify · " + id(6) + " · Stale: New candidate.");
+  await again.waitFor("Assessment · " + id(8) + " · Blocked: Parent ended.");
+  expect(bodies[0]).toBe(bodies[1]);
+  expect(again.shows("id:plan-message")).toBe(true);
+  again.dispose();
+});
+
+const worker = { ...row(6, "Old"), scope: "worker" };
+const invalidLists = {
+  "duplicate known target": [worker, { ...worker, scope: "assessment" }],
+  "duplicate unknown target": [worker, { ...worker, scope: "future_scope" }],
+  "unexpected reason": [{ ...worker, reason: "Not eligible" }],
+  "missing blocker reason": [{ ...worker, state: "blocked", reason: null }],
+  "invalid attempt ID": [{ ...worker, attempt_id: "not-a-uuid" }],
+};
+
+for (const [description, rows] of Object.entries(invalidLists)) {
+  test(`workspace recovery rejects a discovery list with a ${description}`, async () => {
+    let current: unknown[] = [worker];
+    const app = await open("../../../App.tsx", {
+      ...desktop,
+      network: { ...network, [list]: () => ({ body: { items: current } }) },
+    });
+    await app.waitFor("Worker · Old · Eligible");
+    current = rows;
+    await app.wait(5100);
+    await app.waitFor("Showing the last confirmed list.");
+    expect(app.enabled("Resume All")).toBe(false);
+    expect(app.requests().every((req) => req.method === "GET")).toBe(true);
+    app.dispose();
+  });
+}

@@ -68,10 +68,11 @@ impl Target {
         store::mission_exists(db, &self.mission_id)?;
         let (build, public): (String, bool) = db
             .query_row(
-                "SELECT v.build_id,r.kind='review' AND a.run_id IS NULL
+                "SELECT v.build_id,r.kind='review' AND a.run_id IS NULL AND n.successor IS NULL
                  FROM verify_runs r JOIN lifecycle_reviews v USING(review_id)
                  JOIN build_authorizations b USING(build_id)
                  LEFT JOIN verify_chat_attempts a USING(run_id)
+                 LEFT JOIN verify_native_successors n ON n.successor=r.run_id
                  WHERE b.mission_id=? AND v.review_id=? AND r.run_id=?",
                 params![self.mission_id, self.review_id, self.run_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -328,9 +329,10 @@ pub(super) struct FollowUp {
 }
 
 pub(super) fn root(run: &Run) -> &str {
-    run.follow_up
-        .as_ref()
-        .map_or(run.id.as_str(), |q| q.root.as_str())
+    run.follow_up.as_ref().map_or_else(
+        || run.logical_root.as_deref().unwrap_or(&run.id),
+        |q| q.root.as_str(),
+    )
 }
 
 pub(super) fn assigned(db: &Connection, s: &Snapshot) -> Res<Option<FollowUp>> {

@@ -127,7 +127,7 @@ pub(super) fn catalog(role: &super::Role, skills: Option<&str>) -> Vec<Value> {
         )
     };
     let mut tools = match role {
-        Codemode(config) => return vec![super::codemode::port::descriptor_for(config)],
+        Codemode(config, _) => return vec![super::codemode::port::descriptor_for(config)],
         #[cfg(test)]
         Plan { .. } => vec![
             create_mission(),

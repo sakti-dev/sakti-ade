@@ -50,7 +50,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -64,9 +64,15 @@ struct Inner {
     root: PathBuf,
     mutation: Mutex<()>,
     stop: watch::Sender<bool>,
+    assessment_owners: OnceLock<toolkits::codemode::assessment::Owners>,
 }
-pub(crate) fn open(_: &Path) -> Result<Harnesses, String> {
-    panic!("no Plan bootstrap in a Worker adapter test")
+pub(crate) fn open(root: &Path) -> Result<Harnesses, String> {
+    Ok(Harnesses(Arc::new(Inner {
+        root: root.to_path_buf(),
+        mutation: Mutex::new(()),
+        stop: watch::channel(false).0,
+        assessment_owners: OnceLock::new(),
+    })))
 }
 impl Harnesses {
     pub(crate) fn root(&self) -> PathBuf {
@@ -150,11 +156,7 @@ impl Peer {
         let case = Case::new(&["api"]);
         let aid = case.reserve("api");
         let cwd = case.path(&aid);
-        let h = Harnesses(Arc::new(Inner {
-            root: case.data.clone(),
-            mutation: Mutex::new(()),
-            stop: watch::channel(false).0,
-        }));
+        let h = open(&case.data).unwrap();
         let dir = case
             .data
             .join("harnesses")

@@ -115,27 +115,51 @@ async fn run(data_dir: PathBuf) -> Result<(), String> {
             publish_hub.publish(scope, id, turn_id, event);
         }));
     let stop = host.stop.clone();
-    let captain = host.plan.clone();
-    let captain_resume = captain.clone();
-    let leader = services.specify.clone();
-    let leader_resume = leader.clone();
-    let recovery = onboarding::recovery::RoleRecovery {
-        captain_list: std::sync::Arc::new(move || {
-            let role = captain.clone();
-            Box::pin(async move { role.list_workspace_recovery().await })
-        }),
-        captain_resume: std::sync::Arc::new(move |id, target| {
-            let role = captain_resume.clone();
-            Box::pin(async move { role.resume_workspace_recovery(id, target).await })
-        }),
-        leader_list: std::sync::Arc::new(move || {
-            let role = leader.clone();
-            Box::pin(async move { role.list_workspace_recovery().await })
-        }),
-        leader_resume: std::sync::Arc::new(move |id, target| {
-            let role = leader_resume.clone();
-            Box::pin(async move { role.resume_workspace_recovery(id, target).await })
-        }),
+    use harnesses::toolkits::{codemode::assessment, subagents};
+    use onboarding::recovery::{RoleRecovery, callbacks};
+    let (captain_list, captain_resume) = callbacks(
+        &host.plan,
+        |role| async move { role.list_workspace_recovery().await },
+        |role, id, target| async move { role.resume_workspace_recovery(id, target).await },
+    );
+    let (leader_list, leader_resume) = callbacks(
+        &services.specify,
+        |role| async move { role.list_workspace_recovery().await },
+        |role, id, target| async move { role.resume_workspace_recovery(id, target).await },
+    );
+    let (worker_list, worker_resume) = callbacks(
+        &services.workers,
+        |role| async move { role.list_workspace_recovery().await },
+        |role, id, target| async move { role.resume_workspace_recovery(id, target).await },
+    );
+    let (verify_list, verify_resume) = callbacks(
+        &services.verify,
+        |role| async move { role.list_workspace_recovery().await },
+        |role, id, target| async move { role.resume_workspace_recovery(id, target).await },
+    );
+    let (subagent_list, subagent_resume) = callbacks(
+        &host.harnesses,
+        |role| async move { subagents::list_workspace_recovery(&role).await },
+        |role, id, target| async move { subagents::resume_workspace_recovery(&role, id, target).await },
+    );
+    let (assessment_list, assessment_resume) = callbacks(
+        &host.harnesses,
+        |role| async move { assessment::list_workspace_recovery(&role).await },
+        |role, id, target| async move { assessment::resume_workspace_recovery(&role, id, target).await },
+    );
+    let recovery = RoleRecovery {
+        captain_list,
+        captain_resume,
+        leader_list,
+        leader_resume,
+        worker_list,
+        worker_resume,
+        verify_list,
+        verify_resume,
+        subagent_list,
+        subagent_resume,
+        assessment_list,
+        assessment_resume,
     };
     let onboarding = onboarding::router_with_recovery(
         data_dir.clone(),

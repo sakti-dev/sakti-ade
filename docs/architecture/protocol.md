@@ -262,21 +262,22 @@ The live product protocol will deliver state updates and let a reconnecting Clie
 
 ### Explicit workspace recovery (v1)
 
-`GET /v1/workspace/recovery` lists interrupted work for the configured `onboarding`, `captain` and `leader` scopes. For example:
+`GET /v1/workspace/recovery` lists interrupted work for the configured `onboarding`, `captain`, `leader`, `worker`, `verify`, `subagent` and `assessment` scopes. For example:
 `{"items":[{"scope":"onboarding","mission_id":"<uuid>","attempt_id":"<uuid>","title":"API","state":"resumable","reason":null}]}`.
-Items are ordered by `mission_id`, at most one per target. Onboarding and Leader use the Mission UUID; Captain uses its persistent Host-specific workspace UUID even with no Projects. A `blocked` item always has a human-facing reason.
+Items are ordered by `mission_id`, at most one per target. Onboarding and Leader use the Mission UUID; Captain uses its persistent Host-specific workspace UUID even with no Projects. For Worker, Verify, subagent and assessment, `mission_id` is the persisted logical recovery target UUID, **not** the enclosing Mission. Sibling targets remain distinct. `attempt_id` always denotes the interrupted physical attempt. Neither ID grants authority or directs Client navigation. A `blocked` item always has a human-facing reason.
 Neither opening the workspace, refreshing this list, nor starting the Host dispatches a turn.
 
 On an explicit click, send `POST /v1/workspace/recovery/resume-all` with
 `{"request_id":"<uuid>","items":[{"scope":"onboarding","mission_id":"<uuid>","attempt_id":"<original uuid>"}]}`.
 Use canonical lowercase v4 UUIDs. Only the exact, nonempty target set seen and approved is eligible.
 The HTTP 200 receipt contains `request_id` and sorted `results`, each echoing the target plus
-`outcome` (`resumed`, `blocked`, or `stale`) and `reason` (required for blocked/stale, otherwise nullable).
+`outcome` (`resumed`, `blocked`, or `stale`) and `reason` (nonempty for blocked/stale, null for resumed).
 Resumed means accepted, **not** completed. Preserve an unconfirmed request's exact ID and targets
 for the next explicit retry; do not POST automatically. A confirmed replay returns the same receipt.
-Duplicate Missions or unsupported shapes are 400; reuse of an ID for different targets is 409;
+Duplicate target IDs (even across scopes), unknown request scopes or malformed IDs are 400; reuse of an ID for different targets is 409;
 unconfirmed storage/service errors are 503. Request-level errors are JSON `{"message":"..."}`.
-Both routes send `Cache-Control: no-store`.
+Both routes send `Cache-Control: no-store`; the POST body limit remains 32 KiB.
+Role stores claim only the approved tuple (scope, logical ID, interrupted attempt), and commit their outcome and successor together. A stale or blocked target does not cancel other targets in the approved set. A store/transport failure leaves the exact request pending, even if an earlier target committed. Reopening or refreshing only reads; it cannot move a click to newly discovered attempts, reissue a confirmed effect or authorize merge.
 
 For Onboarding, Codex and Vibe follow-ups do not establish interrupted-turn replay safety. Only an explicitly authorized Pi continuation at a proven pre-offer boundary can restart the interrupted exchange. It requires positive evidence of reaping before both prompt delivery and tool access,
 a matching runtime and credential profile, unchanged draft and permissions, and no recorded tool effects.

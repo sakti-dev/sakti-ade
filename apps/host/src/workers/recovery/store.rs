@@ -288,7 +288,7 @@ pub(crate) fn scan(db: &mut Connection, after: &str) -> Result<Option<String>> {
 
 // Only queued notices whose frozen authority is still exact may be claimed.
 // This check is repeated after the call and, read-only, on GET.
-fn current(db: &Connection, notice: &str) -> Result<Option<Job>> {
+pub(super) fn current(db: &Connection, notice: &str) -> Result<Option<Job>> {
     if !canonical(notice) {
         return Ok(None);
     }
@@ -495,8 +495,11 @@ pub(super) fn read(
         attempt_id: aid,
         state: "none",
         advice: None,
+        assessment_attempts: Vec::new(),
     };
     if let Some((id, state, raw)) = row {
+        result.assessment_attempts =
+            crate::harnesses::toolkits::codemode::assessment::history(db, &id)?;
         result.state = match state.as_str() {
             "unavailable" => "unavailable",
             "stale" => "stale",

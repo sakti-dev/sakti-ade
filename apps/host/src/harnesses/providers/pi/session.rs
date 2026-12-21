@@ -92,6 +92,9 @@ impl PiPreOffer {
             "onboarding" => Some(roles::Route::Onboarding),
             "captain" => Some(roles::Route::Plan),
             "leader" => None,
+            "verify" => Some(roles::Route::Verify),
+            "subagent" => Some(roles::Route::Subagent),
+            "assessment" => Some(roles::Route::Assessment),
             _ => return Err(E::PolicyUnsupported),
         };
         let record = super::super::super::registry::get("pi").ok_or(E::Unavailable)?;
@@ -620,13 +623,12 @@ async fn exchange_inner(
     let requested_previous = native.and_then(|(_, plan)| plan.previous.as_deref());
     let legacy_onboarding = grant.is_some_and(|g| g.is_pi_onboarding());
     let opted_in = native.is_some_and(|(_, p)| p.delivery.is_some());
-    use toolkits::codemode::roles::CodemodeRole::*;
-    let scope = match grant.and_then(|g| g.codemode_role()) {
-        Some(ProjectOnboarding) => Some("onboarding"),
-        Some(Captain) => Some("captain"),
-        Some(LeaderSpecify | LeaderBuild | LeaderDone) => Some("leader"),
-        _ => None,
+    let scope = if legacy_onboarding {
+        Some("onboarding")
+    } else {
+        grant.and_then(|g| g.continuity_role())
     };
+    let review_session = grant.and_then(|g| g.review_session()).is_some();
     if opted_in
         && (!code_only
             || scope.is_none()
@@ -663,7 +665,9 @@ async fn exchange_inner(
         requested_previous
     };
     let replacing = requested_previous.is_some() && previous.is_none();
-    if replacing && native.is_some_and(|(_, p)| p.required_onboarding_identity.is_some()) {
+    if replacing
+        && (review_session || native.is_some_and(|(_, p)| p.required_onboarding_identity.is_some()))
+    {
         return Err(pre(E::PolicyUnsupported));
     }
     let mut for_launch = native.map(|(_, plan)| plan.clone());
@@ -824,6 +828,7 @@ async fn exchange_inner(
     }
     let mut sent = false;
     let mut offered_tools = false;
+    let mut confirmed_session = false;
     let mut effective_model = None;
     let mut rendered = None;
     let mut observation = TurnObservation::default();
@@ -848,6 +853,16 @@ async fn exchange_inner(
             if previous.is_some_and(|prior| prior.session_id != id) {
                 return Err(E::PolicyUnsupported);
             }
+            let model = format!("{}/{}", required_string(&state["model"]["provider"])?, required_string(&state["model"]["id"])?);
+            if previous.and_then(|p|p.effective_model.as_ref()).is_some_and(|prior|prior != &model) {
+                return Err(E::UnsupportedConfiguration);
+            }
+            if opted_in && roles::runtime(record, &[executable])? != session.runtime {
+                return Err(E::PolicyUnsupported);
+            }
+            // A launch/restore error is not a witness. Require the exact session
+            // response before a stopped, bridge-withheld review can be resumed.
+            confirmed_session = true;
             let mut seeded = false;
             let mut prompt = if opted_in {
                 let (_, plan) = native.ok_or(E::Protocol)?;
@@ -891,13 +906,6 @@ async fn exchange_inner(
             if private_cwd {
                 roles::private_empty(cwd)?;
             }
-            let model = format!("{}/{}", required_string(&state["model"]["provider"])?, required_string(&state["model"]["id"])?);
-            if previous.and_then(|p|p.effective_model.as_ref()).is_some_and(|prior|prior != &model) {
-                return Err(E::UnsupportedConfiguration);
-            }
-            if opted_in && roles::runtime(record, &[executable])? != session.runtime {
-                return Err(E::PolicyUnsupported);
-            }
             if opted_in && !grant.is_some_and(|g| g.private_instructions()) {
                 let transition = if previous.is_some() { "continued" } else if seeded || replacing { "replacement" } else { "started" };
                 input.record_continuity(root, &json!({"type":"prompt","message":&prompt}), Some(&model),
@@ -911,6 +919,9 @@ async fn exchange_inner(
                 input.record(root, &capture, Some(&model)).await;
             }
             if opted_in {
+                if review_session && !grant.ok_or(E::PolicyUnsupported)?.active().await {
+                    return Err(E::Cancelled);
+                }
                 let bridge = bridge.as_ref().ok_or(E::PolicyUnsupported)?;
                 offered_tools = true;
                 bridge.arm();
@@ -968,6 +979,7 @@ async fn exchange_inner(
         && result.is_err()
         && !sent
         && !offered_tools
+        && (!review_session || confirmed_session)
         && let Some((_, plan)) = native
         && let Some(boundary) = pre_offer
     {

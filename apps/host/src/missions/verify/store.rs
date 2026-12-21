@@ -375,6 +375,7 @@ pub(super) struct Run {
     pub direction: Option<String>,
     pub reviewer: Option<AgentSelection>,
     pub follow_up: Option<chat::FollowUp>,
+    pub logical_root: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -430,7 +431,7 @@ impl Snapshot {
                 .is_none_or(|question| question.authorized)
     }
 
-    fn check(&self, db: &Connection) -> Res<()> {
+    pub(super) fn check(&self, db: &Connection) -> Res<()> {
         if load(db, &self.mission)?.as_ref() != Some(self) {
             return Err(STALE);
         }
@@ -490,6 +491,7 @@ pub(super) fn load(db: &Connection, mission: &str) -> Res<Option<Snapshot>> {
                         direction: r.get(3)?,
                         reviewer: None,
                         follow_up: None,
+                        logical_root: None,
                     })
                 },
             )
@@ -507,6 +509,15 @@ pub(super) fn load(db: &Connection, mission: &str) -> Res<Option<Snapshot>> {
                 .optional()?;
             run.reviewer = binding.as_deref().map(serde_json::from_str).transpose()?;
         }
+    }
+    if let Some(run) = run.as_mut().filter(|r| !r.leader) {
+        run.logical_root = db
+            .query_row(
+                "SELECT root_run_id FROM verify_native_successors WHERE successor=?",
+                [&run.id],
+                |r| r.get(0),
+            )
+            .optional()?;
     }
     let mut snapshot = Snapshot {
         mission: mission.into(),
@@ -545,7 +556,7 @@ fn reviewer_schema(db: &Connection) -> Res<bool> {
     )?)
 }
 
-fn enqueue(
+pub(super) fn enqueue(
     db: &Connection,
     rid: &str,
     leader: bool,
@@ -601,6 +612,7 @@ pub(super) fn queue(
          WHERE build_id=? AND round=? AND seal=? AND verdict_json IS NULL ORDER BY lifecycle_reviews.rowid DESC LIMIT 1",
         params![g.build, g.round, p.seal], |r| r.get(0),
     ).optional()?;
+    let restored = prior.is_some();
     if let Some(review_id) = prior {
         p.input.review_id = review_id;
     } else {
@@ -621,7 +633,12 @@ pub(super) fn queue(
     g.change(db, "verify", g.round, Some(&p.input.review_id), None)?;
     // If invalidation temporarily hid this very seal, re-expose the failed
     // attempt. Only explicit Retry may authorize its unresolved questions.
-    if chat::next(db, &p.input.review_id)?.is_some() {
+    // A temporarily missing ledger/dirty worktree must not convert an old
+    // ambiguous offer into a new automatic attempt when the same pins return.
+    if (restored && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM verify_runs WHERE review_id=? AND kind='review' AND state IN ('failed','interrupted'))",
+        [&p.input.review_id], |r| r.get::<_,bool>(0))?)
+        || chat::next(db, &p.input.review_id)?.is_some() {
         return Ok(());
     }
     let ledger = s.ledger.as_ref().ok_or(STALE)?;
@@ -873,13 +890,18 @@ pub(super) fn finish(
         review::Outcome::Failure(code, sent) => terminal(db, run, "failed", Some(code), sent),
         review::Outcome::Graph(graph) if run.leader => accept_graph(db, s, run, graph),
         review::Outcome::Verdict(v, receipt) if !run.leader => {
+            if !super::native::owns_publication(db, s, &run.id)? {
+                return terminal(db, run, "failed", Some("stale_state"), true);
+            }
             let reviewer_dispatched = receipt.as_ref().is_none_or(super::check::Receipt::passed);
             if let Some(receipt) = receipt
                 && run.follow_up.is_none()
             {
+                // The primary logical run owns the check, including when an
+                // unoffered physical attempt already ran it before recovery.
                 db.execute(
                     "INSERT INTO verify_check_receipts VALUES(?,?)",
-                    params![run.id, serde_json::to_string(&receipt)?],
+                    params![chat::root(run), serde_json::to_string(&receipt)?],
                 )?;
             }
             if !reviewer_dispatched && matches!(&v, ReviewVerdict::Passed { .. }) {
@@ -1098,13 +1120,14 @@ pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
     let mut q = db.prepare(
         "SELECT v.input_json,v.verdict_json,r.state,r.partial_text,r.error_code,w.error_code,
                 w.project_id,s.blocker,s.review_id,v.review_id,l.error_code,c.receipt_json,
-                coalesce(a.root_run_id,r.run_id)
+                coalesce(a.root_run_id,n.root_run_id,r.run_id)
          FROM build_authorizations b JOIN lifecycle_state s USING(build_id)
          LEFT JOIN verify_waiting w USING(build_id)
          LEFT JOIN lifecycle_reviews v ON v.build_id=b.build_id
          LEFT JOIN verify_runs r ON r.review_id=v.review_id AND r.kind='review'
          LEFT JOIN verify_chat_attempts a ON a.run_id=r.run_id
-         LEFT JOIN verify_check_receipts c ON c.run_id=coalesce(a.root_run_id,r.run_id)
+         LEFT JOIN verify_native_successors n ON n.successor=r.run_id
+         LEFT JOIN verify_check_receipts c ON c.run_id=coalesce(a.root_run_id,n.root_run_id,r.run_id)
          LEFT JOIN verify_runs l ON l.seq=(SELECT max(seq) FROM verify_runs WHERE review_id=v.review_id)
          WHERE b.mission_id=? ORDER BY (v.review_id=s.review_id) DESC,r.seq DESC LIMIT 1",
     )?;
@@ -1141,6 +1164,24 @@ pub(super) fn view(db: &Connection, m: &str) -> Res<Value> {
             } else {
                 "[redacted]"
             });
+            // Keep earlier physical attempts inspectable without presenting
+            // their partial text as part of the new verdict or seeding it.
+            if let Some(rid) = r.get::<_, Option<String>>(9)? {
+                let mut prior = db.prepare(
+                    "SELECT v.run_id,v.partial_text,v.state,v.error_code,n.successor
+                    FROM verify_native_successors n JOIN verify_runs v ON v.run_id=n.prior
+                    WHERE v.review_id=? ORDER BY v.seq DESC LIMIT 8",
+                )?;
+                let history = prior.query_map([rid], |row| {
+                    let text:String=row.get(1)?;
+                    Ok(json!({"run_id":row.get::<_,String>(0)?, "state":row.get::<_,String>(2)?,
+                        "error_code":row.get::<_,Option<String>>(3)?, "successor":row.get::<_,String>(4)?,
+                        "partial_text":if review::safe(&text){text}else{"[redacted]".into()}}))
+                })?.collect::<rusqlite::Result<Vec<_>>>()?;
+                if !history.is_empty() {
+                    out["prior_attempts"] = json!(history);
+                }
+            }
             if !stale {
                 out["verdict"] = json!(result);
                 if let Some(receipt) = r.get::<_, Option<String>>(11)? {

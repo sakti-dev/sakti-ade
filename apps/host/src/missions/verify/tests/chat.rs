@@ -574,3 +574,49 @@ async fn publication_between_inspection_and_admission_rejects_the_delayed_write(
     assert!(matches!(delayed, Err(STALE)));
     assert_eq!(get(&s, &url).await["messages"], json!([]));
 }
+
+/// Start at the durable claim boundary. The journal intentionally contains no
+/// runnable script in this fixture: executing it again instead of using the
+/// confirmed receipt would fail. The sandboxed check itself is covered above.
+#[tokio::test]
+async fn a_claimed_successor_reuses_only_the_exact_prior_check() {
+    for drift in [false, true] {
+        let f = Fixture::with_projects(false, |_, _| {});
+        super::approve_check(&f, "verify.sh");
+        let service = f.open(pass());
+        queue(&f, &service).await;
+        let db = f.db();
+        let (first, rid, seal): (String, String, String) = db
+            .query_row(
+                "SELECT run_id,review_id,seal FROM verify_runs JOIN verify_inputs USING(review_id)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let checked = git(&f.tree(P), &["rev-parse", "HEAD"]);
+        let base = git(&f.repo(P), &["rev-parse", "HEAD"]);
+        let receipt = json!({"project_id": P, "script":"verify.sh", "script_commit":base,
+            "checked_commit":if drift { &base } else { &checked }, "exit_code":0});
+        db.execute("UPDATE verify_runs SET state='failed',error_code='policy_unsupported',dispatch='not_dispatched' WHERE run_id=?", [&first]).unwrap();
+        db.execute("INSERT INTO verify_native_attempts(run_id,review_id,seal,selection,position,check_json,prompt_revision)
+            VALUES(?,?,?,'{}','{}',?,?)", rusqlite::params![first,rid,seal,receipt.to_string(),"0".repeat(64)]).unwrap();
+        let next = store::enqueue(&db, &rid, false, None, None).unwrap();
+        db.execute(
+            "INSERT INTO verify_native_successors VALUES(?,?,?)",
+            rusqlite::params![first, next, first],
+        )
+        .unwrap();
+        tick(&service).await;
+        let view = get(&service, "").await;
+        assert_eq!(view["run_id"], first);
+        assert_eq!(view["prior_attempts"][0]["successor"], next);
+        if drift {
+            assert_eq!(view["error_code"], "verification_check_unavailable");
+            assert!(view["verdict"].is_null());
+            assert_eq!(f.phase(), "verify");
+        } else {
+            assert_eq!(view["check_receipt"], receipt);
+            assert_eq!(f.phase(), "in_review");
+        }
+    }
+}

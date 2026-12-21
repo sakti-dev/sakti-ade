@@ -1,6 +1,6 @@
 import { Scroll, Text, View, windowSize } from "nsh";
 import { ActionButton } from "~/shared/ui/plan-controls";
-import type { useWorkspaceRecovery } from "./useWorkspaceRecovery";
+import { recoveryFallback, recoveryLabel, type useWorkspaceRecovery } from "./useWorkspaceRecovery";
 
 export function WorkspaceRecoveryNotice(props: { model: ReturnType<typeof useWorkspaceRecovery> }) {
   const r = props.model;
@@ -32,7 +32,7 @@ export function WorkspaceRecoveryNotice(props: { model: ReturnType<typeof useWor
                   <Each of={r.lastResults()} key={(item) => item.mission_id}>
                     {(item) => (
                       <Text class="text-xs text-foreground" accessibilityLiveRegion="polite">
-                        {item().title +
+                        {recoveryLabel(item(), item().title) +
                           " · " +
                           receiptLabel[item().outcome] +
                           (item().reason ? ": " + item().reason : "")}
@@ -53,20 +53,24 @@ export function WorkspaceRecoveryNotice(props: { model: ReturnType<typeof useWor
                     {(item) => (
                       <Text class="text-xs text-muted-foreground">
                         {"Original target: " +
-                          (r
-                            .rows()
-                            .find(
-                              (row) =>
-                                row.mission_id === item().mission_id &&
-                                row.attempt_id === item().attempt_id,
-                            )?.title ?? "Mission " + item().mission_id)}
+                          recoveryLabel(
+                            item(),
+                            r
+                              .rows()
+                              .find(
+                                (row) =>
+                                  row.scope === item().scope &&
+                                  row.mission_id === item().mission_id &&
+                                  row.attempt_id === item().attempt_id,
+                              )?.title ?? recoveryFallback(item()),
+                          )}
                       </Text>
                     )}
                   </Each>
                   <Each of={r.rows()} key={(item) => item.mission_id}>
                     {(item) => (
                       <Text class="text-xs text-foreground">
-                        {item().title +
+                        {recoveryLabel(item(), item().title) +
                           (item().state === "blocked" ? " · Blocked" : " · Eligible") +
                           (item().reason ? ": " + item().reason : "")}
                       </Text>

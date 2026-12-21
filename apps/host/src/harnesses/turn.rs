@@ -224,7 +224,10 @@ impl Input<'_> {
         session_transition: &str,
     ) {
         use crate::db::conversation_context::{self, Delivery};
-        let Some((operation, purpose @ ("captain" | "leader" | "onboarding"))) = self.capture
+        let Some((
+            operation,
+            purpose @ ("captain" | "leader" | "onboarding" | "verify" | "subagent" | "assessment"),
+        )) = self.capture
         else {
             return;
         };

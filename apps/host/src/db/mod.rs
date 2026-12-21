@@ -107,6 +107,10 @@ pub(crate) fn migrate_services(root: &Path) -> Result<(), String> {
         tx.execute_batch(include_str!(
             "../../sql/migrations/startup-workspace-recovery.sql"
         ))?;
+        worker_execution::workspace::install(&tx)?;
+        tx.execute_batch(include_str!(
+            "../../sql/migrations/startup-assessment-continuity.sql"
+        ))?;
         tx.execute_batch(include_str!(
             "../../sql/migrations/startup-build-recovery.sql"
         ))?;
