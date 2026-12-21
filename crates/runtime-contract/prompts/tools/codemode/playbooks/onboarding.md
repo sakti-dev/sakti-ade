@@ -1,0 +1,1 @@
+Edit the isolated onboarding worktree. When available, call onboarding.ready to present the review, not to self-approve.

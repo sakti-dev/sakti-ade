@@ -2,11 +2,15 @@ use super::{
     CodemodeRegistry,
     roles::{CodemodeRole, capabilities},
 };
+use sakti_runtime_contract::prompts::tools::{
+    codedb,
+    codemode::{self as prompt, DiscoveryExample, TurnGuide, playbooks},
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CODEMODE_TOOL_NAME: &str = "sakti_codemode";
-pub(crate) const CODEMODE_TOOL_DESCRIPTION: &str = "Run a sandboxed async JavaScript body: {code, label?, timeout_ms?, max_output_tokens?}. Use label for a short description of the work shown in chat. Inside code, call workspace bindings as name(args) or group.name(args). Discover signatures and examples via api(), emit text(), console.* or return, finish with exit(), and keep scratch values with store()/load(). The JavaScript sandbox has no direct filesystem or process access.";
+pub(crate) use sakti_runtime_contract::prompts::tools::codemode::DESCRIPTION as CODEMODE_TOOL_DESCRIPTION;
 pub(crate) fn codemode_tool_input_schema() -> Value {
     super::catalog::object("code:s label?:s timeout_ms?:n max_output_tokens?:n")
 }
@@ -52,7 +56,6 @@ const NS_BUDGET: usize = 6_000;
 const MCP: &str = "type McpContent = { type: 'text'; text: string } | { type: 'image' | 'audio'; data: string; mimeType: string } | { type: 'resource_link'; uri: string; name: string; mimeType?: string } | { type: 'resource'; resource: { uri: string; mimeType?: string; text?: string; blob?: string } };";
 const MCP_RESULT: &str =
     "type CallToolResult<T> = { content: McpContent[]; structuredContent?: T; isError?: boolean };";
-const MCP_HINT: &str = "Check res.isError; prefer res.structuredContent when present, else join text blocks from res.content.";
 
 #[derive(Default, Clone)]
 pub(crate) struct TypeWriter {
@@ -224,7 +227,7 @@ fn render(tools: &[&ToolDoc], role: CodemodeRole, full: bool) -> String {
         }
     }
     if mcp {
-        lines.push(MCP_HINT.into());
+        lines.push(prompt::MCP_RESULT_GUIDE.into());
     }
     let mut types = Vec::new();
     if mcp {
@@ -412,30 +415,16 @@ impl CodemodeRegistry {
             transport_tool_name
         };
         let playbook = match role {
-            Captain => {
-                "Select relevant Projects; prefer an explore subagent for deep dives when orchestration is available."
-            }
-            ProjectOnboarding => {
-                "Edit the isolated onboarding worktree. When available, call onboarding.ready to present the review, not to self-approve."
-            }
-            LeaderSpecify => "Prepare the proposal; changes to scope require the human's approval.",
-            LeaderBuild => {
-                "Keep edits within assigned worktrees and the approved Build. Inspect a rejected Transition Gate before retrying."
-            }
-            LeaderDone => {
-                "Summarize delivered work. Read only; do not reopen or edit a finished Build."
-            }
-            BuildWorker => "Implement only the assigned Work Slice in its worktree.",
-            Verify => {
-                "Commit-pinned read-only. Inspect only the assigned immutable review snapshots, never HEAD or external paths."
-            }
-            SubagentExplore => {
-                "Read-only exploration. Use only assigned Projects and explicit external paths."
-            }
-            SubagentGeneral => "Reason from supplied context. No workspace or workflow tools.",
-            Assessment => {
-                "Assess only the supplied evidence. Submit an advisory result with the scoped Host function when supported by the evidence."
-            }
+            Captain => playbooks::CAPTAIN,
+            ProjectOnboarding => playbooks::ONBOARDING,
+            LeaderSpecify => playbooks::SPECIFY,
+            LeaderBuild => playbooks::BUILD,
+            LeaderDone => playbooks::DONE,
+            BuildWorker => playbooks::WORKER,
+            Verify => playbooks::VERIFY,
+            SubagentExplore => playbooks::EXPLORE,
+            SubagentGeneral => playbooks::GENERAL,
+            Assessment => playbooks::ASSESSMENT,
         };
         let visible: Vec<_> = self.visible(role).collect();
         let caps = capabilities(role);
@@ -452,40 +441,18 @@ impl CodemodeRegistry {
             .join("\n");
         let has_codedb = visible.iter().any(|t| t.name == "codedb.context");
         if has_codedb {
-            rules.push_str(concat!(
-                "\nCode discovery with CodeDB\n",
-                "1. Ask one concrete question per lookup. Include any known route, error, symbol, or path. ",
-                "For example, ask where the Host registers HTTP routes. Investigate build commands or tests separately.\n",
-                "2. Choose the lookup based on what you know. Use codedb.context for unfamiliar behavior ",
-                "when you still need an entry point. Use codedb.explain for a known symbol's definition ",
-                "or callers. Use codedb.callpath to trace between two known points. Read a known file ",
-                "directly, and use ls when you need an actual directory listing.\n",
-                "3. Check what the result gives you. A relevant file, symbol, caller, or call path gives ",
-                "you a place to look next. If the matches are unrelated, narrow the question using a ",
-                "concrete anchor or inspect one likely entry point. Use find or grep for literal lookups ",
-                "or gaps in the index, and continue with granted file tools if CodeDB is unavailable.\n",
-                "4. Read the relevant source or configuration before making claims about what runs. ",
-                "Use api() inside Code Mode for exact signatures and examples. Stay within the assigned ",
-                "Project and use the pinned snapshot when the grant is pinned.",
-            ));
+            rules.push_str(codedb::DISCOVERY_GUIDE);
         } else if visible.iter().any(|t| t.name == "read") {
-            rules.push_str("\nRead known files directly. Use ls for exact directory contents and find or grep for literal lookups when offered.");
+            rules.push_str(prompt::FILE_DISCOVERY_FALLBACK);
         }
         let namespaces: BTreeSet<_> = visible
             .iter()
             .filter_map(|t| t.namespace.as_deref())
             .collect();
-        let examples = if has_codedb {
-            let project = if caps.single_project {
-                ""
-            } else {
-                "project: '<selected Project ID>', "
-            };
-            format!(
-                "const context = await codedb.context({{{project}task: 'Where does the Host register HTTP routes? Return the relevant file and symbol.', max_tokens: 2500}});\ntext(context);"
-            )
-        } else {
-            "text(await api());".into()
+        let discovery = match (has_codedb, caps.single_project) {
+            (false, _) => DiscoveryExample::CatalogOnly,
+            (true, true) => DiscoveryExample::CodeDbSingleProject,
+            (true, false) => DiscoveryExample::CodeDbMultipleProjects,
         };
         let deferred = caps
             .deferred_namespaces
@@ -493,11 +460,14 @@ impl CodemodeRegistry {
             .copied()
             .filter(|n| !namespaces.contains(n))
             .collect::<Vec<_>>();
-        format!(
-            "Code Mode via {transport}: {playbook}\nCall Sakti tools through {transport}. Pass an async JavaScript body in code and a short activity title in label. Inside the body, await bare workspace or grouped functions from the live catalog. Use api() to list functions, api(\"group\") for a namespace or api(\"group.function\") for one signature and its examples. Use text(result) or return result to see the response. Read the Host receipt before reporting a state change.\n{examples}\n{}\n{rules}\nAvailable namespaces: {}. Reserved (not callable this turn): {}.",
-            render(&hot, role, false),
-            namespaces.into_iter().collect::<Vec<_>>().join(", "),
-            deferred.join(", ")
-        )
+        prompt::turn_guide(TurnGuide {
+            transport,
+            playbook,
+            discovery,
+            declarations: &render(&hot, role, false),
+            rules: &rules,
+            namespaces: &namespaces.into_iter().collect::<Vec<_>>().join(", "),
+            deferred_namespaces: &deferred.join(", "),
+        })
     }
 }

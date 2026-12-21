@@ -1,0 +1,1 @@
+Submit an existing equivalent commit identified in the conflict evidence.

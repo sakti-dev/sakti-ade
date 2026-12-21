@@ -1,0 +1,1 @@
+Read the current approved Build and active slices.

@@ -9,6 +9,7 @@ use crate::builds::{
 };
 use crate::work_slices::store::Store;
 use sakti_runtime_contract::prompts;
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 use sakti_runtime_contract::{DispatchState, RunEvent, RunPort, RunPurpose, RunRequest};
 use std::{
     fs::{self, OpenOptions},
@@ -78,7 +79,7 @@ pub(super) async fn request(
         data_dir: root.to_path_buf(),
         cwd: cwd.path.clone(),
         purpose: RunPurpose::Specify,
-        instructions: prompts::with_common(prompts::WORKER_ADVICE),
+        instructions: prompts::worker_recovery_assessment(),
         history: Vec::new(),
         prompt: serde_json::to_string(&job.evidence).ok()?,
     };
@@ -152,7 +153,7 @@ fn submission(
     use serde_json::json;
     Submission {
         name: "assessment.submit_worker_recovery_advice",
-        description: "Record non-binding recovery advice. This does not retry or change any Worker.",
+        description: tool_prompts::assessment::WORKER_RECOVERY,
         schema: json!({"type":"object","additionalProperties":false,
             "required":["action","reason","suggested_direction"],
             "properties":{"action":{"enum":["retry","ask_user"]},
@@ -199,7 +200,7 @@ pub(crate) fn assessment_owner() -> crate::harnesses::toolkits::codemode::assess
                 selection: job.selection,
                 authority: serde_json::to_string(&(job.build, identity, inputs))
                     .map_err(|_| Error::InvalidQuery)?,
-                instructions: prompts::with_common(prompts::WORKER_ADVICE),
+                instructions: prompts::worker_recovery_assessment(),
                 prompt: serde_json::to_string(&job.evidence).map_err(|_| Error::InvalidQuery)?,
             }))
         },

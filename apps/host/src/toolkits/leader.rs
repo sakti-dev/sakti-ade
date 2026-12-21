@@ -82,10 +82,7 @@ pub(super) async fn run_pending(
         if let Some((mid, op, bid)) = graph {
             let mission = missions.lookup(mid).await?;
             let selection = mission.leader_selection.clone();
-            let prompt = format!(
-                "Plan the approved Build {bid}. Submit one orchestration.launch graph. Validate and correct structured errors in this turn. {}",
-                crate::lifecycle_contract::WORKER_INSTRUCTIONS
-            );
+            let prompt = sakti_runtime_contract::prompts::leader_build_graph_request(&bid);
             match specify
                 .run_unified_leader_turn(mission, "graph", op, selection, prompt, stop.clone())
                 .await

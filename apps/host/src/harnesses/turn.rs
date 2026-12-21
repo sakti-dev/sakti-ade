@@ -7,8 +7,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 use tokio::sync::{mpsc, watch};
 
-pub(super) const NO_SAKTI_TOOLS: &str = "Capabilities for this turn\nSakti tools: none. Continue with the supplied evidence and response contract.";
-
 type ChatStream = (
     super::Harnesses,
     sakti_protocol::ConversationScope,

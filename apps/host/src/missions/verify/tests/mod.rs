@@ -602,7 +602,7 @@ async fn queued_independent_reviewer_survives_preference_change_and_reopen() {
         assert!(std::fs::read_dir(&req.cwd).unwrap().next().is_none());
         assert!(
             req.instructions
-                .contains(sakti_runtime_contract::prompts::VERIFY)
+                .contains("You are the independent Verify reviewer")
         );
         assert!(!req.instructions.contains("propose_repair_slices"));
         let (_, data) = req

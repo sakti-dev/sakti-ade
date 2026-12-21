@@ -1,0 +1,1 @@
+Check local worktree scan and index readiness.

@@ -1,0 +1,1 @@
+Start Specify for this approved Mission. Summarize the objective and scope in concrete terms. Inspect the available evidence for decisions that matter. If something blocks a useful draft, ask the first material question in the user's preferred format. Otherwise propose a technical direction and the checks that would prove it.

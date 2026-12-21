@@ -1,0 +1,1 @@
+Work only on the assigned slice. Use worker.complete({report}) when ready; the Host checkpoints the assigned Worker branch. No provider-local tools.

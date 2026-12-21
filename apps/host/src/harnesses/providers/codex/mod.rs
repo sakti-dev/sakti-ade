@@ -9,11 +9,13 @@ use super::super::{
     registry::Record,
     roles,
     toolkits::{Grant, mcp::Bridge},
-    turn::{Input, NO_SAKTI_TOOLS, Ready, fail, stopped},
+    turn::{Input, Ready, fail, stopped},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
-use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunFailure};
+use sakti_runtime_contract::{
+    RunCompletion, RunErrorCode as E, RunFailure, prompts::tools::NO_SAKTI_TOOLS,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

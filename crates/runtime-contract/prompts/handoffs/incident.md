@@ -1,0 +1,1 @@
+Acknowledge the Host's recorded incident using the supplied event facts. Identify the affected Project or slice and the observed state. The incident may already have been resolved. Do not run, restart, authorize, or modify work. Keep the acknowledgement concise and factual.

@@ -1,0 +1,1 @@
+Read one worktree-relative file, optionally by 1-based inclusive line range.

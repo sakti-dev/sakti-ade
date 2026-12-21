@@ -1,5 +1,6 @@
 //! Joined Host adapter: provider receives one capability, never paths, commands,
 //! alternate credentials, or free-form lifecycle authority.
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 #[path = "leader_native.rs"]
 mod native;
 #[path = "leader_recovery.rs"]
@@ -465,51 +466,48 @@ pub(super) fn validate_launch(a: &Value, projects: &[String]) -> Result<Value> {
 fn description(name: &str) -> (&'static str, Value) {
     match name {
         "skill.read" => (
-            "Read one enabled skill's SKILL.md or a supporting relative file by exact name.",
+            tool_prompts::leader::SKILL_READ,
             json!({"name":{"type":"string"},"path":{"type":"string"}}),
         ),
         "skill.list" => (
-            "List enabled Host skills with their descriptions.",
+            tool_prompts::leader::SKILL_LIST,
             json!({"offset":{"type":"integer","minimum":0}}),
         ),
         "subagent.run" => (
-            "Delegate a bounded task to explore or general.",
+            tool_prompts::leader::SUBAGENT_RUN,
             json!({"preset":{"enum":["explore","general"]},"task":{"type":"string"},"projects":{"type":"array"},"paths":{"type":"array"},"title":{"type":"string"},"handoff":{"type":"string"}}),
         ),
         "specify.propose_references" => (
-            "Stage a replacement reference list for human review.",
+            tool_prompts::leader::SPECIFY_PROPOSE_REFERENCES,
             json!({"references":{"type":"array"}}),
         ),
         "specify.propose" => (
-            "Stage one specification draft, never approval.",
+            tool_prompts::leader::SPECIFY_PROPOSE,
             json!({"markdown":{"type":"string"},"projects":{"type":"array"},"verification_check":{"type":"object"}}),
         ),
         "build.request_approval" => (
-            "Request human review of the exact saved revision; never starts Build.",
+            tool_prompts::leader::BUILD_REQUEST_APPROVAL,
             json!({"revision":{"type":"integer"}}),
         ),
         "work_slice.propose_rework" => (
-            "Stage additional repair slices for this frozen Verify finding.",
+            tool_prompts::leader::WORK_SLICE_PROPOSE_REWORK,
             json!({"slices":{"type":"array"}}),
         ),
         "work_slice.report_scope_hold" => (
-            "Report that repair needs a human to address scope.",
+            tool_prompts::leader::WORK_SLICE_REPORT_SCOPE_HOLD,
             json!({}),
         ),
         "orchestration.launch" => (
-            "Submit validated slices to the existing scheduler after this turn completes; max requires frozen contracts.",
+            tool_prompts::leader::ORCHESTRATION_LAUNCH,
             json!({"mode":{"enum":["seq","dag","max"]},"slices":{"type":"array"},"frozen_contracts":{"type":"array"}}),
         ),
-        "orchestration.status" => (
-            "Read the current approved Build and active slices.",
-            json!({}),
-        ),
+        "orchestration.status" => (tool_prompts::leader::ORCHESTRATION_STATUS, json!({})),
         "worker.message" => (
-            "Queue an instruction for the current attempt of this active slice.",
+            tool_prompts::leader::WORKER_MESSAGE,
             json!({"slice_id":{"type":"string"},"text":{"type":"string"}}),
         ),
         "work_slice.manage" => (
-            "Retry, cancel, split, take over, or complete a Leader takeover of a current work slice.",
+            tool_prompts::leader::WORK_SLICE_MANAGE,
             json!({
                 "slice_id":{"type":"string"},
                 "action":{"enum":["retry","cancel","split","take_over","complete_takeover"]},
@@ -519,10 +517,7 @@ fn description(name: &str) -> (&'static str, Value) {
                 "checks":{"type":"array"}
             }),
         ),
-        "build.retry_preparation" => (
-            "Retry only the failed Build tied to this human message.",
-            json!({}),
-        ),
+        "build.retry_preparation" => (tool_prompts::leader::BUILD_RETRY_PREPARATION, json!({})),
         _ => (
             "Submit a correction tied to this exact accepted human message.",
             json!({"affected_slice_ids":{"type":"array"},"explanation":{"type":"string"},"outcome":{"type":"object","properties":{"kind":{"enum":["supplemental","approval_required"]},"slices":{"type":"array"}}}}),

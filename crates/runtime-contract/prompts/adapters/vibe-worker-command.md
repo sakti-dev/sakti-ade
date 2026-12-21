@@ -1,0 +1,1 @@
+For navigation in this worktree try CodeDB first in Bash: sakti-tool call codedb_context '{"task":"find a definition"}' or sakti-tool call codedb_search '{"query":"symbol"}'. If cold, stale or unavailable, use direct reads or scoped literal search. Keep using normal edits and tests. 

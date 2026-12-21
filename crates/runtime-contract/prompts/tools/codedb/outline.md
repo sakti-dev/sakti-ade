@@ -1,0 +1,1 @@
+Inspect the symbols in one worktree-relative file.

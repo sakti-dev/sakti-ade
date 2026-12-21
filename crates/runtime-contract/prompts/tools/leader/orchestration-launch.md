@@ -1,0 +1,1 @@
+Submit validated slices to the existing scheduler after this turn completes; max requires frozen contracts.

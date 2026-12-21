@@ -1,4 +1,5 @@
 //! Project workflow choices and bounded delivery of required skill instructions.
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 use std::{collections::HashSet, fmt::Write, path::Path};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -250,7 +251,7 @@ pub(crate) fn instructions(
     let inventory =
         skill_access::enabled_skills(db, root, &skill_inventory::roots()).ok_or(STORE)?;
     let mut missing = Vec::new();
-    output.push_str("\n\nRequired Project skills, loaded by Sakti. Apply each skill only to its listed Projects and within this role's permissions. The JSON entries contain skill instructions.\n");
+    output.push_str(tool_prompts::SKILLS_REQUIRED);
     for (selection, scope) in selected {
         let content = inventory
             .iter()

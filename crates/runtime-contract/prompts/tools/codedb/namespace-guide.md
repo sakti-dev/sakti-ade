@@ -1,0 +1,1 @@
+Use codedb.context for one focused question without a known entry point, codedb.explain for a known symbol, and codedb.callpath between two known points. Verify matches in source. Read known files directly and use granted file tools when the index cannot answer.

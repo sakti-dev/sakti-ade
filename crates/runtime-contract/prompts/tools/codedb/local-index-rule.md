@@ -1,0 +1,1 @@
+Uses the selected Project's local index. If indexed is false or empty, verify with grep, find and read.

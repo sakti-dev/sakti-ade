@@ -1,0 +1,1 @@
+A transition proposal is not approval.

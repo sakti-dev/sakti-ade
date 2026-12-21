@@ -117,7 +117,8 @@ pub struct SliceDeclaration {
     pub worker: Option<sakti_protocol::AgentConfiguration>,
 }
 
-pub(crate) const WORKER_INSTRUCTIONS: &str = r#"A slice may also include "worker":{"agent_id":"pi","model":null,"options":{}}. Omit worker to use the approved Mission Leader selection. Otherwise supply exactly these three fields (never a null worker): agent_id is mistral-vibe, pi, codex or antigravity; model is a string or null for that runtime's default; options is a string-to-string object using only thinking, reasoning, reasoning_effort, reasoning-effort, thought_level, thought-level, thinking_level or thinkingLevel. Each model and option string must be nonempty, trimmed, free of controls and at most 256 UTF-8 bytes. This replaces the entire selection. No profiles, credentials, permissions, commands or paths."#;
+#[cfg(test)]
+pub(crate) use sakti_runtime_contract::prompts::tools::worker::SELECTION_SCHEMA as WORKER_INSTRUCTIONS;
 
 // Decode a present worker as a required object, not Option: null is not omission.
 // Protocol DTOs are more permissive; keep graph-only constraints at this boundary.

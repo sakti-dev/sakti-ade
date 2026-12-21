@@ -10,7 +10,9 @@ use crate::plan::native::{
     InstructionDelivery, NativePlan, PiPreOffer, TurnObservation, UsageSample,
 };
 use sakti_protocol::{AgentAvailability, AgentDescriptor, AgentModel, AgentOption};
-use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunFailure};
+use sakti_runtime_contract::{
+    RunCompletion, RunErrorCode as E, RunFailure, prompts::tools::NO_SAKTI_TOOLS,
+};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -1023,7 +1025,7 @@ async fn exchange_inner(
                 }
             } else {
                 prompt.push_str("\n\n");
-                prompt.push_str(turn::NO_SAKTI_TOOLS);
+                prompt.push_str(NO_SAKTI_TOOLS);
             }
             if prompt.len() > 256 * 1024 {
                 return Err(E::ReplyTooLarge);

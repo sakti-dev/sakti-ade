@@ -1,0 +1,1 @@
+Use the adjustment grant only for the current human request.

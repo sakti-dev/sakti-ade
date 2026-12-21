@@ -1,5 +1,6 @@
 //! Shared CodeDB registration and filtering for the Vibe ACP connection.
 use super::codedb::{SERVER_NAME, WorkerServer, worker_server};
+use sakti_runtime_contract::prompts::adapters::VIBE_WORKER_CODEDB;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tokio::process::Command;
@@ -24,14 +25,10 @@ pub(crate) const TOOLS: &[&str] = &[
     "codedb_codedb_read",
 ];
 
-const GUIDANCE: &str = "Use CodeDB first for navigation in this worktree: codedb_codedb_context, \
-    codedb_codedb_explain, codedb_codedb_callpath, codedb_codedb_list_dir, codedb_codedb_status. \
-    If cold, stale or unavailable, continue with direct reads and scoped literal search in bash. ";
-
 pub(crate) fn guided(text: &str) -> String {
     // Optional guidance must not push a previously valid turn over its limit.
-    if text.len() + GUIDANCE.len() <= 256 * 1024 {
-        format!("{GUIDANCE}{text}")
+    if text.len() + VIBE_WORKER_CODEDB.len() <= 256 * 1024 {
+        format!("{VIBE_WORKER_CODEDB}{text}")
     } else {
         text.to_owned()
     }

@@ -1,0 +1,1 @@
+Keep edits within assigned worktrees and the approved Build. Inspect a rejected Transition Gate before retrying.

@@ -1,0 +1,1 @@
+Check res.isError; prefer res.structuredContent when present, else join text blocks from res.content.

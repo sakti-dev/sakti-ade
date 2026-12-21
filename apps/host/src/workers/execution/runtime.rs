@@ -87,7 +87,7 @@ pub(crate) fn managed_port(harnesses: Harnesses) -> WorkerPort {
             let (run, prompt) = tokio::task::spawn_blocking(move || {
                 let input = json!({"operation":run.operation_id,"build":run.build,"attempt":run.attempt,
                                    "slice":run.slice,"specification":run.specification});
-                let prompt = sakti_runtime_contract::prompts::worker(&input);
+                let prompt = sakti_runtime_contract::prompts::worker_task(&input);
                 let prompt = run.task_prompt(prompt, false)?;
                 Ok::<_, Code>((run, prompt))
             })

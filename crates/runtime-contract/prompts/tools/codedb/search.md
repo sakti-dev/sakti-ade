@@ -1,0 +1,1 @@
+Find literal text in visible worktree sources.

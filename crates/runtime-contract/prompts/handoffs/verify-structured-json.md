@@ -1,0 +1,1 @@
+Return only the requested structured JSON.

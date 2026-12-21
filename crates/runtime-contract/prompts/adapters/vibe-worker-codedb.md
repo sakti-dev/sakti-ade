@@ -1,0 +1,1 @@
+Use CodeDB first for navigation in this worktree: codedb_codedb_context, codedb_codedb_explain, codedb_codedb_callpath, codedb_codedb_list_dir, codedb_codedb_status. If cold, stale or unavailable, continue with direct reads and scoped literal search in bash. 

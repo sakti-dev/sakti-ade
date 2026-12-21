@@ -21,6 +21,7 @@ use crate::{
 };
 use rusqlite::Connection;
 use sakti_protocol::{AgentSelection, ToolActivity, ToolStatus};
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -474,58 +475,47 @@ pub(super) fn onboarding_tool_docs() -> Vec<ToolDoc> {
         (
             "skill.read",
             "skill",
-            "Read an enabled skill's SKILL.md or a supporting relative file.",
+            tool_prompts::onboarding::SKILL_READ,
             json!({"name": string, "path": string }),
             vec!["name"],
-            "Use the exact enabled skill name; omit path to read SKILL.md.",
-            "await skill.read({name:'tdd'})",
         ),
         (
             "skill.list",
             "skill",
-            "List enabled skills with their descriptions.",
+            tool_prompts::onboarding::SKILL_LIST,
             json!({"offset": {"type": "integer", "minimum": 0} }),
             vec![],
-            "Optional offset paginates when more than 24 skills are enabled.",
-            "await skill.list({})",
         ),
         (
             "subagent.run",
             "subagent",
-            "Delegate read-only repository exploration.",
+            tool_prompts::onboarding::SUBAGENT_RUN,
             json!({"preset": {"enum": ["explore"] }, "task": string, "paths": strings, "title": string, "handoff": string }),
             vec!["preset", "task"],
-            "Only explore is granted.",
-            "await subagent.run({preset:'explore',task:'Identify documented test commands'})",
         ),
         (
             "onboarding.main_status",
             "onboarding",
-            "Read the registered main checkout branch, HEAD, dirty count and changed paths.",
+            tool_prompts::onboarding::ONBOARDING_MAIN_STATUS,
             json!({}),
             vec![],
-            "Takes no arguments. Data only; does not inspect the draft, stage changes or propose a commit.",
-            "await onboarding.main_status({})",
         ),
         (
             "onboarding.commit_existing_changes",
             "onboarding",
-            "Propose a separate main-checkout commit.",
+            tool_prompts::onboarding::ONBOARDING_COMMIT_EXISTING_CHANGES,
             json!({"message": string }),
             vec!["message"],
-            "Explicit human confirmation is required. Never claim a pending proposal was committed.",
-            "await onboarding.commit_existing_changes({message:'Document the local development setup'})",
         ),
         (
             "onboarding.ready",
             "onboarding",
-            "Freeze one review of the isolated draft.",
+            tool_prompts::onboarding::ONBOARDING_READY,
             json!({"summary": string, "captain_handoff": string, "workflow_skills": {"type": "array", "items": strings, "minItems": 4, "maxItems": 4 }, "allow_no_changes": {"type": "boolean" } }),
             vec!["summary", "captain_handoff"],
-            "Inspect the repo first; fix any precondition_failed and retry within this script. Only Complete integrates.",
-            "await onboarding.ready({summary:'Set up workflows',captain_handoff:'Run the smoke task before release.'})",
         ),
     ];
-    docs.into_iter().map(|(n, ns, s, props, req, g, e)|ToolDoc { name: n.into(), namespace: Some(ns.into()), summary: s.into(), guidelines: vec![g.into()], examples: vec![e.into()],
-        input_schema: json!({"type": "object", "properties": props, "required": req, "additionalProperties": false }), output_schema: json!({"type": "object" }), mcp_annotations: None, is_mcp: false, inline_eligible: false, omit_project_for_single_project: true }).collect()
+    docs.into_iter().map(|(n, ns, copy, props, req)| {
+        ToolDoc { name: n.into(), namespace: Some(ns.into()), summary: copy.summary.into(), guidelines: vec![copy.usage.into()], examples: vec![copy.example.into()],
+        input_schema: json!({"type": "object", "properties": props, "required": req, "additionalProperties": false }), output_schema: json!({"type": "object" }), mcp_annotations: None, is_mcp: false, inline_eligible: false, omit_project_for_single_project: true } }).collect()
 }

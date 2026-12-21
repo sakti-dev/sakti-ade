@@ -1,7 +1,7 @@
 //! Exact independent-review claims. GET and candidate inspection are read only.
 //! The usual Verify pump is the only executor, including after a workspace claim.
 use super::{
-    Action, DB, INVALID, Res, STALE, Service, chat, git, id, native, review,
+    Action, DB, INVALID, Res, STALE, Service, chat, git, id, native,
     store::{self, Intent, Snapshot},
 };
 use crate::{
@@ -89,7 +89,9 @@ fn candidate(c: &Connection, t: &Target, allow_park: bool) -> Res<Candidate> {
     let prompt = r
         .follow_up
         .as_ref()
-        .map_or(review::FIRST_REVIEW, |q| q.text.as_str());
+        .map_or(sakti_runtime_contract::prompts::verify_kickoff(), |q| {
+            q.text.as_str()
+        });
     type JournalRow = (
         String,
         String,
@@ -250,7 +252,8 @@ impl Service {
             Err(reason) if reason == "Could not check required Project skills." => return Err(DB),
             Err(_) => return Ok(Candidate::Blocked(DRIFT)),
         };
-        let purpose = review::native_instructions(
+        let purpose = sakti_runtime_contract::prompts::verify_candidate(
+            sakti_runtime_contract::prompts::VerifyTools::CodeMode,
             s.run.as_ref().is_some_and(|r| r.follow_up.is_some()),
             &skills,
         );

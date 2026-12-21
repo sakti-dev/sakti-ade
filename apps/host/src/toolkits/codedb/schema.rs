@@ -4,6 +4,7 @@ use super::{
     Failure, Result,
     view::{Manifest, allowed},
 };
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 use serde_json::{Value, json};
 
 struct Tool {
@@ -16,61 +17,61 @@ struct Tool {
 const TOOLS: &[Tool] = &[
     Tool {
         name: "codedb_context",
-        description: "Find relevant definitions, snippets and neighboring symbols for a task. Local only.",
+        description: tool_prompts::codedb::CONTEXT,
         required: &["task"],
         optional: &["max_tokens", "semantic"],
     },
     Tool {
         name: "codedb_explain",
-        description: "Explain a symbol's definition and call sites by exact name.",
+        description: tool_prompts::codedb::EXPLAIN,
         required: &["name"],
         optional: &[],
     },
     Tool {
         name: "codedb_callpath",
-        description: "Find the shortest resolved call chain from one symbol to another.",
+        description: tool_prompts::codedb::CALLPATH,
         required: &["from", "to"],
         optional: &["from_path", "to_path", "max_hops"],
     },
     Tool {
         name: "codedb_list_dir",
-        description: "List an indexed worktree folder. Omit path for the root.",
+        description: tool_prompts::codedb::LIST_DIR,
         required: &[],
         optional: &["path"],
     },
     Tool {
         name: "codedb_status",
-        description: "Check local worktree scan and index readiness.",
+        description: tool_prompts::codedb::STATUS,
         required: &[],
         optional: &[],
     },
     Tool {
         name: "codedb_search",
-        description: "Find literal text in visible worktree sources.",
+        description: tool_prompts::codedb::SEARCH,
         required: &["query"],
         optional: &["max_results", "offset", "paths_only"],
     },
     Tool {
         name: "codedb_symbol",
-        description: "Find definitions of a named symbol in this worktree.",
+        description: tool_prompts::codedb::SYMBOL,
         required: &["name"],
         optional: &["max_results", "body"],
     },
     Tool {
         name: "codedb_callers",
-        description: "Find call sites of an exact symbol name.",
+        description: tool_prompts::codedb::CALLERS,
         required: &["name"],
         optional: &["max_results"],
     },
     Tool {
         name: "codedb_outline",
-        description: "Inspect the symbols in one worktree-relative file.",
+        description: tool_prompts::codedb::OUTLINE,
         required: &["path"],
         optional: &["compact", "skeleton"],
     },
     Tool {
         name: "codedb_read",
-        description: "Read one worktree-relative file, optionally by 1-based inclusive line range.",
+        description: tool_prompts::codedb::READ,
         required: &["path"],
         optional: &["line_start", "line_end", "compact"],
     },

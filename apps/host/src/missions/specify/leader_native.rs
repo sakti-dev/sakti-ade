@@ -226,34 +226,6 @@ fn mode(c: &Connection, mission: &str, build: Option<&str>) -> Db<Option<String>
     db::mission_permissions::initial_mode(c, mission)
 }
 
-struct InputParts {
-    standing: String,
-    context: String,
-    workflow: String,
-}
-fn parts(original: &str, catalog: &str, phase: &str) -> Option<InputParts> {
-    // Only Host-authored boundaries: JSON values in the evidence cannot inject
-    // literal newlines. Don't search untrusted text for instructions to execute.
-    let marker = if phase == "specify" {
-        "\n\nApproved brief (including evidence references): "
-    } else {
-        "\nMission: "
-    };
-    let (headed, tail) = original.split_once(marker)?;
-    let skill_marker = "\n\nRequired Project skills, loaded by Sakti.";
-    let (snapshot, workflow) = if let Some(n) = tail.find(skill_marker) {
-        tail.split_at(n)
-    } else {
-        (tail, "")
-    };
-    let standing = headed.replacen("This turn is discussion-only. Do not invoke tools or change Mission state.",
-        "Use only the phase-specific Host bindings listed below; chat cannot authorize a transition.", 1);
-    Some(InputParts {
-        standing: format!("{standing}{workflow}\n{catalog}"),
-        context: format!("{}{snapshot}", marker.trim_start()),
-        workflow: hash(workflow),
-    })
-}
 fn private_cwd(root: &Path, conversation: &str) -> Option<PathBuf> {
     if !recovery::valid_id(conversation) {
         return None;
@@ -310,7 +282,7 @@ struct Dispatch {
 fn prepare(
     c: &mut Connection,
     run: &Run,
-    p: &InputParts,
+    p: &sakti_runtime_contract::prompts::LeaderRuntimePrompt,
     mounts: Vec<Mount>,
     tool_authority: &str,
 ) -> Db<Dispatch> {
@@ -344,7 +316,7 @@ fn prepare(
         mounts,
         tool_authority,
         run.source,
-        p.workflow
+        hash(&p.workflow)
     ]);
     let position = SessionPosition {
         role: "leader".into(),
@@ -377,7 +349,7 @@ fn prepare(
         mode,
         registry,
         position: position.clone(),
-        workflow: p.workflow.clone(),
+        workflow: hash(&p.workflow),
         checkpoint: cp
             .as_ref()
             .map(|v| encode(v.as_ref()).map(hash))
@@ -432,11 +404,15 @@ pub(super) async fn bind(
 ) -> super::Result<RunPort> {
     let sel = run.turn.turn.selection.clone();
     let id = run.turn.turn.turn_id.clone();
-    let mut p = parts(
-        &run.turn.request.instructions,
-        &catalog.standing,
-        &run.stamp.delivery_phase,
-    )
+    use sakti_runtime_contract::prompts::{leader_delivery_runtime, leader_specify_runtime};
+
+    let original = &run.turn.request.instructions;
+    let tools = &catalog.standing;
+    let mut p = if run.stamp.delivery_phase == "specify" {
+        leader_specify_runtime(original, tools)
+    } else {
+        leader_delivery_runtime(original, tools)
+    }
     .ok_or("invalid_leader_context")?;
     p.context.push_str(&catalog.evidence);
     if p.standing.len().saturating_add(p.context.len()) > 128 * 1024 {

@@ -1,0 +1,1 @@
+Find definitions of a named symbol in this worktree.

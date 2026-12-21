@@ -1,0 +1,1 @@
+Read one enabled skill's SKILL.md or a supporting relative file by exact name.

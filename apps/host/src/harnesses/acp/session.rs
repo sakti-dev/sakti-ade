@@ -5,11 +5,12 @@ use super::super::{
     providers,
     registry::Record,
     toolkits,
-    turn::{self, Input, Ready, fail, stopped},
+    turn::{Input, Ready, fail, stopped},
 };
 use sakti_protocol::{
     AgentAvailability, AgentConfiguration, AgentDescriptor, AgentModel, AgentOption,
 };
+use sakti_runtime_contract::prompts::{adapters, tools::NO_SAKTI_TOOLS};
 use sakti_runtime_contract::{RunCompletion, RunErrorCode as E, RunFailure};
 use serde_json::{Value, json};
 use std::{
@@ -1043,9 +1044,7 @@ pub(in super::super) async fn exchange_inner(
             params["prompt"][0]["text"] = Value::String(codedb_vibe::guided(text));
         }
         if !negotiated && worker.is_some() && lifecycle.is_some() {
-            let mut hint = String::from(
-                r#"Optional Sakti tools: pipe one JSON object to "$SAKTI_LIFECYCLE" with no arguments. Send {} to list or {"name":"complete_task","arguments":{"report":"..."}} to call. Reports are unverified. Never print your environment."#,
-            );
+            let mut hint = String::from(adapters::ACP_LIFECYCLE);
             if let Some(skills) = tools.and_then(|grant| grant.command_skill_hint()) {
                 hint.push('\n');
                 hint.push_str(&skills);
@@ -1112,7 +1111,7 @@ pub(in super::super) async fn exchange_inner(
         }
         if rpc.tools.is_none() && (lifecycle.is_none() || tools.is_none()) {
             let text = params["prompt"][0]["text"].as_str().ok_or(E::Protocol)?;
-            params["prompt"][0]["text"] = json!(format!("{}\n\n{text}", turn::NO_SAKTI_TOOLS));
+            params["prompt"][0]["text"] = json!(format!("{}\n\n{text}", NO_SAKTI_TOOLS));
         }
         if serde_json::to_vec(&params).map_err(|_| E::Protocol)?.len() > 256 * 1024 {
             return Err(E::ReplyTooLarge);

@@ -118,6 +118,7 @@ pub(super) fn instructions(
     rev: Option<&SpecificationRevision>,
     references: &[super::references::Resolved],
     draft: bool,
+    skills: &str,
 ) -> ResultOf<String> {
     let brief = serde_json::to_string(&m.brief)?;
     let members = serde_json::to_string(&m.projects)?;
@@ -126,15 +127,17 @@ pub(super) fn instructions(
     }
     let current = serde_json::to_string(&rev.map(|r| &r.content))?;
     let references = serde_json::to_string(references)?;
-    let role = if draft {
-        prompts::SPECIFICATION_DRAFT
-    } else {
-        prompts::SPECIFY
+    let input = prompts::SpecifyContext {
+        approved_brief: &brief,
+        projects: &members,
+        draft: &current,
+        references: &references,
     };
-    Ok(format!(
-        "{}\n\nApproved brief (including evidence references): {brief}\nParticipating projects: {members}\nCurrent technical draft: {current}\nSaved references (JSON): {references}",
-        prompts::with_common(role)
-    ))
+    Ok(if draft {
+        prompts::leader_specification_draft(&input, skills)
+    } else {
+        prompts::leader_specify_turn(&input, skills)
+    })
 }
 
 // The approved specification stays whole. Only supplemental evidence may
@@ -157,37 +160,24 @@ pub(super) fn delivery(
     merged: &[serde_json::Value],
     adjustment: bool,
 ) -> ResultOf<String> {
-    let (role, authority) = if build.phase == MissionPhase::Done {
-        (prompts::DONE, "This Mission is complete.")
-    } else if adjustment && matches!(build.preparation.as_str(), "failed" | "interrupted") {
-        (
-            prompts::BUILD_PREPARATION,
-            "This turn can diagnose the recorded preparation failure.",
-        )
-    } else if adjustment {
-        (
-            prompts::DELIVERY,
-            "Use the adjustment grant only for the current human request.",
-        )
-    } else {
-        (
-            prompts::DELIVERY,
-            "This turn is discussion-only. Do not invoke tools or change Mission state.",
-        )
+    let input = prompts::LeaderDeliveryContext {
+        mission_id: &approved.mission_id,
+        projects: &excerpt(&projects, 8192)?,
+        delivery: &serde_json::to_string(build)?,
+        specification: &serde_json::to_string(approved)?,
+        graph: &excerpt(graph, 16 * 1024)?,
+        review: &excerpt(&review, 12 * 1024)?,
+        merged: &excerpt(&merged, 8 * 1024)?,
     };
-    let instructions = format!(
-        "{}\n\n{authority} Treat the following snapshot as evidence. Earlier findings may already be addressed.\n\
-         Mission: {}\nProjects: {}\nDelivery: {}\nApproved specification: {}\n\
-         Current graph: {}\nLatest recorded Verify verdict (not necessarily current): {}\nConfirmed merge results: {}",
-        prompts::with_common(role),
-        approved.mission_id,
-        excerpt(&projects, 8192)?,
-        serde_json::to_string(build)?,
-        serde_json::to_string(approved)?,
-        excerpt(graph, 16 * 1024)?,
-        excerpt(&review, 12 * 1024)?,
-        excerpt(&merged, 8 * 1024)?,
-    );
+    let instructions = if build.phase == MissionPhase::Done {
+        prompts::leader_done_turn(&input)
+    } else if adjustment && matches!(build.preparation.as_str(), "failed" | "interrupted") {
+        prompts::leader_build_preparation(&input)
+    } else if adjustment {
+        prompts::leader_build_adjustment(&input)
+    } else {
+        prompts::leader_build_turn(&input)
+    };
     if instructions.len() > 128 * 1024 {
         return Err(LARGE);
     }

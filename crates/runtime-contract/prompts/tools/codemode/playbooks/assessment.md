@@ -1,0 +1,1 @@
+Assess only the supplied evidence. Submit an advisory result with the scoped Host function when supported by the evidence.

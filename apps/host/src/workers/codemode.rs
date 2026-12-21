@@ -1,4 +1,5 @@
 //! One live Worker operation, one assigned checkout, one explicit provider tool.
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 #[path = "codemode/checkpoint.rs"]
 pub(crate) mod checkpoint;
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
             codemode::{
                 CodemodeRegistry,
                 approvals::{ApprovalBroker, ApprovalContext, SlotReleaser},
-                catalog::{self, doc, object},
+                catalog::{self, documented, object},
                 declarations::ToolDoc,
                 paths::{PathPolicy, ProjectMount},
                 port::{self, CodemodePortConfig},
@@ -286,49 +287,39 @@ impl DomainDispatcher for WorkerDispatcher {
     }
     fn docs(&self, _: CodemodeRole) -> Vec<ToolDoc> {
         vec![
-            doc(
+            documented(
                 "skill.read",
                 Some("skill"),
-                "Read an enabled skill's SKILL.md or a supporting relative file.",
-                "Use its exact name; omit path to read SKILL.md.",
-                "{name:'lint'}",
+                tool_prompts::worker::SKILL_READ,
                 object("name:s path?:s"),
                 json!({}),
             ),
-            doc(
+            documented(
                 "skill.list",
                 Some("skill"),
-                "List enabled Host skills with their descriptions.",
-                "Optional offset paginates when more than 24 skills are enabled.",
-                "{}",
+                tool_prompts::worker::SKILL_LIST,
                 object("offset?:n"),
                 json!({}),
             ),
-            doc(
+            documented(
                 "worker.update_todos",
                 Some("worker"),
-                "Replace this attempt's checklist.",
-                "At most 32 items.",
-                "{todos:[{text:'Compile',done:false}]}",
+                tool_prompts::worker::WORKER_UPDATE_TODOS,
                 json!({"type":"object","properties":{"todos":{"type":"array","items":object("text:s done:b"),"maxItems":32}},"required":["todos"],"additionalProperties":false}),
                 json!({}),
             ),
-            doc(
+            documented(
                 "worker.message_leader",
                 Some("worker"),
-                "Queue a note for the Mission Leader.",
-                "kind: progress, blocker, or question.",
-                "{kind:'progress',text:'Ready'}",
+                tool_prompts::worker::WORKER_MESSAGE_LEADER,
                 object("kind:s text:s"),
                 json!({}),
             ),
             catalog::manage_script_doc(),
-            doc(
+            documented(
                 "worker.complete",
                 Some("worker"),
-                "Checkpoint this slice and submit one report.",
-                "Only a clean, identified slice or safe tracked changes may finish.",
-                "{report:'Finished tests'}",
+                tool_prompts::worker::WORKER_COMPLETE,
                 object("report:s"),
                 json!({}),
             ),
@@ -533,7 +524,7 @@ fn assembled(
                     let scratch = PrivateDir(path.clone(),git::stamp(&path).map_err(|_|E::PolicyUnsupported)?);
                     (path, Some(scratch))
                 };
-                let prompt=r.task_prompt(sakti_runtime_contract::prompts::worker(&json!({"operation":r.operation_id,"build":r.build,
+                let prompt=r.task_prompt(sakti_runtime_contract::prompts::worker_task(&json!({"operation":r.operation_id,"build":r.build,
                     "attempt":r.attempt,"slice":r.slice,"specification":r.specification})),native_store.is_some())?;
                 Ok((cwd,scratch,stamp,binding,prompt,roots,supervisor))
             }).await.map_err(|_|pre(E::Unavailable))?.map_err(pre)?;
@@ -596,9 +587,16 @@ fn assembled(
                 events: ch.clone(),
                 supervisor,
             };
-            let req=RunRequest{attempt_id:ch.op.clone(),selection:run.selection.clone(),data_dir:run.data_root.clone(),
-                cwd,purpose:RunPurpose::Worker,history:vec![],prompt,
-                instructions:"Work only on the assigned slice. Use worker.complete({report}) when ready; the Host checkpoints the assigned Worker branch. No provider-local tools.".into()};
+            let req = RunRequest {
+                attempt_id: ch.op.clone(),
+                selection: run.selection.clone(),
+                data_dir: run.data_root.clone(),
+                cwd,
+                purpose: RunPurpose::Worker,
+                history: vec![],
+                prompt,
+                instructions: tool_prompts::worker::CODEMODE_POLICY.into(),
+            };
             let (signals, mut sr) = mpsc::channel(8);
             let provider = toolkits::WORKER_BINDING.sync_scope(
                 toolkits::WorkerChannel {

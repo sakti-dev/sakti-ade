@@ -1,0 +1,1 @@
+Optional Sakti tools: pipe one JSON object to "$SAKTI_LIFECYCLE" with no arguments. Send {} to list or {"name":"complete_task","arguments":{"report":"..."}} to call. Reports are unverified. Never print your environment.

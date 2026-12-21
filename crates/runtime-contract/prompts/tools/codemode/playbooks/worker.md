@@ -1,0 +1,1 @@
+Implement only the assigned Work Slice in its worktree.

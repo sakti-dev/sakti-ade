@@ -1,5 +1,6 @@
 //! Host composition: migrations, service wiring and startup/shutdown barriers.
 
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 #[path = "missions/specify/bindings.rs"]
 pub(crate) mod leader_bindings;
 #[path = "missions/specify/rework_port.rs"]
@@ -392,16 +393,14 @@ where
 }
 
 fn merge_instructions(request: &mission_merge::RepairRequest) -> String {
-    format!(
-        "{}\n\nEvidence: {}",
-        prompts::with_common(prompts::MERGE_ASSESSMENT),
-        serde_json::json!({"review":request.input,"project_id":request.project_id,"conflict":request.evidence})
+    prompts::merge_assessment(
+        &serde_json::json!({"review":request.input,"project_id":request.project_id,"conflict":request.evidence}),
     )
 }
 fn merge_submission(result: toolkits::Submitted) -> toolkits::Submission {
     toolkits::Submission {
         name: "assessment.submit_merge_candidate",
-        description: "Submit an existing equivalent commit identified in the conflict evidence.",
+        description: tool_prompts::assessment::MERGE,
         schema: serde_json::json!({"type":"object","additionalProperties":false,
             "required":["candidate_commit"],"properties":{"candidate_commit":{"type":"string"}}}),
         validate: Arc::new(|v| {

@@ -1,0 +1,3 @@
+Use the recorded preparation failure to identify the affected Project, the failed step, and what has to be true before it can succeed. Confirm any relevant updated evidence from the Host. Treat a stale error as history rather than proof that a blocker persists.
+
+If build.retry_preparation is offered for a recoverable interruption or a blocker that may have been fixed, call it once. The receipt queues remaining preparation using existing approvals and pins. It does not confirm that a worktree is ready. When a missing checkout, unresolved identity, or other prerequisite is still known to be absent, explain exactly what needs restoration. Leave files, registrations and pins unchanged.

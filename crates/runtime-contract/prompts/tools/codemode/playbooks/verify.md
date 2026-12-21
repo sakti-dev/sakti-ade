@@ -1,0 +1,1 @@
+Commit-pinned read-only. Inspect only the assigned immutable review snapshots, never HEAD or external paths.

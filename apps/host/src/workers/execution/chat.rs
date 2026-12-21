@@ -174,11 +174,8 @@ impl WorkerRun {
         {
             return Err(RunErrorCode::UnsupportedConfiguration);
         }
-        let base = if history.is_some() && base.contains(sakti_runtime_contract::prompts::WORKER) {
-            format!(
-                "{}\n\n{base}",
-                sakti_runtime_contract::prompts::WORKER_RESUME
-            )
+        let base = if history.is_some() {
+            sakti_runtime_contract::prompts::worker_resume(base)
         } else {
             base
         };

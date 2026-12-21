@@ -304,7 +304,7 @@ fn validate(h: &Harnesses, run: &WorkerRun, spec: &Spec) -> Result<String, E> {
     }
     let input = json!({"operation":run.operation_id,"build":b,"attempt":a,
                        "slice":run.slice,"specification":run.specification});
-    let prompt = sakti_runtime_contract::prompts::worker(&input);
+    let prompt = sakti_runtime_contract::prompts::worker_task(&input);
     if prompt.len() > 256 * 1024 {
         return Err(E::UnsupportedConfiguration);
     }

@@ -111,6 +111,7 @@ impl Specify {
         &self,
         job: &Job,
         m: Mission,
+        skills: &str,
     ) -> ResultOf<(Mission, RunRequest, Option<RunPort>)> {
         let mut m = m;
         let m2 = m.clone();
@@ -119,6 +120,7 @@ impl Specify {
         let ports = self.0.ports.clone();
         let adjusted = self.0.adjustments.get().cloned();
         let turn = job.turn.clone();
+        let skills = skills.to_owned();
         let (history, phase, instructions, intervention) = self
             .read(move |c| {
                 // Re-evaluate the one-way Build gate even for a recovered queue.
@@ -136,7 +138,7 @@ impl Specify {
                         };
                         (
                             MissionPhase::Specify,
-                            context::instructions(&m2, rev.as_ref(), &refs, false)?,
+                            context::instructions(&m2, rev.as_ref(), &refs, false, &skills)?,
                             None,
                         )
                     }
@@ -154,11 +156,10 @@ impl Specify {
                             }
                             _ => None,
                         };
-                        (
-                            d.phase,
-                            store::delivery_context(c, &m2, &d, &ports, intervention.is_some())?,
-                            intervention,
-                        )
+                        let mut instructions =
+                            store::delivery_context(c, &m2, &d, &ports, intervention.is_some())?;
+                        instructions.push_str(&skills);
+                        (d.phase, instructions, intervention)
                     }
                     store::Channel::Unbound => return Err(STORE),
                 };
@@ -228,11 +229,10 @@ impl Specify {
             .await?;
             End::Fail(E::UnsupportedConfiguration, DispatchState::NotDispatched)
         } else if let Ok(mission) = mission
-            && let Ok((mission, mut req, intervention)) = self.prepare(&job, mission).await
+            && let Ok((mission, mut req, intervention)) = self
+                .prepare(&job, mission, skills.as_deref().unwrap_or_default())
+                .await
         {
-            if let Ok(skills) = &skills {
-                req.instructions.push_str(skills);
-            }
             // Revision zero has no delivery gate yet. It can propose files,
             // but never request Build approval.
             let selections = PendingReferences::default();
@@ -439,6 +439,12 @@ impl Specify {
         let mission = job.mission.clone();
         let n = job.revision;
         let draft_mission = m.clone();
+        let skills = workflow_skills::load(
+            &self.0.root,
+            m.projects.iter().map(|p| p.project_id.clone()).collect(),
+            Role::Specify,
+        )
+        .await;
         req.instructions = self
             .read(move |c| {
                 let cur = store::editable(c, &mission)?;
@@ -453,19 +459,12 @@ impl Specify {
                 } else {
                     references::load(c, &mission, n)?
                 };
-                context::instructions(&draft_mission, current.as_ref(), &refs, true)
+                let skills = skills.map_err(|_| Fault::Code("draft_failed"))?;
+                context::instructions(&draft_mission, current.as_ref(), &refs, true, &skills)
             })
             .await?;
         req.purpose = RunPurpose::SpecificationDraft;
         req.attempt_id = uuid::Uuid::new_v4().to_string();
-        let skills = workflow_skills::load(
-            &self.0.root,
-            m.projects.iter().map(|p| p.project_id.clone()).collect(),
-            Role::Specify,
-        )
-        .await
-        .map_err(|_| Fault::Code("draft_failed"))?;
-        req.instructions.push_str(&skills);
         // Keep the already completed exchange whole. No clipping JSON or splitting UTF-8.
         let exchange = sakti_runtime_contract::ContextExchange {
             user: req.prompt,

@@ -11,6 +11,7 @@ use crate::{
     db::activity::Scope,
     harnesses::{Harnesses, toolkits::Submission},
 };
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 use sakti_runtime_contract::{RunPort, RunRequest};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -128,7 +129,7 @@ impl DomainDispatcher for Assessment {
                     &name,
                     name.split_once('.').map(|(ns, _)| ns),
                     self.0.description,
-                    "Submit one result from the supplied evidence.",
+                    tool_prompts::assessment::RESULT_RULE,
                     "{}",
                     self.0.schema.clone(),
                     object("submitted:b"),

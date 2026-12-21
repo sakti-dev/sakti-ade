@@ -1,0 +1,1 @@
+Delegate a bounded task to explore or general.

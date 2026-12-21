@@ -1,0 +1,1 @@
+Read-only exploration. Use only assigned Projects and explicit external paths.

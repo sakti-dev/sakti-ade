@@ -8,7 +8,7 @@ use crate::{
         toolkits::{
             self,
             codemode::{
-                catalog::{doc, object},
+                catalog::{documented, object},
                 declarations::ToolDoc,
                 port::{CodemodePortConfig, codemode_port_with_session},
                 roles::CodemodeRole,
@@ -21,6 +21,7 @@ use crate::{
 };
 use sakti_protocol::{AgentSelection, ToolActivity, ToolStatus};
 use sakti_runtime_contract::RunPort;
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -301,50 +302,40 @@ impl DomainDispatcher for VerifyDispatcher {
             return vec![];
         }
         vec![
-            doc(
+            documented(
                 "skill.read",
                 Some("skill"),
-                "Read an enabled Host skill's SKILL.md or a supporting relative file.",
-                "Use its exact name; omit path to read SKILL.md.",
-                "{name:'code-review'}",
+                tool_prompts::verify::SKILL_READ,
                 object("name:s path?:s"),
                 json!({}),
             ),
-            doc(
+            documented(
                 "skill.list",
                 Some("skill"),
-                "List enabled Host skills with their descriptions.",
-                "Optional offset paginates when more than 24 skills are enabled.",
-                "{}",
+                tool_prompts::verify::SKILL_LIST,
                 object("offset?:n"),
                 json!({}),
             ),
-            doc(
+            documented(
                 "verify.commit",
                 Some("verify"),
-                "Inspect the pinned review commit metadata and allowed changed file list.",
-                "Pass project when reviewing multiple projects.",
-                "{}",
+                tool_prompts::verify::VERIFY_COMMIT,
                 object("project?:s"),
                 object(
                     "project_id:s oid:s short_oid:s author:s date:s subject:s body:s changed_files:s[]",
                 ),
             ),
-            doc(
+            documented(
                 "verify.diff",
                 Some("verify"),
-                "Inspect the bounded policy-filtered diff between the pinned target and mission commits.",
-                "Optional path restricts the diff to one allowed file.",
-                "{}",
+                tool_prompts::verify::VERIFY_DIFF,
                 object("project?:s path?:s"),
                 object("project_id:s base_commit:s head_commit:s paths:s[] diff:s truncated:b"),
             ),
-            doc(
+            documented(
                 "verify.submit_verdict",
                 Some("verify"),
-                "Submit one verdict on this inspected review.",
-                "Inspect the pinned commits first.",
-                "{verdict:'passed',summary:'Verified changes.'}",
+                tool_prompts::verify::VERIFY_SUBMIT_VERDICT,
                 toolkits::verdict_schema(),
                 json!({}),
             ),

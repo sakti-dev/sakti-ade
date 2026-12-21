@@ -1,0 +1,1 @@
+List an indexed worktree folder. Omit path for the root.

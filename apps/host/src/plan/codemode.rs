@@ -8,7 +8,7 @@ use crate::{
             self,
             codemode::{
                 CodemodeRegistry,
-                catalog::{doc, object},
+                catalog::{doc, documented, object},
                 declarations::ToolDoc,
                 port::*,
                 roles::CodemodeRole,
@@ -21,6 +21,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sakti_protocol::{AgentSelection, PlanTurn, ProjectSnapshot, ProposalInput};
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 use sakti_runtime_contract::{RunPort, RunRequest};
 use serde_json::{Value, json};
 use std::{
@@ -284,81 +285,48 @@ impl DomainDispatcher for CaptainDispatcher {
         self.names(r)
             .into_iter()
             .map(|n| {
-                let (summary, rule, example, schema) = match n.as_str() {
-                    "project.list" => (
-                        "List registered Projects and their default branches.",
-                        "Use project IDs from this result when targeting multi-Project tools.",
-                        "{}",
-                        object(""),
-                    ),
-                    "project.open" => (
-                        "Inspect one registered Project by ID or exact name.",
-                        "Use the exact project_id or unique name.",
-                        "{project:'demo'}",
-                        object("project:s"),
-                    ),
+                let (copy, schema) = match n.as_str() {
+                    "project.list" => (tool_prompts::captain::PROJECT_LIST, object("")),
+                    "project.open" => (tool_prompts::captain::PROJECT_OPEN, object("project:s")),
                     "project.init" => (
-                        "Propose initializing a new local Git repository.",
-                        "Requires human confirmation; never creates files directly.",
-                        "{destination:'/abs/path/new-repo',name:'new-repo'}",
+                        tool_prompts::captain::PROJECT_INIT,
                         object("destination:s name:s default_branch?:s"),
                     ),
                     "project.clone" => (
-                        "Propose cloning a remote Git repository.",
-                        "Requires human confirmation; never runs git clone directly.",
-                        "{destination:'/abs/path/repo',url:'https://example.com/org/repo.git'}",
+                        tool_prompts::captain::PROJECT_CLONE,
                         object("destination:s url:s"),
                     ),
-                    "project.register" => (
-                        "Register an existing permitted local Git checkout.",
-                        "Pass the exact canonical checkout root path.",
-                        "{path:'/abs/path/repo'}",
-                        object("path:s"),
-                    ),
-                    "mission.list" => (
-                        "List Missions in scope.",
-                        "Check for existing work before proposing a duplicate Mission.",
-                        "{}",
-                        object(""),
-                    ),
-                    "mission.get" => (
-                        "Read one Mission brief and status by ID.",
-                        "Pass the exact mission_id UUID.",
-                        "{mission_id:'<uuid>'}",
-                        object("mission_id:s"),
-                    ),
+                    "project.register" => {
+                        (tool_prompts::captain::PROJECT_REGISTER, object("path:s"))
+                    }
+                    "mission.list" => (tool_prompts::captain::MISSION_LIST, object("")),
+                    "mission.get" => (tool_prompts::captain::MISSION_GET, object("mission_id:s")),
                     "mission.propose" => (
-                        "Stage a Mission proposal for human review.",
-                        "A proposal is not approval; supply exact Project IDs and full refs/heads/ branches.",
-                        "{brief:{title:'...',objective:'...',constraints:[],acceptance_criteria:['...'],exploration_ids:[]},projects:[{project_id:'<uuid>',base_branch:'refs/heads/main'}]}",
+                        tool_prompts::captain::MISSION_PROPOSE,
                         toolkits::proposal_schema(),
                     ),
-                    "skill.read" => (
-                        "Read an enabled Host skill's SKILL.md or a supporting relative file by exact name.",
-                        "Use an enabled skill name listed in instructions; omit path to read SKILL.md.",
-                        "{name:'tdd'}",
-                        object("name:s path?:s"),
-                    ),
-                    "skill.list" => (
-                        "List enabled Host skills with their descriptions.",
-                        "Optional offset paginates when more than 24 skills are enabled.",
-                        "{}",
-                        object("offset?:n"),
-                    ),
+                    "skill.read" => (tool_prompts::captain::SKILL_READ, object("name:s path?:s")),
+                    "skill.list" => (tool_prompts::captain::SKILL_LIST, object("offset?:n")),
                     "subagent.run" => (
-                        "Delegate a bounded read-only task to an explore or general subagent.",
-                        "Scope explore to the smallest set of relevant Projects.",
-                        "{preset:'explore',task:'Trace request handling',projects:['<project_id>']}",
+                        tool_prompts::captain::SUBAGENT_RUN,
                         object("preset:s task:s projects?:s[] paths?:s[] title?:s handoff?:s"),
                     ),
-                    _ => (n.as_str(), "A transition proposal is not approval.", "{}", object("")),
+                    _ => {
+                        return doc(
+                            &n,
+                            n.split_once('.').map(|(ns, _)| ns),
+                            &n,
+                            tool_prompts::captain::FALLBACK_RULE,
+                            "{}",
+                            object(""),
+                            json!({}),
+                        );
+                    }
                 };
-                doc(
+                documented(
                     &n,
                     n.split_once('.').map(|(ns, _)| ns),
-                    summary,
-                    rule,
-                    example,
+                    copy,
                     schema,
                     json!({}),
                 )

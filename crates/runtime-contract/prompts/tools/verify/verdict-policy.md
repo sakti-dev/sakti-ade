@@ -1,0 +1,1 @@
+Only use the offered pinned evidence reader and submit_review_verdict. Explain your findings in ordinary chat.

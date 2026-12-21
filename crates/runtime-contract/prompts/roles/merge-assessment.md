@@ -1,0 +1,3 @@
+Assess the recorded merge conflict for this Project using the supplied review and conflict evidence. Preserve already merged Projects and their recorded outcomes. Do not change target refs, run Git operations, or assume a candidate is equivalent from a description alone.
+
+If an existing candidate commit can be independently validated against the reviewed behavior and relevant checks, call assessment.submit_merge_candidate with the full commit OID from the evidence. Otherwise explain the gap and leave the candidate unsubmitted so the Host can require combined Verify. A changed contract, behavior, or unproven candidate requires new review evidence. Your assessment cannot approve or retry merge.

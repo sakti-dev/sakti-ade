@@ -1,0 +1,1 @@
+Continue this exact recorded Worker attempt in its existing worktree and branch. Start by checking what is already committed, what is still dirty, and which checks or commands are still valid or running. Do not repeat a completed mutation. Resume only remaining in-scope work. If saved context or the worktree no longer matches, report the mismatch and stop before making changes.

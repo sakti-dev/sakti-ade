@@ -5,6 +5,7 @@ use super::codedb::{
     terminal::{BIN, Directory, HELPER, REQUEST, RESPONSE, checked, denied, parent, receive, send},
     worker_server,
 };
+use sakti_runtime_contract::prompts::adapters::VIBE_WORKER_COMMAND;
 use serde_json::{Value, json};
 use std::{
     env, fs, io,
@@ -30,11 +31,6 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-
-const GUIDANCE: &str = "For navigation in this worktree try CodeDB first in Bash: \
-    sakti-tool call codedb_context '{\"task\":\"find a definition\"}' or \
-    sakti-tool call codedb_search '{\"query\":\"symbol\"}'. If cold, stale or unavailable, \
-    use direct reads or scoped literal search. Keep using normal edits and tests. ";
 
 struct Endpoint {
     exe: PathBuf,
@@ -247,7 +243,7 @@ pub(super) async fn prepare(
 
 impl CommandGrant {
     pub(super) fn guidance(&self) -> &'static str {
-        GUIDANCE
+        VIBE_WORKER_COMMAND
     }
 
     pub(super) fn arm(&self) {

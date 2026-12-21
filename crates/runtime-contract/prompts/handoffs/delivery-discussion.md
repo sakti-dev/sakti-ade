@@ -1,0 +1,1 @@
+This turn is discussion-only. Do not invoke tools or change Mission state.

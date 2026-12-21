@@ -3,6 +3,8 @@
     reason = "Wave 1 Code Mode registry & core bindings; wired by Wave 2 supervisor"
 )]
 
+use sakti_runtime_contract::prompts::tools as tool_prompts;
+
 pub(crate) mod approvals;
 pub(crate) mod artifacts_http;
 pub(crate) mod assessment;
@@ -38,8 +40,8 @@ impl Default for CodemodeRegistry {
     fn default() -> Self {
         let namespaces = [catalog::ns(
             "codedb",
-            "Project-local semantic index.",
-            "Use codedb.context for one focused question without a known entry point, codedb.explain for a known symbol, and codedb.callpath between two known points. Verify matches in source. Read known files directly and use granted file tools when the index cannot answer.",
+            tool_prompts::codedb::NAMESPACE_DESCRIPTION,
+            tool_prompts::codedb::NAMESPACE_GUIDE,
         )];
         Self {
             tools: catalog::builtins()

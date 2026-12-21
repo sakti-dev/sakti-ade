@@ -257,7 +257,6 @@ enum Next {
     Run(Box<RunRequest>, Box<Turn>),
 }
 
-const INITIAL: &str = "Start by investigating this checkout with sakti_codemode. Call a repository discovery function before replying. Read AGENTS.md if present, then inspect representative entry points, a test or CI workflow, and the scripts or manifests that describe how this project runs. Report what you learned with repository paths and ask me to confirm or correct your understanding. Save setup recommendations for the discussion that follows.";
 const MAX_REPLY_BYTES: usize = 32 * 1024;
 
 #[allow(
@@ -629,7 +628,7 @@ async fn mutate_owned(
                 }
                 let mut session = start_session(&repo, &path)?;
                 session.permission_mode = permission_mode.unwrap_or_else(default_permission_mode);
-                (session, INITIAL.to_owned())
+                (session, prompts::onboarding_kickoff().to_owned())
             }
             Action::Message { text, .. } => {
                 let mut s = saved.ok_or(Error::Conflict)?;
@@ -818,7 +817,7 @@ fn prepare_turn(
         native.position,
         skills,
         selection,
-        prompts::with_common(prompts::ONBOARDING)
+        prompts::onboarding_standing()
     ]))?);
     if continuation
         && session
@@ -898,10 +897,7 @@ fn prepare_turn(
         data_dir: root.to_owned(),
         cwd,
         purpose: RunPurpose::Onboarding,
-        instructions: format!(
-            "{}\nEnabled workflow choices:\n{skills}",
-            prompts::with_common(prompts::ONBOARDING)
-        ),
+        instructions: prompts::onboarding_turn(&skills),
         history,
         prompt,
     };
@@ -1193,7 +1189,7 @@ async fn run(
     };
     let cwd = request.cwd.clone();
     let attempt = request.attempt_id.clone();
-    let kickoff = request.prompt == INITIAL;
+    let kickoff = request.prompt == prompts::onboarding_kickoff();
     let inspected_repo = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let decision = Arc::new(std::sync::OnceLock::new());
     #[cfg(test)]
@@ -1240,10 +1236,10 @@ async fn run(
                     inspected_repo: inspected_repo.clone(),
                 };
                 let config = domain.config();
-                request.instructions.push_str("\n\n");
-                request
-                    .instructions
-                    .push_str(&render_turn_instructions(&config, "sakti_codemode"));
+                request.instructions = prompts::onboarding_codemode_turn(
+                    &request.instructions,
+                    &render_turn_instructions(&config, "sakti_codemode"),
+                );
                 let catalog = json!({
                     "descriptor": config.descriptor_description(),
                     "domain": config.domain.as_ref().map(|d| d.names(config.policy.role)),

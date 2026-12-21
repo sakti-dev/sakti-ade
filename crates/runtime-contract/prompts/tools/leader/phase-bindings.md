@@ -1,0 +1,1 @@
+Use only the phase-specific Host bindings listed below; chat cannot authorize a transition.

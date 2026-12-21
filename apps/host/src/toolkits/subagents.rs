@@ -389,8 +389,8 @@ async fn invoke(
         }),
     );
     let instruction = match run.preset {
-        Preset::General => prompts::with_common(prompts::GENERAL_SUBAGENT),
-        Preset::Explore => prompts::with_common(prompts::EXPLORE_SUBAGENT),
+        Preset::General => prompts::general_subagent(&run.seed),
+        Preset::Explore => prompts::explore_subagent(&run.seed),
     };
     let req = RunRequest {
         attempt_id: run.id.clone(),
@@ -398,10 +398,7 @@ async fn invoke(
         data_dir: parent.root.clone(),
         cwd: cwd.clone(),
         purpose: RunPurpose::Subagent,
-        instructions: format!(
-            "{instruction}\n\nPinned Project evidence (JSON): {}",
-            run.seed
-        ),
+        instructions: instruction,
         history: Vec::new(),
         prompt: format!("{}\n\n{}", run.title, run.task.question)
             + &run

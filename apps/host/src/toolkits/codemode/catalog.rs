@@ -1,5 +1,6 @@
 //! Closed built-in schemas; discovery and execution consult the same records.
 use super::declarations::{NamespaceDoc, ToolDoc};
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 use serde_json::{Value, json};
 
 pub(super) fn ns(name: &str, summary: &str, guide: &str) -> NamespaceDoc {
@@ -70,101 +71,97 @@ pub(crate) fn doc(
     }
 }
 
+pub(crate) fn documented(
+    name: &str,
+    namespace: Option<&str>,
+    copy: tool_prompts::ToolCopy,
+    input: Value,
+    output: Value,
+) -> ToolDoc {
+    doc(
+        name,
+        namespace,
+        copy.summary,
+        copy.usage,
+        copy.example,
+        input,
+        output,
+    )
+}
+
 pub(super) fn builtins() -> Vec<ToolDoc> {
     let rows = [
         (
             "read",
-            "Read a page of text or identify binary data. Returns snapshot tag and anchored lines for mutable worktree files by default.",
-            "Offsets are 1-based; a page is at most 64 KiB. Pass format:'raw' to omit anchored_content.",
-            "{path:'README.md'}",
+            tool_prompts::workspace::READ,
             "path:s offset?:n limit?:n format?:read_format",
             "read",
         ),
         (
             "ls",
-            "List directory entries lexicographically.",
-            "Use find to search recursively.",
-            "{}",
+            tool_prompts::workspace::LS,
             "path?:s limit?:n",
             "entries:entry[] truncated:b",
         ),
         (
             "find",
-            "Find relative paths matching a glob.",
-            "Use a filename glob or a path glob relative to the search root.",
-            "{pattern:'**/*.rs'}",
+            tool_prompts::workspace::FIND,
             "pattern:s path?:s limit?:n",
             "files:s[] truncated:b",
         ),
         (
             "grep",
-            "Search text with regex or literal matching.",
-            "Request context for nearby lines; binary data is skipped.",
-            "{pattern:'TODO',literal:true}",
+            tool_prompts::workspace::GREP,
             "pattern:s path?:s glob?:s literal?:b ignore_case?:b context?:n limit?:n",
             "matches:hit[] total_shown:n truncated:b",
         ),
         (
             "hashline_edit",
-            "Apply line-anchored edits using [path#TAG] from read.",
-            "Try hashline_edit first when read returns anchors. If the snapshot is stale, reread the relevant lines and retry once. If anchors are unavailable or you are still struggling with the format, prefer apply_patch if you are an OpenAI model. Otherwise, prefer edit for exact text replacement. Single file per call: [path#TAG] header + PUT N.=M: / PUT <N: / PUT >N: / CUT N.=M + '+' payload rows.",
-            "{input:'[README.md#1A2B]\\nPUT 1.=1:\\n+# Ready'}",
+            tool_prompts::workspace::HASHLINE_EDIT,
             "input:s",
             "path:s tag:s first_changed_line:n edits_applied:n diff:s updated_excerpt:s warnings:s[]",
         ),
         (
             "apply_patch",
-            "Apply a multi-file Codex-format patch (*** Begin Patch ... *** End Patch).",
-            "Try hashline_edit first when read returns anchors. If the snapshot is stale, reread the relevant lines and retry once. If anchors are unavailable or you are still struggling with the format, prefer apply_patch if you are an OpenAI model. Otherwise, prefer edit for exact text replacement. Supports Add File, Delete File, Update File, and Move to.",
-            "{input:'*** Begin Patch\\n*** Update File: README.md\\n@@\\n-Draft\\n+Ready\\n*** End Patch'}",
+            tool_prompts::workspace::APPLY_PATCH,
             "input:s",
             "added:s[] modified:s[] deleted:s[] diff:s truncated:b",
         ),
         (
             "edit",
-            "Apply disjoint exact replacements atomically.",
-            "Try hashline_edit first when read returns anchors. If the snapshot is stale, reread the relevant lines and retry once. If anchors are unavailable or you are still struggling with the format, prefer apply_patch if you are an OpenAI model. Otherwise, prefer edit for exact text replacement. Each old_text must occur exactly once in the original.",
-            "{path:'README.md',edits:[{old_text:'Draft',new_text:'Ready'}]}",
+            tool_prompts::workspace::EDIT,
             "path:s edits:change[]",
             "path:s diff:s first_changed_line:n edits_applied:n",
         ),
         (
             "write",
-            "Create or replace a worktree file.",
-            "Use hashline_edit, apply_patch, or edit to preserve unrelated content.",
-            "{path:'notes.txt',content:'done'}",
+            tool_prompts::workspace::WRITE,
             "path:s content:s",
             "path:s bytes_written:n created:b",
         ),
         (
             "bash",
-            "Execute a shell command in the selected sandboxed worktree (includes a read-only Git view for git status/diff/log/show).",
-            "No network or host home; Git writes fail closed. Nonzero exit is returned as data.",
-            "{command:'git status --short'}",
+            tool_prompts::workspace::BASH,
             "command:s cwd?:s timeout_ms?:n",
             "output:s exit_code:n truncated:b wall_time_ms:n overflow_id?:nullable",
         ),
     ];
     let mut tools: Vec<_> = rows
         .into_iter()
-        .map(|(n, s, g, e, i, o)| {
-            doc(
+        .map(|(n, copy, i, o)| {
+            documented(
                 n,
                 None,
-                s,
-                g,
-                e,
+                copy,
                 object(&format!("{i} project?:s")),
                 if o == "read" { ty(o) } else { object(o) },
             )
         })
         .collect();
-    let mut web_fetch_doc = doc(
+    let mut web_fetch_doc = documented(
         "web_fetch",
         None,
-        "Fetch a public HTTP(S) URL and extract readable Markdown, plain text, or raw text.",
-        "Public http:// and https:// URLs only; loopback, private-network, link-local, metadata, and credentialed URLs are blocked. Defaults to format:'markdown' and 20s timeout.",
-        "{url:'https://example.com'}",
+        tool_prompts::workspace::WEB_FETCH,
         object("url:s format?:web_format max_chars?:n timeout_ms?:n"),
         object(
             "url:s final_url:s status:n content_type:s format:s content:s truncated:b title?:s overflow_id?:s",
@@ -177,12 +174,10 @@ pub(super) fn builtins() -> Vec<ToolDoc> {
 }
 
 pub(crate) fn manage_script_doc() -> ToolDoc {
-    doc(
+    documented(
         "script.manage",
         Some("script"),
-        "Manage configured scripts in the authorized project.",
-        "Use an existing script ID for run, restart or stop.",
-        "{action:'status'}",
+        tool_prompts::workspace::SCRIPT_MANAGE,
         object("action:s script_id?:s"),
         json!({}),
     )

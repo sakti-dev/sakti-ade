@@ -1,0 +1,6 @@
+
+Code discovery with CodeDB
+1. Ask one concrete question per lookup. Include any known route, error, symbol, or path. For example, ask where the Host registers HTTP routes. Investigate build commands or tests separately.
+2. Choose the lookup based on what you know. Use codedb.context for unfamiliar behavior when you still need an entry point. Use codedb.explain for a known symbol's definition or callers. Use codedb.callpath to trace between two known points. Read a known file directly, and use ls when you need an actual directory listing.
+3. Check what the result gives you. A relevant file, symbol, caller, or call path gives you a place to look next. If the matches are unrelated, narrow the question using a concrete anchor or inspect one likely entry point. Use find or grep for literal lookups or gaps in the index, and continue with granted file tools if CodeDB is unavailable.
+4. Read the relevant source or configuration before making claims about what runs. Use api() inside Code Mode for exact signatures and examples. Stay within the assigned Project and use the pinned snapshot when the grant is pinned.

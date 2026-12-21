@@ -1,0 +1,1 @@
+Select relevant Projects; prefer an explore subagent for deep dives when orchestration is available.

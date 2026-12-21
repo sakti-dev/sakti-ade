@@ -4,6 +4,7 @@ use super::{
     declarations::ToolDoc,
     paths::{PathPolicy, relative},
 };
+use sakti_runtime_contract::prompts::tools as tool_prompts;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -62,37 +63,37 @@ pub(super) fn documents() -> Vec<ToolDoc> {
     let rows = [
         (
             "codedb.context",
-            "Find relevant definitions, snippets and neighboring symbols for a task. Local only.",
+            tool_prompts::codedb::CONTEXT,
             &["task"][..],
             &["max_tokens", "semantic"][..],
         ),
         (
             "codedb.explain",
-            "Explain a symbol's definition and call sites by exact name.",
+            tool_prompts::codedb::EXPLAIN,
             &["name"][..],
             &[][..],
         ),
         (
             "codedb.callpath",
-            "Find the shortest resolved call chain from one symbol to another.",
+            tool_prompts::codedb::CALLPATH,
             &["from", "to"][..],
             &["from_path", "to_path", "max_hops"][..],
         ),
         (
             "codedb.symbol",
-            "Find definitions of a named symbol in this worktree.",
+            tool_prompts::codedb::SYMBOL,
             &["name"][..],
             &["max_results", "body"][..],
         ),
         (
             "codedb.callers",
-            "Find call sites of an exact symbol name.",
+            tool_prompts::codedb::CALLERS,
             &["name"][..],
             &["max_results"][..],
         ),
         (
             "codedb.outline",
-            "Inspect the symbols in one worktree-relative file.",
+            tool_prompts::codedb::OUTLINE,
             &["path"][..],
             &["compact", "skeleton"][..],
         ),
@@ -108,7 +109,7 @@ pub(super) fn documents() -> Vec<ToolDoc> {
             });
         }
         doc(name, Some("codedb"), summary,
-            "Uses the selected Project's local index. If indexed is false or empty, verify with grep, find and read.",
+            tool_prompts::codedb::LOCAL_INDEX_RULE,
             &example.to_string(), json!({"type":"object","properties":props,"required":required,"additionalProperties":false}),
             json!({"type":"object","additionalProperties":true}))
     }).collect()

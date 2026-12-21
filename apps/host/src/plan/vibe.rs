@@ -183,7 +183,7 @@ async fn execute(
         data_dir: harness.root.clone(),
         cwd: harness.root.join("plan-cwd"),
         purpose: RunPurpose::Plan,
-        instructions: prompts::with_common(prompts::CAPTAIN),
+        instructions: String::new(),
         history,
         prompt: turn.user_text.clone(),
     };
@@ -210,23 +210,27 @@ async fn execute(
         }
     };
     let mut context = String::new();
-    if let Some(end) = deadline {
+    request.instructions = if let Some(end) = deadline {
         let repos = explore::inventory(store, turn, stop, end).await?;
         let evidence = explore::evidence(&repos, stop, end).await?;
         explore::guard(stop, end)?;
-        request.instructions.push_str("\n\n");
-        request.instructions.push_str(prompts::EXPLORE_ANSWER);
         let selected = explore::labels(&repos);
         let evidence = Value::Array(evidence);
         if harness.plan_tools.get().is_some() {
             context = serde_json::json!({"selected":selected,"evidence":evidence}).to_string();
+            prompts::captain_repository_turn(None, &skills)
         } else {
-            request.instructions.push_str(&format!(
-                "\nSelected Projects (JSON): {selected}\nRepository evidence (JSON): {evidence}"
-            ));
+            prompts::captain_repository_turn(
+                Some(prompts::CaptainRepositoryContext {
+                    selected_projects: &selected,
+                    repository_evidence: &evidence,
+                }),
+                &skills,
+            )
         }
-    }
-    request.instructions.push_str(&skills);
+    } else {
+        prompts::captain_turn(&skills)
+    };
     request.selection = answer;
     let (run, pending) = if let Some(tools) = harness.plan_tools.get() {
         let registry = store.projects().await.map_err(|_| Code::HarnessFailed)?;
