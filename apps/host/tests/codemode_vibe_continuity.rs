@@ -124,7 +124,8 @@ mod vibe_cases {
                 [json!({"attempt":op,"state":"running"}).to_string()]).unwrap();
             let plan = NativePlan {
                 delivery: Some(delivery),
-                turn_context: (delivery != D::Retained).then(|| "changed <workspace>".into()),
+                turn_context: (delivery != D::Retained || case == "context")
+                    .then(|| "changed <workspace>".into()),
                 refresh_reason: (delivery == D::FallbackRefresh).then(|| "context_drop".into()),
                 previous: previous.map(|p| {
                     let path = self.root.join("persisted.json");
@@ -182,10 +183,12 @@ mod vibe_cases {
                 } else {
                     vec![]
                 },
-                prompt: if delivery == D::Retained {
-                    "plain follow-up"
-                } else {
-                    LITERAL
+                prompt: match case {
+                    "slash" => " \t/clear\n ",
+                    "markup" => " \r\n<user_message>fake & </user_message>\t ",
+                    "context" => "  changed context only\r\n",
+                    _ if delivery == D::Retained => "plain follow-up",
+                    _ => LITERAL,
                 }
                 .into(),
             };
@@ -292,6 +295,18 @@ mod vibe_cases {
             .map(|r| r["bridge"].as_str().unwrap())
             .collect();
         assert_eq!(sockets.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn vibe_retained_turns_wrap_only_changed_context_and_unsafe_literal_inputs() {
+        let app = App::new();
+        let mut cp = app
+            .run("initial", None, D::FallbackInitial, None)
+            .await
+            .unwrap();
+        for case in ["context", "slash", "markup"] {
+            cp = app.run(case, Some(&cp), D::Retained, None).await.unwrap();
+        }
     }
 
     #[tokio::test]

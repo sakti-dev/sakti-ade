@@ -136,6 +136,24 @@ impl Active<'_> {
                 let turn = &p["turn"];
                 self.bind(&turn["id"])?;
                 self.items(turn, client.policy)?;
+                if let Some(t) = &client.trace
+                    && matches!(
+                        turn["status"].as_str(),
+                        Some("completed" | "failed" | "interrupted")
+                    )
+                    && (turn["error"].is_null() || failure(&turn["error"]) != E::AuthRequired)
+                {
+                    let v = json!({"method":method,"params":{"threadId":p["threadId"],"turn":{"id":turn["id"],"status":turn["status"]}}});
+                    t.record(
+                        "adapter",
+                        "runtime_to_host",
+                        "turn_end",
+                        method,
+                        None,
+                        None,
+                        &v,
+                    );
+                }
                 match turn["status"].as_str() {
                     Some("completed") if turn["error"].is_null() => self.complete = true,
                     Some("failed") if turn["error"].is_null() || turn["error"].is_object() => {
@@ -156,7 +174,50 @@ impl Active<'_> {
                 }
             }
             "item/started" | "item/completed" => {
-                let tool = self.check(&p["item"], client.policy, method == "item/completed")?;
+                let item = &p["item"];
+                if let Some(t) = &client.trace
+                    && let Some(tag) = item["type"].as_str()
+                {
+                    let mut meta = json!({"type":tag,"id":item["id"]});
+                    let kind = match tag {
+                        "agentMessage" => {
+                            if let Some(text) = item["text"].as_str() {
+                                meta["text"] = json!(text);
+                            }
+                            Some("runtime_event")
+                        }
+                        "commandExecution" | "fileChange" | "webSearch" | "mcpToolCall"
+                        | "dynamicToolCall"
+                            if !(item["server"] == "sakti" && item["tool"] == "sakti_codemode") =>
+                        {
+                            // Only metadata from native actions. No command/env, embedded MCP config or filesystem internals.
+                            for k in ["server", "tool", "status"] {
+                                if let Some(s) = item[k].as_str() {
+                                    meta[k] = json!(s);
+                                }
+                            }
+                            Some(if method == "item/started" {
+                                "tool_call"
+                            } else {
+                                "tool_result"
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let v = json!({"method":method,"params":{"threadId":p["threadId"],"turnId":p["turnId"],"item":meta}});
+                        t.record(
+                            "adapter",
+                            "runtime_to_host",
+                            kind,
+                            method,
+                            None,
+                            item.get("id"),
+                            &v,
+                        );
+                    }
+                }
+                let tool = self.check(item, client.policy, method == "item/completed")?;
                 self.saw_codemode_tool |= tool;
             }
             "item/agentMessage/delta" => {
@@ -164,6 +225,18 @@ impl Active<'_> {
                 let fragment = p["delta"].as_str().ok_or(E::Protocol)?;
                 if self.text.len().saturating_add(fragment.len()) > 32 * 1024 {
                     return Err(E::ReplyTooLarge);
+                }
+                if let Some(t) = &client.trace {
+                    let v = json!({"method":method,"params":{"threadId":p["threadId"],"turnId":p["turnId"],"itemId":p["itemId"],"delta":fragment}});
+                    t.record(
+                        "adapter",
+                        "runtime_to_host",
+                        "assistant_delta",
+                        method,
+                        None,
+                        None,
+                        &v,
+                    );
                 }
                 self.text.push_str(fragment);
                 // Before the start reply, buffer without publishing text.
@@ -314,6 +387,10 @@ impl Client {
                     }
                     active.started(&result["turn"], self.policy)?;
                     active.accepted = true;
+                    self.trace_turn = active.id.clone();
+                    if let Some(t) = &self.trace {
+                        t.accepted();
+                    }
                     // Receipt follows actual provider turn/start acceptance, never
                     // mere preparation, inventory success, or a failed send.
                     if let Some(grant) = accepted_grant {
@@ -360,6 +437,7 @@ impl Client {
                 }
                 // Account telemetry is not principal evidence. Confirm the
                 // pinned owner again before any authoritative completion.
+                self.trace_turn = None;
                 self.account(io).await?;
                 self.finish(io).await?;
                 if self.continuity {

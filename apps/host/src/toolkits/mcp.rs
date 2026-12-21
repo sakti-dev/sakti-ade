@@ -331,6 +331,7 @@ impl Endpoint {
                 tracing::debug!(event = "sakti_mcp_discovery_answered");
                 continue;
             }
+            let mut outer_trace = None;
             let mut result = match method {
                 "initialize" if !initialized => {
                     initialized = true;
@@ -429,6 +430,21 @@ impl Endpoint {
                     }
                     self.ready.store(true, Ordering::Release);
                     let codemode = session.grant.is_codemode();
+                    if codemode
+                        && params["name"] == super::codemode::declarations::CODEMODE_TOOL_NAME
+                        && let Some(t) = session.grant.raw_slot().and_then(|s| s.get())
+                    {
+                        t.record(
+                            "adapter",
+                            "runtime_to_host",
+                            "tool_call",
+                            "sakti_codemode",
+                            None,
+                            Some(id),
+                            args,
+                        );
+                        outer_trace = Some(t.clone());
+                    }
                     session
                         .invoke(Some((params["name"].as_str()?, args)))
                         .await
@@ -461,6 +477,19 @@ impl Endpoint {
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
                 .ok()?;
+            if let Some(t) = outer_trace {
+                let result = reply.get("result").unwrap_or(&reply["error"]);
+                let script = result["structuredContent"]["script_id"].as_str();
+                t.record(
+                    "adapter",
+                    "host_to_runtime",
+                    "tool_result",
+                    "sakti_codemode",
+                    script,
+                    Some(id),
+                    result,
+                );
+            }
         }
         Some(())
     }

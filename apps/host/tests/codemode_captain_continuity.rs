@@ -228,6 +228,9 @@ async fn explicit_exact_pi_continuation_is_owned_once_even_after_reopen() {
         .await;
     assert_eq!(saved["turns"].as_array().unwrap().len(), 1);
     assert_eq!(saved["turns"][0]["request_id"], turn["request_id"]);
+    let runtime_operation = saved["turns"][0]["runtime_operation_id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(runtime_operation).is_ok());
+    assert_ne!(Some(runtime_operation), turn["request_id"].as_str());
     assert_eq!(saved["turns"][0]["user_text"], "one logical exchange");
     assert_eq!(log(&case).len(), 1);
     let db = rusqlite::Connection::open_with_flags(

@@ -290,6 +290,7 @@ pub(crate) fn admit_codemode_event(event: &Value) -> bool {
 const THINKING: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 struct Rpc {
+    trace: Option<crate::db::conversation_context::raw::AdapterTrace>,
     code_only: bool,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -309,6 +310,19 @@ impl Rpc {
         value["id"] = json!(id);
         value["type"] = json!(command);
         pi_wire::send(&mut self.input, &value).await?;
+        if command == "prompt"
+            && let Some(t) = &self.trace
+        {
+            t.record(
+                "adapter",
+                "host_to_runtime",
+                "prompt",
+                "prompt",
+                None,
+                value.get("id"),
+                &value,
+            );
+        }
         let mut preflight_compacting = false;
         let mut reply = loop {
             let frame = self.read().await?;
@@ -330,7 +344,22 @@ impl Rpc {
             return Err(E::Protocol);
         }
         if reply["success"] != true {
-            return Err(pi_wire::error(&reply["error"]));
+            let code = pi_wire::error(&reply["error"]);
+            if command == "prompt"
+                && code != E::AuthRequired
+                && let Some(t) = &self.trace
+            {
+                t.record(
+                    "adapter",
+                    "runtime_to_host",
+                    "turn_end",
+                    "prompt rejected",
+                    None,
+                    reply.get("id"),
+                    &json!({"type":"response","id":reply["id"],"command":"prompt","success":false}),
+                );
+            }
+            return Err(code);
         }
         Ok(reply["data"].take())
     }
@@ -362,6 +391,9 @@ impl Rpc {
         let mut tool_executed = false;
         loop {
             let event = self.read().await?;
+            if let Some(t) = &self.trace {
+                pi_wire::observe(t, &event, explicit_settle, state);
+            }
             if self.code_only
                 && matches!(
                     event["type"].as_str(),
@@ -874,6 +906,7 @@ async fn exchange_inner(
     }
     .map_err(pre)?;
     let mut rpc = Rpc {
+        trace: None,
         code_only,
         input: tree.child.stdin.take().expect("piped stdin"),
         output: BufReader::new(tree.child.stdout.take().expect("piped stdout")),
@@ -1022,6 +1055,7 @@ async fn exchange_inner(
             if persistent { rendered = Some(prompt.clone()); }
             sent = true;
             let mut usage = None;
+            rpc.trace=input.trace(root,grant.map(Arc::as_ref));
             let outcome = rpc.run(input, &state, prompt, active_grant.map(Arc::as_ref), &mut usage).await;
             if let (Some((operation, _)), Some(usage)) = (input.capture, usage) {
                 crate::db::conversation_context::usage(root, operation, usage).await;

@@ -104,6 +104,7 @@ export function CaptainScreen(props: {
               title: "Captain",
               turns: turns().map((turn) => ({
                 id: turn.request_id,
+                continuationIds: turn.runtime_operation_id ? [turn.runtime_operation_id] : undefined,
                 userText: turn.user_text,
                 reply: turn.assistant_text,
                 activity: turn.activity,

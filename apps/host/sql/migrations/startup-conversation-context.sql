@@ -32,3 +32,23 @@ CREATE TABLE IF NOT EXISTS conversation_context_delivery (
     instruction_refresh_reason TEXT CHECK(instruction_refresh_reason IN ('instructions_changed','compaction_event','context_drop')),
     session_transition TEXT NOT NULL CHECK(session_transition IN ('started','replacement','continued'))
 ) STRICT;
+
+-- Raw observations are separate from legacy prepared/capture rows; no history backfill.
+CREATE TABLE IF NOT EXISTS context_raw_operations (
+  operation_id TEXT PRIMARY KEY, runtime TEXT NOT NULL CHECK(runtime IN ('pi','codex','mistral-vibe')),
+  closed INTEGER NOT NULL DEFAULT 0 CHECK(closed IN (0,1))
+) STRICT;
+CREATE TABLE IF NOT EXISTS context_raw_events (
+  operation_id TEXT NOT NULL REFERENCES context_raw_operations(operation_id),
+  seq INTEGER NOT NULL CHECK(seq BETWEEN 1 AND 4096),
+  event TEXT NOT NULL CHECK(json_valid(event)), PRIMARY KEY(operation_id,seq)
+) STRICT;
+-- This installer runs under the Host startup lock. A death mid-stream is a gap, not success.
+INSERT INTO context_raw_events(operation_id,seq,event)
+SELECT o.operation_id,coalesce(max(e.seq),0)+1,
+ json_object('seq',coalesce(max(e.seq),0)+1,'observed_ms',max(1,unixepoch()*1000),
+ 'channel','adapter','direction',NULL,'kind','capture_gap','label','Host interrupted capture',
+ 'script_id',NULL,'call_id',NULL,'payload',NULL,'redacted',json('false'),'truncated',json('false'))
+FROM context_raw_operations o LEFT JOIN context_raw_events e USING(operation_id)
+WHERE o.closed=0 GROUP BY o.operation_id HAVING coalesce(max(e.seq),0)<4096;
+UPDATE context_raw_operations SET closed=1 WHERE closed=0;

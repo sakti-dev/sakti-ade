@@ -82,6 +82,7 @@ fn snapshots_and_submission_match_the_client_contract() {
         let snapshot = PlanSnapshot {
             models: None,
             turns: vec![PlanTurn {
+                runtime_operation_id: None,
                 request_id: ID.into(),
                 user_text: "  Cedar\n".into(),
                 assistant_text: reply.into(),

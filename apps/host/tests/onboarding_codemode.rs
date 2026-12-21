@@ -411,7 +411,7 @@ mod cases {
         assert_eq!(git(&tree, &["rev-parse", "HEAD"]), base);
         assert!(!tree.join("user-notes").exists());
         assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), base);
-        assert!(a.driver.prompts.lock().unwrap()[0].contains("user-notes"));
+        assert!(!a.driver.prompts.lock().unwrap()[0].contains("user-notes"));
         let confirm = json!({"action": "confirm", "proposal_id": s["session"]["proposal"]["id"] });
         a.post(
             json!({"action": "confirm", "proposal_id": "wrong" }),
@@ -434,6 +434,55 @@ mod cases {
             fs::read_to_string(tree.join("user-notes")).unwrap(),
             "keep me"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn main_status_is_live_bounded_and_cannot_authorize_or_research_the_draft() {
+        let a = App::new().await;
+        let base = git(&a.repo, &["rev-parse", "HEAD"]);
+        let prefix = "a".repeat(130);
+        fs::create_dir(a.repo.join(&prefix)).unwrap();
+        fs::write(
+            a.repo.join(prefix).join("b".repeat(120)),
+            "main-only contents",
+        )
+        .unwrap();
+        for i in 0..32 {
+            fs::write(a.repo.join(format!("z-only-{i:02}")), "main-only contents").unwrap();
+        }
+        let before = git(&a.repo, &["status", "--porcelain=v1", "-uall"]);
+        let s = a.start(r#"
+const m = await onboarding.main_status({});
+if (Object.keys(m).sort().join(",") !== "branch,dirty_count,dirty_entries,main_head,truncated" ||
+    m.branch !== "refs/heads/main" || !m.main_head || m.dirty_count !== 33 ||
+    m.dirty_entries.length !== 32 || !m.truncated ||
+    !m.dirty_entries.every(e => e.startsWith("?? ") && [...e].length <= 240) ||
+    !m.dirty_entries.some(e => [...e].length === 240) ||
+    !m.dirty_entries.includes("?? z-only-00") ||
+    JSON.stringify(m).includes("main-only contents")) throw Error("Incorrect main status");
+const bad = await onboarding.main_status({path:"../another-project"});
+if (bad.code !== "precondition_failed") throw Error("Unexpected argument accepted");
+const ready = await onboarding.ready({summary:"Keep",captain_handoff:"No changes",allow_no_changes:true});
+if (ready.code !== "precondition_failed" || !ready.reason.includes("Inspect")) throw Error("Read authorized ready");
+await read({path:"AGENTS.md"});
+return "Main checkout inspected only";
+"#, "discussing").await;
+        assert!(s["session"].get("proposal").is_none());
+        assert!(s["session"].get("changes").is_none());
+        assert_eq!(git(&a.repo, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git(&a.repo, &["status", "--porcelain=v1", "-uall"]), before);
+        assert!(git(&a.repo, &["diff", "--cached", "--name-only"]).is_empty());
+        let draft = a.draft(&s);
+        assert_eq!(git(&draft, &["rev-parse", "HEAD"]), base);
+        assert!(git(&draft, &["status", "--porcelain=v1", "-uall"]).is_empty());
+        assert!(!draft.join("z-only-00").exists());
+        let prompts = a.driver.prompts.lock().unwrap();
+        let ctx: Value = serde_json::from_str(prompts[0].lines().last().unwrap()).unwrap();
+        assert_eq!(ctx["main_checkout"]["dirty_count"], 33);
+        assert_eq!(ctx["main_checkout"]["main_head"], base);
+        assert_eq!(ctx["main_checkout"].as_object().unwrap().len(), 4);
+        assert_eq!(ctx.as_object().unwrap().len(), 5);
+        assert!(!ctx.to_string().contains("z-only"));
     }
 
     const DRAFT: &str = r#"

@@ -19,6 +19,7 @@ use crate::db::{self, Policy};
 pub(crate) fn router(root: PathBuf) -> Router {
     Router::new()
         .route("/v1/conversation-context/{operation}", get(context))
+        .route("/v1/conversation-context/{operation}/raw", get(raw_context))
         .route(
             "/v1/conversation-context/workers/{attempt}",
             get(worker_operations),
@@ -61,6 +62,90 @@ async fn context(
     .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "context_unavailable"))?
     .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_operation"))?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCursor {
+    after: Option<u64>,
+}
+
+// Check immutable operation identities/selections only; never materialize conversation text
+// or scan native session files to manufacture an apparent historical capture.
+const RAW_KNOWN: &str = r#"
+SELECT json_extract(selection,'$.agent_id') FROM conversation_context_inputs WHERE operation_id=?1
+UNION ALL SELECT json_extract(coalesce(m.selection,k.selection_json),'$.configuration.agent_id')
+ FROM worker_runs w LEFT JOIN worker_operation_models m USING(operation_id) LEFT JOIN worker_control k ON k.attempt_id=w.attempt_id WHERE w.operation_id=?1
+UNION ALL SELECT json_extract(selection,'$.configuration.agent_id') FROM specify_turns WHERE turn_id=?1
+UNION ALL SELECT json_extract(a.selection_json,'$.configuration.agent_id') FROM mission_attempts m
+ JOIN mission_approvals a USING(mission_id) WHERE m.attempt_id=?1
+UNION ALL SELECT json_extract(s.selection_json,'$.configuration.agent_id') FROM plan_turns p
+ LEFT JOIN plan_answer_selections s USING(request_id) WHERE p.request_id=?1
+UNION ALL SELECT json_extract(s.selection_json,'$.configuration.agent_id') FROM captain_attempts c
+ LEFT JOIN plan_answer_selections s ON s.request_id=c.logical_id WHERE c.attempt_id=?1
+UNION ALL SELECT coalesce(json_extract(n.selection,'$.configuration.agent_id'),json_extract(m.selection_json,'$.configuration.agent_id'))
+ FROM verify_runs v LEFT JOIN verify_native_attempts n USING(run_id) LEFT JOIN verify_chat_attempts a USING(run_id)
+ LEFT JOIN verify_chat_messages m ON m.ordinal=a.ordinal WHERE v.run_id=?1
+UNION ALL SELECT json_extract(s.selection_json,'$.configuration.agent_id') FROM subagent_attempts a
+ JOIN subagent_assignments s USING(child_id) WHERE a.attempt_id=?1
+UNION ALL SELECT json_extract(s.selection,'$.configuration.agent_id') FROM assessment_attempts a
+ JOIN assessment_sessions s ON s.id=a.session WHERE a.id=?1
+UNION ALL SELECT json_extract(h.value,'$.selection.configuration.agent_id') FROM project_onboarding o,
+ json_each(o.document,'$.history') h WHERE json_extract(h.value,'$.turn_id')=?1 OR EXISTS(
+ SELECT 1 FROM json_each(h.value,'$.continuation_ids') ids WHERE ids.value=?1)
+UNION ALL SELECT NULL FROM project_onboarding WHERE json_extract(document,'$.attempt')=?1
+LIMIT 1"#;
+
+async fn raw_context(
+    State(root): State<PathBuf>,
+    Path(op): Path<String>,
+    page: Result<Query<RawCursor>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let respond = |status: StatusCode, body: Value| {
+        (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+    };
+    let Ok(id) = Uuid::parse_str(&op) else {
+        return respond(
+            StatusCode::BAD_REQUEST,
+            json!({"code":"invalid_operation_id"}),
+        );
+    };
+    let Ok(Query(cursor)) = page else {
+        return respond(
+            StatusCode::BAD_REQUEST,
+            json!({"code":"invalid_raw_cursor"}),
+        );
+    };
+    let after = cursor.after.unwrap_or_default();
+    if after > 9_007_199_254_740_991 {
+        return respond(
+            StatusCode::BAD_REQUEST,
+            json!({"code":"invalid_raw_cursor"}),
+        );
+    }
+    let op = id.to_string();
+    let result=tokio::task::spawn_blocking(move||{
+        let mut c=db::open(root.join("host.sqlite3"),Policy::Observation)?;
+        let tx=c.transaction()?;
+        let result=if let Some(page)=db::conversation_context::raw::page(&tx,&op,after)?{ Some(page) }
+        else{
+            let runtime:Option<Option<String>>=tx.query_row(RAW_KNOWN,[&op],|r|r.get(0)).optional()?;
+            runtime.map(|name|{
+                let rt=name.as_deref().filter(|v|matches!(*v,"pi"|"codex"|"mistral-vibe"));
+                let status=if name.is_some() && rt.is_none(){"unsupported"}else{"not_recorded"};
+                json!({"operation_id":op,"runtime":rt,"capture_status":status,"events":[],"next_after":null})
+            })
+        };
+        tx.commit()?; Ok::<_,rusqlite::Error>(result)
+    }).await;
+    match result {
+        Ok(Ok(Some(value))) => respond(StatusCode::OK, value),
+        Ok(Ok(None)) => respond(StatusCode::NOT_FOUND, json!({"code":"unknown_operation"})),
+        _ => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"code":"context_unavailable"}),
+        ),
+    }
 }
 
 #[derive(Deserialize)]

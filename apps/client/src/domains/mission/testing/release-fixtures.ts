@@ -418,8 +418,20 @@ export function createReleasePreview(scenario: Scenario) {
                 status: "completed",
               },
             },
-            { ordinal: 2, kind: "read", path: "docs/release.md", status: "completed" },
-            { ordinal: 3, kind: "read", path: "desktop/release.md", status: "interrupted" },
+            {
+              ordinal: 2,
+              kind: "read",
+              path: "docs/release.md",
+              status: "completed",
+              detail_preview: "API release checklist",
+            },
+            {
+              ordinal: 3,
+              kind: "read",
+              path: "desktop/release.md",
+              status: "interrupted",
+              detail_preview: "Read stopped before the result arrived.",
+            },
             {
               ordinal: 4,
               kind: "search",

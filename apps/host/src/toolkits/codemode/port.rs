@@ -203,6 +203,8 @@ impl CodemodePortConfig {
         stop: watch::Receiver<bool>,
         grant: Arc<Grant>,
     ) -> Value {
+        let previews = !grant.private_instructions();
+        let trace = grant.raw_slot().and_then(|s| s.get()).cloned();
         let mut ctx = self.context();
         if let Some(index) = grant.index.get() {
             ctx.index = Some(index.clone());
@@ -211,7 +213,11 @@ impl CodemodePortConfig {
             grant,
             inner: ctx.domain,
         }));
-        match self.supervisor.execute(ctx, args, stop).await {
+        match self
+            .supervisor
+            .execute_traced(ctx, args, stop, trace, previews)
+            .await
+        {
             Ok(out) => json!({
                 "content": [{"type": "text", "text": out.model_text}],
                 "structuredContent": {
@@ -599,7 +605,10 @@ pub(crate) async fn fixture_call(
         host,
         &request.attempt_id,
         request.selection.clone(),
-        Role::Codemode(Arc::new(config), host.0.assessment_owners.get().copied()),
+        Role::Codemode(
+            Arc::new(super::super::ObservedPort::new(config)),
+            host.0.assessment_owners.get().copied(),
+        ),
         None,
     );
     let (_keep, stop) = watch::channel(false);

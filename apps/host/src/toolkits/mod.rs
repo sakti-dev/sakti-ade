@@ -167,7 +167,10 @@ pub(crate) fn codemode(
         host,
         operation,
         selection,
-        Role::Codemode(Arc::new(config), host.0.assessment_owners.get().copied()),
+        Role::Codemode(
+            Arc::new(ObservedPort::new(config)),
+            host.0.assessment_owners.get().copied(),
+        ),
         onboarding_pi,
     )))
 }
@@ -183,16 +186,34 @@ pub(super) fn test_codemode_grant(
         host,
         operation,
         selection,
-        Role::Codemode(Arc::new(config), host.0.assessment_owners.get().copied()),
+        Role::Codemode(
+            Arc::new(ObservedPort::new(config)),
+            host.0.assessment_owners.get().copied(),
+        ),
         None,
     )
 }
 
+struct ObservedPort {
+    config: codemode::port::CodemodePortConfig,
+    trace: OnceLock<db::conversation_context::raw::Trace>,
+}
+impl ObservedPort {
+    fn new(config: codemode::port::CodemodePortConfig) -> Self {
+        Self {
+            config,
+            trace: OnceLock::new(),
+        }
+    }
+}
+impl std::ops::Deref for ObservedPort {
+    type Target = codemode::port::CodemodePortConfig;
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
+}
 enum Role {
-    Codemode(
-        Arc<codemode::port::CodemodePortConfig>,
-        Option<codemode::assessment::Owners>,
-    ),
+    Codemode(Arc<ObservedPort>, Option<codemode::assessment::Owners>),
     #[cfg(test)]
     Plan {
         native: Option<NativePlan>,
@@ -488,6 +509,13 @@ impl Grant {
         })
         .await
         .map_err(|_| ())?
+    }
+    pub(super) fn raw_slot(&self) -> Option<&OnceLock<db::conversation_context::raw::Trace>> {
+        match &self.role {
+            Role::Codemode(c, _) => Some(&c.trace),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
     }
     pub(super) fn is_codemode(&self) -> bool {
         matches!(self.role, Role::Codemode(_, _))
@@ -1361,7 +1389,10 @@ mod review_session_admission {
                         &host,
                         &op,
                         selection.clone(),
-                        Role::Codemode(Arc::new(config), host.0.assessment_owners.get().copied()),
+                        Role::Codemode(
+                            Arc::new(ObservedPort::new(config)),
+                            host.0.assessment_owners.get().copied(),
+                        ),
                         Some(NativePlan {
                             delivery: Some(delivery),
                             ..Default::default()

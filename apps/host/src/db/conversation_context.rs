@@ -1,5 +1,8 @@
 //! Evidence produced by Sakti at the adapter boundary. Provider-native
 //! history, authentication data, and complete RPC frames are outside this store.
+#[path = "raw_context.rs"]
+pub(crate) mod raw;
+
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Transaction, params};
@@ -19,6 +22,8 @@ pub(crate) fn install(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.prepare("SELECT operation_id,purpose,captured_ms,selection,effective_model,instructions,input,usage FROM conversation_context_inputs")?;
     tx.prepare("SELECT input_ordinal,tool,started_ms,ended_ms,arguments,result,status FROM conversation_context_tools")?;
     tx.prepare("SELECT input_ordinal,instruction_delivery,instruction_refresh_reason,session_transition FROM conversation_context_delivery")?;
+    tx.prepare("SELECT operation_id,runtime,closed FROM context_raw_operations")?;
+    tx.prepare("SELECT operation_id,seq,event FROM context_raw_events")?;
     Ok(())
 }
 

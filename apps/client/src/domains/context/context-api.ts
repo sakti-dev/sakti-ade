@@ -131,3 +131,76 @@ export async function loadWorkerOperations(attempt: string, signal: AbortSignal)
     after = latest;
   }
 }
+
+export type RawRuntime = "pi" | "codex" | "mistral-vibe";
+type RawDirection = "host_to_runtime" | "runtime_to_host" | "codemode_to_host" | "host_to_codemode";
+type RawKind =
+  | "prompt" | "assistant_delta" | "tool_call" | "tool_result" | "permission"
+  | "turn_end" | "runtime_event" | "capture_gap";
+
+export type RawEvent = {
+  seq: number;
+  observed_ms: number;
+  channel: "adapter" | "codemode";
+  direction: RawDirection | null;
+  kind: RawKind;
+  label: string;
+  script_id: string | null;
+  call_id: string | null;
+  payload: unknown;
+  redacted: boolean;
+  truncated: boolean;
+};
+
+export type RawTimelinePage = {
+  operation_id: string;
+  runtime: RawRuntime | null;
+  capture_status: "recorded" | "not_recorded" | "unsupported";
+  events: RawEvent[];
+  next_after: number | null;
+};
+
+// The raw contract accepts UUID operation IDs, not display turn IDs or paths.
+// Other Host APIs restrict recovery identities to v4; that is not this read API.
+export function isOperationId(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36 &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+function isRawEvent(value: unknown): value is RawEvent {
+  if (!record(value)) return false;
+  return positiveInteger(value.seq) && positiveInteger(value.observed_ms) &&
+    (value.channel === "adapter" || value.channel === "codemode") &&
+    (value.direction === "host_to_runtime" || value.direction === "runtime_to_host" ||
+      value.direction === "codemode_to_host" || value.direction === "host_to_codemode" ||
+      (value.direction === null && value.kind === "capture_gap")) &&
+    (value.kind === "prompt" || value.kind === "assistant_delta" || value.kind === "tool_call" ||
+      value.kind === "tool_result" || value.kind === "permission" || value.kind === "turn_end" ||
+      value.kind === "runtime_event" || value.kind === "capture_gap") &&
+    typeof value.label === "string" &&
+    (value.script_id === null || typeof value.script_id === "string") &&
+    (value.call_id === null || typeof value.call_id === "string") &&
+    Object.prototype.hasOwnProperty.call(value, "payload") && value.payload !== undefined &&
+    typeof value.redacted === "boolean" && typeof value.truncated === "boolean";
+}
+
+export function decodeRawPage(id: string, after: number, value: unknown): RawTimelinePage {
+  if (!isOperationId(id) || !Number.isSafeInteger(after) || after < 0 ||
+    !record(value) || value.operation_id !== id) throw new Error("Invalid raw operation");
+  const { runtime, capture_status, events, next_after } = value;
+  if ((runtime !== null && runtime !== "pi" && runtime !== "codex" && runtime !== "mistral-vibe") ||
+    (capture_status !== "recorded" && capture_status !== "not_recorded" && capture_status !== "unsupported") ||
+    !Array.isArray(events) || events.length > 32 || !events.every(isRawEvent) ||
+    events.some((event, index) => event.seq <= (events[index - 1]?.seq ?? after)) ||
+    (next_after !== null && (!positiveInteger(next_after) || next_after !== events.at(-1)?.seq)) ||
+    (capture_status !== "recorded" && (events.length !== 0 || next_after !== null))) {
+    throw new Error("Invalid raw message page");
+  }
+  return { operation_id: id, runtime, capture_status, events, next_after };
+}
+
+export async function loadRawPage(id: string, signal: AbortSignal, after = 0): Promise<RawTimelinePage | null> {
+  if (!isOperationId(id) || !Number.isSafeInteger(after) || after < 0) throw new Error("Invalid raw request");
+  const value = await read(encodeURIComponent(id) + "/raw?after=" + after, signal);
+  return value === null ? null : decodeRawPage(id, after, value);
+}

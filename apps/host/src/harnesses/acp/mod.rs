@@ -10,6 +10,9 @@ use tokio::{
 };
 
 pub(super) struct Rpc {
+    pub(super) trace: Option<crate::db::conversation_context::raw::AdapterTrace>,
+    trace_request: Option<u64>,
+    bridge_mirrors: std::collections::BTreeSet<String>,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next: u64,
@@ -22,6 +25,9 @@ pub(super) struct Rpc {
 impl Rpc {
     pub fn new(i: ChildStdin, o: ChildStdout) -> Self {
         Self {
+            trace: None,
+            trace_request: None,
+            bridge_mirrors: Default::default(),
             input: i,
             output: BufReader::new(o),
             next: 0,
@@ -46,8 +52,24 @@ impl Rpc {
     pub async fn start(&mut self, method: &str, params: Value) -> Result<u64, Code> {
         self.next += 1;
         let id = self.next;
-        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await?;
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        self.send(&frame).await?;
+        self.trace_request = None;
+        self.bridge_mirrors.clear();
+        if method == "session/prompt"
+            && let Some(t) = &self.trace
+        {
+            self.trace_request = Some(id);
+            t.record(
+                "adapter",
+                "host_to_runtime",
+                "prompt",
+                method,
+                None,
+                frame.get("id"),
+                &frame,
+            );
+        }
         Ok(id)
     }
     pub async fn next(&mut self, id: u64) -> Result<Frame, Code> {
@@ -92,12 +114,36 @@ impl Rpc {
                 } else {
                     json!({"jsonrpc":"2.0","id":peer_id,"error":{"code":-32601,"message":"Method not supported"}})
                 };
+                let permission = m == "session/request_permission"
+                    && self.trace_request == Some(id)
+                    && self.session_id.is_some()
+                    && msg["params"]["sessionId"].as_str() == self.session_id.as_deref();
+                if permission && let Some(t) = &self.trace {
+                    t.record("adapter","runtime_to_host","permission",m,None,Some(peer_id),
+                      &json!({"method":m,"sessionId":msg["params"]["sessionId"],"toolCallId":msg["params"]["toolCall"]["toolCallId"]}));
+                }
                 self.send(&resp).await?;
+                if permission && let Some(t) = &self.trace {
+                    t.record(
+                        "adapter",
+                        "host_to_runtime",
+                        "permission",
+                        m,
+                        None,
+                        Some(peer_id),
+                        &resp,
+                    );
+                }
             } else if m == "session/update"
                 && self.session_id.is_some()
                 && msg["params"]["sessionId"].as_str() == self.session_id.as_deref()
             {
                 let u = &msg["params"]["update"];
+                if self.trace_request == Some(id)
+                    && let Some(t) = &self.trace
+                {
+                    observe_update(t, &msg, &mut self.bridge_mirrors);
+                }
                 match u["sessionUpdate"].as_str() {
                     Some("config_option_update") => self.options = Some(u["configOptions"].clone()),
                     Some("current_model_update") => {
@@ -123,6 +169,34 @@ impl Rpc {
         }
         if msg["id"].as_u64() != Some(id) {
             return Err(Code::Protocol);
+        }
+        if self.trace_request == Some(id) {
+            self.trace_request = None;
+            if let Some(t) = &self.trace {
+                if let Some(reason) = msg["result"]["stopReason"].as_str() {
+                    t.record(
+                        "adapter",
+                        "runtime_to_host",
+                        "turn_end",
+                        "session/prompt",
+                        None,
+                        msg.get("id"),
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":reason}}),
+                    );
+                } else if let Some(code) =
+                    msg["error"]["code"].as_i64().filter(|code| *code != -32000)
+                {
+                    t.record(
+                        "adapter",
+                        "runtime_to_host",
+                        "turn_end",
+                        "session/prompt error",
+                        None,
+                        msg.get("id"),
+                        &json!({"jsonrpc":"2.0","id":id,"error":{"code":code}}),
+                    );
+                }
+            }
         }
         match (msg.get("result"), msg.get("error")) {
             (Some(v), None) if v.is_object() => Ok(Frame::Result(v.clone())),
@@ -161,4 +235,83 @@ pub(super) enum Frame {
     Other,
     Text(String),
     Result(Value),
+}
+
+fn observe_update(
+    t: &crate::db::conversation_context::raw::Trace,
+    msg: &Value,
+    mirrors: &mut std::collections::BTreeSet<String>,
+) {
+    let p = &msg["params"];
+    let u = &p["update"];
+    let Some(tag) = u["sessionUpdate"].as_str() else {
+        return;
+    };
+    let (kind, mut update) = match tag {
+        "agent_message_chunk"
+            if u["content"]["type"] == "text" && u["content"]["text"].is_string() =>
+        {
+            (
+                "assistant_delta",
+                json!({"content":{"type":"text","text":u["content"]["text"]}}),
+            )
+        }
+        "tool_call" | "tool_call_update" => {
+            // A provider notification is not proof of a Host-granted call. MCP owns the
+            // authoritative outer call/result; omit its provider mirror when named.
+            let id = u["toolCallId"].as_str().filter(|s| s.len() <= 128);
+            if u["title"]
+                .as_str()
+                .is_some_and(|s| s.contains("sakti_codemode"))
+            {
+                if let Some(id) = id
+                    && mirrors.len() < 128
+                {
+                    mirrors.insert(id.into());
+                }
+                return;
+            }
+            if id.is_some_and(|s| mirrors.contains(s)) {
+                return;
+            }
+            // An unnamed update cannot be attributed to a native tool if the mirror budget filled.
+            if tag == "tool_call_update" && mirrors.len() >= 128 && u.get("title").is_none() {
+                return;
+            }
+            let mut v = json!({});
+            for k in [
+                "toolCallId",
+                "title",
+                "kind",
+                "status",
+                "rawInput",
+                "rawOutput",
+            ] {
+                if let Some(x) = u.get(k) {
+                    v[k] = x.clone()
+                }
+            }
+            (
+                if tag == "tool_call" {
+                    "tool_call"
+                } else if matches!(u["status"].as_str(), Some("completed" | "failed")) {
+                    "tool_result"
+                } else {
+                    "runtime_event"
+                },
+                v,
+            )
+        }
+        _ => return,
+    };
+    update["sessionUpdate"] = json!(tag);
+    t.record(
+        "adapter",
+        "runtime_to_host",
+        kind,
+        tag,
+        None,
+        u.get("toolCallId"),
+        &json!({"method":"session/update","params":{"sessionId":p["sessionId"],"update":update}}),
+    );
 }

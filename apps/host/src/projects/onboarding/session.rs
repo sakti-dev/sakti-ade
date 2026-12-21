@@ -29,6 +29,79 @@ pub(super) fn history(s: &Session) -> Vec<ContextExchange> {
     pairs
 }
 
+pub(super) fn main_context(branch: &str, head: &str, base: &str, dirty: &git::Changes) -> Value {
+    json!({"branch": branch, "main_head": head, "draft_base": base, "dirty_count": dirty.entries.len()})
+}
+
+// Prompt evidence only: live authorization and recovery seals use the full Host state.
+pub(super) fn prompt_context(
+    s: &Session,
+    project: &str,
+    name: &str,
+    main_checkout: Value,
+    incomplete: usize,
+) -> Value {
+    let mut context = json!({
+        "evidence_only": true, "project": project, "name": name,
+        "main_checkout": main_checkout, "permission_mode": s.permission_mode,
+    });
+    if let Some((_, oid)) = &s.confirmed_dirty_commit {
+        context["confirmed_main_commit"] = json!(oid);
+    }
+    if let Some(p) = &s.pending_dirty_commit {
+        context["pending_dirty_proposal"] = json!(p.id);
+    }
+    if let Some(p) = &s.ready_payload {
+        context["reviewed_draft"] = json!(p.diff.tree_oid);
+    }
+    if let Some(skills) = &s.draft_workflow_skills {
+        context["draft_workflow_skills"] = json!(skills);
+    }
+    if let Some(workflow) = &s.workflow {
+        // An explicit all-empty workflow has empty notes, but is not unset.
+        context["confirmed_workflow"] = json!(workflow.notes());
+    }
+    if incomplete > 0 {
+        context["unresolved_exchanges_omitted"] = json!(incomplete);
+    }
+    context
+}
+
+fn bounded_snapshot(mut context: Value) -> Result<String> {
+    const LIMIT: usize = 32 * 1024;
+    let mut snapshot = serde_json::to_string(&context)?;
+    if snapshot.len() <= LIMIT {
+        return Ok(snapshot);
+    }
+    context["context_truncated"] = json!(true);
+    let fields = context.as_object_mut().ok_or(Error::Invalid)?;
+    // Drop the largest optional values first; do not substitute JSON null.
+    let mut optional: Vec<_> = [
+        "confirmed_workflow",
+        "draft_workflow_skills",
+        "pending_dirty_proposal",
+        "reviewed_draft",
+        "confirmed_main_commit",
+        "unresolved_exchanges_omitted",
+    ]
+    .into_iter()
+    .filter_map(|key| fields.get(key).map(|v| (v.to_string().len(), key)))
+    .collect();
+    optional.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, key) in optional {
+        fields.remove(key);
+        snapshot = serde_json::to_string(fields)?;
+        if snapshot.len() <= LIMIT {
+            return Ok(snapshot);
+        }
+    }
+    // Even the required fields may not fit in a malformed/oversized legacy row.
+    Ok(json!({"context_truncated":true,"evidence_only":true,
+        "revision":rev(&serde_json::to_vec(fields)?),
+        "notice":"Inspect current project state through Code Mode."})
+    .to_string())
+}
+
 pub(super) struct Prepared {
     pub(super) plan: NativePlan,
     pub(super) position: SessionPosition,
@@ -45,27 +118,13 @@ impl Prepared {
         mission: Uuid,
         selection: &AgentSelection,
         authority: Value,
-        mut context: Value,
+        context: Value,
         continuation: bool,
     ) -> Result<Self> {
         let last = s.history.iter().rev().find(|e| e.completed == Some(true));
         let boundary = last.and_then(|e| e.turn_id.as_deref()).unwrap_or("");
-        // Large or heavily escaped filenames/skill lists must not force an
-        // unbounded turn or make the picker unusable. Keep pins and a change
-        // indicator; names can be discovered through the current scoped grant.
-        let mut snapshot = serde_json::to_string(&context)?;
+        let snapshot = bounded_snapshot(context)?;
         let revision = rev(snapshot.as_bytes());
-        if snapshot.len() > 32 * 1024 {
-            context["main_checkout"]["dirty_entries"] = json!([]);
-            context["draft_workflow_skills"] = Value::Null;
-            context["confirmed_workflow"] = Value::Null;
-            context["context_truncated"] = json!(true);
-            snapshot = serde_json::to_string(&context)?;
-            if snapshot.len() > 32 * 1024 {
-                snapshot = json!({"context_truncated":true,"evidence_only":true,
-                    "revision": revision,"notice":"Inspect current project state through Code Mode."}).to_string();
-            }
-        }
         let pos = SessionPosition {
             role: "onboarding".into(),
             conversation_id: mission.to_string(),
@@ -172,6 +231,88 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transmitted_context_omits_absent_fields_but_keeps_explicit_empty_preferences() {
+        let mut s: Session = serde_json::from_value(json!({
+            "branch":"refs/heads/main","attempt":"n","state":"discussing"
+        }))
+        .unwrap();
+        let main =
+            json!({"branch":"refs/heads/main","main_head":"a","draft_base":"a","dirty_count":1});
+        let before = prompt_context(&s, "project", "Name", main.clone(), 0);
+        assert_eq!(before.as_object().unwrap().len(), 5);
+        s.confirmed_dirty_commit = Some(("proposal".into(), "commit".into()));
+        s.draft_workflow_skills = Some(Default::default());
+        s.workflow = Some(serde_json::from_value(json!([[], [], [], []])).unwrap());
+        let after = prompt_context(&s, "project", "Name", main, 2);
+        assert_eq!(after["confirmed_main_commit"], "commit");
+        assert_eq!(after["draft_workflow_skills"], json!([[], [], [], []]));
+        assert_eq!(after["confirmed_workflow"], "");
+        assert_eq!(after["unresolved_exchanges_omitted"], 2);
+        assert!(after.get("pending_dirty_proposal").is_none());
+        assert!(after.get("reviewed_draft").is_none());
+    }
+
+    #[test]
+    fn same_count_different_paths_does_not_refresh_but_new_count_does() {
+        let mut s: Session = serde_json::from_value(json!({
+            "branch":"refs/heads/main","attempt":"n","state":"discussing"
+        }))
+        .unwrap();
+        let first = |s: &Session| {
+            let main = main_context(
+                "refs/heads/main",
+                "a",
+                "a",
+                s.dirty_checkout.as_ref().unwrap(),
+            );
+            prompt_context(s, "id", "Name", main, 0)
+        };
+        s.dirty_checkout = Some(git::Changes {
+            token: "e1".into(),
+            entries: vec!["?? old-name".into()],
+            can_commit: true,
+        });
+        let snap = bounded_snapshot(first(&s)).unwrap();
+        assert!(!snap.contains("old-name"));
+        let initial = rev(snap.as_bytes());
+        let changes = s.dirty_checkout.as_mut().unwrap();
+        changes.entries[0] = "?? new-name".into();
+        changes.token = "e2".into();
+        assert_eq!(
+            rev(bounded_snapshot(first(&s)).unwrap().as_bytes()),
+            initial
+        );
+        s.dirty_checkout
+            .as_mut()
+            .unwrap()
+            .entries
+            .push("?? another".into());
+        assert_ne!(
+            rev(bounded_snapshot(first(&s)).unwrap().as_bytes()),
+            initial
+        );
+    }
+
+    #[test]
+    fn context_limit_removes_unshown_values_and_revises_only_the_delivered_view() {
+        let build = |v: &str| {
+            json!({"evidence_only":true,"name":"Name",
+            "confirmed_workflow":v.repeat(33000),"draft_workflow_skills":[[],[],[],[]]})
+        };
+        let snap = bounded_snapshot(build("a")).unwrap();
+        let shown: Value = serde_json::from_str(&snap).unwrap();
+        assert_eq!(shown["context_truncated"], true);
+        assert!(shown.get("confirmed_workflow").is_none());
+        assert_eq!(shown["draft_workflow_skills"], json!([[], [], [], []]));
+        assert_eq!(snap, bounded_snapshot(build("b")).unwrap());
+        let fallback = bounded_snapshot(json!({"name":"n".repeat(40000)})).unwrap();
+        assert!(fallback.len() <= 32 * 1024);
+        let shown: Value = serde_json::from_str(&fallback).unwrap();
+        assert_eq!(shown["context_truncated"], true);
+        assert!(shown["revision"].as_str().is_some());
+    }
 
     #[test]
     fn seed_is_the_newest_whole_complete_suffix_not_partial_or_legacy_output() {

@@ -8,7 +8,13 @@ type Session = {
   attempt: string;
   permission_mode?: PermissionMode;
   state: "running" | "discussing" | "ready" | "failed" | "done";
-  history: { turn_id?: string; selection?: AgentSelection; user: string; assistant: string }[];
+  history: {
+    turn_id?: string;
+    continuation_ids?: string[];
+    selection?: AgentSelection;
+    user: string;
+    assistant: string;
+  }[];
   branch?: string;
   changes?: unknown;
   proposal?: {

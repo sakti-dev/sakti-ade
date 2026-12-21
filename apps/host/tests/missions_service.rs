@@ -130,6 +130,7 @@ impl Fixture {
             locations.insert(entry.project_id.clone(), path);
         }
         let turn = PlanTurn {
+            runtime_operation_id: None,
             request_id: req.origin_request_id,
             status: PlanTurnStatus::Completed,
             user_text: "review this".into(),

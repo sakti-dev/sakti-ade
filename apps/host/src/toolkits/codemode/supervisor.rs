@@ -20,7 +20,7 @@ use sakti_protocol::{
     CodemodeScriptStatus as Status, CodemodeScriptSummary, ToolActivity, ToolKind, ToolStatus,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -272,6 +272,8 @@ pub(in super::super) struct CommandScope {
 }
 tokio::task_local! {pub(in super::super) static COMMAND_SCOPE: CommandScope;}
 struct Run {
+    previews: bool,
+    trace: Option<crate::db::conversation_context::raw::Trace>,
     id: String,
     ctx: RunContext,
     start: Instant,
@@ -323,11 +325,22 @@ impl Supervisor {
             bin: validated(root, helper_bin)?,
         })))
     }
+    #[cfg(test)]
     pub(crate) async fn execute(
         &self,
         ctx: RunContext,
         args: Value,
         cancel: watch::Receiver<bool>,
+    ) -> Result<SupervisorOutcome> {
+        self.execute_traced(ctx, args, cancel, None, true).await
+    }
+    pub(super) async fn execute_traced(
+        &self,
+        ctx: RunContext,
+        args: Value,
+        cancel: watch::Receiver<bool>,
+        trace: Option<crate::db::conversation_context::raw::Trace>,
+        previews: bool,
     ) -> Result<SupervisorOutcome> {
         let start = Instant::now();
         let mut input: Input = serde_json::from_value(args).map_err(err)?;
@@ -495,6 +508,8 @@ impl Supervisor {
             })
             .transpose()?;
         let run = Arc::new(Run {
+            trace,
+            previews,
             id,
             approval,
             ctx,
@@ -773,6 +788,30 @@ fn clipped(s: &str, n: usize) -> String {
         .take(n)
         .collect()
 }
+fn trace_result(r: &Run, id: u64, name: &str, out: &ToolOutcome) {
+    if let Some(t) = &r.trace {
+        match out {
+            ToolOutcome::Ok { value } => t.record(
+                "codemode",
+                "host_to_codemode",
+                "tool_result",
+                name,
+                Some(&r.id),
+                Some(&json!(id)),
+                value,
+            ),
+            ToolOutcome::Err { .. } => t.record(
+                "codemode",
+                "host_to_codemode",
+                "tool_result",
+                name,
+                Some(&r.id),
+                Some(&json!(id)),
+                &json!(out),
+            ),
+        }
+    }
+}
 impl Calls {
     fn check_id(&mut self, id: u64) -> Result<()> {
         if self.seen.len() >= ipc::DEFAULT_MAX_TOTAL_CALLS
@@ -797,20 +836,29 @@ impl Calls {
                     HelperToHost::Finished(result) => return Ok(result),
                     HelperToHost::DiscoveryCall{call_id,args} => {
                         self.check_id(call_id)?;
+                        if let Some(t)=&r.trace {t.record("codemode","codemode_to_host","tool_call","api",Some(&r.id),Some(&json!(call_id)),&json!(args));}
                         let outcome = match r.discovery.handle_granted_api_call(r.ctx.policy.role,&args) {
                             Ok(text)=> DiscoveryOutcome::Ok{text}, Err(message)=>DiscoveryOutcome::Err{message}
                         };
+                        if let Some(t)=&r.trace {t.record("codemode","host_to_codemode","tool_result","api",Some(&r.id),Some(&json!(call_id)),&json!(outcome));}
                         input.send(HostToHelper::DiscoveryResult{call_id,outcome}).await.map_err(err)?;
                     }
                     HelperToHost::ToolCall{call_id,name,args} => {
                         self.check_id(call_id)?;
+                        if let Some(t)=&r.trace {t.record("codemode","codemode_to_host","tool_call",if r.catalog.tools.contains(&name){&name}else{"unavailable tool"},Some(&r.id),Some(&json!(call_id)),&args);}
                         if self.active.len() >= ipc::DEFAULT_MAX_CONCURRENT_CALLS {return Err("concurrent call limit".into());}
                         if !r.catalog.tools.contains(&name) {
-                            input.send(HostToHelper::ToolResult{call_id,outcome:denied("Unavailable in this role")}).await.map_err(err)?;
+                            let outcome=denied("Unavailable in this role");
+                            let permit=input.reserve().await.map_err(err)?;
+                            trace_result(r,call_id,"denied tool",&outcome);
+                            permit.send(HostToHelper::ToolResult{call_id,outcome});
                             continue;
                         }
                         let Some(child) = self.start(c,r,&name,&args,call_id)? else {
-                            input.send(HostToHelper::ToolResult{call_id,outcome:denied("Turn activity limit reached")}).await.map_err(err)?;
+                            let outcome=denied("Turn activity limit reached");
+                            let permit=input.reserve().await.map_err(err)?;
+                            trace_result(r,call_id,"denied tool",&outcome);
+                            permit.send(HostToHelper::ToolResult{call_id,outcome});
                             continue;
                         };
                         r.ctx.events.on_tool_started(child.tool.clone());
@@ -829,8 +877,11 @@ impl Calls {
                 },
                 job = self.jobs.join_next(), if !self.jobs.is_empty() => {
                     let (id,outcome) = job.ok_or("lost task")?.map_err(err)?;
+                    let name=self.active.get(&id).and_then(|p|p.tool.name.clone());
                     self.settle(c,r,id,&outcome)?;
-                    input.send(HostToHelper::ToolResult{call_id:id,outcome}).await.map_err(err)?;
+                    let permit=input.reserve().await.map_err(err)?;
+                    trace_result(r,id,name.as_deref().unwrap_or("tool result"),&outcome);
+                    permit.send(HostToHelper::ToolResult{call_id:id,outcome});
                 }
             }
         }
@@ -928,8 +979,25 @@ impl Calls {
             .get_mut(&id)
             .ok_or("unrecognized call settlement")?;
         let (failed, preview) = match out {
-            ToolOutcome::Ok { .. } => (false, "Completed".to_string()),
-            ToolOutcome::Err { message, .. } => (true, clipped(message, 256)),
+            ToolOutcome::Ok { value } => (
+                false,
+                r.previews.then(|| {
+                    crate::db::conversation_context::raw::preview(
+                        value,
+                        &r.ctx.policy.host_data_dir,
+                        false,
+                    )
+                }),
+            ),
+            ToolOutcome::Err { message, .. } => (
+                true,
+                r.previews.then(|| {
+                    crate::db::conversation_context::raw::text_preview(
+                        message,
+                        &r.ctx.policy.host_data_dir,
+                    )
+                }),
+            ),
         };
         let elapsed = ms(p.started.elapsed());
         activity::settle_child(
@@ -939,7 +1007,7 @@ impl Calls {
             p.tool.ordinal,
             failed,
             Some(elapsed),
-            Some(&preview),
+            preview.as_deref(),
         )
         .map_err(err)?;
         p.tool.status = if failed {
@@ -948,7 +1016,7 @@ impl Calls {
             ToolStatus::Completed
         };
         p.tool.duration_ms = Some(elapsed);
-        p.tool.detail_preview = Some(preview);
+        p.tool.detail_preview = preview;
         r.ctx.events.on_tool_finished(p.tool.clone());
         self.active.remove(&id);
         Ok(())
@@ -956,13 +1024,35 @@ impl Calls {
     async fn drain(&mut self, c: &Connection, r: &Run) -> Result<()> {
         let mut error = None;
         while let Some(job) = self.jobs.join_next().await {
-            if let Ok((id, outcome)) = job
-                && let Err(e) = self.settle(c, r, id, &outcome)
-            {
-                error = Some(e);
+            if let Ok((id, outcome)) = job {
+                if let Some(t) = &r.trace {
+                    t.record(
+                        "codemode",
+                        "host_to_codemode",
+                        "runtime_event",
+                        "Host settled after helper stopped",
+                        Some(&r.id),
+                        Some(&json!(id)),
+                        &json!({"helper_reply_sent":false,"outcome":outcome}),
+                    );
+                }
+                if let Err(e) = self.settle(c, r, id, &outcome) {
+                    error = Some(e);
+                }
             }
         }
         for id in self.active.keys().copied().collect::<Vec<_>>() {
+            if let Some(t) = &r.trace {
+                t.record(
+                    "codemode",
+                    "host_to_codemode",
+                    "runtime_event",
+                    "Host interrupted pending call",
+                    Some(&r.id),
+                    Some(&json!(id)),
+                    &json!({"helper_reply_sent":false,"status":"interrupted"}),
+                );
+            }
             if let Err(e) = self.settle(c, r, id, &denied("Script stopped")) {
                 error = Some(e);
             }

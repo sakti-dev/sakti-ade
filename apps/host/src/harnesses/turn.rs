@@ -263,3 +263,22 @@ impl Input<'_> {
         .await;
     }
 }
+
+impl Input<'_> {
+    pub(super) fn trace(
+        &self,
+        root: &Path,
+        grant: Option<&super::toolkits::Grant>,
+    ) -> Option<crate::db::conversation_context::raw::AdapterTrace> {
+        let (id, _) = self.capture?;
+        if grant.is_some_and(|g| g.private_instructions()) {
+            return None;
+        }
+        let trace =
+            crate::db::conversation_context::raw::Trace::new(root, id, &self.config.agent_id)?;
+        if let Some(slot) = grant.and_then(|g| g.raw_slot()) {
+            let _ = slot.set(trace.clone());
+        }
+        Some(crate::db::conversation_context::raw::AdapterTrace(trace))
+    }
+}

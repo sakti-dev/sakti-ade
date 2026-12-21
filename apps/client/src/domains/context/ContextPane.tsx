@@ -21,6 +21,7 @@ export type ContextSession = {
   scope?: string;
   turns: readonly ContextTurn[];
   workerAttempt?: string;
+  conversationId?: string;
   visible?: boolean;
   assignment?: JSX.Element;
   references?: JSX.Element;
@@ -147,7 +148,10 @@ export function ContextPane(props: {
           </Text>
           <If when={props.session.turns.length}>
             <View class="overflow-hidden rounded-md border border-workspace-outline bg-card">
-              <Each of={props.session.turns} key={(turn) => turn.id}>
+              <Each
+                of={props.session.turns}
+                key={(turn) => JSON.stringify([props.session.conversationId ?? props.session.workerAttempt ?? props.session.title, turn.id])}
+              >
                 {(turn) => (
                   <ContextHistoryTurn
                     turn={turn()}

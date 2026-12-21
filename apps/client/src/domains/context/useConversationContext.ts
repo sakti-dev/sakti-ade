@@ -3,11 +3,15 @@ import type { AgentSelection } from "~/contracts/agent-selection";
 import type { ChatActivity } from "~/contracts/chat";
 import { record } from "~/domains/mission/wire";
 import type { ContextSession } from "./ContextPane";
-import { loadOperation, loadWorkerOperations } from "./context-api";
+import { isOperationId, loadOperation, loadWorkerOperations } from "./context-api";
 
 export type ContextTurn = {
   id: string;
   workerGeneration?: number | null;
+  operationId?: string;
+  // Only positive mappings supplied by the owning transcript, never inferred
+  // from a user bubble or from a provider-native session identifier.
+  continuationIds?: readonly string[];
   userText: string | null;
   reply: string;
   status: string;
@@ -30,6 +34,11 @@ export function useOperationContext(
   });
 }
 
+export function workerOperationFor(turn: ContextTurn, mapped: string | undefined) {
+  return turn.workerGeneration && isOperationId(mapped) &&
+    (turn.operationId === undefined || turn.operationId === mapped) ? mapped : undefined;
+}
+
 function useConversationContext(
   turns: () => readonly ContextTurn[],
   workerAttempt: () => string | undefined,
@@ -48,11 +57,13 @@ function useConversationContext(
   });
   function operationFor(turn: ContextTurn) {
     const attempt = workerAttempt();
-    if (!attempt) return turn.id;
+    if (!attempt) return turn.operationId ?? turn.id;
+    if (!turn.workerGeneration) return undefined;
     const data = operations();
-    return data?.attempt === attempt && turn.workerGeneration
-      ? data.byGeneration.get(turn.workerGeneration)
-      : undefined;
+    const mapped = data?.attempt === attempt ? data.byGeneration.get(turn.workerGeneration) : undefined;
+    // An old tab may retain a reply while the next attempt's generation
+    // mapping loads. Use only a confirmed physical operation for this attempt.
+    return workerOperationFor(turn, mapped);
   }
   return { operationFor, workerLoading: operations.loading, workerError: operations.error };
 }

@@ -262,6 +262,7 @@ impl Store {
             tx.commit()?;
             Ok(Acceptance::New(PlanTurn {
                 request_id: submission.request_id,
+                runtime_operation_id: None,
                 status: PlanTurnStatus::Running,
                 user_text: submission.text,
                 assistant_text: String::new(),
@@ -680,11 +681,16 @@ pub(super) fn decode_turn(
 ) -> rusqlite::Result<PlanTurn> {
     let id: String = row.get(0)?;
     let status = decode_enum(1, row.get(1)?)?;
+    let physical = if observed {
+        super::recovery::physical(conn, &id)?
+    } else {
+        id.clone()
+    };
     let activity = if observed {
         db::activity::read(
             conn,
             db::activity::Scope::Plan,
-            &super::recovery::physical(conn, &id)?,
+            &physical,
             status == PlanTurnStatus::Running,
         )?
     } else {
@@ -697,6 +703,7 @@ pub(super) fn decode_turn(
     };
     Ok(PlanTurn {
         error_code: decode_error(conn, row, &id)?,
+        runtime_operation_id: (physical != id).then_some(physical),
         request_id: id,
         status,
         activity,

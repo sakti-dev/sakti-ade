@@ -28,6 +28,8 @@ pub struct PlanProject {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanTurn {
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_operation_id: Option<String>,
     pub status: PlanTurnStatus,
     pub user_text: String,
     pub assistant_text: String,

@@ -92,7 +92,11 @@ impl Wire<'_> {
 
     // The disposition is derived only from the method. Never examine,
     // execute or echo the proposed action, paths, credentials or command.
-    async fn deny(&mut self, request: &Value) -> Result<(), E> {
+    async fn deny(
+        &mut self,
+        request: &Value,
+        trace: Option<&crate::db::conversation_context::raw::Trace>,
+    ) -> Result<(), E> {
         let id = &request["id"];
         let method = token(&request["method"])?;
         let result = match method {
@@ -113,7 +117,20 @@ impl Wire<'_> {
                     .await;
             }
         };
-        self.send(&json!({"id":id,"result":result})).await
+        let reply = json!({"id":id,"result":result});
+        self.send(&reply).await?;
+        if let Some(t) = trace {
+            t.record(
+                "adapter",
+                "host_to_runtime",
+                "permission",
+                method,
+                None,
+                Some(id),
+                &reply,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -133,7 +150,38 @@ impl Client {
             .map_err(|_| E::Timeout)??
             .ok_or(E::Protocol)?;
         if let Frame::Request(ref request) = frame {
-            io.deny(request).await?;
+            let p = &request["params"];
+            let trace = self.trace.as_ref().filter(|_| {
+                self.trace_turn
+                    .as_deref()
+                    .is_some_and(|turn| p["turnId"] == turn)
+                    && self
+                        .thread
+                        .as_deref()
+                        .is_some_and(|thread| p["threadId"] == thread)
+                    && matches!(
+                        request["method"].as_str(),
+                        Some(
+                            "item/commandExecution/requestApproval"
+                                | "item/fileChange/requestApproval"
+                                | "item/permissions/requestApproval"
+                                | "item/tool/call"
+                        )
+                    )
+            });
+            if let Some(t) = trace {
+                let frame = json!({"id":request["id"],"method":request["method"],"params":{"turnId":p["turnId"],"threadId":p["threadId"],"itemId":p["itemId"]}});
+                t.record(
+                    "adapter",
+                    "runtime_to_host",
+                    "permission",
+                    "approval request",
+                    None,
+                    request.get("id"),
+                    &frame,
+                );
+            }
+            io.deny(request, trace.map(|t| &**t)).await?;
             return Err(
                 if request["method"] == "account/chatgptAuthTokens/refresh" {
                     E::AuthRequired
@@ -158,8 +206,22 @@ impl Client {
         }
         self.serial = self.serial.checked_add(1).ok_or(E::Protocol)?;
         self.pending = Some(self.serial);
-        io.send(&json!({"id":self.serial,"method":method,"params":params}))
-            .await?;
+        let frame = json!({"id":self.serial,"method":method,"params":params});
+        io.send(&frame).await?;
+        if method == "turn/start"
+            && let Some(t) = &self.trace
+        {
+            t.record(
+                "adapter",
+                "host_to_runtime",
+                "prompt",
+                method,
+                None,
+                frame.get("id"),
+                &frame,
+            );
+            t.tentative();
+        }
         Ok(self.serial)
     }
 

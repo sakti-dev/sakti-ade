@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Scroll, signal, Text, View } from "nsh";
 import type { ExploreRun } from "~/contracts/chat";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { hostOrigin } from "~/shared/host/host-connection";
@@ -20,11 +20,20 @@ function elapsed(start: number, end: number) {
     .join(" ");
 }
 
-function Detail(props: { text: string }) {
+function Detail(props: { text: string; testID?: string }) {
   return (
-    <View selectable class="min-w-0 rounded-md bg-dock p-2">
+    <View testID={props.testID} selectable class="min-w-0 rounded-md bg-dock p-2">
       <Text class="font-mono text-xs text-foreground">{props.text}</Text>
     </View>
+  );
+}
+
+// Only script and tool payloads get their own scroll area, not approvals or the work group.
+function ActivityPayload(props: { label: string; text: string }) {
+  return (
+    <Scroll accessibilityLabel={props.label} class="min-w-0 w-full" style={{ maxHeight: 300 }}>
+      <Detail text={props.text} testID={props.label + " content"} />
+    </Scroll>
   );
 }
 
@@ -173,17 +182,8 @@ function TimelineItem(props: {
                           icon={<ActivityIcon name="sakti_codemode" failed={!!failure()} />}
                           failure={failure()}
                         >
-                          <Detail text={script()?.code ?? ""} />
-                          <If
-                            when={[
-                              script()?.console_output,
-                              script()?.return_preview,
-                              script()?.error_message,
-                            ]
-                              .filter(Boolean)
-                              .join("\n")}
-                          >
-                            {(detail) => <Detail text={detail()} />}
+                          <If when={script()?.code}>
+                            {(code) => <ActivityPayload label="Code Mode source" text={code()} />}
                           </If>
                         </ActivityDisclosure>
                       );
@@ -197,6 +197,14 @@ function TimelineItem(props: {
                       };
                       const failed = () =>
                         tool()?.status === "failed" || tool()?.status === "interrupted";
+                      const output = () => {
+                        const receipt = tool();
+                        // Earlier Hosts used bare Completed for a success with no captured output.
+                        // A serialized JSON string (including its quotes) is real data.
+                        if (receipt?.status === "completed" && receipt.detail_preview === "Completed")
+                          return undefined;
+                        return receipt?.detail_preview;
+                      };
                       return (
                         <ActivityDisclosure
                           label={[
@@ -224,7 +232,9 @@ function TimelineItem(props: {
                             />
                           }
                         >
-                          <Detail text={tool()?.detail_preview ?? tool()?.status ?? ""} />
+                          <If when={output()}>
+                            {(preview) => <ActivityPayload label="Tool output" text={preview()} />}
+                          </If>
                         </ActivityDisclosure>
                       );
                     }}

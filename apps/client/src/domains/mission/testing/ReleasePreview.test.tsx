@@ -411,7 +411,7 @@ test("release fixture shows activity details and the hover timestamp", async () 
   expect(app.texts().filter((text) => text === "Interrupted").length).toBe(interruptionNotices);
   await app.press("label:Read 2 files");
   await app.press("label:read · desktop/release.md");
-  expect(app.shows("interrupted")).toBe(true);
+  expect(app.shows("Read stopped before the result arrived.")).toBe(true);
   await app.press("label:read · desktop/release.md");
   await app.press("label:Thought");
   await app.waitFor("I’ll check the API and Desktop release blockers before proposing work.");
@@ -421,7 +421,7 @@ test("release fixture shows activity details and the hover timestamp", async () 
   );
   await app.waitFor("label:codemode · Inspect release readiness");
   await app.press("label:read · docs/release.md");
-  expect(app.shows("completed")).toBe(true);
+  expect(app.shows("API release checklist")).toBe(true);
   await app.press("Worked for 2m 9s");
 });
 

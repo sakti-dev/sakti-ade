@@ -1,4 +1,4 @@
-//! Only these four workflow bindings supplement the shared workspace catalog.
+//! Role-local bindings supplement the shared workspace catalog.
 //! The agent can propose a dirty commit; it cannot grant confirmation.
 use super::{PendingDirtyCommit, ReadyPayload, git};
 use crate::{
@@ -36,10 +36,11 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub(super) const ROLE: CodemodeRole = CodemodeRole::ProjectOnboarding;
-const NAMES: [&str; 5] = [
+const NAMES: [&str; 6] = [
     "skill.read",
     "skill.list",
     "subagent.run",
+    "onboarding.main_status",
     "onboarding.commit_existing_changes",
     "onboarding.ready",
 ];
@@ -48,6 +49,23 @@ const NAMES: [&str; 5] = [
 pub(super) enum Decision {
     Ready(Box<ReadyPayload>),
     Dirty(PendingDirtyCommit),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CheckoutIds {
+    pub main: (u64, u64),
+    pub common: (u64, u64),
+    pub draft: (u64, u64),
+}
+
+impl CheckoutIds {
+    pub(super) fn read(repo: &GitCheckout, draft: &Path) -> super::Result<Self> {
+        Ok(Self {
+            main: super::worktree_identity(&repo.root)?,
+            common: super::worktree_identity(&repo.common_dir)?,
+            draft: super::worktree_identity(draft)?,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -61,6 +79,7 @@ pub(super) struct OnboardingDispatcher {
     pub selection: AgentSelection,
     pub policy: Arc<PathPolicy>,
     pub repo: GitCheckout,
+    pub checkout_ids: CheckoutIds,
     pub base: String,
     pub branch: String,
     pub decision: Arc<OnceLock<Decision>>,
@@ -143,6 +162,80 @@ impl OnboardingDispatcher {
         )
         .map_err(|_| "Onboarding store unavailable".into())
     }
+    fn main_status(
+        &self,
+        c: &Connection,
+        args: &Value,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Value, String> {
+        if !args.as_object().is_some_and(serde_json::Map::is_empty) {
+            return Ok(reject("Expected an empty object."));
+        }
+        let [mount] = self.policy.projects.as_slice() else {
+            return Err("Expected one onboarding Project".into());
+        };
+        let checked = || -> Result<(GitCheckout, String), String> {
+            if *cancel.borrow() {
+                return Err("Onboarding turn stopped".into());
+            }
+            let current: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM onboarding_missions m JOIN project_onboarding o USING(project_id)
+                  JOIN projects p USING(project_id)
+                  WHERE m.mission_id=?1 AND m.project_id=?2 AND json_extract(o.document,'$.attempt')=?3
+                    AND p.root_path=?4 AND p.common_dir=?5
+                    AND json_extract(o.document,'$.state')='running' AND coalesce(json_extract(o.document,'$.stop_requested'),0)=0)",
+                rusqlite::params![self.mission, mount.project_id, self.turn,
+                    self.repo.root.to_str().ok_or("Invalid checkout identity")?,
+                    self.repo.common_dir.to_str().ok_or("Invalid checkout identity")?],
+                |r| r.get(0),
+            ).map_err(|_| "Cannot verify onboarding turn")?;
+            if !current {
+                return Err("Onboarding grant is no longer current".into());
+            }
+            // Never follow a replacement registration. Resolve only the pinned
+            // root, with the same inode tuple used by this turn’s authority.
+            if CheckoutIds::read(&self.repo, &mount.worktree_root).ok() != Some(self.checkout_ids) {
+                return Err("The registered onboarding checkout changed".into());
+            }
+            let main = crate::projects::git::checkout(&self.repo.root)
+                .map_err(|_| "Main checkout unavailable")?;
+            if main.root != self.repo.root
+                || main.common_dir != self.repo.common_dir
+                || !git::identify(&main, &mount.worktree_root)
+                    .is_ok_and(|draft| draft.commit == self.base)
+            {
+                return Err("The registered onboarding checkout changed".into());
+            }
+            let branch = git::branch(&main).map_err(|_| "Main branch unavailable")?;
+            Ok((main, branch))
+        };
+        let (main, branch) = checked()?;
+        let changes = git::changes(&main).map_err(|_| "Cannot inspect main checkout changes")?;
+        let (after, after_branch) = checked()?;
+        if after.commit != main.commit || after_branch != branch || *cancel.borrow() {
+            return Err("Onboarding turn or main checkout changed during inspection".into());
+        }
+        let mut truncated = changes.entries.len() > 32;
+        let mut entries = Vec::new();
+        for entry in changes.entries.iter().take(32) {
+            let path = entry.get(3..).ok_or("Invalid checkout status")?;
+            if path.is_empty()
+                || !Path::new(path)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err("Invalid checkout status".into());
+            }
+            let mut chars = entry.chars();
+            entries.push(chars.by_ref().take(240).collect::<String>());
+            truncated |= chars.next().is_some();
+        }
+        Ok(
+            json!({"branch": branch, "main_head": main.commit, "dirty_count": changes.entries.len(),
+            "dirty_entries": entries, "truncated": truncated}),
+        )
+    }
+
     fn next(
         &self,
         name: &str,
@@ -157,6 +250,9 @@ impl OnboardingDispatcher {
             return Ok(reject(
                 "A transition or dirty-commit proposal was already recorded this turn.",
             ));
+        }
+        if name == "onboarding.main_status" {
+            return self.main_status(&c, &args, cancel);
         }
         let mount = &self.policy.projects[0];
         let path = &mount.worktree_root;
@@ -401,6 +497,15 @@ pub(super) fn onboarding_tool_docs() -> Vec<ToolDoc> {
             vec!["preset", "task"],
             "Only explore is granted.",
             "await subagent.run({preset:'explore',task:'Identify documented test commands'})",
+        ),
+        (
+            "onboarding.main_status",
+            "onboarding",
+            "Read the registered main checkout branch, HEAD, dirty count and changed paths.",
+            json!({}),
+            vec![],
+            "Takes no arguments. Data only; does not inspect the draft, stage changes or propose a commit.",
+            "await onboarding.main_status({})",
         ),
         (
             "onboarding.commit_existing_changes",

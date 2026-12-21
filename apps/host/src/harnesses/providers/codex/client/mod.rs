@@ -87,6 +87,8 @@ impl Owner {
 }
 
 pub(crate) struct Client {
+    pub(super) trace: Option<crate::db::conversation_context::raw::AdapterTrace>,
+    trace_turn: Option<String>,
     serial: u64,
     pending: Option<u64>,
     owner: Owner,
@@ -128,6 +130,8 @@ impl Client {
         Self {
             owner,
             policy,
+            trace: None,
+            trace_turn: None,
             serial: 0,
             pending: None,
             authenticated: false,

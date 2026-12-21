@@ -28,6 +28,7 @@ export interface ProjectScope {
 
 export interface PlanTurn {
   request_id: string;
+  runtime_operation_id?: string;
   exploration_id: string | null;
   user_text: string;
   assistant_text: string;
@@ -162,6 +163,8 @@ export function parseTurn(value: unknown): PlanTurn {
   const explorationId = value.exploration_id ?? null;
   if (explorationId !== null && (!isUuidV4(explorationId) || scope.length === 0)) throw invalid();
   const selection = value.agent_selection;
+  const operation = value.runtime_operation_id;
+  if (operation !== undefined && !isUuidV4(operation)) throw invalid();
   const activity = value.activity;
   if (selection !== undefined && !isSelection(selection)) throw invalid();
   if (activity !== undefined && !isChatActivity(activity)) throw invalid();
@@ -172,6 +175,7 @@ export function parseTurn(value: unknown): PlanTurn {
   );
   return {
     request_id: value.request_id,
+    ...(operation ? { runtime_operation_id: operation } : {}),
     exploration_id: explorationId,
     user_text: value.user_text,
     assistant_text: value.assistant_text,

@@ -98,6 +98,7 @@ export function OnboardingConversation(props: { missionId: string; onChanged?: (
               .filter((turn) => turn.turn_id)
               .map((turn) => ({
                 id: turn.id,
+                continuationIds: turn.continuation_ids,
                 userText: turn.user,
                 reply: turn.assistant,
                 status: turn.status,

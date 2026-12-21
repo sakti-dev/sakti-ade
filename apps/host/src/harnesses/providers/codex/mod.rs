@@ -1052,6 +1052,14 @@ async fn exchange_with_login(
             bridge.as_ref().ok_or(E::PolicyUnsupported)?.arm();
         }
         sent.store(true, Ordering::Release);
+        client.trace = input.trace(
+            root,
+            match tools {
+                Tools::Codemode(g) => Some(g.as_ref()),
+                Tools::Native(g) => g.map(Arc::as_ref),
+                Tools::Disabled => None,
+            },
+        );
         let turn_params = json!({
             "threadId":opened["thread"]["id"], "cwd":cwd, "model":opened["model"],
             "effort":opened["reasoningEffort"], "approvalPolicy":"never",

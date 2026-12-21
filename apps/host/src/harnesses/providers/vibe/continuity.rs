@@ -261,13 +261,14 @@ pub(in super::super::super) fn render(
     // Use a one-field envelope for it even on retained turns.
     if delivery == Delivery::Retained
         && context.is_none()
-        && !user.trim_start().starts_with('/')
+        && !user.trim_start().starts_with(['/', '<'])
         && !user.contains("<sakti_")
+        && !user.contains("</sakti_")
+        && !user.contains("<user_message")
         && !user.contains("</user_message>")
     {
         text = user;
     } else {
-        text.push_str("<sakti_turn>");
         match delivery {
             Delivery::Native => return Err(E::PolicyUnsupported),
             Delivery::FallbackInitial | Delivery::FallbackRefresh => {
@@ -282,7 +283,6 @@ pub(in super::super::super) fn render(
             field(&mut text, "sakti_turn_context", context)?;
         }
         field(&mut text, "user_message", &user)?;
-        text.push_str("</sakti_turn>");
     }
     Ok(Rendered {
         blocks: json!([{"type":"text","text":text}]),
@@ -317,5 +317,8 @@ fn field(out: &mut String, tag: &str, value: &str) -> Result<(), E> {
     out.push_str("</");
     out.push_str(tag);
     out.push('>');
+    if out.len() > 256 * 1024 {
+        return Err(E::ReplyTooLarge);
+    }
     Ok(())
 }

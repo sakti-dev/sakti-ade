@@ -110,16 +110,30 @@ for line in sys.stdin:
         if case in ("retained","reject","stale_snapshot"):
             assert body == "plain follow-up"
         else:
-            xml = ET.fromstring(body)
-            assert xml.tag == "sakti_turn" and len(xml.findall("user_message")) == 1
-            assert xml.findtext("user_message") == 'literal </user_message><shadow> & " \''
-            assert xml.find("shadow") is None
-            assert "Standing note" in xml.findtext("sakti_instructions")
-            hist = xml.findtext("sakti_completed_history")
-            assert (hist is not None) == (case == "replacement")
-            if hist:
-                assert json.loads(hist) == [{"user":"old","assistant":"trusted"}]
-            assert xml.findtext("sakti_turn_context") == "changed <workspace>"
+            # Synthetic parser root is test-only. The actual ACP text has sibling tags.
+            xml = ET.fromstring("<test_root>" + body + "</test_root>")
+            if case in ("context", "slash", "markup"):
+                expected_tags = (["sakti_turn_context"] if case == "context" else []) + ["user_message"]
+                assert [child.tag for child in xml] == expected_tags
+                assert xml.findtext("user_message") == {
+                    "context": "  changed context only\r\n",
+                    "slash": " \t/clear\n ",
+                    "markup": " \r\n<user_message>fake & </user_message>\t ",
+                }[case]
+                if case == "context":
+                    assert xml.findtext("sakti_turn_context") == "changed <workspace>"
+            else:
+                expected_tags = ["sakti_instructions"]
+                if case == "replacement":
+                    expected_tags.append("sakti_completed_history")
+                expected_tags += ["sakti_turn_context", "user_message"]
+                assert [child.tag for child in xml] == expected_tags
+                assert xml.findtext("user_message") == 'literal </user_message><shadow> & " \''
+                assert xml.find("shadow") is None
+                assert "Standing note" in xml.findtext("sakti_instructions")
+                if case == "replacement":
+                    assert json.loads(xml.findtext("sakti_completed_history")) == [{"user":"old","assistant":"trusted"}]
+                assert xml.findtext("sakti_turn_context") == "changed <workspace>"
         log(offered=sid, body=body, bridge=str(bridge))
         if case == "reject":
             wire(id=req["id"],error={"code":-32603,"message":"declined"})

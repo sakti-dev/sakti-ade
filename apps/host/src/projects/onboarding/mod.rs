@@ -246,6 +246,7 @@ struct Turn {
     permission_mode: PermissionMode,
     draft_workflow_skills: Option<[Vec<String>; 4]>,
     repo: GitCheckout,
+    checkout_ids: codemode::CheckoutIds,
     policy: Arc<crate::harnesses::toolkits::workspace::paths::PathPolicy>,
     base: String,
     branch: String,
@@ -756,8 +757,8 @@ fn prepare_turn(
         return Err(Error::Conflict);
     }
     let dirty = git::changes(&repo)?;
-    let dirty_context = json!({"branch": git::branch(&repo)?, "main_head": repo.commit, "draft_base": base,
-        "dirty_count": dirty.entries.len(), "dirty_entries": dirty.entries.iter().take(32).map(|s| s.chars().take(240).collect::<String>()).collect::<Vec<_>>() });
+    let checkout_ids = codemode::CheckoutIds::read(&repo, &path)?;
+    let dirty_context = session::main_context(&git::branch(&repo)?, &repo.commit, &base, &dirty);
     let skills = workflow_skills::round(conn, root)
         .map_or_else(|| "No enabled managed skills.".into(), |(_, text)| text);
     let mut other_roots = conn
@@ -780,21 +781,12 @@ fn prepare_turn(
         .take(session.history.len().saturating_sub(current_row))
         .filter(|e| e.completed != Some(true))
         .count();
-    let context = json!({
-        "evidence_only": true, "project": key, "name": name,
-        "main_checkout": dirty_context, "permission_mode": session.permission_mode,
-        "confirmed_main_commit": session.confirmed_dirty_commit.as_ref().map(|v| &v.1),
-        "pending_dirty_proposal": session.pending_dirty_commit.as_ref().map(|p| &p.id),
-        "reviewed_draft": session.ready_payload.as_ref().map(|p| &p.diff.tree_oid),
-        "draft_workflow_skills": session.draft_workflow_skills,
-        "confirmed_workflow": session.workflow.as_ref().map(|w| w.notes()),
-        "unresolved_exchanges_omitted": incomplete,
-    });
+    let context = session::prompt_context(session, key, &name, dirty_context, incomplete);
     let authority = json!({
         "v":1, "role":"onboarding", "mission":mission.to_string(), "project":key, "name":name, "home":home_dir, "main":repo.root,
-        "common":repo.common_dir, "main_identity":worktree_identity(&repo.root)?,
-        "common_identity":worktree_identity(&repo.common_dir)?,
-        "branch":session.branch, "base":base, "worktree":path, "worktree_identity":worktree_identity(&path)?,
+        "common":repo.common_dir, "main_identity":checkout_ids.main,
+        "common_identity":checkout_ids.common,
+        "branch":session.branch, "base":base, "worktree":path, "worktree_identity":checkout_ids.draft,
         "other_roots":other_roots, "mode":session.permission_mode,
         "workflow":session.workflow, "draft_skills":session.draft_workflow_skills,
     });
@@ -871,6 +863,7 @@ fn prepare_turn(
         allowed_external_roots: None,
     });
     let turn = Turn {
+        checkout_ids,
         continuation,
         permission_mode: session.permission_mode,
         draft_workflow_skills: session.draft_workflow_skills.clone(),
@@ -1240,6 +1233,7 @@ async fn run(
                     selection: request.selection.clone(),
                     policy: turn.policy,
                     repo: turn.repo,
+                    checkout_ids: turn.checkout_ids,
                     base: turn.base,
                     branch: turn.branch,
                     decision: decision.clone(),

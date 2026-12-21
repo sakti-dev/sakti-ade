@@ -539,6 +539,7 @@ pub(in super::super) async fn exchange_codemode(
         }
         sent.store(true, Ordering::Release);
         bridge.arm();
+        rpc.trace = input.trace(root, Some(grant));
         let id = rpc.start("session/prompt", params).await?;
         // ACP has no prompt ACK distinct from output/final result. A flushed request
         // is possibly dispatched but is not an accepted Captain handoff.
@@ -1132,6 +1133,9 @@ pub(in super::super) async fn exchange_inner(
         sent.store(true, Ordering::Release);
         if let Some(bridge) = &lifecycle {
             bridge.arm();
+        }
+        if rec.key() == "mistral-vibe" {
+            rpc.trace = input.trace(root, tools.map(std::sync::Arc::as_ref));
         }
         let id = rpc.start("session/prompt", params).await?;
         // Tool calls are handled inside rpc.next. Explore can wait for a

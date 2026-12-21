@@ -4,8 +4,10 @@ import { DisclosureChevron } from "~/shared/ui/DisclosureChevron";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { record } from "~/domains/mission/wire";
 import { deliveryLabel, reasonLabel, transitionLabel } from "./continuity-labels";
-import { loadOperation, type OperationContext } from "./context-api";
+import { isOperationId, loadOperation, type OperationContext } from "./context-api";
 import { useOperationContext, type ContextTurn } from "./useConversationContext";
+
+import { RawMessages } from "./RawMessages";
 
 export function contextDate(ms?: number | null) {
   return ms ? new Date(ms).toLocaleString() : undefined;
@@ -28,11 +30,13 @@ function Entry(props: {
   time?: string;
   content: JSX.Element;
   onToggle?: (open: boolean) => void;
+  testID?: string;
 }) {
   const open = signal(false);
   return (
     <View class="border-b border-workspace-outline">
       <Button
+        testID={props.testID}
         expanded={open()}
         accessibilityLabel={props.label}
         class="min-h-9 min-w-0 flex-row items-center gap-3 px-3 py-1.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
@@ -192,6 +196,8 @@ export function ContextHistoryTurn(props: {
     return result?.id === props.operation ? result?.value : undefined;
   };
   const id = () => props.operation ?? props.turn.id;
+  const rawOperations = () => !props.enabled() || !open() ? [] :
+    [...new Set([props.operation, ...(props.turn.continuationIds ?? [])].filter(isOperationId))];
   return (
     <>
       <If when={props.turn.userText}>
@@ -205,11 +211,15 @@ export function ContextHistoryTurn(props: {
       <If when={props.operation || props.turn.activity}>
         <Entry
           label="Runtime input and tools"
+          testID={"runtime-details-" + id()}
           identity={id()}
           time={contextDate(props.turn.activity?.started_ms)}
           onToggle={open.set}
           content={
             <>
+              <Each of={rawOperations()} key={(op) => op}>
+                {(op) => <RawMessages operation={op()} status={props.turn.status} />}
+              </Each>
               <If when={operation.loading() && data() === undefined}>
                 <Text class="text-xs text-muted-foreground" accessibilityLiveRegion="polite">
                   Loading runtime details…
@@ -219,7 +229,11 @@ export function ContextHistoryTurn(props: {
                 <Text class="text-xs text-muted-foreground">Could not load runtime details.</Text>
               </If>
               <If when={data()}>
-                {(details) => <OperationDetails operation={props.operation!} data={details()} />}
+                {(details) => (
+                  <Each of={props.operation ? [props.operation] : []} key={(op) => op}>
+                    {(op) => <OperationDetails operation={op()} data={details()} />}
+                  </Each>
+                )}
               </If>
               <If when={data() === null || !props.operation}>
                 <Text class="text-xs text-muted-foreground">No runtime capture for this turn.</Text>
